@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m33edit at 794b224e4b
+run-name: M33 model baseline at 6d23989cc7
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 794b224e4bb7edc653ace5cff3a608436d8cdf4f
+          ref: 6d23989cc7cb623b2af6c28e022ca9b435bed067
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/own_device_sync_policy.dart lib/src/models.dart test/message_edit_clock_test.dart test/message_route_test.dart lib/src/circumvention/circumvention.dart lib/src/circumvention/doh_resolver.dart lib/src/circumvention/fragmenting_proxy.dart lib/src/content_routing.dart lib/src/energy_budget_setting.dart lib/src/feature_models.dart lib/src/group_call/group_call_models.dart lib/src/group_file_manifest.dart lib/src/group_history_event.dart lib/src/links/link_preview_data.dart lib/src/matrix_native.dart lib/src/matrix_oauth.dart lib/src/matrix_service.dart lib/src/matrix_timeline.dart lib/src/native_ed25519.dart lib/src/notification_rules.dart lib/src/transport_models.dart lib/src/voice_settings.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transfer/own_device_sync_policy.dart lib/src/models.dart test/message_route_test.dart lib/src/circumvention/circumvention.dart lib/src/circumvention/doh_resolver.dart lib/src/circumvention/fragmenting_proxy.dart lib/src/content_routing.dart lib/src/energy_budget_setting.dart lib/src/feature_models.dart lib/src/group_call/group_call_models.dart lib/src/group_file_manifest.dart lib/src/group_history_event.dart lib/src/links/link_preview_data.dart lib/src/matrix_native.dart lib/src/matrix_oauth.dart lib/src/matrix_service.dart lib/src/matrix_timeline.dart lib/src/native_ed25519.dart lib/src/notification_rules.dart lib/src/transport_models.dart lib/src/voice_settings.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -48,17 +48,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/models.dart test/message_edit_clock_test.dart || {
-            dart format lib/src/models.dart test/message_edit_clock_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/models.dart || {
+            dart format lib/src/models.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/models.dart test/message_edit_clock_test.dart
+            git diff -- lib/src/models.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/models.dart test/message_edit_clock_test.dart
+            git restore -- lib/src/models.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/models.dart test/message_edit_clock_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/models.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/message_edit_clock_test.dart test/message_route_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/message_route_test.dart
