@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m40 at 0a3a62f8fd
+run-name: m53 at b6675ef04d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0a3a62f8fd1448cad91a52f3d9180c006703da92
+          ref: b6675ef04d546508c6b06bc7a72964a6d410d54b
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart lib/src/discord/discord_api.dart lib/src/limits/network_limiter.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -35,6 +35,7 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            crypto: 3.0.7
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -45,17 +46,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart || {
-            dart format lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart || {
+            dart format lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+            git diff -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+            git restore -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/provider_session.dart test/transfer/file_providers/provider_session_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/discord/discord_bot_install_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/provider_session_test.dart
