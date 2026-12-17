@@ -28,7 +28,7 @@ void main() {
           proofSignatureBase64: '',
         ),
     ],
-    revoked: {if (revoked != null) revoked: now},
+    revoked: {?revoked: now},
     issuedAt: now,
     signatureBase64: '',
   );
