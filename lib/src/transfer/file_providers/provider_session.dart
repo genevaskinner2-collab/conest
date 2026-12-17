@@ -51,10 +51,9 @@ final class ProviderSession {
         (!_provider.retainsContent || _access.allowsRetention(d));
   }
 
-  String? get receipt =>
-      _progress == ProviderProgress.received && _allowed
-          ? descriptor.binding
-          : null;
+  String? get receipt => _progress == ProviderProgress.received && _allowed
+      ? descriptor.binding
+      : null;
 
   void cancel() {
     if (_progress != ProviderProgress.pending) return;
@@ -65,7 +64,9 @@ final class ProviderSession {
   /// Call cancel on revocation. A provider that ignores cancellation cannot
   /// publish bytes or record a receipt after the session is retired.
   Future<Uint8List?> fetch() async {
-    if (_progress != ProviderProgress.pending || _reading != null || !_allowed) {
+    if (_progress != ProviderProgress.pending ||
+        _reading != null ||
+        !_allowed) {
       return null;
     }
     final remaining = descriptor.expiresAtMs - _nowMs();

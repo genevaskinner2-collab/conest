@@ -42,7 +42,10 @@ class _Access implements ProviderAccess {
 
   @override
   bool isMember(String groupId, String membershipId, String recipientId) {
-    expect((groupId, membershipId, recipientId), ('group', 'revision', 'alice'));
+    expect(
+      (groupId, membershipId, recipientId),
+      ('group', 'revision', 'alice'),
+    );
     return member;
   }
 
@@ -180,7 +183,10 @@ void main() {
   });
 
   test('rejects short and same-length corrupt responses', () async {
-    for (final bytes in [[1, 2], [1, 2, 4]]) {
+    for (final bytes in [
+      [1, 2],
+      [1, 2, 4],
+    ]) {
       store = _Store(offer);
       store.result.complete(Uint8List.fromList(bytes));
       final active = session();
@@ -189,20 +195,23 @@ void main() {
     }
   });
 
-  test('resume verifies a private copy and issues one bounded receipt', () async {
-    final active = session(session().checkpoint);
-    final source = Uint8List.fromList(_payload);
-    store.result.complete(source);
-    final received = await active.fetch();
-    source[0] = 9;
-    expect(received, _payload);
-    expect(active.receipt, hasLength(64));
-    final restored = session(active.checkpoint);
-    expect(restored.receipt, active.receipt);
-    expect(await restored.fetch(), isNull);
-    access.revoked = true;
-    expect(restored.receipt, isNull);
-  });
+  test(
+    'resume verifies a private copy and issues one bounded receipt',
+    () async {
+      final active = session(session().checkpoint);
+      final source = Uint8List.fromList(_payload);
+      store.result.complete(source);
+      final received = await active.fetch();
+      source[0] = 9;
+      expect(received, _payload);
+      expect(active.receipt, hasLength(64));
+      final restored = session(active.checkpoint);
+      expect(restored.receipt, active.receipt);
+      expect(await restored.fetch(), isNull);
+      access.revoked = true;
+      expect(restored.receipt, isNull);
+    },
+  );
 
   test('a large direct object uses the same content check', () async {
     final bytes = Uint8List(65537);

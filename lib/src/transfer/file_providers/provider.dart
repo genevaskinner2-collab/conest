@@ -54,17 +54,23 @@ final class ProviderDescriptor {
   final String? membershipId;
 
   /// Local restart key only. A matching hash is never authorization.
-  late final String binding = sha256.convert(utf8.encode(jsonEncode([
-    providerId,
-    transferId,
-    objectId,
-    recipientId,
-    length,
-    digest,
-    expiresAtMs,
-    groupId,
-    membershipId,
-  ]))).toString();
+  late final String binding = sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            providerId,
+            transferId,
+            objectId,
+            recipientId,
+            length,
+            digest,
+            expiresAtMs,
+            groupId,
+            membershipId,
+          ]),
+        ),
+      )
+      .toString();
 }
 
 abstract interface class FileProvider {
