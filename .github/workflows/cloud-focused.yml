@@ -1,0 +1,45 @@
+name: Cloud focused checks
+run-name: br20 at 6926cc24f3
+on:
+  push:
+    branches: [checks/cloud-focused]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6926cc24f38425865fc4ce541f849da0723ac977
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.41.9"
+          channel: stable
+          cache: true
+      - name: Resolve locked dependencies
+        id: deps
+        run: |
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: |
+          dart format --output=none --set-exit-if-changed lib/src/matrix_service.dart test/provider_own_profile_test.dart || {
+            dart format lib/src/matrix_service.dart test/provider_own_profile_test.dart
+            echo 'BEGIN_FORMAT_PATCH'
+            git diff -- lib/src/matrix_service.dart test/provider_own_profile_test.dart
+            echo 'END_FORMAT_PATCH'
+            git restore -- lib/src/matrix_service.dart test/provider_own_profile_test.dart
+            exit 1
+          }
+      - name: Analyze
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: flutter analyze --no-pub lib/src/matrix_service.dart test/provider_own_profile_test.dart
+      - name: Test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: flutter test --no-pub --reporter expanded test/provider_own_profile_test.dart test/matrix_service_test.dart
