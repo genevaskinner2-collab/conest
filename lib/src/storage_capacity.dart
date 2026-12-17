@@ -1,5 +1,6 @@
 import 'storage_capacity_stub.dart'
-    if (dart.library.io) 'storage_capacity_io.dart' as platform;
+    if (dart.library.io) 'storage_capacity_io.dart'
+    as platform;
 
 class StorageCapacity {
   const StorageCapacity({required this.freeBytes, required this.totalBytes});
