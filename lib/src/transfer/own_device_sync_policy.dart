@@ -17,6 +17,18 @@ enum SyncSpeed {
   paused,
 }
 
+/// The work a device wants to do. This choice is local and never persisted.
+enum SyncTraffic {
+  /// One small update, such as a read position.
+  live,
+
+  /// History pages and digests.
+  bulk,
+
+  /// File bytes sent to or fetched from another device on this account.
+  files,
+}
+
 /// What a sync may use right now.
 class SyncPermission {
   const SyncPermission({
@@ -25,9 +37,13 @@ class SyncPermission {
     this.maxPaths = 2,
     this.reason,
     this.speed = SyncSpeed.steady,
+    this.hold = false,
   });
 
   final bool allowed;
+
+  /// Keep a paused live event queued for a later retry.
+  final bool hold;
 
   /// Null: no cap.
   final int? bytesPerSecond;
@@ -49,6 +65,8 @@ class SyncConditions {
     this.charging = false,
     this.batterySaver = false,
     this.metered = false,
+    this.cold = false,
+    this.foreground = true,
   });
 
   /// Null when unknown (a desktop without a battery).
@@ -56,6 +74,13 @@ class SyncConditions {
   final bool charging;
   final bool batterySaver;
   final bool metered;
+
+  /// Cold mode is on (the energy setting, or Automatic on a phone or on a
+  /// laptop running on battery).
+  final bool cold;
+
+  /// The app is open in front of the user.
+  final bool foreground;
 }
 
 /// The speed policies (M33): steady, fast, paused.
@@ -89,12 +114,51 @@ class OwnDeviceSyncPolicy {
         lowBatteryPercent: lowBatteryPercent,
       );
 
-  SyncPermission permit(SyncConditions now) {
+  /// Apply resource limits after the caller has authorized the peer.
+  /// Only individual live events can skip background and battery limits.
+  /// File bytes also require an unmetered connection.
+  SyncPermission permitFor(SyncTraffic traffic, SyncConditions now) {
+    if (traffic == SyncTraffic.live) {
+      if (speed == SyncSpeed.paused) {
+        return const SyncPermission(
+          allowed: false,
+          hold: true,
+          reason: 'Sync is paused.',
+          speed: SyncSpeed.paused,
+        );
+      }
+      return SyncPermission(allowed: true, maxPaths: steadyPaths, speed: speed);
+    }
+    final bulk = _permitBulk(now);
+    if (!bulk.allowed || traffic == SyncTraffic.bulk) return bulk;
+    if (now.metered) {
+      return SyncPermission(
+        allowed: false,
+        reason: 'Files wait for an unmetered network.',
+        speed: bulk.speed,
+      );
+    }
+    return bulk;
+  }
+
+  /// Preserve the bulk policy for callers that do not classify traffic.
+  SyncPermission permit(SyncConditions now) => permitFor(SyncTraffic.bulk, now);
+
+  SyncPermission _permitBulk(SyncConditions now) {
     if (speed == SyncSpeed.paused) {
       return const SyncPermission(
         allowed: false,
         reason: 'Sync is paused.',
         speed: SyncSpeed.paused,
+      );
+    }
+    if (now.cold && !now.foreground && !(now.charging && !now.metered)) {
+      return SyncPermission(
+        allowed: false,
+        reason:
+            'Cold mode pauses sync until the app opens or the device '
+            'charges on an unmetered network.',
+        speed: speed,
       );
     }
     final low =
