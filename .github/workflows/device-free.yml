@@ -1,0 +1,561 @@
+name: Device-free checks
+
+on:
+  push:
+    branches: [checks/device-free-b88f43ad]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-free-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.41.9"
+  DEBUG_TAG: debug-${{ github.run_number }}-${{ github.sha }}
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tooling:
+    name: Python tests and script syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tool/device_lab -p 'test_*.py' -v
+      - run: python3 -m compileall -q tool test/support
+      - run: |
+          for f in tool/build_lyrebird.sh tool/device_lab/*.sh; do bash -n "$f"; done
+          sh -n android/gradlew
+          sh -n tool/install_relay.sh
+
+  flutter:
+    name: Flutter tests, analysis and Dart formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - id: packages
+        run: flutter pub get
+      - run: flutter test --no-pub --reporter expanded
+      - name: Desktop Bluetooth negative checks
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: python3 tool/m37_dart_sabotage.py
+      - name: Analyze Flutter project
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: flutter analyze --no-pub
+      - name: Check Dart formatting
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: dart format --output=none --set-exit-if-changed .
+
+  rust:
+    name: Rust workspace tests, Clippy and formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - id: suite
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Bluetooth negative checks
+        if: ${{ !cancelled() && steps.suite.outcome == 'success' }}
+        run: python3 tool/m37_rust_sabotage.py
+      - name: Audio negative checks
+        if: ${{ !cancelled() && steps.suite.outcome == 'success' }}
+        run: python3 tool/m36_rust_sabotage.py
+      - name: Check Clippy warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check Rust formatting
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check
+
+  # Integration and build checks follow debug.yml. No uploads or release jobs.
+  matrix:
+    name: Matrix carrier and client against a real Synapse
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - run: flutter pub get
+      - name: Build the native library with the Matrix client
+        id: library
+        run: |
+          cargo build --locked --release \
+            --manifest-path native/conest_native/Cargo.toml
+      - name: Start Synapse with open registration
+        run: |
+          mkdir -p synapse-data
+          docker run --rm -v "$PWD/synapse-data:/data" \
+            -e SYNAPSE_SERVER_NAME=localhost -e SYNAPSE_REPORT_STATS=no \
+            matrixdotorg/synapse:latest generate
+          # The generated file may not end with a newline.
+          echo | sudo tee -a synapse-data/homeserver.yaml > /dev/null
+          sudo tee -a synapse-data/homeserver.yaml > /dev/null <<'EOF'
+          enable_registration: true
+          enable_registration_without_verification: true
+          rc_registration:
+            per_second: 100
+            burst_count: 100
+          rc_login:
+            address:
+              per_second: 100
+              burst_count: 100
+            account:
+              per_second: 100
+              burst_count: 100
+          EOF
+          sudo tail -n 20 synapse-data/homeserver.yaml
+          docker run -d --name synapse -p 127.0.0.1:8008:8008 \
+            -v "$PWD/synapse-data:/data" matrixdotorg/synapse:latest
+          for attempt in $(seq 1 60); do
+            curl -sf http://localhost:8008/_matrix/client/versions && exit 0
+            sleep 2
+          done
+          docker logs synapse
+          exit 1
+      - name: Run the carrier and the native client against Synapse
+        env:
+          CONEST_MATRIX_HOMESERVER: http://localhost:8008
+          CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/target/release/libconest_native.so
+        run: |
+          flutter test test/matrix_homeserver_test.dart
+          flutter test test/matrix_client_native_test.dart
+      - name: Exercise the native Dart bindings
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        env:
+          CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/target/release/libconest_native.so
+          CONEST_REQUIRE_NATIVE_RATCHET: "1"
+        run: |
+          flutter test test/ratchet_test.dart test/native_ed25519_test.dart test/native_attachment_crypto_test.dart test/voice_audio_ffi_test.dart
+      - name: Synapse logs on failure
+        if: failure()
+        run: docker logs synapse | tail -200 || true
+
+  tor:
+    name: Tor carrier over the real Tor network
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - run: flutter pub get
+      - name: Build the native library with Tor
+        run: |
+          cargo build --locked --release \
+            --manifest-path native/conest_native/Cargo.toml
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Build lyrebird and fetch obfs4 bridges
+        run: |
+          tool/build_lyrebird.sh linux-x64 "$RUNNER_TEMP/lyrebird"
+          # Tor's default bridges for censored users (Moat API); when Moat
+          # is down the bridge test is skipped rather than failing the job.
+          (curl -sf --max-time 60 -X POST \
+            -H 'Content-Type: application/vnd.api+json' \
+            -d '{"transports":["obfs4"]}' \
+            https://bridges.torproject.org/moat/circumvention/defaults \
+            | jq -r '.settings[].bridges.bridge_strings // [] | .[]' \
+            > "$RUNNER_TEMP/bridges.txt") || : > "$RUNNER_TEMP/bridges.txt"
+          wc -l "$RUNNER_TEMP/bridges.txt"
+      - name: Send frames through this device's own onion service, then over obfs4
+        env:
+          CONEST_TOR_LIVE: "1"
+          CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/target/release/libconest_native.so
+        run: |
+          export CONEST_TOR_TRANSPORT="$RUNNER_TEMP/lyrebird"
+          export CONEST_TOR_BRIDGES="$(cat "$RUNNER_TEMP/bridges.txt")"
+          flutter test test/tor_live_test.dart
+
+  nostr:
+    name: Nostr carrier against real relays
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - name: Start nostr-rs-relay and strfry
+        run: |
+          # Pinned: nostr-rs-relay 0.10.0 and strfry 1.1.3.
+          docker run -d --name nostr-rs-relay -p 127.0.0.1:7000:8080 \
+            scsibug/nostr-rs-relay@sha256:48d54c2d2781577cf3ed2951112f0953dc2c5e7c9d2ea20c64e8c0fa37d16e4d
+          # The image's write policy only accepts whitelisted keys; accept
+          # everything, as a public relay does.
+          cat > accept-all.py <<'PY'
+          #!/usr/bin/env python3
+          import json, sys
+          for line in sys.stdin:
+              request = json.loads(line)
+              print(json.dumps({"id": request["event"]["id"], "action": "accept"}), flush=True)
+          PY
+          chmod 755 accept-all.py
+          # strfry keeps its LMDB database in /app/strfry-db.
+          docker run -d --name strfry -p 127.0.0.1:7777:7777 \
+            -v "$PWD/accept-all.py:/app/write-policy.py:ro" \
+            --tmpfs /app/strfry-db:rw,mode=1777 \
+            --ulimit nofile=524288:524288 \
+            dockurr/strfry@sha256:599ab3500dbfbe6cb78c668e1892cd9802c192d066df4660e8e3175034a8344d
+          for port in 7000 7777; do
+            ready=
+            for attempt in $(seq 1 60); do
+              if curl -sf -H 'Accept: application/nostr+json' \
+                "http://localhost:$port"; then ready=1; break; fi
+              sleep 2
+            done
+            if [ -z "$ready" ]; then
+              echo "Relay on port $port did not start"
+              docker logs nostr-rs-relay | tail -50
+              docker logs strfry | tail -50
+              exit 1
+            fi
+          done
+      - name: Run the carrier against each relay
+        run: |
+          for relay in ws://localhost:7000 ws://localhost:7777; do
+            echo "::group::$relay"
+            CONEST_NOSTR_RELAY=$relay flutter test test/nostr_relay_live_test.dart
+            echo "::endgroup::"
+          done
+      - name: Relay logs on failure
+        if: failure()
+        run: |
+          docker logs nostr-rs-relay | tail -100
+          docker logs strfry | tail -100
+
+  email:
+    name: Email carrier against a real mail server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - name: Start GreenMail (accounts created on first login)
+        run: |
+          # Pinned: GreenMail 2.1.14.
+          docker run -d --name greenmail -p 127.0.0.1:3025:3025 -p 127.0.0.1:3143:3143 \
+            -e GREENMAIL_OPTS='-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled -Dgreenmail.verbose' \
+            greenmail/standalone@sha256:1ef95a966418cd09b7ea91d504d8c0826bbe7a2f6e679a75c601a831587c1626
+          for attempt in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/localhost/3143) 2>/dev/null; then exit 0; fi
+            sleep 2
+          done
+          docker logs greenmail | tail -50
+          exit 1
+      - name: Run the carrier against GreenMail
+        env:
+          CONEST_MAIL_HOST: localhost
+        run: flutter test test/email_live_test.dart
+      - name: GreenMail logs on failure
+        if: failure()
+        run: docker logs greenmail | tail -200
+
+  reticulum:
+    name: Reticulum carrier against the Python reference (RNS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - name: Install Reticulum (pinned)
+        run: |
+          python3 -m venv rns-venv
+          rns-venv/bin/pip install --quiet rns==1.5.6
+          rns-venv/bin/python -c "import RNS"
+      - name: Run the interop tests
+        env:
+          CONEST_RNS_PYTHON: ${{ github.workspace }}/rns-venv/bin/python
+        run: flutter test test/reticulum_interop_test.dart
+
+  meshtastic:
+    name: Meshtastic carrier against meshtasticd
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - name: Start meshtasticd in simulation (pinned 2.7.26)
+        run: |
+          docker run -d --name meshtasticd -p 127.0.0.1:4403:4403 \
+            meshtastic/meshtasticd@sha256:23e92b1331a3a471eaef0c63cbca4365ca40b3111a9781cfdbe5a5114e5773d4 \
+            meshtasticd -s
+          for attempt in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/localhost/4403) 2>/dev/null; then exit 0; fi
+            sleep 2
+          done
+          docker logs meshtasticd | tail -50
+          exit 1
+      - name: Run the client against it
+        env:
+          CONEST_MESHTASTIC_HOST: localhost
+        run: flutter test test/meshtastic_live_test.dart
+      - name: meshtasticd logs on failure
+        if: failure()
+        run: docker logs meshtasticd | tail -200
+
+  relay-installer:
+    name: Relay installer (shellcheck, and a real install without systemd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: shellcheck -s sh tool/install_relay.sh
+      - name: Install the newest nightly relay in a fresh container, then run it
+        run: |
+          # Obtain only the public verification key from the pinned upstream installer.
+          curl -fsSL --retry 3 https://github.com/glitch-228/conest/releases/download/v0.4.2/install-relay.sh -o "$RUNNER_TEMP/installer.sh"
+          echo "6d2eb54f16ccdf9936cfe1e95c7dcd3fec7189c1fa5795eec7aa44c085b2860d  $RUNNER_TEMP/installer.sh" | sha256sum --check
+          KEY=$(sed -n 's/^RELEASE_PUBLIC_KEY="\([^"]*\)"$/\1/p' "$RUNNER_TEMP/installer.sh")
+          test "$(printf '%s' "$KEY" | base64 -d | wc -c)" -eq 32
+          export KEY
+          docker run --rm -e KEY -v "$PWD/tool:/tool:ro" debian:12 sh -ec '
+            apt-get update -qq
+            apt-get install -y -qq curl openssl ca-certificates >/dev/null
+            sh /tool/install_relay.sh --yes --channel nightly --release-key "$KEY"
+            test -x /opt/conest-relay/conest_relay
+            id conest-relay
+            /opt/conest-relay/conest_relay 127.0.0.1:7667 \
+              --identity-seed-path /tmp/seed --database-path /tmp/relay.db &
+            for i in $(seq 1 20); do
+              curl -fsS http://127.0.0.1:7667/health && exit 0
+              sleep 1
+            done
+            exit 1'
+
+  android:
+    name: Android ARM64 debug build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CON_ANDROID_TARGETS: arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk@4.1.2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: flutter pub get
+      - name: Install the Android NDK (retried)
+        # Gradle downloads it on its own otherwise, and that download came
+        # back corrupt in two of four runs ("Archive is not a ZIP archive").
+        # The version Flutter's Gradle plugin asks for (flutter.ndkVersion).
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for attempt in 1 2 3; do
+            yes | "$sdkmanager" --install "ndk;28.2.13676358" > /dev/null && exit 0
+            echo "NDK install attempt $attempt failed; retrying."
+            rm -rf "$ANDROID_HOME/ndk/28.2.13676358"
+            sleep 10
+          done
+          exit 1
+      - name: Build Tor's pluggable transports
+        run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
+      - name: Build isolated debug APK
+        run: |
+          flutter build apk --debug --target-platform android-arm64 \
+            --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
+            --dart-define=CONEST_BUILD_CHANNEL=debug \
+            --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
+            --dart-define=CONEST_EXPERIMENTAL_VOICE_CALLS=true \
+            --dart-define=CONEST_FORWARD_SECRECY=true \
+            --dart-define=CONEST_MATRIX=true \
+            --dart-define=CONEST_EXPERIMENTAL_ANDROID_BACKGROUND_RUNTIME=true
+
+  linux:
+    name: Linux profile build and native group tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev libasound2-dev libdbus-1-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: flutter pub get
+      - name: Build Linux native library with visible Rust diagnostics
+        run: |
+          cargo build --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            --release
+      - name: Test native Opus, adaptive jitter and ratchet behavior
+        run: |
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            audio::tests
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            voice_recording::tests
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            api::tests::stalled_media_dial_drops_expired_datagram_without_blocking_messages
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            ratchet::tests
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            matrix::tests
+          cargo test --locked \
+            --manifest-path native/conest_native/Cargo.toml \
+            --target-dir build/linux/x64/profile/conest_native_target \
+            transfer::tests
+      - name: Build Linux profile bundle
+        run: |
+          flutter config --enable-linux-desktop
+          # Profile, not debug: compiled ahead of time like what users run,
+          # so lab timings and battery or CPU use mean something (a debug
+          # build is JIT, and idled at a sixth of a core); the VM service
+          # stays for CPU profiles. Lab runs follow the debug channel.
+          flutter build linux --profile \
+            --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
+            --dart-define=CONEST_BUILD_CHANNEL=debug \
+            --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
+            --dart-define=CONEST_EXPERIMENTAL_VOICE_CALLS=true \
+            --dart-define=CONEST_FORWARD_SECRECY=true \
+            --dart-define=CONEST_MATRIX=true
+          tool/build_lyrebird.sh linux-x64 build/linux/x64/profile/bundle/lyrebird
+
+      - name: Test forward-secrecy sessions against the native library
+        env:
+          CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/build/linux/x64/profile/bundle/lib/libconest_native.so
+          CONEST_REQUIRE_NATIVE_RATCHET: "1"
+        run: flutter test test/ratchet_test.dart
+      - name: Qualify native group transports
+        env:
+          CONEST_RUN_IROH_GROUP_CERT: "1"
+          CONEST_RELAY_TEST_BINARY: ${{ github.workspace }}/target/debug/conest_relay
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/linux/x64/profile/bundle/lib
+        run: |
+          cargo build -p conest_relay --locked
+          flutter test test/messenger_controller_test.dart \
+            --name "Iroh group admission|Iroh group history|Iroh group-only|real socket group-only"
+
+  windows:
+    name: Windows profile build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: flutter pub get
+      # No separate cargo build first: the bundle's CMake build runs cargo
+      # under MSBuild's environment, whose compiler variables differ from
+      # this shell's, so each build invalidated the other's C dependencies
+      # (aws-lc, ring, zstd...) and both rebuilt them every run.
+      - name: Build Windows profile bundle
+        shell: bash
+        run: |
+          flutter config --enable-windows-desktop
+          # Profile, as on Linux: lab numbers from what users run.
+          flutter build windows --profile \
+            --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
+            --dart-define=CONEST_BUILD_CHANNEL=debug \
+            --dart-define=CONEST_BUILD_COMMIT=${GITHUB_SHA} \
+            --dart-define=CONEST_EXPERIMENTAL_VOICE_CALLS=true \
+            --dart-define=CONEST_FORWARD_SECRECY=true \
+            --dart-define=CONEST_MATRIX=true
+          tool/build_lyrebird.sh windows-x64 build/windows/x64/runner/Profile/lyrebird.exe
