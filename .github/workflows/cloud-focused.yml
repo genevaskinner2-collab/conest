@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m49 at bafcedcaee
+run-name: m46 at 87e010d1cc
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bafcedcaeeaea36a2917632944cb0e9b9b5286f4
+          ref: 87e010d1ccf4969dbc4d380d2eb9ad6f19777393
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -45,17 +45,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
-            dart format lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
+            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
