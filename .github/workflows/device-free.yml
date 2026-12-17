@@ -30,7 +30,7 @@ jobs:
       - run: python3 -m compileall -q tool test/support
       - run: |
           for f in tool/build_lyrebird.sh tool/device_lab/*.sh; do bash -n "$f"; done
-          sh -n android/gradlew
+          bash -n android/gradlew
           sh -n tool/install_relay.sh
 
   flutter:
