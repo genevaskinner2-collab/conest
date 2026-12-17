@@ -1,4 +1,5 @@
-import 'package:disk_space_2/disk_space_2.dart';
+import 'storage_capacity_stub.dart'
+    if (dart.library.io) 'storage_capacity_io.dart' as platform;
 
 class StorageCapacity {
   const StorageCapacity({required this.freeBytes, required this.totalBytes});
@@ -16,15 +17,31 @@ class StorageCapacity {
 typedef StorageCapacityProvider =
     Future<StorageCapacity?> Function(String path);
 
-Future<StorageCapacity?> defaultStorageCapacityProvider(String path) async {
+/// A missing measurement is unknown capacity, never an unlimited quota.
+typedef CapacitySample = ({double freeMiB, double totalMiB});
+typedef CapacityProbe = Future<CapacitySample?> Function(String path);
+
+Future<StorageCapacity?> defaultStorageCapacityProvider(String path) =>
+    readStorageCapacity(path, platform.probeCapacity);
+
+/// Native and in-memory probes use the same units and rounding rules.
+Future<StorageCapacity?> readStorageCapacity(
+  String path,
+  CapacityProbe probe,
+) async {
   try {
-    final freeMiB = await DiskSpace.getFreeDiskSpaceForPath(path);
-    final totalMiB = await DiskSpace.getTotalDiskSpace;
-    if (freeMiB == null || totalMiB == null) return null;
+    final sample = await probe(path);
+    if (sample == null ||
+        !sample.freeMiB.isFinite ||
+        !sample.totalMiB.isFinite ||
+        sample.freeMiB < 0 ||
+        sample.totalMiB <= 0) {
+      return null;
+    }
     const bytesPerMiB = 1024 * 1024;
     return StorageCapacity(
-      freeBytes: (freeMiB * bytesPerMiB).floor(),
-      totalBytes: (totalMiB * bytesPerMiB).floor(),
+      freeBytes: (sample.freeMiB * bytesPerMiB).floor(),
+      totalBytes: (sample.totalMiB * bytesPerMiB).floor(),
     );
   } catch (_) {
     return null;
