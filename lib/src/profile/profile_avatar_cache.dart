@@ -1,0 +1,92 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+/// Opaque identifiers from the authenticated provider, never download URLs.
+typedef ProfileAvatarKey = ({String profileId, String revision});
+
+/// Bound to one provider login. The source checks access and image dimensions
+/// and stops reading at the supplied byte limit before returning a thumbnail.
+abstract interface class ProfileAvatarSource {
+  Future<Uint8List?> thumbnail(ProfileAvatarKey key, int maxBytes);
+}
+
+/// Create one cache per import session. Close on cancellation, sign-out or
+/// revocation. Nothing is persisted or applied to the user's profile.
+final class ProfileAvatarCache {
+  ProfileAvatarCache(this._source);
+
+  static const maxEntries = 16;
+  static const maxBytes = 1024 * 1024;
+  static const maxThumbnailBytes = 256 * 1024;
+  static const maxConcurrent = 3;
+
+  final ProfileAvatarSource _source;
+  final _entries = <ProfileAvatarKey, Uint8List>{};
+  final _pending = <ProfileAvatarKey, Completer<Uint8List?>>{};
+  int _bytes = 0;
+  bool _closed = false;
+
+  /// Use a new revision whenever a provider changes the picture. Never
+  /// queue excess work or substitute another revision on a cache miss.
+  Future<Uint8List?> preview(ProfileAvatarKey key) {
+    if (_closed ||
+        key.profileId.isEmpty ||
+        key.profileId.length > 512 ||
+        key.revision.isEmpty ||
+        key.revision.length > 512) {
+      return Future.value(null);
+    }
+    final hit = _entries.remove(key);
+    if (hit != null) {
+      _entries[key] = hit;
+      return Future.value(hit);
+    }
+    final pending = _pending[key];
+    if (pending != null) return pending.future;
+    if (_pending.length >= maxConcurrent) return Future.value(null);
+
+    final request = Completer<Uint8List?>();
+    _pending[key] = request;
+    unawaited(_load(key, request));
+    return request.future;
+  }
+
+  Future<void> _load(
+    ProfileAvatarKey key,
+    Completer<Uint8List?> request,
+  ) async {
+    Uint8List? result;
+    try {
+      final bytes = await _source.thumbnail(key, maxThumbnailBytes);
+      if (_closed ||
+          bytes == null ||
+          bytes.isEmpty ||
+          bytes.length > maxThumbnailBytes) {
+        return;
+      }
+      // A small view can retain a large backing buffer. Own only the slice.
+      final copy = Uint8List.fromList(bytes).asUnmodifiableView();
+      while (_entries.length >= maxEntries || _bytes + copy.length > maxBytes) {
+        _bytes -= _entries.remove(_entries.keys.first)!.length;
+      }
+      _entries[key] = copy;
+      _bytes += copy.length;
+      result = copy;
+    } on Exception {
+      // A failed preview can be retried without retaining provider errors.
+    } finally {
+      _pending.remove(key);
+      if (!request.isCompleted) request.complete(result);
+    }
+  }
+
+  void close() {
+    _closed = true;
+    _entries.clear();
+    _bytes = 0;
+    for (final request in _pending.values) {
+      request.complete(null);
+    }
+    _pending.clear();
+  }
+}

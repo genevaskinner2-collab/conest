@@ -1,0 +1,127 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:conest/src/profile/profile_avatar_cache.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+ProfileAvatarKey _key(int i) => (profileId: 'user-$i', revision: 'v1');
+
+class _Source implements ProfileAvatarSource {
+  final reads = <ProfileAvatarKey>[];
+  final replies = <Future<Uint8List?> Function()>[];
+
+  @override
+  Future<Uint8List?> thumbnail(ProfileAvatarKey key, int maxBytes) {
+    expect(maxBytes, ProfileAvatarCache.maxThumbnailBytes);
+    reads.add(key);
+    if (replies.isEmpty) throw StateError('Unexpected read');
+    return replies.removeAt(0)();
+  }
+
+  void offer(int size) => replies.add(() async => Uint8List(size));
+}
+
+void main() {
+  late _Source source;
+  late ProfileAvatarCache cache;
+
+  setUp(() {
+    source = _Source();
+    cache = ProfileAvatarCache(source);
+    addTearDown(cache.close);
+  });
+
+  test('retains only the requested slice and shares immutable bytes', () async {
+    final buffer = Uint8List(500000);
+    buffer[5] = 7;
+    source.replies.add(() async => Uint8List.sublistView(buffer, 5, 6));
+    final avatar = (await cache.preview(_key(1)))!;
+    buffer[5] = 9;
+    expect(avatar.buffer.lengthInBytes, 1);
+    expect(() => avatar[0] = 3, throwsUnsupportedError);
+    expect(await cache.preview(_key(1)), [7]);
+    expect(source.reads, [_key(1)]);
+  });
+
+  test('new revisions and new sessions cannot reuse a stale preview', () async {
+    source.offer(1);
+    source.offer(2);
+    expect(await cache.preview(_key(1)), hasLength(1));
+    const updated = (profileId: 'user-1', revision: 'v2');
+    expect(await cache.preview(updated), hasLength(2));
+    cache.close();
+    expect(await cache.preview(updated), isNull);
+    final next = _Source()..offer(3);
+    final restarted = ProfileAvatarCache(next);
+    addTearDown(restarted.close);
+    expect(await restarted.preview(updated), hasLength(3));
+  });
+
+  test('coalesces reads and refuses work beyond the active limit', () async {
+    final pending = Completer<Uint8List?>();
+    final reads = <Future<Uint8List?>>[];
+    for (var i = 0; i < ProfileAvatarCache.maxConcurrent; i++) {
+      source.replies.add(() => pending.future);
+      reads.add(cache.preview(_key(i)));
+    }
+    expect(cache.preview(_key(0)), same(reads.first));
+    expect(await cache.preview(_key(99)), isNull);
+    pending.complete(Uint8List(1));
+    await Future.wait(reads);
+    source.offer(1);
+    expect(await cache.preview(_key(99)), hasLength(1));
+  });
+
+  test('close releases waiters and drops late results', () async {
+    final pending = Completer<Uint8List?>();
+    source.replies.add(() => pending.future);
+    final result = cache.preview(_key(1));
+    cache.close();
+    cache.close();
+    expect(await result, isNull);
+    pending.complete(Uint8List(1));
+    await pending.future;
+    expect(await cache.preview(_key(1)), isNull);
+    expect(source.reads, hasLength(1));
+  });
+
+  test('malformed keys never reach the provider', () async {
+    for (final id in ['', 'x' * 513]) {
+      expect(await cache.preview((profileId: id, revision: 'v')), isNull);
+      expect(await cache.preview((profileId: 'u', revision: id)), isNull);
+    }
+    expect(source.reads, isEmpty);
+  });
+
+  test('invalid thumbnails and failed reads are retryable', () async {
+    source.replies.add(() => throw const FormatException());
+    source.replies.add(() async => null);
+    source.offer(0);
+    source.offer(ProfileAvatarCache.maxThumbnailBytes + 1);
+    for (var i = 0; i < 4; i++) {
+      expect(await cache.preview(_key(1)), isNull);
+    }
+    source.offer(1);
+    expect(await cache.preview(_key(1)), hasLength(1));
+  });
+
+  for (final size in [1, ProfileAvatarCache.maxThumbnailBytes]) {
+    test('evicts the least recently used preview at $size bytes', () async {
+      final count = size == 1
+          ? ProfileAvatarCache.maxEntries
+          : ProfileAvatarCache.maxBytes ~/ size;
+      for (var i = 0; i < count; i++) {
+        source.offer(size);
+        await cache.preview(_key(i));
+      }
+      await cache.preview(_key(0));
+      source.offer(size);
+      await cache.preview(_key(count));
+      await cache.preview(_key(0));
+      source.offer(size);
+      await cache.preview(_key(1));
+      expect(source.reads, hasLength(count + 2));
+      expect(source.reads.last, _key(1));
+    });
+  }
+}
