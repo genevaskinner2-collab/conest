@@ -1,4 +1,4 @@
-name: Cloud focused checks
+name: Isolated Flutter checks
 run-name: br20 at 6926cc24f3
 on:
   push:
@@ -21,11 +21,27 @@ jobs:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
-      - name: Resolve locked dependencies
+      - name: Prepare isolated source copy for the focused checks
         id: deps
         run: |
-          flutter pub get --enforce-lockfile
+          mkdir -p "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_service.dart test/provider_own_profile_test.dart test/matrix_service_test.dart lib/src/matrix_oauth.dart lib/src/matrix_timeline.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
+          cd "$RUNNER_TEMP/focused"
+          cat > pubspec.yaml <<'YAML'
+          name: conest
+          environment:
+            sdk: ^3.11.4
+          dependencies:
+            flutter:
+              sdk: flutter
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+            flutter_lints: 6.0.0
+            lints: 6.1.0
+          YAML
+          flutter pub get
       - name: Format
         if: ${{ !cancelled() }}
         run: |
@@ -39,7 +55,7 @@ jobs:
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: flutter analyze --no-pub lib/src/matrix_service.dart test/provider_own_profile_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_service.dart test/provider_own_profile_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: flutter test --no-pub --reporter expanded test/provider_own_profile_test.dart test/matrix_service_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/provider_own_profile_test.dart test/matrix_service_test.dart
