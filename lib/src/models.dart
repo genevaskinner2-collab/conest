@@ -3001,6 +3001,7 @@ class ChatMessage {
     this.senderDisplayName,
     this.untrusted = false,
     this.editedAt,
+    this.editClock,
     this.receivedAt,
     this.deleted = false,
     this.replyToMessageId,
@@ -3059,6 +3060,10 @@ class ChatMessage {
   final String? senderDisplayName;
   final bool untrusted;
   final DateTime? editedAt;
+
+  /// Optional ordering metadata for the current edit. Older vaults have
+  /// only [editedAt]. The sync layer validates the clock before use.
+  final String? editClock;
 
   /// When this device got it (this device's clock). What has been read is
   /// decided by this, not by the sender's time: a sender's clock, or the
@@ -3197,6 +3202,7 @@ class ChatMessage {
     String? body,
     DeliveryState? state,
     DateTime? editedAt,
+    String? editClock,
     DateTime? receivedAt,
     bool? deleted,
     String? replyToMessageId,
@@ -3228,6 +3234,9 @@ class ChatMessage {
     LinkPreview? linkPreview,
     bool clearLinkPreview = false,
   }) {
+    final previous = this.editedAt;
+    final sameEdit =
+        editedAt == null || (previous?.isAtSameMomentAs(editedAt) ?? false);
     return ChatMessage(
       id: id,
       conversationId: conversationId,
@@ -3240,6 +3249,7 @@ class ChatMessage {
       senderDisplayName: senderDisplayName,
       untrusted: untrusted,
       editedAt: editedAt ?? this.editedAt,
+      editClock: editClock ?? (sameEdit ? this.editClock : null),
       receivedAt: receivedAt ?? this.receivedAt,
       deleted: deleted ?? this.deleted,
       replyToMessageId: replyToMessageId ?? this.replyToMessageId,
@@ -3286,6 +3296,7 @@ class ChatMessage {
       'senderDisplayName': senderDisplayName,
       'untrusted': untrusted,
       'editedAt': editedAt?.toIso8601String(),
+      if (editClock != null) 'editClock': editClock,
       if (receivedAt != null) 'receivedAt': receivedAt!.toIso8601String(),
       if (deleted) 'deleted': true,
       'replyToMessageId': replyToMessageId,
@@ -3365,6 +3376,11 @@ class ChatMessage {
       editedAt: json['editedAt'] == null
           ? null
           : DateTime.parse(json['editedAt'] as String),
+      editClock:
+          json['editClock'] is String &&
+              (json['editClock'] as String).length <= 200
+          ? json['editClock'] as String
+          : null,
       receivedAt: DateTime.tryParse(json['receivedAt'] as String? ?? ''),
       replyToMessageId: json['replyToMessageId'] as String?,
       replySnippet: json['replySnippet'] as String?,
