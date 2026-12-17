@@ -96,6 +96,7 @@ class MatrixClientService extends ChangeNotifier {
 
   MatrixClientState _state = MatrixClientState.signedOut;
   Map<String, dynamic>? _session;
+  Object? _ownProfileGeneration;
   String? _lastError;
   final Map<String, MatrixRoom> _rooms = {};
   final Map<String, MatrixTimeline> _timelines = {};
@@ -233,6 +234,7 @@ class MatrixClientService extends ChangeNotifier {
 
   Future<void> _started(Map<String, dynamic> session) async {
     _session = session;
+    _ownProfileGeneration = Object();
     await _onSession(session);
     await _api.request('start_sync');
     _lastError = null;
@@ -282,6 +284,7 @@ class MatrixClientService extends ChangeNotifier {
 
   void _clearLocal() {
     _previewed.clear();
+    _ownProfileGeneration = null;
     _session = null;
     _rooms.clear();
     _timelines.clear();
@@ -495,11 +498,35 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   Future<String?> displayName(String roomId, String userId) async {
+    if (userId == this.userId) {
+      return (await previewOwnProfile(roomId))?.displayName;
+    }
     final member = await _api.request('member', {
       'roomId': roomId,
       'userId': userId,
     });
     return member['displayName'] as String?;
+  }
+
+  /// Only the current login may supply a profile. A token refresh belongs
+  /// to that login, but signing back in as the same user starts a new one.
+  Future<({String? displayName, String? avatarUrl})?> previewOwnProfile(
+    String roomId,
+  ) async {
+    final generation = _ownProfileGeneration;
+    final id = userId;
+    if (generation == null || !signedIn || id == null) return null;
+    final member = await _api.request('member', {
+      'roomId': roomId,
+      'userId': id,
+    });
+    if (generation != _ownProfileGeneration || !signedIn || id != userId) {
+      return null;
+    }
+    return (
+      displayName: member['displayName'] as String?,
+      avatarUrl: member['avatarUrl'] as String?,
+    );
   }
 
   /// Secret storage and key backup state, e.g. `Enabled`, `Disabled`,
@@ -654,7 +681,9 @@ class MatrixClientService extends ChangeNotifier {
       case 'session':
         // The SDK refreshed the access token; keep the stored copy current.
         final session = event['session'];
-        if (signedIn && session is Map<String, dynamic>) {
+        if (signedIn &&
+            _ownProfileGeneration != null &&
+            session is Map<String, dynamic>) {
           _session = session;
           unawaited(_onSession(session).catchError((Object _) {}));
         }
@@ -670,6 +699,9 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   Future<void> _sessionRevoked() async {
+    // Cleanup can block on the store. Retire this login before its first
+    // await so an in-flight lookup or late refresh cannot revive it.
+    _ownProfileGeneration = null;
     try {
       final store = await _store();
       await _api.request('forget', {'storePath': store.path});
@@ -699,6 +731,7 @@ class MatrixClientService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _ownProfileGeneration = null;
     _roomRefresh?.cancel();
     _browserSignIn?.cancel();
     unawaited(_events.cancel());
