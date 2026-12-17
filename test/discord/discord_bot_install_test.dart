@@ -36,11 +36,8 @@ class _Port implements DiscordBotInstallPort {
   }
 }
 
-DiscordBotInstall _attempt(_Port port) => DiscordBotInstall(
-  applicationId: _app,
-  channelId: _channel,
-  port: port,
-);
+DiscordBotInstall _attempt(_Port port) =>
+    DiscordBotInstall(applicationId: _app, channelId: _channel, port: port);
 
 void main() {
   test('only an explicit action opens a bot-only invite', () async {
