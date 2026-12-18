@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m43 routes at 7c16d651cc
+run-name: m59 tiers at ece122a5ae
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7c16d651cc0f25ccb44f740f2bda22e349d10ac6
+          ref: ece122a5ae2e6fc5b393810528b4cb40fa2ec039
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transport_models.dart lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -48,17 +48,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
-            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart || {
+            dart format lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git diff -- lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git restore -- lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/transport_tier_editor.dart test/transport_tier_editor_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transport_tier_editor_test.dart
