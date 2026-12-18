@@ -63,6 +63,74 @@ Map<String, dynamic> redaction(String id, String target) => {
 };
 
 void main() {
+  group('attachment metadata', () {
+    final attachment = message(
+      'original',
+      'caption',
+      extra: {
+        'msgtype': 'm.file',
+        'url': 'mxc://x/original',
+        'filename': 'notes.pdf',
+        'info': {'mimetype': 'application/pdf', 'size': 42},
+      },
+    );
+
+    void expectRedacted(MatrixTimelineItem item) {
+      expect(item.kind, MatrixItemKind.redacted);
+      expect(item.media, isNull);
+      expect(item.fileName, isNull);
+      expect(item.mimeType, isNull);
+      expect(item.sizeBytes, isNull);
+    }
+
+    test('redaction clears the existing item in place', () {
+      final timeline = MatrixTimeline()..appendAll([attachment]);
+      final item = timeline.items.single;
+      expect(item.fileName, 'notes.pdf');
+      expect(item.mimeType, 'application/pdf');
+      expect(item.sizeBytes, 42);
+      timeline.appendAll([redaction('delete', 'original')]);
+      expectRedacted(item);
+    });
+
+    test('history redaction wins over a pending edit', () {
+      final timeline = MatrixTimeline()
+        ..prependPage([
+          redaction('delete', 'original'),
+          edit('change', 'original', 'replacement'),
+          attachment,
+        ]);
+      expectRedacted(timeline.items.single);
+    });
+
+    test('a text edit drops the previous attachment details', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([attachment, edit('change', 'original', 'text')]);
+      final item = timeline.items.single;
+      expect(item.kind, MatrixItemKind.text);
+      expect(item.body, 'text');
+      expect(item.media, isNull);
+      expect(item.fileName, isNull);
+      expect(item.mimeType, isNull);
+      expect(item.sizeBytes, isNull);
+    });
+
+    test('replacement media without info keeps only its own details', () {
+      final change = edit('change', 'original', 'new');
+      change['content']['m.new_content'] = {
+        'msgtype': 'm.image',
+        'body': 'new.png',
+        'url': 'mxc://x/new',
+      };
+      final timeline = MatrixTimeline()..appendAll([attachment, change]);
+      final item = timeline.items.single;
+      expect(item.media, {'url': 'mxc://x/new'});
+      expect(item.fileName, 'new.png');
+      expect(item.mimeType, isNull);
+      expect(item.sizeBytes, isNull);
+    });
+  });
+
   test('edits replace content, keep the reply and ignore other senders', () {
     final timeline = MatrixTimeline()
       ..appendAll([
