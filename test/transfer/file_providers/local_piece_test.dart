@@ -76,7 +76,12 @@ void main() {
   });
 
   test('rejects missing, short, oversized and corrupt pieces', () async {
-    for (final bytes in [null, [1], [1, 2, 3, 4], [3, 2, 1]]) {
+    for (final bytes in [
+      null,
+      [1],
+      [1, 2, 3, 4],
+      [3, 2, 1],
+    ]) {
       final dir = _Directory();
       dir.result.complete(bytes == null ? null : Uint8List.fromList(bytes));
       expect(await _read(LocalPieceRead(dir)), isNull);
