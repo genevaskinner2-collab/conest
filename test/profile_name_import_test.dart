@@ -1,0 +1,102 @@
+import 'package:conest/src/ui/profile_name_import.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+ProfileNamePreview _proposal([String name = '  Ada  ']) => ProfileNamePreview(
+  sourceLabel: 'Matrix account',
+  targetLabel: 'Local account',
+  currentName: 'Alex',
+  proposedName: name,
+);
+
+void main() {
+  late ValueNotifier<ProfileNamePreview?> preview;
+  late List<String> writes;
+
+  setUp(() {
+    preview = ValueNotifier<ProfileNamePreview?>(_proposal());
+    writes = [];
+  });
+
+  tearDown(() => preview.dispose());
+
+  Future<void> mount(WidgetTester tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+  }
+
+  Future<bool> open(WidgetTester tester) => confirmProfileNameImport(
+    tester.element(find.byType(Scaffold)),
+    preview: preview,
+    title: 'Import display name?',
+    applyLabel: 'Apply',
+    updateDisplayName: (name) async => writes.add(name),
+  );
+
+  testWidgets('only explicit approval writes the reviewed name', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    for (final text in ['Local account', 'Alex', 'Matrix account', 'Ada']) {
+      expect(find.text(text), findsOneWidget);
+    }
+    expect(writes, isEmpty);
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    expect(await result, isTrue);
+    expect(writes, ['Ada']);
+  });
+
+  testWidgets('cancel and barrier dismissal leave the profile alone', (
+    tester,
+  ) async {
+    await mount(tester);
+    final cancel = open(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(TextButton));
+    await tester.pumpAndSettle();
+    expect(await cancel, isFalse);
+    final dismiss = open(tester);
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(await dismiss, isFalse);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('revocation removes the preview and apply action', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    preview.value = null;
+    await tester.pumpAndSettle();
+    expect(find.text('Ada'), findsNothing);
+    expect(find.text('Apply'), findsNothing);
+    await tester.tap(find.byType(TextButton));
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('same-name relogin before the next frame rejects a stale tap', (
+    tester,
+  ) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    preview.value = _proposal();
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('invalid or unchanged names never open a dialog', (tester) async {
+    await mount(tester);
+    for (final name in [' ', ' Alex ', 'A\nB', 'A\u202eB', 'x' * 129]) {
+      preview.value = _proposal(name);
+      expect(await open(tester), isFalse);
+    }
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(writes, isEmpty);
+  });
+}
