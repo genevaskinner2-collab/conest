@@ -113,7 +113,11 @@ void main() {
         case 'completion':
           outbox.completed = null;
         case 'mailbox':
-          mailbox.scope = (accountId: 'owner', mailbox: 'Sent', uidValidity: 13);
+          mailbox.scope = (
+            accountId: 'owner',
+            mailbox: 'Sent',
+            uidValidity: 13,
+          );
       }
       pause.complete();
       expect(await result, isFalse);
