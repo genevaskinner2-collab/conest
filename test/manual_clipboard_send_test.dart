@@ -1,0 +1,171 @@
+import 'dart:async';
+
+import 'package:conest/src/manual_clipboard_send.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  ClipboardTarget target(Object token, {String key = 'key'}) =>
+      (session: token, accountId: 'a', deviceId: 'phone', keyFingerprint: key);
+
+  final session = Object();
+  final phone = target(session);
+  ClipboardTarget? current;
+  late Completer<String?> clipboard;
+  late Completer<bool> queue;
+  late List<(ClipboardTarget, String)> submissions;
+  late ManualClipboardSend flow;
+  late int reads;
+
+  setUp(() {
+    current = phone;
+    clipboard = Completer<String?>();
+    queue = Completer<bool>();
+    submissions = [];
+    reads = 0;
+    flow = ManualClipboardSend(
+      target: phone,
+      confirmedTarget: () => current,
+      readText: () {
+        reads++;
+        return clipboard.future;
+      },
+      enqueue: (to, text) {
+        submissions.add((to, text));
+        return queue.future;
+      },
+    );
+  });
+
+  test('read once and queue only the confirmed preview once', () async {
+    await flow.send();
+    expect(reads, 0);
+    final reading = flow.paste();
+    await flow.paste();
+    await flow.send();
+    expect(reads, 1);
+    expect(submissions, isEmpty);
+    const text = '  line one\nline two  ';
+    clipboard.complete(text);
+    await reading;
+    expect(flow.preview, text);
+    expect(submissions, isEmpty);
+    final sending = flow.send();
+    await flow.send();
+    flow.cancel();
+    expect(flow.preview, isNull);
+    expect(flow.state, ClipboardSendState.submitting);
+    queue.complete(true);
+    await sending;
+    await flow.paste();
+    await flow.send();
+    expect(reads, 1);
+    expect(submissions, [(phone, text)]);
+    expect(flow.state, ClipboardSendState.queued);
+  });
+
+  test('no clipboard access for an unconfirmed target', () async {
+    current = null;
+    await flow.paste();
+    expect(reads, 0);
+    expect(flow.state, ClipboardSendState.targetChanged);
+  });
+
+  test('dismissal ignores a late clipboard result', () async {
+    final pending = flow.paste();
+    flow.cancel();
+    clipboard.complete('late');
+    await pending;
+    await flow.send();
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(flow.preview, isNull);
+    expect(submissions, isEmpty);
+  });
+
+  test('a new session cannot inherit an outstanding read', () async {
+    final pending = flow.paste();
+    current = target(Object());
+    clipboard.complete('private');
+    await pending;
+    expect(flow.state, ClipboardSendState.targetChanged);
+    expect(flow.preview, isNull);
+  });
+
+  for (final replacement in <String, ClipboardTarget?>{
+    'revocation': null,
+    'destination switch': (
+      session: session,
+      accountId: 'a',
+      deviceId: 'desktop',
+      keyFingerprint: 'key',
+    ),
+    'key rotation': target(session, key: 'new'),
+    'account switch': (
+      session: session,
+      accountId: 'b',
+      deviceId: 'phone',
+      keyFingerprint: 'key',
+    ),
+  }.entries) {
+    test('discard the preview after ${replacement.key}', () async {
+      clipboard.complete('private');
+      await flow.paste();
+      current = replacement.value;
+      await flow.send();
+      expect(flow.state, ClipboardSendState.targetChanged);
+      expect(flow.preview, isNull);
+      expect(submissions, isEmpty);
+    });
+  }
+
+  test('enforce the limit in UTF-8 bytes', () async {
+    clipboard.complete('é' * (ManualClipboardSend.maxBytes ~/ 2 + 1));
+    await flow.paste();
+    expect(flow.state, ClipboardSendState.tooLarge);
+    expect(flow.preview, isNull);
+  });
+
+  test('cancel clears a preview at the byte limit', () async {
+    clipboard.complete('é' * (ManualClipboardSend.maxBytes ~/ 2));
+    await flow.paste();
+    expect(flow.state, ClipboardSendState.preview);
+    flow.cancel();
+    await flow.send();
+    expect(flow.preview, isNull);
+    expect(submissions, isEmpty);
+  });
+
+  test('blank text cannot be submitted', () async {
+    clipboard.complete('  \n ');
+    await flow.paste();
+    await flow.send();
+    expect(flow.state, ClipboardSendState.empty);
+    expect(submissions, isEmpty);
+  });
+
+  test('read errors leave no preview', () async {
+    final pending = flow.paste();
+    clipboard.completeError(StateError('unavailable'));
+    await pending;
+    expect(flow.state, ClipboardSendState.unavailable);
+    expect(flow.preview, isNull);
+  });
+
+  test('explicit refusal is distinct from uncertain submission', () async {
+    clipboard.complete('text');
+    await flow.paste();
+    queue.complete(false);
+    await flow.send();
+    expect(flow.state, ClipboardSendState.rejected);
+  });
+
+  test('never retry after an ambiguous queue error', () async {
+    clipboard.complete('text');
+    await flow.paste();
+    final pending = flow.send();
+    queue.completeError(StateError('lost response'));
+    await pending;
+    await flow.send();
+    expect(flow.state, ClipboardSendState.unknown);
+    expect(submissions, hasLength(1));
+  });
+}
