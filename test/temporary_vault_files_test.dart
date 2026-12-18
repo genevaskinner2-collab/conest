@@ -68,19 +68,23 @@ void main() {
     expect(await root.exists(), isFalse);
   });
 
-  test('never follows a link to the original root or a sibling', () async {
-    final files = await TemporaryVaultFiles.create(parent);
-    final root = (await files.vaultFile()).parent;
-    final moved = await root.rename(p.join(parent.path, 'moved'));
-    final link = await Link(root.path).create(moved.path);
-    await expectLater(files.close(), throwsStateError);
-    await link.delete();
-    await moved.rename(root.path);
+  test(
+    'never follows a link to the original root or a sibling',
+    () async {
+      final files = await TemporaryVaultFiles.create(parent);
+      final root = (await files.vaultFile()).parent;
+      final moved = await root.rename(p.join(parent.path, 'moved'));
+      final link = await Link(root.path).create(moved.path);
+      await expectLater(files.close(), throwsStateError);
+      await link.delete();
+      await moved.rename(root.path);
 
-    final sibling = await parent.createTemp('sibling-');
-    await Link(p.join(root.path, 'external')).create(sibling.path);
-    await files.close();
-    expect(await sibling.exists(), isTrue);
-    expect(await root.exists(), isFalse);
-  }, skip: Platform.isWindows);
+      final sibling = await parent.createTemp('sibling-');
+      await Link(p.join(root.path, 'external')).create(sibling.path);
+      await files.close();
+      expect(await sibling.exists(), isTrue);
+      expect(await root.exists(), isFalse);
+    },
+    skip: Platform.isWindows,
+  );
 }
