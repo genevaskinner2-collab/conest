@@ -46,10 +46,8 @@ void main() {
     addTearDown(() => root.delete(recursive: true));
     final file = File('${root.path}/temporary.vault');
     final sibling = File('${root.path}/keep')..writeAsStringSync('keep');
-    VaultStore vault(TemporaryVaultKey provider) => VaultStore(
-      vaultFileProvider: () async => file,
-      keyProvider: provider,
-    );
+    VaultStore vault(TemporaryVaultKey provider) =>
+        VaultStore(vaultFileProvider: () async => file, keyProvider: provider);
 
     final key = TemporaryVaultKey();
     addTearDown(key.clear);
