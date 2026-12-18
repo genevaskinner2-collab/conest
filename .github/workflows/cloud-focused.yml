@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m46 name at e292e55b07
+run-name: m46 name at 3c8b640df0
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e292e55b0722f75579c20cf5de6ee11f6ac10f30
+          ref: 3c8b640df07486d72f9f86cb6055632506d13a83
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
