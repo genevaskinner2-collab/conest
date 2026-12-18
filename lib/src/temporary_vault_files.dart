@@ -1,0 +1,71 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+/// Owns a fresh directory, including VaultStore backups and sidecars.
+/// The parent must be private to the application and stable for the session.
+/// This guards against accidental path reuse, not hostile filesystem races.
+final class TemporaryVaultFiles {
+  TemporaryVaultFiles._(this._root, this._marker);
+
+  final Directory _root;
+  final Directory _marker;
+  Future<void>? _closing;
+  bool _closed = false;
+
+  /// Never adopt an existing vault or infer ownership from a name prefix.
+  static Future<TemporaryVaultFiles> create(Directory parent) async {
+    final base = Directory(await parent.resolveSymbolicLinks());
+    final root = await base.createTemp('conest-session-');
+    try {
+      final marker = await root.createTemp('.owner-');
+      return TemporaryVaultFiles._(root, marker);
+    } catch (_) {
+      await root.delete();
+      rethrow;
+    }
+  }
+
+  /// Pass as VaultStore.vaultFileProvider only with a temporary key.
+  Future<File> vaultFile() async {
+    if (_closed) throw StateError('Temporary vault closed');
+    await _checkOwner();
+    if (_closed) throw StateError('Temporary vault closed');
+    return File(p.join(_root.path, 'conest.vault'));
+  }
+
+  Future<void> _checkOwner() async {
+    if (await FileSystemEntity.type(_root.path, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        !p.equals(await _root.resolveSymbolicLinks(), _root.path) ||
+        await FileSystemEntity.type(_marker.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+      throw StateError('Temporary vault directory changed');
+    }
+  }
+
+  /// Drain all writers first. Failure permits another cleanup attempt but
+  /// never reopens the vault. Successful close makes later calls inert.
+  Future<void> close() {
+    _closed = true;
+    return _closing ??= _remove();
+  }
+
+  Future<void> _remove() async {
+    try {
+      await _checkOwner();
+      // Keep the marker until all vault data has been removed. Dart's
+      // recursive delete removes nested links without following them.
+      await for (final entry in _root.list(followLinks: false)) {
+        if (!p.equals(entry.path, _marker.path)) {
+          await entry.delete(recursive: true);
+        }
+      }
+      await _marker.delete();
+      await _root.delete();
+    } catch (_) {
+      _closing = null;
+      rethrow;
+    }
+  }
+}
