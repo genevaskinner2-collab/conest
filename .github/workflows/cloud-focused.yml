@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m65 files at 9658c78295
+run-name: m65 files at 7314e95904
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9658c782951297f4bd22ad980742bf538590c3c4
+          ref: 7314e959049232288977b3958cb0410479054edf
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
