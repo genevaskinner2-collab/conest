@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 reactions at 662c7f118a
+run-name: m43 routes at f7082689af
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 662c7f118a61c6cb3f8dfcaa72476e4c6229cfc7
+          ref: f7082689afbc52b447df429dfa7b0c62c90a434c
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_reaction_lifetime_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -35,9 +35,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            crypto: 3.0.7
-            cryptography: 2.9.0
-            xml: 6.6.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -45,20 +42,23 @@ jobs:
             lints: 6.1.0
           YAML
           flutter pub get
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p .dart_tool
+          cp "$RUNNER_TEMP/focused/.dart_tool/package_config.json" .dart_tool/
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart test/xmpp_reaction_lifetime_test.dart || {
-            dart format lib/src/xmpp/xmpp_chat_client.dart test/xmpp_reaction_lifetime_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
+            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_reaction_lifetime_test.dart
+            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_reaction_lifetime_test.dart
+            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_reaction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_reaction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart
