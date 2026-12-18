@@ -177,6 +177,9 @@ class MatrixTimeline {
           ..kind = MatrixItemKind.redacted
           ..body = ''
           ..media = null
+          ..fileName = null
+          ..mimeType = null
+          ..sizeBytes = null
           ..replyToEventId = null;
         item.reactions.clear();
       case 'm.room.message':
@@ -276,6 +279,10 @@ class MatrixTimeline {
     if (info is Map<String, dynamic>) {
       item.mimeType = info['mimetype'] as String?;
       item.sizeBytes = (info['size'] as num?)?.toInt();
+    } else {
+      // Edits reuse the item, so discard metadata from the previous file.
+      item.mimeType = null;
+      item.sizeBytes = null;
     }
     final fileName = content['filename'];
     item.fileName = fileName is String
