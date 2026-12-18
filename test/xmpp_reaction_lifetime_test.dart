@@ -37,9 +37,8 @@ class _Session implements XmppSession {
   }
 
   @override
-  Never noSuchMethod(Invocation invocation) => throw StateError(
-    'Unexpected session call: ${invocation.memberName}',
-  );
+  Never noSuchMethod(Invocation invocation) =>
+      throw StateError('Unexpected session call: ${invocation.memberName}');
 }
 
 void main() {
