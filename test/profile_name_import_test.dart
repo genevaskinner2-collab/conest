@@ -32,7 +32,9 @@ void main() {
     updateDisplayName: (name) async => writes.add(name),
   );
 
-  testWidgets('only explicit approval writes the reviewed name', (tester) async {
+  testWidgets('only explicit approval writes the reviewed name', (
+    tester,
+  ) async {
     await mount(tester);
     final result = open(tester);
     await tester.pumpAndSettle();
@@ -63,7 +65,9 @@ void main() {
     expect(writes, isEmpty);
   });
 
-  testWidgets('revocation removes the preview and apply action', (tester) async {
+  testWidgets('revocation removes the preview and apply action', (
+    tester,
+  ) async {
     await mount(tester);
     final result = open(tester);
     await tester.pumpAndSettle();
