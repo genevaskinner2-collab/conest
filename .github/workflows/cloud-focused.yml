@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 actions at 2283838924
+run-name: m58 XMPP at 375f01fdb4
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 228383892489bcbfee5b36d4fe3e5c2aa9eb8cce
+          ref: 375f01fdb497b42903af58db93585582d240eb10
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/matrix_timeline.dart lib/src/matrix_oauth.dart lib/src/matrix_service.dart test/matrix_timeline_test.dart lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -45,18 +45,18 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart || {
-            dart format lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart || {
+            dart format lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart
+            git diff -- lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart
+            git restore -- lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/chat/message_action.dart lib/src/chat/matrix_message_actions.dart test/matrix_message_actions_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chats.dart test/xmpp_retraction_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_message_actions_test.dart test/matrix_timeline_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_retraction_test.dart
 
