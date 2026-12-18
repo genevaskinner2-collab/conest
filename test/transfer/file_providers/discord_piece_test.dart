@@ -35,7 +35,8 @@ class _Journal implements DiscordPieceJournal {
   String? owned(DiscordPieceId piece) => entries[piece];
 
   @override
-  bool authenticatedCompletion(DiscordPieceId piece) => complete.contains(piece);
+  bool authenticatedCompletion(DiscordPieceId piece) =>
+      complete.contains(piece);
 
   @override
   void removed(DiscordPieceId piece, String message) {
