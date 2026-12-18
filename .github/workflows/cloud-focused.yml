@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m53 Discord at 7f70e0ac8b
+run-name: m53 Discord at 81a518ba51
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7f70e0ac8bc48ee876801c562636b9b442582f45
+          ref: 81a518ba51c289b9140121b2b9c012ea9ff1c85c
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
