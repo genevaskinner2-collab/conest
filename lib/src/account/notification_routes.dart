@@ -7,11 +7,7 @@ typedef NotificationRoute = ({
   String? throughMessageId,
 });
 
-typedef _Entry = ({
-  NotificationRoute target,
-  bool canReply,
-  bool canMarkRead,
-});
+typedef _Entry = ({NotificationRoute target, bool canReply, bool canMarkRead});
 
 /// In-memory routes shared by the local account runtimes. Only the opaque
 /// ID crosses the platform boundary. Never reconstruct routes after restart.
