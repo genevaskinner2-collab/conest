@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 reactions at e1b4969e41
+run-name: m58 reactions at 662c7f118a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e1b4969e41eb6b1914bbd753a8d51af1c195b968
+          ref: 662c7f118a61c6cb3f8dfcaa72476e4c6229cfc7
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_reaction_lifetime_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_reaction_lifetime_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
