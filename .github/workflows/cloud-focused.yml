@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m53 Telegram at 8d8858a97f
+run-name: m53 Telegram at 1d349fe0c2
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8d8858a97f30a2666d288bcb252f63b2d61aded3
+          ref: 1d349fe0c2068b7a49bdaec0ffb432db966ec545
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
