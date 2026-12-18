@@ -1,0 +1,155 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:conest/src/email/carrier_mail.dart';
+import 'package:conest/src/transfer/file_providers/email_object_io.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+final class _Mail implements ObjectSmtp, ObjectImap {
+  final piece = Uint8List.fromList([1, 2]);
+  Uint8List? message = Uint8List.fromList([7, 8, 9]);
+  Uint8List? decoded = Uint8List.fromList([1, 2]);
+  final calls = <String>[];
+  Future<void>? stop;
+  void Function()? onSubmit;
+  Completer<void>? delayDecode;
+
+  @override
+  Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled) async {
+    calls.add('encode');
+    stop = cancelled;
+    await Future<void>.value();
+    expect(sealed, [1, 2]);
+    return message!;
+  }
+
+  @override
+  Future<void> submit(Uint8List bytes, Future<void> cancelled) async {
+    calls.add('submit');
+    onSubmit?.call();
+    expect(cancelled, same(stop));
+    expect(bytes, message);
+    expect(bytes, isNot(same(message)));
+  }
+
+  @override
+  Future<Uint8List?> peek(int maxBytes, Future<void> cancelled) async {
+    calls.add('peek');
+    stop = cancelled;
+    expect(maxBytes, maxCarrierMailBytes);
+    return message;
+  }
+
+  @override
+  Future<Uint8List?> decode(
+    Uint8List bytes,
+    int maxBytes,
+    Future<void> cancelled,
+  ) async {
+    calls.add('decode');
+    expect(cancelled, same(stop));
+    expect(bytes, message);
+    expect(bytes, isNot(same(message)));
+    expect(maxBytes, 2);
+    await delayDecode?.future;
+    return decoded;
+  }
+}
+
+void main() {
+  late _Mail mail;
+  late EmailObjectIo io;
+  late bool allowed;
+
+  setUp(() {
+    mail = _Mail();
+    allowed = true;
+    io = EmailObjectIo(2, () => allowed);
+  });
+
+  test('invalid lengths and denied access never touch a port', () async {
+    for (final length in [0, -1, maxCarrierMailBytes + 1]) {
+      expect(await EmailObjectIo(length, () => true).fetch(mail), isNull);
+    }
+    expect(await io.send(mail, Uint8List(1)), MailSubmission.skipped);
+    allowed = false;
+    expect(await EmailObjectIo(2, () => allowed).fetch(mail), isNull);
+    expect(mail.calls, isEmpty);
+  });
+
+  test('snapshots input and submits once even with concurrent calls', () async {
+    final pending = io.send(mail, mail.piece);
+    mail.piece[0] = 4;
+    expect(await io.send(mail, mail.piece), MailSubmission.skipped);
+    expect(await pending, MailSubmission.accepted);
+    expect(mail.calls, ['encode', 'submit']);
+  });
+
+  test('SMTP checks the complete encoded message size', () async {
+    for (final size in [0, maxCarrierMailBytes + 1, maxCarrierMailBytes]) {
+      mail.message = Uint8List(size);
+      final attempt = EmailObjectIo(2, () => true);
+      final result = await attempt.send(mail, mail.piece);
+      expect(
+        result,
+        size == maxCarrierMailBytes
+            ? MailSubmission.accepted
+            : MailSubmission.skipped,
+      );
+    }
+    expect(mail.calls, ['encode', 'encode', 'encode', 'submit']);
+  });
+
+  test('cancellation during encoding prevents submission', () async {
+    final pending = io.send(mail, mail.piece);
+    io.cancel();
+    await mail.stop;
+    expect(await pending, MailSubmission.skipped);
+    expect(mail.calls, ['encode']);
+  });
+
+  test('cancellation during submission leaves delivery uncertain', () async {
+    mail.onSubmit = io.cancel;
+    expect(await io.send(mail, mail.piece), MailSubmission.uncertain);
+    expect(await io.send(mail, mail.piece), MailSubmission.skipped);
+    expect(mail.calls, ['encode', 'submit']);
+  });
+
+  test('missing, empty and oversized mail never reaches decode', () async {
+    for (final size in [null, 0, maxCarrierMailBytes + 1]) {
+      mail.message = size == null ? null : Uint8List(size);
+      expect(await EmailObjectIo(2, () => true).fetch(mail), isNull);
+    }
+    expect(mail.calls, ['peek', 'peek', 'peek']);
+  });
+
+  test('authorization lost during peek prevents decoding', () async {
+    final pending = io.fetch(mail);
+    allowed = false;
+    expect(await pending, isNull);
+    expect(mail.calls, ['peek']);
+  });
+
+  test('rejects failed authentication and wrong decoded lengths', () async {
+    for (final size in [null, 1, 3]) {
+      mail.decoded = size == null ? null : Uint8List(size);
+      expect(await EmailObjectIo(2, () => true).fetch(mail), isNull);
+    }
+    expect(mail.calls, ['peek', 'decode', 'peek', 'decode', 'peek', 'decode']);
+  });
+
+  test('late decode is discarded and restart reads a fresh copy', () async {
+    final gate = mail.delayDecode = Completer<void>();
+    final pending = io.fetch(mail);
+    await Future<void>.delayed(Duration.zero);
+    expect(mail.calls, ['peek', 'decode']);
+    io.cancel();
+    gate.complete();
+    expect(await pending, isNull);
+    expect(await io.fetch(mail), isNull);
+    final copy = await EmailObjectIo(2, () => allowed).fetch(mail);
+    mail.decoded![0] = 5;
+    expect(copy, [1, 2]);
+    expect(mail.calls, ['peek', 'decode', 'peek', 'decode']);
+  });
+}
