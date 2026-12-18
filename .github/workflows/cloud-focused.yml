@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 XMPP at 375f01fdb4
+run-name: m58 XMPP at 468ddb0fd3
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 375f01fdb497b42903af58db93585582d240eb10
+          ref: 468ddb0fd3e02f18c2b6e30b18ad36c8eb1e0710
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
