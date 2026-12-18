@@ -647,6 +647,7 @@ class XmppChatClient {
           (chats) => chats.updateMessage(
             chatJid,
             (m) =>
+                !m.retracted &&
                 (room ? m.stanzaId == target : m.id == target) &&
                 // A reaction to an encrypted message must itself be
                 // encrypted (and authenticated), like a retraction.
@@ -1223,7 +1224,7 @@ class XmppChatClient {
   Future<void> react(String jid, String id, Set<String> emoji) async {
     final chat = _chat(jid);
     final message = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (message == null) return;
+    if (message == null || message.retracted) return;
     final target = chat.room ? message.stanzaId : message.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
     final me = chat.room ? (chat.nick ?? _defaultNick) : this.jid;
@@ -1240,13 +1241,21 @@ class XmppChatClient {
         ),
       )
       ..add(XmppElement('store', xmlns: XmppNs.hints));
+    // The menu, encryption and send can all outlive the target. Never
+    // attach a late reaction to a retraction or a different sender's id.
+    bool stillAvailable(XmppChatMessage m) =>
+        m.id == id &&
+        m.from == message.from &&
+        (!chat.room || m.stanzaId == target) &&
+        !m.retracted;
     // A reaction to an encrypted message is encrypted as well (OMEMO 2).
     if (message.security != XmppSecurity.plain) {
       await _encryptStanza(chat, reaction, mustEncrypt: true);
+      if (chats.chats[jid]?.messages.any(stillAvailable) != true) return;
     }
     await session.send(reaction);
     _update(
-      (chats) => chats.updateMessage(jid, (m) => m.id == id, (m) {
+      (chats) => chats.updateMessage(jid, stillAvailable, (m) {
         final next = <String, Set<String>>{
           for (final MapEntry(:key, :value) in m.reactions.entries)
             key: {...value}..remove(me),
