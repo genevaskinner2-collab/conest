@@ -40,10 +40,12 @@ enum XmppChatEncryption { auto, off, on }
 
 /// One message in an XMPP chat (1:1 or group chat).
 class XmppChatMessage {
+  /// Keep identity and delivery state for history deduplication. Discard
+  /// content here so copies and older vault records follow the same rule.
   const XmppChatMessage({
     required this.id,
     required this.from,
-    required this.text,
+    required String text,
     required this.at,
     required this.outgoing,
     this.stanzaId,
@@ -51,12 +53,15 @@ class XmppChatMessage {
     this.editedAt,
     this.retracted = false,
     this.replyTo,
-    this.replySnippet,
-    this.reactions = const {},
-    this.fileUrl,
+    String? replySnippet,
+    Map<String, Set<String>> reactions = const {},
+    String? fileUrl,
     this.security = XmppSecurity.plain,
     this.securityNote,
-  });
+  }) : text = retracted ? '' : text,
+       replySnippet = retracted ? null : replySnippet,
+       reactions = retracted ? const {} : reactions,
+       fileUrl = retracted ? null : fileUrl;
 
   /// The id the sender gave (origin id), which corrections and receipts
   /// name.

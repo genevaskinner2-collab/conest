@@ -66,10 +66,9 @@ void main() {
   });
 
   test('restart keeps unread and archive state and rejects replay', () {
-    final chats = const XmppChats(archiveLast: 'cursor').addMessage(
-      jid,
-      original,
-    );
+    final chats = const XmppChats(
+      archiveLast: 'cursor',
+    ).addMessage(jid, original);
     final removed = chats.updateMessage(
       jid,
       (m) => m.id == original.id,
