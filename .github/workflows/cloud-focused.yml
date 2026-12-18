@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m63 at acbc1e02f2
+run-name: m58 at 39f4af8f6d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: acbc1e02f2a7a74af0aeecb848f75ddc919b67a7
+          ref: 39f4af8f6d161810e9660c632922f06407c1d1c4
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_timeline.dart test/matrix_timeline_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -45,18 +45,18 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart || {
-            dart format lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/matrix_timeline.dart test/matrix_timeline_test.dart || {
+            dart format lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git diff -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git restore -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_timeline_test.dart
 
