@@ -59,15 +59,17 @@ final class TelegramPiece {
         'disable_notification': true,
         'protect_content': true,
       });
-      if (result case {
-        'message_id': int id,
-        'chat': {'id': int chat},
-        'from': {'id': int bot, 'is_bot': true},
-        'text': String echoed,
-      } when id > 0 &&
-          chat == _piece.chatId &&
-          bot == _piece.botId &&
-          echoed == text) {
+      if (result
+          case {
+            'message_id': int id,
+            'chat': {'id': int chat},
+            'from': {'id': int bot, 'is_bot': true},
+            'text': String echoed,
+          }
+          when id > 0 &&
+              chat == _piece.chatId &&
+              bot == _piece.botId &&
+              echoed == text) {
         _journal.record((piece: _piece, messageId: id));
         return _active;
       }
