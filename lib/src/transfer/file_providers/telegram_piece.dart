@@ -1,0 +1,103 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import '../../telegram/telegram_bot_api.dart';
+
+typedef TelegramPieceId = ({int botId, int chatId, String binding});
+typedef TelegramPost = ({TelegramPieceId piece, int messageId});
+
+/// Trusted local state only. Persist confirmed sends per signed piece, never
+/// reconstruct ownership from inbound updates or a peer's message ID.
+abstract interface class TelegramPieceJournal {
+  TelegramPost? owned(TelegramPieceId piece);
+  void record(TelegramPost post);
+  void forget(TelegramPost post);
+  bool authenticatedCompletion(TelegramPieceId piece);
+}
+
+/// Disabled until the scheduler supplies a paced, account-pinned Bot API
+/// and checks live transfer authority. One attempt per sealed frame.
+/// Reconcile uncertain sends before constructing a new attempt.
+final class TelegramPiece {
+  TelegramPiece(this._api, this._journal, this._piece, this._allowed);
+
+  final TelegramBotApi _api;
+  final TelegramPieceJournal _journal;
+  final TelegramPieceId _piece;
+  final bool Function() _allowed;
+  bool _submitted = false;
+  bool _busy = false;
+  bool _cancelled = false;
+
+  void cancel() => _cancelled = true;
+
+  bool get _active =>
+      !_cancelled &&
+      _piece.botId > 0 &&
+      _piece.chatId != 0 &&
+      _piece.binding.isNotEmpty &&
+      _allowed();
+
+  /// The 4096-character text ceiling accommodates 3072 bytes including
+  /// carrier framing. A late successful send still needs an ownership record.
+  Future<bool> send(Uint8List frame) async {
+    if (_busy ||
+        _submitted ||
+        !_active ||
+        frame.isEmpty ||
+        frame.length > 3072 ||
+        _journal.owned(_piece) != null ||
+        _journal.authenticatedCompletion(_piece)) {
+      return false;
+    }
+    _submitted = _busy = true;
+    try {
+      final text = base64.encode(frame);
+      final result = await _api.call('sendMessage', {
+        'chat_id': _piece.chatId,
+        'text': text,
+        'disable_notification': true,
+        'protect_content': true,
+      });
+      if (result case {
+        'message_id': int id,
+        'chat': {'id': int chat},
+        'from': {'id': int bot, 'is_bot': true},
+        'text': String echoed,
+      } when id > 0 &&
+          chat == _piece.chatId &&
+          bot == _piece.botId &&
+          echoed == text) {
+        _journal.record((piece: _piece, messageId: id));
+        return _active;
+      }
+      return false;
+    } finally {
+      _busy = false;
+    }
+  }
+
+  /// Cleanup is a separate paced operation. Preserve the journal on errors
+  /// so a restart never guesses whether the server removed the message.
+  Future<bool> cleanup() async {
+    if (_busy || !_active || !_journal.authenticatedCompletion(_piece)) {
+      return false;
+    }
+    final post = _journal.owned(_piece);
+    if (post == null || post.piece != _piece || post.messageId <= 0) {
+      return false;
+    }
+    _busy = true;
+    try {
+      final deleted = await _api.call('deleteMessage', {
+        'chat_id': _piece.chatId,
+        'message_id': post.messageId,
+      });
+      if (deleted != true) return false;
+      if (_journal.owned(_piece) == post) _journal.forget(post);
+      return true;
+    } finally {
+      _busy = false;
+    }
+  }
+}
