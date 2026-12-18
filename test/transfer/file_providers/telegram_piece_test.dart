@@ -1,0 +1,172 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:conest/src/telegram/telegram_bot_api.dart';
+import 'package:conest/src/transfer/file_providers/telegram_piece.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _piece = (botId: 7, chatId: 31, binding: 'part-a');
+const _post = (piece: _piece, messageId: 42);
+
+class _Journal implements TelegramPieceJournal {
+  TelegramPost? sent;
+  TelegramPieceId? completed;
+
+  @override
+  TelegramPost? owned(TelegramPieceId piece) => sent;
+
+  @override
+  bool authenticatedCompletion(TelegramPieceId piece) => completed == piece;
+
+  @override
+  void record(TelegramPost post) {
+    expect(sent, isNull);
+    sent = post;
+  }
+
+  @override
+  void forget(TelegramPost post) {
+    expect(post, sent);
+    sent = null;
+  }
+}
+
+class _Bot extends Fake implements TelegramBotApi {
+  final calls = <String>[];
+  final reply = <String, Object>{
+    'message_id': 42,
+    'from': {'id': 7, 'is_bot': true},
+    'chat': {'id': 31},
+  };
+  final frame = Uint8List(3072);
+  bool deleted = true;
+  Completer<void>? gate;
+
+  @override
+  Future<Object?> call(
+    String method, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(seconds: 30),
+  ]) async {
+    calls.add(method);
+    if (method == 'sendMessage') {
+      final text = base64.encode(frame);
+      expect(text.length, 4096);
+      expect(parameters, {
+        'chat_id': 31,
+        'text': text,
+        'disable_notification': true,
+        'protect_content': true,
+      });
+      await gate?.future;
+      return {'text': text, ...reply};
+    }
+    expect(method, 'deleteMessage');
+    expect(parameters, {'chat_id': 31, 'message_id': 42});
+    await gate?.future;
+    return deleted;
+  }
+}
+
+void main() {
+  late _Bot bot;
+  late _Journal journal;
+  late bool allowed;
+  TelegramPiece start() => TelegramPiece(bot, journal, _piece, () => allowed);
+
+  setUp(() {
+    bot = _Bot();
+    journal = _Journal();
+    allowed = true;
+  });
+
+  test('bounds framed bytes and checks permission before sending', () async {
+    expect(await start().send(Uint8List(0)), isFalse);
+    expect(await start().send(Uint8List(3073)), isFalse);
+    allowed = false;
+    expect(await start().send(bot.frame), isFalse);
+    expect(bot.calls, isEmpty);
+  });
+
+  test('one protected post survives restart until completion', () async {
+    final attempt = start();
+    final pending = attempt.send(bot.frame);
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(await pending, isTrue);
+    expect(journal.sent, _post);
+    expect(await start().send(bot.frame), isFalse);
+    expect(await start().cleanup(), isFalse);
+    journal.completed = _piece;
+    expect(await start().cleanup(), isTrue);
+    expect(await start().cleanup(), isFalse);
+    expect(await start().send(bot.frame), isFalse);
+    expect(bot.calls, ['sendMessage', 'deleteMessage']);
+  });
+
+  for (final entry in <String, Object>{
+    'message_id': 0,
+    'from': {'id': 9, 'is_bot': true},
+    'chat': {'id': 32},
+    'text': 'different',
+  }.entries) {
+    test('mismatched ${entry.key} never grants cleanup', () async {
+      bot.reply[entry.key] = entry.value;
+      final attempt = start();
+      expect(await attempt.send(bot.frame), isFalse);
+      expect(await attempt.send(bot.frame), isFalse);
+      journal.completed = _piece;
+      expect(await start().cleanup(), isFalse);
+      expect(bot.calls, ['sendMessage']);
+    });
+  }
+
+  test('cancelled send retains ownership without reporting success', () async {
+    final attempt = start();
+    final gate = bot.gate = Completer<void>();
+    final pending = attempt.send(bot.frame);
+    attempt.cancel();
+    gate.complete();
+    expect(await pending, isFalse);
+    expect(journal.sent, _post);
+    journal.completed = _piece;
+    expect(await attempt.cleanup(), isFalse);
+    expect(bot.calls, ['sendMessage']);
+  });
+
+  test('another binding or revoked account cannot delete', () async {
+    journal.completed = _piece;
+    journal.sent = (piece: (botId: 7, chatId: 31, binding: 'b'), messageId: 42);
+    expect(await start().cleanup(), isFalse);
+    journal.sent = _post;
+    allowed = false;
+    expect(await start().cleanup(), isFalse);
+    expect(bot.calls, isEmpty);
+  });
+
+  test('failed deletion retains the record and allows a retry', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    bot.deleted = false;
+    final attempt = start();
+    expect(await attempt.cleanup(), isFalse);
+    expect(journal.sent, _post);
+    bot.deleted = true;
+    expect(await attempt.cleanup(), isTrue);
+    expect(journal.sent, isNull);
+  });
+
+  test('late deletion never clears a newer ownership record', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    final gate = bot.gate = Completer<void>();
+    final attempt = start();
+    final pending = attempt.cleanup();
+    expect(await attempt.cleanup(), isFalse);
+    journal.sent = (piece: _piece, messageId: 43);
+    gate.complete();
+    expect(await pending, isTrue);
+    expect(journal.sent?.messageId, 43);
+    expect(bot.calls, ['deleteMessage']);
+  });
+}
