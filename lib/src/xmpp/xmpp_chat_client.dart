@@ -1161,11 +1161,26 @@ class XmppChatClient {
       correction,
       mustEncrypt: original.security != XmppSecurity.plain,
     );
+    // A retraction can arrive during preparation or while send is pending.
+    // Match the original message even if a reopened chat reused its id.
+    bool stillEditable(XmppChatMessage m) =>
+        m.id == id &&
+        m.outgoing &&
+        !m.retracted &&
+        m.from == original.from &&
+        m.at == original.at &&
+        m.security == original.security;
+    final current = _chat(jid);
+    if (current.room != chat.room ||
+        current.encryption != chat.encryption ||
+        !current.messages.any(stillEditable)) {
+      throw StateError('Only your own messages can be corrected.');
+    }
     await session.send(correction);
     _update(
       (chats) => chats.updateMessage(
         jid,
-        (m) => m.id == id && m.outgoing,
+        stillEditable,
         (m) => m.copyWith(text: trimmed, editedAt: _now().toUtc()),
       ),
     );

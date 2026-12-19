@@ -105,6 +105,35 @@ void main() {
     expect(chats.chats, isEmpty);
   });
 
+  test('a policy change blocks a prepared plaintext correction', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    final chat = chats.chats[_peer]!;
+    chats = chats.withChat(chat.copyWith(encryption: XmppChatEncryption.on));
+    session.pending.complete();
+    await expectLater(sending, throwsStateError);
+    expect(session.sent, isEmpty);
+    expect(current().text, 'hello');
+  });
+
+  test('a reopened chat can reuse an id without inheriting an edit', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    await session.started.future;
+    chats = const XmppChats().addMessage(
+      _peer,
+      XmppChatMessage(
+        id: 'm',
+        from: session.jid,
+        text: 'different',
+        at: DateTime.utc(2026, 2),
+        outgoing: true,
+      ),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'different');
+    expect(current().editedAt, isNull);
+  });
+
   test('a live correction sends once and updates the original', () async {
     session.pending.complete();
     await client.correct(_peer, 'm', ' edited ');
