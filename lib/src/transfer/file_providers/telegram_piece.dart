@@ -38,14 +38,17 @@ final class TelegramPiece {
       _piece.binding.isNotEmpty &&
       _allowed();
 
-  /// The 4096-character text ceiling accommodates 3072 bytes including
-  /// carrier framing. A late successful send still needs an ownership record.
+  // TelegramCarrierChannel accepts (2800 + 16) * 4 ~/ 3 + 8 characters.
+  // Only complete base64 quartets fit, including the frame header.
+  static const _maxFrameBytes = 3762 ~/ 4 * 3;
+
+  /// A late successful send still needs an ownership record.
   Future<bool> send(Uint8List frame) async {
     if (_busy ||
         _submitted ||
         !_active ||
         frame.isEmpty ||
-        frame.length > 3072 ||
+        frame.length > _maxFrameBytes ||
         _journal.owned(_piece) != null ||
         _journal.authenticatedCompletion(_piece)) {
       return false;
