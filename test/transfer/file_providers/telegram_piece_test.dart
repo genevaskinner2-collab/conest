@@ -10,8 +10,16 @@ const _piece = (botId: 7, chatId: 31, binding: 'part-a');
 const _post = (piece: _piece, messageId: 42);
 
 class _Journal implements TelegramPieceJournal {
+  final pending = <TelegramPieceId>{};
   TelegramPost? sent;
   TelegramPieceId? completed;
+
+  @override
+  bool reserve(TelegramPieceId piece) {
+    expect(piece, _piece);
+    if (sent != null || completed == piece) return false;
+    return pending.add(piece);
+  }
 
   @override
   TelegramPost? owned(TelegramPieceId piece) => sent;
@@ -21,6 +29,7 @@ class _Journal implements TelegramPieceJournal {
 
   @override
   void record(TelegramPost post) {
+    expect(pending.remove(post.piece), isTrue);
     expect(sent, isNull);
     sent = post;
   }
@@ -102,6 +111,42 @@ void main() {
     expect(bot.calls, ['sendMessage']);
   });
 
+  test('revocation at reservation prevents dispatch', () async {
+    var checks = 0;
+    final attempt = TelegramPiece(bot, journal, _piece, () => ++checks == 1);
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(bot.calls, isEmpty);
+    expect(journal.sent, isNull);
+  });
+
+  test('two attempts share one reservation before acknowledgement', () async {
+    final gate = bot.gate = Completer<void>();
+    final first = start().send(bot.frame);
+    final second = start().send(bot.frame);
+    gate.complete();
+    expect(await first, isTrue);
+    expect(await second, isFalse);
+    expect(journal.pending, isEmpty);
+    expect(journal.sent, _post);
+    expect(bot.calls, ['sendMessage']);
+  });
+
+  test('lost acknowledgement blocks resend and grants no cleanup', () async {
+    final gate = bot.gate = Completer<void>();
+    final first = start().send(bot.frame);
+    gate.completeError(TimeoutException('no reply'));
+    await expectLater(first, throwsA(isA<TimeoutException>()));
+
+    final restored = _Journal()..pending.addAll(journal.pending);
+    journal = restored;
+    bot.gate = null;
+    expect(await start().send(bot.frame), isFalse);
+    journal.completed = _piece;
+    expect(await start().cleanup(), isFalse);
+    expect(journal.sent, isNull);
+    expect(bot.calls, ['sendMessage']);
+  });
+
   test('one protected post survives restart until completion', () async {
     final attempt = start();
     final pending = attempt.send(bot.frame);
@@ -128,6 +173,7 @@ void main() {
       final attempt = start();
       expect(await attempt.send(bot.frame), isFalse);
       expect(await attempt.send(bot.frame), isFalse);
+      expect(await start().send(bot.frame), isFalse);
       journal.completed = _piece;
       expect(await start().cleanup(), isFalse);
       expect(bot.calls, ['sendMessage']);

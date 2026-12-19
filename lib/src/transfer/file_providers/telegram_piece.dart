@@ -9,6 +9,11 @@ typedef TelegramPost = ({TelegramPieceId piece, int messageId});
 /// Trusted local state only. Persist confirmed sends per signed piece, never
 /// reconstruct ownership from inbound updates or a peer's message ID.
 abstract interface class TelegramPieceJournal {
+  /// Atomically reserve before dispatch. Refuse pending, confirmed or
+  /// completed pieces. Pending state must survive restart until reconciled
+  /// and never grants deletion rights. Only record a matching reply.
+  bool reserve(TelegramPieceId piece);
+
   TelegramPost? owned(TelegramPieceId piece);
   void record(TelegramPost post);
   void forget(TelegramPost post);
@@ -36,7 +41,8 @@ final class TelegramPiece {
       _piece.botId > 0 &&
       _piece.chatId != 0 &&
       _piece.binding.isNotEmpty &&
-      _allowed();
+      _allowed() &&
+      !_cancelled;
 
   // TelegramCarrierChannel accepts (2800 + 16) * 4 ~/ 3 + 8 characters.
   // Only complete base64 quartets fit, including the frame header.
@@ -56,6 +62,9 @@ final class TelegramPiece {
     _submitted = _busy = true;
     try {
       final text = base64.encode(frame);
+      // A timeout or invalid reply cannot prove that no post was created.
+      // Keep the reservation until the owner reconciles the outcome.
+      if (!_journal.reserve(_piece) || !_active) return false;
       final result = await _api.call('sendMessage', {
         'chat_id': _piece.chatId,
         'text': text,
