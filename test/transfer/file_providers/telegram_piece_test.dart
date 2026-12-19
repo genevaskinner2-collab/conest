@@ -39,7 +39,7 @@ class _Bot extends Fake implements TelegramBotApi {
     'from': {'id': 7, 'is_bot': true},
     'chat': {'id': 31},
   };
-  final frame = Uint8List(3072);
+  final frame = Uint8List(2820);
   bool deleted = true;
   Completer<void>? gate;
 
@@ -52,7 +52,7 @@ class _Bot extends Fake implements TelegramBotApi {
     calls.add(method);
     if (method == 'sendMessage') {
       final text = base64.encode(frame);
-      expect(text.length, 4096);
+      expect(text.length, 3760);
       expect(parameters, {
         'chat_id': 31,
         'text': text,
@@ -87,6 +87,19 @@ void main() {
     allowed = false;
     expect(await start().send(bot.frame), isFalse);
     expect(bot.calls, isEmpty);
+  });
+
+  test('rejects the first frame too large for existing receivers', () async {
+    const receiverLimit = (2800 + 16) * 4 ~/ 3 + 8;
+    final oversized = Uint8List(bot.frame.length + 1);
+    expect(base64.encode(oversized).length, greaterThan(receiverLimit));
+    final attempt = start();
+    expect(await attempt.send(oversized), isFalse);
+    expect(await attempt.send(Uint8List(3072)), isFalse);
+    expect(bot.calls, isEmpty);
+    expect(base64.encode(bot.frame).length, lessThanOrEqualTo(receiverLimit));
+    expect(await attempt.send(bot.frame), isTrue);
+    expect(bot.calls, ['sendMessage']);
   });
 
   test('one protected post survives restart until completion', () async {
