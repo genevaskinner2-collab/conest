@@ -92,6 +92,37 @@ void main() {
     );
   });
 
+  test('a clock rollback cannot reopen deleted history after restart', () {
+    final cutoff = start.add(const Duration(minutes: 5));
+    final old = message('old', minute: 3);
+    final chats = const NostrChats()
+        .start(['bob'])
+        .add(['bob'], old)
+        .withoutChat('bob', cutoff)
+        .start(['bob'])
+        .withoutChat('bob', start);
+    final restored = NostrChats.fromJson(chats.toJson());
+    expect(restored.chats, isEmpty);
+    expect(restored.add(['bob'], old), same(restored));
+    expect(restored.add(['bob'], message('edge', minute: 5)), same(restored));
+
+    final fresh = restored.add(['bob'], message('new', minute: 6));
+    expect(fresh.chats['bob']!.messages.single.id, 'new');
+    expect(fresh.chats['bob']!.kept, isFalse);
+    expect(fresh.totalUnread, 0);
+  });
+
+  test('a later deletion still advances the group cutoff', () {
+    final later = start.add(const Duration(minutes: 10));
+    final chats = const NostrChats()
+        .withoutChat('bob,carol', start)
+        .start(['carol', 'bob'])
+        .withoutChat('bob,carol', later);
+    final replay = message('old', minute: 8);
+    expect(chats.add(['bob', 'carol'], replay), same(chats));
+    expect(chats.add(['bob'], replay).chats.keys, ['bob']);
+  });
+
   test('relays from a pasted profile are kept with the chat', () {
     final chats = NostrChats.fromJson(
       const NostrChats()
