@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Matrix replies at e8db2630e1
+run-name: m58 Matrix replies at 9818436edc
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e8db2630e1fceeac89166020f20f692874eb7905
+          ref: 9818436edc65fd19d7e8bf5756d28f7dc70915cc
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
