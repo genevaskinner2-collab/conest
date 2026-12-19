@@ -14,7 +14,9 @@ typedef DiscordPieceId = ({
 /// Reserve atomically before posting. Uncertain sends require reconciliation
 /// across restarts. Never derive ownership from incoming chat messages.
 abstract interface class DiscordPieceJournal {
-  bool reserve(DiscordPieceId piece);
+  /// Refuse pending, confirmed or completed pieces by returning null.
+  /// The rollback may release only this attempt's unsent reservation.
+  void Function()? reserve(DiscordPieceId piece);
   void confirm(DiscordPieceId piece, String message);
   String? owned(DiscordPieceId piece);
   bool authenticatedCompletion(DiscordPieceId piece);
@@ -44,20 +46,31 @@ final class DiscordPiece {
       isDiscordId(_id.recipient) &&
       _id.bot != _id.recipient &&
       _id.binding.isNotEmpty &&
-      _allowed();
+      _allowed() &&
+      !_cancelled;
 
   String get _path => '/channels/${_id.channel}/messages';
 
   Future<bool> send(Uint8List frame) async {
-    if (_busy || !_active || frame.isEmpty || frame.length > 1500) return false;
-    final text = '<@${_id.recipient}> ${base64.encode(frame)}';
-    if (text.length > 2000 ||
-        _journal.authenticatedCompletion(_id) ||
-        !_journal.reserve(_id)) {
-      return false;
-    }
+    if (_busy || frame.isEmpty || frame.length > 1500) return false;
     _busy = true;
     try {
+      if (!_active) return false;
+      final text = '<@${_id.recipient}> ${base64.encode(frame)}';
+      if (text.length > 2000 || _journal.authenticatedCompletion(_id)) {
+        return false;
+      }
+      final rollback = _journal.reserve(_id);
+      if (rollback == null) return false;
+      var authorized = false;
+      try {
+        if (!_active) return false;
+        authorized = true;
+      } finally {
+        if (!authorized) rollback();
+      }
+
+      // Once dispatched, an error cannot prove that no post was created.
       final result = await _api.call(
         'POST',
         _path,
@@ -95,13 +108,12 @@ final class DiscordPiece {
   }
 
   Future<bool> cleanup() async {
-    if (_busy || !_active || !_journal.authenticatedCompletion(_id)) {
-      return false;
-    }
-    final message = _journal.owned(_id);
-    if (message == null || !isDiscordId(message)) return false;
+    if (_busy) return false;
     _busy = true;
     try {
+      if (!_active || !_journal.authenticatedCompletion(_id)) return false;
+      final message = _journal.owned(_id);
+      if (message == null || !isDiscordId(message) || !_active) return false;
       // DiscordApi throws for non-2xx responses. Preserve ownership on error.
       await _api.call('DELETE', '$_path/$message');
       _journal.removed(_id, message);

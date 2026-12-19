@@ -15,14 +15,17 @@ const _id = (
 const _message = '444444444444444444';
 
 class _Journal implements DiscordPieceJournal {
-  final entries = <DiscordPieceId, String?>{};
+  final entries = <DiscordPieceId, Object>{};
   final complete = <DiscordPieceId>{};
+  void Function()? onLookup;
 
   @override
-  bool reserve(DiscordPieceId piece) {
-    if (entries.containsKey(piece)) return false;
-    entries[piece] = null;
-    return true;
+  void Function()? reserve(DiscordPieceId piece) {
+    if (entries.containsKey(piece) || complete.contains(piece)) return null;
+    final token = entries[piece] = Object();
+    return () {
+      if (identical(entries[piece], token)) entries.remove(piece);
+    };
   }
 
   @override
@@ -32,7 +35,11 @@ class _Journal implements DiscordPieceJournal {
   }
 
   @override
-  String? owned(DiscordPieceId piece) => entries[piece];
+  String? owned(DiscordPieceId piece) {
+    onLookup?.call();
+    final value = entries[piece];
+    return value is String ? value : null;
+  }
 
   @override
   bool authenticatedCompletion(DiscordPieceId piece) =>
@@ -110,6 +117,55 @@ void main() {
     expect(journal.entries, isEmpty);
     expect(api.calls, isEmpty);
     expect(await start().send(api.frame), isTrue);
+  });
+
+  test('cancellation at authorization releases the unsent piece', () async {
+    late final DiscordPiece task;
+    task = DiscordPiece(api, journal, _id, () {
+      if (journal.entries.isNotEmpty) task.cancel();
+      return true;
+    });
+    expect(await task.send(api.frame), isFalse);
+    expect(api.calls, isEmpty);
+    expect(journal.entries, isEmpty);
+    expect(await start().send(api.frame), isTrue);
+    expect(api.calls, ['POST']);
+  });
+
+  test('a failed check cannot release a replacement reservation', () async {
+    final task = DiscordPiece(api, journal, _id, () {
+      if (journal.entries.isEmpty) return true;
+      journal.entries[_id] = Object();
+      throw StateError('session replaced');
+    });
+    await expectLater(task.send(api.frame), throwsStateError);
+    expect(await start().send(api.frame), isFalse);
+    expect(api.calls, isEmpty);
+  });
+
+  test('revocation during lookup preserves the post for retry', () async {
+    expect(await start().send(api.frame), isTrue);
+    journal.complete.add(_id);
+    journal.onLookup = () => allowed = false;
+    expect(await start().cleanup(), isFalse);
+    expect(api.calls, ['POST']);
+    journal.onLookup = null;
+    expect(journal.owned(_id), _message);
+    allowed = true;
+    expect(await start().cleanup(), isTrue);
+    expect(api.calls, ['POST', 'DELETE']);
+  });
+
+  test('lost reply keeps the reservation without ownership', () async {
+    final gate = api.gate = Completer<void>();
+    final pending = start().send(api.frame);
+    gate.completeError(TimeoutException('no reply'));
+    await expectLater(pending, throwsA(isA<TimeoutException>()));
+    api.gate = null;
+    expect(await start().send(api.frame), isFalse);
+    journal.complete.add(_id);
+    expect(await start().cleanup(), isFalse);
+    expect(api.calls, ['POST']);
   });
 
   test('one reservation survives concurrent attempts and restart', () async {
