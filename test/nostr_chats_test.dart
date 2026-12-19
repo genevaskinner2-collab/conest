@@ -112,6 +112,19 @@ void main() {
     expect(fresh.totalUnread, 0);
   });
 
+  test('restore keeps unrelated chats and skips invalid entries', () {
+    final chats = const NostrChats()
+        .start(['carol'])
+        .add(['carol'], message('kept'))
+        .withoutChat('bob', start);
+    final saved = chats.toJson();
+    saved['chats'] = [null, ...saved['chats'] as List];
+    final restored = NostrChats.fromJson(saved);
+    expect(restored.chats.keys, ['carol']);
+    expect(restored.totalUnread, 1);
+    expect(restored.add(['bob'], message('old')), same(restored));
+  });
+
   test('a later deletion still advances the group cutoff', () {
     final later = start.add(const Duration(minutes: 10));
     final chats = const NostrChats()

@@ -246,7 +246,11 @@ class NostrChats {
 
   /// Deletes chat [key]; what was written before [now] stays out.
   NostrChats withoutChat(String key, DateTime now) {
-    final next = {...deleted, key: now};
+    // A second deletion after a clock rollback must not let old relay
+    // copies through the earlier deletion filter.
+    final previous = deleted[key];
+    final cutoff = previous != null && previous.isAfter(now) ? previous : now;
+    final next = {...deleted, key: cutoff};
     if (next.length > maxDeleted) {
       final oldest = next.entries.reduce(
         (a, b) => a.value.isBefore(b.value) ? a : b,
@@ -287,6 +291,9 @@ class NostrChats {
     final names = json['names'];
     final deleted = json['deleted'];
     final hints = json['hints'];
+    final restored = (json['chats'] as List? ?? const [])
+        .map(NostrChat.fromJson)
+        .whereType<NostrChat>();
     return NostrChats(
       hints: {
         if (hints is Map<String, dynamic>)
@@ -303,10 +310,7 @@ class NostrChats {
             if (DateTime.tryParse(value is String ? value : '') case final at?)
               key: at.toUtc(),
       },
-      chats: {
-        for (final chat in json['chats'] as List? ?? const [])
-          if (NostrChat.fromJson(chat) case final parsed?) parsed.key: parsed,
-      },
+      chats: {for (final chat in restored) chat.key: chat},
       names: {
         if (names is Map<String, dynamic>)
           for (final MapEntry(:key, :value) in names.entries)
