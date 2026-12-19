@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Nostr deletion at 7130fc4c55
+run-name: m58 Nostr deletion at 10715f94f5
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7130fc4c55b6221d1336e2797df7e17674b7a364
+          ref: 10715f94f51bc63693917406e66231e09614d4ce
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
