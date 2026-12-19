@@ -234,8 +234,6 @@ class MatrixTimeline {
       return item;
     }
     _fill(item, content, sticker: type == 'm.sticker');
-    final reply = content['m.relates_to']?['m.in_reply_to']?['event_id'];
-    if (reply is String) item.replyToEventId = reply;
     return item;
   }
 
@@ -247,7 +245,11 @@ class MatrixTimeline {
     final body = content['body'];
     // Only a reply carries the quoted fallback; a message that merely
     // starts with a quote keeps it.
-    final isReply = content['m.relates_to']?['m.in_reply_to'] != null;
+    final relation = content['m.relates_to'];
+    final reply = relation is Map ? relation['m.in_reply_to'] : null;
+    final target = reply is Map ? reply['event_id'] : null;
+    final isReply = target is String && target.isNotEmpty;
+    if (isReply) item.replyToEventId = target;
     item.body = body is! String
         ? ''
         : isReply
