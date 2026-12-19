@@ -264,4 +264,52 @@ void main() {
       'Az was removed',
     ]);
   });
+
+  group('reaction redactions across history pages', () {
+    final original = message('m', 'hello');
+    final annotation = reaction('r', 'm', 'yes');
+    final removal = redaction('d', 'r');
+
+    void expectRemoved(MatrixTimeline timeline) {
+      expect(timeline.items.single.body, 'hello');
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+    }
+
+    test('newest-first history does not restore a removed reaction', () {
+      final timeline = MatrixTimeline()
+        ..prependPage([removal, annotation, original])
+        ..appendAll([annotation]);
+      expectRemoved(timeline);
+    });
+
+    test('removal while the reaction awaits its message wins', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([annotation, removal])
+        ..prependPage([original]);
+      expectRemoved(timeline);
+    });
+
+    test('content redacts works when the message is already visible', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([
+          original,
+          {
+            'type': 'm.room.redaction',
+            'event_id': 'd',
+            'content': {'redacts': 'r'},
+          },
+        ])
+        ..prependPage([annotation]);
+      expectRemoved(timeline);
+    });
+
+    test('removing an older reaction preserves a new one by its sender', () {
+      final timeline = MatrixTimeline()
+        ..prependPage([reaction('new', 'm', 'yes'), removal])
+        ..prependPage([annotation, original]);
+      expect(timeline['m']!.reactions['yes'], {'@b:x'});
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'new');
+    });
+  });
 }
