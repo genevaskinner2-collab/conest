@@ -70,6 +70,9 @@ final class DiscordPiece {
           'flags': 4096,
         },
       );
+      // Webhook posts can look like bot messages. Never record one as
+      // owned, even when its author, destination and content all match.
+      if (result is Map && result['webhook_id'] != null) return false;
       if (result
           case {
             'id': String message,

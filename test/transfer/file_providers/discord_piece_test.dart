@@ -140,6 +140,16 @@ void main() {
     });
   }
 
+  test('a webhook reply cannot establish ownership after restart', () async {
+    api.reply['webhook_id'] = _id.bot;
+    expect(await start().send(api.frame), isFalse);
+    expect(journal.owned(_id), isNull);
+    expect(await start().send(api.frame), isFalse);
+    journal.complete.add(_id);
+    expect(await start().cleanup(), isFalse);
+    expect(api.calls, ['POST']);
+  });
+
   test('late reply records ownership after cancellation', () async {
     final task = start();
     final gate = api.gate = Completer<void>();
