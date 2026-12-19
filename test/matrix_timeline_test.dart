@@ -29,7 +29,7 @@ Map<String, dynamic> edit(
   'content': {
     'msgtype': 'm.text',
     'body': '* $body',
-    'm.new_content': {'msgtype': 'm.text', 'body': body},
+    'm.new_content': <String, dynamic>{'msgtype': 'm.text', 'body': body},
     'm.relates_to': {'rel_type': 'm.replace', 'event_id': target},
   },
 };
@@ -91,8 +91,18 @@ void main() {
       ('non-map relation', 'bad'),
       ('non-map reply', {'m.in_reply_to': true}),
       ('missing id', {'m.in_reply_to': <String, dynamic>{}}),
-      ('numeric id', {'m.in_reply_to': {'event_id': 1}}),
-      ('empty id', {'m.in_reply_to': {'event_id': ''}}),
+      (
+        'numeric id',
+        {
+          'm.in_reply_to': {'event_id': 1},
+        },
+      ),
+      (
+        'empty id',
+        {
+          'm.in_reply_to': {'event_id': ''},
+        },
+      ),
     ]) {
       test('$label keeps quoted text and allows later events', () {
         final timeline = MatrixTimeline()
