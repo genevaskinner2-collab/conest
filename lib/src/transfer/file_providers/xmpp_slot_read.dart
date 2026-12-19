@@ -8,7 +8,11 @@ import 'package:crypto/crypto.dart';
 /// the exact slot URL, length and digest to an authenticated offer and
 /// cancel on expiry or revocation. Never accept a chat link as authority.
 final class XmppSlotRead {
-  XmppSlotRead(this._newClient);
+  XmppSlotRead(this._newClient, {required this.allows});
+
+  /// Check current account policy and the authenticated offer together.
+  /// Match the full URL including its query. HTTPS alone is insufficient.
+  final bool Function(Uri slot, int length, String digest) allows;
 
   /// A fresh, dedicated client without cookies or upload credentials.
   final HttpClient Function() _newClient;
@@ -49,15 +53,20 @@ final class XmppSlotRead {
       return null;
     }
 
+    bool authorized() =>
+        !_cancelled && allows(slot, length, digest) && !_cancelled;
+
     const timeout = Duration(seconds: 20);
     try {
+      if (!authorized()) return null;
       final client = _client = _newClient();
+      if (_cancelled) return null;
       client.autoUncompress = false;
       final request = await client.getUrl(slot).timeout(timeout);
-      if (_cancelled) return null;
+      if (!authorized()) return null;
       request.followRedirects = false;
       final response = await request.close().timeout(timeout);
-      if (_cancelled || response.statusCode != HttpStatus.ok) return null;
+      if (!authorized() || response.statusCode != HttpStatus.ok) return null;
       final size = response.contentLength;
       if (size != -1 && size != length) return null;
 
@@ -73,7 +82,7 @@ final class XmppSlotRead {
       final hash = length <= 64 * 1024
           ? _hash(bytes)
           : await _backgroundHash(bytes);
-      return !_cancelled && hash == digest ? bytes : null;
+      return hash == digest && authorized() ? bytes : null;
     } on Exception {
       return null;
     } finally {

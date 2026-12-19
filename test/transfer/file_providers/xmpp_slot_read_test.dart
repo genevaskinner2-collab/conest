@@ -32,9 +32,11 @@ class _Request extends Fake implements HttpClientRequest {
   final response = _Response();
   @override
   bool followRedirects = true;
+  bool sent = false;
 
   @override
   Future<HttpClientResponse> close() async {
+    sent = true;
     expect(followRedirects, isFalse);
     return response;
   }
@@ -69,10 +71,16 @@ void main() {
   late XmppSlotRead reader;
   final digest = sha256.convert([1, 2, 3]).toString();
 
+  late bool granted;
+
+  bool allows(Uri slot, int length, String hash) =>
+      granted && slot == _slot && length == 3 && hash == digest;
+
   setUp(() {
+    granted = true;
     client = _Client();
     response = client.request.response;
-    reader = XmppSlotRead(() => client);
+    reader = XmppSlotRead(() => client, allows: allows);
   });
 
   Future<List<int>?> read() =>
@@ -80,7 +88,10 @@ void main() {
 
   test('rejects invalid slots and limits before allocating a client', () async {
     Future<List<int>?> invalid(Uri uri, int length, int limit) {
-      final attempt = XmppSlotRead(() => fail('unexpected connection'));
+      final attempt = XmppSlotRead(
+        () => fail('unexpected connection'),
+        allows: (_, _, _) => fail('unexpected authorization'),
+      );
       return attempt.fetch(
         uri,
         length: length,
@@ -95,6 +106,49 @@ void main() {
     expect(await invalid(_slot, 3, 2), isNull);
     expect(await invalid(_slot, 0, 3), isNull);
     expect(await invalid(_slot, 4194305, 5000000), isNull);
+  });
+
+  test('a different origin, ticket, size or digest cannot connect', () async {
+    Future<void> denied(Uri url, int size, String hash) async {
+      final attempt = XmppSlotRead(
+        () => fail('unexpected connection'),
+        allows: allows,
+      );
+      final result = await attempt.fetch(
+        url,
+        length: size,
+        advertisedLimit: 4,
+        digest: hash,
+      );
+      expect(result, isNull);
+    }
+
+    await denied(_slot.replace(host: 'other.example.org'), 3, digest);
+    await denied(_slot.replace(query: 'ticket=other'), 3, digest);
+    await denied(_slot, 4, digest);
+    await denied(_slot, 3, 'a' * 64);
+  });
+
+  test('revocation while opening stops dispatch', () async {
+    final pending = read();
+    granted = false;
+    expect(await pending, isNull);
+    expect(client.opens, 1);
+    expect(client.request.sent, isFalse);
+    expect(client.closed, isTrue);
+  });
+
+  test('revocation at end of body also denies a fresh reader', () async {
+    response.body = (() async* {
+      yield [1, 2, 3];
+      granted = false;
+    })();
+    expect(await read(), isNull);
+    expect(client.closed, isTrue);
+    client = _Client();
+    reader = XmppSlotRead(() => client, allows: allows);
+    expect(await read(), isNull);
+    expect(client.opens, 0);
   });
 
   test('reads the exact GET URL once and verifies chunked bytes', () async {
@@ -148,18 +202,24 @@ void main() {
     expect(await read(), isNull);
     expect(client.closed, isTrue);
     client = _Client();
-    reader = XmppSlotRead(() => client);
+    reader = XmppSlotRead(() => client, allows: allows);
     expect(await read(), [1, 2, 3]);
   });
 
   test('large objects verify off the calling isolate', () async {
     final bytes = List.filled(65537, 7);
     response.body = Stream.value(bytes);
+    final expected = sha256.convert(bytes).toString();
+    reader = XmppSlotRead(
+      () => client,
+      allows: (url, size, hash) =>
+          url == _slot && size == bytes.length && hash == expected,
+    );
     final result = await reader.fetch(
       _slot,
       length: bytes.length,
       advertisedLimit: bytes.length,
-      digest: sha256.convert(bytes).toString(),
+      digest: expected,
     );
     expect(result, bytes);
     expect(client.closed, isTrue);
