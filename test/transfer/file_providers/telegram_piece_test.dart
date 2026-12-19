@@ -10,15 +10,20 @@ const _piece = (botId: 7, chatId: 31, binding: 'part-a');
 const _post = (piece: _piece, messageId: 42);
 
 class _Journal implements TelegramPieceJournal {
-  final pending = <TelegramPieceId>{};
+  final pending = <TelegramPieceId, Object>{};
   TelegramPost? sent;
   TelegramPieceId? completed;
 
   @override
-  bool reserve(TelegramPieceId piece) {
+  void Function()? reserve(TelegramPieceId piece) {
     expect(piece, _piece);
-    if (sent != null || completed == piece) return false;
-    return pending.add(piece);
+    if (sent != null || completed == piece || pending.containsKey(piece)) {
+      return null;
+    }
+    final token = pending[piece] = Object();
+    return () {
+      if (identical(pending[piece], token)) pending.remove(piece);
+    };
   }
 
   @override
@@ -29,7 +34,7 @@ class _Journal implements TelegramPieceJournal {
 
   @override
   void record(TelegramPost post) {
-    expect(pending.remove(post.piece), isTrue);
+    expect(pending.remove(post.piece), isNotNull);
     expect(sent, isNull);
     sent = post;
   }
@@ -117,6 +122,31 @@ void main() {
     expect(await attempt.send(bot.frame), isFalse);
     expect(bot.calls, isEmpty);
     expect(journal.sent, isNull);
+    expect(journal.pending, isEmpty);
+    expect(await start().send(bot.frame), isTrue);
+    expect(bot.calls, ['sendMessage']);
+  });
+
+  test('a thrown permission check releases only an unsent piece', () async {
+    final attempt = TelegramPiece(bot, journal, _piece, () {
+      if (journal.pending.isNotEmpty) throw StateError('account closed');
+      return true;
+    });
+    await expectLater(attempt.send(bot.frame), throwsStateError);
+    expect(bot.calls, isEmpty);
+    expect(journal.pending, isEmpty);
+    expect(await start().send(bot.frame), isTrue);
+  });
+
+  test('rollback cannot release a replacement reservation', () async {
+    final attempt = TelegramPiece(bot, journal, _piece, () {
+      if (journal.pending.isEmpty) return true;
+      journal.pending[_piece] = Object();
+      return false;
+    });
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(await start().send(bot.frame), isFalse);
+    expect(bot.calls, isEmpty);
   });
 
   test('two attempts share one reservation before acknowledgement', () async {

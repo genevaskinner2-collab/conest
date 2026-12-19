@@ -12,7 +12,9 @@ abstract interface class TelegramPieceJournal {
   /// Atomically reserve before dispatch. Refuse pending, confirmed or
   /// completed pieces. Pending state must survive restart until reconciled
   /// and never grants deletion rights. Only record a matching reply.
-  bool reserve(TelegramPieceId piece);
+  /// Return null on refusal. Otherwise return a rollback that releases
+  /// only this reservation, never a later attempt for the same piece.
+  void Function()? reserve(TelegramPieceId piece);
 
   TelegramPost? owned(TelegramPieceId piece);
   void record(TelegramPost post);
@@ -62,9 +64,17 @@ final class TelegramPiece {
     _submitted = _busy = true;
     try {
       final text = base64.encode(frame);
-      // A timeout or invalid reply cannot prove that no post was created.
-      // Keep the reservation until the owner reconciles the outcome.
-      if (!_journal.reserve(_piece) || !_active) return false;
+      final rollback = _journal.reserve(_piece);
+      if (rollback == null) return false;
+      var authorized = false;
+      try {
+        if (!_active) return false;
+        authorized = true;
+      } finally {
+        if (!authorized) rollback();
+      }
+
+      // Once dispatched, keep ambiguous outcomes pending for reconciliation.
       final result = await _api.call('sendMessage', {
         'chat_id': _piece.chatId,
         'text': text,
