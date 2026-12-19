@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 Telegram reservations at 90062520a5
+run-name: M53 Telegram rollback at a486d399ba
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 90062520a5541f2f80b93490ed170746f92a9d88
+          ref: a486d399ba31eb6c1d25b2ef1eab1f4b5432e1f5
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
