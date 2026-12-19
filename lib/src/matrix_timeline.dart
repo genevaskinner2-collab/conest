@@ -103,7 +103,15 @@ class MatrixTimeline {
   void _add(Map<String, dynamic> event, {required bool older}) {
     final eventId = event['event_id'];
     final type = event['type'];
-    if (eventId is! String || type is! String || !_seen.add(eventId)) return;
+    if (eventId is! String || type is! String) return;
+    // Reject unrepresentable dates before deduplication or parking edits.
+    // Redactions and reactions do not use the clock.
+    if (type != 'm.room.redaction' && type != 'm.reaction') {
+      const limit = 8640000000000000; // DateTime spans 100 million days.
+      final ts = event['origin_server_ts'];
+      if (ts is! int || ts < -limit || ts > limit) return;
+    }
+    if (!_seen.add(eventId)) return;
     final content = event['content'];
     final relation = content is Map<String, dynamic>
         ? content['m.relates_to']
