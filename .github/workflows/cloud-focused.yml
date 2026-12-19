@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m53 Telegram receive at 677a8284ab
+run-name: m58 Matrix reactions at 0d75ae3c6e
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 677a8284abe4cc1946faf34ebf174f4259fe908d
+          ref: 0d75ae3c6ea00cc78bb3ef153b8ac21145c28e33
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/telegram/telegram_bot_api.dart lib/src/limits/network_limiter.dart lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_timeline.dart test/matrix_timeline_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -35,7 +35,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            crypto: 3.0.7
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -49,17 +48,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart || {
-            dart format lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/matrix_timeline.dart test/matrix_timeline_test.dart || {
+            dart format lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart
+            git diff -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart
+            git restore -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/telegram_receive.dart test/transfer/file_providers/telegram_receive_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/telegram_receive_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_timeline_test.dart
