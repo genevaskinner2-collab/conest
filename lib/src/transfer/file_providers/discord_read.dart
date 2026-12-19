@@ -35,6 +35,8 @@ final class DiscordPieceRead {
     api?.close();
   }
 
+  bool _authorized(DiscordPieceRef ref) => _allows(ref) && !_stop.isCompleted;
+
   Future<Uint8List?> fetch(DiscordPieceRef ref) async {
     if (_started || _stop.isCompleted) return null;
     _started = true;
@@ -51,11 +53,13 @@ final class DiscordPieceRead {
     }
     final prefix = '<@${ref.recipient}> ';
     final size = prefix.length + ((ref.length + 2) ~/ 3) * 4;
-    if (size > 2000 || !_allows(ref) || _stop.isCompleted) return null;
+    if (size > 2000 || !_authorized(ref)) return null;
 
     try {
       final api = _api = _open();
-      if (_stop.isCompleted) return null;
+      // Opening the client can invalidate the account binding. Cancellation
+      // can also happen inside the owner's permission check.
+      if (_stop.isCompleted || !_authorized(ref)) return null;
       final result = await Future.any<Object?>([
         api.call('GET', '/channels/${ref.channel}/messages/${ref.message}'),
         _stop.future.then((_) => null),
@@ -81,8 +85,7 @@ final class DiscordPieceRead {
         if (bytes.length == ref.length &&
             base64.encode(bytes) == encoded &&
             sha256.convert(bytes).toString() == ref.digest &&
-            _allows(ref) &&
-            !_stop.isCompleted) {
+            _authorized(ref)) {
           return bytes;
         }
       }

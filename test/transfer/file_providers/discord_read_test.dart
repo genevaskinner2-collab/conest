@@ -77,6 +77,44 @@ void main() {
     expect(await denied.fetch(_ref(1)), isNull);
   });
 
+  test('revocation during open prevents GET and denied restart', () async {
+    final api = _Api();
+    api.response.complete(_post(1));
+    var live = true;
+    final ref = _ref(1);
+    final read = DiscordPieceRead(() {
+      live = false;
+      return api;
+    }, (candidate) => live && candidate == ref);
+
+    expect(await read.fetch(ref), isNull);
+    expect(api.calls, 0);
+    expect(api.closes, 1);
+    final retry = DiscordPieceRead(() => fail('reopened'), (_) => live);
+    expect(await retry.fetch(ref), isNull);
+  });
+
+  test('cancellation inside the dispatch check prevents GET', () async {
+    final api = _Api();
+    api.response.complete(_post(1));
+    var opened = false;
+    late final DiscordPieceRead read;
+    read = DiscordPieceRead(
+      () {
+        opened = true;
+        return api;
+      },
+      (_) {
+        if (opened) read.cancel();
+        return true;
+      },
+    );
+
+    expect(await read.fetch(_ref(1)), isNull);
+    expect(api.calls, 0);
+    expect(api.closes, 1);
+  });
+
   test('rejects substitutions and webhook messages', () async {
     for (final change in [
       {'id': _channel},
