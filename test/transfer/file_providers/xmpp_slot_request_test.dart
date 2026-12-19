@@ -1,5 +1,8 @@
+import 'dart:typed_data';
+
 import 'package:conest/src/transfer/file_providers/xmpp_slot_request.dart';
 import 'package:conest/src/xmpp/xmpp_xml.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _service = 'upload.example.org';
@@ -10,6 +13,7 @@ XmppElement _header(String name, String value) =>
     XmppElement('header', xmlns: _ns, attributes: {'name': name}, text: value);
 
 void main() {
+  final piece = Uint8List.fromList([1, 2, 3]);
   late XmppElement reply;
   late XmppElement target;
   late XmppElement source;
@@ -33,7 +37,13 @@ void main() {
     return reply;
   }
 
-  Future<void> put(Uri url, Map<String, String> headers) async {
+  Future<void> put(
+    Uri url,
+    Map<String, String> headers,
+    Uint8List bytes,
+  ) async {
+    expect(bytes, [1, 2, 3]);
+    expect(() => bytes[0] = 9, throwsUnsupportedError);
     puts++;
     expect(url.toString(), '$_origin/write');
     expect(headers, {'authorization': 'fixture'});
@@ -43,6 +53,7 @@ void main() {
   XmppSlotRequest start() => XmppSlotRequest(
     service: _service,
     advertisedLimit: 3,
+    digest: sha256.convert(piece).toString(),
     request: request,
     allowed: () => allowed,
     allowsOrigin: (origin) => origin == _origin,
@@ -73,18 +84,51 @@ void main() {
   });
 
   test('only publishes GET after a single PUT', () async {
-    final pending = attempt.upload(3, put);
-    expect(await attempt.upload(3, put), isNull);
+    final pending = attempt.upload(piece, put);
+    expect(await attempt.upload(piece, put), isNull);
     expect(await pending, Uri.parse('$_origin/read'));
     expect(requests, 1);
     expect(puts, 1);
   });
 
+  test('same-size substitution fails before negotiation', () async {
+    final changed = Uint8List.fromList([1, 2, 4]);
+    expect(await attempt.upload(changed, put), isNull);
+    expect(requests, 0);
+    expect(puts, 0);
+    expect(await attempt.upload(piece, put), isNull);
+  });
+
+  test('mutation while awaiting the slot cannot change the PUT', () async {
+    final input = Uint8List.fromList(piece);
+    final pending = attempt.upload(input, put);
+    input.fillRange(0, input.length, 0);
+    expect(await pending, Uri.parse('$_origin/read'));
+    expect(puts, 1);
+  });
+
+  test('cancellation during background hashing prevents negotiation', () async {
+    final input = Uint8List(65537);
+    final large = XmppSlotRequest(
+      service: _service,
+      advertisedLimit: input.length,
+      digest: sha256.convert(input).toString(),
+      request: request,
+      allowed: () => true,
+      allowsOrigin: (_) => true,
+    );
+    final pending = large.upload(input, put);
+    large.cancel();
+    expect(await pending, isNull);
+    expect(requests, 0);
+    expect(puts, 0);
+  });
+
   test('limits and authorization apply before requesting a slot', () async {
-    expect(await start().upload(0, put), isNull);
-    expect(await start().upload(4, put), isNull);
+    expect(await start().upload(Uint8List(0), put), isNull);
+    expect(await start().upload(Uint8List(4), put), isNull);
     allowed = false;
-    expect(await attempt.upload(3, put), isNull);
+    expect(await attempt.upload(piece, put), isNull);
     expect(requests, 0);
     expect(puts, 0);
   });
@@ -92,14 +136,14 @@ void main() {
   for (final key in ['from', 'type', 'id']) {
     test('rejects mismatched $key', () async {
       reply.attributes[key] = 'other';
-      expect(await attempt.upload(3, put), isNull);
+      expect(await attempt.upload(piece, put), isNull);
       expect(puts, 0);
     });
   }
 
   test('rejects ambiguous slots', () async {
     reply.children.add(reply.children.single);
-    expect(await attempt.upload(3, put), isNull);
+    expect(await attempt.upload(piece, put), isNull);
     expect(puts, 0);
   });
 
@@ -113,7 +157,7 @@ void main() {
         '$_origin/x#fragment',
       ]) {
         element.attributes['url'] = url;
-        expect(await start().upload(3, put), isNull);
+        expect(await start().upload(piece, put), isNull);
       }
       element.attributes['url'] = original;
     }
@@ -128,22 +172,22 @@ void main() {
       _header('Expires', 'a\nb'),
     ]) {
       target.children.add(header);
-      expect(await start().upload(3, put), isNull);
+      expect(await start().upload(piece, put), isNull);
       target.children.removeLast();
     }
     expect(puts, 0);
   });
 
   test('cancellation while waiting prevents PUT', () async {
-    final pending = attempt.upload(3, put);
+    final pending = attempt.upload(piece, put);
     attempt.cancel();
     expect(await pending, isNull);
     expect(puts, 0);
   });
 
   test('revocation during PUT suppresses the GET URL', () async {
-    final result = await attempt.upload(3, (url, headers) async {
-      await put(url, headers);
+    final result = await attempt.upload(piece, (url, headers, bytes) async {
+      await put(url, headers, bytes);
       allowed = false;
     });
     expect(result, isNull);
@@ -151,13 +195,13 @@ void main() {
   });
 
   test('interrupted PUT requires fresh negotiation', () async {
-    final result = await attempt.upload(3, (url, headers) async {
+    final result = await attempt.upload(piece, (url, headers, bytes) async {
       throw Exception('interrupted');
     });
     expect(result, isNull);
-    expect(await attempt.upload(3, put), isNull);
+    expect(await attempt.upload(piece, put), isNull);
     source.attributes['url'] = '$_origin/new';
-    expect(await start().upload(3, put), Uri.parse('$_origin/new'));
+    expect(await start().upload(piece, put), Uri.parse('$_origin/new'));
     expect(requests, 2);
     expect(puts, 1);
   });
