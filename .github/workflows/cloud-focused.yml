@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 corrections at 0994e6008c
+run-name: m58 receipts at 7c0e3488df
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0994e6008ceb25e80b36746d9f4cdad8a06e8283
+          ref: 7c0e3488df3f063da1282c15973390d00f25de1a
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_correction_lifetime_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_receipt_state_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart || {
-            dart format lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart test/xmpp_receipt_state_test.dart || {
+            dart format lib/src/xmpp/xmpp_chat_client.dart test/xmpp_receipt_state_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
+            git diff -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_receipt_state_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
+            git restore -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_receipt_state_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_receipt_state_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_correction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_receipt_state_test.dart
