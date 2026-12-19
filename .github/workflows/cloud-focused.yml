@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 corrections at 81591d0f5c
+run-name: m58 corrections at 0994e6008c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 81591d0f5c2973848435a61d77a7260e29b38ae2
+          ref: 0994e6008ceb25e80b36746d9f4cdad8a06e8283
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
