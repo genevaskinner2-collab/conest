@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Nostr deletion at 10715f94f5
+run-name: m58 Matrix replies at 6c2436907a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 10715f94f51bc63693917406e66231e09614d4ce
+          ref: 6c2436907ad36e6ffc89a55b424a94491e78ab31
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/nostr_chats.dart test/nostr_chats_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_timeline.dart test/matrix_timeline_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -48,17 +48,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/nostr_chats.dart test/nostr_chats_test.dart || {
-            dart format lib/src/nostr_chats.dart test/nostr_chats_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/matrix_timeline.dart test/matrix_timeline_test.dart || {
+            dart format lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
+            git diff -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
+            git restore -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/nostr_chats.dart test/nostr_chats_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/nostr_chats_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_timeline_test.dart
