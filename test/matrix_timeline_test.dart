@@ -94,6 +94,42 @@ void main() {
     expect(timeline.items.single.body, 'second edit');
   });
 
+  const limit = 8640000000000000;
+
+  test('sync skips invalid dates without consuming the event id', () {
+    final timeline = MatrixTimeline()
+      ..appendAll([
+        message('bad', 'invalid', ts: limit + 1),
+        message('next', 'valid', ts: limit),
+        message('bad', 'recovered'),
+      ]);
+    expect(timeline.items.map((item) => item.body), ['valid', 'recovered']);
+    expect(timeline['next']!.timestamp.millisecondsSinceEpoch, limit);
+  });
+
+  test('history continues past dates below the DateTime range', () {
+    final timeline = MatrixTimeline()
+      ..prependPage([
+        message('bad', 'invalid', ts: -limit - 1),
+        message('first', 'valid', ts: -limit),
+      ]);
+    expect(timeline.items.single.timestamp.millisecondsSinceEpoch, -limit);
+  });
+
+  test('invalid edit clocks cannot block valid edits or redactions', () {
+    final timeline = MatrixTimeline()
+      ..appendAll([
+        edit('invalid', 'target', 'bad', ts: limit + 1),
+        message('target', 'original'),
+        edit('valid', 'target', 'updated'),
+      ]);
+    expect(timeline.items.single.body, 'updated');
+    timeline.appendAll([
+      redaction('remove', 'target')..['origin_server_ts'] = limit + 1,
+    ]);
+    expect(timeline.items.single.kind, MatrixItemKind.redacted);
+  });
+
   test('reactions attach and a redacted reaction is removed', () {
     final timeline = MatrixTimeline()
       ..appendAll([
