@@ -84,6 +84,49 @@ void main() {
     expect(item.replyToEventId, '\$0');
   });
 
+  group('reply metadata', () {
+    const quote = '> <@b:x> quoted\n\nmy text';
+
+    for (final (label, relation) in <(String, Object)>[
+      ('non-map relation', 'bad'),
+      ('non-map reply', {'m.in_reply_to': true}),
+      ('missing id', {'m.in_reply_to': <String, dynamic>{}}),
+      ('numeric id', {'m.in_reply_to': {'event_id': 1}}),
+      ('empty id', {'m.in_reply_to': {'event_id': ''}}),
+    ]) {
+      test('$label keeps quoted text and allows later events', () {
+        final timeline = MatrixTimeline()
+          ..appendAll([
+            message('a', quote, extra: {'m.relates_to': relation}),
+            message('b', 'next'),
+          ]);
+        expect(timeline['a']!.body, quote);
+        expect(timeline['a']!.replyToEventId, isNull);
+        expect(timeline['b']!.body, 'next');
+      });
+    }
+
+    test('a parked edit with bad metadata keeps the original target', () {
+      final change = edit('e', 'm', quote);
+      change['content']['m.new_content']['m.relates_to'] = false;
+      final timeline = MatrixTimeline()
+        ..prependPage([
+          change,
+          message(
+            'm',
+            'before',
+            extra: {
+              'm.relates_to': {
+                'm.in_reply_to': {'event_id': 'original'},
+              },
+            },
+          ),
+        ]);
+      expect(timeline.items.single.replyToEventId, 'original');
+      expect(timeline.items.single.body, quote);
+    });
+  });
+
   test('history loaded newest first keeps the newest edit', () {
     final timeline = MatrixTimeline()
       ..prependPage([
