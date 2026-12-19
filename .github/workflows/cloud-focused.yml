@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Matrix reactions at 540ab03d4b
+run-name: m58 corrections at 81591d0f5c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 540ab03d4b82859097a371af46e7e20b91f9887c
+          ref: 81591d0f5c2973848435a61d77a7260e29b38ae2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -25,7 +25,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/matrix_timeline.dart test/matrix_timeline_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_correction_lifetime_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -35,6 +35,9 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            crypto: 3.0.7
+            cryptography: 2.9.0
+            xml: 6.6.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -48,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/matrix_timeline.dart test/matrix_timeline_test.dart || {
-            dart format lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart || {
+            dart format lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+            git diff -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+            git restore -- lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_correction_lifetime_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_timeline_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_correction_lifetime_test.dart
