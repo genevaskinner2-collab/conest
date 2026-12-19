@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Matrix reactions at 0d75ae3c6e
+run-name: m58 Matrix reactions at 540ab03d4b
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0d75ae3c6ea00cc78bb3ef153b8ac21145c28e33
+          ref: 540ab03d4b82859097a371af46e7e20b91f9887c
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
