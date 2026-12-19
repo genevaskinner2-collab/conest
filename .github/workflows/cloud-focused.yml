@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: m58 Matrix replies at 9818436edc
+run-name: Matrix timestamp range at 2ca8d3cc3f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9818436edc65fd19d7e8bf5756d28f7dc70915cc
+          ref: 2ca8d3cc3f43bd83052012c4eea5473322baa4d9
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
