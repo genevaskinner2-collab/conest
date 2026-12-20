@@ -34,6 +34,8 @@ final class _Mailbox implements SentCopyMailbox {
   Completer<void>? pause;
   bool fail = false;
   bool failBeforeDispatch = false;
+  bool skipCheck = false;
+  bool ignoreDenial = false;
 
   @override
   Future<bool> matches(SentCopy copy) async {
@@ -53,7 +55,8 @@ final class _Mailbox implements SentCopyMailbox {
     if (!queued.isCompleted) queued.complete();
     await dispatch?.future;
     if (failBeforeDispatch) throw StateError('queue closed');
-    if (!authorize()) return false;
+    if (skipCheck) return true;
+    if (!authorize()) return ignoreDenial;
     expect(scope, copy.scope);
     deletes++;
     if (fail) throw StateError('disconnected');
@@ -186,6 +189,32 @@ void main() {
     expect(mailbox.deletes, 1);
     expect(mailbox.messages, {43: 'object-b'});
   });
+
+  for (final skip in [true, false]) {
+    final reason = skip ? 'missing' : 'denied';
+    test('success with $reason authorization is ignored', () async {
+      final cleanup = start();
+      mailbox.skipCheck = skip;
+      mailbox.ignoreDenial = !skip;
+      final gate = mailbox.dispatch = Completer<void>();
+      final result = cleanup.tryDelete();
+      await mailbox.queued.future;
+      if (!skip) outbox.completed = null;
+      gate.complete();
+      expect(await result, isFalse);
+      expect(mailbox.deletes, 0);
+      expect(mailbox.messages, {42: 'object-a', 43: 'object-b'});
+
+      outbox.completed = _copy.binding;
+      expect(mailbox.lastCheck!(), isFalse);
+      mailbox.skipCheck = false;
+      mailbox.ignoreDenial = false;
+      expect(await cleanup.tryDelete(), isTrue);
+      expect(mailbox.reads, 2);
+      expect(mailbox.deletes, 1);
+      expect(mailbox.messages, {43: 'object-b'});
+    });
+  }
 
   test('unused authorization expires before the next attempt', () async {
     final cleanup = start();
