@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M63 manual clipboard send at 847b380b95
+run-name: M66 storage capacity at a30e8b4d86
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 847b380b95dd3eeb0dd4c594f04c537aa1adfe9e
+          ref: a30e8b4d86a07d528a66ea193a04efafdd6e6295
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/models.dart lib/src/transfer/own_device_sync_policy.dart test/storage_capacity_test.dart lib/src/circumvention/circumvention.dart lib/src/circumvention/doh_resolver.dart lib/src/circumvention/fragmenting_proxy.dart lib/src/content_routing.dart lib/src/energy_budget_setting.dart lib/src/feature_models.dart lib/src/group_call/group_call_models.dart lib/src/group_file_manifest.dart lib/src/group_history_event.dart lib/src/links/link_preview_data.dart lib/src/matrix_native.dart lib/src/matrix_oauth.dart lib/src/matrix_service.dart lib/src/matrix_timeline.dart lib/src/native_ed25519.dart lib/src/notification_rules.dart lib/src/transport_models.dart lib/src/voice_settings.dart lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,6 +38,10 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            disk_space_2: 1.0.12
+            crypto: 3.0.7
+            cryptography: 2.9.0
+            ffi: 2.2.0
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -51,17 +55,20 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart || {
-            dart format lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart || {
+            dart format lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git diff -- lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git restore -- lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/storage_capacity.dart lib/src/storage_capacity_io.dart lib/src/storage_capacity_stub.dart test/storage_capacity_provider_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/storage_capacity_test.dart test/storage_capacity_provider_test.dart
+      - name: Chrome
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --platform chrome --reporter expanded test/storage_capacity_provider_test.dart
