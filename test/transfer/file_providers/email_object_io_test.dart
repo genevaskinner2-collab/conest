@@ -191,6 +191,36 @@ void main() {
     expect(mail.calls, ['encode']);
   });
 
+  test('permission lookup failure after dispatch is uncertain', () async {
+    var offline = false;
+    final attempt = EmailObjectIo(2, digest, () {
+      if (offline) throw TimeoutException('permission lookup');
+      return true;
+    });
+    mail.onSubmit = () => offline = true;
+    expect(await attempt.send(mail, mail.piece), MailSubmission.uncertain);
+    offline = false;
+    expect(await attempt.send(mail, mail.piece), MailSubmission.skipped);
+    expect(mail.lastCheck!(), isFalse);
+    expect(mail.calls, ['encode', 'submit']);
+  });
+
+  test('failed dispatch check never submits a message', () async {
+    final gate = mail.release = Completer<void>();
+    final attempt = EmailObjectIo(2, digest, () {
+      if (!allowed) throw TimeoutException('permission lookup');
+      return true;
+    });
+    final result = attempt.send(mail, mail.piece);
+    await mail.queued.future;
+    allowed = false;
+    gate.complete();
+    await expectLater(result, throwsA(isA<TimeoutException>()));
+    allowed = true;
+    expect(mail.lastCheck!(), isFalse);
+    expect(mail.calls, ['encode']);
+  });
+
   test('lost SMTP acknowledgement leaves delivery uncertain', () async {
     mail.onSubmit = () {
       expect(mail.lastCheck!(), isFalse);
