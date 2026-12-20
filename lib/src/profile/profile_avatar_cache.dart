@@ -10,6 +10,11 @@ abstract interface class ProfileAvatarSource {
   Future<Uint8List?> thumbnail(ProfileAvatarKey key, int maxBytes);
 }
 
+typedef _PendingPreview = ({
+  Completer<Uint8List?> request,
+  Future<Uint8List?> delivery,
+});
+
 /// Create one cache per import session. Close on cancellation, sign-out or
 /// revocation. Nothing is persisted or applied to the user's profile.
 final class ProfileAvatarCache {
@@ -22,9 +27,13 @@ final class ProfileAvatarCache {
 
   final ProfileAvatarSource _source;
   final _entries = <ProfileAvatarKey, Uint8List>{};
-  final _pending = <ProfileAvatarKey, Completer<Uint8List?>>{};
+  final _pending = <ProfileAvatarKey, _PendingPreview>{};
   int _bytes = 0;
   bool _closed = false;
+
+  // A cache hit or completed read may still be awaiting delivery when
+  // the user signs out. Check the session as the future resolves.
+  Uint8List? _ifOpen(Uint8List? bytes) => _closed ? null : bytes;
 
   /// Use a new revision whenever a provider changes the picture. Never
   /// queue excess work or substitute another revision on a cache miss.
@@ -39,16 +48,17 @@ final class ProfileAvatarCache {
     final hit = _entries.remove(key);
     if (hit != null) {
       _entries[key] = hit;
-      return Future.value(hit);
+      return Future.microtask(() => _ifOpen(hit));
     }
     final pending = _pending[key];
-    if (pending != null) return pending.future;
+    if (pending != null) return pending.delivery;
     if (_pending.length >= maxConcurrent) return Future.value(null);
 
     final request = Completer<Uint8List?>();
-    _pending[key] = request;
+    final delivery = request.future.then(_ifOpen);
+    _pending[key] = (request: request, delivery: delivery);
     unawaited(_load(key, request));
-    return request.future;
+    return delivery;
   }
 
   Future<void> _load(
@@ -84,8 +94,8 @@ final class ProfileAvatarCache {
     _closed = true;
     _entries.clear();
     _bytes = 0;
-    for (final request in _pending.values) {
-      request.complete(null);
+    for (final pending in _pending.values) {
+      pending.request.complete(null);
     }
     _pending.clear();
   }
