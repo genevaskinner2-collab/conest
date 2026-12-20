@@ -31,15 +31,16 @@ Future<StorageCapacity?> readStorageCapacity(
   CapacityProbe probe,
 ) async {
   try {
+    const bytesPerMiB = 1024 * 1024;
     final sample = await probe(path);
     if (sample == null ||
         !sample.freeMiB.isFinite ||
         !sample.totalMiB.isFinite ||
         sample.freeMiB < 0 ||
-        sample.totalMiB <= 0) {
+        sample.freeMiB > sample.totalMiB ||
+        sample.totalMiB < 1 / bytesPerMiB) {
       return null;
     }
-    const bytesPerMiB = 1024 * 1024;
     return StorageCapacity(
       freeBytes: (sample.freeMiB * bytesPerMiB).floor(),
       totalBytes: (sample.totalMiB * bytesPerMiB).floor(),
