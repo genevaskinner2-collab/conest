@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M46 avatar cache at bcec8ecb59
+run-name: M46 avatar cache at 1bdc670b03
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bcec8ecb59ea0f23178cef5011bf2876020a6e32
+          ref: 1bdc670b036f83333579312128ef55aa068481a9
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
