@@ -70,16 +70,20 @@ final class EmailCleanup {
       if (!await _mailbox.matches(copy) || !_authorized(copy, selection)) {
         return false;
       }
+      // A mailbox success alone cannot establish dispatch authorization.
+      var approved = false;
       final deleted = await _mailbox.deleteExact(
         copy,
         authorize: () {
           if (!pending) return false;
           pending = false;
-          return _authorized(copy, selection);
+          approved = _authorized(copy, selection);
+          return approved;
         },
       );
-      if (deleted) _stopped = true;
-      return deleted;
+      if (!deleted || !approved) return false;
+      _stopped = true;
+      return true;
     } finally {
       pending = false;
       _busy = false;
