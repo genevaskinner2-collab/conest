@@ -27,7 +27,13 @@ class _Journal implements TelegramPieceJournal {
   }
 
   @override
-  TelegramPost? owned(TelegramPieceId piece) => sent;
+  TelegramPost? owned(TelegramPieceId piece) {
+    expect(piece, _piece);
+    onLookup?.call();
+    return sent;
+  }
+
+  void Function()? onLookup;
 
   @override
   bool authenticatedCompletion(TelegramPieceId piece) => completed == piece;
@@ -231,6 +237,38 @@ void main() {
     allowed = false;
     expect(await start().cleanup(), isFalse);
     expect(bot.calls, isEmpty);
+  });
+
+  test('permission callback cannot dispatch a second deletion', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    late TelegramPiece attempt;
+    late Future<bool> nested;
+    var entered = false;
+    attempt = TelegramPiece(bot, journal, _piece, () {
+      if (!entered) {
+        entered = true;
+        nested = attempt.cleanup();
+      }
+      return true;
+    });
+    expect(await attempt.cleanup(), isTrue);
+    expect(await nested, isFalse);
+    expect(bot.calls, ['deleteMessage']);
+    expect(journal.sent, isNull);
+  });
+
+  test('cancellation during ownership lookup preserves the post', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    final attempt = start();
+    journal.onLookup = attempt.cancel;
+    expect(await attempt.cleanup(), isFalse);
+    expect(bot.calls, isEmpty);
+    expect(journal.sent, _post);
+    journal.onLookup = null;
+    expect(await start().cleanup(), isTrue);
+    expect(bot.calls, ['deleteMessage']);
   });
 
   test('failed deletion retains the record and allows a retry', () async {
