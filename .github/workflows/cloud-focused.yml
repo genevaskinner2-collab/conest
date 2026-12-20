@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M46 name import at 1bc0ad9537
+run-name: M46 name import at 3043b15a0f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1bc0ad95373c25e2ff0e25b79271d48b9bb6c151
+          ref: 3043b15a0f4bb6a835306cd30aace0b858bb9931
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
