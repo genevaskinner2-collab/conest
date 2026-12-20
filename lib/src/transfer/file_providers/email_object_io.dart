@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
 
 import '../../email/carrier_mail.dart' show maxCarrierMailBytes;
 
@@ -28,12 +31,14 @@ abstract interface class ObjectImap {
 enum MailSubmission { skipped, accepted, uncertain }
 
 /// Disabled, single-use I/O for one sealed piece. The scheduler must supply
-/// live authorization and verify the returned bytes against the signed digest.
+/// live authorization and the sealed length and SHA-256 from the same
+/// authenticated descriptor. A digest alone does not establish ownership.
 /// Reconcile interrupted sends with the outbox before starting a new attempt.
 final class EmailObjectIo {
-  EmailObjectIo(this._length, this._allowed);
+  EmailObjectIo(this._length, this._digest, this._allowed);
 
   final int _length;
+  final String _digest;
   final bool Function() _allowed;
   final _stop = Completer<void>();
   bool _started = false;
@@ -42,20 +47,36 @@ final class EmailObjectIo {
     if (!_stop.isCompleted) _stop.complete();
   }
 
-  bool get _active => !_stop.isCompleted && _allowed();
+  bool get _active => !_stop.isCompleted && _allowed() && !_stop.isCompleted;
 
   bool _begin() {
     if (_started || _length <= 0 || _length > maxCarrierMailBytes) return false;
     _started = true;
-    return _active;
+    return _digest.length == 64 &&
+        RegExp(r'^[0-9a-f]{64}$').hasMatch(_digest) &&
+        _active;
+  }
+
+  static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
+
+  static Future<String> _backgroundHash(Uint8List bytes) =>
+      Isolate.run(() => _hash(bytes));
+
+  Future<Uint8List?> _verify(Uint8List bytes) async {
+    if (bytes.length != _length) return null;
+    final snapshot = Uint8List.fromList(bytes);
+    final actual = _length <= 64 * 1024
+        ? _hash(snapshot)
+        : await _backgroundHash(snapshot);
+    return actual == _digest ? snapshot : null;
   }
 
   /// A submitted message may already be in transit when cancelled.
   Future<MailSubmission> send(ObjectSmtp smtp, Uint8List sealed) async {
-    if (!_begin() || sealed.length != _length) {
-      return MailSubmission.skipped;
-    }
-    final message = await smtp.encode(Uint8List.fromList(sealed), _stop.future);
+    if (!_begin()) return MailSubmission.skipped;
+    final bytes = await _verify(sealed);
+    if (bytes == null || !_active) return MailSubmission.skipped;
+    final message = await smtp.encode(bytes.asUnmodifiableView(), _stop.future);
     if (!_active || message.isEmpty || message.length > maxCarrierMailBytes) {
       return MailSubmission.skipped;
     }
@@ -77,7 +98,8 @@ final class EmailObjectIo {
       _length,
       _stop.future,
     );
-    if (!_active || bytes == null || bytes.length != _length) return null;
-    return Uint8List.fromList(bytes);
+    if (!_active || bytes == null) return null;
+    final snapshot = await _verify(bytes);
+    return _active ? snapshot : null;
   }
 }
