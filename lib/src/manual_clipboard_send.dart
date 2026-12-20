@@ -62,9 +62,9 @@ class ManualClipboardSend {
     return current != null &&
         identical(current.session, _target.session) &&
         current == _target &&
-        current.accountId.isNotEmpty &&
-        current.deviceId.isNotEmpty &&
-        current.keyFingerprint.isNotEmpty;
+        current.accountId.trim().isNotEmpty &&
+        current.deviceId.trim().isNotEmpty &&
+        current.keyFingerprint.trim().isNotEmpty;
   }
 
   // Target resolution can synchronously dismiss the flow. Preserve that
