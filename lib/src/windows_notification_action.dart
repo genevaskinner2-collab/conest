@@ -25,6 +25,13 @@ typedef WindowsNotificationIntent = ({
   String? text,
 });
 
+// Dart exposes an unpaired UTF-16 code unit as a surrogate rune. Reject it
+// before consuming the ID so encoding cannot silently change the reply.
+bool _hasUnpairedSurrogate(String value) =>
+    value.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff);
+
+final _idControls = RegExp(r'[\x00-\x1f\x7f-\x9f]');
+
 /// Parse a structured platform callback without using the foreground account.
 /// The platform supplies an opaque ID and action, never routing authority.
 /// This produces an intent only. The caller must recheck access on dispatch.
@@ -36,7 +43,12 @@ WindowsNotificationIntent? resolveWindowsNotification(
   if (payload is! Map || payload.length < 2 || payload.length > 3) return null;
   final id = payload['notificationId'];
   final name = payload['action'];
-  if (id is! String || id.isEmpty || id.length > 128 || id.trim() != id) {
+  if (id is! String ||
+      id.isEmpty ||
+      id.length > 128 ||
+      id.trim() != id ||
+      _idControls.hasMatch(id) ||
+      _hasUnpairedSurrogate(id)) {
     return null;
   }
   if (name is! String || name.length > 8) return null;
@@ -54,7 +66,8 @@ WindowsNotificationIntent? resolveWindowsNotification(
     if (value is! String ||
         value.length > 4096 ||
         value.trim().isEmpty ||
-        value.contains('\u0000')) {
+        value.contains('\u0000') ||
+        _hasUnpairedSurrogate(value)) {
       return null;
     }
     text = value;
@@ -63,11 +76,13 @@ WindowsNotificationIntent? resolveWindowsNotification(
   }
 
   final target = registry.takeIfCurrent(id, action);
-  if (target == null || target.accountId.isEmpty || target.chat.isEmpty) {
+  if (target == null ||
+      target.accountId.trim().isEmpty ||
+      target.chat.trim().isEmpty) {
     return null;
   }
   if (action == WindowsNotificationAction.markRead &&
-      (target.throughMessageId?.isEmpty ?? true)) {
+      (target.throughMessageId?.trim().isEmpty ?? true)) {
     return null;
   }
   return (target: target, action: action, text: text);
