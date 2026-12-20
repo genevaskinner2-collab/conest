@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 email object I/O at 2c93e35f53
+run-name: M53 email object I/O at fcf7100d2c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 2c93e35f53f5abd3d4f7636cbfe876c76aecc9ad
+          ref: fcf7100d2c33d0d71b8f1d8ee0b89c4b5e62739b
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
