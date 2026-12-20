@@ -23,11 +23,17 @@ final class _Outbox implements SentCopyJournal {
 final class _Mailbox implements SentCopyMailbox {
   @override
   MailScope scope = _scope;
+  @override
+  Object selection = Object();
+  final queued = Completer<void>();
+  Completer<void>? dispatch;
+  bool Function()? lastCheck;
   final messages = {42: 'object-a', 43: 'object-b'};
   int reads = 0;
   int deletes = 0;
   Completer<void>? pause;
   bool fail = false;
+  bool failBeforeDispatch = false;
 
   @override
   Future<bool> matches(SentCopy copy) async {
@@ -38,8 +44,16 @@ final class _Mailbox implements SentCopyMailbox {
   }
 
   @override
-  Future<bool> deleteExact(SentCopy copy) async {
+  Future<bool> deleteExact(
+    SentCopy copy, {
+    required bool Function() authorize,
+  }) async {
     expect(copy, _copy);
+    lastCheck = authorize;
+    if (!queued.isCompleted) queued.complete();
+    await dispatch?.future;
+    if (failBeforeDispatch) throw StateError('queue closed');
+    if (!authorize()) return false;
     expect(scope, copy.scope);
     deletes++;
     if (fail) throw StateError('disconnected');
@@ -125,16 +139,64 @@ void main() {
     });
   }
 
+  for (final change in ['cancel', 'ownership', 'completion', 'reconnect']) {
+    test('queued delete refuses $change at dispatch', () async {
+      final cleanup = start();
+      final gate = mailbox.dispatch = Completer<void>();
+      final result = cleanup.tryDelete();
+      await mailbox.queued.future;
+      switch (change) {
+        case 'cancel':
+          cleanup.cancel();
+        case 'ownership':
+          outbox.sent = null;
+        case 'completion':
+          outbox.completed = null;
+        case 'reconnect':
+          mailbox.selection = Object();
+      }
+      gate.complete();
+      expect(await result, isFalse);
+      expect(mailbox.deletes, 0);
+      expect(mailbox.messages, {42: 'object-a', 43: 'object-b'});
+    });
+  }
+
+  test('reselect during verification requires a fresh read', () async {
+    final gate = mailbox.pause = Completer<void>();
+    final result = start().tryDelete();
+    mailbox.selection = Object();
+    gate.complete();
+    expect(await result, isFalse);
+    expect(mailbox.queued.isCompleted, isFalse);
+    expect(await start().tryDelete(), isTrue);
+    expect(mailbox.reads, 2);
+    expect(mailbox.deletes, 1);
+  });
+
   test('concurrent attempts and restart delete only the owned copy', () async {
     final cleanup = start();
     final pending = cleanup.tryDelete();
     expect(await cleanup.tryDelete(), isFalse);
     expect(await pending, isTrue);
+    expect(mailbox.lastCheck!(), isFalse);
     expect(await cleanup.tryDelete(), isFalse);
     expect(mailbox.reads, 1);
     expect(await start().tryDelete(), isFalse);
     expect(mailbox.deletes, 1);
     expect(mailbox.messages, {43: 'object-b'});
+  });
+
+  test('unused authorization expires before the next attempt', () async {
+    final cleanup = start();
+    mailbox.failBeforeDispatch = true;
+    await expectLater(cleanup.tryDelete(), throwsStateError);
+    final stale = mailbox.lastCheck!;
+    mailbox.failBeforeDispatch = false;
+    final retry = cleanup.tryDelete();
+    expect(stale(), isFalse);
+    expect(await retry, isTrue);
+    expect(mailbox.deletes, 1);
   });
 
   test('retry after disconnect verifies ownership again', () async {

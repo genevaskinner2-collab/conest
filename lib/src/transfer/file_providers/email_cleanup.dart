@@ -15,12 +15,17 @@ abstract interface class SentCopyJournal {
 abstract interface class SentCopyMailbox {
   MailScope get scope;
 
+  /// Stable per selection. Replace on reconnect or reselect, even when
+  /// the account, mailbox and UIDVALIDITY have not changed.
+  Object get selection;
+
   /// Read-only verification of the exact UID and authenticated object.
   Future<bool> matches(SentCopy copy);
 
-  /// Recheck scope at dispatch on the same selected mailbox. Refuse on
-  /// reconnect or if UID-specific expunge is unavailable. Never expunge all.
-  Future<bool> deleteExact(SentCopy copy);
+  /// After any queue wait, require [authorize] immediately before issuing
+  /// the command, without yielding. Refuse if UID-specific expunge is
+  /// unavailable. Never expunge all or retry a command automatically.
+  Future<bool> deleteExact(SentCopy copy, {required bool Function() authorize});
 }
 
 /// One disabled cleanup attempt sequence per signed object. No scheduler
@@ -37,17 +42,21 @@ final class EmailCleanup {
   /// Stops future dispatch. An already issued delete cannot be recalled.
   void cancel() => _stopped = true;
 
-  bool _authorized(SentCopy copy) =>
+  bool _authorized(SentCopy copy, Object selection) =>
       !_stopped &&
       copy.binding == _binding &&
-      copy.scope == _mailbox.scope &&
       _journal.ownedCopy(_binding) == copy &&
-      _journal.hasAuthenticatedCompletion(_binding);
+      _journal.hasAuthenticatedCompletion(_binding) &&
+      copy.scope == _mailbox.scope &&
+      identical(selection, _mailbox.selection) &&
+      !_stopped;
 
   Future<bool> tryDelete() async {
     if (_busy || _stopped) return false;
     _busy = true;
+    var pending = true;
     try {
+      final selection = _mailbox.selection;
       final copy = _journal.ownedCopy(_binding);
       if (copy == null ||
           _binding.trim().isEmpty ||
@@ -55,14 +64,24 @@ final class EmailCleanup {
           copy.scope.mailbox.trim().isEmpty ||
           !_validUid(copy.uid) ||
           !_validUid(copy.scope.uidValidity) ||
-          !_authorized(copy)) {
+          !_authorized(copy, selection)) {
         return false;
       }
-      if (!await _mailbox.matches(copy) || !_authorized(copy)) return false;
-      final deleted = await _mailbox.deleteExact(copy);
+      if (!await _mailbox.matches(copy) || !_authorized(copy, selection)) {
+        return false;
+      }
+      final deleted = await _mailbox.deleteExact(
+        copy,
+        authorize: () {
+          if (!pending) return false;
+          pending = false;
+          return _authorized(copy, selection);
+        },
+      );
       if (deleted) _stopped = true;
       return deleted;
     } finally {
+      pending = false;
       _busy = false;
     }
   }
