@@ -85,6 +85,29 @@ void main() {
     expect(source.reads, hasLength(1));
   });
 
+  test('close before a cache hit is delivered suppresses the image', () async {
+    source.offer(1);
+    expect(await cache.preview(_key(1)), hasLength(1));
+    final hit = cache.preview(_key(1));
+    cache.close();
+    expect(await hit, isNull);
+    expect(source.reads, [_key(1)]);
+  });
+
+  test('close after source completion suppresses shared delivery', () async {
+    final pending = Completer<Uint8List?>();
+    source.replies.add(() => pending.future);
+    final first = cache.preview(_key(1));
+    final second = cache.preview(_key(1));
+    expect(second, same(first));
+    pending.complete(Uint8List(1));
+    // Let the loader run, then close before its result reaches the caller.
+    scheduleMicrotask(cache.close);
+    expect(await first, isNull);
+    expect(await second, isNull);
+    expect(source.reads, [_key(1)]);
+  });
+
   test('malformed keys never reach the provider', () async {
     for (final id in ['', 'x' * 513]) {
       expect(await cache.preview((profileId: id, revision: 'v')), isNull);
