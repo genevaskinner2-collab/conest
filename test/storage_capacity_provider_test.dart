@@ -57,6 +57,23 @@ void main() {
     expect(await readStorageCapacity('a', memory.call), isNull);
   });
 
+  test('free space cannot exceed the measured volume', () async {
+    final memory = _MemoryProbe();
+    memory.samples['a'] = (freeMiB: 2.0, totalMiB: 1.0);
+    expect(await readStorageCapacity('a', memory.call), isNull);
+    memory.samples['a'] = (freeMiB: 1.0, totalMiB: 1.0);
+    final full = await readStorageCapacity('a', memory.call);
+    expect(full!.canAllocate(1048576, reserveFraction: 0), isTrue);
+    expect(memory.reads, ['a', 'a']);
+  });
+
+  test('a positive total below one byte stays unknown', () async {
+    final memory = _MemoryProbe();
+    memory.samples['a'] = (freeMiB: 0.0, totalMiB: 0.5 / 1048576);
+    expect(await readStorageCapacity('a', memory.call), isNull);
+    expect(memory.reads, ['a']);
+  });
+
   if (kIsWeb) {
     test('browser default never probes a native path', () async {
       final StorageCapacityProvider provider = defaultStorageCapacityProvider;
