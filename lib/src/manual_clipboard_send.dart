@@ -67,6 +67,15 @@ class ManualClipboardSend {
         current.keyFingerprint.isNotEmpty;
   }
 
+  // Target resolution can synchronously dismiss the flow. Preserve that
+  // decision even when the resolver returns a matching device.
+  bool _confirmTarget() {
+    final confirmed = _stillConfirmed();
+    if (_state == ClipboardSendState.cancelled) return false;
+    if (!confirmed) _state = ClipboardSendState.targetChanged;
+    return confirmed;
+  }
+
   /// Bound both the conversion work and the UTF-8 preview size. This is a
   /// local preview limit, independent of the eventual transport's limits.
   static const maxBytes = 64 * 1024;
@@ -78,15 +87,11 @@ class ManualClipboardSend {
     if (_state != ClipboardSendState.idle) return;
     _state = ClipboardSendState.reading;
     try {
-      if (!_stillConfirmed()) {
-        _state = ClipboardSendState.targetChanged;
-        return;
-      }
+      if (!_confirmTarget()) return;
       final text = await _readText();
       if (_state != ClipboardSendState.reading) return;
-      if (!_stillConfirmed()) {
-        _state = ClipboardSendState.targetChanged;
-      } else if (text == null || text.isEmpty) {
+      if (!_confirmTarget()) return;
+      if (text == null || text.isEmpty) {
         _state = ClipboardSendState.empty;
       } else if (_tooLarge(text)) {
         _state = ClipboardSendState.tooLarge;
@@ -115,13 +120,19 @@ class ManualClipboardSend {
   Future<void> send() async {
     final text = _preview;
     if (_state != ClipboardSendState.preview || text == null) return;
+    // Consume the preview before calling out to prevent a nested send.
+    // Dismissal is still possible until the queue takes control.
     _preview = null;
+    try {
+      if (!_confirmTarget()) return;
+    } catch (_) {
+      if (_state != ClipboardSendState.cancelled) {
+        _state = ClipboardSendState.rejected;
+      }
+      return;
+    }
     _state = ClipboardSendState.submitting;
     try {
-      if (!_stillConfirmed()) {
-        _state = ClipboardSendState.targetChanged;
-        return;
-      }
       final ok = await _enqueue(_target, text);
       _state = ok ? ClipboardSendState.queued : ClipboardSendState.rejected;
     } catch (_) {
