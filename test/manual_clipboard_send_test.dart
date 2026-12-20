@@ -15,6 +15,7 @@ void main() {
   late List<(ClipboardTarget, String)> submissions;
   late ManualClipboardSend flow;
   late int reads;
+  void Function()? onConfirm;
 
   setUp(() {
     current = phone;
@@ -22,9 +23,13 @@ void main() {
     queue = Completer<bool>();
     submissions = [];
     reads = 0;
+    onConfirm = null;
     flow = ManualClipboardSend(
       target: phone,
-      confirmedTarget: () => current,
+      confirmedTarget: () {
+        onConfirm?.call();
+        return current;
+      },
       readText: () {
         reads++;
         return clipboard.future;
@@ -77,6 +82,46 @@ void main() {
     await pending;
     await flow.send();
     expect(flow.state, ClipboardSendState.cancelled);
+    expect(flow.preview, isNull);
+    expect(submissions, isEmpty);
+  });
+
+  test('dismissal during initial confirmation prevents reading', () async {
+    onConfirm = flow.cancel;
+    clipboard.complete('private');
+    await flow.paste();
+    expect(reads, 0);
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(flow.preview, isNull);
+  });
+
+  test('dismissal during confirmation cannot restore a preview', () async {
+    final pending = flow.paste();
+    onConfirm = flow.cancel;
+    clipboard.complete('private');
+    await pending;
+    expect(flow.preview, isNull);
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(reads, 1);
+  });
+
+  test('dismissal during send confirmation prevents enqueue', () async {
+    clipboard.complete('private');
+    await flow.paste();
+    onConfirm = flow.cancel;
+    queue.complete(true);
+    await flow.send();
+    expect(submissions, isEmpty);
+    expect(flow.preview, isNull);
+    expect(flow.state, ClipboardSendState.cancelled);
+  });
+
+  test('failed confirmation before enqueue is a known refusal', () async {
+    clipboard.complete('private');
+    await flow.paste();
+    onConfirm = () => throw StateError('session unavailable');
+    await flow.send();
+    expect(flow.state, ClipboardSendState.rejected);
     expect(flow.preview, isNull);
     expect(submissions, isEmpty);
   });
