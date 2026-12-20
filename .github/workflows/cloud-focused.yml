@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 Telegram piece at 7c7058f8bb
+run-name: M53 Telegram piece at 6baf407393
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7c7058f8bbce57630a6e90e1993fb413b5ea696c
+          ref: 6baf40739347e4b762981305a0e9cf0962fdbae3
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
