@@ -271,6 +271,35 @@ void main() {
     expect(bot.calls, ['deleteMessage']);
   });
 
+  test('withdrawn completion blocks deletion until reverified', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    journal.onLookup = () => journal.completed = null;
+    expect(await start().cleanup(), isFalse);
+    expect(bot.calls, isEmpty);
+    expect(journal.sent, _post);
+
+    journal.onLookup = null;
+    journal.completed = _piece;
+    expect(await start().cleanup(), isTrue);
+    expect(bot.calls, ['deleteMessage']);
+  });
+
+  test('a post replaced during authorization blocks deletion', () async {
+    journal.completed = _piece;
+    journal.sent = _post;
+    const replacement = (piece: _piece, messageId: 43);
+    var lookedUp = false;
+    journal.onLookup = () => lookedUp = true;
+    final attempt = TelegramPiece(bot, journal, _piece, () {
+      if (lookedUp) journal.sent = replacement;
+      return true;
+    });
+    expect(await attempt.cleanup(), isFalse);
+    expect(bot.calls, isEmpty);
+    expect(journal.sent, replacement);
+  });
+
   test('failed deletion retains the record and allows a retry', () async {
     journal.completed = _piece;
     journal.sent = _post;
