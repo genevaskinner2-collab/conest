@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M66 storage capacity at a30e8b4d86
+run-name: M66 storage capacity at 48bef2de62
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a30e8b4d86a07d528a66ea193a04efafdd6e6295
+          ref: 48bef2de62f3af86ca985267cb435a6eaaa6ae83
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
