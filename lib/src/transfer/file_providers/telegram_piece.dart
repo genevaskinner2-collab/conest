@@ -113,7 +113,14 @@ final class TelegramPiece {
       if (post == null || post.piece != _piece || post.messageId <= 0) {
         return false;
       }
-      if (!_active) return false;
+      // Permission callbacks can replace the post or revoke completion.
+      // Never retarget this attempt to a newer message.
+      if (!_active ||
+          _journal.owned(_piece) != post ||
+          !_journal.authenticatedCompletion(_piece) ||
+          _cancelled) {
+        return false;
+      }
       final deleted = await _api.call('deleteMessage', {
         'chat_id': _piece.chatId,
         'message_id': post.messageId,
