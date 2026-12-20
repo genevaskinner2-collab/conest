@@ -50,13 +50,16 @@ void main() {
     expect(() => headers.clear(), throwsUnsupportedError);
   }
 
-  XmppSlotRequest start() => XmppSlotRequest(
+  XmppSlotRequest start({
+    bool Function()? check,
+    bool Function(String)? originCheck,
+  }) => XmppSlotRequest(
     service: _service,
     advertisedLimit: 3,
     digest: sha256.convert(piece).toString(),
     request: request,
-    allowed: () => allowed,
-    allowsOrigin: (origin) => origin == _origin,
+    allowed: check ?? () => allowed,
+    allowsOrigin: originCheck ?? (origin) => origin == _origin,
   );
 
   setUp(() {
@@ -184,6 +187,51 @@ void main() {
     expect(await pending, isNull);
     expect(puts, 0);
   });
+
+  test('cancellation inside the final preflight check blocks PUT', () async {
+    var checkedOrigin = false;
+    attempt = start(
+      originCheck: (origin) {
+        checkedOrigin = true;
+        return origin == _origin;
+      },
+      check: () {
+        if (checkedOrigin) attempt.cancel();
+        return true;
+      },
+    );
+    expect(await attempt.upload(piece, put), isNull);
+    expect(requests, 1);
+    expect(puts, 0);
+  });
+
+  test('cancellation in the publication check suppresses GET', () async {
+    attempt = start(
+      check: () {
+        if (puts > 0) attempt.cancel();
+        return true;
+      },
+    );
+    expect(await attempt.upload(piece, put), isNull);
+    expect(puts, 1);
+  });
+
+  for (final revoked in [_origin, 'https://read.example.org']) {
+    test('revoking $revoked during PUT suppresses GET', () async {
+      const readOrigin = 'https://read.example.org';
+      source.attributes['url'] = '$readOrigin/read';
+      final origins = {_origin, readOrigin};
+      attempt = start(originCheck: origins.contains);
+      final result = await attempt.upload(piece, (url, headers, bytes) async {
+        await put(url, headers, bytes);
+        origins.remove(revoked);
+      });
+      expect(result, isNull);
+      expect(puts, 1);
+      expect(await attempt.upload(piece, put), isNull);
+      expect(requests, 1);
+    });
+  }
 
   test('revocation during PUT suppresses the GET URL', () async {
     final result = await attempt.upload(piece, (url, headers, bytes) async {
