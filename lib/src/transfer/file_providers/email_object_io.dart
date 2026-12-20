@@ -13,7 +13,14 @@ abstract interface class ObjectSmtp {
   Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled);
 
   /// Use the owner's paced sender. Acceptance conveys no cleanup authority.
-  Future<void> submit(Uint8List message, Future<void> cancelled);
+  /// After pacing, call [authorize] immediately before dispatch without
+  /// yielding. Return without sending on denial. Otherwise complete normally
+  /// only on acceptance. Never retry internally.
+  Future<void> submit(
+    Uint8List message,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  });
 }
 
 abstract interface class ObjectImap {
@@ -80,7 +87,27 @@ final class EmailObjectIo {
     if (!_active || message.isEmpty || message.length > maxCarrierMailBytes) {
       return MailSubmission.skipped;
     }
-    await smtp.submit(Uint8List.fromList(message), _stop.future);
+    var pending = true;
+    var dispatched = false;
+    try {
+      await smtp.submit(
+        Uint8List.fromList(message),
+        _stop.future,
+        authorize: () {
+          if (!pending) return false;
+          pending = false;
+          dispatched = _active;
+          return dispatched;
+        },
+      );
+    } on Exception {
+      // A lost acknowledgement must not trigger a blind retry.
+      if (dispatched) return MailSubmission.uncertain;
+      rethrow;
+    } finally {
+      pending = false;
+    }
+    if (!dispatched) return MailSubmission.skipped;
     return _active ? MailSubmission.accepted : MailSubmission.uncertain;
   }
 

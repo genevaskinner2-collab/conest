@@ -15,6 +15,9 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   final calls = <String>[];
   Future<void>? stop;
   void Function()? onSubmit;
+  final queued = Completer<void>();
+  Completer<void>? release;
+  bool Function()? lastCheck;
   Completer<void>? delayDecode;
 
   @override
@@ -28,7 +31,15 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   }
 
   @override
-  Future<void> submit(Uint8List bytes, Future<void> cancelled) async {
+  Future<void> submit(
+    Uint8List bytes,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  }) async {
+    lastCheck = authorize;
+    queued.complete();
+    await release?.future;
+    if (!authorize()) return;
     calls.add('submit');
     onSubmit?.call();
     expect(cancelled, same(stop));
@@ -150,6 +161,44 @@ void main() {
     await mail.stop;
     expect(await pending, MailSubmission.skipped);
     expect(mail.calls, ['encode']);
+  });
+
+  for (final change in ['cancel', 'revoke']) {
+    test('queued SMTP refuses $change at dispatch', () async {
+      final gate = mail.release = Completer<void>();
+      final result = io.send(mail, mail.piece);
+      await mail.queued.future;
+      if (change == 'cancel') {
+        io.cancel();
+      } else {
+        allowed = false;
+      }
+      gate.complete();
+      expect(await result, MailSubmission.skipped);
+      allowed = true;
+      expect(mail.lastCheck!(), isFalse);
+      expect(mail.calls, ['encode']);
+    });
+  }
+
+  test('failed queue cannot reuse its authorization', () async {
+    final gate = mail.release = Completer<void>();
+    final result = io.send(mail, mail.piece);
+    await mail.queued.future;
+    gate.completeError(TimeoutException('queue'));
+    await expectLater(result, throwsA(isA<TimeoutException>()));
+    expect(mail.lastCheck!(), isFalse);
+    expect(mail.calls, ['encode']);
+  });
+
+  test('lost SMTP acknowledgement leaves delivery uncertain', () async {
+    mail.onSubmit = () {
+      expect(mail.lastCheck!(), isFalse);
+      throw TimeoutException('ack');
+    };
+    expect(await io.send(mail, mail.piece), MailSubmission.uncertain);
+    expect(await io.send(mail, mail.piece), MailSubmission.skipped);
+    expect(mail.calls, ['encode', 'submit']);
   });
 
   test('cancellation during submission leaves delivery uncertain', () async {
