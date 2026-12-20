@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M49 Windows notification actions at 8fae4f1433
+run-name: M49 Windows notification actions at 0f02b7240a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8fae4f1433e1baae691fa5165016d9ce48d580da
+          ref: 0f02b7240a24c7a24fc6de484f81665644b7cc19
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
