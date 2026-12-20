@@ -114,6 +114,13 @@ final class DiscordPiece {
       if (!_active || !_journal.authenticatedCompletion(_id)) return false;
       final message = _journal.owned(_id);
       if (message == null || !isDiscordId(message) || !_active) return false;
+      // Permission checks can invalidate the original journal snapshot.
+      // Require the same post and current completion before dispatch.
+      if (_journal.owned(_id) != message ||
+          !_journal.authenticatedCompletion(_id) ||
+          _cancelled) {
+        return false;
+      }
       // DiscordApi throws for non-2xx responses. Preserve ownership on error.
       await _api.call('DELETE', '$_path/$message');
       _journal.removed(_id, message);
