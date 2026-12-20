@@ -31,7 +31,7 @@ final class XmppSlotRequest {
   /// Cannot recall an issued PUT. Never publish its URL after cancellation.
   void cancel() => _cancelled = true;
 
-  bool get _active => !_cancelled && allowed();
+  bool get _active => !_cancelled && allowed() && !_cancelled;
 
   static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
 
@@ -108,7 +108,15 @@ final class XmppSlotRequest {
       }
       if (!_active) return null;
       await put(write, Map.unmodifiable(headers), bytes);
-      return _active ? read : null;
+      // The upload cannot be recalled, but either endpoint may have lost
+      // approval while the PUT was in flight. Check cancellation last too.
+      if (_cancelled ||
+          !allowsOrigin(write.origin) ||
+          !allowsOrigin(read.origin) ||
+          !_active) {
+        return null;
+      }
+      return read;
     } on Exception {
       // Transport failures can contain slot URLs. Do not propagate them.
       return null;
