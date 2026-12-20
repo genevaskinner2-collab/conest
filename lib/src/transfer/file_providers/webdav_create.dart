@@ -52,15 +52,17 @@ final class DavPieceCreate {
       return DavCreation.skipped;
     }
     _started = true;
-    final bytes = Uint8List.fromList(sealed);
+    final bytes = Uint8List.fromList(sealed).asUnmodifiableView();
     final digest = await _digest(bytes);
-    if (_stop.isCompleted) return DavCreation.skipped;
-    if (!_collection.allows(binding, bytes.length, digest) ||
-        _stop.isCompleted) {
-      return DavCreation.skipped;
-    }
+    bool authorized() =>
+        !_stop.isCompleted &&
+        _collection.allows(binding, bytes.length, digest) &&
+        !_stop.isCompleted;
 
+    var attempted = false;
     try {
+      if (!authorized()) return DavCreation.skipped;
+      attempted = true;
       final status = await Future.any<int?>([
         _collection.put(
           binding,
@@ -70,17 +72,16 @@ final class DavPieceCreate {
         ),
         _stop.future.then((_) => null),
       ]);
-      if (_stop.isCompleted ||
-          !_collection.allows(binding, bytes.length, digest)) {
-        return DavCreation.uncertain;
-      }
+      if (!authorized()) return DavCreation.uncertain;
       return switch (status) {
         201 => DavCreation.created,
         412 => DavCreation.conflict,
         _ => DavCreation.uncertain,
       };
     } on Exception {
-      return DavCreation.uncertain;
+      // Grant errors can contain private collection URLs. Once PUT starts,
+      // only reconciliation can resolve a missing or untrusted result.
+      return attempted ? DavCreation.uncertain : DavCreation.skipped;
     }
   }
 }

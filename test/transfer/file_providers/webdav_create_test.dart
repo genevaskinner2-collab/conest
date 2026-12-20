@@ -13,12 +13,14 @@ class _Collection implements OwnedDavCollection {
   final result = Completer<int>();
   late Future<void> stop;
   bool granted = true;
+  void Function(int)? onCheck;
   int checks = 0;
   int writes = 0;
 
   @override
   bool allows(String binding, int length, String digest) {
     checks++;
+    onCheck?.call(checks);
     return granted &&
         binding == _key &&
         length == 3 &&
@@ -35,6 +37,7 @@ class _Collection implements OwnedDavCollection {
     expect(granted, isTrue);
     expect(binding, _key);
     expect(sealed, _piece());
+    expect(() => sealed[0] = 9, throwsUnsupportedError);
     expect(ifNoneMatch, '*');
     expect(++writes, 1);
     stop = cancelled;
@@ -97,6 +100,35 @@ void main() {
       expect(dir.writes, 1);
     }
   });
+
+  for (final check in [1, 2]) {
+    final expected = check == 1 ? DavCreation.skipped : DavCreation.uncertain;
+
+    test('grant lookup failure at check $check stays local', () async {
+      final dir = _Collection();
+      dir.onCheck = (count) {
+        if (count == check) throw Exception('private collection URL');
+      };
+      dir.result.complete(201);
+      final op = DavPieceCreate(dir);
+      expect(await op.create(_key, _piece()), expected);
+      expect(await op.create(_key, _piece()), DavCreation.skipped);
+      expect(dir.writes, check - 1);
+    });
+
+    test('cancellation inside grant check $check overrides approval', () async {
+      for (final status in [201, 412]) {
+        final dir = _Collection();
+        final op = DavPieceCreate(dir);
+        dir.onCheck = (count) {
+          if (count == check) op.cancel();
+        };
+        dir.result.complete(status);
+        expect(await op.create(_key, _piece()), expected);
+        expect(dir.writes, check - 1);
+      }
+    });
+  }
 
   test('cancel before dispatch prevents a write', () async {
     final dir = _Collection();
