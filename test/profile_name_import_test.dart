@@ -65,6 +65,38 @@ void main() {
     expect(writes, isEmpty);
   });
 
+  testWidgets('a route result alone cannot approve import', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    Navigator.pop(tester.element(find.byType(AlertDialog)), true);
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('stale cancel cannot close another dialog', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final cancel = tester.widget<TextButton>(find.byType(TextButton));
+    final other = showDialog<bool>(
+      context: tester.element(find.byType(Scaffold)),
+      builder: (_) => const AlertDialog(title: Text('Other')),
+    );
+    await tester.pumpAndSettle();
+    cancel.onPressed!();
+    await tester.pumpAndSettle();
+    expect(find.text('Other'), findsOneWidget);
+    Navigator.pop(tester.element(find.text('Other')));
+    await tester.pumpAndSettle();
+    expect(await other, isNull);
+    await tester.tap(find.byType(TextButton));
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(writes, isEmpty);
+  });
+
   testWidgets('revocation removes the preview and apply action', (
     tester,
   ) async {
