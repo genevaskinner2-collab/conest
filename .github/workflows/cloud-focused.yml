@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M46 avatar cache at 1bdc670b03
+run-name: M46 name import at 1bc0ad9537
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1bdc670b036f83333579312128ef55aa068481a9
+          ref: 1bc0ad95373c25e2ff0e25b79271d48b9bb6c151
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
-            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart || {
+            dart format lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git diff -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git restore -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_name_import_test.dart
