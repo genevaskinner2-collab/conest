@@ -104,15 +104,16 @@ final class TelegramPiece {
   /// Cleanup is a separate paced operation. Preserve the journal on errors
   /// so a restart never guesses whether the server removed the message.
   Future<bool> cleanup() async {
-    if (_busy || !_active || !_journal.authenticatedCompletion(_piece)) {
-      return false;
-    }
-    final post = _journal.owned(_piece);
-    if (post == null || post.piece != _piece || post.messageId <= 0) {
-      return false;
-    }
+    if (_busy) return false;
+    // Permission and journal callbacks can reenter cleanup or cancel it.
     _busy = true;
     try {
+      if (!_active || !_journal.authenticatedCompletion(_piece)) return false;
+      final post = _journal.owned(_piece);
+      if (post == null || post.piece != _piece || post.messageId <= 0) {
+        return false;
+      }
+      if (!_active) return false;
       final deleted = await _api.call('deleteMessage', {
         'chat_id': _piece.chatId,
         'message_id': post.messageId,
