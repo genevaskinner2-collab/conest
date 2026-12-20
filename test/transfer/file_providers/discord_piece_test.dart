@@ -156,6 +156,33 @@ void main() {
     expect(api.calls, ['POST', 'DELETE']);
   });
 
+  test('completion withdrawn during lookup prevents deletion', () async {
+    expect(await start().send(api.frame), isTrue);
+    journal.complete.add(_id);
+    journal.onLookup = () => journal.complete.remove(_id);
+    expect(await start().cleanup(), isFalse);
+    expect(api.calls, ['POST']);
+    journal.onLookup = null;
+    expect(journal.owned(_id), _message);
+    journal.complete.add(_id);
+    expect(await start().cleanup(), isTrue);
+    expect(api.calls, ['POST', 'DELETE']);
+  });
+
+  test('permission check cannot redirect or delete a replaced post', () async {
+    expect(await start().send(api.frame), isTrue);
+    journal.complete.add(_id);
+    const replacement = '555555555555555555';
+    var checks = 0;
+    final task = DiscordPiece(api, journal, _id, () {
+      if (++checks == 2) journal.entries[_id] = replacement;
+      return true;
+    });
+    expect(await task.cleanup(), isFalse);
+    expect(api.calls, ['POST']);
+    expect(journal.owned(_id), replacement);
+  });
+
   test('lost reply keeps the reservation without ownership', () async {
     final gate = api.gate = Completer<void>();
     final pending = start().send(api.frame);
