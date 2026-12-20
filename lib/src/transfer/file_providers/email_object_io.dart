@@ -100,15 +100,16 @@ final class EmailObjectIo {
           return dispatched;
         },
       );
+      if (!dispatched) return MailSubmission.skipped;
+      return _active ? MailSubmission.accepted : MailSubmission.uncertain;
     } on Exception {
-      // A lost acknowledgement must not trigger a blind retry.
+      // A lost acknowledgement or failed final permission check cannot
+      // rule out delivery once dispatch was authorized.
       if (dispatched) return MailSubmission.uncertain;
       rethrow;
     } finally {
       pending = false;
     }
-    if (!dispatched) return MailSubmission.skipped;
-    return _active ? MailSubmission.accepted : MailSubmission.uncertain;
   }
 
   Future<Uint8List?> fetch(ObjectImap imap) async {
