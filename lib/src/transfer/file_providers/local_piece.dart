@@ -8,8 +8,8 @@ import 'package:crypto/crypto.dart';
 /// open only regular children relative to its pinned handle, refuse links,
 /// reject trailing bytes and stop I/O on cancellation. No path fallback.
 abstract interface class OwnedPieceDirectory {
-  /// Check the current local grant for this authenticated descriptor binding.
-  bool allows(String binding);
+  /// Match all three fields against the current authenticated descriptor.
+  bool allows(String binding, int length, String digest);
 
   Future<Uint8List?> readExact(
     String binding,
@@ -49,8 +49,14 @@ final class LocalPieceRead {
       return null;
     }
 
+    // A grant lookup can itself cancel the read on account change.
+    bool authorized() =>
+        !_stop.isCompleted &&
+        _directory.allows(binding, length, digest) &&
+        !_stop.isCompleted;
+
     try {
-      if (!_directory.allows(binding)) return null;
+      if (!authorized()) return null;
       final data = await Future.any<Uint8List?>([
         _directory.readExact(binding, length, _stop.future),
         _stop.future.then((_) => null),
@@ -60,10 +66,7 @@ final class LocalPieceRead {
       }
       final bytes = Uint8List.fromList(data);
       final verified = await _matches(bytes, digest);
-      if (!verified || _stop.isCompleted || !_directory.allows(binding)) {
-        return null;
-      }
-      return bytes;
+      return verified && authorized() ? bytes : null;
     } on Exception {
       // Storage errors may include private paths.
       return null;

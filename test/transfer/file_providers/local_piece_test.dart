@@ -10,15 +10,17 @@ final _digest = sha256.convert([1, 2, 3]).toString();
 
 class _Directory implements OwnedPieceDirectory {
   bool granted = true;
+  void Function(int)? onCheck;
   int checks = 0;
   int reads = 0;
   final result = Completer<Uint8List?>();
   late Future<void> stop;
 
   @override
-  bool allows(String binding) {
+  bool allows(String binding, int length, String digest) {
     checks++;
-    return granted && binding == _key;
+    onCheck?.call(checks);
+    return granted && binding == _key && length == 3 && digest == _digest;
   }
 
   @override
@@ -61,6 +63,47 @@ void main() {
     final data = await r.fetch(binding: 'cd' * 32, length: 3, digest: _digest);
     expect(data, isNull);
     expect(dir.reads, 0);
+  });
+
+  test('a different length or digest cannot reuse the same grant', () async {
+    final dir = _Directory();
+    for (final (length, digest) in [(2, _digest), (3, 'cd' * 32)]) {
+      final reader = LocalPieceRead(dir);
+      final data = await reader.fetch(
+        binding: _key,
+        length: length,
+        digest: digest,
+      );
+      expect(data, isNull);
+    }
+    expect(dir.checks, 2);
+    expect(dir.reads, 0);
+  });
+
+  test('cancellation inside initial approval prevents storage I/O', () async {
+    final dir = _Directory();
+    final reader = LocalPieceRead(dir);
+    dir.onCheck = (_) => reader.cancel();
+    expect(await _read(reader), isNull);
+    expect(dir.reads, 0);
+  });
+
+  test('final approval cannot release bytes after cancellation', () async {
+    final dir = _Directory();
+    final reader = LocalPieceRead(dir);
+    dir.onCheck = (count) {
+      if (count == 2) reader.cancel();
+    };
+    final bytes = Uint8List.fromList([1, 2, 3]);
+    dir.result.complete(bytes);
+    expect(await _read(reader), isNull);
+    expect(dir.checks, 2);
+    expect(await _read(reader), isNull);
+    expect(dir.reads, 1);
+
+    final fresh = _Directory();
+    fresh.result.complete(bytes);
+    expect(await _read(LocalPieceRead(fresh)), [1, 2, 3]);
   });
 
   test('returns an independent verified copy only once', () async {
