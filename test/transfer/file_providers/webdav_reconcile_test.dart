@@ -10,6 +10,7 @@ final _digest = sha256.convert([1, 2, 3]).toString();
 
 class _Grant implements DavReadGrant {
   bool live = true;
+  void Function(int)? onCheck;
   int checks = 0;
   int reads = 0;
   final response = Completer<int>();
@@ -19,6 +20,7 @@ class _Grant implements DavReadGrant {
   @override
   bool allows(String binding, int length, String digest) {
     checks++;
+    onCheck?.call(checks);
     return live && binding == _key && length == 3 && digest == _digest;
   }
 
@@ -106,6 +108,37 @@ void main() {
       grant.response.complete(status);
       expect(await pending, isFalse);
     }
+  });
+
+  test('cancellation inside the first approval prevents GET', () async {
+    final grant = _Grant();
+    final op = DavReconciliation(grant);
+    grant.onCheck = (_) => op.cancel();
+    expect(await op.matches(_key, 3, _digest), isFalse);
+    expect(grant.reads, 0);
+  });
+
+  test('final approval cannot revive a cancelled match', () async {
+    final grant = _Grant();
+    final op = DavReconciliation(grant);
+    grant.onCheck = (count) {
+      if (count == 2) op.cancel();
+    };
+    final bytes = Uint8List.fromList([1, 2, 3]);
+    final pending = op.matches(_key, 3, _digest);
+    expect(grant.send(bytes), isTrue);
+    grant.response.complete(200);
+    expect(await pending, isFalse);
+    expect(grant.checks, 2);
+    expect(grant.send(bytes), isFalse);
+    expect(await op.matches(_key, 3, _digest), isFalse);
+    expect(grant.reads, 1);
+
+    final fresh = _Grant();
+    final retry = _check(fresh);
+    expect(fresh.send(bytes), isTrue);
+    fresh.response.complete(200);
+    expect(await retry, isTrue);
   });
 
   test('revocation invalidates a successful response', () async {

@@ -50,10 +50,14 @@ final class DavReconciliation {
       return false;
     }
     _started = true;
+    // A grant lookup can itself trigger cancellation on account change.
+    bool authorized() =>
+        !_stop.isCompleted &&
+        _grant.allows(binding, length, digest) &&
+        !_stop.isCompleted;
+
     try {
-      if (!_grant.allows(binding, length, digest) || _stop.isCompleted) {
-        return false;
-      }
+      if (!authorized()) return false;
       final bytes = Uint8List(length);
       var offset = 0;
       var reading = true;
@@ -74,9 +78,7 @@ final class DavReconciliation {
       ]);
       reading = false;
       if (_stop.isCompleted || status != 200 || offset != length) return false;
-      return await _hash(bytes) == digest &&
-          !_stop.isCompleted &&
-          _grant.allows(binding, length, digest);
+      return await _hash(bytes) == digest && authorized();
     } on Exception {
       return false;
     } finally {
