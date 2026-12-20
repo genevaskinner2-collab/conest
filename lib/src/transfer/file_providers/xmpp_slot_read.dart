@@ -11,6 +11,7 @@ final class XmppSlotRead {
   XmppSlotRead(this._newClient, {required this.allows});
 
   /// Check current account policy and the authenticated offer together.
+  /// Called synchronously on each chunk. Keep this check in memory.
   /// Match the full URL including its query. HTTPS alone is insufficient.
   final bool Function(Uri slot, int length, String digest) allows;
 
@@ -62,9 +63,11 @@ final class XmppSlotRead {
       final client = _client = _newClient();
       if (_cancelled) return null;
       client.autoUncompress = false;
-      final request = await client.getUrl(slot).timeout(timeout);
       if (!authorized()) return null;
+      final request = await client.getUrl(slot).timeout(timeout);
+      if (_cancelled) return null;
       request.followRedirects = false;
+      if (!authorized()) return null;
       final response = await request.close().timeout(timeout);
       if (!authorized() || response.statusCode != HttpStatus.ok) return null;
       final size = response.contentLength;
@@ -73,11 +76,11 @@ final class XmppSlotRead {
       final bytes = Uint8List(length);
       var offset = 0;
       await for (final chunk in response.timeout(timeout)) {
-        if (_cancelled || chunk.length > length - offset) return null;
+        if (!authorized() || chunk.length > length - offset) return null;
         bytes.setRange(offset, offset + chunk.length, chunk);
         offset += chunk.length;
       }
-      if (_cancelled || offset != length) return null;
+      if (!authorized() || offset != length) return null;
       _close();
       final hash = length <= 64 * 1024
           ? _hash(bytes)

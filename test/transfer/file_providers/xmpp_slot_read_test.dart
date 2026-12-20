@@ -30,8 +30,18 @@ class _Response extends Fake implements HttpClientResponse {
 
 class _Request extends Fake implements HttpClientRequest {
   final response = _Response();
+  void Function()? onConfigure;
+  bool _followRedirects = true;
+
   @override
-  bool followRedirects = true;
+  bool get followRedirects => _followRedirects;
+
+  @override
+  set followRedirects(bool value) {
+    _followRedirects = value;
+    onConfigure?.call();
+  }
+
   bool sent = false;
 
   @override
@@ -127,6 +137,38 @@ void main() {
     await denied(_slot.replace(query: 'ticket=other'), 3, digest);
     await denied(_slot, 4, digest);
     await denied(_slot, 3, 'a' * 64);
+  });
+
+  test('revocation during client creation prevents connection', () async {
+    reader = XmppSlotRead(() {
+      granted = false;
+      return client;
+    }, allows: allows);
+    expect(await read(), isNull);
+    expect(client.opens, 0);
+    expect(client.closed, isTrue);
+  });
+
+  test('revocation during request setup prevents dispatch', () async {
+    client.request.onConfigure = () => granted = false;
+    expect(await read(), isNull);
+    expect(client.opens, 1);
+    expect(client.request.sent, isFalse);
+    expect(client.closed, isTrue);
+  });
+
+  test('revocation during streaming stops at the next chunk', () async {
+    var drained = false;
+    response.body = (() async* {
+      yield [1];
+      granted = false;
+      yield [2];
+      drained = true;
+      yield [3];
+    })();
+    expect(await read(), isNull);
+    expect(drained, isFalse);
+    expect(client.closed, isTrue);
   });
 
   test('revocation while opening stops dispatch', () async {
