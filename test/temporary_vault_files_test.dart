@@ -38,6 +38,39 @@ void main() {
     await second.close();
   });
 
+  test(
+    'rejects linked vault files and sidecars before use',
+    () async {
+      final profile = File(p.join(parent.path, 'permanent'));
+      await profile.writeAsString('keep');
+      for (final suffix in ['', '.bak', '.tmp', '.groups']) {
+        final files = await TemporaryVaultFiles.create(parent);
+        final vault = await files.vaultFile();
+        final target = suffix == '.groups' ? parent.path : profile.path;
+        await Link('${vault.path}$suffix').create(target);
+        await expectLater(files.vaultFile(), throwsStateError);
+        await files.close();
+        expect(await vault.parent.exists(), isFalse);
+        expect(await profile.readAsString(), 'keep');
+      }
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'refuses a dangling staging link without creating its target',
+    () async {
+      final files = await TemporaryVaultFiles.create(parent);
+      final vault = await files.vaultFile();
+      final target = File(p.join(parent.path, 'outside'));
+      await Link('${vault.path}.recover.tmp').create(target.path);
+      await expectLater(files.vaultFile(), throwsStateError);
+      await files.close();
+      expect(await target.exists(), isFalse);
+    },
+    skip: Platform.isWindows,
+  );
+
   test('repeated close never deletes a reused path', () async {
     final files = await TemporaryVaultFiles.create(parent);
     final vault = await files.vaultFile();
