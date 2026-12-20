@@ -40,7 +40,16 @@ Future<bool> confirmProfileNameImport(
     return false;
   }
 
-  final accepted = await showDialog<bool>(
+  // A generic route result (including true) is not explicit approval.
+  // Only this dialog's Apply action holds the per-preview token.
+  final approval = Object();
+  void finish(BuildContext dialog, [Object? result]) {
+    if (dialog.mounted && ModalRoute.of(dialog)?.isCurrent == true) {
+      Navigator.pop(dialog, result);
+    }
+  }
+
+  final accepted = await showDialog<Object>(
     context: context,
     builder: (dialog) => ValueListenableBuilder<ProfileNamePreview?>(
       valueListenable: preview,
@@ -64,16 +73,12 @@ Future<bool> confirmProfileNameImport(
               : null,
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(dialog, false),
+              onPressed: () => finish(dialog),
               child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
             ),
             if (valid)
               FilledButton(
-                onPressed: () {
-                  if (ModalRoute.of(dialog)?.isCurrent == true) {
-                    Navigator.pop(dialog, true);
-                  }
-                },
+                onPressed: () => finish(dialog, approval),
                 child: Text(applyLabel),
               ),
           ],
@@ -81,7 +86,7 @@ Future<bool> confirmProfileNameImport(
       },
     ),
   );
-  if (accepted != true ||
+  if (!identical(accepted, approval) ||
       !context.mounted ||
       !identical(preview.value, original)) {
     return false;
