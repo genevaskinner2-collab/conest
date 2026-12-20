@@ -15,6 +15,10 @@ class _Writer implements OwnedPieceWriter {
   late Future<void> stop;
   bool granted = true;
   int checks = 0;
+  int publishes = 0;
+  Completer<void>? stage;
+  bool bypass = false;
+  late bool Function() lastCheck;
   bool unavailable = false;
 
   @override
@@ -28,8 +32,9 @@ class _Writer implements OwnedPieceWriter {
   Future<bool> createExclusive(
     String binding,
     Uint8List sealed,
-    Future<void> cancelled,
-  ) {
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  }) async {
     expect(granted, isTrue);
     expect(checks, 1);
     expect(binding, _key);
@@ -37,7 +42,12 @@ class _Writer implements OwnedPieceWriter {
     expect(() => sealed[0] = 9, throwsUnsupportedError);
     expect(started.isCompleted, isFalse);
     stop = cancelled;
+    lastCheck = authorize;
     started.complete();
+    if (stage != null) await stage!.future;
+    if (bypass) return true;
+    if (!authorize()) throw Exception('publication denied');
+    publishes++;
     return result.future;
   }
 }
@@ -78,7 +88,7 @@ void main() {
     expect(await op.create(_key, input), LocalCreation.skipped);
     writer.result.complete(true);
     expect(await pending, LocalCreation.created);
-    expect(writer.checks, 2);
+    expect(writer.checks, 3);
   });
 
   test('restart with a fresh grant reports a collision honestly', () async {
@@ -93,7 +103,7 @@ void main() {
     final op = LocalPieceCreate(writer);
     expect(await op.create(_key, _piece()), LocalCreation.conflict);
     expect(await op.create(_key, _piece()), LocalCreation.skipped);
-    expect(writer.checks, 2);
+    expect(writer.checks, 3);
   });
 
   test('cancellation during hashing skips storage', () async {
@@ -103,6 +113,48 @@ void main() {
     op.cancel();
     expect(await pending, LocalCreation.skipped);
     expect(writer.checks, 0);
+  });
+
+  for (final change in ['revoke', 'cancel', 'unavailable']) {
+    test('staged write refuses $change before publication', () async {
+      final writer = _Writer();
+      final gate = writer.stage = Completer<void>();
+      final op = LocalPieceCreate(writer);
+      final pending = op.create(_key, _piece());
+      await writer.started.future;
+      switch (change) {
+        case 'revoke':
+          writer.granted = false;
+        case 'cancel':
+          op.cancel();
+        case 'unavailable':
+          writer.unavailable = true;
+      }
+      gate.complete();
+      expect(await pending, LocalCreation.uncertain);
+      writer.granted = true;
+      writer.unavailable = false;
+      expect(writer.lastCheck(), isFalse);
+      expect(writer.publishes, 0);
+    });
+  }
+
+  test('a writer cannot certify creation without approval', () async {
+    final writer = _Writer()..bypass = true;
+    final op = LocalPieceCreate(writer);
+    expect(await op.create(_key, _piece()), LocalCreation.uncertain);
+    expect(writer.lastCheck(), isFalse);
+    expect(writer.publishes, 0);
+  });
+
+  test('publication approval cannot be reused while awaiting sync', () async {
+    final writer = _Writer();
+    final pending = LocalPieceCreate(writer).create(_key, _piece());
+    await writer.started.future;
+    expect(writer.publishes, 1);
+    expect(writer.lastCheck(), isFalse);
+    writer.result.complete(true);
+    expect(await pending, LocalCreation.created);
   });
 
   test('cancellation during publish cannot certify a late success', () async {

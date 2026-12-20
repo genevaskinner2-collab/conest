@@ -10,14 +10,16 @@ abstract interface class OwnedPieceWriter {
   bool allows(String binding, int length, String digest);
 
   /// Publish one complete child relative to the pinned directory handle.
-  /// Refuse links and replacement. Recheck authority before atomic publish.
+  /// Refuse links and replacement. After staging, call [authorize] once
+  /// immediately before atomic publication without yielding. Abort on denial.
   /// Abort on cancellation and clean up only this attempt's staging file.
   /// Return true after durable creation, false on collision, throw otherwise.
   Future<bool> createExclusive(
     String binding,
     Uint8List sealed,
-    Future<void> cancelled,
-  );
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  });
 }
 
 /// A collision or uncertain outcome requires a fresh authorized read after
@@ -58,18 +60,36 @@ final class LocalPieceCreate {
         !_stop.isCompleted;
 
     var attempted = false;
+    var pending = true;
+    var approved = false;
+    bool authorizePublish() {
+      if (!pending) return false;
+      pending = false;
+      approved = authorized();
+      return approved;
+    }
+
     try {
       if (!authorized()) return LocalCreation.skipped;
       attempted = true;
       final created = await Future.any<bool?>([
-        _writer.createExclusive(binding, bytes, _stop.future),
+        _writer.createExclusive(
+          binding,
+          bytes,
+          _stop.future,
+          authorize: authorizePublish,
+        ),
         _stop.future.then((_) => null),
       ]);
-      if (created == null || !authorized()) return LocalCreation.uncertain;
+      if (created == null || !approved || !authorized()) {
+        return LocalCreation.uncertain;
+      }
       return created ? LocalCreation.created : LocalCreation.conflict;
     } on Exception {
       // Storage exceptions can include private paths.
       return attempted ? LocalCreation.uncertain : LocalCreation.skipped;
+    } finally {
+      pending = false;
     }
   }
 }
