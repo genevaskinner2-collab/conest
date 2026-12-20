@@ -52,6 +52,39 @@ void main() {
     expect(resolveWindowsNotification(open, registry), isNull);
   });
 
+  test('broken UTF-16 cannot consume a valid reply', () {
+    final registry = _Registry();
+    for (final text in ['x\uD800', '\uDC00x', 'a\uD800\uD800b']) {
+      final bad = {...reply, 'text': text};
+      expect(resolveWindowsNotification(bad, registry), isNull);
+    }
+    expect(registry.calls, 0);
+    final text = '😀' * 2048;
+    final valid = {...reply, 'text': text};
+    expect(resolveWindowsNotification(valid, registry)?.text, text);
+    expect(registry.calls, 1);
+  });
+
+  test('invalid notification IDs never reach the registry', () {
+    final registry = _Registry();
+    for (final id in ['a\u0000b', 'a\nb', 'a\u007fb', 'a\uDC00']) {
+      final bad = {...open, 'notificationId': id};
+      expect(resolveWindowsNotification(bad, registry), isNull);
+    }
+    expect(registry.calls, 0);
+    expect(resolveWindowsNotification(open, registry)?.target, _first);
+  });
+
+  test('blank read boundaries cannot produce an intent', () {
+    final registry = _Registry();
+    registry.entries['b'] = (
+      accountId: 'two',
+      chat: 'same',
+      throughMessageId: '  ',
+    );
+    expect(resolveWindowsNotification(read, registry), isNull);
+  });
+
   test('an unoffered reply cannot consume the read action', () {
     final registry = _Registry();
     final bad = {...reply, 'notificationId': 'b'};
