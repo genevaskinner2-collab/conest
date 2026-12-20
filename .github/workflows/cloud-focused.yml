@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M63 manual clipboard send at 514bbc0372
+run-name: M63 manual clipboard send at 847b380b95
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 514bbc0372c665ed424a8154524d5469764257c0
+          ref: 847b380b95dd3eeb0dd4c594f04c537aa1adfe9e
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
