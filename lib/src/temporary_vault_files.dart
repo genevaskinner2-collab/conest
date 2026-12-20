@@ -30,6 +30,14 @@ final class TemporaryVaultFiles {
   Future<File> vaultFile() async {
     if (_closed) throw StateError('Temporary vault closed');
     await _checkOwner();
+    // VaultStore derives backup, staging and directory names from this
+    // path. Check direct children only, without walking session data.
+    // Cleanup must still be able to unlink these entries.
+    await for (final entry in _root.list(followLinks: false)) {
+      if (entry is Link) {
+        throw StateError('Unexpected link in temporary vault');
+      }
+    }
     if (_closed) throw StateError('Temporary vault closed');
     return File(p.join(_root.path, 'conest.vault'));
   }
