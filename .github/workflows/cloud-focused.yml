@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 Telegram piece at 3f52f6d34d
+run-name: M53 email cleanup at 8c8aa7d1c6
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3f52f6d34d4c8daea018093899bc35c6fcbd7db2
+          ref: 8c8aa7d1c64a9d4085f3431a89cf81561aeb9703
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/telegram/telegram_bot_api.dart lib/src/limits/network_limiter.dart lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart || {
-            dart format lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart || {
+            dart format lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+            git diff -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+            git restore -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/telegram_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/email_cleanup_test.dart
