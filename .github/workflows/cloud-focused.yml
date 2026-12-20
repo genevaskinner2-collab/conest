@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 email digest at 7b834090c9
+run-name: M53 SMTP dispatch at 821d9c2b2a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7b834090c95b7981fd0ae1bdedafd8098cf16ce1
+          ref: 821d9c2b2af741c8e006d817185e08d89761419c
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
