@@ -138,6 +138,35 @@ void main() {
         ),
       );
 
+  testWidgets('large text keeps setup reachable on a short screen', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 240);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+    final port = _Port();
+    final install = _attempt(port);
+    await tester.pumpWidget(panel(install, () => fail('Unexpected success')));
+    expect(tester.takeException(), isNull);
+    expect(port.opened, isNull);
+    for (final label in ['Read message history', 'Open invite', 'Cancel']) {
+      await tester.ensureVisible(find.text(label));
+      await tester.pumpAndSettle();
+      expect(find.text(label).hitTestable(), findsOneWidget);
+    }
+    await tester.ensureVisible(find.text('Open invite'));
+    await tester.tap(find.text('Open invite'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Verify access'));
+    await tester.pumpAndSettle();
+    expect(find.text('Verify access').hitTestable(), findsOneWidget);
+    expect(port.checks, 0);
+  });
+
   testWidgets('a repeated invite tap cannot verify access', (tester) async {
     final port = _Port();
     final install = _attempt(port);
