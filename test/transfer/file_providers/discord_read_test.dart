@@ -12,10 +12,16 @@ const _recipient = '222222222222222222';
 const _channel = '333333333333333333';
 const _message = '444444444444444444';
 
-DiscordPieceRef _ref(int size, {String message = _message}) => (
-  sender: _sender,
-  recipient: _recipient,
-  channel: _channel,
+DiscordPieceRef _ref(
+  int size, {
+  String sender = _sender,
+  String recipient = _recipient,
+  String channel = _channel,
+  String message = _message,
+}) => (
+  sender: sender,
+  recipient: recipient,
+  channel: channel,
   message: message,
   length: size,
   digest: sha256.convert(Uint8List(size)).toString(),
@@ -75,6 +81,35 @@ void main() {
     }
     final denied = DiscordPieceRead(() => fail('opened'), (_) => false);
     expect(await denied.fetch(_ref(1)), isNull);
+  });
+
+  for (final id in ['0$_sender', '18446744073709551616']) {
+    for (final entry in {
+      'sender': _ref(1, sender: id),
+      'recipient': _ref(1, recipient: id),
+      'channel': _ref(1, channel: id),
+      'message': _ref(1, message: id),
+    }.entries) {
+      test('rejects ${entry.key} $id before authorization', () async {
+        final read = DiscordPieceRead(
+          () => fail('opened'),
+          (_) => fail('requested authorization'),
+        );
+        expect(await read.fetch(entry.value), isNull);
+      });
+    }
+  }
+
+  test('accepts the largest unsigned 64-bit sender ID', () async {
+    const sender = '18446744073709551615';
+    final api = _Api();
+    api.response.complete({
+      ..._post(1),
+      'author': {'id': sender, 'bot': true},
+    });
+    final read = DiscordPieceRead(() => api, (_) => true);
+    expect(await read.fetch(_ref(1, sender: sender)), [0]);
+    expect(api.closes, 1);
   });
 
   test('revocation during open prevents GET and denied restart', () async {
