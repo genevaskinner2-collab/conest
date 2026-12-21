@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M40 Discord setup at 6f98013b3b
+run-name: Matrix refresh at a064092d8d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6f98013b3b8dc80edc2f5a2f6a5657314a4e0d77
+          ref: a064092d8d55d0cd436558d36cb8aa8470c066d2
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 8fe237287a3af1c3872c65224eafef56449923fb HEAD
+        run: git diff --check 6926cc24f38425865fc4ce541f849da0723ac977 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/discord/discord_api.dart lib/src/limits/network_limiter.dart lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_oauth.dart lib/src/matrix_timeline.dart test/matrix_service_test.dart lib/src/matrix_service.dart test/provider_own_profile_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart || {
-            dart format lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/matrix_service.dart test/provider_own_profile_test.dart || {
+            dart format lib/src/matrix_service.dart test/provider_own_profile_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+            git diff -- lib/src/matrix_service.dart test/provider_own_profile_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+            git restore -- lib/src/matrix_service.dart test/provider_own_profile_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_service.dart test/provider_own_profile_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/discord/discord_bot_install_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/provider_own_profile_test.dart test/matrix_service_test.dart
