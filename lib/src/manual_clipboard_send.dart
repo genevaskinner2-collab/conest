@@ -95,6 +95,9 @@ class ManualClipboardSend {
         _state = ClipboardSendState.empty;
       } else if (_tooLarge(text)) {
         _state = ClipboardSendState.tooLarge;
+      } else if (text.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff)) {
+        // UTF-8 would silently replace an unpaired surrogate on send.
+        _state = ClipboardSendState.unavailable;
       } else if (text.trim().isEmpty) {
         _state = ClipboardSendState.empty;
       } else {
