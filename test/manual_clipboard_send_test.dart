@@ -76,32 +76,34 @@ void main() {
   });
 
   for (final field in ['account', 'device', 'key']) {
-    test('blank $field blocks clipboard access before paste', () async {
-      final ClipboardTarget invalid = (
-        session: session,
-        accountId: field == 'account' ? ' ' : phone.accountId,
-        deviceId: field == 'device' ? '\t' : phone.deviceId,
-        keyFingerprint: field == 'key' ? ' \n' : phone.keyFingerprint,
-      );
-      final attempt = ManualClipboardSend(
-        target: invalid,
-        confirmedTarget: () => invalid,
-        readText: () async {
-          reads++;
-          return 'private';
-        },
-        enqueue: (to, text) async {
-          submissions.add((to, text));
-          return true;
-        },
-      );
-      await attempt.paste();
-      await attempt.send();
-      expect(reads, 0);
-      expect(attempt.preview, isNull);
-      expect(submissions, isEmpty);
-      expect(attempt.state, ClipboardSendState.targetChanged);
-    });
+    for (final value in [' \t\n', 'a\ud800', '\udfffz']) {
+      test('invalid $field (${value.codeUnits}) blocks paste', () async {
+        final ClipboardTarget invalid = (
+          session: session,
+          accountId: field == 'account' ? value : phone.accountId,
+          deviceId: field == 'device' ? value : phone.deviceId,
+          keyFingerprint: field == 'key' ? value : phone.keyFingerprint,
+        );
+        final attempt = ManualClipboardSend(
+          target: invalid,
+          confirmedTarget: () => invalid,
+          readText: () async {
+            reads++;
+            return 'private';
+          },
+          enqueue: (to, text) async {
+            submissions.add((to, text));
+            return true;
+          },
+        );
+        await attempt.paste();
+        await attempt.send();
+        expect(reads, 0);
+        expect(attempt.preview, isNull);
+        expect(submissions, isEmpty);
+        expect(attempt.state, ClipboardSendState.targetChanged);
+      });
+    }
   }
 
   test('dismissal ignores a late clipboard result', () async {
