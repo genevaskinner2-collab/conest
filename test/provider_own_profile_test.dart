@@ -24,7 +24,7 @@ class _Native implements MatrixNativeApi {
   ]) async {
     switch (op) {
       case 'restore':
-        return _session;
+        return parameters['session']! as Map<String, dynamic>;
       case 'start_sync':
       case 'rooms':
       case 'logout':
@@ -94,6 +94,30 @@ void main() {
       expect(await service.previewOwnProfile(_room), isNull);
     });
   }
+
+  test('a late refresh cannot replace the same user’s new device', () async {
+    const next = {'userId': '@me:example.org', 'deviceId': 'NEW'};
+    await service.signOut();
+    await service.restore(next);
+    final pending = service.previewOwnProfile(_room);
+    api.refresh();
+    expect(service.session, next);
+    expect(saved, [_session, null, next]);
+    api.profile.complete({'displayName': 'Current'});
+    expect((await pending)?.displayName, 'Current');
+  });
+
+  test('a refresh needs both matching user and device IDs', () {
+    for (final stale in [
+      {'userId': '@other:example.org', 'deviceId': 'D'},
+      {'userId': _session['userId']},
+      {'deviceId': 'D'},
+    ]) {
+      api.stream.add({'type': 'session', 'session': stale});
+      expect(service.session, _session);
+      expect(saved, [_session]);
+    }
+  });
 
   test('a valid refresh keeps a pending preview usable', () async {
     final pending = service.previewOwnProfile(_room);
