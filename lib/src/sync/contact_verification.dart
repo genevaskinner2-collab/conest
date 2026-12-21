@@ -22,17 +22,21 @@ class ContactVerification {
     'at': at.toUtc().toIso8601String(),
   };
 
+  static bool _validDeviceId(String id) =>
+      id.length <= 160 && id.trim().isNotEmpty;
+
+  static bool _validKeyHash(String hash) =>
+      hash.length <= 64 && hash.trim().isNotEmpty;
+
   static ContactVerification? tryFromJson(Object? json) {
     if (json is! Map) return null;
     final by = json['by'];
     final keys = json['keys'];
     final time = json['at'];
     if (by is! String ||
-        by.isEmpty ||
-        by.length > 160 ||
+        !_validDeviceId(by) ||
         keys is! String ||
-        keys.isEmpty ||
-        keys.length > 64 ||
+        !_validKeyHash(keys) ||
         time is! String ||
         time.length > 40) {
       return null;
@@ -59,10 +63,10 @@ class ContactVerification {
     required String currentKeyHash,
     required AccountDeviceList? devices,
   }) {
-    if (accountId.isEmpty ||
-        localDeviceId.isEmpty ||
-        byDeviceId.isEmpty ||
-        keyHash.isEmpty ||
+    if (accountId.trim().isEmpty ||
+        !_validDeviceId(localDeviceId) ||
+        !_validDeviceId(byDeviceId) ||
+        !_validKeyHash(keyHash) ||
         keyHash != currentKeyHash) {
       return false;
     }
