@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M43 Notification routes at ab02e61bbf
+run-name: M43 Notification routes at 10da1f14d9
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ab02e61bbf70327ce1ab57ef8b8c31824ad4d3c4
+          ref: 10da1f14d9b1fa6c19133b3008eb0b98483bd6ca
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
