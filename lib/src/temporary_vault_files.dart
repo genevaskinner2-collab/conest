@@ -12,6 +12,11 @@ final class TemporaryVaultFiles {
   final Directory _marker;
   Future<void>? _closing;
   bool _closed = false;
+  bool _rootRemovalFailed = false;
+
+  /// Vault data and the ownership marker were removed, but the final
+  /// directory deletion failed. The path is no longer ours to retry.
+  bool get rootRemovalFailed => _rootRemovalFailed;
 
   /// Never adopt an existing vault or infer ownership from a name prefix.
   static Future<TemporaryVaultFiles> create(Directory parent) async {
@@ -52,8 +57,9 @@ final class TemporaryVaultFiles {
     }
   }
 
-  /// Drain all writers first. Failure permits another cleanup attempt but
-  /// never reopens the vault. Successful close makes later calls inert.
+  /// Drain writers first. Cleanup can be retried until the marker is gone.
+  /// After that, every close returns the original result, including errors.
+  /// Neither kind of failure reopens the vault.
   Future<void> close() {
     _closed = true;
     return _closing ??= _remove();
@@ -70,9 +76,16 @@ final class TemporaryVaultFiles {
         }
       }
       await _marker.delete();
-      await _root.delete();
     } catch (_) {
       _closing = null;
+      rethrow;
+    }
+
+    // Keep _closing even on failure. A replacement could reuse both names.
+    try {
+      await _root.delete();
+    } catch (_) {
+      _rootRemovalFailed = true;
       rethrow;
     }
   }

@@ -72,6 +72,7 @@ void main() {
     expect(first.close(), same(closing));
     await expectLater(first.vaultFile(), throwsStateError);
     await closing;
+    expect(first.rootRemovalFailed, isFalse);
     expect(await vault.parent.exists(), isFalse);
     expect(await profile.readAsString(), 'permanent');
     expect(await other.readAsString(), 'second');
@@ -123,6 +124,7 @@ void main() {
     await vault.writeAsString('temporary');
     final closing = files.close();
     await expectLater(closing, throwsA(same(locked.failure)));
+    expect(files.rootRemovalFailed, isTrue);
     expect(await root.list().toList(), isEmpty);
     await expectLater(files.vaultFile(), throwsStateError);
 
@@ -158,6 +160,7 @@ void main() {
     await vault.writeAsString('replacement');
     await expectLater(files.vaultFile(), throwsStateError);
     await expectLater(files.close(), throwsStateError);
+    expect(files.rootRemovalFailed, isFalse);
     expect(await vault.readAsString(), 'replacement');
 
     await vault.delete();
