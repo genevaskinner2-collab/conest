@@ -76,7 +76,12 @@ final class DiscordBotInstall {
     }
   }
 
-  Future<bool> confirm() async {
+  /// Discard evidence if the host can no longer accept this selection.
+  /// A retry must fetch fresh evidence, even for the same channel.
+  Future<bool> confirm({
+    bool Function()? canCommit,
+    void Function()? onConfirmed,
+  }) async {
     if (_state != DiscordInstallState.awaitingConfirmation) return false;
     _state = DiscordInstallState.checking;
     try {
@@ -91,14 +96,19 @@ final class DiscordBotInstall {
         _state = DiscordInstallState.rejected;
         return false;
       }
-      _state = DiscordInstallState.complete;
-      return true;
     } on Exception {
       if (_state != DiscordInstallState.cancelled) {
         _state = DiscordInstallState.failed;
       }
       return false;
     }
+    if (canCommit != null && !canCommit()) {
+      _state = DiscordInstallState.awaitingConfirmation;
+      return false;
+    }
+    _state = DiscordInstallState.complete;
+    onConfirmed?.call();
+    return true;
   }
 
   void cancel() {

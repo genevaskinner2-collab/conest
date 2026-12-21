@@ -55,16 +55,22 @@ class _DiscordBotInstallPanelState extends State<DiscordBotInstallPanel> {
     DiscordBotInstall attempt,
     DiscordInstallState shown,
   ) async {
-    if (!mounted || attempt != widget.install || attempt.state != shown) return;
+    if (!mounted || attempt.state != shown) return;
+    final route = ModalRoute.of(context);
+    bool canCommit() =>
+        mounted && attempt == widget.install && route?.isCurrent != false;
+    if (!canCommit()) return;
     final opening = shown == DiscordInstallState.preview;
     final result = opening
-        ? attempt.open().then((_) => false)
-        : attempt.confirm();
+        ? attempt.open()
+        : attempt.confirm(
+            canCommit: canCommit,
+            onConfirmed: () => widget.onConfirmed(),
+          );
     setState(() {});
-    final confirmed = await result;
+    await result;
     if (!mounted || attempt != widget.install) return;
     setState(() {});
-    if (confirmed) widget.onConfirmed();
   }
 
   @override
