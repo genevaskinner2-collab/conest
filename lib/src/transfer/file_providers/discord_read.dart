@@ -35,15 +35,21 @@ final class DiscordPieceRead {
     api?.close();
   }
 
+  // Reject aliases before comparing bot identities or building the GET path.
+  static bool _validId(String id) =>
+      isDiscordId(id) &&
+      !id.startsWith('0') &&
+      BigInt.parse(id).bitLength <= 64;
+
   bool _authorized(DiscordPieceRef ref) => _allows(ref) && !_stop.isCompleted;
 
   Future<Uint8List?> fetch(DiscordPieceRef ref) async {
     if (_started || _stop.isCompleted) return null;
     _started = true;
-    if (!isDiscordId(ref.sender) ||
-        !isDiscordId(ref.recipient) ||
-        !isDiscordId(ref.channel) ||
-        !isDiscordId(ref.message) ||
+    if (!_validId(ref.sender) ||
+        !_validId(ref.recipient) ||
+        !_validId(ref.channel) ||
+        !_validId(ref.message) ||
         ref.sender == ref.recipient ||
         ref.length < 1 ||
         ref.length > 1500 ||
