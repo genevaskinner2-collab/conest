@@ -75,14 +75,20 @@ WindowsNotificationIntent? resolveWindowsNotification(
     return null;
   }
 
+  // Never repair a consumed route. UTF-8 replacement could redirect it
+  // to a different account, chat or message.
   final target = registry.takeIfCurrent(id, action);
   if (target == null ||
       target.accountId.trim().isEmpty ||
-      target.chat.trim().isEmpty) {
+      target.chat.trim().isEmpty ||
+      _hasUnpairedSurrogate(target.accountId) ||
+      _hasUnpairedSurrogate(target.chat)) {
     return null;
   }
+  final boundary = target.throughMessageId;
+  if (boundary != null && _hasUnpairedSurrogate(boundary)) return null;
   if (action == WindowsNotificationAction.markRead &&
-      (target.throughMessageId?.trim().isEmpty ?? true)) {
+      (boundary?.trim().isEmpty ?? true)) {
     return null;
   }
   return (target: target, action: action, text: text);
