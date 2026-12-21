@@ -196,6 +196,29 @@ void main() {
     expect(journal.owned(_id), replacement);
   });
 
+  test('replacement during authorization prevents dispatch', () async {
+    final replacement = Object();
+    final task = DiscordPiece(api, journal, _id, () {
+      if (journal.entries.containsKey(_id)) journal.entries[_id] = replacement;
+      return true;
+    });
+    expect(await task.send(api.frame), isFalse);
+    expect(journal.entries[_id], same(replacement));
+    expect(api.calls, isEmpty);
+  });
+
+  test('late reply cannot claim a replacement reservation', () async {
+    final gate = api.gate = Completer<void>();
+    final pending = start().send(api.frame);
+    final replacement = journal.entries[_id] = Object();
+    gate.complete();
+    expect(await pending, isFalse);
+    expect(journal.entries[_id], same(replacement));
+    journal.complete.add(_id);
+    expect(await start().cleanup(), isFalse);
+    expect(api.calls, ['POST']);
+  });
+
   test('lost reply keeps the reservation without ownership', () async {
     final gate = api.gate = Completer<void>();
     final pending = start().send(api.frame);
