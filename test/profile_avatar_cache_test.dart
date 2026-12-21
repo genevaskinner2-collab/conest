@@ -130,6 +130,27 @@ void main() {
     expect(source.reads, [_key(1)]);
   });
 
+  for (final invalid in ['a\ud800', 'b\udfff']) {
+    test('rejects malformed profile ID ${invalid.codeUnitAt(1)}', () async {
+      source.offer(1);
+      expect(await cache.preview((profileId: invalid, revision: 'v')), isNull);
+      expect(source.reads, isEmpty);
+    });
+
+    test('rejects malformed revision ${invalid.codeUnitAt(1)}', () async {
+      source.offer(1);
+      expect(await cache.preview((profileId: 'u', revision: invalid)), isNull);
+      expect(source.reads, isEmpty);
+    });
+  }
+
+  test('preserves emoji and literal replacement characters', () async {
+    const key = (profileId: 'u😀', revision: 'v\ufffd');
+    source.offer(1);
+    expect(await cache.preview(key), isNotNull);
+    expect(source.reads, [key]);
+  });
+
   test('malformed keys never reach the provider', () async {
     for (final id in ['', 'x' * 513]) {
       expect(await cache.preview((profileId: id, revision: 'v')), isNull);
