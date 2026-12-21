@@ -122,6 +122,43 @@ void main() {
     expect(bot.calls, ['sendMessage']);
   });
 
+  test('a denied permission check cannot start a nested send', () async {
+    late final TelegramPiece attempt;
+    late final Future<bool> nested;
+    var checks = 0;
+    attempt = TelegramPiece(bot, journal, _piece, () {
+      if (++checks > 1) return true;
+      nested = attempt.send(bot.frame);
+      return false;
+    });
+
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(await nested, isFalse);
+    expect(checks, 1);
+    expect(bot.calls, isEmpty);
+    expect(journal.pending, isEmpty);
+    expect(await attempt.send(bot.frame), isTrue);
+    expect(bot.calls, ['sendMessage']);
+  });
+
+  test('ownership lookup during send cannot start cleanup', () async {
+    final attempt = start();
+    journal.sent = _post;
+    journal.completed = _piece;
+    late final Future<bool> nested;
+    journal.onLookup = () {
+      journal.onLookup = null;
+      nested = attempt.cleanup();
+    };
+
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(await nested, isFalse);
+    expect(journal.sent, _post);
+    expect(bot.calls, isEmpty);
+    expect(await attempt.cleanup(), isTrue);
+    expect(bot.calls, ['deleteMessage']);
+  });
+
   test('revocation at reservation prevents dispatch', () async {
     var checks = 0;
     final attempt = TelegramPiece(bot, journal, _piece, () => ++checks == 1);
