@@ -114,13 +114,7 @@ void main() {
     expect(install.state, DiscordInstallState.failed);
   });
 
-  testWidgets('preview and confirmation are separate user actions', (
-    tester,
-  ) async {
-    final port = _Port();
-    final install = _attempt(port);
-    var completed = 0;
-    await tester.pumpWidget(
+  Widget panel(DiscordBotInstall install, VoidCallback onConfirmed) =>
       MaterialApp(
         home: Scaffold(
           body: DiscordBotInstallPanel(
@@ -138,12 +132,50 @@ void main() {
               failed: 'Check failed',
               complete: 'Verified',
             ),
-            onConfirmed: () => completed++,
+            onConfirmed: onConfirmed,
             onCancel: () => fail('Unexpected cancellation'),
           ),
         ),
-      ),
-    );
+      );
+
+  testWidgets('a repeated invite tap cannot verify access', (tester) async {
+    final port = _Port();
+    final install = _attempt(port);
+    await tester.pumpWidget(panel(install, () => fail('Unexpected success')));
+    final open = tester.widget<FilledButton>(find.byType(FilledButton));
+    await tester.tap(find.text('Open invite'));
+    await tester.pumpAndSettle();
+    expect(install.state, DiscordInstallState.awaitingConfirmation);
+    open.onPressed!();
+    expect(port.checks, 0);
+    expect(install.state, DiscordInstallState.awaitingConfirmation);
+  });
+
+  testWidgets('old buttons cannot act on a replacement attempt', (
+    tester,
+  ) async {
+    final first = _attempt(_Port());
+    final port = _Port();
+    final next = _attempt(port);
+    void unexpected() => fail('Unexpected success');
+    await tester.pumpWidget(panel(first, unexpected));
+    final open = tester.widget<FilledButton>(find.byType(FilledButton));
+    final cancel = tester.widget<TextButton>(find.byType(TextButton));
+    await tester.pumpWidget(panel(next, unexpected));
+    expect(first.state, DiscordInstallState.cancelled);
+    open.onPressed!();
+    cancel.onPressed!();
+    expect(port.opened, isNull);
+    expect(next.state, DiscordInstallState.preview);
+  });
+
+  testWidgets('preview and confirmation are separate user actions', (
+    tester,
+  ) async {
+    final port = _Port();
+    final install = _attempt(port);
+    var completed = 0;
+    await tester.pumpWidget(panel(install, () => completed++));
     for (final label in [
       'Bot $_app',
       'Channel $_channel',
