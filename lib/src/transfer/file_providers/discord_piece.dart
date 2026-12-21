@@ -71,7 +71,10 @@ final class DiscordPiece {
       if (rollback == null) return false;
       var authorized = false;
       try {
-        if (!_active) return false;
+        // Authorization may refresh the journal after reservation.
+        if (!_active || _journal.authenticatedCompletion(_id) || _cancelled) {
+          return false;
+        }
         authorized = true;
       } finally {
         if (!authorized) rollback();
