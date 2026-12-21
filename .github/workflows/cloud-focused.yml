@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M43 Notification routes at 10da1f14d9
+run-name: M49 Windows notification actions at c24c094c92
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 10da1f14d9b1fa6c19133b3008eb0b98483bd6ca
+          ref: c24c094c92ea92537b4d3ba318c2834e22157c38
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 7c16d651cc0f25ccb44f740f2bda22e349d10ac6 HEAD
+        run: git diff --check 0f02b7240a24c7a24fc6de484f81665644b7cc19 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
-            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
+            dart format lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git diff -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git restore -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart
