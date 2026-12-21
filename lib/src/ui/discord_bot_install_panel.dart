@@ -68,7 +68,10 @@ class _DiscordBotInstallPanelState extends State<DiscordBotInstallPanel> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      SingleChildScrollView(primary: false, child: _buildPreview());
+
+  Widget _buildPreview() {
     final install = widget.install;
     final labels = widget.labels;
     final state = install.state;
