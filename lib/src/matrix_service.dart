@@ -679,11 +679,15 @@ class MatrixClientService extends ChangeNotifier {
         }
         _notify();
       case 'session':
-        // The SDK refreshed the access token; keep the stored copy current.
+        // A refresh from a previous device can arrive after a new login.
         final session = event['session'];
         if (signedIn &&
             _ownProfileGeneration != null &&
-            session is Map<String, dynamic>) {
+            session is Map<String, dynamic> &&
+            userId != null &&
+            deviceId != null &&
+            session['userId'] == userId &&
+            session['deviceId'] == deviceId) {
           _session = session;
           unawaited(_onSession(session).catchError((Object _) {}));
         }
