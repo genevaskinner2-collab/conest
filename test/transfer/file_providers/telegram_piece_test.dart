@@ -219,6 +219,32 @@ void main() {
     expect(bot.calls, ['sendMessage']);
   });
 
+  test('replacement during authorization blocks dispatch', () async {
+    final replacement = Object();
+    final task = TelegramPiece(bot, journal, _piece, () {
+      if (journal.pending.isNotEmpty) journal.pending[_piece] = replacement;
+      return true;
+    });
+    expect(await task.send(bot.frame), isFalse);
+    expect(journal.pending[_piece], same(replacement));
+    expect(journal.sent, isNull);
+    expect(bot.calls, isEmpty);
+  });
+
+  test('late reply cannot claim a replacement reservation', () async {
+    final gate = bot.gate = Completer<void>();
+    final pending = start().send(bot.frame);
+    final replacement = journal.pending[_piece] = Object();
+    gate.complete();
+    expect(await pending, isFalse);
+    expect(journal.pending[_piece], same(replacement));
+    expect(journal.sent, isNull);
+    expect(await start().send(bot.frame), isFalse);
+    journal.completed = _piece;
+    expect(await start().cleanup(), isFalse);
+    expect(bot.calls, ['sendMessage']);
+  });
+
   test('lost acknowledgement blocks resend and grants no cleanup', () async {
     final gate = bot.gate = Completer<void>();
     final first = start().send(bot.frame);
