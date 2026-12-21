@@ -39,11 +39,18 @@ final class DiscordPiece {
 
   void cancel() => _cancelled = true;
 
+  // Match the install preview's unsigned 64-bit IDs. Reject aliases rather
+  // than normalizing them into a different journal key or DELETE target.
+  static bool _validId(String id) =>
+      isDiscordId(id) &&
+      !id.startsWith('0') &&
+      BigInt.parse(id).bitLength <= 64;
+
   bool get _active =>
       !_cancelled &&
-      isDiscordId(_id.bot) &&
-      isDiscordId(_id.channel) &&
-      isDiscordId(_id.recipient) &&
+      _validId(_id.bot) &&
+      _validId(_id.channel) &&
+      _validId(_id.recipient) &&
       _id.bot != _id.recipient &&
       _id.binding.isNotEmpty &&
       _allowed() &&
@@ -93,7 +100,7 @@ final class DiscordPiece {
             'author': {'id': String bot, 'bot': true},
             'content': String content,
           }
-          when isDiscordId(message) &&
+          when _validId(message) &&
               channel == _id.channel &&
               bot == _id.bot &&
               content == text) {
@@ -113,7 +120,7 @@ final class DiscordPiece {
     try {
       if (!_active || !_journal.authenticatedCompletion(_id)) return false;
       final message = _journal.owned(_id);
-      if (message == null || !isDiscordId(message) || !_active) return false;
+      if (message == null || !_validId(message) || !_active) return false;
       // Permission checks can invalidate the original journal snapshot.
       // Require the same post and current completion before dispatch.
       if (_journal.owned(_id) != message ||
