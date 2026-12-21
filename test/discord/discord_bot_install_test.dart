@@ -19,7 +19,8 @@ DiscordBotEvidence _proof({
 class _Port implements DiscordBotInstallPort {
   Uri? opened;
   int checks = 0;
-  final evidence = Completer<DiscordBotEvidence?>();
+  int expectedChecks = 1;
+  var evidence = Completer<DiscordBotEvidence?>();
 
   @override
   Future<void> openInvite(Uri invite) async {
@@ -31,7 +32,7 @@ class _Port implements DiscordBotInstallPort {
   Future<DiscordBotEvidence?> checkChannel(String channelId) {
     expect(opened, isNotNull);
     expect(channelId, _channel);
-    expect(++checks, 1);
+    expect(++checks, expectedChecks);
     return evidence.future;
   }
 }
@@ -165,6 +166,48 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Verify access').hitTestable(), findsOneWidget);
     expect(port.checks, 0);
+  });
+
+  testWidgets('covered panel requires a fresh check on return', (tester) async {
+    final port = _Port();
+    final install = _attempt(port);
+    var completed = 0;
+    await tester.pumpWidget(panel(install, () => completed++));
+    await tester.tap(find.text('Open invite'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verify access'));
+    await tester.pump();
+    expect(port.checks, 1);
+
+    final navigator = Navigator.of(
+      tester.element(find.byType(DiscordBotInstallPanel)),
+    );
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Other')),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Other'), findsOneWidget);
+    port.evidence.complete(_proof());
+    await tester.pumpAndSettle();
+    expect(completed, 0);
+    expect(install.state, DiscordInstallState.awaitingConfirmation);
+
+    navigator.pop();
+    await tester.pumpAndSettle();
+    port.evidence = Completer<DiscordBotEvidence?>();
+    port.expectedChecks = 2;
+    await tester.tap(find.text('Verify access'));
+    await tester.pump();
+    expect(port.checks, 2);
+    expect(completed, 0);
+    port.evidence.complete(_proof());
+    await tester.pumpAndSettle();
+    expect(completed, 1);
   });
 
   testWidgets('a repeated invite tap cannot verify access', (tester) async {
