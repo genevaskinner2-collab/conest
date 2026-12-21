@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:conest/src/account/notification_routes.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -76,6 +78,34 @@ void main() {
     expect(() => first.issue(''), throwsArgumentError);
     expect(() => first.issue('chat', canMarkRead: true), throwsArgumentError);
     expect(routes.takeIfCurrent(id, 'open')?.chat, 'chat');
+  });
+
+  test('account and chat IDs must survive UTF-8 encoding', () {
+    for (final id in ['x\ud800', '\udfffy']) {
+      expect(utf8.decode(utf8.encode(id)), isNot(id));
+      expect(() => routes.attach(id), throwsArgumentError);
+      expect(() => first.issue(id), throwsArgumentError);
+    }
+  });
+
+  test('a malformed read boundary cannot replace a live route', () {
+    final id = first.issue('chat', throughMessageId: 'm1', canMarkRead: true);
+    expect(
+      () => first.issue('chat', throughMessageId: 'm\ud800', canMarkRead: true),
+      throwsArgumentError,
+    );
+    expect(routes.takeIfCurrent(id, 'markRead')?.throughMessageId, 'm1');
+  });
+
+  test('valid surrogate pairs and literal replacement characters survive', () {
+    const name = 'a\u{1f600}\ufffd';
+    final session = routes.attach(name);
+    final id = session.issue(name, throughMessageId: name, canMarkRead: true);
+    expect(routes.takeIfCurrent(id, 'markRead'), (
+      accountId: name,
+      chat: name,
+      throughMessageId: name,
+    ));
   });
 
   test('overflow evicts the oldest pending action', () {
