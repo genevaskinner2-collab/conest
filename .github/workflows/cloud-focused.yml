@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M40 Discord setup at 647950aa81
+run-name: M40 Discord setup at 8fe237287a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 647950aa813ec543c9c12e8e1c09c48226c188f0
+          ref: 8fe237287a3af1c3872c65224eafef56449923fb
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
