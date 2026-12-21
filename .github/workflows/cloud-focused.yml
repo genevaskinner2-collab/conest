@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M63 Manual clipboard send at b3ee5a4116
+run-name: M46 Avatar cache at 5251fb8667
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b3ee5a41162aa88dd7101a82518bea2f3f5a19c1
+          ref: 5251fb866743e3cbde467bd2ffcba12a14c95830
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 72f1cd1d5ae22056f68ff35a6093982859e32240 HEAD
+        run: git diff --check 6e68192709a3bb270c8b859a463475319e11baad HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart || {
-            dart format lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
+            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
