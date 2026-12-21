@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 Discord read at 4eceadba45
+run-name: M53 Discord read at 2e57537e48
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4eceadba45f9fb69d61dcc086a290726499fe5d8
+          ref: 2e57537e48283ac7c91b98e333435f03fbacf0d1
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
