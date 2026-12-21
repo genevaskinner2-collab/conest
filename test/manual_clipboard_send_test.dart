@@ -168,6 +168,7 @@ void main() {
 
   for (final replacement in <String, ClipboardTarget?>{
     'revocation': null,
+    'new session': target(Object()),
     'destination switch': (
       session: session,
       accountId: 'a',
@@ -182,6 +183,19 @@ void main() {
       keyFingerprint: 'key',
     ),
   }.entries) {
+    test('hide text without sending after ${replacement.key}', () async {
+      clipboard.complete('private');
+      await flow.paste();
+      expect(flow.preview, 'private');
+      current = replacement.value;
+      expect(flow.preview, isNull);
+      expect(flow.state, ClipboardSendState.targetChanged);
+      current = phone;
+      expect(flow.preview, isNull);
+      expect(reads, 1);
+      expect(submissions, isEmpty);
+    });
+
     test('discard the preview after ${replacement.key}', () async {
       clipboard.complete('private');
       await flow.paste();
@@ -192,6 +206,33 @@ void main() {
       expect(submissions, isEmpty);
     });
   }
+
+  test('failed preview confirmation permanently clears the text', () async {
+    clipboard.complete('private');
+    await flow.paste();
+    onConfirm = () => throw StateError('session unavailable');
+    expect(flow.preview, isNull);
+    expect(flow.state, ClipboardSendState.rejected);
+    onConfirm = null;
+    expect(flow.preview, isNull);
+    expect(submissions, isEmpty);
+  });
+
+  test('preview confirmation cannot leak text or send on dismissal', () async {
+    clipboard.complete('private');
+    await flow.paste();
+    onConfirm = () {
+      onConfirm = null;
+      final nested = flow.preview;
+      unawaited(flow.send());
+      flow.cancel();
+      expect(nested, isNull);
+    };
+    expect(flow.preview, isNull);
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(reads, 1);
+    expect(submissions, isEmpty);
+  });
 
   for (final unit in [0xd800, 0xdfff]) {
     test('reject an unpaired surrogate ($unit) before preview', () async {
