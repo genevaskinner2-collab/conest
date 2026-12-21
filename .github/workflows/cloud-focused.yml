@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M65 vault cleanup at fc898475f4
+run-name: M65 vault cleanup at c83b412536
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fc898475f4726a1d056586012c1d405fe3e6bffc
+          ref: c83b412536091adebb343b2043841ed2259718d7
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
