@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M53 Telegram at 9499caaede
+run-name: M43 Notification routes at ab02e61bbf
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9499caaedecc15dc3ef925758acb9fac3429b3ee
+          ref: ab02e61bbf70327ce1ab57ef8b8c31824ad4d3c4
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 812a5e1ba27a6c165e287eb642b6ecf606623758 HEAD
+        run: git diff --check 7c16d651cc0f25ccb44f740f2bda22e349d10ac6 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart lib/src/telegram/telegram_bot_api.dart lib/src/limits/network_limiter.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart || {
-            dart format lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
+            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/telegram_piece.dart test/transfer/file_providers/telegram_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/telegram_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart
