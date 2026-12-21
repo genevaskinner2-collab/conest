@@ -55,7 +55,10 @@ class ManualClipboardSend {
   ClipboardSendState _state = ClipboardSendState.idle;
   ClipboardSendState get state => _state;
   String? _preview;
-  String? get preview => _preview;
+
+  /// Recheck before displaying cached text. The host must still cancel and
+  /// clear any rendered text on account or target changes, even between reads.
+  String? get preview => _confirmedPreview(consume: false);
 
   static bool _hasUnpairedSurrogate(String value) =>
       value.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff);
@@ -127,20 +130,26 @@ class ManualClipboardSend {
     }
   }
 
-  Future<void> send() async {
+  String? _confirmedPreview({required bool consume}) {
     final text = _preview;
-    if (_state != ClipboardSendState.preview || text == null) return;
-    // Consume the preview before calling out to prevent a nested send.
-    // Dismissal is still possible until the queue takes control.
+    if (_state != ClipboardSendState.preview || text == null) return null;
+    // Hide the text during resolution so a nested read or send cannot use it.
     _preview = null;
     try {
-      if (!_confirmTarget()) return;
+      if (!_confirmTarget()) return null;
     } catch (_) {
       if (_state != ClipboardSendState.cancelled) {
         _state = ClipboardSendState.rejected;
       }
-      return;
+      return null;
     }
+    if (!consume) _preview = text;
+    return text;
+  }
+
+  Future<void> send() async {
+    final text = _confirmedPreview(consume: true);
+    if (text == null) return;
     _state = ClipboardSendState.submitting;
     try {
       final ok = await _enqueue(_target, text);

@@ -221,14 +221,15 @@ void main() {
   test('preview confirmation cannot leak text or send on dismissal', () async {
     clipboard.complete('private');
     await flow.paste();
+    late String? nested;
     onConfirm = () {
       onConfirm = null;
-      final nested = flow.preview;
+      nested = flow.preview;
       unawaited(flow.send());
       flow.cancel();
-      expect(nested, isNull);
     };
     expect(flow.preview, isNull);
+    expect(nested, isNull);
     expect(flow.state, ClipboardSendState.cancelled);
     expect(reads, 1);
     expect(submissions, isEmpty);
