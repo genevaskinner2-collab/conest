@@ -75,6 +75,49 @@ void main() {
     expect(resolveWindowsNotification(open, registry)?.target, _first);
   });
 
+  test('a malformed account cannot receive a reply', () {
+    final registry = _Registry();
+    registry.entries['a'] = (
+      accountId: 'one\uD800',
+      chat: 'same',
+      throughMessageId: 'm1',
+    );
+    expect(resolveWindowsNotification(reply, registry), isNull);
+    expect(resolveWindowsNotification(open, registry), isNull);
+    expect(resolveWindowsNotification(read, registry)?.target, _second);
+  });
+
+  test('a malformed chat cannot produce an open intent', () {
+    final registry = _Registry();
+    registry.entries['a'] = (
+      accountId: 'one',
+      chat: '\uDC00same',
+      throughMessageId: null,
+    );
+    expect(resolveWindowsNotification(open, registry), isNull);
+  });
+
+  test('a malformed message ID cannot advance the read boundary', () {
+    final registry = _Registry();
+    registry.entries['b'] = (
+      accountId: 'two',
+      chat: 'same',
+      throughMessageId: 'm\uD800',
+    );
+    expect(resolveWindowsNotification(read, registry), isNull);
+  });
+
+  test('valid Unicode target IDs are preserved exactly', () {
+    final registry = _Registry();
+    const target = (
+      accountId: 'two😀',
+      chat: 'same\ufffd',
+      throughMessageId: 'm😀',
+    );
+    registry.entries['b'] = target;
+    expect(resolveWindowsNotification(read, registry)?.target, target);
+  });
+
   test('blank read boundaries cannot produce an intent', () {
     final registry = _Registry();
     registry.entries['b'] = (
