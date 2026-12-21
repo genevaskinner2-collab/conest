@@ -20,18 +20,21 @@ class _Journal implements DiscordPieceJournal {
   void Function()? onLookup;
 
   @override
-  void Function()? reserve(DiscordPieceId piece) {
+  DiscordPieceReservation? reserve(DiscordPieceId piece) {
     if (entries.containsKey(piece) || complete.contains(piece)) return null;
     final token = entries[piece] = Object();
-    return () {
-      if (identical(entries[piece], token)) entries.remove(piece);
-    };
-  }
-
-  @override
-  void confirm(DiscordPieceId piece, String message) {
-    expect(entries.containsKey(piece), isTrue);
-    entries[piece] = message;
+    bool current() => identical(entries[piece], token);
+    return (
+      current: current,
+      rollback: () {
+        if (current()) entries.remove(piece);
+      },
+      confirm: (message) {
+        if (!current()) return false;
+        entries[piece] = message;
+        return true;
+      },
+    );
   }
 
   @override

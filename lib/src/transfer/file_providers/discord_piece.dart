@@ -10,14 +10,22 @@ typedef DiscordPieceId = ({
   String binding,
 });
 
+/// Each operation is bound to the exact reservation.
+/// Confirm must atomically replace only its own pending entry and return
+/// false on mismatch. Reconcile displaced sends separately in the journal.
+typedef DiscordPieceReservation = ({
+  bool Function() current,
+  void Function() rollback,
+  bool Function(String message) confirm,
+});
+
 /// Trusted local state keyed by the signed piece and both bot identities.
 /// Reserve atomically before posting. Uncertain sends require reconciliation
 /// across restarts. Never derive ownership from incoming chat messages.
 abstract interface class DiscordPieceJournal {
   /// Refuse pending, confirmed or completed pieces by returning null.
   /// The rollback may release only this attempt's unsent reservation.
-  void Function()? reserve(DiscordPieceId piece);
-  void confirm(DiscordPieceId piece, String message);
+  DiscordPieceReservation? reserve(DiscordPieceId piece);
   String? owned(DiscordPieceId piece);
   bool authenticatedCompletion(DiscordPieceId piece);
 
@@ -67,17 +75,20 @@ final class DiscordPiece {
       if (text.length > 2000 || _journal.authenticatedCompletion(_id)) {
         return false;
       }
-      final rollback = _journal.reserve(_id);
-      if (rollback == null) return false;
+      final reservation = _journal.reserve(_id);
+      if (reservation == null) return false;
       var authorized = false;
       try {
         // Authorization may refresh the journal after reservation.
-        if (!_active || _journal.authenticatedCompletion(_id) || _cancelled) {
+        if (!_active ||
+            _journal.authenticatedCompletion(_id) ||
+            !reservation.current() ||
+            _cancelled) {
           return false;
         }
         authorized = true;
       } finally {
-        if (!authorized) rollback();
+        if (!authorized) reservation.rollback();
       }
 
       // Once dispatched, an error cannot prove that no post was created.
@@ -107,9 +118,8 @@ final class DiscordPiece {
               channel == _id.channel &&
               bot == _id.bot &&
               content == text) {
-        // Even a late acknowledgement must remain available for cleanup.
-        _journal.confirm(_id, message);
-        return _active;
+        // Cancellation alone does not invalidate a pending ownership record.
+        return reservation.confirm(message) && _active;
       }
       return false;
     } finally {
