@@ -9,6 +9,11 @@ typedef NotificationRoute = ({
 
 typedef _Entry = ({NotificationRoute target, bool canReply, bool canMarkRead});
 
+// UTF-8 would silently replace an isolated surrogate with U+FFFD. Reject
+// that alias before replacing a session or evicting an existing route.
+bool _hasUnpairedSurrogate(String id) =>
+    id.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff);
+
 /// In-memory routes shared by the local account runtimes. Only the opaque
 /// ID crosses the platform boundary. Never reconstruct routes after restart.
 final class NotificationRoutes {
@@ -21,7 +26,9 @@ final class NotificationRoutes {
 
   /// Called by the runtime on login, never on a foreground account switch.
   NotificationSession attach(String accountId) {
-    if (accountId.trim().isEmpty) throw ArgumentError('Missing account');
+    if (accountId.trim().isEmpty || _hasUnpairedSurrogate(accountId)) {
+      throw ArgumentError('Invalid account');
+    }
     _sessions[accountId]?.close();
     return _sessions[accountId] = NotificationSession._(this, accountId);
   }
@@ -83,7 +90,12 @@ final class NotificationSession {
     bool canMarkRead = false,
   }) {
     if (!_current) throw StateError('Notification session closed');
-    if (chat.trim().isEmpty) throw ArgumentError('Missing chat');
+    if (chat.trim().isEmpty || _hasUnpairedSurrogate(chat)) {
+      throw ArgumentError('Invalid chat');
+    }
+    if (throughMessageId != null && _hasUnpairedSurrogate(throughMessageId)) {
+      throw ArgumentError('Invalid read boundary');
+    }
     if (canMarkRead && (throughMessageId?.trim().isEmpty ?? true)) {
       throw ArgumentError('Missing read boundary');
     }
