@@ -57,14 +57,21 @@ class ManualClipboardSend {
   String? _preview;
   String? get preview => _preview;
 
+  static bool _hasUnpairedSurrogate(String value) =>
+      value.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff);
+
+  // UTF-8 replacement must never change a destination after confirmation.
+  static bool _validField(String value) =>
+      value.trim().isNotEmpty && !_hasUnpairedSurrogate(value);
+
   bool _stillConfirmed() {
     final current = _confirmedTarget();
     return current != null &&
         identical(current.session, _target.session) &&
         current == _target &&
-        current.accountId.trim().isNotEmpty &&
-        current.deviceId.trim().isNotEmpty &&
-        current.keyFingerprint.trim().isNotEmpty;
+        _validField(current.accountId) &&
+        _validField(current.deviceId) &&
+        _validField(current.keyFingerprint);
   }
 
   // Target resolution can synchronously dismiss the flow. Preserve that
@@ -95,7 +102,7 @@ class ManualClipboardSend {
         _state = ClipboardSendState.empty;
       } else if (_tooLarge(text)) {
         _state = ClipboardSendState.tooLarge;
-      } else if (text.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff)) {
+      } else if (_hasUnpairedSurrogate(text)) {
         // UTF-8 would silently replace an unpaired surrogate on send.
         _state = ClipboardSendState.unavailable;
       } else if (text.trim().isEmpty) {
