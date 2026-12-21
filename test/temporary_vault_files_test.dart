@@ -4,6 +4,46 @@ import 'package:conest/src/temporary_vault_files.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+// Use real entries and fail only the final non-recursive removal.
+class _TestDirectory extends Fake implements Directory {
+  _TestDirectory(this.real, this.child, this.prefix);
+
+  final Directory real;
+  final Directory child;
+  final String prefix;
+  final failure = const FileSystemException('Directory busy');
+  int attempts = 0;
+
+  @override
+  String get path => real.path;
+
+  @override
+  Future<Directory> createTemp([String? prefix]) async {
+    expect(prefix, this.prefix);
+    return child;
+  }
+
+  @override
+  Future<String> resolveSymbolicLinks() => real.resolveSymbolicLinks();
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) {
+    expect(recursive, isFalse);
+    expect(followLinks, isFalse);
+    return real.list(followLinks: false);
+  }
+
+  @override
+  Future<Directory> delete({bool recursive = false}) async {
+    expect(recursive, isFalse);
+    expect(++attempts, 1);
+    throw failure;
+  }
+}
+
 void main() {
   late Directory parent;
 
@@ -66,6 +106,37 @@ void main() {
     },
     skip: Platform.isWindows,
   );
+
+  test('final removal failure never authorizes another delete', () async {
+    final base = Directory(await parent.resolveSymbolicLinks());
+    final root = await base.createTemp('conest-session-');
+    final marker = await root.createTemp('.owner-');
+    final locked = _TestDirectory(root, marker, '.owner-');
+    final files = await IOOverrides.runZoned(
+      () => TemporaryVaultFiles.create(base),
+      createDirectory: (path) {
+        expect(path, base.path);
+        return _TestDirectory(base, locked, 'conest-session-');
+      },
+    );
+    final vault = await files.vaultFile();
+    await vault.writeAsString('temporary');
+    final closing = files.close();
+    await expectLater(closing, throwsA(same(locked.failure)));
+    expect(await root.list().toList(), isEmpty);
+    await expectLater(files.vaultFile(), throwsStateError);
+
+    await root.delete();
+    await root.create();
+    await marker.create();
+    await vault.writeAsString('replacement');
+    final retry = files.close();
+    await expectLater(retry, throwsA(same(locked.failure)));
+    expect(retry, same(closing));
+    expect(locked.attempts, 1);
+    expect(await vault.readAsString(), 'replacement');
+    expect(await marker.exists(), isTrue);
+  });
 
   test('repeated close never deletes a reused path', () async {
     final files = await TemporaryVaultFiles.create(parent);
