@@ -223,6 +223,37 @@ void main() {
     });
   }
 
+  for (final message in ['0$_message', '18446744073709551616']) {
+    test('invalid reply ID $message leaves the piece pending', () async {
+      api.reply['id'] = message;
+      expect(await start().send(api.frame), isFalse);
+      expect(journal.owned(_id), isNull);
+      expect(await start().send(api.frame), isFalse);
+      expect(api.calls, ['POST']);
+    });
+
+    test('invalid saved ID $message cannot authorize DELETE', () async {
+      journal.entries[_id] = message;
+      journal.complete.add(_id);
+      expect(await start().cleanup(), isFalse);
+      expect(api.calls, isEmpty);
+      expect(journal.owned(_id), message);
+    });
+  }
+
+  test('an alias of the sending bot cannot be a recipient', () async {
+    final alias = (
+      bot: _id.bot,
+      channel: _id.channel,
+      recipient: '0${_id.bot}',
+      binding: _id.binding,
+    );
+    final piece = DiscordPiece(api, journal, alias, () => allowed);
+    expect(await piece.send(api.frame), isFalse);
+    expect(journal.entries, isEmpty);
+    expect(api.calls, isEmpty);
+  });
+
   test('a webhook reply cannot establish ownership after restart', () async {
     api.reply['webhook_id'] = _id.bot;
     expect(await start().send(api.frame), isFalse);
