@@ -35,14 +35,17 @@ final class ProfileAvatarCache {
   // the user signs out. Check the session as the future resolves.
   Uint8List? _ifOpen(Uint8List? bytes) => _closed ? null : bytes;
 
+  // UTF-8 replaces isolated surrogates with U+FFFD. Never let distinct
+  // cache keys address the same provider resource through that conversion.
+  static bool _validPart(String value) =>
+      value.isNotEmpty &&
+      value.length <= 512 &&
+      !value.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff);
+
   /// Use a new revision whenever a provider changes the picture. Never
   /// queue excess work or substitute another revision on a cache miss.
   Future<Uint8List?> preview(ProfileAvatarKey key) {
-    if (_closed ||
-        key.profileId.isEmpty ||
-        key.profileId.length > 512 ||
-        key.revision.isEmpty ||
-        key.revision.length > 512) {
+    if (_closed || !_validPart(key.profileId) || !_validPart(key.revision)) {
       return Future.value(null);
     }
     final hit = _entries.remove(key);
