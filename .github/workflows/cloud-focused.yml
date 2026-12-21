@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Matrix refresh at a064092d8d
+run-name: Matrix refresh at 5b3a91fa36
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a064092d8d55d0cd436558d36cb8aa8470c066d2
+          ref: 5b3a91fa36e32f2a1f8806018060ee7b9f1bbab3
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
