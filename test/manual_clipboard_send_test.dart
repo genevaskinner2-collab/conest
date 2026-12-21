@@ -191,6 +191,29 @@ void main() {
     });
   }
 
+  for (final unit in [0xd800, 0xdfff]) {
+    test('reject an unpaired surrogate ($unit) before preview', () async {
+      clipboard.complete('a${String.fromCharCode(unit)}b');
+      await flow.paste();
+      expect(flow.state, ClipboardSendState.unavailable);
+      expect(flow.preview, isNull);
+      await flow.send();
+      expect(submissions, isEmpty);
+      expect(reads, 1);
+    });
+  }
+
+  test('preserve emoji and a literal replacement character', () async {
+    const text = '\u{1f680}\ufffd';
+    clipboard.complete(text);
+    await flow.paste();
+    expect(flow.preview, text);
+    queue.complete(true);
+    await flow.send();
+    expect(submissions, [(phone, text)]);
+    expect(reads, 1);
+  });
+
   test('enforce the limit in UTF-8 bytes', () async {
     clipboard.complete('é' * (ManualClipboardSend.maxBytes ~/ 2 + 1));
     await flow.paste();
