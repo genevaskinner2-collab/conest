@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M65 vault cleanup at c83b412536
+run-name: M63 clipboard preview at bbba19727a
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c83b412536091adebb343b2043841ed2259718d7
+          ref: bbba19727ac3a15fe050d114e4f606161d94e7ce
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 83fce6f37a9f14d58f8f92666273fd419d691dfb HEAD
+        run: git diff --check b3ee5a41162aa88dd7101a82518bea2f3f5a19c1 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,7 +38,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            path: 1.9.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -52,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart || {
-            dart format lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart || {
+            dart format lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git diff -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git restore -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
