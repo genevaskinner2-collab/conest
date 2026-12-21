@@ -6,18 +6,25 @@ import '../../telegram/telegram_bot_api.dart';
 typedef TelegramPieceId = ({int botId, int chatId, String binding});
 typedef TelegramPost = ({TelegramPieceId piece, int messageId});
 
+/// Bind each operation to one attempt. Confirmation must atomically replace
+/// only its own pending entry and return false if the reservation changed.
+/// Reconcile displaced sends separately without granting cleanup rights.
+typedef TelegramPieceReservation = ({
+  bool Function() current,
+  void Function() rollback,
+  bool Function(int messageId) confirm,
+});
+
 /// Trusted local state only. Persist confirmed sends per signed piece, never
 /// reconstruct ownership from inbound updates or a peer's message ID.
 abstract interface class TelegramPieceJournal {
   /// Atomically reserve before dispatch. Refuse pending, confirmed or
   /// completed pieces. Pending state must survive restart until reconciled
   /// and never grants deletion rights. Only record a matching reply.
-  /// Return null on refusal. Otherwise return a rollback that releases
-  /// only this reservation, never a later attempt for the same piece.
-  void Function()? reserve(TelegramPieceId piece);
+  /// Rollback may release only this attempt's unsent reservation.
+  TelegramPieceReservation? reserve(TelegramPieceId piece);
 
   TelegramPost? owned(TelegramPieceId piece);
-  void record(TelegramPost post);
   void forget(TelegramPost post);
   bool authenticatedCompletion(TelegramPieceId piece);
 }
@@ -66,19 +73,20 @@ final class TelegramPiece {
       }
       _submitted = true;
       final text = base64.encode(frame);
-      final rollback = _journal.reserve(_piece);
-      if (rollback == null) return false;
+      final reservation = _journal.reserve(_piece);
+      if (reservation == null) return false;
       var authorized = false;
       try {
         // Authorization may refresh completion after reservation.
         if (!_active ||
             _journal.authenticatedCompletion(_piece) ||
+            !reservation.current() ||
             _cancelled) {
           return false;
         }
         authorized = true;
       } finally {
-        if (!authorized) rollback();
+        if (!authorized) reservation.rollback();
       }
 
       // Once dispatched, keep ambiguous outcomes pending for reconciliation.
@@ -99,8 +107,8 @@ final class TelegramPiece {
               chat == _piece.chatId &&
               bot == _piece.botId &&
               echoed == text) {
-        _journal.record((piece: _piece, messageId: id));
-        return _active;
+        // Cancellation alone still permits recording a matching late reply.
+        return reservation.confirm(id) && _active;
       }
       return false;
     } finally {

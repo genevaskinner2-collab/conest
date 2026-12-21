@@ -15,15 +15,26 @@ class _Journal implements TelegramPieceJournal {
   TelegramPieceId? completed;
 
   @override
-  void Function()? reserve(TelegramPieceId piece) {
+  TelegramPieceReservation? reserve(TelegramPieceId piece) {
     expect(piece, _piece);
     if (sent != null || completed == piece || pending.containsKey(piece)) {
       return null;
     }
     final token = pending[piece] = Object();
-    return () {
-      if (identical(pending[piece], token)) pending.remove(piece);
-    };
+    bool current() => identical(pending[piece], token);
+    return (
+      current: current,
+      rollback: () {
+        if (current()) pending.remove(piece);
+      },
+      confirm: (messageId) {
+        if (!current()) return false;
+        expect(sent, isNull);
+        pending.remove(piece);
+        sent = (piece: piece, messageId: messageId);
+        return true;
+      },
+    );
   }
 
   @override
@@ -37,13 +48,6 @@ class _Journal implements TelegramPieceJournal {
 
   @override
   bool authenticatedCompletion(TelegramPieceId piece) => completed == piece;
-
-  @override
-  void record(TelegramPost post) {
-    expect(pending.remove(post.piece), isNotNull);
-    expect(sent, isNull);
-    sent = post;
-  }
 
   @override
   void forget(TelegramPost post) {
