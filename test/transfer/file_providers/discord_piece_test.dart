@@ -132,6 +132,19 @@ void main() {
     expect(api.calls, ['POST']);
   });
 
+  test('completion during authorization prevents a redundant post', () async {
+    final task = DiscordPiece(api, journal, _id, () {
+      if (journal.entries.containsKey(_id)) journal.complete.add(_id);
+      return true;
+    });
+
+    expect(await task.send(api.frame), isFalse);
+    expect(journal.entries, isEmpty);
+    expect(journal.complete, contains(_id));
+    expect(await start().send(api.frame), isFalse);
+    expect(api.calls, isEmpty);
+  });
+
   test('a failed check cannot release a replacement reservation', () async {
     final task = DiscordPiece(api, journal, _id, () {
       if (journal.entries.isEmpty) return true;
