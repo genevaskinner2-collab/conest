@@ -50,9 +50,13 @@ class _DiscordBotInstallPanelState extends State<DiscordBotInstallPanel> {
     super.dispose();
   }
 
-  Future<void> _advance() async {
-    final attempt = widget.install;
-    final opening = attempt.state == DiscordInstallState.preview;
+  // A queued tap belongs to the action that was visible when it was made.
+  Future<void> _advance(
+    DiscordBotInstall attempt,
+    DiscordInstallState shown,
+  ) async {
+    if (!mounted || attempt != widget.install || attempt.state != shown) return;
+    final opening = shown == DiscordInstallState.preview;
     final result = opening
         ? attempt.open().then((_) => false)
         : attempt.confirm();
@@ -90,13 +94,25 @@ class _DiscordBotInstallPanelState extends State<DiscordBotInstallPanel> {
         Wrap(
           children: [
             if (state == DiscordInstallState.preview)
-              FilledButton(onPressed: _advance, child: Text(labels.openInvite)),
+              FilledButton(
+                onPressed: () => _advance(install, state),
+                child: Text(labels.openInvite),
+              ),
             if (state == DiscordInstallState.awaitingConfirmation)
-              FilledButton(onPressed: _advance, child: Text(labels.confirm)),
+              FilledButton(
+                onPressed: () => _advance(install, state),
+                child: Text(labels.confirm),
+              ),
             if (state != DiscordInstallState.complete &&
                 state != DiscordInstallState.cancelled)
               TextButton(
                 onPressed: () {
+                  if (!mounted ||
+                      install != widget.install ||
+                      install.state == DiscordInstallState.cancelled ||
+                      install.state == DiscordInstallState.complete) {
+                    return;
+                  }
                   setState(install.cancel);
                   widget.onCancel();
                 },
