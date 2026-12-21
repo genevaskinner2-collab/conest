@@ -119,6 +119,15 @@ void main() {
     expect(counts(mark('desktop'), null), isFalse);
   });
 
+  test('a supplied roster must include the local device', () {
+    final local = mark('phone');
+    expect(counts(local, roster()), isTrue);
+    final saved = ContactVerification.restore([local.toJson()]).single;
+    expect(counts(saved, roster(ids: ['desktop'])), isFalse);
+    expect(counts(saved, roster(ids: [])), isFalse);
+    expect(counts(saved, null), isTrue);
+  });
+
   test('recheck saved evidence after rotation, removal or revocation', () {
     final json = mark('desktop').toJson();
     final saved = ContactVerification.restore([json]).single;
