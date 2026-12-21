@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M40 panel at 3d33badd88
+run-name: M40 panel at 9973a62104
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3d33badd88301039d940e38884a24b35068fb25c
+          ref: 9973a6210452fda017a52c5d64032d410ff54c64
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
