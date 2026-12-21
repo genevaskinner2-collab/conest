@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M63 clipboard at 72f1cd1d5a
+run-name: M33 verification at 3b08ce1576
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 72f1cd1d5ae22056f68ff35a6093982859e32240
-          fetch-depth: 2
+          ref: 3b08ce1576d37ac20245bbe8dcc36154af81d767
+          fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check HEAD^ HEAD
+        run: git diff --check 711ea8ee469271d72d5b924296641829c2d3ed1e HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/models.dart lib/src/transfer/own_device_sync_policy.dart lib/src/circumvention/circumvention.dart lib/src/circumvention/doh_resolver.dart lib/src/circumvention/fragmenting_proxy.dart lib/src/content_routing.dart lib/src/energy_budget_setting.dart lib/src/feature_models.dart lib/src/group_call/group_call_models.dart lib/src/group_file_manifest.dart lib/src/group_history_event.dart lib/src/links/link_preview_data.dart lib/src/matrix_native.dart lib/src/matrix_oauth.dart lib/src/matrix_service.dart lib/src/matrix_timeline.dart lib/src/native_ed25519.dart lib/src/notification_rules.dart lib/src/transport_models.dart lib/src/voice_settings.dart lib/src/account/account_model.dart lib/src/sync/contact_verification.dart test/contact_verification_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,6 +38,9 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            crypto: 3.0.7
+            cryptography: 2.9.0
+            ffi: 2.2.0
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -51,17 +54,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart || {
-            dart format lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/sync/contact_verification.dart test/contact_verification_test.dart || {
+            dart format lib/src/sync/contact_verification.dart test/contact_verification_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git diff -- lib/src/sync/contact_verification.dart test/contact_verification_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+            git restore -- lib/src/sync/contact_verification.dart test/contact_verification_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/sync/contact_verification.dart test/contact_verification_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/contact_verification_test.dart
