@@ -14,7 +14,7 @@ class _Source implements ProfileAvatarSource {
   Future<Uint8List?> thumbnail(ProfileAvatarKey key, int maxBytes) {
     expect(maxBytes, ProfileAvatarCache.maxThumbnailBytes);
     reads.add(key);
-    if (replies.isEmpty) throw StateError('Unexpected read');
+    if (replies.isEmpty) fail('Unexpected read');
     return replies.removeAt(0)();
   }
 
@@ -105,6 +105,28 @@ void main() {
     scheduleMicrotask(cache.close);
     expect(await first, isNull);
     expect(await second, isNull);
+    expect(source.reads, [_key(1)]);
+  });
+
+  test('a closed source fails the preview without poisoning retries', () async {
+    source.replies.add(() => throw StateError('source closed'));
+    expect(await cache.preview(_key(1)), isNull);
+    source.offer(1);
+    expect(await cache.preview(_key(1)), hasLength(1));
+    expect(source.reads, [_key(1), _key(1)]);
+  });
+
+  test('late source errors after sign-out leave waiters released', () async {
+    final pending = Completer<Uint8List?>();
+    source.replies.add(() => pending.future);
+    final first = cache.preview(_key(1));
+    final second = cache.preview(_key(1));
+    cache.close();
+    expect(await first, isNull);
+    expect(await second, isNull);
+    pending.completeError(StateError('source closed'));
+    await Future<void>.delayed(Duration.zero);
+    expect(await cache.preview(_key(1)), isNull);
     expect(source.reads, [_key(1)]);
   });
 
