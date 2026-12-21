@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M65 vault files at 83fce6f37a
+run-name: M46 avatar cache at 9de12a5b9f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 83fce6f37a9f14d58f8f92666273fd419d691dfb
+          ref: 9de12a5b9fbc5231650aeb8f2554cbcce80b46fe
           fetch-depth: 2
           persist-credentials: false
       - name: Check commit whitespace
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,7 +38,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            path: 1.9.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -52,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart || {
-            dart format lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
+            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
