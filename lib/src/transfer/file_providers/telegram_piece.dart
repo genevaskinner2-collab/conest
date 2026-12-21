@@ -52,17 +52,19 @@ final class TelegramPiece {
 
   /// A late successful send still needs an ownership record.
   Future<bool> send(Uint8List frame) async {
-    if (_busy ||
-        _submitted ||
-        !_active ||
-        frame.isEmpty ||
-        frame.length > _maxFrameBytes ||
-        _journal.owned(_piece) != null ||
-        _journal.authenticatedCompletion(_piece)) {
+    if (_busy || _submitted || frame.isEmpty || frame.length > _maxFrameBytes) {
       return false;
     }
-    _submitted = _busy = true;
+    // Guard both operations before the first permission or journal callback.
+    _busy = true;
     try {
+      if (!_active ||
+          _journal.owned(_piece) != null ||
+          _journal.authenticatedCompletion(_piece) ||
+          _cancelled) {
+        return false;
+      }
+      _submitted = true;
       final text = base64.encode(frame);
       final rollback = _journal.reserve(_piece);
       if (rollback == null) return false;
