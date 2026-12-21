@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M46 Avatar cache at ebdfa97d8b
+run-name: M40 Discord setup at 647950aa81
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ebdfa97d8b1d908357c188c46ccb22c8d9f74edd
+          ref: 647950aa813ec543c9c12e8e1c09c48226c188f0
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 6e68192709a3bb270c8b859a463475319e11baad HEAD
+        run: git diff --check 9973a6210452fda017a52c5d64032d410ff54c64 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/discord/discord_api.dart lib/src/limits/network_limiter.dart lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
-            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart || {
+            dart format lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git diff -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git restore -- lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/discord/discord_bot_install.dart lib/src/ui/discord_bot_install_panel.dart test/discord/discord_bot_install_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/discord/discord_bot_install_test.dart
