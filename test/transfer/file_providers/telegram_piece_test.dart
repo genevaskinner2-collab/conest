@@ -159,6 +159,21 @@ void main() {
     expect(bot.calls, ['deleteMessage']);
   });
 
+  test('completion during authorization prevents a redundant post', () async {
+    final attempt = TelegramPiece(bot, journal, _piece, () {
+      if (journal.pending.containsKey(_piece)) journal.completed = _piece;
+      return true;
+    });
+
+    expect(await attempt.send(bot.frame), isFalse);
+    expect(journal.pending, isEmpty);
+    expect(journal.sent, isNull);
+    expect(journal.completed, _piece);
+    expect(await start().send(bot.frame), isFalse);
+    expect(await start().cleanup(), isFalse);
+    expect(bot.calls, isEmpty);
+  });
+
   test('revocation at reservation prevents dispatch', () async {
     var checks = 0;
     final attempt = TelegramPiece(bot, journal, _piece, () => ++checks == 1);
