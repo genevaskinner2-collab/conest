@@ -70,7 +70,12 @@ final class TelegramPiece {
       if (rollback == null) return false;
       var authorized = false;
       try {
-        if (!_active) return false;
+        // Authorization may refresh completion after reservation.
+        if (!_active ||
+            _journal.authenticatedCompletion(_piece) ||
+            _cancelled) {
+          return false;
+        }
         authorized = true;
       } finally {
         if (!authorized) rollback();
