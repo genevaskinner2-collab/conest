@@ -67,7 +67,13 @@ final class ProfileAvatarCache {
   ) async {
     Uint8List? result;
     try {
-      final bytes = await _source.thumbnail(key, maxThumbnailBytes);
+      final Uint8List? bytes;
+      try {
+        bytes = await _source.thumbnail(key, maxThumbnailBytes);
+      } on StateError {
+        // The provider can close before or during a shared read.
+        return;
+      }
       if (_closed ||
           bytes == null ||
           bytes.isEmpty ||
