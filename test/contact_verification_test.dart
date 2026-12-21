@@ -64,6 +64,43 @@ void main() {
     );
   });
 
+  test('blank or oversized evidence never counts, even before restore', () {
+    for (final id in [' ', '\t', 'x' * 161]) {
+      final evidence = mark(id);
+      expect(ContactVerification.restore([evidence.toJson()]), isEmpty);
+      expect(
+        evidence.countsFor(
+          accountId: 'a',
+          localDeviceId: id,
+          currentKeyHash: 'current',
+          devices: null,
+        ),
+        isFalse,
+      );
+    }
+    for (final hash in [' ', '\n', 'k' * 65]) {
+      final evidence = ContactVerification(
+        byDeviceId: 'phone',
+        keyHash: hash,
+        at: now,
+      );
+      expect(ContactVerification.restore([evidence.toJson()]), isEmpty);
+      expect(counts(evidence, null, hash: hash), isFalse);
+    }
+  });
+
+  test('a blank account cannot establish a local comparison', () {
+    expect(
+      mark('phone').countsFor(
+        accountId: ' ',
+        localDeviceId: 'phone',
+        currentKeyHash: 'current',
+        devices: null,
+      ),
+      isFalse,
+    );
+  });
+
   test('restore bounds the list and normalizes timestamps', () {
     final json = mark('desktop').toJson();
     final restored = ContactVerification.restore([
