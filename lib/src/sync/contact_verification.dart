@@ -55,7 +55,7 @@ class ContactVerification {
   }
 
   /// Recompute on each read with the current, already verified device list.
-  /// A local comparison also works before any other devices are linked.
+  /// Only a missing list permits a local comparison without membership.
   /// This is display evidence only and grants no sync permissions.
   bool countsFor({
     required String accountId,
@@ -72,11 +72,10 @@ class ContactVerification {
     }
     if (devices == null) return byDeviceId == localDeviceId;
     if (devices.accountId != accountId ||
-        devices.revoked.containsKey(localDeviceId)) {
+        devices.deviceFor(localDeviceId)?.accountId != accountId) {
       return false;
     }
-    if (byDeviceId == localDeviceId) return true;
-    return devices.deviceFor(localDeviceId)?.accountId == accountId &&
+    return byDeviceId == localDeviceId ||
         devices.deviceFor(byDeviceId)?.accountId == accountId;
   }
 }
