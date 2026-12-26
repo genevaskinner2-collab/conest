@@ -7,6 +7,31 @@ typedef NotificationRoute = ({
   String? throughMessageId,
 });
 
+/// A consumed action, held locally until the runtime is ready to act.
+/// The target is for validation only. Never dispatch by account ID alone.
+final class NotificationDispatch {
+  NotificationDispatch._(this._issuer, this._target, this._action);
+
+  final NotificationSession _issuer;
+  final NotificationRoute _target;
+  final String _action;
+  bool _used = false;
+
+  NotificationRoute? get target => !_used && _issuer._current ? _target : null;
+
+  /// Call at the final synchronous handoff, after any waits and permission
+  /// checks. The runtime must use its own session and never re-resolve by ID.
+  bool dispatchIfCurrent(
+    NotificationSession session,
+    void Function(NotificationRoute target, String action) dispatch,
+  ) {
+    if (!identical(session, _issuer) || target == null) return false;
+    _used = true;
+    dispatch(_target, _action);
+    return true;
+  }
+}
+
 typedef _Entry = ({NotificationRoute target, bool canReply, bool canMarkRead});
 
 // UTF-8 would silently replace an isolated surrogate with U+FFFD. Reject
@@ -33,9 +58,8 @@ final class NotificationRoutes {
     return _sessions[accountId] = NotificationSession._(this, accountId);
   }
 
-  /// Consume only actions actually offered. Dispatch immediately to the
-  /// issuing account and recheck permissions before any asynchronous work.
-  NotificationRoute? takeIfCurrent(String id, String action) {
+  /// Only offered actions consume the ID. Retain the handle through dispatch.
+  NotificationDispatch? takeIfCurrent(String id, String action) {
     if (id.length != 22) return null;
     final entry = _pending[id];
     if (entry == null) return null;
@@ -47,7 +71,9 @@ final class NotificationRoutes {
     };
     if (!allowed) return null;
     _remove(id);
-    return entry.target;
+    final issuer = _sessions[entry.target.accountId];
+    if (issuer == null) return null;
+    return NotificationDispatch._(issuer, entry.target, action);
   }
 
   void _remove(String id) {
