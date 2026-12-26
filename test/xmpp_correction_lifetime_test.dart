@@ -205,6 +205,31 @@ void main() {
     expect(current().state, XmppMessageState.delivered);
   });
 
+  test('only one edit can wait while a send is offline', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    final next = client.correct(_peer, 'm', 'second');
+    var refused = 0;
+    for (var i = 0; i < 32; i++) {
+      final extra = client.correct(_peer, 'm', 'extra $i');
+      unawaited(extra.onError<StateError>((error, stack) {
+        refused++;
+      }));
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(refused, 32);
+    expect(session.ids, 1);
+    expect(session.sent, hasLength(1));
+    expect(current().text, 'hello');
+
+    session.pending.complete();
+    await first;
+    session.second.complete();
+    await next;
+    expect(session.sent, hasLength(2));
+    expect(current().text, 'second');
+  });
+
   test('two edits apply in order to the same message', () async {
     final first = client.correct(_peer, 'm', 'first');
     await session.started.future;
