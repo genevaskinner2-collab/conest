@@ -53,14 +53,30 @@ extension OwnDeviceSettingsController on MessengerController {
     final me = _requireIdentity();
     final now = _now().millisecondsSinceEpoch;
     final previous = before.settingsChangedAt?.millisecondsSinceEpoch;
+    final keys = MessengerController._sharedSettingsOf(after).keys;
+    var lastSeen = HybridClock.fromPeer(
+      milliseconds: previous,
+      deviceId: me.deviceId,
+      nowMilliseconds: now,
+    );
+    // A clock correction, or one local edit at the peer skew limit, can
+    // put an already accepted revision beyond that limit after a restart.
+    // Only carry it forward if a stored shared key confirms the stamp.
+    if (lastSeen == null && previous != null) {
+      for (final key in keys) {
+        final clock = HybridClock.parse(before.settingsClocks[key]);
+        if (clock != null &&
+            clock.milliseconds == previous &&
+            clock.canAdvance) {
+          lastSeen = clock;
+          break;
+        }
+      }
+    }
     final revision = HybridClock.next(
       nowMilliseconds: now,
       deviceId: me.deviceId,
-      lastSeen: HybridClock.fromPeer(
-        milliseconds: previous,
-        deviceId: me.deviceId,
-        nowMilliseconds: now,
-      ),
+      lastSeen: lastSeen,
     );
     // A legacy peer receives the entire bundle, even for a single toggle.
     return after.copyWith(
@@ -70,8 +86,7 @@ extension OwnDeviceSettingsController on MessengerController {
       ),
       settingsClocks: {
         ...before.settingsClocks,
-        for (final key in MessengerController._sharedSettingsOf(after).keys)
-          key: revision.encode(),
+        for (final key in keys) key: revision.encode(),
       },
     );
   }
