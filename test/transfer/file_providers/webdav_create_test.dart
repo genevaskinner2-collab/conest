@@ -16,6 +16,7 @@ class _Collection implements OwnedDavCollection {
   void Function(int)? onCheck;
   int checks = 0;
   int writes = 0;
+  Completer<void>? release;
 
   @override
   bool allows(String binding, int length, String digest) {
@@ -33,15 +34,16 @@ class _Collection implements OwnedDavCollection {
     Uint8List sealed, {
     required String ifNoneMatch,
     required Future<void> cancelled,
-  }) {
+  }) async {
     expect(granted, isTrue);
     expect(binding, _key);
     expect(sealed, _piece());
     expect(() => sealed[0] = 9, throwsUnsupportedError);
     expect(ifNoneMatch, '*');
-    expect(++writes, 1);
     stop = cancelled;
     entered.complete();
+    if (release != null) await release!.future;
+    expect(++writes, 1);
     return result.future;
   }
 }
@@ -129,6 +131,19 @@ void main() {
       }
     });
   }
+
+  test('revocation while queued prevents the PUT', () async {
+    final dir = _Collection();
+    final gate = dir.release = Completer<void>();
+    final pending = DavPieceCreate(dir).create(_key, _piece());
+    await dir.entered.future;
+    expect(dir.writes, 0);
+    dir.granted = false;
+    gate.complete();
+    dir.result.complete(201);
+    expect(await pending, DavCreation.uncertain);
+    expect(dir.writes, 0);
+  });
 
   test('cancel before dispatch prevents a write', () async {
     final dir = _Collection();
