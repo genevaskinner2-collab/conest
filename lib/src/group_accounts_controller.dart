@@ -1696,6 +1696,8 @@ extension GroupAccountsController on MessengerController {
     }
     // Re-pins: newer lists, revocations, and the 24 hour wake.
     final entries = <GroupAccountMember>[];
+    final promotions = <(GroupAccountMember, DeviceCert, DateTime)>[];
+    final epoch = view.epoch;
     for (final entry in next.memberAccounts) {
       final current = view.current(entry.accountId);
       var updated = entry;
@@ -1738,6 +1740,24 @@ extension GroupAccountsController on MessengerController {
       final drop = projectedIds.difference(effective.keys.toSet())
         ..remove(next.ownerDeviceId);
       final add = <DeviceCert>[];
+      final delayed =
+          signed.confirmNewDevices && entry.role != GroupAccountRole.member;
+      if (delayed) {
+        // A revocation or another sibling may also trigger a re-pin. Do not
+        // carry an approval onto new keys, even for an unprojected device.
+        final approved = {
+          for (final pin
+              in _pinnedLists.pinnedListFor(entry)?.devices ??
+                  const <DeviceCert>[])
+            pin.deviceId: pin,
+        };
+        if (effective.values.any(
+          (cert) => !matchesGroupDevicePin(cert, approved[cert.deviceId]),
+        )) {
+          entries.add(updated);
+          continue;
+        }
+      }
       for (final cert in effective.values) {
         if (projectedIds.contains(cert.deviceId)) continue;
         if (entry.role == GroupAccountRole.member) {
@@ -1777,6 +1797,16 @@ extension GroupAccountsController on MessengerController {
               announced: _siblingAnnounces[groupId]?[cert.deviceId],
             ),
         ];
+        if (delayed) {
+          for (final profile in profiles) {
+            final device = profile.deviceId;
+            promotions.add((
+              entry,
+              effective[device]!,
+              _deviceFirstSeen['$groupId|$device']!,
+            ));
+          }
+        }
         next = next.copyWith(
           memberDeviceIds: [
             ...next.memberDeviceIds,
@@ -1838,8 +1868,32 @@ extension GroupAccountsController on MessengerController {
     }
     // The signed history accepts the record before anything is stored; a
     // refusal leaves the group at its head, so the next record can follow.
+    // Keep a delayed role change tied to the same approved devices through
+    // the serialized writer's waits, including the final list save.
+    void checkPromotions(String _) {
+      if (_disposed ||
+          !identical(identity, me) ||
+          !identical(_groupById(groupId), group) ||
+          !identical(_deviceListViews[groupId], view) ||
+          view.epoch != epoch) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
+      final at = _now().toUtc();
+      for (final (entry, cert, first) in promotions) {
+        if (_deviceFirstSeen['$groupId|${cert.deviceId}'] != first ||
+            at.isBefore(first.add(_newAdminDeviceDelay)) ||
+            _deviceIdentityConflicts(cert.deviceId, cert) ||
+            _groupAccountKeyConflicts(entry)) {
+          throw StateError('The approved device changed. Refresh the group.');
+        }
+      }
+    }
+
     _persistPinnedLists();
-    final stored = await _commitGroupChange(next);
+    final stored = await _commitGroupChange(
+      next,
+      validateDecision: promotions.isEmpty ? null : checkPromotions,
+    );
     await _persist('Updated the devices of ${stored.title}.');
     final targets = next.activeMemberDeviceIds
         .followedBy(signed.activeMemberDeviceIds)
@@ -2138,6 +2192,7 @@ extension GroupAccountsController on MessengerController {
     // will repeat the same check after its own asynchronous work.
     validateDecision(await history.reviewMembershipHead(group));
     var next = signed;
+    final delayed = approve && entry.role != GroupAccountRole.member;
     GroupAccountMember updated;
     if (approve) {
       final profile = profileFromCert(
@@ -2147,18 +2202,33 @@ extension GroupAccountsController on MessengerController {
       if (profile == null || signed.activeMemberDeviceIds.length >= 16) {
         throw StateError('This device cannot be added to the group.');
       }
-      final admin =
-          entry.role == GroupAccountRole.admin ||
-          entry.role == GroupAccountRole.owner;
-      next = next.copyWith(
-        memberDeviceIds: [...next.memberDeviceIds, deviceId],
-        memberProfiles: [...next.memberProfiles, profile],
-        adminDeviceIds: [if (admin) deviceId, ...next.adminDeviceIds],
-        moderatorDeviceIds: [
-          if (entry.role == GroupAccountRole.moderator) deviceId,
-          ...next.moderatorDeviceIds,
-        ],
+      final projected = signed.copyWith(
+        memberDeviceIds: [...signed.memberDeviceIds, deviceId],
+        memberProfiles: [...signed.memberProfiles, profile],
       );
+      if (!delayed) {
+        next = projected;
+      } else {
+        // A projected device must have its account role. Leave this one
+        // list-only (member access) until the ordinary owner writer is due.
+        // Preserve the capability and identity requirements of projection.
+        final candidate = _refreshGroupMemberProfiles(projected);
+        final known = candidate.memberProfileFor(deviceId);
+        if (known == null ||
+            known.accountId != entry.accountId ||
+            known.publicKeyBase64 != cert.encryptionKeyBase64 ||
+            known.signingPublicKeyBase64 != cert.signingKeyBase64 ||
+            (entry.role != GroupAccountRole.moderator &&
+                !known.featureCapabilities.contains(
+                  ApplicationCapability.groupAccountsV1,
+                )) ||
+            _claimedDevices(
+              signed,
+              exceptAccountId: entry.accountId,
+            ).contains(deviceId)) {
+          throw StateError('This device cannot be added to the group.');
+        }
+      }
       updated = entry.copyWith(
         listVersion: current.version,
         listDigest: _pinnedLists.put(current),
@@ -2179,13 +2249,26 @@ extension GroupAccountsController on MessengerController {
       membershipVersion: signed.membershipVersion + 1,
       updatedAt: _now(),
     );
-    _persistPinnedLists();
+    if (delayed) {
+      // A pending ID's earlier observation need not refer to these keys.
+      // Persist a fresh delay before the journal can accept this approval,
+      // including when the approved list was already in the vault.
+      _deviceFirstSeen['$groupId|$deviceId'] = _now().toUtc();
+      await _savePinnedListsNow();
+      validateDecision(review._head);
+    } else {
+      _persistPinnedLists();
+    }
     final stored = await _commitGroupChange(
       next,
       validateDecision: validateDecision,
     );
+    // Import marks the list pinned. Keep that mark in the ordinary save so
+    // restart can resolve the approved sibling before the journal reopens.
+    if (delayed) _persistPinnedLists();
     await _persist('Decided on a new device in ${next.title}.');
     if (!sameClaim() || !identical(_groupById(groupId), stored)) return;
+    if (delayed) _scheduleOwnerWriter(groupId);
     await _sendGroupMembershipUpdate(
       stored,
       targetDeviceIds: [
