@@ -12,12 +12,13 @@ class _Session implements XmppSession {
   late void Function(XmppElement) receive;
   final sent = <XmppElement>[];
   final pending = Completer<void>();
+  final second = Completer<void>();
 
   @override
   String get jid => 'me@example.test';
 
   @override
-  String newId() => 'reaction';
+  String newId() => 'reaction-${sent.length}';
 
   @override
   void addListener({
@@ -33,7 +34,8 @@ class _Session implements XmppSession {
   @override
   Future<void> send(XmppElement stanza) {
     sent.add(stanza);
-    return pending.future;
+    if (sent.length > 2) fail('Unexpected extra reaction');
+    return sent.length == 1 ? pending.future : second.future;
   }
 
   @override
@@ -198,6 +200,66 @@ void main() {
     session.pending.complete();
     await sending;
     expect(current().reactions.keys, sent);
+  });
+
+  test('in-order completions keep the latest selection and peer', () async {
+    final first = client.react(_peer, 'm', {'👍'});
+    final last = client.react(_peer, 'm', {'🎉'});
+    expect(session.sent, hasLength(2));
+    react();
+    session.pending.complete();
+    await first;
+    session.second.complete();
+    await last;
+    expect(current().reactions, {
+      '👍': {_peer},
+      '🎉': {session.jid},
+    });
+  });
+
+  test('a late completion cannot undo a newer empty selection', () async {
+    final first = client.react(_peer, 'm', {'👍'});
+    final clear = client.react(_peer, 'm', {});
+    expect(session.sent, hasLength(2));
+    session.second.complete();
+    await clear;
+    session.pending.complete();
+    await first;
+    expect(current().reactions, isEmpty);
+  });
+
+  test('a failed newer send cannot revive the superseded choice', () async {
+    final first = client.react(_peer, 'm', {'👍'});
+    final last = client.react(_peer, 'm', {'🎉'});
+    final failed = expectLater(last, throwsStateError);
+    session.second.completeError(StateError('offline'));
+    await failed;
+    session.pending.complete();
+    await first;
+    expect(current().reactions, isEmpty);
+  });
+
+  test('independent messages can complete in either order', () async {
+    chats = chats.addMessage(
+      _peer,
+      XmppChatMessage(
+        id: 'other',
+        from: _peer,
+        text: 'second',
+        at: DateTime.utc(2026, 2),
+        outgoing: false,
+      ),
+    );
+    final first = client.react(_peer, 'm', {'👍'});
+    final other = client.react(_peer, 'other', {'🎉'});
+    session.second.complete();
+    await other;
+    session.pending.complete();
+    await first;
+    final messages = chats.chats[_peer]!.messages;
+    final byId = {for (final m in messages) m.id: m.reactions};
+    expect(byId['m']!['👍'], {session.jid});
+    expect(byId['other']!['🎉'], {session.jid});
   });
 
   test('live reactions from both participants preserve unread state', () async {
