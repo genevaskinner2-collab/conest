@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/profile/profile_avatar_cache.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ProfileAvatarKey _key(int i) => (profileId: 'user-$i', revision: 'v1');
@@ -29,6 +31,29 @@ void main() {
     source = _Source();
     cache = ProfileAvatarCache(source);
     addTearDown(cache.close);
+  });
+
+  testWidgets('close hides a visible avatar next frame', (tester) async {
+    const gif = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=';
+    source.replies.add(() async => base64Decode(gif));
+    final bytes = (await cache.preview(_key(1)))!;
+    final image = (await tester.runAsync(() => decodeImageFromList(bytes)))!;
+    addTearDown(image.dispose);
+
+    await tester.pumpWidget(
+      ValueListenableBuilder<bool>(
+        valueListenable: cache.closed,
+        builder: (_, closed, _) =>
+            closed ? const SizedBox.shrink() : RawImage(image: image),
+      ),
+    );
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, same(image));
+
+    cache.close();
+    expect(cache.closed.value, isTrue);
+    await tester.pump();
+    expect(find.byType(RawImage), findsNothing);
+    expect(source.reads, [_key(1)]);
   });
 
   test('retains only the requested slice and shares immutable bytes', () async {
