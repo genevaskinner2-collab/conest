@@ -1482,6 +1482,21 @@ void _groupAccountsControllerTests() {
       }
     }
 
+    Future<void> viewPending(
+      WidgetTester tester,
+      Finder button,
+      MessengerController controller,
+      String groupId,
+    ) async {
+      // The signed-history queue was created in the controller's real zone.
+      await tester.runAsync(() async {
+        await tester.tap(button);
+        await controller.currentSignedGroupForTesting(groupId);
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
     testWidgets('group details distinguish accounts from devices as approval changes', (
       tester,
     ) async {
@@ -1504,13 +1519,35 @@ void _groupAccountsControllerTests() {
         await tester.pump();
       }
 
+      final view = find.text('View pending devices');
       await show(false);
       expect(find.text('Member accounts (1)'), findsNothing);
+      expect(find.text('Linked devices need approval to join.'), findsNothing);
+      expect(view, findsNothing);
       await show(true);
+      expect(find.text('Linked devices need approval to join.'), findsOneWidget);
       expect(find.text('Member accounts (1)'), findsOneWidget);
       expect(find.text('Member · Devices in group: 1'), findsOneWidget);
       expect(find.text('Some devices are awaiting approval.'), findsOneWidget);
       expect(find.textContaining('Devices (3)'), findsOneWidget);
+      expect(view, findsOneWidget);
+      await viewPending(tester, view, t.alice, t.groupId);
+      expect(find.text('Pending device 1 of 1'), findsOneWidget);
+      expect(find.text('Account 1 · Member'), findsOneWidget);
+      for (final secret in [
+        t.phone.identity!.deviceId,
+        t.phone.identity!.signingPublicKeyBase64!,
+        t.bob.identity!.accountId,
+        t.bob.identity!.accountKeyPublicBase64!,
+        'Bob phone',
+      ]) {
+        expect(find.textContaining(secret), findsNothing);
+      }
+      expect(t.alice.groups.single.membershipVersion, before.membershipVersion);
+      expect(
+        t.alice.groupAccountStatus(t.groupId)!.pendingDeviceIds,
+        [t.phone.identity!.deviceId],
+      );
       await tester.runAsync(() async {
         await t.alice.decideAccountDevice(
           groupId: t.groupId,
@@ -1526,7 +1563,175 @@ void _groupAccountsControllerTests() {
       expect(find.text('Member accounts (1)'), findsOneWidget);
       expect(find.text('Member · Devices in group: 2'), findsOneWidget);
       expect(find.text('Some devices are awaiting approval.'), findsNothing);
+      expect(find.text('Pending device 1 of 1'), findsNothing);
+      expect(find.text('Account 1 · Member'), findsNothing);
+      expect(view, findsNothing);
       expect(find.textContaining('Devices (4)'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+      'a pending device page stays private and resets on list change',
+      (tester) async {
+        final t = (await tester.runAsync(
+          () => joinedPhone(confirmFirst: true, ownerWrites: false),
+        ))!;
+        final owner = t.alice;
+        final id = t.groupId;
+        final bob = t.bob.identity!;
+        final keys = AccountKeys(
+          publicKeyBase64: bob.accountKeyPublicBase64!,
+          privateKeyBase64: bob.accountKeyPrivateBase64!,
+        );
+        final old = t.bob.accountDevices!;
+        Future<void> update(int version) async {
+          await tester.runAsync(() async {
+            final list = await AccountDeviceList.issue(
+              account: keys,
+              accountId: bob.accountId,
+              version: version,
+              devices: [
+                ...old.devices,
+                await impostorCert(keys, bob.accountId, 'private-device'),
+              ],
+              issuedAt: DateTime.now().toUtc(),
+            );
+            await owner.handleGroupDevicesForTesting(id, bob.deviceId, {
+              'lists': [list.toJson()],
+            });
+          });
+        }
+
+        await update(old.version + 1);
+        expect(owner.groupAccountStatus(id)!.pendingDeviceIds, hasLength(2));
+        const locale = Locale('ar');
+        final strings = lookupAppLocalizations(locale);
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: locale,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            home: Scaffold(
+              body: app.GroupDetailsDialog(
+                controller: owner,
+                group: owner.groups.single,
+                palette: app.ConestPalette(),
+                canaryFeatures: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        final view = find.text(strings.groupViewPendingDevices);
+        await viewPending(tester, view, owner, id);
+        final page = find.text(strings.groupPendingDevicePage(1, 2));
+        expect(page, findsOneWidget);
+        final context = tester.element(page);
+        expect(Directionality.of(context), TextDirection.rtl);
+        final material = MaterialLocalizations.of(context);
+        await viewPending(
+          tester,
+          find.byTooltip(material.nextPageTooltip),
+          owner,
+          id,
+        );
+        expect(find.text(strings.groupPendingDevicePage(2, 2)), findsOneWidget);
+        expect(find.textContaining('private-device'), findsNothing);
+        expect(find.textContaining('impostor'), findsNothing);
+        await viewPending(
+          tester,
+          find.byTooltip(material.previousPageTooltip),
+          owner,
+          id,
+        );
+        expect(page, findsOneWidget);
+        await update(old.version + 2);
+        await tester.pump();
+        expect(page, findsNothing);
+        expect(view, findsOneWidget);
+        await viewPending(tester, view, owner, id);
+        expect(page, findsOneWidget);
+        await tester.tap(find.byTooltip(material.closeButtonTooltip).first);
+        await tester.pump();
+        expect(page, findsNothing);
+        expect(view, findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets('pending device details follow the signed roles while open', (
+      tester,
+    ) async {
+      final t = (await tester.runAsync(
+        () => joinedPhone(confirmFirst: true, ownerWrites: false),
+      ))!;
+      final id = t.groupId;
+      final phone = t.phone.identity!.deviceId;
+      final bob = t.bob.identity!.deviceId;
+      final carol = t.carol.identity!.deviceId;
+      final view = find.text('View pending devices');
+
+      Future<void> show(MessengerController controller) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: app.GroupDetailsDialog(
+                controller: controller,
+                palette: app.ConestPalette(),
+                group: controller.groups.single,
+                canaryFeatures: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      Future<void> changeRole(String target, GroupMemberRole role) async {
+        await tester.runAsync(() async {
+          await t.alice.setGroupMemberRole(
+            groupId: id,
+            memberDeviceId: target,
+            role: role,
+          );
+          await settle([
+            t.alice,
+            t.bob,
+            t.carol,
+            t.phone,
+          ], until: () => t.carol.groupRoleFor(id, target) == role);
+        });
+        expect(t.carol.groupRoleFor(id, target), role);
+        expect(t.carol.groupAccountStatus(id)!.pendingDeviceIds, [phone]);
+        await tester.pump();
+      }
+
+      await tester.runAsync(() async {
+        await t.carol.handleGroupDevicesForTesting(id, bob, {
+          'lists': [t.bob.accountDevices!.toJson()],
+        });
+      });
+      await show(t.carol);
+      expect(find.text('Some devices are awaiting approval.'), findsOneWidget);
+      expect(view, findsNothing);
+      await changeRole(carol, GroupMemberRole.moderator);
+      expect(view, findsNothing);
+      await changeRole(carol, GroupMemberRole.admin);
+      await viewPending(tester, view, t.carol, id);
+      expect(find.text('Account 1 · Member'), findsOneWidget);
+
+      // Promotion makes Bob's account owner-only. Forget the old attribution
+      // even though the same device is still pending.
+      await changeRole(bob, GroupMemberRole.admin);
+      expect(find.text('Account 1 · Member'), findsNothing);
+      await viewPending(tester, view, t.carol, id);
+      expect(find.text('Account status unavailable'), findsOneWidget);
+      expect(find.text('Account 1 · Admin'), findsNothing);
+      expect(find.textContaining('Only the owner'), findsNothing);
+      await show(t.alice);
+      await viewPending(tester, view, t.alice, id);
+      expect(find.text('Account 1 · Admin'), findsOneWidget);
+      expect(t.alice.groupAccountStatus(id)!.pendingDeviceIds, [phone]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

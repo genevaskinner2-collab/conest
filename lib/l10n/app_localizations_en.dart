@@ -193,6 +193,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get groupAwaitingDevices => 'Some devices are awaiting approval.';
 
   @override
+  String get groupDevicesAutomatic => 'Linked devices join automatically.';
+
+  @override
+  String get groupDevicesNeedApproval =>
+      'Linked devices need approval to join.';
+
+  @override
+  String get groupViewPendingDevices => 'View pending devices';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return 'Pending device $current of $total';
+  }
+
+  @override
   String get groupUnverifiedDevices => 'Some devices could not be verified.';
 
   @override

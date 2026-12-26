@@ -1,7 +1,9 @@
+import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/group_account_member.dart';
 import 'package:conest/src/group_accounts.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/ui/group_accounts_summary.dart';
+import 'package:conest/src/ui/seal_avatar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -58,6 +60,7 @@ void main() {
             child: SizedBox(
               width: 240,
               child: GroupAccountsSummary(
+                palette: ConestPalette(),
                 group: group,
                 status: result,
                 activeIds: group.activeMemberDeviceIds,
@@ -69,7 +72,12 @@ void main() {
     );
     await show(status);
     expect(find.text('Member accounts (4)'), findsOneWidget);
+    expect(find.text('Linked devices join automatically.'), findsOneWidget);
     expect(find.text('Same name'), findsNWidgets(2));
+    final avatars = tester.widgetList<SealAvatar>(find.byType(SealAvatar));
+    expect(avatars.map((avatar) => avatar.seed), ['one', 'two']);
+    expect(avatars.every((avatar) => !avatar.animate), isTrue);
+    expect(find.text('View pending devices'), findsNothing);
     expect(find.text('Account 3'), findsOneWidget);
     expect(
       find.text('Account key differs from your contact’s key'),

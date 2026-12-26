@@ -192,6 +192,21 @@ class AppLocalizationsAr extends AppLocalizations {
   String get groupAwaitingDevices => 'بعض الأجهزة بانتظار الموافقة.';
 
   @override
+  String get groupDevicesAutomatic => 'تنضم الأجهزة المرتبطة تلقائيًا.';
+
+  @override
+  String get groupDevicesNeedApproval =>
+      'تحتاج الأجهزة المرتبطة إلى موافقة للانضمام.';
+
+  @override
+  String get groupViewPendingDevices => 'عرض الأجهزة المعلّقة';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return 'الجهاز المعلّق $current من $total';
+  }
+
+  @override
   String get groupUnverifiedDevices => 'تعذّر التحقق من بعض الأجهزة.';
 
   @override

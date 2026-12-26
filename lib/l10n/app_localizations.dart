@@ -399,6 +399,30 @@ abstract class AppLocalizations {
   /// **'Some devices are awaiting approval.'**
   String get groupAwaitingDevices;
 
+  /// Group details, membership policy for devices linked to existing member accounts.
+  ///
+  /// In en, this message translates to:
+  /// **'Linked devices join automatically.'**
+  String get groupDevicesAutomatic;
+
+  /// Group details, membership policy when approval is required for linked devices.
+  ///
+  /// In en, this message translates to:
+  /// **'Linked devices need approval to join.'**
+  String get groupDevicesNeedApproval;
+
+  /// Open the read-only account details for pending devices in this group.
+  ///
+  /// In en, this message translates to:
+  /// **'View pending devices'**
+  String get groupViewPendingDevices;
+
+  /// Position of this device in the list awaiting group approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending device {current} of {total}'**
+  String groupPendingDevicePage(int current, int total);
+
   /// Group details, account membership. Some devices could not be verified.
   ///
   /// In en, this message translates to:

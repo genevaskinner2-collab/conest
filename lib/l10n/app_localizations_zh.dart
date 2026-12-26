@@ -182,6 +182,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String get groupAwaitingDevices => '部分设备正在等待批准。';
 
   @override
+  String get groupDevicesAutomatic => '关联设备会自动加入群组。';
+
+  @override
+  String get groupDevicesNeedApproval => '关联设备需要获得批准才能加入群组。';
+
+  @override
+  String get groupViewPendingDevices => '查看待批准的设备';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return '待批准的设备（$current/$total）';
+  }
+
+  @override
   String get groupUnverifiedDevices => '部分设备无法验证。';
 
   @override
