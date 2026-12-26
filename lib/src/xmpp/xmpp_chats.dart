@@ -91,6 +91,11 @@ class XmppChatMessage {
   /// Why an encrypted message could not be read, if so.
   final String? securityNote;
 
+  // Track only observed identities. Keep const constructors and avoid
+  // retaining previous snapshots or persisting process-local identity.
+  static final _revisions = Expando<Object>();
+  Object get revision => _revisions[this] ??= Object();
+
   XmppChatMessage copyWith({
     String? stanzaId,
     String? text,
@@ -100,23 +105,35 @@ class XmppChatMessage {
     Map<String, Set<String>>? reactions,
     XmppSecurity? security,
     String? securityNote,
-  }) => XmppChatMessage(
-    id: id,
-    from: from,
-    text: text ?? this.text,
-    at: at,
-    outgoing: outgoing,
-    stanzaId: stanzaId ?? this.stanzaId,
-    state: state ?? this.state,
-    editedAt: editedAt ?? this.editedAt,
-    retracted: retracted ?? this.retracted,
-    replyTo: replyTo,
-    replySnippet: replySnippet,
-    reactions: reactions ?? this.reactions,
-    fileUrl: fileUrl,
-    security: security ?? this.security,
-    securityNote: securityNote ?? this.securityNote,
-  );
+  }) {
+    final copy = XmppChatMessage(
+      id: id,
+      from: from,
+      text: text ?? this.text,
+      at: at,
+      outgoing: outgoing,
+      stanzaId: stanzaId ?? this.stanzaId,
+      state: state ?? this.state,
+      editedAt: editedAt ?? this.editedAt,
+      retracted: retracted ?? this.retracted,
+      replyTo: replyTo,
+      replySnippet: replySnippet,
+      reactions: reactions ?? this.reactions,
+      fileUrl: fileUrl,
+      security: security ?? this.security,
+      securityNote: securityNote ?? this.securityNote,
+    );
+    final token = _revisions[this];
+    if (token != null &&
+        text == null &&
+        editedAt == null &&
+        retracted == null &&
+        security == null &&
+        securityNote == null) {
+      _revisions[copy] = token;
+    }
+    return copy;
+  }
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -214,6 +231,11 @@ class XmppChat {
   /// Whether messages here are encrypted (OMEMO).
   final XmppChatEncryption encryption;
 
+  // Track only observed identities. Keep const constructors and avoid
+  // retaining previous snapshots or persisting process-local identity.
+  static final _incarnations = Expando<Object>();
+  Object get incarnation => _incarnations[this] ??= Object();
+
   XmppChat copyWith({
     bool? request,
     String? title,
@@ -222,17 +244,24 @@ class XmppChat {
     int? unread,
     String? lastStanzaId,
     XmppChatEncryption? encryption,
-  }) => XmppChat(
-    jid: jid,
-    room: room,
-    request: request ?? this.request,
-    title: title ?? this.title,
-    nick: nick ?? this.nick,
-    messages: messages ?? this.messages,
-    unread: unread ?? this.unread,
-    lastStanzaId: lastStanzaId ?? this.lastStanzaId,
-    encryption: encryption ?? this.encryption,
-  );
+  }) {
+    final copy = XmppChat(
+      jid: jid,
+      room: room,
+      request: request ?? this.request,
+      title: title ?? this.title,
+      nick: nick ?? this.nick,
+      messages: messages ?? this.messages,
+      unread: unread ?? this.unread,
+      lastStanzaId: lastStanzaId ?? this.lastStanzaId,
+      encryption: encryption ?? this.encryption,
+    );
+    final token = _incarnations[this];
+    if (token != null) {
+      _incarnations[copy] = token;
+    }
+    return copy;
+  }
 
   Map<String, Object?> toJson() => {
     'jid': jid,
