@@ -64,6 +64,26 @@ void main() {
       expect(gate.busyUntil('phone'), start);
     });
 
+    test('cancelling an earlier turn cannot move a later timer', () {
+      final start = DateTime.utc(2026);
+      final gate = OwnDeviceServeGate(now: () => start);
+      expect(gate.admit('phone', block, allowed), Duration.zero);
+      final first = gate.busyUntil('phone');
+      expect(first, start.add(const Duration(seconds: 1)));
+      expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
+      gate.refund('phone', block, allowed);
+      expect(gate.admit('phone', block, allowed), const Duration(seconds: 2));
+    });
+
+    test('a forgotten device cannot refund a new turn at the same time', () {
+      final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
+      gate.admit('phone', block, allowed);
+      gate.forget('phone');
+      gate.admit('phone', block, allowed);
+      gate.refund('phone', block, allowed);
+      expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
+    });
+
     test('a clock set back does not leave hours of debt', () {
       var now = DateTime.utc(2026, 1, 1, 12);
       final gate = OwnDeviceServeGate(now: () => now);
