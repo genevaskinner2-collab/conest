@@ -149,6 +149,7 @@ class XmppChatClient {
 
   bool _started = false;
   int _clientGeneration = 0;
+  final _pendingReactions = <(Object, Object), Object>{};
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -174,6 +175,7 @@ class XmppChatClient {
     if (!_started) return;
     _started = false;
     _clientGeneration++;
+    _pendingReactions.clear();
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -1270,10 +1272,17 @@ class XmppChatClient {
       return ownNow.length == ownBefore.length && ownNow.containsAll(ownBefore);
     }
 
+    // Two sends can see the same ownBefore. Only the latest selection for
+    // this chat and revision may commit, even if it clears all reactions.
+    final targetKey = (chatIdentity, revision);
+    final attempt = Object();
+    _pendingReactions[targetKey] = attempt;
+
     bool current() {
       final live = chats.chats[jid];
       return _started &&
           generation == _clientGeneration &&
+          identical(_pendingReactions[targetKey], attempt) &&
           live != null &&
           identical(live.incarnation, chatIdentity) &&
           live.room == room &&
@@ -1283,26 +1292,32 @@ class XmppChatClient {
           live.messages.any(stillAvailable);
     }
 
-    // A reaction to an encrypted message is encrypted as well (OMEMO 2).
-    if (message.security != XmppSecurity.plain) {
-      await _encryptStanza(chat, reaction, mustEncrypt: true);
+    try {
+      // A reaction to an encrypted message is encrypted as well (OMEMO 2).
+      if (message.security != XmppSecurity.plain) {
+        await _encryptStanza(chat, reaction, mustEncrypt: true);
+      }
+      if (!current()) return;
+      await session.send(reaction);
+      if (!current()) return;
+      _update(
+        (chats) => chats.updateMessage(jid, stillAvailable, (m) {
+          final next = <String, Set<String>>{
+            for (final MapEntry(:key, :value) in m.reactions.entries)
+              key: {...value}..remove(me),
+          };
+          for (final symbol in selected) {
+            (next[symbol] ??= {}).add(me);
+          }
+          next.removeWhere((_, senders) => senders.isEmpty);
+          return m.copyWith(reactions: next);
+        }),
+      );
+    } finally {
+      if (identical(_pendingReactions[targetKey], attempt)) {
+        _pendingReactions.remove(targetKey);
+      }
     }
-    if (!current()) return;
-    await session.send(reaction);
-    if (!current()) return;
-    _update(
-      (chats) => chats.updateMessage(jid, stillAvailable, (m) {
-        final next = <String, Set<String>>{
-          for (final MapEntry(:key, :value) in m.reactions.entries)
-            key: {...value}..remove(me),
-        };
-        for (final symbol in selected) {
-          (next[symbol] ??= {}).add(me);
-        }
-        next.removeWhere((_, senders) => senders.isEmpty);
-        return m.copyWith(reactions: next);
-      }),
-    );
   }
 
   /// The chat [jid] was read: unread cleared, and a read marker sent for
