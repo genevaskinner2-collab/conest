@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Nostr deletion order at 2ea497e008
+run-name: Nostr restore at fae1d45eb4
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 2ea497e008eb642fac319da37586a56b3ca9f9aa
+          ref: fae1d45eb4053c5015553b4459afabec06f3a84f
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 635b1d42c8cf6b2e384c606b60126c4e6b25c2db HEAD
+        run: git diff --check 6d23989cc7cb623b2af6c28e022ca9b435bed067 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/nostr_chats.dart test/nostr_chats_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/nostr_chats.dart test/nostr_chats_test.dart || {
-            dart format lib/src/nostr_chats.dart test/nostr_chats_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart || {
+            dart format lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
+            git diff -- lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
+            git restore -- lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/nostr_chats.dart test/nostr_chats_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/nostr_chats.dart test/nostr_chats_test.dart test/nostr_chat_restore_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/nostr_chats_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/nostr_chats_test.dart test/nostr_chat_restore_test.dart
