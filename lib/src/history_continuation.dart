@@ -25,7 +25,8 @@ class _HistoryAdvance {
   final String chat;
   final _HistoryAsk ask;
   final Timer? wait;
-  final Map cursor;
+  // Null completes a final page instead of requesting the next one.
+  final Map? cursor;
   final Object profile;
   final OwnDeviceSyncPrefs prefs;
   final ContactRecord? contact;
@@ -78,6 +79,12 @@ extension _HistoryContinuation on MessengerController {
       return;
     }
     _cancelHistoryWait(peer, chat);
+    if (page.cursor == null) {
+      _historyAsked[peer]!.remove(chat);
+      _historyAskedAt[peer]!.remove(chat);
+      _pumpHistory(peer);
+      return;
+    }
     _askHistory(peer, chat, cursor: page.cursor, sampled: now);
   }
 }

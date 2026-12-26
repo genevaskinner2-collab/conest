@@ -45782,11 +45782,23 @@ class MessengerController extends ChangeNotifier {
     if (deferred != null) return imported.isNotEmpty;
     final limit = chat == 'saved' ? _historyMaxSaved : _historyMaxPerChat;
     final cursor = event['cursor'];
+    // Completing a request frees a slot for another chat. Like advancing
+    // a cursor, that must wait for the imported rows to reach the vault.
+    final terminal =
+        event['more'] == false &&
+        raw.length <= historyPageMessages &&
+        afterWrite != null &&
+        slot != null &&
+        !chat.startsWith('group:') &&
+        (imported.isNotEmpty || slot.dirty != null);
     // The existing raw lifetime cap still wins, including for duplicate rows.
-    if (event['more'] == true && cursor is Map && taken < limit) {
+    if (taken < limit &&
+        (terminal || (event['more'] == true && cursor is Map))) {
       final active = _historyAskedAt[sender.deviceId]?[chat];
       final previous = active?.cursor;
-      final next = chat.startsWith('group:')
+      final next = terminal
+          ? null
+          : chat.startsWith('group:')
           ? cursor
           : _olderHistoryCursor(cursor, previous);
       if (afterWrite != null && !chat.startsWith('group:') &&
@@ -45796,7 +45808,7 @@ class MessengerController extends ChangeNotifier {
       if (active != null && afterWrite != null && !chat.startsWith('group:')) {
         if (historyOwner == null) return imported.isNotEmpty;
         if (imported.isNotEmpty) active.dirty = Object();
-        if (active.dirty != null && next != null) {
+        if (active.dirty != null && (terminal || next != null)) {
           final page = _HistoryAdvance(chat, active,
               _historyWaits[(sender.deviceId, chat)], next, historyOwner,
               me.connectivity.ownDeviceSync,

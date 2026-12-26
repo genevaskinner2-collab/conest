@@ -5869,9 +5869,9 @@ void registerMessengerControllerShard10() {
         });
       }
 
-      for (final change in ['direct', 'Saved', 'failed replay', 'ordinary timeout',
-          'replacement', 'revoke', 'opt out', 'overlap', 'multi', 'held retry', 'owner', 'cap']) {
-        test('durable cursor waits for page save after $change', () async {
+      void durablePageTest(String change, {bool terminal = false}) {
+        final action = terminal ? 'terminal page' : 'cursor';
+        test('durable $action waits for page save after $change', () async {
           final saved = change != 'direct';
           final vault = _DelayedVaultStore();
           final (alice, bob, phone, network, relay, advance) = await linkedPair(aliceVault: vault);
@@ -5885,9 +5885,32 @@ void registerMessengerControllerShard10() {
             (phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!),
           ]);
           relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+          final queuedChat = change == 'next chat';
+          if (queuedChat) {
+            await alice.flushPendingChanges();
+            final contact = alice.contacts.single;
+            vault._snapshot = vault._snapshot.copyWith(
+              contacts: [
+                ...vault._snapshot.contacts,
+                for (var i = 1; i <= 3; i++)
+                  ContactRecord.fromJson({
+                    ...contact.toJson(),
+                    'deviceId': 'dev-${'0' * 19}$i',
+                    'accountId': 'waiting-$i',
+                  }),
+              ],
+            );
+            await alice.initialize();
+          }
+          final slots = queuedChat ? 4 : 2;
+          int active() => alice.ownSyncStatus().peers.single.asked;
           alice.askHistoryForTesting(peer);
-          await _waitForIroh(() => alice.queuedSyncEventsForTesting('history_req', peer).length == 2,
-              reason: 'initial requests not held');
+          await _waitForIroh(
+            () =>
+                alice.queuedSyncEventsForTesting('history_req', peer).length ==
+                slots,
+            reason: 'initial requests not held',
+          );
           await alice.flushPendingChanges();
           final row = ChatMessage(id: 'page-before-save', conversationId: 'conv',
             senderDeviceId: saved ? self : chat, recipientDeviceId: self,
@@ -5901,7 +5924,12 @@ void registerMessengerControllerShard10() {
               outbound: false, state: DeliveryState.delivered, createdAt: row.createdAt);
             Map<String, Object?> event(String key, ChatMessage message) => {
               'type': 'history_page', 'chat': key, 'messages': [jsonEncode(message.toJson())],
-              'more': true, 'cursor': {'at': message.createdAt.toIso8601String(), 'id': message.id},
+              'more': !terminal,
+              if (!terminal)
+                'cursor': {
+                  'at': message.createdAt.toIso8601String(),
+                  'id': message.id,
+                },
             };
             await phone.sendAccountSyncBatchForTesting(self, [
               event(chat, row),
@@ -5913,6 +5941,7 @@ void registerMessengerControllerShard10() {
           final first = await page();
           final second = change == 'overlap' ? await page() : null;
           var before = alice.historyAsksForTesting;
+          int? afterOptOut;
           final started = vault.writeStarted = Completer<void>();
           final gate = vault.releaseWrite = Completer<void>();
           final pending = alice.processEnvelopesForTesting([first], failOnProcessingError: true);
@@ -5920,6 +5949,7 @@ void registerMessengerControllerShard10() {
             await started.future.timeout(const Duration(seconds: 5));
             expect(alice.messagesFor(id).where((m) => m.id == row.id), hasLength(1));
             expect(alice.historyAsksForTesting, before);
+            expect(active(), slots);
             if (change == 'replacement') {
               alice.askHistoryForTesting(peer);
               before += 2;
@@ -5941,6 +5971,7 @@ void registerMessengerControllerShard10() {
               await alice.revokeAccountDevice(peer);
             } else if (change == 'opt out') {
               await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off));
+              afterOptOut = active();
             } else if (second != null) {
               await alice.processEnvelopesForTesting([second], failOnProcessingError: true);
               expect(alice.historyAsksForTesting, before + 1);
@@ -5956,6 +5987,7 @@ void registerMessengerControllerShard10() {
           }
           if (change == 'failed replay' || change == 'ordinary timeout') {
             expect(alice.historyAsksForTesting, before);
+            expect(active(), slots);
             if (change == 'ordinary timeout') {
               advance(MessengerController.historyAskTimeout);
               alice.expireHistoryAsksForTesting(peer);
@@ -5968,6 +6000,7 @@ void registerMessengerControllerShard10() {
             try {
               await writing.future.timeout(const Duration(seconds: 5));
               expect(alice.historyAsksForTesting, before);
+              expect(active(), slots);
             } finally {
               release.complete();
               await replay;
@@ -5975,8 +6008,44 @@ void registerMessengerControllerShard10() {
           }
           if (const ['replacement', 'revoke', 'opt out', 'held retry', 'owner', 'cap'].contains(change)) {
             expect(alice.historyAsksForTesting, before);
+            if (change == 'replacement' || change == 'held retry') {
+              expect(active(), slots);
+            }
+            if (change == 'opt out') expect(active(), afterOptOut);
+            if (change == 'revoke') {
+              expect(alice.ownSyncStatus().peers, isEmpty);
+            }
           } else {
-            expect(alice.historyAsksForTesting, before + (change == 'multi' ? 2 : 1));
+            if (terminal) {
+              expect(
+                alice.historyAsksForTesting,
+                before + (queuedChat ? 1 : 0),
+              );
+              expect(active(), queuedChat ? slots : slots - 1);
+              if (queuedChat) {
+                await _waitForIroh(
+                  () =>
+                      alice
+                          .queuedSyncEventsForTesting('history_req', peer)
+                          .length ==
+                      slots + 1,
+                  reason: 'the waiting chat did not get the released slot',
+                );
+                final requests = alice.queuedSyncEventsForTesting(
+                  'history_req',
+                  peer,
+                );
+                expect(requests, hasLength(slots + 1));
+                expect(requests.last['chats'], [
+                  {'chat': 'dev-${'0' * 19}3'},
+                ]);
+              }
+            } else {
+              expect(
+                alice.historyAsksForTesting,
+                before + (change == 'multi' ? 2 : 1),
+              );
+            }
             if (change == 'multi') {
               expect(vault._snapshot.conversations.expand((c) => c.messages)
                   .where((m) => m.id == 'second'), hasLength(1));
@@ -5986,6 +6055,24 @@ void registerMessengerControllerShard10() {
           }
         });
       }
+
+      for (final change in [
+        'direct',
+        'Saved',
+        'failed replay',
+        'ordinary timeout',
+        'replacement',
+        'revoke',
+        'opt out',
+        'held retry',
+      ]) {
+        durablePageTest(change);
+        durablePageTest(change, terminal: true);
+      }
+      for (final change in ['overlap', 'multi', 'owner', 'cap']) {
+        durablePageTest(change);
+      }
+      durablePageTest('next chat', terminal: true);
 
       test('explicit Saved request preserves a long wait after ordinary timeout', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
