@@ -17,6 +17,8 @@ class _Collection implements OwnedDavCollection {
   int checks = 0;
   int writes = 0;
   Completer<void>? release;
+  late bool Function() lastCheck;
+  bool bypass = false;
 
   @override
   bool allows(String binding, int length, String digest) {
@@ -34,15 +36,19 @@ class _Collection implements OwnedDavCollection {
     Uint8List sealed, {
     required String ifNoneMatch,
     required Future<void> cancelled,
+    required bool Function() authorize,
   }) async {
     expect(granted, isTrue);
     expect(binding, _key);
     expect(sealed, _piece());
     expect(() => sealed[0] = 9, throwsUnsupportedError);
     expect(ifNoneMatch, '*');
+    lastCheck = authorize;
     stop = cancelled;
     entered.complete();
     if (release != null) await release!.future;
+    if (bypass) return 201;
+    if (!authorize()) throw Exception('denied');
     expect(++writes, 1);
     return result.future;
   }
@@ -80,9 +86,11 @@ void main() {
     bytes[0] = 9;
     expect(await op.create(_key, _piece()), DavCreation.skipped);
     await dir.entered.future;
+    expect(dir.lastCheck(), isFalse);
     dir.result.complete(201);
     expect(await pending, DavCreation.created);
-    expect(dir.checks, 2);
+    expect(dir.checks, 3);
+    expect(dir.lastCheck(), isFalse);
   });
 
   test('restart against an existing piece reports a conflict', () async {
@@ -103,7 +111,7 @@ void main() {
     }
   });
 
-  for (final check in [1, 2]) {
+  for (final check in [1, 2, 3]) {
     final expected = check == 1 ? DavCreation.skipped : DavCreation.uncertain;
 
     test('grant lookup failure at check $check stays local', () async {
@@ -115,7 +123,7 @@ void main() {
       final op = DavPieceCreate(dir);
       expect(await op.create(_key, _piece()), expected);
       expect(await op.create(_key, _piece()), DavCreation.skipped);
-      expect(dir.writes, check - 1);
+      expect(dir.writes, check == 3 ? 1 : 0);
     });
 
     test('cancellation inside grant check $check overrides approval', () async {
@@ -127,7 +135,7 @@ void main() {
         };
         dir.result.complete(status);
         expect(await op.create(_key, _piece()), expected);
-        expect(dir.writes, check - 1);
+        expect(dir.writes, check == 3 ? 1 : 0);
       }
     });
   }
@@ -142,6 +150,31 @@ void main() {
     gate.complete();
     dir.result.complete(201);
     expect(await pending, DavCreation.uncertain);
+    expect(dir.writes, 0);
+    dir.granted = true;
+    expect(dir.lastCheck(), isFalse);
+  });
+
+  test('cancel while queued blocks a late handoff', () async {
+    final dir = _Collection();
+    final gate = dir.release = Completer<void>();
+    final op = DavPieceCreate(dir);
+    final pending = op.create(_key, _piece());
+    await dir.entered.future;
+    op.cancel();
+    expect(await pending, DavCreation.uncertain);
+    gate.complete();
+    dir.result.complete(201);
+    await Future<void>.delayed(Duration.zero);
+    expect(dir.writes, 0);
+    expect(dir.lastCheck(), isFalse);
+  });
+
+  test('a 201 without authorization cannot certify creation', () async {
+    final dir = _Collection()..bypass = true;
+    final result = await DavPieceCreate(dir).create(_key, _piece());
+    expect(result, DavCreation.uncertain);
+    expect(dir.lastCheck(), isFalse);
     expect(dir.writes, 0);
   });
 
