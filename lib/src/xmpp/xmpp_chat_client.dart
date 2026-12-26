@@ -1159,9 +1159,13 @@ class XmppChatClient {
     final key = (chatIdentity, id);
     final existing = _corrections[key];
     final revision = original.revision;
-    final queue = existing != null && identical(existing.revision, revision)
-        ? existing
-        : _CorrectionQueue(revision);
+    // Keep at most one waiting draft behind the active send. A replaced
+    // revision must also wait for stale work to drain before starting over.
+    final queue = existing ?? _CorrectionQueue(revision);
+    if (queue.pending >= 2 || !identical(queue.revision, revision)) {
+      throw StateError('A correction is still pending for this message.');
+    }
+    queue.pending++;
     final previous = queue.tail;
     final done = Completer<void>();
     queue.tail = done.future;
@@ -1218,6 +1222,7 @@ class XmppChatClient {
         }),
       );
     } finally {
+      queue.pending--;
       if (identical(queue.tail, done.future) &&
           identical(_corrections[key], queue)) {
         _corrections.remove(key);
@@ -1587,5 +1592,6 @@ final class _CorrectionQueue {
   _CorrectionQueue(this.revision);
 
   Object revision;
+  int pending = 0;
   Future<void>? tail;
 }
