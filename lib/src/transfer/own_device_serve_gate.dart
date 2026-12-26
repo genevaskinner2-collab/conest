@@ -68,13 +68,19 @@ class OwnDeviceServeGate {
     return wait;
   }
 
-  /// Call once for an unsent block with its original size and permission.
-  void refund(String deviceId, int bytes, SyncPermission permission) {
+  /// Return the exact [busyUntil] object captured on admission. Only the
+  /// last turn can be unwound without moving a later scheduled block.
+  void refund(
+    String deviceId,
+    int bytes,
+    SyncPermission permission, {
+    required DateTime? reservedUntil,
+  }) {
     final rate = permission.bytesPerSecond;
     if (!permission.allowed || bytes <= 0 || rate == null || rate <= 0) return;
     final now = _readClock();
     final busyUntil = _freeAt[deviceId];
-    if (busyUntil == null) return;
+    if (busyUntil == null || !identical(busyUntil, reservedUntil)) return;
     final cost = _cost(bytes, rate);
     if (cost == null) return;
     final back = busyUntil.subtract(cost);

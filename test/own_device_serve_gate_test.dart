@@ -56,11 +56,21 @@ void main() {
       final gate = OwnDeviceServeGate(now: () => start);
       expect(gate.admit('phone', block, allowed), Duration.zero);
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
-      gate.refund('phone', block, allowed);
+      gate.refund(
+        'phone',
+        block,
+        allowed,
+        reservedUntil: gate.busyUntil('phone'),
+      );
       expect(gate.busyUntil('phone'), start.add(const Duration(seconds: 1)));
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
       // Giving back more than was spent never goes before now.
-      gate.refund('phone', 10 * block, allowed);
+      gate.refund(
+        'phone',
+        10 * block,
+        allowed,
+        reservedUntil: gate.busyUntil('phone'),
+      );
       expect(gate.busyUntil('phone'), start);
     });
 
@@ -71,16 +81,17 @@ void main() {
       final first = gate.busyUntil('phone');
       expect(first, start.add(const Duration(seconds: 1)));
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
-      gate.refund('phone', block, allowed);
+      gate.refund('phone', block, allowed, reservedUntil: first);
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 2));
     });
 
     test('a forgotten device cannot refund a new turn at the same time', () {
       final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
       gate.admit('phone', block, allowed);
+      final previous = gate.busyUntil('phone');
       gate.forget('phone');
       gate.admit('phone', block, allowed);
-      gate.refund('phone', block, allowed);
+      gate.refund('phone', block, allowed, reservedUntil: previous);
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
     });
 
@@ -139,8 +150,18 @@ void main() {
         final invalid = SyncPermission(allowed: true, bytesPerSecond: n);
         expect(gate.admit('phone', n, allowed), isNull);
         expect(gate.admit('phone', block, invalid), isNull);
-        gate.refund('phone', n, allowed);
-        gate.refund('phone', block, invalid);
+        gate.refund(
+          'phone',
+          n,
+          allowed,
+          reservedUntil: gate.busyUntil('phone'),
+        );
+        gate.refund(
+          'phone',
+          block,
+          invalid,
+          reservedUntil: gate.busyUntil('phone'),
+        );
       }
       expect(gate.admit('', block, allowed), isNull);
       expect(gate.busyUntil('phone'), end);
@@ -153,7 +174,7 @@ void main() {
       const quick = SyncPermission(allowed: true, bytesPerSecond: 4000000);
       expect(gate.admit('a', 10000000000, slow), isNull);
       expect(gate.admit('a', 1, quick), Duration.zero);
-      gate.refund('a', 10000000000, slow);
+      gate.refund('a', 10000000000, slow, reservedUntil: gate.busyUntil('a'));
       expect(gate.admit('a', 1, quick), const Duration(microseconds: 1));
     });
 
@@ -168,7 +189,7 @@ void main() {
       expect(gate.busyUntil('b'), isNull);
       expect(gate.admit('a', block, allowed), const Duration(seconds: 2));
       gate.forget('a');
-      gate.refund('a', block, allowed);
+      gate.refund('a', block, allowed, reservedUntil: gate.busyUntil('a'));
       expect(gate.busyUntil('a'), isNull);
     });
 
