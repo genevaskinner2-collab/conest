@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Nostr deletion order at c4271516f1
+run-name: Nostr deletion order at 2ea497e008
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c4271516f1b72bd159705b73425869f8642c1440
+          ref: 2ea497e008eb642fac319da37586a56b3ca9f9aa
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
