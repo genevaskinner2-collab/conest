@@ -47494,16 +47494,18 @@ class MessengerController extends ChangeNotifier {
     ConversationRecord conversation,
     ChatMessage message,
   ) {
-    if (message.outbound) {
-      return false;
-    }
-    // Only what the chat shows can be new: a message deleted by its sender
-    // (kept as a marker) is not there to read, and would leave a "new
-    // messages" mark with nothing under it.
-    if (conversation.kind != ConversationKind.lanLobby &&
-        !_isRenderableMessage(message)) {
-      return false;
-    }
+    if (!_isUnreadByArrival(conversation, message)) return false;
+    // Deleted and empty messages have nothing to read in the timeline.
+    return conversation.kind == ConversationKind.lanLobby ||
+        _isRenderableMessage(message);
+  }
+
+  // Chat previews have already filtered deleted and empty rows.
+  static bool _isUnreadByArrival(
+    ConversationRecord conversation,
+    ChatMessage message,
+  ) {
+    if (message.outbound) return false;
     final lastReadAt = conversation.lastReadAt;
     if (lastReadAt == null) {
       return true;

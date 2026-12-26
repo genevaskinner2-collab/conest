@@ -10,13 +10,27 @@ class ChatTimeline {
 
   final MessengerController _controller;
   final ConversationRecord _chat;
-  late final messages = MessengerController._orderedMessages(_chat);
+  // The list preview can prove that filtering and sorting would be no-ops.
+  // Its weak key is the entire immutable conversation, including read marks.
+  late final _preview = _controller._chatPreviews[_chat];
+  late final messages = _preview?.readyForTimeline == true
+      ? _chat.messages
+      : MessengerController._orderedMessages(_chat);
+  late final unreadCount = _preview?.unread ?? messages.where(isUnread).length;
+  late final firstUnreadId = _preview?.readyForTimeline == true
+      ? _preview!.firstUnreadId
+      : messages.where(isUnread).firstOrNull?.id;
 
   bool isUnread(ChatMessage message) =>
       _controller._isUnreadMessageInConversation(_chat, message);
 }
 
-typedef _ChatPreview = ({ChatMessage? last, int unread});
+typedef _ChatPreview = ({
+  ChatMessage? last,
+  int unread,
+  bool readyForTimeline,
+  String? firstUnreadId,
+});
 
 /// A single build's lookups. Keep the first match, just like the individual
 /// controller getters, and keep direct peers and groups in separate namespaces.
@@ -45,20 +59,28 @@ class ChatListIndex {
   final _groups = <String, ConversationRecord>{};
   final List<ContactReachabilityRecord> _records;
 
-  // Garrison has no presence chips. Keep the same snapshot but only pay for
-  // the lookup table in layouts that actually show presence.
-  late final _statuses = _indexStatuses();
+  // The lazy list keeps only the presence lookup, never this entire index.
+  // Garrison has no presence chips and skips building the table altogether.
+  late final reachability = _presenceLookup(
+    _records,
+    _controller._reachability,
+  );
 
-  Map<String, ContactReachabilityRecord> _indexStatuses() {
-    final statuses = <String, ContactReachabilityRecord>{};
-    for (final record in _records) {
-      statuses.putIfAbsent(record.deviceId, () => record);
+  static ContactReachabilityState Function(String) _presenceLookup(
+    List<ContactReachabilityRecord> records,
+    ReachabilityTracker tracker,
+  ) {
+    Map<String, ContactReachabilityRecord> indexStatuses() {
+      final statuses = <String, ContactReachabilityRecord>{};
+      for (final record in records) {
+        statuses.putIfAbsent(record.deviceId, () => record);
+      }
+      return statuses;
     }
-    return statuses;
-  }
 
-  ContactReachabilityState reachability(String id) =>
-      _controller._reachability.stateForRecord(_statuses[id]);
+    late final statuses = indexStatuses();
+    return (id) => tracker.stateForRecord(statuses[id]);
+  }
 
   int get unreadLanLobbyCount {
     final lobby = _lobby;
@@ -104,10 +126,16 @@ class ChatListIndex {
     ChatMessage? last;
     var tied = false;
     var unread = 0;
+    String? firstUnreadId;
+    var ready = true;
     for (final message in chat.messages) {
-      if (!MessengerController._isRenderableMessage(message)) continue;
+      if (!MessengerController._isRenderableMessage(message)) {
+        ready = false;
+        continue;
+      }
       if (countUnread &&
-          _controller._isUnreadMessageInConversation(chat, message)) {
+          MessengerController._isUnreadByArrival(chat, message)) {
+        firstUnreadId ??= message.id;
         unread++;
       }
       final order = last == null
@@ -116,13 +144,19 @@ class ChatListIndex {
       if (order > 0) {
         last = message;
         tied = false;
-      } else if (order == 0) {
-        tied = true;
+      } else {
+        ready = false;
+        if (order == 0) tied = true;
       }
     }
     // Dart sort is unstable. Defer to the actual timeline for equal maxima.
     if (tied) last = MessengerController._orderedMessages(chat).lastOrNull;
-    return (last: last, unread: unread);
+    return (
+      last: last,
+      unread: unread,
+      readyForTimeline: ready,
+      firstUnreadId: ready ? firstUnreadId : null,
+    );
   }
 
   // Group lists need only the last visible message and unread count. The
@@ -134,9 +168,17 @@ class ChatListIndex {
     bool? orderedHistory;
     var needsSort = false;
     var unread = 0;
+    String? firstUnreadId;
+    var ready = true;
     for (final message in chat.messages) {
-      if (!MessengerController._isRenderableMessage(message)) continue;
-      if (_controller._isUnreadMessageInConversation(chat, message)) unread++;
+      if (!MessengerController._isRenderableMessage(message)) {
+        ready = false;
+        continue;
+      }
+      if (MessengerController._isUnreadByArrival(chat, message)) {
+        firstUnreadId ??= message.id;
+        unread++;
+      }
       final ordered =
           message.groupHistoryLamport != null &&
           message.groupHistoryAuthorDeviceId != null &&
@@ -152,11 +194,23 @@ class ChatListIndex {
           last,
         );
         if (comparison == 0) needsSort = true;
-        if (comparison > 0) last = message;
+        if (comparison > 0) {
+          last = message;
+        } else {
+          ready = false;
+        }
       }
     }
-    if (needsSort) last = MessengerController._orderedMessages(chat).lastOrNull;
-    return (last: last, unread: unread);
+    if (needsSort) {
+      ready = false;
+      last = MessengerController._orderedMessages(chat).lastOrNull;
+    }
+    return (
+      last: last,
+      unread: unread,
+      readyForTimeline: ready,
+      firstUnreadId: ready ? firstUnreadId : null,
+    );
   }
 
   ({
@@ -190,7 +244,7 @@ class ChatListIndex {
             : a.createdAt.compareTo(b.createdAt);
         for (final message in chat.messages) {
           if (!MessengerController._isRenderableMessage(message)) continue;
-          if (_controller._isUnreadMessageInConversation(chat, message)) {
+          if (MessengerController._isUnreadByArrival(chat, message)) {
             unread++;
           }
           if (group) {
