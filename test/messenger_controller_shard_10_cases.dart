@@ -6918,6 +6918,98 @@ void registerMessengerControllerShard10() {
         }
       });
 
+      for (final change in [
+        'same profile',
+        'revoke then restore',
+        'reset then restore',
+      ]) {
+        test('seen cleanup after decrypt and $change', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: vault,
+          );
+          final me = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final chat = bob.identity!.deviceId;
+          relay.shouldFailStore = (_, _, _, _, envelope) =>
+              envelope.recipientDeviceId == peer;
+          for (final other in [alice, bob]) {
+            network.blockedPairs.add((
+              other.identity!.irohEndpointId!,
+              phone.identity!.irohEndpointId!,
+            ));
+          }
+          for (final id in ['target', 'unrelated']) {
+            await bob.sendMessage(
+              contact: bob.contacts.single,
+              body: id,
+              outgoingMessageId: id,
+            );
+          }
+          Set<Object?> queued() => alice
+              .queuedSyncEventsForTesting('rx', peer)
+              .map((event) => event['id'])
+              .toSet();
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return queued().length == 2;
+          }, reason: 'two copies were not queued');
+          await alice.flushPendingChanges();
+          final snapshot = vault._snapshot.toJson();
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          alice.afterOwnSyncDecryptionForTesting = (type) async {
+            if (type != 'seen') return;
+            alice.afterOwnSyncDecryptionForTesting = null;
+            entered.complete();
+            await release.future;
+          };
+          Future<void> send(String tag) =>
+              phone.sendAccountSyncBatchForTesting(me, [
+                {
+                  'type': 'seen',
+                  'ids': ['$chat|target'],
+                },
+                {
+                  'type': 'reach',
+                  'heard': {tag: 1},
+                },
+              ]);
+          Future<void> received(String tag) => _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?[tag] == 1;
+          }, reason: 'missing control after $tag');
+          final pending = send('held');
+          try {
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return entered.isCompleted;
+            }, reason: 'the first notice did not reach decryption');
+            if (change == 'revoke then restore') {
+              await alice.revokeAccountDevice(peer);
+              expect(alice.accountDevices!.deviceFor(peer), isNull);
+            } else if (change == 'reset then restore') {
+              await alice.resetIdentity();
+              expect(alice.identity, isNull);
+            }
+            vault._snapshot = VaultSnapshot.fromJson(snapshot);
+            await alice.initialize();
+            expect(queued(), {'target', 'unrelated'});
+          } finally {
+            release.complete();
+          }
+          await pending;
+          await received('held');
+          expect(queued(), {
+            if (change != 'same profile') 'target',
+            'unrelated',
+          });
+          await send('fresh');
+          await received('fresh');
+          expect(queued(), {'unrelated'});
+        });
+      }
+
       test('one that reached every device is not passed on', () async {
         final (alice, bob, phone, _, _, _) = await linkedPair();
         final bobId = bob.identity!.deviceId;
