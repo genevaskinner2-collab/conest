@@ -19,6 +19,48 @@ void main() {
     return NostrChats.fromJson(jsonDecode(jsonEncode(saved)));
   }
 
+  for (final people in [
+    ['bob'],
+    ['bob', 'carol'],
+  ]) {
+    final key = people.join(',');
+    test('a damaged duplicate cannot erase $key in either order', () {
+      final original = const NostrChats().start(people).add(people, message);
+      final valid = original.chats[key]!.toJson();
+      for (final damage in [
+        {'messages': false},
+        {
+          'messages': [
+            {...message.toJson(), 'at': false},
+          ],
+        },
+        {'unread': 'invalid'},
+      ]) {
+        final broken = {
+          ...valid,
+          'people': people.reversed.toList(),
+          ...damage,
+        };
+        for (final rows in [
+          [valid, broken],
+          [broken, valid],
+        ]) {
+          final saved = jsonEncode({'chats': rows});
+          final restored = NostrChats.fromJson(jsonDecode(saved));
+          expect(restored.toJson(), original.toJson());
+          expect(restored.totalUnread, 1);
+        }
+      }
+    });
+  }
+
+  test('a valid empty duplicate still replaces earlier history', () {
+    final empty = const NostrChat(people: ['bob']).toJson();
+    final restored = restore(empty);
+    expect(restored.chats['bob']!.messages, isEmpty);
+    expect(restored.totalUnread, 0);
+  });
+
   test('a damaged group cannot replace a direct chat on restart', () {
     for (final invalid in [null, 42, '', ' ', 'bob', 'carol,dave']) {
       final restored = restore({
