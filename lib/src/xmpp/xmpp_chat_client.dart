@@ -1321,7 +1321,8 @@ class XmppChatClient {
       );
     } finally {
       sends.pending--;
-      if (sends.pending == 0 && identical(_pendingReactions[targetKey], sends)) {
+      if (sends.pending == 0 &&
+          identical(_pendingReactions[targetKey], sends)) {
         _pendingReactions.remove(targetKey);
       }
     }
