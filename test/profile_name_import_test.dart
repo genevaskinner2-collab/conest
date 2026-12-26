@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conest/src/ui/profile_name_import.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -63,6 +65,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(await dismiss, isFalse);
     expect(writes, isEmpty);
+  });
+
+  testWidgets('repeated cancel leaves the parent route open', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final cancel = tester.widget<TextButton>(find.byType(TextButton));
+    cancel.onPressed!();
+    cancel.onPressed!();
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(find.byType(Scaffold), findsOneWidget);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('repeated approval invokes the writer once', (tester) async {
+    await mount(tester);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final apply = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Apply'),
+    );
+    apply.onPressed!();
+    apply.onPressed!();
+    await tester.pumpAndSettle();
+    expect(await result, isTrue);
+    expect(writes, ['Ada']);
+  });
+
+  testWidgets('rapid Apply taps leave the profile screen open', (tester) async {
+    await mount(tester);
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Profile')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    final position = tester.getCenter(find.text('Apply'));
+    await tester.tapAt(position);
+    await tester.tapAt(position);
+    await tester.pumpAndSettle();
+    expect(await result, isTrue);
+    expect(writes, ['Ada']);
+    expect(find.text('Profile'), findsOneWidget);
+    expect(navigator.canPop(), isTrue);
   });
 
   testWidgets('a route result alone cannot approve import', (tester) async {
