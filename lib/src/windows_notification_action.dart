@@ -25,6 +25,11 @@ typedef WindowsNotificationIntent = ({
   String? text,
 });
 
+typedef BoundWindowsNotification<T extends Object> = ({
+  T handle,
+  WindowsNotificationIntent intent,
+});
+
 // Dart exposes an unpaired UTF-16 code unit as a surrogate rune. Reject it
 // before consuming the ID so encoding cannot silently change the reply.
 bool _hasUnpairedSurrogate(String value) =>
@@ -39,6 +44,21 @@ final _idControls = RegExp(r'[\x00-\x1f\x7f-\x9f]');
 WindowsNotificationIntent? resolveWindowsNotification(
   Object? payload,
   WindowsNotificationRegistry registry,
+) => _resolve(payload, registry.takeIfCurrent, (target) => target)?.intent;
+
+/// Pass NotificationRoutes.takeIfCurrent and (handle) => handle.target.
+/// Keep the returned handle with this intent until dispatchIfCurrent runs.
+/// The target snapshot alone cannot authorize an action after a login change.
+BoundWindowsNotification<T>? resolveBoundWindowsNotification<T extends Object>(
+  Object? payload,
+  T? Function(String id, String action) takeIfCurrent,
+  WindowsNotificationTarget? Function(T handle) targetOf,
+) => _resolve(payload, (id, action) => takeIfCurrent(id, action.name), targetOf);
+
+BoundWindowsNotification<T>? _resolve<T extends Object>(
+  Object? payload,
+  T? Function(String id, WindowsNotificationAction action) takeIfCurrent,
+  WindowsNotificationTarget? Function(T handle) targetOf,
 ) {
   if (payload is! Map || payload.length < 2 || payload.length > 3) return null;
   final id = payload['notificationId'];
@@ -77,7 +97,9 @@ WindowsNotificationIntent? resolveWindowsNotification(
 
   // Never repair a consumed route. UTF-8 replacement could redirect it
   // to a different account, chat or message.
-  final target = registry.takeIfCurrent(id, action);
+  final handle = takeIfCurrent(id, action);
+  if (handle == null) return null;
+  final target = targetOf(handle);
   if (target == null ||
       target.accountId.trim().isEmpty ||
       target.chat.trim().isEmpty ||
@@ -91,5 +113,8 @@ WindowsNotificationIntent? resolveWindowsNotification(
       (boundary?.trim().isEmpty ?? true)) {
     return null;
   }
-  return (target: target, action: action, text: text);
+  return (
+    handle: handle,
+    intent: (target: target, action: action, text: text),
+  );
 }

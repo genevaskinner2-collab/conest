@@ -31,6 +31,42 @@ void main() {
   const read = {'notificationId': 'b', 'action': 'markRead'};
   const reply = {'notificationId': 'a', 'action': 'reply', 'text': ' hi '};
 
+  test('an unoffered reply leaves the bound read available', () {
+    final handle = Object();
+    final actions = <String>[];
+    var pending = true;
+    Object? take(String id, String action) {
+      expect(id, 'b');
+      actions.add(action);
+      if (!pending || action != 'markRead') return null;
+      pending = false;
+      return handle;
+    }
+
+    WindowsNotificationTarget targetOf(Object value) {
+      expect(value, same(handle));
+      return _second;
+    }
+
+    final denied = {...reply, 'notificationId': 'b'};
+    expect(resolveBoundWindowsNotification(denied, take, targetOf), isNull);
+    final result = resolveBoundWindowsNotification(read, take, targetOf)!;
+    expect(result.handle, same(handle));
+    expect(result.intent.target, _second);
+    expect(result.intent.action, WindowsNotificationAction.markRead);
+    expect(resolveBoundWindowsNotification(read, take, targetOf), isNull);
+    expect(actions, ['reply', 'markRead', 'markRead']);
+  });
+
+  test('a revoked target cannot expose a consumed handle', () {
+    final result = resolveBoundWindowsNotification(
+      open,
+      (id, action) => Object(),
+      (handle) => null,
+    );
+    expect(result, isNull);
+  });
+
   test('identical chat IDs resolve to the original account and message', () {
     final registry = _Registry();
     final seen = resolveWindowsNotification(read, registry)!;
