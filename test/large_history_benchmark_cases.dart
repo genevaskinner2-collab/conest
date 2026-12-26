@@ -1,5 +1,15 @@
 part of 'messenger_controller_test.dart';
 
+// Group selection can open a journal from a widget callback. Its file I/O
+// and worker replies need the same real async zone as vault teardown.
+class _WidgetHistoryVault extends _MemoryVaultStore {
+  final _io = Zone.current;
+
+  @override
+  Future<GroupHistoryJournal> openGroupHistory(String groupId) =>
+      _io.run(() => super.openGroupHistory(groupId));
+}
+
 // Synthetic in-memory records only. M61_STARTUP adds an unprimed launch
 // and first navigation. Optional M61_CACHE_FILES creates empty placeholders
 // inside the temporary test folder, never any user attachment bytes.
@@ -39,7 +49,7 @@ void _registerLargeHistoryBenchmark() {
       await tester.runAsync(() async {
         // The vault's journal close future must share the real async zone
         // with its teardown, including when restoring large histories.
-        final vault = _MemoryVaultStore();
+        final vault = _WidgetHistoryVault();
         final owner = await _createController(
           relayClient: relay,
           displayName: 'Benchmark',

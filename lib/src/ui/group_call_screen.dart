@@ -543,6 +543,17 @@ class GroupCallChatEntry {
   final DateTime at;
 }
 
+/// Null means each row can use its existing message index. The group journal
+/// can disagree with wall time, and equal timestamps use an unstable sort.
+/// Preserve the merged order for either case, even without any calls.
+List<GroupCallChatEntry>? groupCallChatOrder(
+  ChatTimeline timeline,
+  List<GroupCallSummary> summaries,
+) {
+  if (summaries.isEmpty && timeline.isChronological) return null;
+  return groupCallChatTimeline(timeline.messages, summaries);
+}
+
 List<GroupCallChatEntry> groupCallChatTimeline(
   List<ChatMessage> messages,
   List<GroupCallSummary> summaries,

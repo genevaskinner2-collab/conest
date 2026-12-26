@@ -21,16 +21,44 @@ class ChatTimeline {
       ? _preview!.firstUnreadId
       : messages.where(isUnread).firstOrNull?.id;
 
+  // The group panel interleaves call summaries using wall time, which
+  // can disagree with the journal. Only check groups that are opened.
+  bool get isChronological {
+    final preview = _preview;
+    if (preview == null || !preview.readyForTimeline) return _checkTimeOrder();
+    // Only the exact immutable history can reuse this result across builds.
+    return preview._chronological ??= _checkTimeOrder();
+  }
+
+  bool _checkTimeOrder() {
+    ActivityCounters.instance.noteRebuild('groupChatTimeOrder');
+    DateTime? previous;
+    for (final message in messages) {
+      final at = message.createdAt;
+      if (previous != null && !at.isAfter(previous)) return false;
+      previous = at;
+    }
+    return true;
+  }
+
   bool isUnread(ChatMessage message) =>
       _controller._isUnreadMessageInConversation(_chat, message);
 }
 
-typedef _ChatPreview = ({
-  ChatMessage? last,
-  int unread,
-  bool readyForTimeline,
-  String? firstUnreadId,
-});
+class _ChatPreview {
+  _ChatPreview({
+    required this.last,
+    required this.unread,
+    required this.readyForTimeline,
+    required this.firstUnreadId,
+  });
+
+  final ChatMessage? last;
+  final int unread;
+  final bool readyForTimeline;
+  final String? firstUnreadId;
+  bool? _chronological;
+}
 
 /// A single build's lookups. Keep the first match, just like the individual
 /// controller getters, and keep direct peers and groups in separate namespaces.
@@ -151,7 +179,7 @@ class ChatListIndex {
     }
     // Dart sort is unstable. Defer to the actual timeline for equal maxima.
     if (tied) last = MessengerController._orderedMessages(chat).lastOrNull;
-    return (
+    return _ChatPreview(
       last: last,
       unread: unread,
       readyForTimeline: ready,
@@ -205,7 +233,7 @@ class ChatListIndex {
       ready = false;
       last = MessengerController._orderedMessages(chat).lastOrNull;
     }
-    return (
+    return _ChatPreview(
       last: last,
       unread: unread,
       readyForTimeline: ready,
