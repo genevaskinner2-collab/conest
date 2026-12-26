@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Deletion cutoff at 024c7a00b8
+run-name: Deletion cutoff at 635b1d42c8
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 024c7a00b80cdba99ef293ac8b3c361b70b06211
+          ref: 635b1d42c8cf6b2e384c606b60126c4e6b25c2db
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
