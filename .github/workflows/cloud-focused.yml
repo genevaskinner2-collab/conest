@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Nostr restore at 94a2a3a250
+run-name: Nostr restore at 792851cc17
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 94a2a3a25054275cba4c18747fc93985e9a1dcd9
-          fetch-depth: 5
+          ref: 792851cc17964c3925217a322f40204976227801
+          fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
         run: git diff --check 6d23989cc7cb623b2af6c28e022ca9b435bed067 HEAD
