@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:conest/src/group_account_member.dart';
@@ -13,6 +14,42 @@ import 'package:conest/src/storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/group_accounts_fixture.dart';
+
+// Count the real checks, including failures. Unexpected calls fail in Fake.
+class _CountedEvent extends Fake implements GroupHistoryEvent {
+  _CountedEvent(this.event);
+
+  final GroupHistoryEvent event;
+  int checks = 0;
+  @override
+  String get eventId => event.eventId;
+  @override
+  String get membershipId => event.membershipId;
+  @override
+  String get authorAccountId => event.authorAccountId;
+  @override
+  String get authorDeviceId => event.authorDeviceId;
+  @override
+  GroupEventKind get kind => event.kind;
+  @override
+  int get sequence => event.sequence;
+
+  @override
+  Future<bool> verify({
+    required String expectedGroupId,
+    required String expectedAccountId,
+    required String expectedDeviceId,
+    required String expectedSigningKeyBase64,
+  }) {
+    checks++;
+    return event.verify(
+      expectedGroupId: expectedGroupId,
+      expectedAccountId: expectedAccountId,
+      expectedDeviceId: expectedDeviceId,
+      expectedSigningKeyBase64: expectedSigningKeyBase64,
+    );
+  }
+}
 
 // Let a real, signed list arrive between the two independent checks.
 class _History extends GroupMembershipHistory {
@@ -33,7 +70,11 @@ class _History extends GroupMembershipHistory {
       event,
       recipientDeviceId: recipientDeviceId,
     );
-    if (allowed && recipientDeviceId == 'bob') afterCarrier?.call();
+    if (allowed) {
+      final callback = afterCarrier;
+      afterCarrier = null;
+      callback?.call();
+    }
     return allowed;
   }
 }
@@ -78,9 +119,8 @@ void main() {
     );
   });
 
-  test(
-    'a revoked carrier cannot finish forwarding between recipient checks',
-    () async {
+  for (final role in ['carrier', 'recipient']) {
+    test('a revoked $role stops forwarding between checks', () async {
       final history = _History(
         groupId: fx.groupId,
         trustedOwner: alice.profile(),
@@ -92,19 +132,20 @@ void main() {
       final event = await fx.message(joined, carol);
       Future<bool> forward() => history.canForward(
         event,
-        carrierDeviceId: 'bob',
-        recipientDeviceId: 'alice',
+        carrierDeviceId: role == 'carrier' ? 'bob' : 'alice',
+        recipientDeviceId: role == 'carrier' ? 'alice' : 'bob',
       );
       expect(await forward(), isTrue);
       history.afterCarrier = revoke;
       expect(await forward(), isFalse);
+      expect(history.afterCarrier, isNull);
       expect(await forward(), isFalse);
       expect(
         await history.canReceive(event, recipientDeviceId: 'alice'),
         isTrue,
       );
-    },
-  );
+    });
+  }
 
   group('pending file handoff', () {
     late GroupHistoryCoordinator coordinator;
@@ -175,6 +216,38 @@ void main() {
         retainedMessages: (_) => const [],
       );
       addTearDown(coordinator.close);
+    });
+
+    test('each forward verifies the signed attachment exactly once', () async {
+      final history = GroupMembershipHistory(
+        groupId: fx.groupId,
+        trustedOwner: alice.profile(),
+        lists: fx.lists,
+        view: view,
+      );
+      await history.import(root);
+      await history.import(joined);
+      Future<bool> forward(GroupHistoryEvent event) => history.canForward(
+        event,
+        carrierDeviceId: 'alice',
+        recipientDeviceId: 'bob',
+      );
+
+      final counted = _CountedEvent(attachment);
+      expect(await forward(counted), isTrue);
+      expect(counted.checks, 1);
+      expect(await forward(counted), isTrue);
+      expect(counted.checks, 2);
+
+      final other = await fx.message(joined, carol);
+      final wrong = GroupHistoryEvent.decode(
+        jsonEncode({
+          ...attachment.toJson(),
+          'signatureBase64': other.signatureBase64,
+        }),
+      );
+      expect(wrong.eventId, attachment.eventId);
+      expect(await forward(wrong), isFalse);
     });
 
     Future<bool Function()> admit() async {
