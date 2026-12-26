@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Profile name import at c7379574b1
+run-name: Matrix actions at 2eb81475e3
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c7379574b1c1094ff667945fe214bce9f81e66ff
+          ref: 2eb81475e34d52062d70ba3ee98492836b02acdf
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 3043b15a0f4bb6a835306cd30aace0b858bb9931 HEAD
+        run: git diff --check 228383892489bcbfee5b36d4fe3e5c2aa9eb8cce HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/matrix_oauth.dart lib/src/matrix_timeline.dart test/matrix_timeline_test.dart lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart || {
-            dart format lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart || {
+            dart format lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+            git diff -- lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+            git restore -- lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/matrix_service.dart lib/src/chat/matrix_message_actions.dart lib/src/chat/message_action.dart test/matrix_message_actions_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_name_import_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/matrix_message_actions_test.dart test/matrix_timeline_test.dart
