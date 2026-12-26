@@ -306,6 +306,16 @@ void main() {
       await index.import(restricted);
       expect(await index.canReceive(old, recipientDeviceId: 'bob'), isTrue);
       expect(await index.canReceive(old, recipientDeviceId: 'carol'), isFalse);
+      for (final (carrier, recipient) in [('bob', 'carol'), ('carol', 'bob')]) {
+        expect(
+          await index.canForward(
+            old,
+            carrierDeviceId: carrier,
+            recipientDeviceId: recipient,
+          ),
+          isFalse,
+        );
+      }
       // A concurrent old-epoch message remains outside Carol's admission even
       // when its counter is larger than the checkpoint the owner had seen.
       expect(

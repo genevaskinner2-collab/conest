@@ -2081,6 +2081,17 @@ class GroupMembershipHistory {
     return _records[head.admissions[deviceId]];
   }
 
+  bool _withinAdmission(
+    GroupHistoryEvent event,
+    GroupMembershipRecord? admission,
+  ) {
+    if (admission == null) return false;
+    return admission.historyVisibility == GroupHistoryVisibility.allRetained ||
+        (_isAncestor(admission.id, event.membershipId) &&
+            event.sequence >
+                (admission.checkpoints[event.authorDeviceId]?.sequence ?? 0));
+  }
+
   /// Current membership gates the recipient; the referenced historical record
   /// gates the original author. This permits legitimate older membership epochs
   /// without letting removed recipients request further history. Payload rules
@@ -2104,15 +2115,8 @@ class GroupMembershipHistory {
     final author = await _authorProfile(groupOf(membership), event, head);
     if (author == null || epoch != view?.epoch) return false;
     final admission = _admissionFor(head, headGroup, recipientDeviceId);
-    if (admission == null) return false;
+    if (!_withinAdmission(event, admission)) return false;
     if (!await _isBeforeRemovalFences(event, head)) return false;
-    if (admission.historyVisibility == GroupHistoryVisibility.sinceAdmission) {
-      if (!_isAncestor(admission.id, membership.id) ||
-          event.sequence <=
-              (admission.checkpoints[event.authorDeviceId]?.sequence ?? 0)) {
-        return false;
-      }
-    }
     final verified = await event.verify(
       expectedGroupId: groupId,
       expectedAccountId: author.accountId,
@@ -2132,18 +2136,30 @@ class GroupMembershipHistory {
     required String recipientDeviceId,
   }) async {
     final head = current;
+    if (head == null) return false;
     // Both checks must refer to the same account view. Revoking the
     // carrier need not change the signed membership head.
     final accounts = view;
     final epoch = accounts?.epoch;
-    return head != null &&
-        _mayReceive(groupOf(head), carrierDeviceId) &&
-        await canReceive(event, recipientDeviceId: carrierDeviceId) &&
-        epoch == accounts?.epoch &&
-        await canReceive(event, recipientDeviceId: recipientDeviceId) &&
+    bool unchanged() =>
         current?.id == head.id &&
         identical(view, accounts) &&
         epoch == accounts?.epoch;
+
+    // The historical author, departure fences and signature are properties
+    // of this one immutable event under this head and account view. Verify
+    // them with the carrier, then apply the recipient's own read boundary.
+    if (!await canReceive(event, recipientDeviceId: carrierDeviceId) ||
+        !unchanged()) {
+      return false;
+    }
+    final group = groupOf(head);
+    return _mayReceive(group, recipientDeviceId) &&
+        _withinAdmission(
+          event,
+          _admissionFor(head, group, recipientDeviceId),
+        ) &&
+        unchanged();
   }
 }
 
