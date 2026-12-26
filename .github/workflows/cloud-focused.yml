@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Nostr restore at 792851cc17
+run-name: Nostr duplicate restore at b389ae6e76
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 792851cc17964c3925217a322f40204976227801
+          ref: b389ae6e76938e8e8a09ef330191d4f60a2d6a60
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 6d23989cc7cb623b2af6c28e022ca9b435bed067 HEAD
+        run: git diff --check 792851cc17964c3925217a322f40204976227801 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
