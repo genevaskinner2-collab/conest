@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Email cleanup at b8de47040f
+run-name: XMPP slot read at a2bb45cd44
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b8de47040fe9fc9952010276ef42795126de5613
+          ref: a2bb45cd44260dea769919c49760e4eb5df845d0
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 8c8aa7d1c64a9d4085f3431a89cf81561aeb9703 HEAD
+        run: git diff --check 78fa8209fe00bf3efe1b5f9147836681ca99d81b HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,6 +38,7 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            crypto: 3.0.7
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -51,17 +52,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart || {
-            dart format lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart || {
+            dart format lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
+            git diff -- lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
+            git restore -- lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/xmpp_slot_read.dart test/transfer/file_providers/xmpp_slot_read_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/email_cleanup_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/xmpp_slot_read_test.dart
