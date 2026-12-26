@@ -306,9 +306,39 @@ class NostrChats {
     final deleted = json['deleted'];
     final hints = json['hints'];
     final rows = json['chats'];
-    final restored = (rows is List ? rows : const [])
-        .map(NostrChat.fromJson)
-        .whereType<NostrChat>();
+    final restored = <String, NostrChat>{};
+    final partial = <String>{};
+    if (rows is List) {
+      for (final row in rows) {
+        if (row is! Map<String, dynamic>) continue;
+        final chat = NostrChat.fromJson(row);
+        if (chat == null) continue;
+        final key = chat.key;
+        final messages = row['messages'];
+        final unread = row['unread'];
+        final damaged =
+            messages is! List ||
+            messages.length != chat.messages.length ||
+            (unread != null && (unread is! int || unread != chat.unread)) ||
+            (row['subject'] != null && row['subject'] is! String) ||
+            (row['kept'] != null && row['kept'] is! bool);
+
+        // A recovered row is a fallback. Never merge histories or revive
+        // earlier messages when a later intact row is intentionally empty.
+        if (damaged) {
+          final prior = restored[key];
+          if (prior != null &&
+              (!partial.contains(key) ||
+                  prior.messages.length > chat.messages.length)) {
+            continue;
+          }
+          partial.add(key);
+        } else {
+          partial.remove(key);
+        }
+        restored[key] = chat;
+      }
+    }
     return NostrChats(
       hints: {
         if (hints is Map<String, dynamic>)
@@ -325,7 +355,7 @@ class NostrChats {
             if (DateTime.tryParse(value is String ? value : '') case final at?)
               key: at.toUtc(),
       },
-      chats: {for (final chat in restored) chat.key: chat},
+      chats: restored,
       names: {
         if (names is Map<String, dynamic>)
           for (final MapEntry(:key, :value) in names.entries)
