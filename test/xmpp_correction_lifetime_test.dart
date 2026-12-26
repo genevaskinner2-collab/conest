@@ -29,6 +29,15 @@ class _Session implements XmppSession {
   void start() {}
 
   @override
+  void removeListener({
+    void Function(XmppElement stanza)? onStanza,
+    void Function(bool resumed)? onConnected,
+  }) {}
+
+  @override
+  Future<void> stop() async {}
+
+  @override
   Future<void> send(XmppElement stanza) {
     sent.add(stanza);
     started.complete();
@@ -132,6 +141,62 @@ void main() {
     await sending;
     expect(current().text, 'different');
     expect(current().editedAt, isNull);
+  });
+
+  test('a newer correction wins even with a matching timestamp', () async {
+    final sending = client.correct(_peer, 'm', 'older');
+    await session.started.future;
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(text: 'newer', editedAt: m.at),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'newer');
+  });
+
+  test('reopening with the same row invalidates an edit', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    await session.started.future;
+    chats = const XmppChats().addMessage(_peer, current());
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'hello');
+  });
+
+  test('a policy change while sending invalidates the edit', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    await session.started.future;
+    final chat = chats.chats[_peer]!;
+    chats = chats.withChat(chat.copyWith(encryption: XmppChatEncryption.on));
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'hello');
+  });
+
+  test('a restarted client ignores the earlier send completion', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    await session.started.future;
+    await client.stop();
+    client.start();
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'hello');
+  });
+
+  test('a delivery receipt preserves the pending edit', () async {
+    final sending = client.correct(_peer, 'm', 'edited');
+    await session.started.future;
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(state: XmppMessageState.delivered),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().text, 'edited');
+    expect(current().state, XmppMessageState.delivered);
   });
 
   test('a live correction sends once and updates the original', () async {
