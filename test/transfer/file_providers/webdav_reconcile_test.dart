@@ -151,6 +151,40 @@ void main() {
     expect(grant.checks, 2);
   });
 
+  test('withdrawal between chunks stops a stalled GET', () async {
+    final grant = _Grant();
+    final pending = _check(grant);
+    expect(grant.send(Uint8List.fromList([1])), isTrue);
+    grant.live = false;
+    expect(grant.send(Uint8List.fromList([2, 3])), isFalse);
+    grant.live = true;
+    expect(grant.send(Uint8List.fromList([2, 3])), isFalse);
+    await grant.stop;
+    expect(await pending, isFalse);
+    grant.response.complete(200);
+  });
+
+  test('a grant lookup failure inside a chunk retires the stream', () async {
+    final grant = _Grant();
+    final pending = _check(grant);
+    grant.onCheck = (_) => throw Exception('collection URL');
+    expect(grant.send(Uint8List(1)), isFalse);
+    grant.onCheck = null;
+    expect(grant.send(Uint8List(1)), isFalse);
+    expect(await pending, isFalse);
+    grant.response.complete(200);
+  });
+
+  test('cancellation inside a chunk check overrides approval', () async {
+    final grant = _Grant();
+    final op = DavReconciliation(grant);
+    final pending = op.matches(_key, 3, _digest);
+    grant.onCheck = (_) => op.cancel();
+    expect(grant.send(Uint8List(1)), isFalse);
+    expect(await pending, isFalse);
+    grant.response.complete(200);
+  });
+
   test('cancellation discards partial bytes across restart', () async {
     final grant = _Grant();
     final op = DavReconciliation(grant);
