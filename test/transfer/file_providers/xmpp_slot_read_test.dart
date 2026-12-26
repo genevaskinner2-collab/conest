@@ -166,10 +166,14 @@ void main() {
   });
 
   test('revocation during client creation prevents connection', () async {
-    reader = XmppSlotRead(() {
-      granted = false;
-      return client;
-    }, nowMs: clock, allows: allows);
+    reader = XmppSlotRead(
+      () {
+        granted = false;
+        return client;
+      },
+      nowMs: clock,
+      allows: allows,
+    );
     expect(await read(), isNull);
     expect(client.opens, 0);
     expect(client.closed, isTrue);
@@ -316,6 +320,7 @@ void main() {
   for (final seconds in [20, 6]) {
     testWidgets('trickle stops at ${seconds}s', (tester) async {
       now = seconds == 6 ? 54000 : 0;
+      reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
       final stream = StreamController<List<int>>();
       response.body = stream.stream;
       final pending = read();
