@@ -12,11 +12,14 @@ abstract interface class OwnedDavCollection {
 
   /// Send one PUT to the direct child named by [binding]. No redirects,
   /// retries or URL overrides. Abort on cancellation and return HTTP status.
+  /// After any wait, call [authorize] once immediately before issuing the
+  /// request. Abort on denial. Do not yield between approval and dispatch.
   Future<int> put(
     String binding,
     Uint8List sealed, {
     required String ifNoneMatch,
     required Future<void> cancelled,
+    required bool Function() authorize,
   });
 }
 
@@ -59,6 +62,15 @@ final class DavPieceCreate {
         _collection.allows(binding, bytes.length, digest) &&
         !_stop.isCompleted;
 
+    var pending = true;
+    var approved = false;
+    bool authorizePut() {
+      if (!pending) return false;
+      pending = false;
+      approved = authorized();
+      return approved;
+    }
+
     var attempted = false;
     try {
       if (!authorized()) return DavCreation.skipped;
@@ -69,10 +81,11 @@ final class DavPieceCreate {
           bytes,
           ifNoneMatch: '*',
           cancelled: _stop.future,
+          authorize: authorizePut,
         ),
         _stop.future.then((_) => null),
       ]);
-      if (!authorized()) return DavCreation.uncertain;
+      if (!approved || !authorized()) return DavCreation.uncertain;
       return switch (status) {
         201 => DavCreation.created,
         412 => DavCreation.conflict,
@@ -82,6 +95,8 @@ final class DavPieceCreate {
       // Grant errors can contain private collection URLs. Once PUT starts,
       // only reconciliation can resolve a missing or untrusted result.
       return attempted ? DavCreation.uncertain : DavCreation.skipped;
+    } finally {
+      pending = false;
     }
   }
 }
