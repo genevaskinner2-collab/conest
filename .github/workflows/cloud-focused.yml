@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Overlapping reactions at c3111f9d7d
+run-name: Overlapping reactions at bbdd9722ae
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c3111f9d7d91486ebed0e825e0c76faa0b528d75
+          ref: bbdd9722aea1db77db4732aa4117622352215d2c
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
