@@ -445,6 +445,8 @@ class _DiscordChatListState extends State<DiscordChatList> {
   }
 }
 
+enum _HistoryLoad { loading, failed, needsRefresh, ready }
+
 /// One channel: it looks for news only while this screen is open, and
 /// sends, edits, deletes and reacts only when the user does.
 class DiscordChannelScreen extends StatefulWidget {
@@ -478,6 +480,7 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
   bool _retired = false;
   bool _sending = false;
   Object _draft = Object();
+  _HistoryLoad _history = _HistoryLoad.loading;
 
   DiscordClient? get _client =>
       mounted &&
@@ -511,19 +514,40 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
     }
   }
 
+  void _reload() {
+    if (!_active ||
+        (_history != _HistoryLoad.failed &&
+            _history != _HistoryLoad.needsRefresh)) {
+      return;
+    }
+    setState(() => _history = _HistoryLoad.loading);
+    unawaited(_load());
+  }
+
   Future<void> _load() async {
     final client = _client;
     if (client == null) return;
     try {
-      await client.loadMessages(widget.channel.id);
+      final loaded = await client.loadMessages(widget.channel.id);
       if (_client != client) return;
+      if (!loaded) {
+        setState(() => _history = _HistoryLoad.failed);
+        return;
+      }
+      if (!_active) {
+        setState(() => _history = _HistoryLoad.needsRefresh);
+        return;
+      }
       final stop = client.watch(widget.channel.id);
       if (_client != client) {
         stop();
       } else {
         _stopWatching = stop;
+        setState(() => _history = _HistoryLoad.ready);
       }
     } catch (error) {
+      if (_client != client) return;
+      setState(() => _history = _HistoryLoad.failed);
       _toast(error);
     }
   }
@@ -688,15 +712,38 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
       );
     }
     final messages = client.messagesOf(widget.channel.id).reversed.toList();
+    final reloadLabel = switch (_history) {
+      _HistoryLoad.failed => l10n.telegramRetryOpen,
+      _HistoryLoad.needsRefresh => l10n.devicesSyncRefresh,
+      _ => null,
+    };
+    final reload = reloadLabel == null
+        ? null
+        : TextButton(onPressed: _reload, child: Text(reloadLabel));
     return Scaffold(
       appBar: AppBar(title: Text(discordChannelTitle(widget.channel))),
       body: Column(
         children: [
+          if (messages.isNotEmpty && reload != null) reload,
           Expanded(
             child: ListView.builder(
               reverse: true,
               itemCount: messages.length + 1,
               itemBuilder: (context, index) {
+                if (messages.isEmpty) {
+                  return Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Center(
+                      child:
+                          reload ??
+                          Text(
+                            _history == _HistoryLoad.loading
+                                ? l10n.uiLoading33CE41
+                                : l10n.uiNoMessagesYetC04921,
+                          ),
+                    ),
+                  );
+                }
                 if (index == messages.length) {
                   return TextButton(
                     key: const ValueKey('discord-load-older'),

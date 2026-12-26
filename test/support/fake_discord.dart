@@ -84,6 +84,9 @@ class FakeDiscordAccount {
   final List<Map<String, Object?>> dms = [];
   final List<DiscordException> failNext = [];
 
+  /// Overrides selected history replies after the channel access check.
+  final List<Object?> historyReplies = [];
+
   /// Errors for the next sends only (not reads).
   final List<DiscordException> failNextPost = [];
   final List<Map> bodies = [];
@@ -181,6 +184,9 @@ class _FakeApi implements DiscordApi {
         throw DiscordException(path, 403, 'Missing Access');
       }
       if (method == 'GET') {
+        if (account.historyReplies.isNotEmpty) {
+          return account.historyReplies.removeAt(0);
+        }
         final limit = int.parse(query?['limit'] ?? '50');
         final after = query?['after'];
         final before = query?['before'];

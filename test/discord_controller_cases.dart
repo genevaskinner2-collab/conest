@@ -739,6 +739,127 @@ void _discordControllerTests() {
       expect(find.byKey(const ValueKey('discord-reply')), findsOneWidget);
     }
 
+    testWidgets('Discord first history read distinguishes failure from empty', (
+      tester,
+    ) async {
+      final (hub, me) = seeded();
+      hub.channels.values.single.clear();
+      final gate = Completer<void>();
+      hub.hold = (method, path) async {
+        if (!path.endsWith('/messages')) return;
+        await gate.future;
+        throw DiscordException(path, 503, 'Unavailable');
+      };
+      await openChannel(tester, hub, me);
+      expect(find.text('Loading…'), findsOneWidget);
+      expect(find.text('No messages yet'), findsNothing);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      final retry = find.widgetWithText(TextButton, 'Retry loading messages');
+      expect(retry, findsOneWidget);
+      expect(find.text('No messages yet'), findsNothing);
+
+      hub.hold = null;
+      me.historyReplies.add({'unexpected': 'response'});
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(retry, findsOneWidget);
+      expect(find.text('No messages yet'), findsNothing);
+
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(retry, findsNothing);
+      expect(find.text('No messages yet'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 3));
+    });
+
+    testWidgets(
+      'Discord retries history without losing a cached reply or starting a hidden watch',
+      (tester) async {
+        final (hub, me) = seeded();
+        await openChannel(tester, hub, me);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        hub.hold = (method, path) async {
+          if (path.endsWith('/messages')) {
+            throw DiscordException(path, 503, 'Unavailable');
+          }
+        };
+        await tester.tap(find.text('friend'));
+        await tester.pumpAndSettle();
+        expect(find.text('hi from friend'), findsOneWidget);
+        await menu(tester, hub);
+        await tester.tap(find.byKey(const ValueKey('discord-reply')));
+        await tester.pumpAndSettle();
+        await tester.enterText(composer, 'first draft');
+
+        final retry = tester
+            .widget<TextButton>(
+              find.widgetWithText(TextButton, 'Retry loading messages'),
+            )
+            .onPressed!;
+        final gate = Completer<void>();
+        hub.hold = (method, path) async {
+          if (path.endsWith('/messages')) await gate.future;
+        };
+        final reads = hub.calls.where((line) => line.endsWith('/messages'));
+        final before = reads.length;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        retry();
+        expect(reads, hasLength(before));
+
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        retry();
+        retry();
+        expect(reads, hasLength(before + 1));
+        await tester.pump();
+        await tester.enterText(composer, 'newer draft');
+        final context = tester.element(composer);
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (_) => const AlertDialog(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(reads, hasLength(before + 1));
+        Navigator.of(context).pop();
+        await tester.pumpAndSettle();
+
+        final refresh = find.widgetWithText(TextButton, 'Refresh');
+        expect(refresh, findsOneWidget);
+        expect(find.text('Retry loading messages'), findsNothing);
+        expect(
+          tester.widget<TextField>(composer).controller!.text,
+          'newer draft',
+        );
+        expect(find.text('hi from friend'), findsNWidgets(2));
+        hub.hold = null;
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(refresh, findsNothing);
+        expect(reads, hasLength(before + 3));
+        await tester.pump(const Duration(seconds: 3));
+        expect(reads, hasLength(before + 4));
+        expect(
+          tester.widget<TextField>(composer).controller!.text,
+          'newer draft',
+        );
+        expect(find.text('hi from friend'), findsNWidgets(2));
+        expect(me.sent, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
+
     testWidgets(
       'Discord open channel stops watching and omits unissued refresh on pop',
       (tester) async {

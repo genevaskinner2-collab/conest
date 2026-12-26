@@ -122,6 +122,10 @@ class DcMessage {
   }
 }
 
+class _ChannelWatch {
+  int listeners = 0;
+}
+
 /// A Discord client with the user's own account token, the way third-party
 /// clients work (and against Discord's terms, which the user has been told).
 /// It is slow and quiet on purpose: it asks Discord for things when the
@@ -155,7 +159,7 @@ class DiscordClient extends ChangeNotifier {
   final _guildChannels =
       <String, ({List<DcChannel> channels, Set<String>? ids, int revision})>{};
   final Map<String, List<DcMessage>> _messages = {};
-  final Map<String, int> _polling = {};
+  final _polling = <String, _ChannelWatch>{};
   bool _closed = false;
 
   List<DcChannel> channelsOf(String guildId) =>
@@ -296,8 +300,9 @@ class DiscordClient extends ChangeNotifier {
     }
   }
 
-  /// Loads the newest page of a channel, or an older page.
-  Future<void> loadMessages(String channelId, {bool older = false}) async {
+  /// Loads the newest page of a channel, or an older page. Returns whether
+  /// a page was received and applied.
+  Future<bool> loadMessages(String channelId, {bool older = false}) async {
     final list = _messages[channelId] ?? const <DcMessage>[];
     final found = await api.call(
       'GET',
@@ -307,8 +312,9 @@ class DiscordClient extends ChangeNotifier {
         if (older && list.isNotEmpty) 'before': list.first.id,
       },
     );
-    if (found is! List) return;
+    if (_closed || found is! List) return false;
     _merge(channelId, found);
+    return true;
   }
 
   void _merge(String channelId, List found) {
@@ -333,24 +339,22 @@ class DiscordClient extends ChangeNotifier {
   /// Starts looking for new messages in [channelId] while the user has it
   /// open. Returns a function that stops it.
   void Function() watch(String channelId) {
-    _polling[channelId] = (_polling[channelId] ?? 0) + 1;
-    if (_polling[channelId] == 1) unawaited(_watchLoop(channelId));
+    final watch = _polling.putIfAbsent(channelId, _ChannelWatch.new);
+    if (++watch.listeners == 1) unawaited(_watchLoop(channelId, watch));
     var stopped = false;
     return () {
       if (stopped) return;
       stopped = true;
-      final left = (_polling[channelId] ?? 1) - 1;
-      if (left <= 0) {
+      if (--watch.listeners == 0 && identical(_polling[channelId], watch)) {
         _polling.remove(channelId);
-      } else {
-        _polling[channelId] = left;
       }
     };
   }
 
-  Future<void> _watchLoop(String channelId) async {
+  Future<void> _watchLoop(String channelId, _ChannelWatch watch) async {
+    bool current() => !_closed && identical(_polling[channelId], watch);
     var failures = 0;
-    while (!_closed && (_polling[channelId] ?? 0) > 0) {
+    while (current()) {
       try {
         // The newest page again, not only what is after the last message:
         // edits, deletions and reactions by others show up in it.
@@ -359,12 +363,12 @@ class DiscordClient extends ChangeNotifier {
           '/channels/$channelId/messages',
           query: {'limit': '50'},
         );
-        if (_closed) return;
+        if (!current()) return;
         failures = 0;
         if (found is List) _refreshWindow(channelId, found);
         await _wait(pollInterval);
       } on DiscordException catch (e) {
-        if (_closed) return;
+        if (!current()) return;
         failures++;
         // Losing access for good is not one bad answer: give up only after
         // several in a row.
@@ -379,7 +383,7 @@ class DiscordClient extends ChangeNotifier {
               : pollInterval * (1 << (failures > 4 ? 4 : failures)),
         );
       } catch (_) {
-        if (_closed) return;
+        if (!current()) return;
         failures++;
         await _wait(pollInterval * (1 << (failures > 4 ? 4 : failures)));
       }

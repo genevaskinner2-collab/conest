@@ -188,6 +188,74 @@ void main() {
     expect(hub.calls.where((e) => e.contains('/channels/$dm/')), isEmpty);
   });
 
+  test('a stopped Discord watch cannot rejoin a reopened channel', () async {
+    final delays = <Completer<void>>[];
+    final c = DiscordClient(
+      api: hub.network.api(me.token, DiscordAuth.user),
+      wait: (_) {
+        final gate = Completer<void>();
+        delays.add(gate);
+        return gate.future;
+      },
+    );
+    addTearDown(() {
+      c.dispose();
+      for (final gate in delays) {
+        if (!gate.isCompleted) gate.complete();
+      }
+    });
+    await c.start();
+    final reads = hub.calls.where((line) => line.endsWith('/messages'));
+    final stop = c.watch(general);
+    await until(() => delays.length == 1);
+    stop();
+
+    final stopNew = c.watch(general);
+    await until(() => delays.length == 2);
+    final stopShared = c.watch(general);
+    stop();
+    stopNew();
+    expect(reads, hasLength(2));
+    delays.first.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(reads, hasLength(2));
+    delays[1].complete();
+    await until(() => delays.length == 3);
+    expect(reads, hasLength(3));
+    stopShared();
+    delays[2].complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(reads, hasLength(3));
+  });
+
+  test('a stopped Discord watch cannot publish an in-flight reply', () async {
+    final suspended = Completer<void>();
+    final gate = Completer<void>();
+    final c = DiscordClient(
+      api: hub.network.api(me.token, DiscordAuth.user),
+      wait: (_) => suspended.future,
+    );
+    addTearDown(() {
+      c.dispose();
+      if (!gate.isCompleted) gate.complete();
+      suspended.complete();
+    });
+    await c.start();
+    hub.hold = (method, path) => gate.future;
+    final stop = c.watch(general);
+    stop();
+    hub.hold = null;
+
+    final stopNew = c.watch(general);
+    await until(() => c.messagesOf(general).length == 2);
+    final messages = c.messagesOf(general);
+    hub.post(general, friend, 'already issued read');
+    gate.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(c.messagesOf(general), same(messages));
+    stopNew();
+  });
+
   test(
     'others\' edits, deletions and reactions show up in the open channel',
     () async {
