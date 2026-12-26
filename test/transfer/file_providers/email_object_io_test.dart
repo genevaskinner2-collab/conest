@@ -4,22 +4,25 @@ import 'dart:typed_data';
 import 'package:conest/src/email/carrier_mail.dart';
 import 'package:conest/src/transfer/file_providers/email_object_io.dart';
 import 'package:conest/src/transfer/file_providers/provider.dart';
+import 'package:conest/src/transfer/file_providers/provider_submission.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ProviderDescriptor _object({
   String? membership = 'membership',
+  String provider = 'email',
+  int expiry = 2000,
   String recipient = 'peer',
   int length = 2,
   String? digest,
 }) => ProviderDescriptor(
-  providerId: 'email',
+  providerId: provider,
   transferId: 'transfer',
   objectId: 'piece',
   recipientId: recipient,
   length: length,
   digest: digest ?? sha256.convert([1, 2]).toString(),
-  expiresAtMs: 2000,
+  expiresAtMs: expiry,
   groupId: membership == null ? null : 'group',
   membershipId: membership,
 );
@@ -62,13 +65,17 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   bool immutable = false;
   bool dispatchedWithMarker = false;
 
+  void Function()? onPermit;
+
   @override
-  bool permits(ProviderDescriptor descriptor) =>
-      descriptor.binding == pinned.binding &&
-      member &&
-      retention &&
-      signed &&
-      now < pinned.expiresAtMs;
+  bool permits(ProviderDescriptor descriptor) {
+    onPermit?.call();
+    return descriptor.binding == pinned.binding &&
+        member &&
+        retention &&
+        signed &&
+        now < pinned.expiresAtMs;
+  }
 
   @override
   Future<bool> reserve(
@@ -89,6 +96,7 @@ final class _Mail implements ObjectSmtp, ObjectImap {
   Uint8List? message = Uint8List.fromList([7, 8, 9]);
   Uint8List? decoded = Uint8List.fromList([1, 2]);
   final encoding = Completer<void>();
+  Completer<void>? encodeGate;
   final calls = <String>[];
   Future<void>? stop;
   void Function()? onSubmit;
@@ -129,7 +137,8 @@ final class _Mail implements ObjectSmtp, ObjectImap {
     stop = cancelled;
     if (!encoding.isCompleted) encoding.complete();
     await Future<void>.value();
-    expect(sealed, [1, 2]);
+    if (encodeGate != null) await encodeGate!.future;
+    expectSync(sealed, [1, 2]);
     return message!;
   }
 
@@ -197,6 +206,8 @@ final class _Mail implements ObjectSmtp, ObjectImap {
 }
 
 void main() {
+  group('direct submission', _submissionTests);
+
   final digest = sha256.convert([1, 2]).toString();
   late _Mail mail;
   late EmailObjectIo io;
@@ -776,5 +787,241 @@ void main() {
         if (!gate.isCompleted) gate.complete();
       },
     );
+  }
+}
+
+final class _Outgoing implements ProviderAccess {
+  _Outgoing(this.offer);
+
+  ProviderDescriptor offer;
+  @override
+  String recipientId = 'peer';
+  bool consent = true;
+  void Function()? check;
+
+  @override
+  bool authenticates(ProviderDescriptor descriptor) {
+    check?.call();
+    return offer.binding == descriptor.binding;
+  }
+
+  @override
+  bool allowsRetention(ProviderDescriptor descriptor) => consent;
+
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      true;
+}
+
+void _submissionTests() {
+  late _Mail mail;
+  late _Outgoing access;
+  late int now;
+
+  void prepare(ProviderDescriptor offer) {
+    now = 1000;
+    access = _Outgoing(offer);
+    mail = _Mail(pinned: offer);
+  }
+
+  ProviderSubmission session() => ProviderSubmission.email(
+    descriptor: mail.pinned,
+    smtp: mail,
+    access: access,
+    nowMs: () => now,
+  );
+
+  Future<MailSubmission> restart() {
+    mail = _Mail(pinned: mail.pinned, journal: mail.journal);
+    return session().send(mail.piece);
+  }
+
+  setUp(() => prepare(_object(membership: null)));
+
+  test(
+    'one handoff, no replay of acceptance or duplicate on restart',
+    () async {
+      final active = session();
+      late Future<MailSubmission> nested;
+      access.check = () {
+        access.check = null;
+        nested = active.send(mail.piece);
+      };
+      final pending = active.send(mail.piece);
+      expect(await nested, MailSubmission.uncertain);
+      expect(await pending, MailSubmission.accepted);
+      expect(mail.dispatchedWithMarker, isTrue);
+      expect(await active.send(mail.piece), MailSubmission.uncertain);
+      expect(await active.send(Uint8List(2)), MailSubmission.uncertain);
+      mail.incarnation = Object();
+      access.consent = false;
+      expect(await active.send(mail.piece), MailSubmission.uncertain);
+      access.consent = true;
+      expect(await restart(), MailSubmission.uncertain);
+      expect(mail.journal.submissions, 1);
+    },
+  );
+
+  test('group or foreign offers and changed bytes never reserve', () async {
+    for (final offer in [
+      _object(),
+      _object(membership: null, provider: 'other'),
+    ]) {
+      prepare(offer);
+      expect(await session().send(mail.piece), MailSubmission.skipped);
+      expect(mail.calls, isEmpty);
+      expect(mail.journal.committed, isEmpty);
+    }
+    prepare(_object(membership: null));
+    expect(await session().send(Uint8List(2)), MailSubmission.skipped);
+    expect(mail.calls, isEmpty);
+    expect(mail.journal.committed, isEmpty);
+  });
+
+  final revoke = <String, void Function()>{
+    'recipient': () => access.recipientId = 'other',
+    'offer': () => access.offer = _object(membership: null, expiry: 1999),
+    'consent': () => access.consent = false,
+    'expiry': () => now = mail.pinned.expiresAtMs,
+    'account': () => mail.incarnation = Object(),
+  };
+  for (final change in revoke.entries) {
+    test('checks ${change.key} before encoding', () async {
+      final active = session();
+      change.value();
+      expect(await active.send(mail.piece), MailSubmission.skipped);
+      expect(mail.calls, isEmpty);
+    });
+    for (final stage in ['encode', 'reserve', 'paced', 'response']) {
+      test('checks ${change.key} after $stage wait', () async {
+        final gate = Completer<void>();
+        final dispatched = Completer<void>();
+        mail.onSubmit = dispatched.complete;
+        switch (stage) {
+          case 'encode':
+            mail.encodeGate = gate;
+          case 'reserve':
+            mail.commitGate = gate;
+          case 'paced':
+            mail.release = gate;
+          case 'response':
+            mail.ack = gate;
+        }
+        final pending = session().send(mail.piece);
+        await switch (stage) {
+          'encode' => mail.encoding.future,
+          'reserve' => mail.committing.future,
+          'paced' => mail.queued.future,
+          _ => dispatched.future,
+        };
+        change.value();
+        gate.complete();
+        expect(
+          await pending,
+          stage == 'encode' ? MailSubmission.skipped : MailSubmission.uncertain,
+        );
+        expect(mail.journal.submissions, stage == 'response' ? 1 : 0);
+        expect(mail.journal.committed.length, stage == 'encode' ? 0 : 1);
+      });
+    }
+  }
+
+  for (final owner in ['transfer', 'account']) {
+    test('cancel inside the final $owner guard forbids dispatch', () async {
+      final active = session();
+      final gate = mail.release = Completer<void>();
+      final pending = active.send(mail.piece);
+      await mail.queued.future;
+      if (owner == 'transfer') {
+        access.check = active.cancel;
+      } else {
+        mail.onPermit = active.cancel;
+      }
+      gate.complete();
+      expect(await pending, MailSubmission.uncertain);
+      expect(mail.lastCheck!(), isFalse);
+      access.check = null;
+      expect(await restart(), MailSubmission.uncertain);
+      expect(mail.journal.submissions, 0);
+    });
+  }
+
+  test('cancellation before starting never asks the account', () async {
+    final active = session()..cancel();
+    expect(await active.send(mail.piece), MailSubmission.skipped);
+    expect(mail.calls, isEmpty);
+    expect(mail.journal.committed, isEmpty);
+  });
+
+  test('a lost reply survives cancellation and a fresh owner', () async {
+    final active = session();
+    final gate = mail.ack = Completer<void>();
+    final sent = Completer<void>();
+    mail.onSubmit = sent.complete;
+    final pending = active.send(mail.piece);
+    await sent.future;
+    active.cancel();
+    expect(await pending, MailSubmission.uncertain);
+    expect(await restart(), MailSubmission.uncertain);
+    gate.completeError(TimeoutException('late'));
+    await Future<void>.delayed(Duration.zero);
+    expect(mail.journal.submissions, 1);
+  });
+
+  test('a cancelled reservation can commit after the caller stops', () async {
+    final active = session();
+    final gate = mail.commitGate = Completer<void>();
+    final pending = active.send(mail.piece);
+    await mail.committing.future;
+    active.cancel();
+    expect(await pending, MailSubmission.uncertain);
+    gate.complete();
+    await mail.committed.future;
+    expect(await restart(), MailSubmission.uncertain);
+    expect(mail.journal.submissions, 0);
+  });
+
+  test('ambiguous and failed reservations do not authorize a retry', () async {
+    mail.journal.corrupt = true;
+    expect(await session().send(mail.piece), MailSubmission.uncertain);
+    mail.journal
+      ..corrupt = false
+      ..failWrite = true;
+    expect(await restart(), MailSubmission.uncertain);
+    expect(mail.journal.submissions, 0);
+  });
+
+  for (final expiry in [true, false]) {
+    for (final submitted in [true, false]) {
+      testWidgets(
+        'bounds blocked owner, expiry=$expiry, submitted=$submitted',
+        (tester) async {
+          prepare(_object(membership: null, expiry: expiry ? 2000 : 120000));
+          final gate = Completer<void>();
+          if (submitted) {
+            mail.ack = gate;
+          } else {
+            mail.encodeGate = gate;
+          }
+          final active = session();
+          final pending = active.send(mail.piece);
+          await tester.pump();
+          expect(mail.encoding.isCompleted, isTrue);
+          expect(mail.dispatchedWithMarker, submitted);
+          var stopped = false;
+          mail.stop!.then((_) => stopped = true);
+          await tester.pump(Duration(milliseconds: expiry ? 999 : 59999));
+          expect(stopped, isFalse);
+          await tester.pump(const Duration(milliseconds: 1));
+          expect(stopped, isTrue);
+          expect(await pending, MailSubmission.uncertain);
+          gate.completeError(StateError('late'));
+          await tester.pump();
+          expect(await active.send(mail.piece), MailSubmission.uncertain);
+          if (submitted) expect(await restart(), MailSubmission.uncertain);
+          expect(mail.journal.submissions, submitted ? 1 : 0);
+        },
+      );
+    }
   }
 }
