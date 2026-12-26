@@ -15,7 +15,11 @@ class _Writer implements OwnedPieceWriter {
   late Future<void> stop;
   bool granted = true;
   int checks = 0;
-  int publishes = 0;
+  // A directory can be replaced under the same name without changing
+  // account permissions or the offered piece.
+  final selected = <String>[];
+  late List<String> destination = selected;
+  int get publishes => selected.length;
   Completer<void>? stage;
   bool bypass = false;
   late bool Function() lastCheck;
@@ -25,7 +29,11 @@ class _Writer implements OwnedPieceWriter {
   bool allows(String binding, int length, String digest) {
     checks++;
     if (unavailable) throw Exception('private directory');
-    return granted && binding == _key && length == 3 && digest == _digest;
+    return granted &&
+        identical(destination, selected) &&
+        binding == _key &&
+        length == 3 &&
+        digest == _digest;
   }
 
   @override
@@ -47,7 +55,7 @@ class _Writer implements OwnedPieceWriter {
     if (stage != null) await stage!.future;
     if (bypass) return true;
     if (!authorize()) throw Exception('publication denied');
-    publishes++;
+    destination.add(binding);
     return result.future;
   }
 }
@@ -88,7 +96,36 @@ void main() {
     expect(await op.create(_key, input), LocalCreation.skipped);
     writer.result.complete(true);
     expect(await pending, LocalCreation.created);
+    expect(writer.selected, [_key]);
     expect(writer.checks, 3);
+  });
+
+  test('replacement before staging skips storage', () async {
+    final writer = _Writer()..destination = [];
+    final op = LocalPieceCreate(writer);
+    expect(await op.create(_key, _piece()), LocalCreation.skipped);
+    expect(writer.started.isCompleted, isFalse);
+    expect(writer.selected, isEmpty);
+    expect(writer.destination, isEmpty);
+  });
+
+  test('replacement during staging denies publication', () async {
+    final writer = _Writer();
+    final gate = writer.stage = Completer<void>();
+    final pending = LocalPieceCreate(writer).create(_key, _piece());
+    await writer.started.future;
+
+    final replacement = <String>['unrelated'];
+    writer.destination = replacement;
+    writer.result.complete(true);
+    gate.complete();
+
+    expect(await pending, LocalCreation.uncertain);
+    expect(writer.checks, 2);
+    expect(writer.selected, isEmpty);
+    expect(replacement, ['unrelated']);
+    writer.destination = writer.selected;
+    expect(writer.lastCheck(), isFalse);
   });
 
   test('restart with a fresh grant reports a collision honestly', () async {
