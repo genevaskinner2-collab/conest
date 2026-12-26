@@ -8058,6 +8058,8 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
           children: [
             if (showAccounts)
               GroupAccountsSummary(
+                controller: widget.controller,
+                palette: widget.palette,
                 group: currentGroup,
                 status: widget.controller.groupAccountStatus(currentGroup.groupId),
                 activeIds: activeIds,

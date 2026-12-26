@@ -193,6 +193,22 @@ class AppLocalizationsId extends AppLocalizations {
   String get groupAwaitingDevices => 'Beberapa perangkat menunggu persetujuan.';
 
   @override
+  String get groupDevicesAutomatic =>
+      'Perangkat tertaut bergabung secara otomatis.';
+
+  @override
+  String get groupDevicesNeedApproval =>
+      'Perangkat tertaut perlu persetujuan untuk bergabung.';
+
+  @override
+  String get groupViewPendingDevices => 'Lihat perangkat yang menunggu';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return 'Perangkat yang menunggu $current dari $total';
+  }
+
+  @override
   String get groupUnverifiedDevices =>
       'Beberapa perangkat tidak dapat diverifikasi.';
 

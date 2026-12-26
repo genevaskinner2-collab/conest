@@ -194,6 +194,22 @@ class AppLocalizationsRu extends AppLocalizations {
   String get groupAwaitingDevices => 'Некоторые устройства ожидают одобрения.';
 
   @override
+  String get groupDevicesAutomatic =>
+      'Связанные устройства вступают в группу автоматически.';
+
+  @override
+  String get groupDevicesNeedApproval =>
+      'Для вступления связанных устройств в группу нужно одобрение.';
+
+  @override
+  String get groupViewPendingDevices => 'Посмотреть ожидающие устройства';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return 'Устройство на рассмотрении $current из $total';
+  }
+
+  @override
   String get groupUnverifiedDevices =>
       'Не удалось проверить некоторые устройства.';
 

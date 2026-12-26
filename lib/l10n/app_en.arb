@@ -131,6 +131,30 @@
   "@groupAwaitingDevices": {
     "description": "Group details, account membership. Some devices are awaiting approval."
   },
+  "groupDevicesAutomatic": "Linked devices join automatically.",
+  "@groupDevicesAutomatic": {
+    "description": "Group details, membership policy for devices linked to existing member accounts."
+  },
+  "groupDevicesNeedApproval": "Linked devices need approval to join.",
+  "@groupDevicesNeedApproval": {
+    "description": "Group details, membership policy when approval is required for linked devices."
+  },
+  "groupViewPendingDevices": "View pending devices",
+  "@groupViewPendingDevices": {
+    "description": "Open the read-only account details for pending devices in this group."
+  },
+  "groupPendingDevicePage": "Pending device {current} of {total}",
+  "@groupPendingDevicePage": {
+    "description": "Position of this device in the list awaiting group approval.",
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "groupUnverifiedDevices": "Some devices could not be verified.",
   "@groupUnverifiedDevices": {
     "description": "Group details, account membership. Some devices could not be verified."

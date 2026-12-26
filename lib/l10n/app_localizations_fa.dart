@@ -192,6 +192,22 @@ class AppLocalizationsFa extends AppLocalizations {
   String get groupAwaitingDevices => 'برخی دستگاه‌ها در انتظار تأیید هستند.';
 
   @override
+  String get groupDevicesAutomatic =>
+      'دستگاه‌های پیوندشده خودکار به گروه می‌پیوندند.';
+
+  @override
+  String get groupDevicesNeedApproval =>
+      'پیوستن دستگاه‌های پیوندشده به گروه نیاز به تأیید دارد.';
+
+  @override
+  String get groupViewPendingDevices => 'مشاهدهٔ دستگاه‌های در انتظار تأیید';
+
+  @override
+  String groupPendingDevicePage(int current, int total) {
+    return 'دستگاه در انتظار تأیید $current از $total';
+  }
+
+  @override
   String get groupUnverifiedDevices => 'تأیید برخی دستگاه‌ها ممکن نبود.';
 
   @override
