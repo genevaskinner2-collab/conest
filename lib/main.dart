@@ -4772,7 +4772,7 @@ class _CourierHomeState extends State<_CourierHome> {
     );
   }
 
-  Future<void> _createFolder() async {
+  Future<void> _createFolder({(ConversationKind, String)? initialChat}) async {
     final owner = widget.controller.nostrSettingsOwner;
     var name = '';
     final value = await showDialog<String>(
@@ -4806,16 +4806,30 @@ class _CourierHomeState extends State<_CourierHome> {
       return;
     }
     try {
-      final folder = await widget.controller.createChatFolder(value);
+      if (initialChat != null) {
+        final (kind, id) = initialChat;
+        final listed = switch (kind) {
+          ConversationKind.direct =>
+            widget.controller.contactByDeviceId(id)?.isHiddenDevice == false,
+          ConversationKind.group =>
+            widget.controller.visibleGroups.any((group) => group.groupId == id),
+          ConversationKind.lanLobby => false,
+        };
+        if (!listed) return;
+      }
+      final folder = await widget.controller.createChatFolder(
+        value,
+        conversationIds: [if (initialChat != null) initialChat.$2],
+      );
       if (mounted && owner == widget.controller.nostrSettingsOwner) {
         setState(() {
           _activeFolderId = folder.id;
           _source = 'all';
-          _showArchived = false;
+          if (initialChat == null) _showArchived = false;
         });
       }
     } catch (error) {
-      if (mounted) {
+      if (mounted && owner == widget.controller.nostrSettingsOwner) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
@@ -4944,6 +4958,8 @@ class _CourierHomeState extends State<_CourierHome> {
     String id, {
     Offset? at,
   }) async {
+    final owner = widget.controller.nostrSettingsOwner;
+    bool sameProfile() => owner == widget.controller.nostrSettingsOwner;
     final prefs = widget.controller.conversationPreferences(kind, id);
     final actions = <(String, IconData, String)>[
       ('pin', Icons.push_pin_outlined, prefs.pinned ? 'Unpin' : 'Pin'),
@@ -4965,7 +4981,7 @@ class _CourierHomeState extends State<_CourierHome> {
         Icons.archive_outlined,
         prefs.archived ? 'Unarchive' : 'Archive',
       ),
-      ('folder', Icons.create_new_folder_outlined, 'Add to folder'),
+      ('folder', Icons.create_new_folder_outlined, l10nOf(context).uiAddToFolderBFAD96),
     ];
     final String? selected;
     if (at != null) {
@@ -5005,23 +5021,19 @@ class _CourierHomeState extends State<_CourierHome> {
         ),
       );
     }
-    if (selected == null || !mounted) return;
+    if (selected == null || !mounted || !sameProfile()) return;
     if (selected == 'folder') {
       final folders = widget.controller.chatFolders;
       if (folders.isEmpty) {
-        await _createFolder();
+        await _createFolder(initialChat: (kind, id));
         return;
       }
-      final currentId =
-          kind == ConversationKind.group || kind == ConversationKind.direct
-          ? id
-          : id;
       final chosen = await showDialog<Set<String>>(
         context: context,
         builder: (context) {
           final values = <String>{
             for (final folder in folders)
-              if (folder.conversationIds.contains(currentId)) folder.id,
+              if (folder.conversationIds.contains(id)) folder.id,
           };
           return StatefulBuilder(
             builder: (context, setDialogState) => AlertDialog(
@@ -5060,25 +5072,34 @@ class _CourierHomeState extends State<_CourierHome> {
         },
       );
       if (chosen == null) return;
+      // Apply only explicit membership changes to the latest folder contents.
       for (final folder in folders) {
-        final ids = [...folder.conversationIds];
-        if (chosen.contains(folder.id) && !ids.contains(currentId)) {
-          ids.add(currentId);
+        final include = chosen.contains(folder.id);
+        if (include == folder.conversationIds.contains(id)) continue;
+        if (!mounted || !sameProfile()) return;
+        final latest = widget.controller.chatFolders
+            .where((entry) => entry.id == folder.id)
+            .firstOrNull;
+        if (latest == null) continue;
+        final ids = [...latest.conversationIds];
+        if (include == ids.contains(id)) continue;
+        if (include) {
+          ids.add(id);
+        } else {
+          ids.remove(id);
         }
-        if (!chosen.contains(folder.id)) ids.remove(currentId);
         await widget.controller.updateChatFolder(
           folder.id,
           conversationIds: ids,
         );
       }
-      if (mounted) setState(() {});
       return;
     }
     // Muting asks for how long (unmuting does not).
     Duration? mutedFor;
     if (selected == 'mute' && !prefs.muted) {
       final chosen = await _askMuteDuration();
-      if (chosen == null || !mounted) return;
+      if (chosen == null || !mounted || !sameProfile()) return;
       mutedFor = chosen == Duration.zero ? null : chosen;
     }
     try {

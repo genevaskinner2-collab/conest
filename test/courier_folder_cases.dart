@@ -383,4 +383,114 @@ void _registerCourierFolders() {
     expectActive(tester, 'All chats');
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  Future<void> startFolder(WidgetTester tester, String title) async {
+    await tester.longPress(find.text(title));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to folder'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+  }
+
+  for (final group in [false, true]) {
+    testWidgets(
+      'Courier first folder includes the selected chat group=$group',
+      (tester) async {
+        final owner = await showHome(tester, count: 0);
+        final team = await tester.runAsync(
+          () => owner.createGroup(title: 'Book group', members: owner.contacts),
+        );
+        final id = group ? team!.groupId : owner.contacts.first.deviceId;
+        final kind = group ? ConversationKind.group : ConversationKind.direct;
+        final title = group ? 'Book group' : 'Bob';
+        unawaited(owner.setConversationDraft(kind, id, 'Unsent text'));
+        await tester.runAsync(owner.flushPendingChanges);
+        await tester.pumpAndSettle();
+        await startFolder(tester, title);
+        await tester.enterText(find.byType(TextField), 'Cancelled');
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(owner.chatFolders, isEmpty);
+        await startFolder(tester, title);
+        await tester.enterText(find.byType(TextField), '  Weekend  ');
+        if (group) {
+          await tester.testTextInput.receiveAction(TextInputAction.done);
+        } else {
+          await tester.tap(find.text('Create'));
+        }
+        await tester.pumpAndSettle();
+        expect(owner.chatFolders.single.name, 'Weekend');
+        expect(owner.chatFolders.single.conversationIds, [id]);
+        expect(owner.conversationDraft(kind, id), 'Unsent text');
+        expectActive(tester, 'Weekend');
+        expect(find.text(title), findsOneWidget);
+        expect(find.text(group ? 'Bob' : 'Book group'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  for (final stage in ['menu', 'name']) {
+    testWidgets('Courier first folder ignores an old profile at $stage', (
+      tester,
+    ) async {
+      final owner = await showHome(tester, count: 0);
+      if (stage == 'menu') {
+        await tester.longPress(find.text('Bob'));
+        await tester.pumpAndSettle();
+      } else {
+        await startFolder(tester, 'Bob');
+        await tester.enterText(find.byType(TextField), 'Weekend');
+      }
+      final replacement = await showHome(tester, count: 0);
+      await tester.tap(find.text(stage == 'menu' ? 'Add to folder' : 'Create'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(owner.chatFolders, isEmpty);
+      expect(replacement.chatFolders, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('Courier first folder ignores a removed chat', (tester) async {
+    final owner = await showHome(tester, count: 0);
+    await startFolder(tester, 'Bob');
+    await tester.enterText(find.byType(TextField), 'Weekend');
+    await tester.runAsync(
+      () =>
+          owner.removeContact(owner.contacts.first.deviceId, notifyPeer: false),
+    );
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
+    expect(owner.chatFolders, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Courier folder picker preserves intervening edits and skips unchanged folders',
+    (tester) async {
+      final owner = await showHome(tester);
+      final group = await tester.runAsync(
+        () => owner.createGroup(title: 'Book group', members: owner.contacts),
+      );
+      await tester.pumpAndSettle();
+      final work = owner.chatFolders.first;
+      final untouched = owner.chatFolders.last;
+      await startFolder(tester, 'Bob');
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Team 1'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () =>
+            owner.updateChatFolder(work.id, conversationIds: [group!.groupId]),
+      );
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(owner.chatFolders.first.conversationIds, [
+        group!.groupId,
+        owner.contacts.first.deviceId,
+      ]);
+      expect(owner.chatFolders.last, same(untouched));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }
