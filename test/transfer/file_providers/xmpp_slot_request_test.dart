@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:conest/src/transfer/file_providers/xmpp_slot_request.dart';
@@ -21,6 +22,8 @@ void main() {
   late bool allowed;
   late int requests;
   late int puts;
+  late int now;
+  final digest = sha256.convert(piece).toString();
 
   Future<XmppElement> request(XmppElement iq) async {
     requests++;
@@ -41,7 +44,11 @@ void main() {
     Uri url,
     Map<String, String> headers,
     Uint8List bytes,
+    Future<void> cancelled,
+    bool Function() authorize,
   ) async {
+    expect(authorize(), isTrue);
+    expect(authorize(), isFalse);
     expect(bytes, [1, 2, 3]);
     expect(() => bytes[0] = 9, throwsUnsupportedError);
     puts++;
@@ -52,17 +59,22 @@ void main() {
 
   XmppSlotRequest start({
     bool Function()? check,
+    Future<XmppElement> Function(XmppElement)? negotiate,
+    int limit = 3,
     bool Function(String)? originCheck,
   }) => XmppSlotRequest(
     service: _service,
-    advertisedLimit: 3,
-    digest: sha256.convert(piece).toString(),
-    request: request,
+    advertisedLimit: limit,
+    digest: digest,
+    expiresAtMs: 90000,
+    nowMs: () => now,
+    request: negotiate ?? request,
     allowed: check ?? () => allowed,
     allowsOrigin: originCheck ?? (origin) => origin == _origin,
   );
 
   setUp(() {
+    now = 0;
     allowed = true;
     requests = puts = 0;
     target = XmppElement(
@@ -90,6 +102,7 @@ void main() {
     final pending = attempt.upload(piece, put);
     expect(await attempt.upload(piece, put), isNull);
     expect(await pending, Uri.parse('$_origin/read'));
+    expect(attempt.uncertain, isFalse);
     expect(requests, 1);
     expect(puts, 1);
   });
@@ -116,6 +129,8 @@ void main() {
       service: _service,
       advertisedLimit: input.length,
       digest: sha256.convert(input).toString(),
+      expiresAtMs: 90000,
+      nowMs: () => now,
       request: request,
       allowed: () => true,
       allowsOrigin: (_) => true,
@@ -222,8 +237,14 @@ void main() {
       source.attributes['url'] = '$readOrigin/read';
       final origins = {_origin, readOrigin};
       attempt = start(originCheck: origins.contains);
-      final result = await attempt.upload(piece, (url, headers, bytes) async {
-        await put(url, headers, bytes);
+      final result = await attempt.upload(piece, (
+        url,
+        headers,
+        bytes,
+        cancelled,
+        authorize,
+      ) async {
+        await put(url, headers, bytes, cancelled, authorize);
         origins.remove(revoked);
       });
       expect(result, isNull);
@@ -234,8 +255,14 @@ void main() {
   }
 
   test('revocation during PUT suppresses the GET URL', () async {
-    final result = await attempt.upload(piece, (url, headers, bytes) async {
-      await put(url, headers, bytes);
+    final result = await attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      await put(url, headers, bytes, cancelled, authorize);
       allowed = false;
     });
     expect(result, isNull);
@@ -243,14 +270,153 @@ void main() {
   });
 
   test('interrupted PUT requires fresh negotiation', () async {
-    final result = await attempt.upload(piece, (url, headers, bytes) async {
+    final result = await attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      expect(authorize(), isTrue);
       throw Exception('interrupted');
     });
     expect(result, isNull);
     expect(await attempt.upload(piece, put), isNull);
+    expect(attempt.uncertain, isTrue);
     source.attributes['url'] = '$_origin/new';
     expect(await start().upload(piece, put), Uri.parse('$_origin/new'));
     expect(requests, 2);
     expect(puts, 1);
   });
+
+  test('expired offer or absent limit refuses IQ', () async {
+    expect(await start(limit: 0).upload(piece, put), isNull);
+    now = 90000;
+    expect(await attempt.upload(piece, put), isNull);
+    expect(requests, 0);
+  });
+
+  test('queued PUT cannot reuse a denied login check', () async {
+    final original = Object();
+    var login = original;
+    attempt = start(check: () => identical(login, original));
+    final queued = Completer<void>();
+    final resume = Completer<void>();
+    final pending = attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      queued.complete();
+      await resume.future;
+      if (authorize()) puts++;
+      login = original;
+      if (authorize()) puts++;
+    });
+    await queued.future;
+    login = Object();
+    resume.complete();
+    expect(await pending, isNull);
+    expect(puts, 0);
+    expect(requests, 1);
+  });
+
+  test('success without authorization cannot publish a URL', () async {
+    late bool Function() stale;
+    final result = await attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      stale = authorize;
+    });
+    expect(result, isNull);
+    expect(stale(), isFalse);
+    expect(attempt.uncertain, isTrue);
+  });
+
+  test('expiry while waiting for PUT refuses its final grant', () async {
+    final result = await attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      await Future<void>.value();
+      now = 90000;
+      expect(authorize(), isFalse);
+    });
+    expect(result, isNull);
+    expect(attempt.uncertain, isTrue);
+  });
+
+  test(
+    'oversized slot fields and missing request identity fail closed',
+    () async {
+      target.children.single.text = 'x' * 4097;
+      expect(await start().upload(piece, put), isNull);
+      target.children.clear();
+      source.attributes['url'] = '$_origin/${'x' * 8192}';
+      expect(await start().upload(piece, put), isNull);
+      source.attributes['url'] = '$_origin/read';
+      reply.attributes['id'] = '';
+      expect(
+        await start(
+          negotiate: (iq) async {
+            iq.attributes['id'] = '';
+            return reply;
+          },
+        ).upload(piece, put),
+        isNull,
+      );
+      expect(puts, 0);
+    },
+  );
+
+  for (final phase in ['IQ', 'approval', 'reply']) {
+    testWidgets('deadline retires stalled $phase and any late grant', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      bool Function()? lateGrant;
+      bool? granted;
+      var finished = false;
+      attempt = start(
+        negotiate: (iq) async {
+          iq.attributes['id'] = 'id';
+          if (phase == 'IQ') await gate.future;
+          return reply;
+        },
+      );
+      final pending = attempt.upload(piece, (
+        url,
+        headers,
+        bytes,
+        cancelled,
+        authorize,
+      ) async {
+        lateGrant = authorize;
+        if (phase == 'reply') granted = authorize();
+        await gate.future;
+      });
+      pending.then((_) => finished = true);
+      await tester.pump();
+      expect(finished, isFalse);
+      await tester.pump(const Duration(seconds: 60));
+      expect(finished, isTrue);
+      expect(await pending, isNull);
+      expect(attempt.uncertain, phase != 'IQ');
+      if (phase == 'reply') expect(granted, isTrue);
+      if (phase != 'IQ') expect(lateGrant!(), isFalse);
+      gate.complete();
+      await tester.pump();
+      if (phase == 'IQ') expect(lateGrant, isNull);
+      expect(await attempt.upload(piece, put), isNull);
+    });
+  }
 }
