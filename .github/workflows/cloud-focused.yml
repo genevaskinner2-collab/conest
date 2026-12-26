@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: XMPP corrections at b92d952d67
+run-name: XMPP corrections at 8fd3e1c107
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b92d952d67627feb24f49d13f39f2d616af6f9db
+          ref: 8fd3e1c107a0cc1cbbe17c46d5b097eb61747974
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
