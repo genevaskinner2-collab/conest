@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Correction backlog at 6c18ea5fd4
+run-name: Nostr deletion order at c4271516f1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6c18ea5fd4dc1ebd7f68ee51e0e0f143e239f236
+          ref: c4271516f1b72bd159705b73425869f8642c1440
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check bd6742a6f78657eb122cc3ab63a48c7b3648f458 HEAD
+        run: git diff --check 635b1d42c8cf6b2e384c606b60126c4e6b25c2db HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_correction_lifetime_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/nostr_chats.dart test/nostr_chats_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,9 +38,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            crypto: 3.0.7
-            cryptography: 2.9.0
-            xml: 6.6.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -54,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart || {
-            dart format lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/nostr_chats.dart test/nostr_chats_test.dart || {
+            dart format lib/src/nostr_chats.dart test/nostr_chats_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
+            git diff -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
+            git restore -- lib/src/nostr_chats.dart test/nostr_chats_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/nostr_chats.dart test/nostr_chats_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_correction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/nostr_chats_test.dart
