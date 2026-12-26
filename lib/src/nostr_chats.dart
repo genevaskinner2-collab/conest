@@ -250,13 +250,15 @@ class NostrChats {
     // copies through the earlier deletion filter.
     final previous = deleted[key];
     final cutoff = previous != null && previous.isAfter(now) ? previous : now;
-    final next = {...deleted, key: cutoff};
-    if (next.length > maxDeleted) {
+    final next = {...deleted};
+    // Make room first so a rolled-back clock or a tie cannot evict this key.
+    if (previous == null && next.length >= maxDeleted) {
       final oldest = next.entries.reduce(
         (a, b) => a.value.isBefore(b.value) ? a : b,
       );
       next.remove(oldest.key);
     }
+    next[key] = cutoff;
     return NostrChats(
       chats: {...chats}..remove(key),
       names: names,
