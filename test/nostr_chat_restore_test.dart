@@ -1,0 +1,65 @@
+import 'dart:convert';
+
+import 'package:conest/src/nostr_chats.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  final message = NostrChatMessage(
+    id: 'direct',
+    author: 'bob',
+    text: 'hello',
+    at: DateTime.utc(2026),
+    outgoing: false,
+  );
+  final direct = const NostrChats().start(['bob']).add(['bob'], message);
+
+  NostrChats restore(Map<String, dynamic> extra) {
+    final saved = direct.toJson();
+    saved['chats'] = [...saved['chats'] as List, extra];
+    return NostrChats.fromJson(jsonDecode(jsonEncode(saved)));
+  }
+
+  test('a damaged group cannot replace a direct chat on restart', () {
+    for (final invalid in [null, 42, '', ' ', 'bob', 'carol,dave']) {
+      final restored = restore({
+        'people': ['bob', invalid],
+        'messages': [
+          {...message.toJson(), 'id': 'group'},
+        ],
+      });
+      expect(restored.chats.keys, ['bob']);
+      expect(restored.chats['bob']!.messages.single.id, 'direct');
+      expect(restored.totalUnread, 1);
+    }
+  });
+
+  test('a bad timestamp skips one row and preserves unread state', () {
+    final restored = restore({
+      'people': ['dave', 'carol'],
+      'messages': [
+        {...message.toJson(), 'at': 42},
+        {...message.toJson(), 'id': 'valid', 'author': 'carol'},
+      ],
+      'unread': 2,
+    });
+    final request = restored.chats['carol,dave']!;
+    expect(request.messages.single.id, 'valid');
+    expect(request.unread, 1);
+    expect(request.kept, isFalse);
+    expect(restored.totalUnread, 1);
+    expect(restored.markRead('bob').totalUnread, 0);
+  });
+
+  test('invalid optional fields do not interrupt other chats', () {
+    final restored = restore({
+      'people': ['carol'],
+      'messages': false,
+      'subject': 42,
+      'unread': 'many',
+    });
+    expect(restored.chats['carol']!.messages, isEmpty);
+    expect(restored.chats['carol']!.subject, isNull);
+    expect(restored.chats['carol']!.unread, 0);
+    expect(restored.totalUnread, 1);
+  });
+}
