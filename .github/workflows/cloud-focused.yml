@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Overlapping reactions at bbdd9722ae
+run-name: Concurrent corrections at 1a76bf22ad
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bbdd9722aea1db77db4732aa4117622352215d2c
+          ref: 1a76bf22ade2c3d319821c0c8e850937e3a0fa87
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check c83a2ccedc6da1c61052db87024cbbbb458509c5 HEAD
+        run: git diff --check 8fd3e1c107a0cc1cbbe17c46d5b097eb61747974 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_reaction_lifetime_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_correction_lifetime_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -54,17 +54,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_reaction_lifetime_test.dart || {
-            dart format lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_reaction_lifetime_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart || {
+            dart format lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_reaction_lifetime_test.dart
+            git diff -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_reaction_lifetime_test.dart
+            git restore -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_reaction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_reaction_lifetime_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_correction_lifetime_test.dart
