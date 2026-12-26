@@ -149,7 +149,7 @@ class XmppChatClient {
 
   bool _started = false;
   int _clientGeneration = 0;
-  final _pendingReactions = <(Object, Object), Object>{};
+  final _pendingReactions = <(Object, Object), _ReactionSends>{};
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -1258,6 +1258,15 @@ class XmppChatClient {
         ),
       )
       ..add(XmppElement('store', xmlns: XmppNs.hints));
+    final targetKey = (chatIdentity, revision);
+    final existing = _pendingReactions[targetKey];
+    final sends = existing != null && existing.matches(ownBefore)
+        ? existing
+        : _ReactionSends(ownBefore);
+    _pendingReactions[targetKey] = sends;
+    sends.pending++;
+    final order = ++sends.started;
+
     bool stillAvailable(XmppChatMessage m) {
       if (m.id != id ||
           m.retracted ||
@@ -1269,20 +1278,14 @@ class XmppChatClient {
         for (final entry in m.reactions.entries)
           if (entry.value.contains(me)) entry.key,
       };
-      return ownNow.length == ownBefore.length && ownNow.containsAll(ownBefore);
+      return sends.matches(ownNow);
     }
-
-    // Two sends can see the same ownBefore. Only the latest selection for
-    // this chat and revision may commit, even if it clears all reactions.
-    final targetKey = (chatIdentity, revision);
-    final attempt = Object();
-    _pendingReactions[targetKey] = attempt;
 
     bool current() {
       final live = chats.chats[jid];
       return _started &&
           generation == _clientGeneration &&
-          identical(_pendingReactions[targetKey], attempt) &&
+          identical(_pendingReactions[targetKey], sends) &&
           live != null &&
           identical(live.incarnation, chatIdentity) &&
           live.room == room &&
@@ -1297,9 +1300,10 @@ class XmppChatClient {
       if (message.security != XmppSecurity.plain) {
         await _encryptStanza(chat, reaction, mustEncrypt: true);
       }
-      if (!current()) return;
+      if (order < sends.dispatched || !current()) return;
+      sends.dispatched = order;
       await session.send(reaction);
-      if (!current()) return;
+      if (order < sends.applied || !current()) return;
       _update(
         (chats) => chats.updateMessage(jid, stillAvailable, (m) {
           final next = <String, Set<String>>{
@@ -1310,11 +1314,14 @@ class XmppChatClient {
             (next[symbol] ??= {}).add(me);
           }
           next.removeWhere((_, senders) => senders.isEmpty);
+          sends.applied = order;
+          sends.expected = selected;
           return m.copyWith(reactions: next);
         }),
       );
     } finally {
-      if (identical(_pendingReactions[targetKey], attempt)) {
+      sends.pending--;
+      if (sends.pending == 0 && identical(_pendingReactions[targetKey], sends)) {
         _pendingReactions.remove(targetKey);
       }
     }
@@ -1584,4 +1591,19 @@ XmppUri? parseXmppUri(String text) {
       ? null
       : rest.substring(question + 1).split(';').first;
   return XmppUri(jid, action);
+}
+
+// A newer dispatch prevents stale sends after encryption, but only a successful
+// send supersedes earlier acknowledgements. Keep one snapshot per revision.
+final class _ReactionSends {
+  _ReactionSends(this.expected);
+
+  Set<String> expected;
+  int started = 0;
+  int dispatched = 0;
+  int applied = 0;
+  int pending = 0;
+
+  bool matches(Set<String> own) =>
+      own.length == expected.length && own.containsAll(expected);
 }
