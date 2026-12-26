@@ -1,0 +1,386 @@
+part of 'messenger_controller_test.dart';
+
+void _registerCourierFolders() {
+  const desktop = TargetPlatformVariant({
+    TargetPlatform.linux,
+    TargetPlatform.windows,
+  });
+  final list = find.byKey(const ValueKey('courier-chat-list'));
+  final search = find.byKey(const ValueKey('courier-search'));
+  final rail = find.byKey(const ValueKey('courier-folder-sidebar'));
+
+  Future<MessengerController> showHome(
+    WidgetTester tester, {
+    bool wide = false,
+    bool rtl = false,
+    bool canary = true,
+    bool sources = false,
+    int count = 2,
+  }) async {
+    tester.view.physicalSize = wide
+        ? const Size(1200, 620)
+        : const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final relay = _FakeRelayClient();
+    final theme = _ListTheme(ConestShell.courier);
+    final updates = _createUpdateService();
+    addTearDown(theme.dispose);
+    addTearDown(updates.dispose);
+    late MessengerController alice, bob;
+    await tester.runAsync(() async {
+      alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        matrixCarrierEnabled: sources,
+        matrixNativeApi: sources
+            ? (FakeMatrixNative(FakeMatrixHub())
+                ..rooms = [
+                  {'roomId': '!club:x', 'name': 'Book club', 'unread': 2},
+                ])
+            : null,
+      );
+      bob = await _createController(relayClient: relay, displayName: 'Bob');
+      await _pairControllers(alice, bob);
+      await alice.sendMessage(contact: alice.contacts.first, body: 'Hello Bob');
+      if (sources) {
+        await alice.matrixClient!.signInWithPassword(
+          homeserver: 'https://x',
+          user: 'alice',
+          password: 'p',
+        );
+      }
+      for (var i = 1; i <= count; i++) {
+        await alice.createChatFolder(
+          'Team $i',
+          conversationIds: i.isEven ? [alice.contacts.first.deviceId] : [],
+        );
+      }
+    });
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+          child: app.HomeScreen(
+            controller: alice,
+            updateService: updates,
+            buildInfo: canary
+                ? ConestBuildInfo(
+                    appName: 'Conest',
+                    packageName: 'test',
+                    version: '1',
+                    buildNumber: '1',
+                    channel: UpdateChannel.canary,
+                    isDebugBuild: true,
+                  )
+                : _createBuildInfo(),
+            themeController: theme,
+            palette: app.ConestPalette(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return alice;
+  }
+
+  Finder tab(String name, {bool wide = false}) => find.descendant(
+    of: wide ? rail : find.byKey(const ValueKey('courier-source-tabs')),
+    matching: find.text(name),
+  );
+
+  void expectActive(WidgetTester tester, String name, {bool wide = false}) {
+    final label = tab(name, wide: wide);
+    expect(label.hitTestable(), findsOneWidget);
+    final wrappers = find.ancestor(of: label, matching: find.byType(Semantics));
+    expect(
+      tester
+          .widgetList<Semantics>(wrappers)
+          .any((widget) => widget.properties.selected == true),
+      isTrue,
+      reason: name,
+    );
+  }
+
+  Future<void> cycle(WidgetTester tester, {bool reverse = false}) async {
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    if (reverse) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    if (reverse) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+  }
+
+  for (final rtl in [false, true]) {
+    testWidgets(
+      'Courier folder swipes follow visible tabs in both directions rtl=$rtl',
+      (tester) async {
+        await showHome(tester, rtl: rtl, sources: true);
+        final step = Offset(rtl ? 134 : -134, 0);
+        Future<void> drag(Offset delta) async {
+          await tester.timedDrag(
+            list,
+            delta,
+            const Duration(milliseconds: 1000),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        expectActive(tester, 'All chats');
+        await drag(step);
+        expectActive(tester, 'Conest');
+        expect(find.text('Book club'), findsNothing);
+        await drag(step);
+        expectActive(tester, 'Matrix');
+        expect(find.text('Book club'), findsOneWidget);
+        await drag(step);
+        expectActive(tester, 'Team 1');
+        expect(find.text('Bob'), findsNothing);
+        await drag(step);
+        expectActive(tester, 'Team 2');
+        expect(find.text('Bob'), findsOneWidget);
+        await drag(step);
+        expectActive(tester, 'Team 2');
+        await tester.fling(list, -step, 1000);
+        await tester.pumpAndSettle();
+        expectActive(tester, 'Team 1');
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('Courier folder gesture leaves row actions and search alone', (
+    tester,
+  ) async {
+    final controller = await showHome(tester);
+    final row = find.byKey(
+      ValueKey('courier-chat-${controller.contacts.first.deviceId}'),
+    );
+    final wasEnabled = ActivityCounters.enabled;
+    ActivityCounters.enabled = true;
+    addTearDown(() => ActivityCounters.enabled = wasEnabled);
+    int builds() =>
+        ActivityCounters.instance.snapshot().rebuilds['chatList'] ?? 0;
+    final before = builds();
+    await tester.drag(row, const Offset(-26, 0));
+    await tester.drag(row, const Offset(-10, -70));
+    final gesture = await tester.startGesture(tester.getCenter(row));
+    await gesture.moveBy(const Offset(-130, 0));
+    await tester.pump();
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(builds(), before);
+    expectActive(tester, 'All chats');
+    await tester.drag(row, const Offset(-130, 0));
+    await tester.pumpAndSettle();
+    expect(builds() - before, 1);
+    expectActive(tester, 'Team 1');
+    await tester.tap(tab('All chats'));
+    await tester.pumpAndSettle();
+    await tester.longPress(row);
+    await tester.pumpAndSettle();
+    expect(find.text('Add to folder'), findsOneWidget);
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+    expectActive(tester, 'All chats');
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    await tester.fling(list, const Offset(-180, 0), 1000);
+    await tester.pumpAndSettle();
+    expectActive(tester, 'All chats');
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Courier folder shortcuts reveal the rail and preserve composer and search',
+    (tester) async {
+      final controller = await showHome(tester, wide: true, count: 15);
+      await cycle(tester, reverse: true);
+      expectActive(tester, 'Team 15', wide: true);
+      await cycle(tester);
+      expectActive(tester, 'All chats', wide: true);
+      await tester.tap(find.text('Bob').first);
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField).last;
+      await tester.enterText(field, 'My draft');
+      final composer = tester.widget<TextField>(field);
+      composer.controller!.selection = const TextSelection(
+        baseOffset: 1,
+        extentOffset: 4,
+      );
+      final value = composer.controller!.value;
+      await tester.pump();
+      await cycle(tester);
+      expectActive(tester, 'Team 1', wide: true);
+      expect(
+        find.descendant(of: list, matching: find.text('Bob')),
+        findsNothing,
+      );
+      expect(composer.focusNode!.hasFocus, isTrue);
+      expect(composer.controller!.value, value);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(composer.controller!.selection.isCollapsed, isTrue);
+      expect(composer.focusNode!.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      expect(composer.focusNode!.hasFocus, isFalse);
+      expectActive(tester, 'Team 1', wide: true);
+      await tester.enterText(search, 'Bob');
+      final sidebar = tester.widget<TextField>(search);
+      sidebar.controller!.selection = const TextSelection(
+        baseOffset: 0,
+        extentOffset: 2,
+      );
+      final query = sidebar.controller!.value;
+      await cycle(tester);
+      expectActive(tester, 'Team 1', wide: true);
+      expect(sidebar.focusNode!.hasFocus, isTrue);
+      expect(sidebar.controller!.value, query);
+      await tester.runAsync(controller.flushPendingChanges);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: desktop,
+  );
+
+  testWidgets(
+    'Courier folder shortcuts respect dialogs, menus and message selection',
+    (tester) async {
+      await showHome(tester, wide: true);
+      await tester.longPress(tab('Team 1', wide: true));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      await cycle(tester);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expectActive(tester, 'All chats', wide: true);
+      await tester.tap(find.text('Bob'), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('Add to folder'), findsOneWidget);
+      await cycle(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expectActive(tester, 'All chats', wide: true);
+      await tester.tap(find.text('Bob'));
+      await tester.pumpAndSettle();
+      final rect = tester.getRect(find.text('Hello Bob').last);
+      await tester.longPressAt(Offset(rect.left - 100, rect.center.dy));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('selection-forward')), findsOneWidget);
+      await cycle(tester);
+      expectActive(tester, 'All chats', wide: true);
+      expect(find.byKey(const ValueKey('selection-forward')), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await cycle(tester);
+      expectActive(tester, 'Team 1', wide: true);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: desktop,
+  );
+
+  testWidgets(
+    'Courier folder removal and minimal mode restore the full chat list',
+    (tester) async {
+      final controller = await showHome(tester);
+      await tester.tap(tab('Team 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('Bob'), findsNothing);
+      await tester.runAsync(
+        () => controller.deleteChatFolder(controller.chatFolders.first.id),
+      );
+      await tester.pumpAndSettle();
+      expectActive(tester, 'All chats');
+      expect(find.text('Bob'), findsOneWidget);
+      await tester.tap(tab('Team 2'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => controller.setUserMode(UserMode.minimal));
+      await tester.pumpAndSettle();
+      expect(tab('Team 2'), findsNothing);
+      expect(find.text('Bob'), findsOneWidget);
+      await tester.runAsync(() => controller.setUserMode(UserMode.advanced));
+      await tester.pumpAndSettle();
+      expectActive(tester, 'All chats');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('Courier folder keyboard navigation stays on canary', (
+    tester,
+  ) async {
+    await showHome(tester, wide: true, canary: false);
+    await tester.tap(find.text('Bob'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(TextField).last);
+    await cycle(tester);
+    expectActive(tester, 'All chats', wide: true);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: desktop);
+
+  testWidgets('Courier folder shortcuts stay out of archive and drawer', (
+    tester,
+  ) async {
+    final controller = await showHome(tester, wide: true);
+    await tester.runAsync(
+      () => controller.updateConversationPreferences(
+        ConversationKind.direct,
+        controller.contacts.first.deviceId,
+        archived: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archived chats'));
+    await tester.pumpAndSettle();
+    await cycle(tester);
+    expectActive(tester, 'All chats', wide: true);
+    expect(find.text('Bob'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.arrow_back).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.menu).first);
+    await tester.pumpAndSettle();
+    expect(find.byType(Drawer), findsOneWidget);
+    await cycle(tester);
+    await tester.tapAt(Offset(tester.getRect(list).right - 10, 230));
+    await tester.pumpAndSettle();
+    expectActive(tester, 'All chats', wide: true);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: desktop);
+
+  testWidgets('Courier folder short flings still work outside canary', (
+    tester,
+  ) async {
+    await showHome(tester, canary: false);
+    await tester.timedDrag(
+      list,
+      const Offset(-130, 0),
+      const Duration(seconds: 1),
+    );
+    await tester.pumpAndSettle();
+    expectActive(tester, 'All chats');
+    await tester.timedDrag(
+      list,
+      const Offset(-32, 0),
+      const Duration(milliseconds: 60),
+    );
+    await tester.pumpAndSettle();
+    expectActive(tester, 'Team 1');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Courier folder drag cannot cross a profile switch', (
+    tester,
+  ) async {
+    await showHome(tester);
+    final gesture = await tester.startGesture(tester.getCenter(list));
+    await gesture.moveBy(const Offset(-130, 0));
+    await tester.pump();
+    await showHome(tester);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expectActive(tester, 'All chats');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}
