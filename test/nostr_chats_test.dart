@@ -112,6 +112,32 @@ void main() {
     expect(fresh.totalUnread, 0);
   });
 
+  test('a full deletion list keeps a new cutoff after rollback', () {
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++)
+          'peer$i': start.add(Duration(minutes: i + 1)),
+      },
+    );
+    final old = message('old', minute: -1);
+    final chats = full
+        .start(['bob'])
+        .add(['bob'], old)
+        .withoutChat('bob', start);
+    final restored = NostrChats.fromJson(chats.toJson());
+    expect(restored.chats, isEmpty);
+    expect(restored.add(['bob'], old), same(restored));
+    expect(restored.add(['bob'], message('edge')), same(restored));
+    expect(restored.deleted, hasLength(NostrChats.maxDeleted));
+    expect(restored.deleted.containsKey('peer0'), isFalse);
+    expect(restored.deleted['peer1'], full.deleted['peer1']);
+
+    final fresh = restored.add(['bob'], message('new', minute: 1));
+    expect(fresh.chats['bob']!.messages.single.id, 'new');
+    expect(fresh.chats['bob']!.kept, isFalse);
+    expect(fresh.totalUnread, 0);
+  });
+
   test('restore keeps unrelated chats and skips invalid entries', () {
     final chats = const NostrChats()
         .start(['carol'])
