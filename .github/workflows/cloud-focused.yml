@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: WebDAV handoff at aec060cf23
+run-name: XMPP corrections at b92d952d67
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: aec060cf23fc8cdd8bba927073ce6f8475f99e3c
+          ref: b92d952d67627feb24f49d13f39f2d616af6f9db
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check f155bfaff05909f8302d3d88a68e10cdbae0035d HEAD
+        run: git diff --check 0994e6008ceb25e80b36746d9f4cdad8a06e8283 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/xmpp/omemo/omemo_crypto.dart lib/src/xmpp/omemo/omemo_engine.dart lib/src/xmpp/omemo/omemo_keys.dart lib/src/xmpp/omemo/omemo_proto.dart lib/src/xmpp/omemo/omemo_random.dart lib/src/xmpp/omemo/omemo_ratchet.dart lib/src/xmpp/omemo/omemo_session.dart lib/src/xmpp/omemo/omemo_suite.dart lib/src/xmpp/omemo/omemo_xml.dart lib/src/xmpp/omemo/xeddsa.dart lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart lib/src/xmpp/xmpp_omemo.dart lib/src/xmpp/xmpp_registration.dart lib/src/xmpp/xmpp_sasl.dart lib/src/xmpp/xmpp_session.dart lib/src/xmpp/xmpp_socket.dart lib/src/xmpp/xmpp_xml.dart lib/src/circumvention/{circumvention,doh_resolver,fragmenting_proxy}.dart test/xmpp_correction_lifetime_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -36,9 +36,11 @@ jobs:
           environment:
             sdk: ^3.11.4
           dependencies:
-            crypto: 3.0.7
             flutter:
               sdk: flutter
+            crypto: 3.0.7
+            cryptography: 2.9.0
+            xml: 6.6.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -52,17 +54,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart || {
-            dart format lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart || {
+            dart format lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart
+            git diff -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart
+            git restore -- lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/webdav_create.dart test/transfer/file_providers/webdav_create_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart lib/src/xmpp/xmpp_chats.dart test/xmpp_correction_lifetime_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/webdav_create_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/xmpp_correction_lifetime_test.dart
