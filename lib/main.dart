@@ -17079,7 +17079,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            SetupBanner(controller: widget.controller, inSettings: true),
+                            SetupBanner(
+                              controller: widget.controller,
+                              inSettings: true,
+                              showSaved: widget.updateService.buildInfo.canaryFeatures,
+                            ),
                             if (widget.controller.userMode.showsNetworkDetail)
                               ListTile(
                                 key: const ValueKey('open-connections'),

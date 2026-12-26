@@ -56,6 +56,10 @@ class ConnectionSetup extends ChangeNotifier {
       current: current,
       attempt: _Actions(controller, current).run,
       stillConfigured: (kind) => switch (kind) {
+        TransportKind.nostr => controller.nostrCarrierConfig != null,
+        TransportKind.tor => controller.torCarrierConfig != null,
+        TransportKind.bitchat =>
+          controller.bitchatChannel?.state == BitchatCarrierState.running,
         TransportKind.xmpp => controller.xmppCarrierConfig != null,
         TransportKind.deltaChat => controller.emailCarrierConfig != null,
         TransportKind.conestRelay =>
@@ -94,6 +98,37 @@ class ConnectionSetup extends ChangeNotifier {
     });
   }
 
+  // Opening Settings projects current configuration without inventing
+  // attempts, re-registering removed accounts or changing the retry budget.
+  Map<TransportKind, SetupResult> report({
+    required bool showSaved,
+    required bool bluetoothStarting,
+  }) {
+    if (!current()) return const {};
+    SetupResult status(TransportKind kind) {
+      final result = _states[kind];
+      if (result == SetupResult.pending || result == SetupResult.working) {
+        return result!;
+      }
+      if (kind == TransportKind.bitchat &&
+          bluetoothStarting &&
+          result == null) {
+        return SetupResult.working;
+      }
+      if (stillConfigured?.call(kind) == true) return SetupResult.configured;
+      if (result == SetupResult.configured && stillConfigured != null) {
+        return SetupResult.needsInput;
+      }
+      return result ?? SetupResult.needsInput;
+    }
+
+    return {
+      for (final kind in showSaved ? automaticRoutes : _states.keys)
+        kind: status(kind),
+    };
+  }
+
+  bool get hasAttempts => _states.isNotEmpty;
   bool get busy => _workers > 0 || _queue.isNotEmpty;
 
   // A manual panel can satisfy these setup checks without another attempt.
@@ -248,12 +283,13 @@ class _Actions {
           return SetupResult.failed;
         }
       case TransportKind.bitchat:
-        if (!c.bitchatAvailable ||
-            (background && c.bitchatCarrierConfig == null)) {
-          return SetupResult.needsInput;
-        }
-        if (c.bitchatCarrierConfig == null ||
-            c.bitchatChannel?.state == BitchatCarrierState.failed) {
+        final mesh = c.bitchatChannel?.state;
+        if (!c.bitchatAvailable) return SetupResult.needsInput;
+        if (mesh != BitchatCarrierState.running &&
+            mesh != BitchatCarrierState.starting) {
+          // A denied prompt can leave a saved config. Only an explicit
+          // foreground choice may ask for access again.
+          if (background) return SetupResult.needsInput;
           await c.enableBitchatCarrier();
         }
         if (!allowed()) return SetupResult.needsInput;

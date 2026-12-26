@@ -243,6 +243,175 @@ void registerMessengerControllerShard11() {
       expect(retry, findsOneWidget);
     });
 
+    test('background setup never repeats a denied Bluetooth prompt', () async {
+      var requests = 0;
+      final owner = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        bitchatConnector: () async {
+          requests++;
+          throw StateError('Bluetooth access was not allowed.');
+        },
+      );
+      addTearDown(owner.dispose);
+      final setup = ConnectionSetup.forProfile(owner);
+      for (final background in [false, true]) {
+        setup.start(
+          [TransportKind.bitchat],
+          background: background,
+          solve: (_) async => null,
+        );
+        await _waitForIroh(() => !setup.busy);
+        expect(setup.states[TransportKind.bitchat], SetupResult.needsInput);
+        expect(requests, 1);
+      }
+    });
+
+    testWidgets('setup after restart reads saved routes without registration', (
+      tester,
+    ) async {
+      final server = FakeXmppServer();
+      var requests = 0;
+      late Completer<void> permission;
+      final owner = (await tester.runAsync(() async {
+        final vault = _MemoryVaultStore();
+        permission = Completer<void>();
+        final area = FakeBleNeighbourhood();
+        Future<MessengerController> open(bool create) => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          vaultStore: vault,
+          createIdentity: create,
+          bitchatConnector: () async {
+            if (++requests == 1) {
+              await permission.future;
+              throw StateError('Bluetooth access was not allowed.');
+            }
+            return area.node('owner');
+          },
+          xmppNetwork: XmppNetwork(
+            connector: server.connect,
+            webSocketConnector: server.connectWebSocket,
+            webSocketLookup: null,
+            serverList: () async => const [XmppServerEntry('xmpp.test')],
+          ),
+        );
+        final original = await open(true);
+        await original.enableXmppCarrier(servers: ['xmpp.test']);
+        await original.setCarrierPaused(TransportKind.nostr, true);
+        await original.setUserMode(UserMode.normal);
+        original.dispose();
+        await vault.closeGroupHistory();
+        return open(false);
+      }))!;
+      addTearDown(owner.dispose);
+      expect(ConnectionSetup.existing(owner), isNull);
+      Widget settingsPage() => localized(
+        Scaffold(
+          body: SetupBanner(
+            controller: owner,
+            inSettings: true,
+            showSaved: true,
+          ),
+        ),
+      );
+      await tester.pumpWidget(settingsPage());
+      final settings = find.byKey(const ValueKey('settings-setup-results'));
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      Finder row(String name) => find.byKey(ValueKey('setup-result-$name'));
+      Finder retry(String name) =>
+          find.descendant(of: row(name), matching: find.byType(IconButton));
+      Finder status(String name, String text) =>
+          find.descendant(of: row(name), matching: find.textContaining(text));
+      expect(status('nostr', 'Disabled'), findsOneWidget);
+      expect(retry('nostr'), findsNothing);
+      expect(status('xmpp', 'Set up'), findsOneWidget);
+      expect(retry('xmpp'), findsNothing);
+      expect(status('deltaChat', 'Needs your input'), findsOneWidget);
+      expect(
+        status('deltaChat', 'Conest can create a separate account'),
+        findsOneWidget,
+      );
+      expect(owner.emailCarrierConfig, isNull);
+      expect(requests, 0);
+      expect(server.passwords, hasLength(1));
+      expect(ConnectionSetup.existing(owner)!.states, isEmpty);
+      final bluetooth = retry('bitchat');
+      await tester.ensureVisible(bluetooth);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(bluetooth);
+        await _waitForIroh(() => requests == 1);
+      });
+      await tester.pump();
+      expect(status('bitchat', 'Setting up connections…'), findsOneWidget);
+      expect(bluetooth, findsNothing);
+
+      // A Guided choice can finish on the second worker while permission
+      // is pending. Reopening Settings must keep both outcomes.
+      final active = ConnectionSetup.existing(owner)!;
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(localized(UserModeScreen(controller: owner)));
+      await tester.tap(find.byKey(const ValueKey('setup-guided')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('setup-yes')));
+      await tester.pumpAndSettle();
+      expect(active.states[TransportKind.lan], SetupResult.configured);
+      await tester.pumpWidget(settingsPage());
+      final open = tester.widget<ListTile>(settings).onTap!;
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      expect(ConnectionSetup.existing(owner), same(active));
+      expect(status('lan', 'Set up'), findsOneWidget);
+      expect(status('bitchat', 'Setting up connections…'), findsOneWidget);
+      expect(requests, 1);
+      await tester.runAsync(() async {
+        permission.complete();
+        await _waitForIroh(() => !ConnectionSetup.existing(owner)!.busy);
+      });
+      await tester.pumpAndSettle();
+      expect(status('bitchat', 'Needs your input'), findsOneWidget);
+      expect(requests, 1);
+      await tester.ensureVisible(bluetooth);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(bluetooth);
+        await _waitForIroh(() => !ConnectionSetup.existing(owner)!.busy);
+      });
+      await tester.pumpAndSettle();
+      expect(requests, 2);
+      expect(status('bitchat', 'Set up'), findsOneWidget);
+      expect(server.passwords, hasLength(1));
+      await tester.runAsync(() => owner.disableBitchatCarrier());
+      await tester.pumpAndSettle();
+      expect(bluetooth, findsOneWidget);
+      final stale = tester.widget<IconButton>(bluetooth).onPressed!;
+      await tester.runAsync(
+        () => owner.setCarrierPaused(TransportKind.bitchat, true),
+      );
+      await tester.pumpAndSettle();
+      expect(status('bitchat', 'Disabled'), findsOneWidget);
+      expect(bluetooth, findsNothing);
+      stale();
+      await tester.pump();
+      expect(requests, 2);
+      expect(ConnectionSetup.existing(owner)!.busy, isFalse);
+      await tester.runAsync(() async {
+        await owner.resetIdentity();
+        await owner.createIdentity(displayName: 'Replacement');
+      });
+      await tester.pumpAndSettle();
+      expect(row('xmpp'), findsNothing);
+      open();
+      stale();
+      await tester.pumpAndSettle();
+      expect(ConnectionSetup.existing(owner), isNull);
+      expect(requests, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('dismissed setup remains available in settings', (tester) async {
       final alice = (await tester.runAsync(() => _createController(
         relayClient: _FakeRelayClient(), displayName: 'Alice',
@@ -1088,6 +1257,26 @@ void registerMessengerControllerShard11() {
       expect(find.byKey(const ValueKey('carrier-settings-links')), findsNothing);
       expect(find.byKey(const ValueKey('lan-policy-near-switch')), findsNothing);
       expect(find.byType(DropdownButton<TransportPolicy>), findsNWidgets(alice.configurableTransports.length));
+    });
+
+    testWidgets('canary Settings offers setup with no active run', (
+      tester,
+    ) async {
+      final owner = await settingsFor(
+        tester,
+        UserMode.normal,
+        size: const Size(1200, 900),
+        canary: true,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('settings-setup-results')),
+        findsOneWidget,
+      );
+      expect(ConnectionSetup.existing(owner), isNull);
     });
 
     testWidgets('canary LAN policy sits beside switch and rejects stale callback', (tester) async {
