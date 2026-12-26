@@ -9232,6 +9232,165 @@ void registerMessengerControllerShard10() {
         },
       );
 
+      test('shared settings advance after restart with a slow clock', () async {
+        final folder = _tempDirRemovedAfterTest('conest-settings-clock-');
+        VaultStore disk() => VaultStore(
+          vaultFileProvider: () async => File('${folder.path}/vault'),
+          keyProvider: FileVaultKeyProvider(
+            fileProvider: () async => File('${folder.path}/key'),
+          ),
+        );
+        final vault = disk();
+        addTearDown(vault.closeGroupHistory);
+        var stopped = false;
+        final (alice, _, phone, network, relay, advance) = await linkedPair(
+          aliceVault: vault,
+          aliceStopped: () => stopped,
+        );
+        final me = alice.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        await alice.setShareSettings(true);
+        var now = alice.identity!.connectivity.settingsChangedAt!;
+        final edge = now.add(const Duration(minutes: 5));
+        const tick = Duration(milliseconds: 1);
+        Map<String, Object> edit(DateTime at, bool enabled) => {
+          'type': 'settings',
+          'at': at.toIso8601String(),
+          'values': {'storageReserveEnabled': enabled},
+        };
+        Future<void> send(
+          MessengerController receiver,
+          String tag,
+          List<Map<String, Object>> edits,
+        ) async {
+          await phone.sendAccountSyncBatchForTesting(me, [
+            ...edits,
+            {
+              'type': 'reach',
+              'heard': {tag: 1},
+            },
+          ]);
+          await _waitForIroh(() {
+            unawaited(receiver.pollNow());
+            return receiver.ownReachForTesting(peer)?[tag] == 1;
+          }, reason: 'missing control after $tag');
+        }
+
+        await send(alice, 'boundary', [
+          edit(edge, false),
+          edit(edge.add(tick), true),
+        ]);
+        expect(alice.identity!.connectivity.storageReserveEnabled, isFalse);
+        expect(alice.identity!.connectivity.settingsChangedAt, edge);
+        await alice.updateIrohTransferLimitEnabled(false);
+        final first = edge.add(tick);
+        expect(alice.identity!.connectivity.settingsChangedAt, first);
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await alice.flushPendingChanges();
+        await vault.closeGroupHistory();
+
+        final reopened = disk();
+        addTearDown(reopened.closeGroupHistory);
+        final again = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: reopened,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+          nowProvider: () => now,
+        );
+        addTearDown(() async {
+          await again.pollNow();
+          again.dispose();
+          await again.flushPendingChanges();
+        });
+        expect(again.identity!.connectivity.settingsChangedAt, first);
+        // The phone's clock advances while the laptop still reads five
+        // minutes behind its last accepted edit.
+        advance(const Duration(seconds: 1));
+        await phone.setShareSettings(true);
+        await again.updateStorageReserveEnabled(true);
+        final second = first.add(tick);
+        expect(again.identity!.connectivity.settingsChangedAt, second);
+        final revision = '${second.millisecondsSinceEpoch}|$me';
+        expect(again.identity!.connectivity.settingsClocks, {
+          'storageReserveEnabled': revision,
+          'irohTransferLimitEnabled': revision,
+          'autoDownloadPreset': revision,
+        });
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.identity!.connectivity.settingsChangedAt == second;
+        }, reason: 'the second edit did not reach the phone');
+        expect(phone.identity!.connectivity.irohTransferLimitEnabled, isFalse);
+        expect(
+          phone.identity!.connectivity.settingsClocks,
+          again.identity!.connectivity.settingsClocks,
+        );
+        await send(again, 'slow', [edit(edge, false)]);
+        expect(again.identity!.connectivity.storageReserveEnabled, isTrue);
+        now = second;
+        await send(again, 'caught-up', [edit(first, false)]);
+        expect(again.identity!.connectivity.storageReserveEnabled, isTrue);
+        expect(again.identity!.connectivity.settingsChangedAt, second);
+      });
+
+      test(
+        'shared settings ignore unmatched or invalid future clocks',
+        () async {
+          final vault = _MemoryVaultStore();
+          final now = DateTime.utc(2026, 12, 1);
+          final alice = await _createController(
+            relayClient: _FakeRelayClient(),
+            displayName: 'Alice',
+            vaultStore: vault,
+            nowProvider: () => now,
+          );
+          addTearDown(alice.dispose);
+          final me = alice.identity!;
+          final future = now.add(const Duration(hours: 1));
+          final millis = future.millisecondsSinceEpoch;
+          final last = DateTime.fromMillisecondsSinceEpoch(
+            8640000000000000,
+            isUtc: true,
+          );
+          for (final (stamp, clocks) in <(DateTime, Map<String, String>)>[
+            (future, {}),
+            (future, {'autoDownloadPreset': '${millis - 1}|${me.deviceId}'}),
+            (future, {'irohTransferLimitEnabled': '0$millis|${me.deviceId}'}),
+            (future, {'storageReserveEnabled': '$millis|'}),
+            (future, {'suppressReadReceipts': '$millis|${me.deviceId}'}),
+            (
+              last,
+              {
+                'storageReserveEnabled':
+                    '${last.millisecondsSinceEpoch}|${me.deviceId}',
+              },
+            ),
+          ]) {
+            await alice.flushPendingChanges();
+            vault._snapshot = vault._snapshot.copyWith(
+              identity: me.copyWith(
+                connectivity: me.connectivity.copyWith(
+                  shareSettings: true,
+                  settingsChangedAt: stamp,
+                  settingsClocks: clocks,
+                ),
+              ),
+            );
+            await alice.initialize();
+            await alice.updateStorageReserveEnabled(false);
+            expect(
+              alice.identity!.connectivity.settingsChangedAt,
+              now,
+              reason: '$clocks',
+            );
+          }
+        },
+      );
+
       test(
         'settings sharing respects the saved category on both paths',
         () async {
