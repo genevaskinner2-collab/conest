@@ -231,6 +231,43 @@ void main() {
     expect(mail.calls, ['encode', 'submit']);
   });
 
+  for (final copy in ['valid', 'missing', 'untrusted', 'changed']) {
+    test('restart after lost reply is read-only with $copy mail', () async {
+      mail.onSubmit = () => throw TimeoutException('lost reply');
+      expect(await io.send(mail, mail.piece), MailSubmission.uncertain);
+      expect(mail.calls, ['encode', 'submit']);
+
+      final restored = _Mail();
+      if (copy == 'missing') restored.message = null;
+      if (copy == 'untrusted') restored.decoded = null;
+      if (copy == 'changed') restored.decoded = Uint8List.fromList([2, 1]);
+      final recovery = EmailObjectIo.recoverUncertain(2, digest, () => allowed);
+      Future<MailSubmission> retry() => recovery.send(restored, restored.piece);
+
+      expect(await retry(), MailSubmission.skipped);
+      expect(restored.calls, isEmpty);
+      final result = await recovery.fetch(restored);
+      expect(result, copy == 'valid' ? mail.piece : isNull);
+      expect(await retry(), MailSubmission.skipped);
+      expect(await recovery.fetch(restored), isNull);
+      expect(restored.calls, ['peek', if (copy != 'missing') 'decode']);
+    });
+  }
+
+  test('revocation while recovering discards the decoded copy', () async {
+    final recovery = EmailObjectIo.recoverUncertain(2, digest, () => allowed);
+    final gate = mail.delayDecode = Completer<void>();
+    final pending = recovery.fetch(mail);
+    await Future<void>.delayed(Duration.zero);
+    expect(mail.calls, ['peek', 'decode']);
+    allowed = false;
+    gate.complete();
+    expect(await pending, isNull);
+    allowed = true;
+    expect(await recovery.send(mail, mail.piece), MailSubmission.skipped);
+    expect(mail.calls, ['peek', 'decode']);
+  });
+
   test('cancellation during submission leaves delivery uncertain', () async {
     mail.onSubmit = io.cancel;
     expect(await io.send(mail, mail.piece), MailSubmission.uncertain);
