@@ -76,7 +76,7 @@ void main() {
     expect(grant.send(Uint8List.sublistView(buffer, 0, 1)), isTrue);
     grant.response.complete(200);
     expect(await pending, isTrue);
-    expect(grant.checks, 2);
+    expect(grant.checks, 4);
     expect(grant.send(buffer), isFalse);
   });
 
@@ -122,14 +122,14 @@ void main() {
     final grant = _Grant();
     final op = DavReconciliation(grant);
     grant.onCheck = (count) {
-      if (count == 2) op.cancel();
+      if (count == 3) op.cancel();
     };
     final bytes = Uint8List.fromList([1, 2, 3]);
     final pending = op.matches(_key, 3, _digest);
     expect(grant.send(bytes), isTrue);
     grant.response.complete(200);
     expect(await pending, isFalse);
-    expect(grant.checks, 2);
+    expect(grant.checks, 3);
     expect(grant.send(bytes), isFalse);
     expect(await op.matches(_key, 3, _digest), isFalse);
     expect(grant.reads, 1);
@@ -148,7 +148,7 @@ void main() {
     grant.live = false;
     grant.response.complete(200);
     expect(await pending, isFalse);
-    expect(grant.checks, 2);
+    expect(grant.checks, 3);
   });
 
   test('withdrawal between chunks stops a stalled GET', () async {

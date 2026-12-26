@@ -51,10 +51,16 @@ final class DavReconciliation {
     }
     _started = true;
     // A grant lookup can itself trigger cancellation on account change.
-    bool authorized() =>
-        !_stop.isCompleted &&
-        _grant.allows(binding, length, digest) &&
-        !_stop.isCompleted;
+    bool authorized() {
+      try {
+        return !_stop.isCompleted &&
+            _grant.allows(binding, length, digest) &&
+            !_stop.isCompleted;
+      } on Exception {
+        // Chunk callbacks can run outside the GET future.
+        return false;
+      }
+    }
 
     try {
       if (!authorized()) return false;
@@ -63,7 +69,7 @@ final class DavReconciliation {
       var reading = true;
       bool accept(Uint8List chunk) {
         if (!reading || _stop.isCompleted) return false;
-        if (chunk.isEmpty || chunk.length > length - offset) {
+        if (chunk.isEmpty || chunk.length > length - offset || !authorized()) {
           cancel();
           return false;
         }
