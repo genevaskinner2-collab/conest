@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Serve gate refunds at e8fee52cbc
+run-name: Serve gate refunds at 0be8f5caf7
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e8fee52cbcef913680a95b93cb3570e626af5eab
+          ref: 0be8f5caf783c8acaec9ab239db7b6035f53573c
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
