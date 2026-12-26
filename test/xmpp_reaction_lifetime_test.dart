@@ -121,6 +121,85 @@ void main() {
     expect(current().reactions, isEmpty);
   });
 
+  test('a replacement with the same sender and id gets no reaction', () async {
+    final sending = client.react(_peer, 'm', {'👍'});
+    expect(session.sent, hasLength(1));
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => XmppChatMessage(
+        id: m.id,
+        from: m.from,
+        at: m.at,
+        outgoing: m.outgoing,
+        text: m.text,
+      ),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().reactions, isEmpty);
+  });
+
+  test('a reopened chat cannot inherit a pending reaction', () async {
+    final sending = client.react(_peer, 'm', {'👍'});
+    chats = const XmppChats().addMessage(_peer, current());
+    session.pending.complete();
+    await sending;
+    expect(current().reactions, isEmpty);
+  });
+
+  test('a correction invalidates a pending reaction', () async {
+    final sending = client.react(_peer, 'm', {'👍'});
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(text: 'edited'),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().reactions, isEmpty);
+  });
+
+  test('a newer choice from this account wins over a late send', () async {
+    final sending = client.react(_peer, 'm', {'👍'});
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(
+        reactions: {
+          '🎉': {session.jid},
+        },
+      ),
+    );
+    session.pending.complete();
+    await sending;
+    expect(current().reactions, {
+      '🎉': {session.jid},
+    });
+  });
+
+  test('a peer reaction during send survives alongside our choice', () async {
+    final sending = client.react(_peer, 'm', {'👍'});
+    react();
+    session.pending.complete();
+    await sending;
+    expect(current().reactions['👍'], {_peer, session.jid});
+  });
+
+  test('local reactions match the bounded selection sent on wire', () async {
+    final choices = {
+      for (var i = 0; i < 17; i++) String.fromCharCode(0x1f600 + i),
+    };
+    final sending = client.react(_peer, 'm', choices);
+    final wire = session.sent.single.child('reactions', XmppNs.reactions)!;
+    final sent = wire.children.map((child) => child.text).toList();
+    expect(sent, choices.take(16));
+    choices.clear();
+    session.pending.complete();
+    await sending;
+    expect(current().reactions.keys, sent);
+  });
+
   test('live reactions from both participants preserve unread state', () async {
     react();
     expect(current().reactions['👍'], {_peer});
