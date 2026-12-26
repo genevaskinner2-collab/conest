@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Notification dispatch at 6da9174fd7
+run-name: Windows notification adapter at 12b73802eb
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6da9174fd759fc5732e7dcfe608fa1e85fc8d1e0
+          ref: 12b73802eb4b197ea9b4826f156fdc99f7514700
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 10da1f14d9b1fa6c19133b3008eb0b98483bd6ca HEAD
+        run: git diff --check 770705ab2c9529d0d0b3f6ab0fa39ce4255fae49 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -26,19 +26,19 @@ jobs:
           cache: true
       - uses: actions/checkout@v4
         with:
-          ref: 770705ab2c9529d0d0b3f6ab0fa39ce4255fae49
-          path: windows-pr
+          ref: 6da9174fd759fc5732e7dcfe608fa1e85fc8d1e0
+          path: routes-pr
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            lib/src/windows_notification_action.dart
-            test/windows_notification_action_test.dart
+            lib/src/account/notification_routes.dart
+            test/notification_routes_test.dart
       - name: Prepare isolated source copy for the focused checks
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
-          (cd windows-pr && cp --parents lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused")
+          cp --parents analysis_options.yaml lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
+          (cd routes-pr && cp --parents lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused")
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -59,38 +59,29 @@ jobs:
           import 'package:conest/src/windows_notification_action.dart';
           import 'package:flutter_test/flutter_test.dart';
 
-          class Registry implements WindowsNotificationRegistry {
-            Registry(this.routes);
-            final NotificationRoutes routes;
-            NotificationDispatch? pending;
-
-            @override
-            WindowsNotificationTarget? takeIfCurrent(
-              String id,
-              WindowsNotificationAction action,
-            ) {
-              pending = routes.takeIfCurrent(id, action.name);
-              return pending?.target;
-            }
-          }
-
           void main() {
             test('Windows read retains the original boundary and login', () {
               final routes = NotificationRoutes();
               final session = routes.attach('one');
               final id = session.issue('chat', throughMessageId: 'm1', canMarkRead: true);
-              final registry = Registry(routes);
-              expect(resolveWindowsNotification({
+              BoundWindowsNotification<NotificationDispatch>? resolve(Object payload) =>
+                  resolveBoundWindowsNotification(
+                    payload, routes.takeIfCurrent, (handle) => handle.target,
+                  );
+              expect(resolve({
                 'notificationId': id, 'action': 'reply', 'text': 'hello',
-              }, registry), isNull);
-              final intent = resolveWindowsNotification({
-                'notificationId': id, 'action': 'markRead',
-              }, registry)!;
-              expect(intent.target.throughMessageId, 'm1');
-              final read = registry.pending!;
+              }), isNull);
+              final read = resolve({'notificationId': id, 'action': 'markRead'})!;
+              expect(read.intent.target.throughMessageId, 'm1');
+              final next = session.issue('chat', throughMessageId: 'm2', canMarkRead: true);
+              final later = resolve({'notificationId': next, 'action': 'markRead'})!;
+              expect(read.handle.dispatchIfCurrent(session, (target, action) {
+                expect(target.throughMessageId, 'm1');
+                expect(action, 'markRead');
+              }), isTrue);
               final replacement = routes.attach('one');
-              expect(read.dispatchIfCurrent(replacement, (_, _) => fail('stale')), isFalse);
-              expect(read.dispatchIfCurrent(session, (_, _) => fail('closed')), isFalse);
+              expect(later.handle.dispatchIfCurrent(replacement, (_, _) => fail('stale')), isFalse);
+              expect(later.handle.dispatchIfCurrent(session, (_, _) => fail('closed')), isFalse);
             });
           }
           DART
@@ -101,17 +92,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
-            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
+            dart format lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git diff -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
+            git restore -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart test/adapter_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/windows_notification_action.dart test/windows_notification_action_test.dart test/adapter_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart test/windows_notification_action_test.dart test/adapter_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart test/notification_routes_test.dart test/adapter_test.dart
