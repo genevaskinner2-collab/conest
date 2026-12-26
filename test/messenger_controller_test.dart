@@ -79,6 +79,7 @@ import 'package:conest/src/group_call/group_call_models.dart';
 import 'support/fake_call_network.dart' show FakeCallMedia;
 import 'package:conest/src/group_file_download.dart';
 import 'package:conest/src/group_history_event.dart';
+import 'package:conest/src/group_history_journal.dart';
 import 'package:conest/src/iroh_ffi_bridge.dart';
 import 'package:conest/src/net/cable_links.dart';
 import 'package:conest/src/net/link_interfaces.dart';
