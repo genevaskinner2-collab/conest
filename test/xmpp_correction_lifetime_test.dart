@@ -12,12 +12,14 @@ class _Session implements XmppSession {
   final started = Completer<void>();
   final sent = <XmppElement>[];
   final pending = Completer<void>();
+  final second = Completer<void>();
+  int ids = 0;
 
   @override
   String get jid => 'me@example.test';
 
   @override
-  String newId() => 'correction';
+  String newId() => 'correction-${++ids}';
 
   @override
   void addListener({
@@ -40,8 +42,12 @@ class _Session implements XmppSession {
   @override
   Future<void> send(XmppElement stanza) {
     sent.add(stanza);
-    started.complete();
-    return pending.future;
+    if (sent.length == 1) {
+      started.complete();
+      return pending.future;
+    }
+    if (sent.length != 2) fail('Unexpected correction');
+    return second.future;
   }
 
   @override
@@ -197,6 +203,88 @@ void main() {
     await sending;
     expect(current().text, 'edited');
     expect(current().state, XmppMessageState.delivered);
+  });
+
+  test('two edits apply in order to the same message', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    final next = client.correct(_peer, 'm', 'second');
+    await Future<void>.delayed(Duration.zero);
+    session.pending.complete();
+    await first;
+    expect(current().text, 'first');
+    session.second.complete();
+    await next;
+    final bodies = session.sent.map((s) => s.child('body')?.text);
+    expect(bodies, ['first', 'second']);
+    expect(current().text, 'second');
+  });
+
+  test('a refused second edit preserves the acknowledged text', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    final next = client.correct(_peer, 'm', 'second');
+    await Future<void>.delayed(Duration.zero);
+    expect(session.sent, hasLength(1));
+    session.pending.complete();
+    await first;
+    final failed = expectLater(next, throwsStateError);
+    await Future<void>.delayed(Duration.zero);
+    expect(session.sent, hasLength(2));
+    session.second.completeError(StateError('queue full'));
+    await failed;
+    expect(current().text, 'first');
+  });
+
+  test('a failed first edit releases the waiting correction', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    final next = client.correct(_peer, 'm', 'second');
+    final failed = expectLater(first, throwsStateError);
+    session.pending.completeError(StateError('offline'));
+    await failed;
+    session.second.complete();
+    await next;
+    expect(current().text, 'second');
+  });
+
+  test('a queued correction cannot cross an external edit', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    final next = client.correct(_peer, 'm', 'second');
+    final rejected = expectLater(next, throwsStateError);
+    await Future<void>.delayed(Duration.zero);
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(text: 'external'),
+    );
+    session.pending.complete();
+    session.second.complete();
+    await first;
+    await rejected;
+    expect(session.sent, hasLength(1));
+    expect(current().text, 'external');
+  });
+
+  test('another message can finish while the first is pending', () async {
+    chats = chats.addMessage(
+      _peer,
+      XmppChatMessage(
+        id: 'other',
+        from: session.jid,
+        text: 'original',
+        at: DateTime.utc(2026, 2),
+        outgoing: true,
+      ),
+    );
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    session.second.complete();
+    await client.correct(_peer, 'other', 'independent');
+    expect(chats.chats[_peer]!.messages.last.text, 'independent');
+    session.pending.complete();
+    await first;
   });
 
   test('a live correction sends once and updates the original', () async {
