@@ -50,6 +50,30 @@ void main() {
     expect(restored.markRead('bob').totalUnread, 0);
   });
 
+  test('a broken chat list preserves replay cutoffs and names', () {
+    final saved = direct.withoutChat('bob', message.at).named('bob', 'Bob');
+    final json = saved.toJson()..['chats'] = false;
+    final restored = NostrChats.fromJson(jsonDecode(jsonEncode(json)));
+    expect(restored.chats, isEmpty);
+    expect(restored.names['bob'], 'Bob');
+    expect(restored.add(['bob'], message), same(restored));
+  });
+
+  test('oversized groups and negative badges cannot alter totals', () {
+    final people = List.generate(NostrChats.maxPeople + 1, (i) => 'p$i');
+    expect(restore({'people': people}).chats.keys, ['bob']);
+    final restored = restore({
+      'people': ['carol'],
+      'unread': -1,
+      'kept': true,
+      'messages': [
+        {...message.toJson(), 'author': 'carol'},
+      ],
+    });
+    expect(restored.totalUnread, 1);
+    expect(restored.chats['carol']!.unread, 0);
+  });
+
   test('invalid optional fields do not interrupt other chats', () {
     final restored = restore({
       'people': ['carol'],
