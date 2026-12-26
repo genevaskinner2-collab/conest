@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: WebDAV grant checks at 15b8e8112b
+run-name: Notification dispatch at 6da9174fd7
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,21 +14,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 15b8e8112bb592c8cf00864955d429721bfdfc1d
+          ref: 6da9174fd759fc5732e7dcfe608fa1e85fc8d1e0
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 1d776a73243a7e706d2c740bb486c03d59bb47c4 HEAD
+        run: git diff --check 10da1f14d9b1fa6c19133b3008eb0b98483bd6ca HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
+      - uses: actions/checkout@v4
+        with:
+          ref: 770705ab2c9529d0d0b3f6ab0fa39ce4255fae49
+          path: windows-pr
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            lib/src/windows_notification_action.dart
+            test/windows_notification_action_test.dart
       - name: Prepare isolated source copy for the focused checks
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused"
+          (cd windows-pr && cp --parents lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused")
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,13 +48,52 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            crypto: 3.0.7
           dev_dependencies:
             flutter_test:
               sdk: flutter
             flutter_lints: 6.0.0
             lints: 6.1.0
           YAML
+          cat > test/adapter_test.dart <<'DART'
+          import 'package:conest/src/account/notification_routes.dart';
+          import 'package:conest/src/windows_notification_action.dart';
+          import 'package:flutter_test/flutter_test.dart';
+
+          class Registry implements WindowsNotificationRegistry {
+            Registry(this.routes);
+            final NotificationRoutes routes;
+            NotificationDispatch? pending;
+
+            @override
+            WindowsNotificationTarget? takeIfCurrent(
+              String id,
+              WindowsNotificationAction action,
+            ) {
+              pending = routes.takeIfCurrent(id, action.name);
+              return pending?.target;
+            }
+          }
+
+          void main() {
+            test('Windows read retains the original boundary and login', () {
+              final routes = NotificationRoutes();
+              final session = routes.attach('one');
+              final id = session.issue('chat', throughMessageId: 'm1', canMarkRead: true);
+              final registry = Registry(routes);
+              expect(resolveWindowsNotification({
+                'notificationId': id, 'action': 'reply', 'text': 'hello',
+              }, registry), isNull);
+              final intent = resolveWindowsNotification({
+                'notificationId': id, 'action': 'markRead',
+              }, registry)!;
+              expect(intent.target.throughMessageId, 'm1');
+              final read = registry.pending!;
+              final replacement = routes.attach('one');
+              expect(read.dispatchIfCurrent(replacement, (_, _) => fail('stale')), isFalse);
+              expect(read.dispatchIfCurrent(session, (_, _) => fail('closed')), isFalse);
+            });
+          }
+          DART
           flutter pub get
           cd "$GITHUB_WORKSPACE"
           mkdir -p .dart_tool
@@ -52,17 +101,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart || {
-            dart format lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart test/notification_routes_test.dart || {
+            dart format lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart
+            git diff -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart
+            git restore -- lib/src/account/notification_routes.dart test/notification_routes_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/webdav_reconcile.dart test/transfer/file_providers/webdav_reconcile_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart test/notification_routes_test.dart test/adapter_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/webdav_reconcile_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/notification_routes_test.dart test/windows_notification_action_test.dart test/adapter_test.dart
