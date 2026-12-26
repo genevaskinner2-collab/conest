@@ -56,6 +56,7 @@ import 'package:conest/src/ui/email_carrier_panel.dart';
 import 'package:conest/src/ui/group_call_screen.dart';
 import 'package:conest/src/ui/nostr_carrier_panel.dart';
 import 'package:conest/src/account/account_model.dart';
+import 'package:conest/src/chat_day_separator.dart';
 import 'package:conest/src/cold_mode.dart';
 import 'package:conest/src/ui/cold_mode_ui.dart';
 import 'package:conest/src/energy_policy.dart';

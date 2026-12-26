@@ -427,6 +427,242 @@ void _registerContactScaling() {
     await tester.pump(const Duration(milliseconds: 100));
   });
 
+  test(
+    'uninterrupted chronological chats need no separate call order',
+    () async {
+      final at = DateTime.utc(2026, 1, 1);
+      ChatMessage row(int i, int second) => ChatMessage(
+        id: 'm$i',
+        conversationId: 'group',
+        senderDeviceId: 'sender',
+        recipientDeviceId: 'group',
+        body: 'row $i',
+        outbound: false,
+        state: DeliveryState.delivered,
+        createdAt: at.add(Duration(seconds: second)),
+        groupHistoryLamport: i,
+        groupHistoryAuthorDeviceId: 'sender',
+        groupHistorySequence: i,
+        groupHistoryEventId: 'e$i',
+      );
+      final rows = [for (var i = 0; i < 512; i++) row(i, i)];
+      final calls = <GroupCallSummary>[];
+      final vault = _MemoryVaultStore();
+      final chats = <ConversationRecord>[];
+      vault._snapshot = vault._snapshot.copyWith(conversations: chats);
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => at.add(const Duration(hours: 1)),
+      );
+      addTearDown(controller.dispose);
+      final wasEnabled = ActivityCounters.enabled;
+      ActivityCounters.enabled = true;
+      addTearDown(() => ActivityCounters.enabled = wasEnabled);
+      int scans() =>
+          ActivityCounters.instance.snapshot().rebuilds['groupChatTimeOrder'] ??
+          0;
+      void install({bool mutable = false}) {
+        final chat = ConversationRecord(
+          id: 'group',
+          kind: ConversationKind.group,
+          peerDeviceId: 'group',
+          messages: rows,
+        );
+        chats
+          ..clear()
+          ..add(mutable ? chat : ConversationRecord.fromJson(chat.toJson()));
+        ChatListIndex(controller).summary('group', group: true);
+      }
+
+      List<GroupCallChatEntry>? order() => groupCallChatOrder(
+        ChatTimeline(controller, 'group', group: true),
+        calls,
+      );
+      final before = scans();
+      install();
+      expect(scans(), before);
+      for (var i = 0; i < 5; i++) {
+        expect(order(), isNull);
+      }
+      expect(scans() - before, 1);
+      void checkOrder() {
+        final expected = groupCallChatTimeline(rows, calls);
+        final actual = order()!;
+        expect(
+          actual.map((entry) => (entry.messageIndex, entry.summary, entry.at)),
+          orderedEquals(
+            expected.map(
+              (entry) => (entry.messageIndex, entry.summary, entry.at),
+            ),
+          ),
+        );
+      }
+
+      calls.add(
+        GroupCallSummary(
+          groupId: 'group',
+          callId: 'late',
+          startedBy: 'sender',
+          startedAt: at,
+          endedAt: at.add(const Duration(seconds: 90)),
+          participants: const ['sender'],
+        ),
+      );
+      checkOrder();
+      calls.clear();
+      rows.last = row(511, 510);
+      install();
+      checkOrder();
+      rows.last = row(511, -1);
+      install();
+      checkOrder();
+      expect(order()!.first.messageIndex, 511);
+      expect(scans() - before, 3);
+      install(mutable: true);
+      checkOrder();
+      rows.last = row(511, 511);
+      expect(order(), isNull);
+    },
+  );
+
+  testWidgets('Courier preserves group rows when a call summary arrives', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final theme = _ListTheme(ConestShell.courier);
+    final updates = _createUpdateService();
+    addTearDown(theme.dispose);
+    addTearDown(updates.dispose);
+    final now = DateTime(2026, 1, 4, 12).toUtc();
+    final calls = <GroupCallSummary>[];
+    final relay = _FakeRelayClient();
+    late _MemoryVaultStore vault;
+    late MessengerController controller;
+    await tester.runAsync(() async {
+      vault = _WidgetHistoryVault();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      await owner.flushPendingChanges();
+      owner.dispose();
+      final self = vault._snapshot.identity!.deviceId;
+      ChatMessage row(String id, DateTime at) => ChatMessage(
+        id: id,
+        conversationId: 'group',
+        senderDeviceId: 'peer',
+        recipientDeviceId: 'group',
+        body: id,
+        outbound: false,
+        state: DeliveryState.delivered,
+        createdAt: at,
+      );
+      final first = now.subtract(const Duration(days: 2));
+      final chat = ConversationRecord(
+        id: 'group',
+        peerDeviceId: 'group',
+        kind: ConversationKind.group,
+        lastReadAt: first,
+        messages: [
+          row('earlier', first),
+          row('middle', now.subtract(const Duration(minutes: 5))),
+          row('latest', now),
+        ],
+      );
+      vault._snapshot = vault._snapshot.copyWith(
+        groupCallSummaries: calls,
+        groups: [
+          GroupRecord(
+            groupId: 'group',
+            title: 'Team',
+            ownerDeviceId: self,
+            adminDeviceIds: const [],
+            memberDeviceIds: [self, 'peer'],
+            removedDeviceIds: const [],
+            membershipVersion: 1,
+            createdAt: first,
+            updatedAt: first,
+          ),
+        ],
+        conversations: [ConversationRecord.fromJson(chat.toJson())],
+      );
+      controller = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        createIdentity: false,
+        nowProvider: () => now,
+      );
+      await controller.pollNow();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: app.HomeScreen(
+          controller: controller,
+          updateService: updates,
+          buildInfo: _createBuildInfo(),
+          themeController: theme,
+          palette: app.ConestPalette(),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('courier-chat-group')));
+    await tester.pump();
+    Finder bubble(String id) => find.byKey(ValueKey('reply-swipe-$id'));
+    double y(Finder finder) => tester.getCenter(finder).dy;
+    void check() {
+      expect(find.byType(ChatDaySeparator), findsNWidgets(2));
+      final divider = find.text('2 new messages');
+      expect(y(bubble('earlier')), lessThan(y(divider)));
+      expect(y(divider), lessThan(y(bubble('middle'))));
+      expect(y(bubble('middle')), lessThan(y(bubble('latest'))));
+      expect(
+        ChatListIndex(
+          controller,
+        ).summary('group', group: true, query: 'earlier').match?.id,
+        'earlier',
+      );
+    }
+
+    check();
+    final tile = find.byType(GroupCallSummaryTile);
+    expect(tile, findsNothing);
+    calls.add(
+      GroupCallSummary(
+        groupId: 'group',
+        callId: 'call',
+        startedBy: 'peer',
+        startedAt: now.subtract(const Duration(minutes: 3)),
+        endedAt: now.subtract(const Duration(minutes: 2)),
+        participants: const ['peer'],
+      ),
+    );
+    controller.conversationRevision.value++;
+    await tester.pump();
+    check();
+    expect(y(bubble('middle')), lessThan(y(tile)));
+    expect(y(tile), lessThan(y(bubble('latest'))));
+    await tester.drag(bubble('middle'), const Offset(-100, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('composer-reply-source')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Could not locate'), findsNothing);
+    expect(find.textContaining('Replying to'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      controller.dispose();
+      await vault.closeGroupHistory();
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+  });
+
   testWidgets('Courier draft updates stay with the active profile', (
     tester,
   ) async {

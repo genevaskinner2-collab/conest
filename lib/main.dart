@@ -10890,10 +10890,11 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     ActivityCounters.instance.noteRebuild('chatView');
     final timeline = ChatTimeline(controller, group.groupId, group: true);
     final messages = timeline.messages;
-    final callTimeline = groupCallChatTimeline(
-      messages,
+    final callTimeline = groupCallChatOrder(
+      timeline,
       controller.groupCallSummariesFor(group.groupId),
     );
+    final rowCount = callTimeline?.length ?? messages.length;
     _rows.prune();
     _scheduleInitialPosition(timeline);
     _scheduleReadSweep();
@@ -11137,10 +11138,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                           ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
                           : const EdgeInsets.all(18),
                       itemCount:
-                          callTimeline.length +
+                          rowCount +
                           (_historyExhausted || (widget.telegramLayout && !_loadingHistory) ? 0 : 1),
                       itemBuilder: (context, index) {
-                        if (index == callTimeline.length) {
+                        if (index == rowCount) {
                           return Center(
                             child: TextButton.icon(
                               onPressed: _loadingHistory
@@ -11155,15 +11156,15 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                             ),
                           );
                         }
-                        final entry =
-                            callTimeline[callTimeline.length - 1 - index];
-                        if (entry.summary != null) {
+                        final position = rowCount - 1 - index;
+                        final entry = callTimeline?[position];
+                        if (entry?.summary case final summary?) {
                           return GroupCallSummaryTile(
-                            summary: entry.summary!,
+                            summary: summary,
                             labelFor: controller.groupMemberLabel,
                           );
                         }
-                        final chronoIndex = entry.messageIndex!;
+                        final chronoIndex = entry?.messageIndex ?? position;
                         final message = messages[chronoIndex];
                         if (_isAlbumContinuation(messages, chronoIndex)) {
                           return const SizedBox.shrink();
