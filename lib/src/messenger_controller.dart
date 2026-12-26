@@ -45908,7 +45908,8 @@ class MessengerController extends ChangeNotifier {
         verifiedContacts = null;
       }
       if (event['type'] == 'seen') {
-        _dropQueuedReceived(sender.deviceId, event['ids']);
+        // A superseded link cannot cancel copies in the restored queue.
+        if (currentLink()) _dropQueuedReceived(sender.deviceId, event['ids']);
         continue;
       }
       if (event['type'] == 'settings') {
