@@ -141,8 +141,8 @@ class NostrChats {
   /// Names the user gave to public keys.
   final Map<String, String> names;
 
-  /// Chats deleted, by key, with when: their older messages, read again
-  /// from the relays, do not bring them back.
+  /// Replay cutoffs in deletion order, least recently deleted first.
+  /// Preserve entry order on both sides of the local JSON round trip.
   final Map<String, DateTime> deleted;
 
   /// Relays people's profiles named (at most three each), for people
@@ -250,14 +250,10 @@ class NostrChats {
     // copies through the earlier deletion filter.
     final previous = deleted[key];
     final cutoff = previous != null && previous.isAfter(now) ? previous : now;
-    final next = {...deleted};
-    // Make room first so a rolled-back clock or a tie cannot evict this key.
-    if (previous == null && next.length >= maxDeleted) {
-      final oldest = next.entries.reduce(
-        (a, b) => a.value.isBefore(b.value) ? a : b,
-      );
-      next.remove(oldest.key);
-    }
+    // Refresh position even when the clock rolled back. Timestamps only
+    // govern replay, so they cannot evict a more recent deletion.
+    final next = {...deleted}..remove(key);
+    if (next.length >= maxDeleted) next.remove(next.keys.first);
     next[key] = cutoff;
     return NostrChats(
       chats: {...chats}..remove(key),
