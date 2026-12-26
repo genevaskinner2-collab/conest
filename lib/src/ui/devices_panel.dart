@@ -12,6 +12,10 @@ import 'linked_history_controls.dart';
 import 'own_sync_status.dart';
 import 'route_visibility.dart';
 
+// An open dropdown returns the original item to the latest button callback.
+// Keep the panel that offered these days responsible for applying them.
+typedef _TouchChoice = ({int days, void Function(int) apply});
+
 /// Settings → Devices: this account's devices, linking a new one, and
 /// revoking a lost one.
 class DevicesPanel extends StatelessWidget {
@@ -79,15 +83,18 @@ class DevicesPanel extends StatelessWidget {
     }
   }
 
+  bool _active(BuildContext context) =>
+      context.mounted &&
+      identical((context.widget as DevicesPanel).controller, controller) &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      allContainingRoutesCurrent(context);
+
   Future<void> _setSyncSpeed(
     BuildContext context,
     SyncSpeed speed,
     SyncSpeedSelection selection,
   ) async {
-    bool active() => context.mounted &&
-        identical((context.widget as DevicesPanel).controller, controller) &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
-        allContainingRoutesCurrent(context);
+    bool active() => _active(context);
     if (!active() || !selection.sameChoice) return;
     var confirmed = false;
     if (speed == SyncSpeed.fast) {
@@ -127,6 +134,15 @@ class DevicesPanel extends StatelessWidget {
     final me = controller.identity;
     final devices = controller.accountDevices?.devices ?? const [];
     final selection = devices.length > 1 ? controller.syncSpeedSelection : null;
+    final timeout = me?.ownDeviceTouchDays;
+    void setTouchDays(int days) {
+      if (_active(context) &&
+          selection?.sameChoice == true &&
+          controller.identity?.ownDeviceTouchDays == timeout) {
+        unawaited(controller.setOwnDeviceTouchDays(days));
+      }
+    }
+
     final unconfirmed = <String, DateTime>{
       for (final device in controller.unconfirmedOwnDevices)
         device.deviceId: device.inTouchAt ?? device.trustedAt,
@@ -203,24 +219,20 @@ class DevicesPanel extends StatelessWidget {
                   style: muted,
                 ),
               ),
-              DropdownButton<int>(
+              DropdownButton<_TouchChoice>(
                 key: const ValueKey('device-touch-days'),
-                value: me?.ownDeviceTouchDays,
+                value: timeout == null
+                    ? null
+                    : (days: timeout, apply: setTouchDays),
                 items: [
-                  for (final days in {
-                    3,
-                    7,
-                    14,
-                    30,
-                    me?.ownDeviceTouchDays ?? 7,
-                  })
+                  for (final days in {3, 7, 14, 30, timeout ?? 7})
                     DropdownMenuItem(
-                      value: days,
+                      value: (days: days, apply: setTouchDays),
                       child: Text(l10nOf(context).uiValueDaysEE919A((days))),
                     ),
                 ],
-                onChanged: (days) {
-                  if (days != null) controller.setOwnDeviceTouchDays(days);
+                onChanged: (choice) {
+                  if (choice != null) choice.apply(choice.days);
                 },
               ),
             ],
@@ -258,13 +270,25 @@ class DevicesPanel extends StatelessWidget {
           ),
           if (canaryFeatures)
             OwnSyncStatusButton(controller),
-          SwitchListTile(
-            key: const ValueKey('share-settings'),
-            contentPadding: EdgeInsets.zero,
-            title: Text(l10nOf(context).devicesShareSettings),
-            subtitle: Text(l10nOf(context).devicesShareSettingsHint),
-            value: me?.connectivity.shareSettings ?? false,
-            onChanged: (on) => controller.setShareSettings(on),
+          // A press that began before a profile or device-list change
+          // must not finish on the switch's replacement callback.
+          KeyedSubtree(
+            key: ValueKey((
+              controller.nostrSettingsOwner,
+              ObjectKey(me?.accountDeviceList),
+            )),
+            child: SwitchListTile(
+              key: const ValueKey('share-settings'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(l10nOf(context).devicesShareSettings),
+              subtitle: Text(l10nOf(context).devicesShareSettingsHint),
+              value: me?.connectivity.shareSettings ?? false,
+              onChanged: (on) {
+                if (_active(context) && selection!.sameChoice) {
+                  unawaited(controller.setShareSettings(on));
+                }
+              },
+            ),
           ),
           if (canaryFeatures) LinkedHistoryControls(controller),
         ],

@@ -8434,6 +8434,107 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      for (final change in [
+        'ordinary',
+        'redraw',
+        'panel',
+        'reload',
+        'inactive',
+        'new timeout',
+        'withdrawal',
+      ]) {
+        testWidgets('Devices sync choices respect $change', (tester) async {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          addTearDown(
+            () => tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            ),
+          );
+          final (alice, _, phone, _, _, advance) = (await tester.runAsync(
+            () => linkedPair(aliceVault: _MemoryVaultStore()),
+          ))!;
+          // Keep the panel layout identical when changing controllers.
+          advance(const Duration(hours: 25));
+          Future<void> panel(MessengerController c) => tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(child: DevicesPanel(controller: c)),
+              ),
+            ),
+          );
+          await panel(alice);
+          final share = tester
+              .widget<SwitchListTile>(
+                find.byKey(const ValueKey('share-settings')),
+              )
+              .onChanged!;
+          await tester.tap(find.byKey(const ValueKey('device-touch-days')));
+          await tester.pumpAndSettle();
+          expect(find.text('30 days'), findsOneWidget);
+          if (change == 'panel') await panel(phone);
+          if (change == 'reload') await tester.runAsync(alice.initialize);
+          if (change == 'inactive') {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+          }
+          if (change == 'new timeout') {
+            await tester.runAsync(() => alice.setOwnDeviceTouchDays(3));
+          }
+          if (change == 'withdrawal') {
+            await tester.runAsync(() async {
+              await alice.setShareSettings(true);
+              await alice.setShareSettings(false);
+            });
+          }
+          if (change != 'panel' && change != 'ordinary') await panel(alice);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('30 days'));
+          await tester.pumpAndSettle();
+          final accept = change == 'ordinary' || change == 'redraw';
+          expect(
+            alice.identity!.ownDeviceTouchDays,
+            accept
+                ? 30
+                : change == 'new timeout'
+                ? 3
+                : 7,
+          );
+          expect(phone.identity!.ownDeviceTouchDays, 7);
+          // A switch callback retained from the same render may also run
+          // before the next frame replaces it.
+          if (change != 'new timeout') {
+            await tester.runAsync(() async {
+              share(true);
+              await alice.flushPendingChanges();
+            });
+            expect(alice.identity!.connectivity.shareSettings, accept);
+            expect(phone.identity!.connectivity.shareSettings, isFalse);
+          }
+          if (change == 'panel' || change == 'reload' || change == 'redraw') {
+            await panel(alice);
+            // After a harmless redraw this press should still turn sharing
+            // off. A panel switch or reload must not finish an old press.
+            expect(
+              alice.identity!.connectivity.shareSettings,
+              change == 'redraw',
+            );
+            final pointer = await tester.startGesture(
+              tester.getCenter(find.byKey(const ValueKey('share-settings'))),
+            );
+            if (change == 'reload') await tester.runAsync(alice.initialize);
+            await panel(change == 'panel' ? phone : alice);
+            await pointer.up();
+            await tester.pump();
+            expect(alice.identity!.connectivity.shareSettings, isFalse);
+            expect(phone.identity!.connectivity.shareSettings, isFalse);
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+        });
+      }
+
       testWidgets(
         'a selected Fast asks again and retains its grant on cancel',
         (tester) async {
