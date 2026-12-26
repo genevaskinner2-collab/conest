@@ -212,9 +212,11 @@ void main() {
     var refused = 0;
     for (var i = 0; i < 32; i++) {
       final extra = client.correct(_peer, 'm', 'extra $i');
-      unawaited(extra.onError<StateError>((error, stack) {
-        refused++;
-      }));
+      unawaited(
+        extra.onError<StateError>((error, stack) {
+          refused++;
+        }),
+      );
     }
     await Future<void>.delayed(Duration.zero);
     expect(refused, 32);
@@ -228,6 +230,26 @@ void main() {
     await next;
     expect(session.sent, hasLength(2));
     expect(current().text, 'second');
+  });
+
+  test('a changed revision stays busy until stale work drains', () async {
+    final first = client.correct(_peer, 'm', 'first');
+    await session.started.future;
+    chats = chats.updateMessage(
+      _peer,
+      (m) => m.id == 'm',
+      (m) => m.copyWith(text: 'external'),
+    );
+    await expectLater(client.correct(_peer, 'm', 'busy'), throwsStateError);
+    expect(session.ids, 1);
+    session.pending.complete();
+    await first;
+    expect(current().text, 'external');
+
+    session.second.complete();
+    await client.correct(_peer, 'm', 'retry');
+    expect(current().text, 'retry');
+    expect(session.sent, hasLength(2));
   });
 
   test('two edits apply in order to the same message', () async {
