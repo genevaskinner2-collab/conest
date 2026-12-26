@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:conest/src/nostr_chats.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -136,6 +138,45 @@ void main() {
     expect(fresh.chats['bob']!.messages.single.id, 'new');
     expect(fresh.chats['bob']!.kept, isFalse);
     expect(fresh.totalUnread, 0);
+  });
+
+  NostrChats restart(NostrChats chats) =>
+      NostrChats.fromJson(jsonDecode(jsonEncode(chats.toJson())));
+
+  test('two deletions survive restarts while the clock is behind', () {
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++)
+          'peer$i': start.add(Duration(minutes: i + 1)),
+      },
+    );
+    final first = restart(full.withoutChat('bob', start));
+    final both = restart(first.withoutChat('carol', start));
+    expect(both.deleted, hasLength(NostrChats.maxDeleted));
+    for (final peer in ['bob', 'carol']) {
+      expect(both.add([peer], message('old', minute: -1)), same(both));
+      expect(both.add([peer], message('edge')), same(both));
+      final fresh = both.add([peer], message('new', minute: 1));
+      expect(fresh.chats[peer]!.messages.single.id, 'new');
+      expect(fresh.chats[peer]!.kept, isFalse);
+      expect(fresh.totalUnread, 0);
+    }
+    expect(both.deleted.keys.first, 'peer2');
+  });
+
+  test('repeat deletion refreshes order but keeps the later cutoff', () {
+    final later = start.add(const Duration(minutes: 5));
+    final full = NostrChats(
+      deleted: {
+        for (var i = 0; i < NostrChats.maxDeleted; i++) 'peer$i': later,
+      },
+    );
+    final refreshed = restart(full.withoutChat('peer0', start));
+    expect(refreshed.deleted, hasLength(NostrChats.maxDeleted));
+    final next = restart(refreshed.withoutChat('bob', start));
+    expect(next.deleted['peer0'], later);
+    expect(next.deleted.containsKey('peer1'), isFalse);
+    expect(next.add(['peer0'], message('old', minute: 4)), same(next));
   });
 
   test('restore keeps unrelated chats and skips invalid entries', () {
