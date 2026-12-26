@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Correction backlog at 8ae999aa8c
+run-name: Correction backlog at 6c18ea5fd4
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8ae999aa8c2d624b953099c49839441fbed9a259
+          ref: 6c18ea5fd4dc1ebd7f68ee51e0e0f143e239f236
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
