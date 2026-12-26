@@ -53,7 +53,8 @@ BoundWindowsNotification<T>? resolveBoundWindowsNotification<T extends Object>(
   Object? payload,
   T? Function(String id, String action) takeIfCurrent,
   WindowsNotificationTarget? Function(T handle) targetOf,
-) => _resolve(payload, (id, action) => takeIfCurrent(id, action.name), targetOf);
+) =>
+    _resolve(payload, (id, action) => takeIfCurrent(id, action.name), targetOf);
 
 BoundWindowsNotification<T>? _resolve<T extends Object>(
   Object? payload,
@@ -113,8 +114,5 @@ BoundWindowsNotification<T>? _resolve<T extends Object>(
       (boundary?.trim().isEmpty ?? true)) {
     return null;
   }
-  return (
-    handle: handle,
-    intent: (target: target, action: action, text: text),
-  );
+  return (handle: handle, intent: (target: target, action: action, text: text));
 }
