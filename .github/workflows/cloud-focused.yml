@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Nostr restore at fae1d45eb4
+run-name: Nostr restore at 94a2a3a250
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fae1d45eb4053c5015553b4459afabec06f3a84f
+          ref: 94a2a3a25054275cba4c18747fc93985e9a1dcd9
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
