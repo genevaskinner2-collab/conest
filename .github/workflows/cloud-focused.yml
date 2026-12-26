@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Windows notification adapter at a097d7e31e
+run-name: Email cleanup at b8de47040f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,31 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a097d7e31eb25c51235ea91a4521a50c2c1e55c5
+          ref: b8de47040fe9fc9952010276ef42795126de5613
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 770705ab2c9529d0d0b3f6ab0fa39ce4255fae49 HEAD
+        run: git diff --check 8c8aa7d1c64a9d4085f3431a89cf81561aeb9703 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
-      - uses: actions/checkout@v4
-        with:
-          ref: 6da9174fd759fc5732e7dcfe608fa1e85fc8d1e0
-          path: routes-pr
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            lib/src/account/notification_routes.dart
-            test/notification_routes_test.dart
       - name: Prepare isolated source copy for the focused checks
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
-          (cd routes-pr && cp --parents lib/src/account/notification_routes.dart test/notification_routes_test.dart "$RUNNER_TEMP/focused")
+          cp --parents analysis_options.yaml lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -54,37 +44,6 @@ jobs:
             flutter_lints: 6.0.0
             lints: 6.1.0
           YAML
-          cat > test/adapter_test.dart <<'DART'
-          import 'package:conest/src/account/notification_routes.dart';
-          import 'package:conest/src/windows_notification_action.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          void main() {
-            test('Windows read retains the original boundary and login', () {
-              final routes = NotificationRoutes();
-              final session = routes.attach('one');
-              final id = session.issue('chat', throughMessageId: 'm1', canMarkRead: true);
-              BoundWindowsNotification<NotificationDispatch>? resolve(Object payload) =>
-                  resolveBoundWindowsNotification(
-                    payload, routes.takeIfCurrent, (handle) => handle.target,
-                  );
-              expect(resolve({
-                'notificationId': id, 'action': 'reply', 'text': 'hello',
-              }), isNull);
-              final read = resolve({'notificationId': id, 'action': 'markRead'})!;
-              expect(read.intent.target.throughMessageId, 'm1');
-              final next = session.issue('chat', throughMessageId: 'm2', canMarkRead: true);
-              final later = resolve({'notificationId': next, 'action': 'markRead'})!;
-              expect(read.handle.dispatchIfCurrent(session, (target, action) {
-                expect(target.throughMessageId, 'm1');
-                expect(action, 'markRead');
-              }), isTrue);
-              final replacement = routes.attach('one');
-              expect(later.handle.dispatchIfCurrent(replacement, (_, _) => fail('stale')), isFalse);
-              expect(later.handle.dispatchIfCurrent(session, (_, _) => fail('closed')), isFalse);
-            });
-          }
-          DART
           flutter pub get
           cd "$GITHUB_WORKSPACE"
           mkdir -p .dart_tool
@@ -92,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
-            dart format lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart || {
+            dart format lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+            git diff -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+            git restore -- lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/windows_notification_action.dart test/windows_notification_action_test.dart test/adapter_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/email_cleanup.dart test/transfer/file_providers/email_cleanup_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart test/notification_routes_test.dart test/adapter_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/email_cleanup_test.dart
