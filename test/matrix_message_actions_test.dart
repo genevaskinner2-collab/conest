@@ -125,6 +125,21 @@ void main() {
     expect(actions(missing), isNot(contains(MessageAction.downloadFile)));
   });
 
+  test('a stale menu leaves a reset timeline unloaded', () {
+    final old = timeline['first']!;
+    expect(client.loadedTimeline('!r:x'), same(timeline));
+    client.resetTimelines();
+    expect(client.loadedTimeline('!r:x'), isNull);
+    expect(actions(old, forward: true), isEmpty);
+    expect(client.loadedTimeline('!r:x'), isNull);
+    expect(client.room('!r:x')!.unread, 3);
+
+    timeline = client.timeline('!r:x');
+    final replacement = add('first');
+    expect(actions(old), isEmpty);
+    expect(actions(replacement), contains(MessageAction.edit));
+  });
+
   test('membership rows are informational only', () {
     timeline.appendAll([
       {

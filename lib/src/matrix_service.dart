@@ -131,6 +131,9 @@ class MatrixClientService extends ChangeNotifier {
 
   MatrixRoom? room(String roomId) => _rooms[roomId];
 
+  /// Read an already loaded timeline without creating one as a side effect.
+  MatrixTimeline? loadedTimeline(String roomId) => _timelines[roomId];
+
   MatrixTimeline timeline(String roomId) =>
       _timelines.putIfAbsent(roomId, MatrixTimeline.new);
 
