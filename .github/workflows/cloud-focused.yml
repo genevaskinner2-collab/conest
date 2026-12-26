@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Reaction refusal at 8417c1cb59
+run-name: Reaction refusal at 864097acb1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8417c1cb598ff1765955b361d432c25912423706
+          ref: 864097acb16cc238208f62e943171a4e5013a22c
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
