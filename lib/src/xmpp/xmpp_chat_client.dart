@@ -148,6 +148,7 @@ class XmppChatClient {
   XmppChats get chats => _chats();
 
   bool _started = false;
+  int _clientGeneration = 0;
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -172,6 +173,7 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _clientGeneration++;
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -1146,6 +1148,13 @@ class XmppChatClient {
     if (trimmed.isEmpty || trimmed.length > XmppChats.maxTextChars) {
       throw ArgumentError('Not a valid correction.');
     }
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    final revision = original.revision;
     final correction = _message(chat, session.newId())
       ..add(XmppElement('body', text: trimmed))
       ..add(
@@ -1161,22 +1170,29 @@ class XmppChatClient {
       correction,
       mustEncrypt: original.security != XmppSecurity.plain,
     );
-    // A retraction can arrive during preparation or while send is pending.
-    // Match the original message even if a reopened chat reused its id.
     bool stillEditable(XmppChatMessage m) =>
         m.id == id &&
         m.outgoing &&
         !m.retracted &&
-        m.from == original.from &&
-        m.at == original.at &&
-        m.security == original.security;
-    final current = _chat(jid);
-    if (current.room != chat.room ||
-        current.encryption != chat.encryption ||
-        !current.messages.any(stillEditable)) {
+        identical(m.revision, revision);
+    bool currentChat() {
+      final current = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          current != null &&
+          identical(current.incarnation, chatIdentity) &&
+          current.room == room &&
+          current.nick == nick &&
+          current.request == request &&
+          current.encryption == encryption &&
+          current.messages.any(stillEditable);
+    }
+
+    if (!currentChat()) {
       throw StateError('Only your own messages can be corrected.');
     }
     await session.send(correction);
+    if (!currentChat()) return;
     _update(
       (chats) => chats.updateMessage(
         jid,
