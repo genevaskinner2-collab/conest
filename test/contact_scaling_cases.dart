@@ -25,6 +25,40 @@ class _ComparisonCountingMessage extends ChatMessage {
   int get hashCode => identityHashCode(this);
 }
 
+class _CountPreviewReads extends ChatMessage {
+  _CountPreviewReads(
+    String id,
+    String chat,
+    String sender,
+    String recipient,
+    DateTime at,
+  ) : super(
+        id: id,
+        conversationId: chat,
+        senderDeviceId: sender,
+        recipientDeviceId: recipient,
+        body: 'Preview\n$id',
+        outbound: false,
+        state: DeliveryState.delivered,
+        createdAt: at,
+      );
+
+  int previews = 0;
+  int bodyReads = 0;
+
+  @override
+  String get bodyPreview {
+    previews++;
+    return super.bodyPreview;
+  }
+
+  @override
+  String get body {
+    bodyReads++;
+    return super.body;
+  }
+}
+
 class _ReadCountList<T> extends ListBase<T> {
   _ReadCountList(this.items);
   final List<T> items;
@@ -171,6 +205,226 @@ void _registerContactScaling() {
     expect(controller.unreadCountFor('peer'), 1);
     final comparisons = rows.fold<int>(0, (n, row) => n + row.comparisons);
     expect(comparisons, lessThanOrEqualTo(rows.length * 2));
+  });
+
+  testWidgets('Courier formats only mounted chat previews after a refresh', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final theme = _ListTheme(ConestShell.courier);
+    final updates = _createUpdateService();
+    addTearDown(theme.dispose);
+    addTearDown(updates.dispose);
+    final now = DateTime.utc(2026, 1, 1);
+    final relay = _FakeRelayClient();
+    late _MemoryVaultStore vault;
+    await tester.runAsync(() async {
+      vault = _MemoryVaultStore();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      await owner.flushPendingChanges();
+      owner.dispose();
+    });
+    final self = vault._snapshot.identity!.deviceId;
+    final contacts = List.generate(
+      64,
+      (i) => ContactRecord(
+        accountId: 'a$i',
+        deviceId: 'd$i',
+        alias: 'Peer $i',
+        displayName: 'Peer $i',
+        bio: '',
+        relayCapable: false,
+        publicKeyBase64: _bobInvite().publicKeyBase64,
+        routeHints: const [],
+        safetyNumber: '',
+        trustedAt: now,
+      ),
+    );
+    final groups = List.generate(
+      16,
+      (i) => GroupRecord(
+        groupId: 'g$i',
+        title: 'Team $i',
+        ownerDeviceId: self,
+        adminDeviceIds: const [],
+        memberDeviceIds: const ['d0'],
+        removedDeviceIds: const [],
+        membershipVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    final histories = <String, List<_CountPreviewReads>>{};
+    ConversationRecord chat(String id, int age, {bool group = false}) {
+      final rows = histories[id] = [
+        for (var j = 0; j < 32; j++)
+          _CountPreviewReads(
+            '$id-$j',
+            id,
+            group ? 'd0' : id,
+            group ? id : self,
+            now.subtract(Duration(seconds: age + (31 - j) * 100)),
+          ),
+      ];
+      return ConversationRecord(
+        id: id,
+        peerDeviceId: id,
+        kind: group ? ConversationKind.group : ConversationKind.direct,
+        messages: rows,
+      );
+    }
+
+    final presence = [
+      for (final peer in contacts)
+        ContactReachabilityRecord(
+          deviceId: peer.deviceId,
+          lastAnySignalAt: now,
+          lastHeartbeatAttemptAt: now,
+        ),
+    ];
+    vault._snapshot = vault._snapshot.copyWith(
+      contacts: contacts,
+      groups: groups,
+      reachabilityRecords: presence,
+      conversations: [
+        for (var i = 0; i < contacts.length; i++) chat('d$i', 2 * i),
+        for (var i = 0; i < groups.length; i++)
+          chat('g$i', 2 * i + 1, group: true),
+      ],
+    );
+    late MessengerController controller;
+    await tester.runAsync(() async {
+      controller = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        createIdentity: false,
+        nowProvider: () => now,
+      );
+      await controller.pollNow();
+    });
+    final rows = histories.values.expand((messages) => messages);
+    void reset() {
+      for (final row in rows) {
+        row.previews = row.bodyReads = 0;
+      }
+    }
+
+    void check(String phase) {
+      final previews = rows.fold<int>(0, (n, row) => n + row.previews);
+      final bodies = rows.fold<int>(0, (n, row) => n + row.bodyReads);
+      debugPrint(
+        'Courier $phase rows=${rows.length} bodies=$bodies previews=$previews',
+      );
+      expect(previews, inInclusiveRange(2, 24));
+      expect(bodies, lessThanOrEqualTo(rows.length + previews));
+      expect(histories['d40']!.last.previews, 0);
+      expect(histories['g15']!.last.previews, 0);
+    }
+
+    reset();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: app.HomeScreen(
+          controller: controller,
+          updateService: updates,
+          buildInfo: _createBuildInfo(),
+          themeController: theme,
+          palette: app.ConestPalette(),
+        ),
+      ),
+    );
+    expect(find.text('Preview d0-31'), findsOneWidget);
+    expect(find.text('Preview g0-31'), findsOneWidget);
+    check('launch');
+    await tester.pumpAndSettle();
+    reset();
+    // A later arrival can still be older than every mounted conversation.
+    histories['d40']!.add(
+      _CountPreviewReads(
+        'updated',
+        'd40',
+        'd40',
+        self,
+        now.subtract(const Duration(seconds: 79)),
+      ),
+    );
+    expect(
+      controller.reachabilityStateFor('d40'),
+      ContactReachabilityState.seenRecently,
+    );
+    presence[40] = ContactReachabilityRecord(
+      deviceId: 'd40',
+      lastTwoWaySuccessAt: now,
+    );
+    expect(
+      controller.reachabilityStateFor('d40'),
+      ContactReachabilityState.online,
+    );
+    controller.conversationRevision.value++;
+    await tester.pump();
+    check('refresh');
+    unawaited(
+      controller.setConversationDraft(
+        ConversationKind.direct,
+        'd40',
+        'Hidden draft',
+      ),
+    );
+    await tester.pump();
+    final list = find.byKey(const ValueKey('courier-chat-list'));
+    final labels = l10nOf(tester.element(list));
+    final peer = find.byKey(const ValueKey('courier-chat-d40'));
+    await tester.scrollUntilVisible(
+      peer,
+      500,
+      scrollable: find
+          .descendant(of: list, matching: find.byType(Scrollable))
+          .first,
+    );
+    expect(
+      find.descendant(
+        of: peer,
+        matching: find.text(labels.chatDraftPreview('Hidden draft')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: peer, matching: find.text(labels.reachabilityOnline)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: peer,
+        matching: find.byKey(const Key('unread-badge-33')),
+      ),
+      findsOneWidget,
+    );
+    expect(histories['d40']!.last.previews, 0);
+    unawaited(
+      controller.setConversationDraft(ConversationKind.direct, 'd40', ''),
+    );
+    await tester.pump();
+    expect(find.text('Preview updated'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('courier-search')),
+      'g15-17',
+    );
+    await tester.pump();
+    expect(find.text('Preview g15-17'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      controller.dispose();
+      await vault.closeGroupHistory();
+    });
+    await tester.pump(const Duration(milliseconds: 100));
   });
 
   testWidgets('Courier draft updates stay with the active profile', (

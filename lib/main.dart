@@ -5280,9 +5280,8 @@ class _CourierHomeState extends State<_CourierHome> {
           ({
             String seed,
             String title,
-            String preview,
+            ChatMessage? preview,
             DateTime? at,
-            DeliveryState? pending,
             int unread,
             bool selected,
             bool isGroup,
@@ -5291,8 +5290,7 @@ class _CourierHomeState extends State<_CourierHome> {
             bool archived,
             bool muted,
             String draft,
-            int memberCount,
-            ContactReachabilityState? reachability,
+            GroupRecord? group,
             VoidCallback onTap,
           })
         >[];
@@ -5322,6 +5320,7 @@ class _CourierHomeState extends State<_CourierHome> {
     }
     final showConest = _source == 'all' || _source == 'conest';
     late final chats = ChatListIndex(widget.controller);
+    ContactReachabilityState Function(String)? presence;
     for (final contact
         in showConest ? widget.controller.contacts : const <ContactRecord>[]) {
       if (_activeFolderId != 'all' && !folderIds.contains(contact.deviceId)) {
@@ -5335,6 +5334,7 @@ class _CourierHomeState extends State<_CourierHome> {
           match == null) {
         continue;
       }
+      presence ??= chats.reachability;
       entries.add((
         seed: contact.deviceId,
         pinned: prefs.pinned,
@@ -5342,15 +5342,13 @@ class _CourierHomeState extends State<_CourierHome> {
         muted: prefs.muted,
         draft: prefs.draft,
         title: contact.alias,
-        preview: match?.bodyPreview ?? last?.bodyPreview ?? l10nOf(context).uiNoMessagesYetC04921,
+        preview: match ?? last,
         at: last?.createdAt,
-        pending: pendingState(last),
         unread: prefs.unread,
         selected: widget.selectedContactId == contact.deviceId,
         isGroup: false,
         network: null,
-        memberCount: 0,
-        reachability: chats.reachability(contact.deviceId),
+        group: null,
         onTap: () => widget.onContactSelected(contact),
       ));
     }
@@ -5376,18 +5374,13 @@ class _CourierHomeState extends State<_CourierHome> {
         muted: prefs.muted,
         draft: prefs.draft,
         title: group.title,
-        preview:
-            match?.bodyPreview ??
-            last?.bodyPreview ??
-            l10nOf(context).uiValueMembersCEF563(group.activeMemberDeviceIds.length),
+        preview: match ?? last,
         at: last?.createdAt,
-        pending: pendingState(last),
         unread: prefs.unread,
         selected: widget.selectedGroupId == group.groupId,
         isGroup: true,
         network: null,
-        memberCount: group.activeMemberDeviceIds.length,
-        reachability: null,
+        group: group,
         onTap: () => widget.onGroupSelected(group),
       ));
     }
@@ -5404,16 +5397,13 @@ class _CourierHomeState extends State<_CourierHome> {
             muted: false,
             draft: '',
             title: chat.title,
-            // Filter external previews only when their row is built.
-            preview: '',
+            preview: null,
             at: chat.at,
-            pending: null,
             unread: chat.unread,
             selected: false,
             isGroup: chat.isGroup,
             network: (label: source.label, chat: chat),
-            memberCount: chat.memberCount,
-            reachability: null,
+            group: null,
             onTap: () => chat.open(context),
           ));
         }
@@ -5701,6 +5691,20 @@ class _CourierHomeState extends State<_CourierHome> {
                 itemBuilder: (context, index) {
                   if (index < headers.length) return headers[index];
                   final entry = entries[index - headers.length];
+                  // Only mounted rows need formatted previews, counts and presence.
+                  final members = entry.group?.activeMemberDeviceIds.length ??
+                      entry.network?.chat.memberCount ?? 0;
+                  final state = entry.isGroup || entry.network != null
+                      ? null
+                      : presence?.call(entry.seed);
+                  String preview() {
+                    if (entry.network != null) return '';
+                    return entry.preview?.bodyPreview ??
+                        (entry.isGroup
+                            ? l10n.uiValueMembersCEF563(members)
+                            : l10n.uiNoMessagesYetC04921);
+                  }
+
                   Widget row(String draft) => _CourierRow(
                     key: ValueKey('courier-chat-${entry.seed}'),
                     avatar: deltaListAvatar(widget.controller, entry.seed),
@@ -5708,8 +5712,8 @@ class _CourierHomeState extends State<_CourierHome> {
                     seed: entry.seed,
                     title: entry.title,
                     preview: draft.isNotEmpty
-                        ? l10nOf(context).chatDraftPreview(draft)
-                        : entry.preview,
+                        ? l10n.chatDraftPreview(draft)
+                        : preview(),
                     pinned: entry.pinned,
                     muted: entry.muted,
                     badge: entry.network?.label,
@@ -5736,13 +5740,12 @@ class _CourierHomeState extends State<_CourierHome> {
                       ),
                     ),
                     at: entry.at,
-                    pending: draft.isEmpty ? entry.pending : null,
+                    pending: draft.isEmpty ? pendingState(entry.preview) : null,
                     unread: entry.unread,
                     selected: entry.selected,
                     isGroup: entry.isGroup,
-                    memberCount: entry.memberCount,
-                    reachability: entry.reachability == ContactReachabilityState.unknown
-                        ? null : entry.reachability,
+                    memberCount: members,
+                    reachability: state == ContactReachabilityState.unknown ? null : state,
                     onTap: entry.onTap,
                   );
                   if (query.isNotEmpty || entry.network != null) return row('');

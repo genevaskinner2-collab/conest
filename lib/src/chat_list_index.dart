@@ -45,20 +45,28 @@ class ChatListIndex {
   final _groups = <String, ConversationRecord>{};
   final List<ContactReachabilityRecord> _records;
 
-  // Garrison has no presence chips. Keep the same snapshot but only pay for
-  // the lookup table in layouts that actually show presence.
-  late final _statuses = _indexStatuses();
+  // The lazy list keeps only the presence lookup, never this entire index.
+  // Garrison has no presence chips and skips building the table altogether.
+  late final reachability = _presenceLookup(
+    _records,
+    _controller._reachability,
+  );
 
-  Map<String, ContactReachabilityRecord> _indexStatuses() {
-    final statuses = <String, ContactReachabilityRecord>{};
-    for (final record in _records) {
-      statuses.putIfAbsent(record.deviceId, () => record);
+  static ContactReachabilityState Function(String) _presenceLookup(
+    List<ContactReachabilityRecord> records,
+    ReachabilityTracker tracker,
+  ) {
+    Map<String, ContactReachabilityRecord> indexStatuses() {
+      final statuses = <String, ContactReachabilityRecord>{};
+      for (final record in records) {
+        statuses.putIfAbsent(record.deviceId, () => record);
+      }
+      return statuses;
     }
-    return statuses;
-  }
 
-  ContactReachabilityState reachability(String id) =>
-      _controller._reachability.stateForRecord(_statuses[id]);
+    late final statuses = indexStatuses();
+    return (id) => tracker.stateForRecord(statuses[id]);
+  }
 
   int get unreadLanLobbyCount {
     final lobby = _lobby;
@@ -107,7 +115,7 @@ class ChatListIndex {
     for (final message in chat.messages) {
       if (!MessengerController._isRenderableMessage(message)) continue;
       if (countUnread &&
-          _controller._isUnreadMessageInConversation(chat, message)) {
+          MessengerController._isUnreadByArrival(chat, message)) {
         unread++;
       }
       final order = last == null
@@ -136,7 +144,7 @@ class ChatListIndex {
     var unread = 0;
     for (final message in chat.messages) {
       if (!MessengerController._isRenderableMessage(message)) continue;
-      if (_controller._isUnreadMessageInConversation(chat, message)) unread++;
+      if (MessengerController._isUnreadByArrival(chat, message)) unread++;
       final ordered =
           message.groupHistoryLamport != null &&
           message.groupHistoryAuthorDeviceId != null &&
@@ -190,7 +198,7 @@ class ChatListIndex {
             : a.createdAt.compareTo(b.createdAt);
         for (final message in chat.messages) {
           if (!MessengerController._isRenderableMessage(message)) continue;
-          if (_controller._isUnreadMessageInConversation(chat, message)) {
+          if (MessengerController._isUnreadByArrival(chat, message)) {
             unread++;
           }
           if (group) {
