@@ -42,7 +42,16 @@ enum MailSubmission { skipped, accepted, uncertain }
 /// authenticated descriptor. A digest alone does not establish ownership.
 /// Reconcile interrupted sends with the outbox before starting a new attempt.
 final class EmailObjectIo {
-  EmailObjectIo(this._length, this._digest, this._allowed);
+  EmailObjectIo(this._length, this._digest, this._allowed) : _readOnly = false;
+
+  /// Use for an uncertain outbox entry after restart. The owner must restore
+  /// the account and authenticate the full descriptor before opening IMAP.
+  /// A matching copy is not recipient completion. A missing copy cannot
+  /// authorize a retry. Neither result clears the owner's reservation.
+  EmailObjectIo.recoverUncertain(this._length, this._digest, this._allowed)
+    : _readOnly = true;
+
+  final bool _readOnly;
 
   final int _length;
   final String _digest;
@@ -80,7 +89,7 @@ final class EmailObjectIo {
 
   /// A submitted message may already be in transit when cancelled.
   Future<MailSubmission> send(ObjectSmtp smtp, Uint8List sealed) async {
-    if (!_begin()) return MailSubmission.skipped;
+    if (_readOnly || !_begin()) return MailSubmission.skipped;
     final bytes = await _verify(sealed);
     if (bytes == null || !_active) return MailSubmission.skipped;
     final message = await smtp.encode(bytes.asUnmodifiableView(), _stop.future);
