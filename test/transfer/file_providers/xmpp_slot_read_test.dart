@@ -19,12 +19,19 @@ class _Response extends Fake implements HttpClientResponse {
   bool read = false;
 
   @override
-  Stream<List<int>> timeout(
-    Duration timeLimit, {
-    void Function(EventSink<List<int>>)? onTimeout,
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
   }) {
     read = true;
-    return body.timeout(timeLimit, onTimeout: onTimeout);
+    return body.listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
   }
 }
 
@@ -42,18 +49,21 @@ class _Request extends Fake implements HttpClientRequest {
     onConfigure?.call();
   }
 
+  Completer<void>? wait;
   bool sent = false;
 
   @override
   Future<HttpClientResponse> close() async {
     sent = true;
-    expect(followRedirects, isFalse);
+    if (followRedirects) throw StateError('redirects enabled');
+    if (wait != null) await wait!.future;
     return response;
   }
 }
 
 class _Client extends Fake implements HttpClient {
   final request = _Request();
+  Completer<void>? wait;
   int opens = 0;
   bool closed = false;
   @override
@@ -61,16 +71,17 @@ class _Client extends Fake implements HttpClient {
 
   @override
   Future<HttpClientRequest> getUrl(Uri url) async {
-    expect(url, _slot);
-    expect(autoUncompress, isFalse);
-    expect(++opens, 1);
+    if (url != _slot) throw StateError('wrong slot');
+    if (autoUncompress) throw StateError('compression enabled');
+    if (++opens != 1) throw StateError('unexpected retry');
+    if (wait != null) await wait!.future;
     return request;
   }
 
   @override
   void close({bool force = false}) {
-    expect(force, isTrue);
-    expect(closed, isFalse);
+    if (!force) throw StateError('expected forced close');
+    if (closed) throw StateError('duplicate close');
     closed = true;
   }
 }
@@ -82,31 +93,44 @@ void main() {
   final digest = sha256.convert([1, 2, 3]).toString();
 
   late bool granted;
-
-  bool allows(Uri slot, int length, String hash) =>
-      granted && slot == _slot && length == 3 && hash == digest;
+  late int now;
+  int clock() => now;
+  bool allows(Uri slot, int length, String hash, int expiry) =>
+      granted &&
+      slot == _slot &&
+      length == 3 &&
+      hash == digest &&
+      expiry == 60000;
 
   setUp(() {
+    now = 0;
     granted = true;
     client = _Client();
     response = client.request.response;
-    reader = XmppSlotRead(() => client, allows: allows);
+    reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
   });
 
-  Future<List<int>?> read() =>
-      reader.fetch(_slot, length: 3, advertisedLimit: 3, digest: digest);
+  Future<List<int>?> read({int expiry = 60000}) => reader.fetch(
+    _slot,
+    length: 3,
+    advertisedLimit: 3,
+    digest: digest,
+    expiresAtMs: expiry,
+  );
 
   test('rejects invalid slots and limits before allocating a client', () async {
     Future<List<int>?> invalid(Uri uri, int length, int limit) {
       final attempt = XmppSlotRead(
         () => fail('unexpected connection'),
-        allows: (_, _, _) => fail('unexpected authorization'),
+        nowMs: clock,
+        allows: (_, _, _, _) => fail('unexpected authorization'),
       );
       return attempt.fetch(
         uri,
         length: length,
         advertisedLimit: limit,
         digest: digest,
+        expiresAtMs: 60000,
       );
     }
 
@@ -122,6 +146,7 @@ void main() {
     Future<void> denied(Uri url, int size, String hash) async {
       final attempt = XmppSlotRead(
         () => fail('unexpected connection'),
+        nowMs: clock,
         allows: allows,
       );
       final result = await attempt.fetch(
@@ -129,6 +154,7 @@ void main() {
         length: size,
         advertisedLimit: 4,
         digest: hash,
+        expiresAtMs: 60000,
       );
       expect(result, isNull);
     }
@@ -143,7 +169,7 @@ void main() {
     reader = XmppSlotRead(() {
       granted = false;
       return client;
-    }, allows: allows);
+    }, nowMs: clock, allows: allows);
     expect(await read(), isNull);
     expect(client.opens, 0);
     expect(client.closed, isTrue);
@@ -188,7 +214,7 @@ void main() {
     expect(await read(), isNull);
     expect(client.closed, isTrue);
     client = _Client();
-    reader = XmppSlotRead(() => client, allows: allows);
+    reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
     expect(await read(), isNull);
     expect(client.opens, 0);
   });
@@ -244,7 +270,7 @@ void main() {
     expect(await read(), isNull);
     expect(client.closed, isTrue);
     client = _Client();
-    reader = XmppSlotRead(() => client, allows: allows);
+    reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
     expect(await read(), [1, 2, 3]);
   });
 
@@ -254,16 +280,99 @@ void main() {
     final expected = sha256.convert(bytes).toString();
     reader = XmppSlotRead(
       () => client,
-      allows: (url, size, hash) =>
-          url == _slot && size == bytes.length && hash == expected,
+      nowMs: clock,
+      allows: (url, size, hash, expiry) =>
+          url == _slot &&
+          size == bytes.length &&
+          hash == expected &&
+          expiry == 60000,
     );
     final result = await reader.fetch(
       _slot,
       length: bytes.length,
       advertisedLimit: bytes.length,
       digest: expected,
+      expiresAtMs: 60000,
     );
     expect(result, bytes);
     expect(client.closed, isTrue);
   });
+
+  test('expired or substituted offer expiry prevents connection', () async {
+    expect(await read(expiry: 60001), isNull);
+    now = 60000;
+    reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
+    expect(await read(), isNull);
+    expect(client.opens, 0);
+  });
+
+  test('expiry during request setup prevents dispatch', () async {
+    client.request.onConfigure = () => now = 60000;
+    expect(await read(), isNull);
+    expect(client.request.sent, isFalse);
+    expect(client.closed, isTrue);
+  });
+
+  for (final seconds in [20, 6]) {
+    testWidgets('trickle stops at ${seconds}s', (tester) async {
+      now = seconds == 6 ? 54000 : 0;
+      final stream = StreamController<List<int>>();
+      response.body = stream.stream;
+      final pending = read();
+      var done = false;
+      pending.then((_) => done = true);
+      await tester.pump();
+      expect(response.read, isTrue);
+      await tester.pump(Duration(seconds: seconds ~/ 2));
+      stream.add([1]);
+      await tester.pump(Duration(seconds: seconds ~/ 2 - 1));
+      stream.add([2]);
+      await tester.pump();
+      expect(done, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(done, isTrue);
+      expect(client.closed, isTrue);
+      expect(await pending, isNull);
+      stream.add([3]);
+      await tester.pump();
+      unawaited(stream.close());
+      await tester.pump();
+      expect(await read(), isNull);
+    });
+  }
+
+  for (final stage in ['open', 'headers', 'body']) {
+    testWidgets('deadline retires a stalled $stage and rejects late work', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
+      switch (stage) {
+        case 'open':
+          client.wait = gate;
+        case 'headers':
+          client.request.wait = gate;
+        case 'body':
+          response.body = (() async* {
+            yield [1];
+            await gate.future;
+            yield [2, 3];
+          })();
+      }
+      final pending = read();
+      var done = false;
+      pending.then((_) => done = true);
+      await tester.pump();
+      expect(client.closed, isFalse);
+      await tester.pump(const Duration(seconds: 20));
+      expect(done, isTrue);
+      expect(await pending, isNull);
+      expect(client.closed, isTrue);
+      gate.complete();
+      await tester.pump();
+      if (stage == 'open') expect(client.request.sent, isFalse);
+      if (stage == 'headers') expect(response.read, isFalse);
+      expect(await read(), isNull);
+    });
+  }
 }

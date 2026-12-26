@@ -1,28 +1,29 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-/// One disabled read of an XEP-0363 GET URL. The transfer owner must pin
-/// the exact slot URL, length and digest to an authenticated offer and
-/// cancel on expiry or revocation. Never accept a chat link as authority.
+/// Dormant, single-use GET. A fresh reader requires fresh authorization.
+/// Cancel on revocation. No slot URL or partial bytes enter a checkpoint.
 final class XmppSlotRead {
-  XmppSlotRead(this._newClient, {required this.allows});
+  XmppSlotRead(this._newClient, {required this.allows, required this.nowMs});
 
-  /// Check current account policy and the authenticated offer together.
-  /// Called synchronously on each chunk. Keep this check in memory.
-  /// Match the full URL including its query. HTTPS alone is insufficient.
-  final bool Function(Uri slot, int length, String digest) allows;
+  /// Match the exact authenticated descriptor and entire slot including
+  /// query to the current account, recipient, membership, retention consent,
+  /// approved origin and current discovered limit. In-memory checks only.
+  final bool Function(Uri slot, int size, String hash, int expiry) allows;
+  final int Function() nowMs;
 
-  /// A fresh, dedicated client without cookies or upload credentials.
+  /// Dedicated client without cookies or upload credentials.
   final HttpClient Function() _newClient;
   HttpClient? _client;
+  final _stop = Completer<void>();
   bool _started = false;
-  bool _cancelled = false;
 
   void cancel() {
-    _cancelled = true;
+    if (!_stop.isCompleted) _stop.complete();
     _close();
   }
 
@@ -32,65 +33,92 @@ final class XmppSlotRead {
     client?.close(force: true);
   }
 
-  /// Restart with a new reader and fresh authorization. Partial bytes and
-  /// signed URLs never enter checkpoints or error messages.
+  static const _timeout = Duration(seconds: 20);
+
   Future<Uint8List?> fetch(
     Uri slot, {
     required int length,
-    required int advertisedLimit,
     required String digest,
+    required int expiresAtMs,
+    required int advertisedLimit,
   }) async {
-    if (_started || _cancelled) return null;
+    if (_started || _stop.isCompleted) return null;
     _started = true;
+    final remaining = expiresAtMs - nowMs();
     if (slot.scheme != 'https' ||
         slot.host.isEmpty ||
         slot.userInfo.isNotEmpty ||
         slot.hasFragment ||
+        slot.toString().length > 8192 ||
         length < 1 ||
         length > advertisedLimit ||
         length > 4 * 1024 * 1024 ||
         digest.length != 64 ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) {
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest) ||
+        remaining <= 0) {
       return null;
     }
 
     bool authorized() =>
-        !_cancelled && allows(slot, length, digest) && !_cancelled;
+        !_stop.isCompleted &&
+        allows(slot, length, digest, expiresAtMs) &&
+        nowMs() < expiresAtMs &&
+        !_stop.isCompleted;
 
-    const timeout = Duration(seconds: 20);
+    final deadline = Timer(
+      Duration(milliseconds: remaining.clamp(1, _timeout.inMilliseconds)),
+      cancel,
+    );
     try {
       if (!authorized()) return null;
-      final client = _client = _newClient();
-      if (_cancelled) return null;
-      client.autoUncompress = false;
-      if (!authorized()) return null;
-      final request = await client.getUrl(slot).timeout(timeout);
-      if (_cancelled) return null;
-      request.followRedirects = false;
-      if (!authorized()) return null;
-      final response = await request.close().timeout(timeout);
-      if (!authorized() || response.statusCode != HttpStatus.ok) return null;
-      final size = response.contentLength;
-      if (size != -1 && size != length) return null;
-
-      final bytes = Uint8List(length);
-      var offset = 0;
-      await for (final chunk in response.timeout(timeout)) {
-        if (!authorized() || chunk.length > length - offset) return null;
-        bytes.setRange(offset, offset + chunk.length, chunk);
-        offset += chunk.length;
-      }
-      if (!authorized() || offset != length) return null;
-      _close();
-      final hash = length <= 64 * 1024
-          ? _hash(bytes)
-          : await _backgroundHash(bytes);
-      return hash == digest && authorized() ? bytes : null;
+      final bytes = await Future.any<Uint8List?>([
+        _read(slot, length, digest, authorized),
+        _stop.future.then((_) => null),
+      ]);
+      return bytes != null && authorized() ? bytes : null;
     } on Exception {
+      // Transport failures may contain private slot addresses.
       return null;
     } finally {
-      _close();
+      deadline.cancel();
+      cancel();
     }
+  }
+
+  Future<Uint8List?> _read(
+    Uri slot,
+    int length,
+    String digest,
+    bool Function() authorized,
+  ) async {
+    final client = _client = _newClient();
+    if (_stop.isCompleted) return null;
+    client.autoUncompress = false;
+    if (!authorized()) return null;
+    final request = await client.getUrl(slot);
+    if (_stop.isCompleted) return null;
+    request.followRedirects = false;
+    if (!authorized()) return null;
+    final response = await request.close();
+    if (!authorized() || response.statusCode != HttpStatus.ok) return null;
+    final size = response.contentLength;
+    if (size != -1 && size != length) return null;
+
+    final bytes = Uint8List(length);
+    var offset = 0;
+    await for (final chunk in response) {
+      if (!authorized() || chunk.isEmpty || chunk.length > length - offset) {
+        return null;
+      }
+      bytes.setRange(offset, offset + chunk.length, chunk);
+      offset += chunk.length;
+    }
+    if (!authorized() || offset != length) return null;
+    _close();
+    final hash = length <= 64 * 1024
+        ? _hash(bytes)
+        : await _backgroundHash(bytes);
+    return hash == digest ? bytes : null;
   }
 
   static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
