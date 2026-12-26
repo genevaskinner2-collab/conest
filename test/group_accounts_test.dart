@@ -670,7 +670,11 @@ void main() {
             approved: ['bob1', 'bob2'],
           );
           final replacement = await TestDevice.create(bob2.id, bobAcc.id);
-          final current = await bobAcc.list(2, [bob1, replacement]);
+          final current = await bobAcc.list(
+            2,
+            [bob1, replacement],
+            revoked: ['retired'],
+          );
           final key = bobAcc.keys.publicKeyBase64;
           expect(await current.verify(key), isTrue);
           final message = await fx.message(approved, carol);
@@ -736,6 +740,29 @@ void main() {
           ]);
           expect(reopened.current?.id, approved.id);
           await check(reopened, restored);
+
+          // A separate revocation can trigger a re-pin, but that record
+          // cannot carry the approved sibling ID over to different keys.
+          final repin = await pinBob(
+            approved,
+            current,
+            [bob1],
+            confirm: true,
+            approved: ['bob1', 'bob2'],
+          );
+          for (final target in [history, reopened]) {
+            await expectLater(
+              target.import(repin),
+              throwsA(
+                isA<FormatException>().having(
+                  (error) => error.message,
+                  'message',
+                  'Membership cannot replace a pinned identity.',
+                ),
+              ),
+            );
+            expect(target.current?.id, approved.id);
+          }
         },
       );
     }

@@ -92,6 +92,7 @@ void _groupAccountsControllerTests() {
       Duration? deputyDelay,
       bool confirmFirst = false,
       VaultStore? aliceVault,
+      bool manageOwner = true,
     }) async {
       final network = _InProcessIrohNetwork();
       final relay = _FakeRelayClient();
@@ -109,7 +110,7 @@ void _groupAccountsControllerTests() {
       final bob = await make('Bob');
       final carol = await make('Carol');
       final phone = await make('Bob phone');
-      for (final c in [alice, bob, carol, phone]) {
+      for (final c in [if (manageOwner) alice, bob, carol, phone]) {
         addTearDown(c.dispose);
       }
       if (deputyDelay != null) {
@@ -1086,8 +1087,9 @@ void _groupAccountsControllerTests() {
     Future<DeviceCert> impostorCert(
       AccountKeys keys,
       String accountId,
-      String deviceId,
-    ) async {
+      String deviceId, {
+      DateTime? linkedAt,
+    }) async {
       final impostor = await TestDevice.create(deviceId, accountId);
       return DeviceCert.issue(
         account: keys,
@@ -1097,7 +1099,7 @@ void _groupAccountsControllerTests() {
         signingKeyBase64: impostor.signingPublicKey,
         irohEndpointId: impostor.iroh,
         name: 'impostor',
-        linkedAt: fixtureEpoch,
+        linkedAt: linkedAt ?? fixtureEpoch,
         proofSignatureBase64: await signEd25519(
           DeviceCert.proofBytes(
             accountId: accountId,
@@ -1828,6 +1830,219 @@ void _groupAccountsControllerTests() {
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );
+
+    for (final scenario in [
+      'delay',
+      'restart',
+      'missing',
+      'changed keys',
+      'revoked',
+      'denied',
+      'save fails',
+      'late revocation',
+    ]) {
+      test('elevated sibling approval: $scenario', () async {
+        final vault = _DelayedVaultStore();
+        DateTime? now;
+        DateTime clock() => now ?? DateTime.now().toUtc();
+        final t = await joinedPhone(
+          aliceVault: vault,
+          aliceClock: clock,
+          confirmFirst: true,
+          ownerWrites: false,
+          manageOwner: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        var owner = t.alice;
+        addTearDown(() => owner.dispose());
+        final id = t.groupId;
+        final bob = t.bob.identity!;
+        final phone = t.phone.identity!.deviceId;
+        final role = scenario == 'restart'
+            ? GroupMemberRole.moderator
+            : GroupMemberRole.admin;
+        await owner.setGroupMemberRole(
+          groupId: id,
+          memberDeviceId: bob.deviceId,
+          role: role,
+        );
+        // Earlier observations are keyed only by device ID. An approval
+        // cannot safely take credit for time before the reviewed identity.
+        final approvedAt = clock().add(const Duration(days: 2));
+        now = approvedAt;
+        final review = await owner.reviewAccountDevice(
+          groupId: id,
+          deviceId: phone,
+        );
+        if (scenario == 'save fails') {
+          await owner.flushPendingChanges();
+          final before = await owner.currentSignedGroupForTesting(id);
+          vault.failSaves = true;
+          try {
+            await expectLater(
+              owner.decideReviewedAccountDevice(review, approve: true),
+              throwsA(isA<FileSystemException>()),
+            );
+          } finally {
+            vault.failSaves = false;
+          }
+          final after = await owner.currentSignedGroupForTesting(id);
+          expect(after!.membershipVersion, before!.membershipVersion);
+          expect(owner.groupAccountStatus(id)!.pendingDeviceIds, [phone]);
+          expect(owner.groups.single.hasActiveMember(phone), isFalse);
+          return;
+        }
+        await owner.decideReviewedAccountDevice(
+          review,
+          approve: scenario != 'denied',
+        );
+        GroupRecord current() => owner.groups.single;
+        expect(current().roleFor(bob.deviceId), role);
+        expect(current().memberDeviceIds, isNot(contains(phone)));
+        expect(
+          current().roleFor(phone),
+          scenario == 'denied' ? isNull : GroupMemberRole.member,
+        );
+        expect(owner.groupAccountStatus(id)!.pendingDeviceIds, isEmpty);
+        final accepted = await owner.currentSignedGroupForTesting(id);
+        expect(accepted!.roleFor(phone), isNull);
+        Future<void> restart(DateTime at) async {
+          await owner.flushPendingChanges();
+          expect(
+            vault._snapshot.groupDeviceFirstSeen['$id|$phone'],
+            approvedAt.toIso8601String(),
+          );
+          owner.dispose();
+          await vault.closeGroupHistory();
+          vault._snapshot = VaultSnapshot.fromJson(
+            jsonDecode(jsonEncode(vault._snapshot.toJson()))
+                as Map<String, dynamic>,
+          );
+          if (scenario == 'missing') {
+            vault._snapshot = vault._snapshot.copyWith(
+              groupDeviceFirstSeen: const {},
+            );
+          }
+          now = at;
+          owner = await _createController(
+            relayClient: _FakeRelayClient(),
+            displayName: 'Alice',
+            vaultStore: vault,
+            createIdentity: false,
+            nowProvider: clock,
+          );
+          owner.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        }
+
+        if (scenario == 'restart' || scenario == 'missing') {
+          await restart(approvedAt.add(const Duration(hours: 12)));
+          expect(current().roleFor(phone), GroupMemberRole.member);
+        }
+        now = approvedAt.add(const Duration(hours: 23, minutes: 59));
+        await owner.runOwnerWriterForTesting(id);
+        expect(current().memberDeviceIds, isNot(contains(phone)));
+        if (scenario == 'changed keys' ||
+            scenario == 'revoked' ||
+            scenario == 'late revocation') {
+          final keys = AccountKeys(
+            publicKeyBase64: bob.accountKeyPublicBase64!,
+            privateKeyBase64: bob.accountKeyPrivateBase64!,
+          );
+          final old = t.bob.accountDevices!;
+          if (scenario == 'revoked') await t.bob.revokeAccountDevice(phone);
+          final replacement = scenario == 'revoked'
+              ? t.bob.accountDevices!
+              : await AccountDeviceList.issue(
+                  account: keys,
+                  accountId: bob.accountId,
+                  version: old.version + 1,
+                  devices: [
+                    for (final cert in old.devices)
+                      if (cert.deviceId == phone && scenario == 'changed keys')
+                        await impostorCert(
+                          keys,
+                          bob.accountId,
+                          phone,
+                          linkedAt: clock(),
+                        )
+                      else
+                        cert,
+                  ],
+                  revoked: {if (scenario == 'changed keys') 'retired': clock()},
+                  issuedAt: clock(),
+                );
+          await owner.handleGroupDevicesForTesting(id, bob.deviceId, {
+            'lists': [replacement.toJson()],
+          });
+          expect(
+            current().hasActiveMember(phone),
+            scenario == 'late revocation',
+          );
+        }
+        now = approvedAt.add(const Duration(hours: 24));
+        if (scenario == 'late revocation') {
+          await owner.flushPendingChanges();
+          final started = vault.writeStarted = Completer<void>();
+          final release = vault.releaseWrite = Completer<void>();
+          final writer = owner.runOwnerWriterForTesting(id);
+          final refused = expectLater(writer, throwsStateError);
+          Future<void>? changed;
+          try {
+            await started.future.timeout(const Duration(seconds: 5));
+            final keys = AccountKeys(
+              publicKeyBase64: bob.accountKeyPublicBase64!,
+              privateKeyBase64: bob.accountKeyPrivateBase64!,
+            );
+            final old = t.bob.accountDevices!;
+            final newer = await AccountDeviceList.issue(
+              account: keys,
+              accountId: bob.accountId,
+              version: old.version + 2,
+              devices: old.devices
+                  .where((cert) => cert.deviceId != phone)
+                  .toList(),
+              revoked: {phone: clock()},
+              issuedAt: clock(),
+            );
+            changed = owner.handleGroupDevicesForTesting(id, bob.deviceId, {
+              'lists': [newer.toJson()],
+            });
+            await _waitForIroh(() => !current().hasActiveMember(phone));
+          } finally {
+            release.complete();
+          }
+          await changed;
+          await refused;
+          final signed = await owner.currentSignedGroupForTesting(id);
+          expect(signed!.roleFor(phone), isNull);
+          return;
+        }
+        await owner.runOwnerWriterForTesting(id);
+        if (scenario == 'changed keys') {
+          await restart(approvedAt.add(const Duration(hours: 25)));
+          await owner.runOwnerWriterForTesting(id);
+          expect(
+            current().memberAccounts.single.listDigest,
+            accepted.memberAccounts.single.listDigest,
+          );
+          expect(
+            owner.groupAccountStatus(id)!.unverifiedDeviceIds,
+            contains(phone),
+          );
+        }
+        final granted = scenario == 'delay' || scenario == 'restart';
+        final signed = await owner.currentSignedGroupForTesting(id);
+        expect(signed!.roleFor(phone), granted ? role : isNull);
+        if (scenario == 'missing') {
+          expect(current().roleFor(phone), GroupMemberRole.member);
+          now = approvedAt.add(const Duration(hours: 36));
+          await owner.runOwnerWriterForTesting(id);
+          expect(current().roleFor(phone), role);
+        } else {
+          expect(current().roleFor(phone), granted ? role : isNull);
+        }
+      });
+    }
 
     for (final replaceCert in [false, true]) {
       test(
