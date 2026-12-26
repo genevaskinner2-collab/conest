@@ -7,6 +7,7 @@ import 'src/ui/bubble_selection_area.dart';
 import 'src/ui/circumvention_settings.dart';
 import 'src/ui/energy_budget_setting_tile.dart';
 import 'src/ui/horizontal_chip_row.dart';
+import 'src/ui/courier_folder_navigation.dart';
 import 'src/ui/relay_access_dialog.dart';
 import 'src/ui/profile_name_import.dart';
 import 'src/ui/transport_tier_editor.dart';
@@ -3853,6 +3854,19 @@ class _HomeScreenState extends State<HomeScreen> {
                           Expanded(child: home),
                         ],
                       );
+                      if (resizableSidebar && widget.buildInfo.canaryFeatures) {
+                        return CourierFolderShortcuts(
+                          onStep: (direction) {
+                            if (visibleCall == null) {
+                              _courierKey.currentState?._stepFolder(
+                                direction,
+                                cycle: true,
+                              );
+                            }
+                          },
+                          child: reachable,
+                        );
+                      }
                       // Standard mode on a phone: chats, calls and settings
                       // as tabs, as the popular messengers have them.
                       if (isWide ||
@@ -4537,33 +4551,59 @@ class _CourierHomeState extends State<_CourierHome> {
     });
   }
   String _activeFolderId = 'all';
-  final Map<String, GlobalKey> _folderTabKeys = {};
+  final _selectedTab = GlobalKey();
 
-  void _swipeFolder(DragEndDetails details) {
-    final velocity = details.primaryVelocity ?? 0;
-    if (velocity.abs() < 200) return;
-    final ids = ['all', ...widget.controller.chatFolders.map((f) => f.id)];
-    final current = ids.indexOf(_activeFolderId);
-    if (current < 0) return;
-    final forward =
-        (velocity < 0) == (Directionality.of(context) == TextDirection.ltr);
-    final next = (current + (forward ? 1 : -1)).clamp(0, ids.length - 1);
-    if (next == current) return;
+  void _stepFolder(
+    int direction, {
+    bool cycle = false,
+    List<(String, String)> sources = const [],
+  }) {
+    final home = context.findAncestorStateOfType<_HomeScreenState>();
+    if (_showArchived ||
+        _searchFocus.hasFocus ||
+        _search.text.isNotEmpty ||
+        (!widget.wide && _searchOpen) ||
+        _scaffold.currentState?.isDrawerOpen == true ||
+        widget.controller.userMode == UserMode.minimal ||
+        home?._selectionBarKey.currentWidget != null) {
+      return;
+    }
+    final folders = widget.controller.chatFolders;
+    final includeSources = !widget.wide && widget.canaryFeatures;
+    final tabs = [
+      ('all', 'all'),
+      if (includeSources)
+        for (final (source, _) in sources) ('all', source),
+      for (final folder in folders) (folder.id, 'all'),
+    ];
+    if (tabs.length < 2) return;
+    final source = includeSources || cycle ? _source : 'all';
+    final current = tabs.indexOf((_activeFolderId, source));
+    final next = current < 0
+        ? (direction > 0 ? 0 : tabs.length - 1)
+        : cycle
+        ? (current + direction) % tabs.length
+        : current + direction;
+    if (next < 0 || next >= tabs.length) return;
     setState(() {
-      _activeFolderId = ids[next];
-      _source = 'all';
+      _activeFolderId = tabs[next].$1;
+      _source = tabs[next].$2;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final tabContext = _folderTabKeys[ids[next]]?.currentContext;
-      if (mounted && tabContext != null) {
-        Scrollable.ensureVisible(
-          tabContext,
-          duration: const Duration(milliseconds: 200),
-        );
-      }
-    });
+    if (!widget.wide) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final tab = _selectedTab.currentContext;
+        if (mounted && tab != null) {
+          Scrollable.ensureVisible(
+            tab,
+            alignment: .5,
+            duration: MediaQuery.disableAnimationsOf(tab)
+                ? Duration.zero
+                : const Duration(milliseconds: 200),
+          );
+        }
+      });
+    }
   }
-
 
   /// In Both mode: which chats the list shows.
   /// "all", "conest" or a network's id.
@@ -4627,6 +4667,10 @@ class _CourierHomeState extends State<_CourierHome> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       _discordView.value = Object();
+      _activeFolderId = _source = 'all';
+      _showArchived = false;
+      _searchOpen = false;
+      _search.clear();
       unawaited(_draftSubscription.cancel());
       _observeDrafts();
     }
@@ -4655,12 +4699,13 @@ class _CourierHomeState extends State<_CourierHome> {
   );
 
   Widget _folderTab(String label, bool selected, VoidCallback onTap,
-      {Key? key, VoidCallback? onLongPress}) {
+      {VoidCallback? onLongPress}) {
     return Semantics(
       selected: selected, button: true,
       child: InkWell(
-        key: key, onTap: onTap, onLongPress: onLongPress,
+        onTap: onTap, onLongPress: onLongPress,
         child: Container(
+          key: selected ? _selectedTab : null,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(border: Border(bottom: BorderSide(
             color: selected ? widget.palette.primary : Colors.transparent, width: 3))),
@@ -4672,7 +4717,7 @@ class _CourierHomeState extends State<_CourierHome> {
     );
   }
 
-  Widget _folderSidebar() {
+  Widget _folderSidebar(List<ChatFolder> folders, int folderIndex) {
     Widget item(String id, String label, IconData icon, {VoidCallback? onLongPress}) {
       final selected = _activeFolderId == id && (id != 'all' || _source == 'all');
       return Tooltip(
@@ -4682,7 +4727,6 @@ class _CourierHomeState extends State<_CourierHome> {
           onTap: () => setState(() { _activeFolderId = id; _source = 'all'; _showArchived = false; }),
           onLongPress: onLongPress,
           child: Container(
-            height: 68,
             decoration: BoxDecoration(
               color: selected ? widget.palette.primary.withValues(alpha: .12) : null,
               border: BorderDirectional(start: BorderSide(
@@ -4704,31 +4748,46 @@ class _CourierHomeState extends State<_CourierHome> {
       key: const ValueKey('courier-folder-sidebar'),
       width: 72,
       color: widget.palette.panel2,
-      child: ListView(children: [
-        item('all', l10nOf(context).uiAllChats398E5B, Icons.forum_outlined),
-        for (final folder in widget.controller.chatFolders)
-          item(folder.id, folder.name, Icons.folder_outlined,
-            onLongPress: () => _editFolder(folder)),
-        IconButton(tooltip: l10nOf(context).uiNewFolderA71199,
-          onPressed: _createFolder, icon: const Icon(Icons.create_new_folder_outlined)),
-      ]),
+      child: CourierFolderRail(
+        selectedIndex: _source == 'all' ? folderIndex + 1 : -1,
+        itemCount: folders.length + 2,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return item('all', l10nOf(context).uiAllChats398E5B, Icons.forum_outlined);
+          }
+          if (index > folders.length) {
+            return Center(
+              child: IconButton(
+                tooltip: l10nOf(context).uiNewFolderA71199,
+                onPressed: _createFolder,
+                icon: const Icon(Icons.create_new_folder_outlined),
+              ),
+            );
+          }
+          final folder = folders[index - 1];
+          return item(folder.id, folder.name, Icons.folder_outlined,
+            onLongPress: () => _editFolder(folder));
+        },
+      ),
     );
   }
 
   Future<void> _createFolder() async {
-    final name = TextEditingController();
+    final owner = widget.controller.nostrSettingsOwner;
+    var name = '';
     final value = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10nOf(context).uiNewFolderA71199),
-        content: TextField(
-          controller: name,
+        content: TextFormField(
+          initialValue: name,
+          onChanged: (value) => name = value,
           autofocus: true,
           maxLength: 48,
           decoration: InputDecoration(
             hintText: l10nOf(context).uiFolderNameB2CE02,
           ),
-          onSubmitted: (value) => Navigator.pop(context, value),
+          onFieldSubmitted: (value) => Navigator.pop(context, value),
         ),
         actions: [
           TextButton(
@@ -4736,17 +4795,25 @@ class _CourierHomeState extends State<_CourierHome> {
             child: Text(l10nOf(context).actionCancel),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, name.text),
+            onPressed: () => Navigator.pop(context, name),
             child: Text(l10nOf(context).actionCreate),
           ),
         ],
       ),
     );
-    name.dispose();
-    if (value == null || value.trim().isEmpty || !mounted) return;
+    if (value == null || value.trim().isEmpty || !mounted ||
+        owner != widget.controller.nostrSettingsOwner) {
+      return;
+    }
     try {
       final folder = await widget.controller.createChatFolder(value);
-      if (mounted) setState(() => _activeFolderId = folder.id);
+      if (mounted && owner == widget.controller.nostrSettingsOwner) {
+        setState(() {
+          _activeFolderId = folder.id;
+          _source = 'all';
+          _showArchived = false;
+        });
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -4757,7 +4824,8 @@ class _CourierHomeState extends State<_CourierHome> {
   }
 
   Future<void> _editFolder(ChatFolder folder) async {
-    final name = TextEditingController(text: folder.name);
+    final owner = widget.controller.nostrSettingsOwner;
+    var name = folder.name;
     final folderIndex = widget.controller.chatFolders.indexWhere(
       (value) => value.id == folder.id,
     );
@@ -4767,8 +4835,9 @@ class _CourierHomeState extends State<_CourierHome> {
         title: Text(
           l10nOf(context).uiEditValue75BE00((folder.name).toString()),
         ),
-        content: TextField(
-          controller: name,
+        content: TextFormField(
+          initialValue: name,
+          onChanged: (value) => name = value,
           autofocus: true,
           maxLength: 48,
           decoration: InputDecoration(
@@ -4802,9 +4871,8 @@ class _CourierHomeState extends State<_CourierHome> {
         ],
       ),
     );
-    final updatedName = name.text.trim();
-    name.dispose();
-    if (!mounted) return;
+    final updatedName = name.trim();
+    if (!mounted || owner != widget.controller.nostrSettingsOwner) return;
     if (action == 'delete') {
       await widget.controller.deleteChatFolder(folder.id);
       if (mounted && _activeFolderId == folder.id) {
@@ -5164,10 +5232,18 @@ class _CourierHomeState extends State<_CourierHome> {
     ActivityCounters.instance.noteRebuild('chatList');
     _drafts.clear();
     final query = _search.text.trim().toLowerCase();
+    final folders = widget.controller.chatFolders;
+    final minimal = widget.controller.userMode == UserMode.minimal;
+    final folderIndex = minimal || _activeFolderId == 'all'
+        ? -1
+        : folders.indexWhere((folder) => folder.id == _activeFolderId);
+    if (minimal || (_activeFolderId != 'all' && folderIndex < 0)) {
+      _activeFolderId = _source = 'all';
+    }
     // Unified, recency-sorted conversation entries.
-    final folderIds = widget.controller
-        .conversationIdsForFolder(_activeFolderId)
-        .toSet();
+    final folderIds = folderIndex < 0
+        ? const <String>{}
+        : folders[folderIndex].conversationIds.toSet();
     DeliveryState? pendingState(ChatMessage? last) {
       if (query.isNotEmpty || last == null ||
           !last.outbound || last.attachment != null || last.groupFile != null) {
@@ -5214,9 +5290,13 @@ class _CourierHomeState extends State<_CourierHome> {
     ];
     // A network's filter that is gone (hidden, signed out, turned off)
     // shows everything again, not an empty list.
-    if (_source != 'all' &&
-        _source != 'conest' &&
-        !networks.any((network) => network.id == _source)) {
+    final sources = [
+      if (networks.isNotEmpty) ...[
+        ('conest', 'Conest'),
+        for (final network in networks) (network.id, network.label),
+      ],
+    ];
+    if (_source != 'all' && !sources.any((source) => source.$1 == _source)) {
       _source = 'all';
     }
     final showConest = _source == 'all' || _source == 'conest';
@@ -5448,9 +5528,8 @@ class _CourierHomeState extends State<_CourierHome> {
       ),
       body: Row(
         children: [
-          if (widget.wide && widget.controller.userMode != UserMode.minimal &&
-              widget.controller.chatFolders.isNotEmpty)
-            _folderSidebar(),
+          if (widget.wide && !minimal && folders.isNotEmpty)
+            _folderSidebar(folders, folderIndex),
           Expanded(child: Column(
         children: [
           Container(
@@ -5489,8 +5568,7 @@ class _CourierHomeState extends State<_CourierHome> {
                     ),
                   ),
                 ),
-                if (widget.wide && widget.controller.userMode != UserMode.minimal &&
-                    widget.controller.chatFolders.isEmpty)
+                if (widget.wide && !minimal && folders.isEmpty)
                   IconButton(
                     key: const ValueKey('courier-create-first-folder'),
                     tooltip: l10nOf(context).uiNewFolderA71199,
@@ -5508,9 +5586,7 @@ class _CourierHomeState extends State<_CourierHome> {
             ),
           ))),
           // Simple mode: one list of chats, no filters or folders.
-          if (!_showArchived &&
-              query.isEmpty &&
-              widget.controller.userMode != UserMode.minimal &&
+          if (!_showArchived && query.isEmpty && !minimal &&
               (!widget.wide || networks.isNotEmpty))
             SizedBox(
               key: const ValueKey('courier-source-tabs'),
@@ -5518,26 +5594,16 @@ class _CourierHomeState extends State<_CourierHome> {
               child: HorizontalChipRow(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 children: [
-                  if (networks.isNotEmpty)
-                    for (final (source, label) in [
-                      ('all', l10nOf(context).uiAllChats398E5B),
-                      ('conest', 'Conest'),
-                      for (final network in networks)
-                        (network.id, network.label),
-                    ]) ...[
-                      if (source != 'all') const SizedBox(width: 8),
-                      _folderTab(label, _activeFolderId == 'all' && _source == source,
-                        () => setState(() { _activeFolderId = 'all'; _source = source; }),
-                        key: source == 'all' ? _folderTabKeys.putIfAbsent('all', GlobalKey.new) : null),
-                    ]
-                  else if (!widget.wide)
-                    _folderTab(l10nOf(context).uiAllChats398E5B, _activeFolderId == 'all',
-                      () => setState(() { _activeFolderId = 'all'; _source = 'all'; }),
-                      key: _folderTabKeys.putIfAbsent('all', GlobalKey.new)),
-                  if (!widget.wide) for (final folder in widget.controller.chatFolders)
+                  _folderTab(l10nOf(context).uiAllChats398E5B, _activeFolderId == 'all' && _source == 'all',
+                    () => setState(() { _activeFolderId = 'all'; _source = 'all'; })),
+                  for (final (source, label) in sources) ...[
+                    const SizedBox(width: 8),
+                    _folderTab(label, _activeFolderId == 'all' && _source == source,
+                      () => setState(() { _activeFolderId = 'all'; _source = source; })),
+                  ],
+                  if (!widget.wide) for (final folder in folders)
                     _folderTab(folder.name, _activeFolderId == folder.id,
                       () => setState(() { _activeFolderId = folder.id; _source = 'all'; }),
-                      key: _folderTabKeys.putIfAbsent(folder.id, GlobalKey.new),
                       onLongPress: () => _editFolder(folder)),
                   if (!widget.wide) const SizedBox(width: 8),
                   if (!widget.wide) IconButton(
@@ -5601,10 +5667,12 @@ class _CourierHomeState extends State<_CourierHome> {
             ),
           ),
           Expanded(
-            child: GestureDetector(
-              onHorizontalDragEnd: !_showArchived && query.isEmpty &&
-                      widget.controller.userMode != UserMode.minimal
-                  ? _swipeFolder : null,
+            child: CourierFolderSwipe(
+              owner: widget.controller.nostrSettingsOwner,
+              allowDrag: widget.canaryFeatures && !widget.wide,
+              onStep: !_showArchived && query.isEmpty && !minimal &&
+                      (folders.isNotEmpty || (!widget.wide && sources.isNotEmpty && widget.canaryFeatures))
+                  ? (direction) => _stepFolder(direction, sources: sources) : null,
               child: ListView.builder(
                 key: const ValueKey('courier-chat-list'),
                 padding: const EdgeInsets.only(bottom: 88),

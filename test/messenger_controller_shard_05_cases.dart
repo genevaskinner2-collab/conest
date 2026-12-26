@@ -2,6 +2,7 @@ part of 'messenger_controller_test.dart';
 
 void registerMessengerControllerShard05() {
   _registerContactScaling();
+  _registerCourierFolders();
   _registerLargeHistoryBenchmark();
   group('Read marks', () {
     test(

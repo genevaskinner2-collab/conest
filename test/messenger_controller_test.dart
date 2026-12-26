@@ -190,6 +190,7 @@ part 'g9_nostr_timeout_cases.dart';
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
 part 'contact_scaling_cases.dart';
+part 'courier_folder_cases.dart';
 part 'large_history_benchmark_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
