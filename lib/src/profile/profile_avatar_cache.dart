@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+
 /// Opaque identifiers from the authenticated provider, never download URLs.
 typedef ProfileAvatarKey = ({String profileId, String revision});
 
@@ -29,11 +31,15 @@ final class ProfileAvatarCache {
   final _entries = <ProfileAvatarKey, Uint8List>{};
   final _pending = <ProfileAvatarKey, _PendingPreview>{};
   int _bytes = 0;
-  bool _closed = false;
+  final _closed = ValueNotifier(false);
+
+  /// Hide even an already decoded preview when this session ends. Hosts
+  /// must listen while displaying it and release their own image references.
+  ValueListenable<bool> get closed => _closed;
 
   // A cache hit or completed read may still be awaiting delivery when
   // the user signs out. Check the session as the future resolves.
-  Uint8List? _ifOpen(Uint8List? bytes) => _closed ? null : bytes;
+  Uint8List? _ifOpen(Uint8List? bytes) => _closed.value ? null : bytes;
 
   // UTF-8 replaces isolated surrogates with U+FFFD. Never let distinct
   // cache keys address the same provider resource through that conversion.
@@ -45,7 +51,9 @@ final class ProfileAvatarCache {
   /// Use a new revision whenever a provider changes the picture. Never
   /// queue excess work or substitute another revision on a cache miss.
   Future<Uint8List?> preview(ProfileAvatarKey key) {
-    if (_closed || !_validPart(key.profileId) || !_validPart(key.revision)) {
+    if (_closed.value ||
+        !_validPart(key.profileId) ||
+        !_validPart(key.revision)) {
       return Future.value(null);
     }
     final hit = _entries.remove(key);
@@ -77,7 +85,7 @@ final class ProfileAvatarCache {
         // The provider can close before or during a shared read.
         return;
       }
-      if (_closed ||
+      if (_closed.value ||
           bytes == null ||
           bytes.isEmpty ||
           bytes.length > maxThumbnailBytes) {
@@ -100,12 +108,13 @@ final class ProfileAvatarCache {
   }
 
   void close() {
-    _closed = true;
+    if (_closed.value) return;
     _entries.clear();
     _bytes = 0;
     for (final pending in _pending.values) {
       pending.request.complete(null);
     }
     _pending.clear();
+    _closed.value = true;
   }
 }
