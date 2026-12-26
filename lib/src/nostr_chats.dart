@@ -120,7 +120,8 @@ class NostrChat {
     }
     final rows = json['messages'];
     final messages = <NostrChatMessage>[
-      if (rows is List) for (final row in rows) ?NostrChatMessage.fromJson(row),
+      if (rows is List)
+        for (final row in rows) ?NostrChatMessage.fromJson(row),
     ];
     final subject = json['subject'];
     final unread = json['unread'];
