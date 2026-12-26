@@ -13,6 +13,7 @@ class _Session implements XmppSession {
   final sent = <XmppElement>[];
   final pending = Completer<void>();
   final second = Completer<void>();
+  bool refuseSecond = false;
 
   @override
   String get jid => 'me@example.test';
@@ -35,6 +36,7 @@ class _Session implements XmppSession {
   Future<void> send(XmppElement stanza) {
     sent.add(stanza);
     if (sent.length > 2) fail('Unexpected extra reaction');
+    if (sent.length == 2 && refuseSecond) throw StateError('queue full');
     return sent.length == 1 ? pending.future : second.future;
   }
 
@@ -228,12 +230,48 @@ void main() {
     expect(current().reactions, isEmpty);
   });
 
-  test('a failed newer send cannot revive the superseded choice', () async {
+  test('a full queue preserves the last accepted reaction', () async {
+    session.refuseSecond = true;
+    final first = client.react(_peer, 'm', {'👍'});
+    await expectLater(client.react(_peer, 'm', {'🎉'}), throwsStateError);
+    expect(session.sent, hasLength(2));
+    react();
+    session.pending.complete();
+    await first;
+    expect(current().reactions, {
+      '👍': {_peer, session.jid},
+    });
+  });
+
+  test('a later refusal leaves the acknowledged selection intact', () async {
     final first = client.react(_peer, 'm', {'👍'});
     final last = client.react(_peer, 'm', {'🎉'});
+    session.pending.complete();
+    await first;
     final failed = expectLater(last, throwsStateError);
     session.second.completeError(StateError('offline'));
     await failed;
+    expect(current().reactions, {
+      '👍': {session.jid},
+    });
+  });
+
+  test('a refused clear does not discard a successful reaction', () async {
+    final first = client.react(_peer, 'm', {'👍'});
+    final clear = client.react(_peer, 'm', {});
+    final failed = expectLater(clear, throwsStateError);
+    session.second.completeError(StateError('offline'));
+    await failed;
+    session.pending.complete();
+    await first;
+    expect(current().reactions['👍'], {session.jid});
+  });
+
+  test('a refused replacement cannot override an external change', () async {
+    session.refuseSecond = true;
+    final first = client.react(_peer, 'm', {'👍'});
+    await expectLater(client.react(_peer, 'm', {'🎉'}), throwsStateError);
+    retract();
     session.pending.complete();
     await first;
     expect(current().reactions, isEmpty);
