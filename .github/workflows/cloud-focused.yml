@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: WebDAV handoff at 48edd2ebd0
+run-name: WebDAV handoff at aec060cf23
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 48edd2ebd03d12242d2e2f94f6484c55d2fb1a4f
+          ref: aec060cf23fc8cdd8bba927073ce6f8475f99e3c
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
