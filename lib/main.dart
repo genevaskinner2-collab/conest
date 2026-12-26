@@ -10092,8 +10092,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
       return;
     }
     _initialPositionScheduled = true;
-    _anchoredFirstUnreadId =
-        timeline.messages.where(timeline.isUnread).firstOrNull?.id;
+    _anchoredFirstUnreadId = timeline.firstUnreadId;
     // reverse:true ListView opens at offset 0 = latest message. The flag
     // still gates the read-sweep so we keep it; the post-frame callback is
     // a single shot with no scroll work.
@@ -11127,7 +11126,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
               child: Builder(
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
-                  late final unreadCount = messages.where(timeline.isUnread).length;
+                  late final unreadCount = timeline.unreadCount;
                   return StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
@@ -12247,8 +12246,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
       return;
     }
     _initialPositionScheduled = true;
-    _anchoredFirstUnreadId =
-        timeline.messages.where(timeline.isUnread).firstOrNull?.id;
+    _anchoredFirstUnreadId = timeline.firstUnreadId;
     // With the reverse:true ListView, the default scroll position is offset
     // 0 = latest message — no jumpTo needed. The only post-frame work is to
     // surface the oldest unread message (if any) so the user can scroll up
@@ -13230,7 +13228,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               child: Builder(
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
-                  late final unreadCount = messages.where(timeline.isUnread).length;
+                  late final unreadCount = timeline.unreadCount;
                   return StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(

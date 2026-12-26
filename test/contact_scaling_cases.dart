@@ -1909,6 +1909,101 @@ void _registerContactScaling() {
     },
   );
 
+  test('Chat timelines reuse only verified visible immutable order', () async {
+    final vault = _MemoryVaultStore();
+    final now = DateTime.utc(2026, 1, 1);
+    final conversations = <ConversationRecord>[];
+    vault._snapshot = vault._snapshot.copyWith(conversations: conversations);
+    final owner = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Owner',
+      createIdentity: false,
+      vaultStore: vault,
+      nowProvider: () => now,
+    );
+    addTearDown(owner.dispose);
+    ChatMessage row(int i, {bool journal = false}) => ChatMessage(
+      id: 'm$i',
+      conversationId: 'chat',
+      senderDeviceId: 'peer',
+      recipientDeviceId: 'owner',
+      body: 'note $i',
+      outbound: false,
+      state: DeliveryState.delivered,
+      createdAt: now.subtract(Duration(seconds: 512 - i)),
+      groupHistoryLamport: journal ? i : null,
+      groupHistoryAuthorDeviceId: journal ? 'peer' : null,
+      groupHistorySequence: journal ? i : null,
+      groupHistoryEventId: journal ? 'e$i' : null,
+    );
+    for (final group in [false, true]) {
+      ConversationRecord chat(List<ChatMessage> messages) => ConversationRecord(
+        id: 'chat',
+        peerDeviceId: 'chat',
+        kind: group ? ConversationKind.group : ConversationKind.direct,
+        lastReadAt: now.subtract(const Duration(seconds: 2)),
+        messages: messages,
+      );
+      ChatTimeline panel() => ChatTimeline(owner, 'chat', group: group);
+      void check(ConversationRecord record, {bool reuse = false}) {
+        conversations
+          ..clear()
+          ..add(record);
+        final expected = group
+            ? owner.messagesForGroup('chat')
+            : owner.messagesFor('chat');
+        final unprimed = panel();
+        expect(unprimed.messages, orderedEquals(expected));
+        final summary = ChatListIndex(owner).summary('chat', group: group);
+        final timeline = panel();
+        expect(timeline.messages, orderedEquals(expected));
+        final unread = expected.where(timeline.isUnread);
+        expect(summary.unread, unread.length);
+        expect(timeline.unreadCount, unread.length);
+        expect(timeline.firstUnreadId, unread.firstOrNull?.id);
+        expect(unprimed.firstUnreadId, timeline.firstUnreadId);
+        expect(unprimed.unreadCount, timeline.unreadCount);
+        expect(
+          identical(timeline.messages, record.messages),
+          reuse,
+          reason: 'group=$group',
+        );
+        if (reuse) {
+          expect(() => timeline.messages[0] = row(0), throwsUnsupportedError);
+        }
+      }
+
+      ConversationRecord decoded(List<ChatMessage> messages) =>
+          ConversationRecord.fromJson(chat(messages).toJson());
+      final sorted = decoded([for (var i = 1; i <= 512; i++) row(i)]);
+      check(sorted, reuse: true);
+      expect(panel().unreadCount, 2);
+      expect(panel().firstUnreadId, 'm511');
+      check(sorted.copyWith(lastReadAt: now), reuse: true);
+      expect(panel().unreadCount, 0);
+      expect(panel().firstUnreadId, isNull);
+      check(decoded([row(512), row(511), row(3)]));
+      expect(panel().firstUnreadId, 'm511');
+      check(decoded([row(1), row(511).copyWith(deleted: true), row(512)]));
+      expect(panel().firstUnreadId, 'm512');
+      check(decoded([row(1), row(2).copyWith(body: '   '), row(3)]));
+      check(decoded([row(1), row(1).copyWith(body: 'duplicate'), row(3)]));
+      if (group) {
+        check(
+          decoded([row(1, journal: true), row(2, journal: true)]),
+          reuse: true,
+        );
+        check(decoded([row(1, journal: true), row(2)]));
+      }
+      final mutable = [row(1), row(2)];
+      final external = chat(UnmodifiableListView(mutable));
+      check(external);
+      mutable[0] = row(3);
+      check(external);
+      expect(panel().messages.last.id, 'm3');
+    }
+  });
+
   test('group previews follow order, mutations and profile replacement', () async {
     final now = DateTime.utc(2026, 1, 1);
     final relay = _FakeRelayClient();
@@ -2140,17 +2235,24 @@ void _registerContactScaling() {
       expect(scans() - before, 2);
       final savedTarget = controller.savedMessagesContact!;
       final previous = first.summary(me).last!;
+      final original = ChatTimeline(controller, me).messages;
+      expect(original.single, same(previous));
       await controller.editMessage(
         contact: savedTarget,
         messageId: previous.id,
         body: 'edited',
       );
       expect(ChatListIndex(controller).summary(me).last?.body, 'edited');
+      final edited = ChatTimeline(controller, me).messages;
+      expect(edited.single.body, 'edited');
+      expect(original.single.body, 'original');
+      expect(() => edited[0] = previous, throwsUnsupportedError);
       await controller.deleteMessage(
         contact: savedTarget,
         messageId: previous.id,
       );
       expect(ChatListIndex(controller).summary(me).last, isNull);
+      expect(ChatTimeline(controller, me).messages, isEmpty);
       await controller.sendMessage(contact: savedTarget, body: 'replacement');
       final afterSend = scans();
       expect(ChatListIndex(controller).lastDirectMessage(me)?.body, 'replacement');
@@ -2158,13 +2260,17 @@ void _registerContactScaling() {
       expect(ChatListIndex(controller).summary(me).unread, 0);
       expect(scans() - afterSend, 1);
       expect(first.summary(me).last?.body, 'original');
+      expect(ChatTimeline(controller, me).messages.single.body, 'replacement');
       await controller.resetIdentity();
       expect(ChatListIndex(controller).summary('peer').last, isNull);
+      expect(ChatListIndex(controller).summary(me).last, isNull);
       vault._snapshot = decoded;
       await controller.initialize();
       final restoredAgain = scans();
       expect(ChatListIndex(controller).summary('peer').last, same(expected));
       expect(scans() - restoredAgain, 1);
+      expect(ChatListIndex(controller).summary(me).last?.body, 'original');
+      expect(ChatTimeline(controller, me).messages.single.body, 'original');
     },
   );
 
