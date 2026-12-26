@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: XMPP slot read at a2bb45cd44
+run-name: XMPP slot read at 76ebf028c2
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a2bb45cd44260dea769919c49760e4eb5df845d0
+          ref: 76ebf028c2defd647dedcdd35cb8ce86795858cd
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
