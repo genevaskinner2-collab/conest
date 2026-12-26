@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Concurrent corrections at 1a76bf22ad
+run-name: Concurrent corrections at bd6742a6f7
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1a76bf22ade2c3d319821c0c8e850937e3a0fa87
+          ref: bd6742a6f78657eb122cc3ab63a48c7b3648f458
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
