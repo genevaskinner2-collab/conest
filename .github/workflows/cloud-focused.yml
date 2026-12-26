@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: WebDAV grant checks at afc4172178
+run-name: WebDAV grant checks at 15b8e8112b
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: afc417217801f534bccc76ee73b9ea6a25797291
+          ref: 15b8e8112bb592c8cf00864955d429721bfdfc1d
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
