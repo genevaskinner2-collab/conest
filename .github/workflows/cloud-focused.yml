@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: XMPP slot request at a7bfcc6596
+run-name: Profile name import at c7379574b1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a7bfcc6596cbc83c79bdfc3884a1b3b1ee970a4d
+          ref: c7379574b1c1094ff667945fe214bce9f81e66ff
           fetch-depth: 5
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check d1cc5c1d470911ce96a4310cd3332f2c19fc2c7b HEAD
+        run: git diff --check 3043b15a0f4bb6a835306cd30aace0b858bb9931 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/xmpp/xmpp_xml.dart lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,9 +38,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            crypto: 3.0.7
-            xml: 6.6.1
-            petitparser: 7.0.2
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -54,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart || {
-            dart format lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart || {
+            dart format lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart
+            git diff -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart
+            git restore -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/xmpp_slot_request.dart test/transfer/file_providers/xmpp_slot_request_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/xmpp_slot_request_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_name_import_test.dart
