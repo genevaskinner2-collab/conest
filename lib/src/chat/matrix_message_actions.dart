@@ -19,7 +19,7 @@ Set<MessageAction> matrixMessageActions(
       item.eventId.isEmpty ||
       item.kind == MatrixItemKind.membership ||
       item.kind == MatrixItemKind.redacted ||
-      !identical(client.timeline(roomId)[item.eventId], item)) {
+      !identical(client.loadedTimeline(roomId)?[item.eventId], item)) {
     return const {};
   }
 
