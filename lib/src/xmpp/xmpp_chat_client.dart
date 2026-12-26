@@ -148,6 +148,7 @@ class XmppChatClient {
   XmppChats get chats => _chats();
 
   bool _started = false;
+  int _clientGeneration = 0;
   String? _uploadService;
   int? _uploadMaxBytes;
   final Map<String, String?> _mamQueries = {};
@@ -172,6 +173,7 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _clientGeneration++;
     session.removeListener(onStanza: _onStanza, onConnected: _onConnected);
     if (ownsSession) await session.stop();
   }
@@ -1224,10 +1226,23 @@ class XmppChatClient {
   Future<void> react(String jid, String id, Set<String> emoji) async {
     final chat = _chat(jid);
     final message = chat.messages.where((m) => m.id == id).firstOrNull;
-    if (message == null || message.retracted) return;
+    if (!_started || message == null || message.retracted) return;
     final target = chat.room ? message.stanzaId : message.id;
     if (target == null) throw StateError('The room has not confirmed it yet.');
     final me = chat.room ? (chat.nick ?? _defaultNick) : this.jid;
+    final generation = _clientGeneration;
+    final chatIdentity = chat.incarnation;
+    final revision = message.revision;
+    final room = chat.room;
+    final nick = chat.nick;
+    final request = chat.request;
+    final encryption = chat.encryption;
+    // The local update must match the bounded selection sent on the wire.
+    final selected = Set<String>.unmodifiable(emoji.take(16));
+    final ownBefore = {
+      for (final entry in message.reactions.entries)
+        if (entry.value.contains(me)) entry.key,
+    };
     final reaction = _message(chat, session.newId())
       ..add(
         XmppElement(
@@ -1235,32 +1250,53 @@ class XmppChatClient {
           xmlns: XmppNs.reactions,
           attributes: {'id': target},
           children: [
-            for (final symbol in emoji.take(16))
+            for (final symbol in selected)
               XmppElement('reaction', text: symbol),
           ],
         ),
       )
       ..add(XmppElement('store', xmlns: XmppNs.hints));
-    // The menu, encryption and send can all outlive the target. Never
-    // attach a late reaction to a retraction or a different sender's id.
-    bool stillAvailable(XmppChatMessage m) =>
-        m.id == id &&
-        m.from == message.from &&
-        (!chat.room || m.stanzaId == target) &&
-        !m.retracted;
+    bool stillAvailable(XmppChatMessage m) {
+      if (m.id != id ||
+          m.retracted ||
+          !identical(m.revision, revision) ||
+          (room && m.stanzaId != target)) {
+        return false;
+      }
+      final ownNow = {
+        for (final entry in m.reactions.entries)
+          if (entry.value.contains(me)) entry.key,
+      };
+      return ownNow.length == ownBefore.length && ownNow.containsAll(ownBefore);
+    }
+
+    bool current() {
+      final live = chats.chats[jid];
+      return _started &&
+          generation == _clientGeneration &&
+          live != null &&
+          identical(live.incarnation, chatIdentity) &&
+          live.room == room &&
+          live.nick == nick &&
+          live.request == request &&
+          live.encryption == encryption &&
+          live.messages.any(stillAvailable);
+    }
+
     // A reaction to an encrypted message is encrypted as well (OMEMO 2).
     if (message.security != XmppSecurity.plain) {
       await _encryptStanza(chat, reaction, mustEncrypt: true);
-      if (chats.chats[jid]?.messages.any(stillAvailable) != true) return;
     }
+    if (!current()) return;
     await session.send(reaction);
+    if (!current()) return;
     _update(
       (chats) => chats.updateMessage(jid, stillAvailable, (m) {
         final next = <String, Set<String>>{
           for (final MapEntry(:key, :value) in m.reactions.entries)
             key: {...value}..remove(me),
         };
-        for (final symbol in emoji) {
+        for (final symbol in selected) {
           (next[symbol] ??= {}).add(me);
         }
         next.removeWhere((_, senders) => senders.isEmpty);
