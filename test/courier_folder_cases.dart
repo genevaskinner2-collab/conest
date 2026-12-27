@@ -113,6 +113,32 @@ void _registerCourierFolders() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Courier folder drawer opens a lazy searchable contact list', (
+    tester,
+  ) async {
+    await showHome(tester);
+    final l = l10nOf(tester.element(list));
+    await tester.tap(find.byIcon(Icons.menu));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip(l.uiMyInviteF80A7A), findsOneWidget);
+    await tester.tap(find.text(l.uiContactsB0DD61));
+    await tester.pumpAndSettle();
+    final contacts = find.byKey(const ValueKey('courier-contact-list'));
+    expect(
+      tester.widget<ListView>(contacts).childrenDelegate,
+      isA<SliverChildBuilderDelegate>(),
+    );
+    await tester.enterText(find.byType(TextField), 'absent');
+    await tester.pumpAndSettle();
+    expect(find.text(l.uiNoContactsFound816015), findsOneWidget);
+    await tester.tap(find.byTooltip(l.uiClearSearch67300D));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bob'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hello Bob'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Courier folder phone search replaces the title in place', (
     tester,
   ) async {

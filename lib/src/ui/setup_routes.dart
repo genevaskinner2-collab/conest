@@ -48,6 +48,22 @@ String _hint(AppLocalizations l, TransportKind route) => switch (route) {
   _ => l.setupService,
 };
 
+IconData _routeIcon(TransportKind route) => switch (route) {
+  TransportKind.lan || TransportKind.localSend => Icons.wifi,
+  TransportKind.iroh => Icons.swap_horiz,
+  TransportKind.conestRelay => Icons.dns_outlined,
+  TransportKind.optical => Icons.qr_code_scanner,
+  TransportKind.deltaChat => Icons.mail_outline,
+  TransportKind.reticulum ||
+  TransportKind.meshtastic ||
+  TransportKind.meshCore => Icons.settings_input_antenna,
+  TransportKind.bitchat => Icons.bluetooth,
+  TransportKind.tor => Icons.shield_outlined,
+  TransportKind.nostr => Icons.hub_outlined,
+  TransportKind.matrix || TransportKind.xmpp => Icons.forum_outlined,
+  TransportKind.telegram || TransportKind.discord => Icons.smart_toy_outlined,
+};
+
 bool _supported(MessengerController c, TransportKind route) => switch (route) {
   TransportKind.tor => c.torAvailable,
   TransportKind.bitchat => c.bitchatAvailable,
@@ -292,15 +308,26 @@ class _SetupReportState extends State<SetupReport> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          setup.busy ? l.setupRunning : l.setupResults,
-          style: Theme.of(context).textTheme.titleLarge,
+        Semantics(
+          header: true,
+          liveRegion: true,
+          child: Text(
+            setup.busy ? l.setupRunning : l.setupResults,
+            style: Theme.of(
+              context,
+            ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+          ),
         ),
         if (setup.busy && states.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
-            child: LinearProgressIndicator(value: completed / states.length),
-          ),
+            child: LinearProgressIndicator(
+              value: completed / states.length,
+              borderRadius: BorderRadius.circular(4),
+            ),
+          )
+        else
+          const Divider(height: 24, thickness: 0),
         // Keep each retry target in place while other checks finish.
         for (final entry in states.entries)
           _result(context, entry.key, entry.value),
@@ -356,12 +383,23 @@ class _SetupReportState extends State<SetupReport> {
     return ListTile(
       key: ValueKey('setup-result-${kind.name}'),
       contentPadding: EdgeInsets.zero,
-      leading: Icon(
-        supported && blocked == null ? icon : Icons.block,
-        color: supported && blocked == null ? color : colors.onSurfaceVariant,
+      leading: CircleAvatar(
+        radius: 18,
+        backgroundColor: colors.surfaceContainerHighest,
+        child: Icon(
+          supported && blocked == null ? icon : Icons.block,
+          size: 21,
+          color: supported && blocked == null ? color : colors.onSurfaceVariant,
+        ),
       ),
-      title: Text(kind.label),
-      subtitle: Text(signup ? '$subtitle\n${l.setupSignup}' : subtitle),
+      title: Text(
+        kind.label,
+        style: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+      subtitle: Text(
+        signup ? '$subtitle\n${l.setupSignup}' : subtitle,
+        style: TextStyle(color: colors.onSurfaceVariant),
+      ),
       trailing: retry
           ? IconButton(
               tooltip: '${l.uiRetry9F5CD8} · ${kind.label}',
@@ -584,29 +622,67 @@ class _RouteChoicesState extends State<RouteChoices> {
             Expanded(
               child: Text(
                 widget.guided ? l.setupGuided : l.setupManual,
-                style: theme.textTheme.headlineSmall,
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            if (widget.guided) Text('${index + 1} / ${routes.length}'),
+            if (widget.guided)
+              Text(
+                '${index + 1} / ${routes.length}',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
           ],
         ),
         const SizedBox(height: 16),
         if (widget.guided) ...[
-          LinearProgressIndicator(value: (index + 1) / routes.length),
+          LinearProgressIndicator(
+            value: (index + 1) / routes.length,
+            borderRadius: BorderRadius.circular(4),
+          ),
+          const SizedBox(height: 28),
+          Center(
+            child: CircleAvatar(
+              radius: 32,
+              backgroundColor: theme.colorScheme.primary.withValues(alpha: .12),
+              child: Icon(
+                _routeIcon(kind),
+                color: theme.colorScheme.primary,
+                size: 30,
+              ),
+            ),
+          ),
           const SizedBox(height: 12),
           Semantics(
             liveRegion: true,
             header: true,
-            child: Text(kind.label, style: theme.textTheme.titleLarge),
+            child: Text(
+              kind.label,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
           ),
           if (automaticRoutes.contains(kind))
             Text(
               l.setupRecommended,
-              style: TextStyle(color: theme.colorScheme.primary),
+              textAlign: TextAlign.center,
+              style: theme.textTheme.labelLarge?.copyWith(
+                color: theme.colorScheme.primary,
+              ),
             ),
           const SizedBox(height: 12),
-          Text(_hint(l, kind)),
-          const SizedBox(height: 24),
+          Text(
+            _hint(l, kind),
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyLarge?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 28),
           Row(
             children: [
               Expanded(
@@ -627,12 +703,25 @@ class _RouteChoicesState extends State<RouteChoices> {
             ],
           ),
         ] else ...[
+          const Divider(height: 1, thickness: 0),
           for (final route in routes)
             ListTile(
               key: ValueKey('setup-manual-${route.name}'),
               contentPadding: EdgeInsets.zero,
-              title: Text(route.label),
-              subtitle: Text(_hint(l, route)),
+              minLeadingWidth: 24,
+              horizontalTitleGap: 12,
+              leading: Icon(
+                _routeIcon(route),
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              title: Text(
+                route.label,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                _hint(l, route),
+                style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+              ),
               trailing: Switch(
                 value: _configured(c, route),
                 onChanged: busy ? null : (value) => _choose(route, value),
