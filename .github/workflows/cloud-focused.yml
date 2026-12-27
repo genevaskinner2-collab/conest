@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Local piece deadline at 1890c9998e
+run-name: Local directory replacement at feea496d86
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1890c9998efa1d89d9c646a30131176ab51205de
+          ref: feea496d868e13ba7bb99159676b10a4c9be718d
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 7ff79c5796e6a832c11e1e0920d6db3b13852640 HEAD
+        run: git diff --check 1e269a343c1389136e54da0d5b4eb1699ca2f249 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -52,17 +52,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart || {
-            dart format lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart || {
+            dart format lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart
+            git diff -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart
+            git restore -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_piece.dart test/transfer/file_providers/local_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/owned_piece.dart lib/src/transfer/file_providers/local_create.dart test/transfer/file_providers/local_create_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/local_piece_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/local_create_test.dart
