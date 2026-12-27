@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Profile name encoding at 50d5703be8
+run-name: Temporary vault sweep at 7b7d800e07
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 50d5703be81ecfcfa6642c60ec29a95317bf9cfc
+          ref: 7b7d800e07f2cfd1c695ed89df7f6bfdc65cd980
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check c7379574b1c1094ff667945fe214bce9f81e66ff HEAD
+        run: git diff --check c83b412536091adebb343b2043841ed2259718d7 HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,6 +38,7 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            path: 1.9.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -51,17 +52,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart || {
-            dart format lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart || {
+            dart format lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+            git diff -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+            git restore -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_name_import_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/temporary_vault_files_test.dart
