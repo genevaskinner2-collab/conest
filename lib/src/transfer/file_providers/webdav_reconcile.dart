@@ -1,17 +1,13 @@
-import 'dart:async';
-import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
+import 'owned_piece.dart';
+import 'provider.dart';
 
-/// Fresh local grant pinned to one account and owned HTTPS collection.
-/// Authenticate all three fields together against the current transfer.
-abstract interface class DavReadGrant {
-  bool allows(String binding, int length, String digest);
-
-  /// GET one direct child, refusing redirects, retries and compression.
-  /// Supply bounded chunks in order until [accept] returns false or the
-  /// request is cancelled. Return the status only after the body ends.
+/// Fresh grant pinned to one account and owned HTTPS collection.
+abstract interface class DavReadGrant implements PieceGrant {
+  /// One direct child, refusing redirects, retries and compression. Verify
+  /// the pinned grant before GET. Supply bounded chunks in order until
+  /// [accept] refuses or cancellation. Return status only at exact EOF.
   Future<int> getPiece(
     String binding,
     bool Function(Uint8List) accept,
@@ -19,57 +15,27 @@ abstract interface class DavReadGrant {
   );
 }
 
-/// Read-only check after a lost PUT response or a precondition conflict.
-/// A match says nothing about ownership or delivery. A failed check never
-/// proves absence. Neither result authorizes a write or deletion.
+/// Read-only check after a lost PUT response or conflict. A match proves
+/// neither ownership nor delivery. Failure never proves absence.
 final class DavReconciliation {
-  DavReconciliation(this._grant);
-
+  DavReconciliation(this._grant) : _attempt = PieceAttempt(_grant);
   final DavReadGrant _grant;
-  final _stop = Completer<void>();
-  bool _started = false;
+  final PieceAttempt _attempt;
 
-  void cancel() {
-    if (!_stop.isCompleted) _stop.complete();
-  }
+  void cancel() => _attempt.cancel();
 
-  static bool _valid(String value) =>
-      value.length == 64 && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
-
-  static Future<String> _hash(Uint8List bytes) =>
-      Isolate.run(() => sha256.convert(bytes).toString());
-
-  /// Cancel on expiry, revocation or timeout. Restart with a fresh grant.
-  Future<bool> matches(String binding, int length, String digest) async {
-    if (_started ||
-        _stop.isCompleted ||
-        !_valid(binding) ||
-        !_valid(digest) ||
-        length < 1 ||
-        length > 4 * 1024 * 1024) {
-      return false;
-    }
-    _started = true;
-    // A grant lookup can itself trigger cancellation on account change.
-    bool authorized() {
-      try {
-        return !_stop.isCompleted &&
-            _grant.allows(binding, length, digest) &&
-            !_stop.isCompleted;
-      } on Exception {
-        // Chunk callbacks can run outside the GET future.
-        return false;
-      }
-    }
-
+  Future<bool> matches(ProviderDescriptor descriptor) async {
+    if (!_attempt.start(descriptor)) return false;
+    var reading = true;
     try {
-      if (!authorized()) return false;
-      final bytes = Uint8List(length);
+      if (!_attempt.current(descriptor)) return false;
+      final bytes = Uint8List(descriptor.length);
       var offset = 0;
-      var reading = true;
       bool accept(Uint8List chunk) {
-        if (!reading || _stop.isCompleted) return false;
-        if (chunk.isEmpty || chunk.length > length - offset || !authorized()) {
+        if (!reading) return false;
+        if (chunk.isEmpty ||
+            chunk.length > bytes.length - offset ||
+            !_attempt.current(descriptor)) {
           cancel();
           return false;
         }
@@ -78,16 +44,17 @@ final class DavReconciliation {
         return true;
       }
 
-      final status = await Future.any<int?>([
-        _grant.getPiece(binding, accept, _stop.future),
-        _stop.future.then((_) => null),
-      ]);
+      final status = await _attempt.wait(
+        _grant.getPiece(descriptor.binding, accept, _attempt.cancelled),
+      );
       reading = false;
-      if (_stop.isCompleted || status != 200 || offset != length) return false;
-      return await _hash(bytes) == digest && authorized();
+      if (status != 200 || offset != bytes.length) return false;
+      return await PieceAttempt.digest(bytes) == descriptor.digest &&
+          _attempt.current(descriptor);
     } on Exception {
       return false;
     } finally {
+      reading = false;
       cancel();
     }
   }
