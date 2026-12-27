@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Avatar cache revocation at c0acf39ee3
+run-name: Avatar cache revocation at b2616b97a9
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c0acf39ee385efd57b05283bbcb0bb6b0f31454d
+          ref: b2616b97a901fc1dad49a8114fd32d1448603e4f
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
