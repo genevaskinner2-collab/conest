@@ -100,6 +100,31 @@ void main() {
     expect(HybridClock.parse('0|a'), const HybridClock(0, 'a'));
   });
 
+  test('the last available tick stays exhausted after restart', () {
+    const limit = 8640000000000000;
+    final previous = HybridClock.parse('${limit - 1}|peer')!;
+    expect(previous.canAdvance, isTrue);
+
+    final last = HybridClock.next(
+      nowMilliseconds: 5,
+      deviceId: 'local',
+      lastSeen: previous,
+    );
+    expect(last.milliseconds, limit);
+    expect(last.canAdvance, isFalse);
+
+    final restored = HybridClock.parse(last.encode())!;
+    expect(restored.canAdvance, isFalse);
+    expect(
+      () => HybridClock.next(
+        nowMilliseconds: 6,
+        deviceId: 'other',
+        lastSeen: restored,
+      ),
+      throwsStateError,
+    );
+  });
+
   test('a local write cannot persist an unreadable clock', () {
     expect(
       () => HybridClock.next(nowMilliseconds: 5, deviceId: ''),

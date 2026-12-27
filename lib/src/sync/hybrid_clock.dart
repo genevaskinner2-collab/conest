@@ -15,6 +15,9 @@ class HybridClock implements Comparable<HybridClock> {
   // Dart DateTime supports up to 100 million days from the epoch.
   static const int _maxMillis = 100000000 * Duration.millisecondsPerDay;
 
+  /// Whether a later millisecond still fits in a Dart DateTime.
+  bool get canAdvance => milliseconds < _maxMillis;
+
   /// Create a local write strictly after [lastSeen].
   factory HybridClock.next({
     required int nowMilliseconds,
@@ -27,7 +30,7 @@ class HybridClock implements Comparable<HybridClock> {
     if (nowMilliseconds < 0 || nowMilliseconds > _maxMillis) {
       throw RangeError.value(nowMilliseconds, 'nowMilliseconds');
     }
-    if (lastSeen != null && lastSeen.milliseconds >= _maxMillis) {
+    if (lastSeen != null && !lastSeen.canAdvance) {
       throw StateError('Cannot advance past the last representable time');
     }
     final after = lastSeen == null ? 0 : lastSeen.milliseconds + 1;
