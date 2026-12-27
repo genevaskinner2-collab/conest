@@ -44,6 +44,32 @@ class _TestDirectory extends Fake implements Directory {
   }
 }
 
+// Simulate a sweep that misses one entry while deleting its siblings.
+class _PartialListing extends _TestDirectory {
+  _PartialListing(Directory root, Directory marker)
+    : super(root, marker, '.owner-');
+
+  bool first = true;
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) {
+    final entries = super.list(recursive: recursive, followLinks: followLinks);
+    if (!first) return entries;
+    first = false;
+    return entries.where((entry) => !entry.path.endsWith('.bak'));
+  }
+
+  @override
+  Future<Directory> delete({bool recursive = false}) async {
+    expect(recursive, isFalse);
+    await real.delete();
+    return real;
+  }
+}
+
 void main() {
   late Directory parent;
 
@@ -107,6 +133,34 @@ void main() {
     },
     skip: Platform.isWindows,
   );
+
+  test('a missed backup keeps cleanup retryable without reopening', () async {
+    final base = Directory(await parent.resolveSymbolicLinks());
+    final root = await base.createTemp('conest-session-');
+    final marker = await root.createTemp('.owner-');
+    final partial = _PartialListing(root, marker);
+    final files = await IOOverrides.runZoned(
+      () => TemporaryVaultFiles.create(base),
+      createDirectory: (path) {
+        expect(path, base.path);
+        return _TestDirectory(base, partial, 'conest-session-');
+      },
+    );
+    final vault = File(p.join(root.path, 'conest.vault'));
+    final backup = File('${vault.path}.bak');
+    await vault.writeAsString('temporary');
+    await backup.writeAsString('backup');
+
+    await expectLater(files.close(), throwsStateError);
+    expect(await vault.exists(), isFalse);
+    expect(await backup.exists(), isTrue);
+    expect(await marker.exists(), isTrue);
+    expect(files.rootRemovalFailed, isFalse);
+    await expectLater(files.vaultFile(), throwsStateError);
+
+    await files.close();
+    expect(await root.exists(), isFalse);
+  });
 
   test('final removal failure never authorizes another delete', () async {
     final base = Directory(await parent.resolveSymbolicLinks());
