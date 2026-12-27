@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 queue cancellation and pacing at 4c6f181879
+run-name: M61 synthetic history and M33 block sources at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -51,21 +51,30 @@ jobs:
         run: |
           test "$(git rev-parse HEAD^)" = "$BASE"
           dart format --output=none --set-exit-if-changed "$FILE"
-      - name: Analyze pacing and cancellation tests
+      - name: Verify the benchmark registration and analyze focused tests
         run: |
-          flutter analyze --no-pub test/network_limiter_test.dart test/own_device_serve_gate_test.dart test/own_device_sync_traffic_test.dart
-      - name: Exercise queue, cancellation and pacing limits
+          git grep -n '_registerLargeHistoryBenchmark()' -- 'test/*.dart'
+          flutter analyze --no-pub test/limiter_deferral_metadata_test.dart test/block_sources_test.dart test/performance_samples_test.dart
+      - name: Check block scheduling, adapter refusal and performance samples
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: flutter test --no-pub -r expanded test/limiter_deferral_metadata_test.dart test/block_sources_test.dart test/performance_samples_test.dart
+      - name: Measure synthetic history with loopback only
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
-          flutter test --no-pub -r expanded test/network_limiter_test.dart test/own_device_serve_gate_test.dart test/own_device_sync_traffic_test.dart
-      - name: Inspect public ancestry and history benchmark coverage
-        if: ${{ !cancelled() }}
-        run: |
-          graph="$RUNNER_TEMP/public-graph.git"
-          git init --bare --quiet "$graph"
-          git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
-          git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-          git ls-files 'test/*.dart' 'tool/*.dart' 'benchmark/*.dart' | grep -Ei 'benchmark|history|perf|limit|contact|scal(e|ing)|queue|vault|budget|fairness'
-          git grep -lE 'ProcessInfo|100000|100_000|50000|50_000|270 contacts' -- 'test/*.dart' 'tool/*.dart'
+          set -euo pipefail
+          history_case() {
+            local log="$RUNNER_TEMP/history-$1-$2-$3.log"
+            sudo unshare --net /bin/bash -ec '
+              ip link set lo up
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true /usr/bin/time -f "process peak %M KiB" "$2" --no-version-check test --no-pub -r expanded --dart-define=M61_ENABLE=true --dart-define=M61_STARTUP="$3" --dart-define=M61_CONTACTS="$4" --dart-define=M61_MESSAGES="$5" --plain-name "M61 synthetic history repeated list work" test/messenger_controller_test.dart
+            ' history "$(id -un)" "$(command -v flutter)" "$1" "$2" "$3" | tee "$log"
+            grep -qF '+1: All tests passed!' "$log"
+            grep -qF "contacts=$2 " "$log"
+            grep -qF "messages=$3 " "$log"
+          }
+          history_case true 25 10000
+          history_case true 270 100000
+          history_case false 270 100000
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
