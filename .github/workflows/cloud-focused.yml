@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 legacy preservation control at 11d19ba8f5
+run-name: M33 settings, storage and traffic at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -16,13 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     env:
-      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+      TARGET: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
       BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/m33_legacy_vault_test.dart
+      FILE: test/storage_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+          ref: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
           fetch-depth: 12
           persist-credentials: false
       - name: Verify the task checkout and scope
@@ -46,42 +46,20 @@ jobs:
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
           flutter pub get --enforce-lockfile
           git diff --exit-code -- pubspec.lock
-      - name: Check formatting
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+      - name: Verify the single parent and format
         run: |
-          dart format --output=none --set-exit-if-changed "$FILE" || {
-            cp "$FILE" "$RUNNER_TEMP/fixture.dart"
-            dart format "$FILE"
-            echo BEGIN_FORMAT_PATCH
-            git diff -- "$FILE"
-            echo END_FORMAT_PATCH
-            cp "$RUNNER_TEMP/fixture.dart" "$FILE"
-            exit 1
-          }
-      - name: Analyze
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: flutter analyze --no-pub "$FILE"
-      - name: Test
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: flutter test --no-pub -r expanded "$FILE"
-      - name: Confirm that the legacy reader fails the retention contract
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          dart format --output=none --set-exit-if-changed "$FILE"
+      - name: Analyze storage and sync test files
         run: |
-          log="$RUNNER_TEMP/retention-check.log"
-          if flutter test --no-pub -r expanded --dart-define=M33_REQUIRE_PRESERVATION=true "$FILE" --plain-name 'optional fields across a legacy rewrite' >"$log" 2>&1; then
-            echo "Legacy metadata behavior changed. Review the characterization."
-            exit 1
-          fi
-          grep -F 'optional fields across a legacy rewrite: candidate retention' "$log"
-          grep -F 'read model: unexpected presence or absence of fixtureSnapshot' "$log"
-          grep -F '+0 -1: Some tests failed' "$log"
-      - name: Verify public integration ancestry and relevant test coverage
+          flutter analyze --no-pub "$FILE" test/hybrid_clock_test.dart test/sync_prefs_test.dart test/own_device_sync_policy_test.dart test/own_device_sync_traffic_test.dart
+      - name: Exercise settings restart, preferences, pacing and traffic limits
         run: |
-          graph="$RUNNER_TEMP/public-graph.git"
-          git init --bare --quiet "$graph"
-          git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
-          git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-          git grep -lE 'mergeLinkedContactsForTesting|accountKeysDiffer|ContactVerification|settingsClocks|270 contacts' -- 'test/*.dart'
+          flutter test --no-pub -r expanded "$FILE" test/hybrid_clock_test.dart test/sync_prefs_test.dart test/own_device_sync_policy_test.dart test/own_device_sync_traffic_test.dart
+      - name: Discover existing resource and recovery tests
+        run: |
+          git ls-files 'test/*_test.dart' | grep -Ei 'budget|reservation|fairness|own_device|sync_|transfer|file_chunk|resume|attachment|contacts?_'
+          git grep -lE 'SyncPacer|dailyBudget|refundReservation|SyncBudget|reservationId|maxInFlight' -- 'test/*.dart' 'lib/src/*.dart'
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
