@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:conest/src/transfer/file_providers/provider.dart';
 import 'package:conest/src/transfer/file_providers/xmpp_slot_read.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -95,12 +96,28 @@ void main() {
   late bool granted;
   late int now;
   int clock() => now;
-  bool allows(Uri slot, int length, String hash, int expiry) =>
-      granted &&
-      slot == _slot &&
-      length == 3 &&
-      hash == digest &&
-      expiry == 60000;
+  ProviderDescriptor piece(
+    int length,
+    String hash, {
+    String recipient = 'peer',
+    String transfer = 'transfer',
+    String? membership,
+    int expiry = 60000,
+  }) => ProviderDescriptor(
+    providerId: 'xmpp',
+    transferId: transfer,
+    groupId: membership == null ? null : 'group',
+    membershipId: membership,
+    objectId: 'piece',
+    recipientId: recipient,
+    length: length,
+    digest: hash,
+    expiresAtMs: expiry,
+  );
+  final expectedPiece = piece(3, digest);
+
+  bool allows(Uri slot, ProviderDescriptor descriptor) =>
+      granted && slot == _slot && descriptor.binding == expectedPiece.binding;
 
   setUp(() {
     now = 0;
@@ -110,27 +127,20 @@ void main() {
     reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
   });
 
-  Future<List<int>?> read({int expiry = 60000}) => reader.fetch(
-    _slot,
-    length: 3,
-    advertisedLimit: 3,
-    digest: digest,
-    expiresAtMs: expiry,
-  );
+  Future<List<int>?> read() =>
+      reader.fetch(_slot, descriptor: expectedPiece, advertisedLimit: 3);
 
   test('rejects invalid slots and limits before allocating a client', () async {
     Future<List<int>?> invalid(Uri uri, int length, int limit) {
       final attempt = XmppSlotRead(
         () => fail('unexpected connection'),
         nowMs: clock,
-        allows: (_, _, _, _) => fail('unexpected authorization'),
+        allows: (_, _) => fail('unexpected authorization'),
       );
       return attempt.fetch(
         uri,
-        length: length,
+        descriptor: piece(length, digest),
         advertisedLimit: limit,
-        digest: digest,
-        expiresAtMs: 60000,
       );
     }
 
@@ -138,8 +148,8 @@ void main() {
       expect(await invalid(Uri.parse(url), 3, 3), isNull);
     }
     expect(await invalid(_slot, 3, 2), isNull);
-    expect(await invalid(_slot, 0, 3), isNull);
-    expect(await invalid(_slot, 4194305, 5000000), isNull);
+    expect(() => piece(0, digest), throwsFormatException);
+    expect(() => piece(4194305, digest), throwsFormatException);
   });
 
   test('a different origin, ticket, size or digest cannot connect', () async {
@@ -151,10 +161,8 @@ void main() {
       );
       final result = await attempt.fetch(
         url,
-        length: size,
+        descriptor: piece(size, hash),
         advertisedLimit: 4,
-        digest: hash,
-        expiresAtMs: 60000,
       );
       expect(result, isNull);
     }
@@ -285,27 +293,69 @@ void main() {
     reader = XmppSlotRead(
       () => client,
       nowMs: clock,
-      allows: (url, size, hash, expiry) =>
+      allows: (url, descriptor) =>
           url == _slot &&
-          size == bytes.length &&
-          hash == expected &&
-          expiry == 60000,
+          descriptor.length == bytes.length &&
+          descriptor.digest == expected,
     );
     final result = await reader.fetch(
       _slot,
-      length: bytes.length,
+      descriptor: piece(bytes.length, expected),
       advertisedLimit: bytes.length,
-      digest: expected,
-      expiresAtMs: 60000,
     );
     expect(result, bytes);
     expect(client.closed, isTrue);
   });
 
-  test('expired or substituted offer expiry prevents connection', () async {
-    expect(await read(expiry: 60001), isNull);
+  test('a different recipient cannot reuse a GET capability', () async {
+    expect(
+      await reader.fetch(
+        _slot,
+        descriptor: piece(3, digest, recipient: 'other'),
+        advertisedLimit: 3,
+      ),
+      isNull,
+    );
+    expect(client.opens, 0);
+  });
+
+  test('expiry after opening refuses dispatch', () async {
+    final pending = read();
     now = 60000;
-    reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
+    expect(await pending, isNull);
+    expect(client.request.sent, isFalse);
+  });
+
+  test('the same bytes and slot cannot substitute a group offer', () async {
+    final offer = piece(3, digest, membership: 'current');
+    bool approved(Uri slot, ProviderDescriptor candidate) =>
+        slot == _slot && candidate.binding == offer.binding;
+    for (final other in [
+      expectedPiece,
+      piece(3, digest, membership: 'previous'),
+      piece(3, digest, membership: 'current', transfer: 'other'),
+      piece(3, digest, membership: 'current', expiry: 60001),
+    ]) {
+      final attempt = XmppSlotRead(
+        () => fail('unexpected connection'),
+        nowMs: clock,
+        allows: approved,
+      );
+      expect(
+        await attempt.fetch(_slot, descriptor: other, advertisedLimit: 3),
+        isNull,
+      );
+    }
+    final fresh = XmppSlotRead(() => client, nowMs: clock, allows: approved);
+    expect(await fresh.fetch(_slot, descriptor: offer, advertisedLimit: 3), [
+      1,
+      2,
+      3,
+    ]);
+  });
+
+  test('an expired offer cannot open a connection', () async {
+    now = expectedPiece.expiresAtMs;
     expect(await read(), isNull);
     expect(client.opens, 0);
   });

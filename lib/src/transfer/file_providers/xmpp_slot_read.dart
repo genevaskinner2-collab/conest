@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'provider.dart';
+
 /// Dormant, single-use GET. A fresh reader requires fresh authorization.
 /// Cancel on revocation. No slot URL or partial bytes enter a checkpoint.
 final class XmppSlotRead {
@@ -13,7 +15,7 @@ final class XmppSlotRead {
   /// Match the exact authenticated descriptor and entire slot including
   /// query to the current account, recipient, membership, retention consent,
   /// approved origin and current discovered limit. In-memory checks only.
-  final bool Function(Uri slot, int size, String hash, int expiry) allows;
+  final bool Function(Uri slot, ProviderDescriptor descriptor) allows;
   final int Function() nowMs;
 
   /// Dedicated client without cookies or upload credentials.
@@ -37,32 +39,26 @@ final class XmppSlotRead {
 
   Future<Uint8List?> fetch(
     Uri slot, {
-    required int length,
-    required String digest,
-    required int expiresAtMs,
+    required ProviderDescriptor descriptor,
     required int advertisedLimit,
   }) async {
     if (_started || _stop.isCompleted) return null;
     _started = true;
-    final remaining = expiresAtMs - nowMs();
+    final remaining = descriptor.expiresAtMs - nowMs();
     if (slot.scheme != 'https' ||
         slot.host.isEmpty ||
         slot.userInfo.isNotEmpty ||
         slot.hasFragment ||
         slot.toString().length > 8192 ||
-        length < 1 ||
-        length > advertisedLimit ||
-        length > 4 * 1024 * 1024 ||
-        digest.length != 64 ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest) ||
+        descriptor.length > advertisedLimit ||
         remaining <= 0) {
       return null;
     }
 
     bool authorized() =>
         !_stop.isCompleted &&
-        allows(slot, length, digest, expiresAtMs) &&
-        nowMs() < expiresAtMs &&
+        allows(slot, descriptor) &&
+        nowMs() < descriptor.expiresAtMs &&
         !_stop.isCompleted;
 
     final deadline = Timer(
@@ -72,7 +68,7 @@ final class XmppSlotRead {
     try {
       if (!authorized()) return null;
       final bytes = await Future.any<Uint8List?>([
-        _read(slot, length, digest, authorized),
+        _read(slot, descriptor, authorized),
         _stop.future.then((_) => null),
       ]);
       return bytes != null && authorized() ? bytes : null;
@@ -87,8 +83,7 @@ final class XmppSlotRead {
 
   Future<Uint8List?> _read(
     Uri slot,
-    int length,
-    String digest,
+    ProviderDescriptor descriptor,
     bool Function() authorized,
   ) async {
     final client = _client = _newClient();
@@ -101,6 +96,7 @@ final class XmppSlotRead {
     if (!authorized()) return null;
     final response = await request.close();
     if (!authorized() || response.statusCode != HttpStatus.ok) return null;
+    final length = descriptor.length;
     final size = response.contentLength;
     if (size != -1 && size != length) return null;
 
@@ -118,7 +114,7 @@ final class XmppSlotRead {
     final hash = length <= 64 * 1024
         ? _hash(bytes)
         : await _backgroundHash(bytes);
-    return hash == digest ? bytes : null;
+    return hash == descriptor.digest ? bytes : null;
   }
 
   static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
