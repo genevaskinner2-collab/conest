@@ -38,8 +38,6 @@ class _GroupPublicationVault extends _MemoryVaultStore {
 
 void registerMessengerControllerShard04() {
   const idleCases = [
-    'burst',
-    'burst rollback',
     'direct',
     'lan',
     'leave',
@@ -57,7 +55,6 @@ void registerMessengerControllerShard04() {
         : 'late group file notice during an active scan';
     test('$phase: $outcome', () async {
       final queued = outcome.startsWith('queued ');
-      final burst = outcome.startsWith('burst');
       final network = _InProcessIrohNetwork(relayed: outcome.endsWith('relay'));
       final relay = _FakeRelayClient();
       var clock = DateTime.now();
@@ -89,8 +86,7 @@ void registerMessengerControllerShard04() {
           delay,
           () {
             timer.cancel();
-            // The burst advances its clock explicitly between arrivals.
-            if (!burst) clock = clock.add(delay);
+            clock = clock.add(delay);
             return run();
           },
         ));
@@ -101,12 +97,6 @@ void registerMessengerControllerShard04() {
       final held = Completer<RelayEnvelope>();
       var scans = 0;
       network.holdEnvelope = (envelope) async {
-        if (burst && envelope.kind == 'group_message') {
-          await bob.processEnvelopesForTesting([
-            envelope,
-          ], route: MessageRoute.lanDirect);
-          return true;
-        }
         if (envelope.kind != 'group_history' ||
             envelope.senderDeviceId != alice.identity!.deviceId) {
           return false;
@@ -181,40 +171,6 @@ void registerMessengerControllerShard04() {
             : clock.add(
                 Duration(seconds: outcome == 'queued cooldown' ? 2 : 6),
               );
-        if (burst) {
-          for (var i = 0; i < 3; i++) {
-            if (i > 0) clock = clock.add(const Duration(milliseconds: 500));
-            await alice.sendGroupMessage(
-              groupId: group.groupId,
-              body: 'before the file $i',
-            );
-            expect(
-              bob.messagesForGroup(group.groupId).last.body,
-              'before the file $i',
-            );
-          }
-          expect(scheduled.first.$1, const Duration(seconds: 1));
-          // The original t=1 s callback must be stale.
-          await scheduled.removeAt(0).$2();
-          expect(scans, 1, reason: 'reserve the pull for the file notice');
-          expect(scheduled.single.$1, const Duration(seconds: 2));
-          expect(timers.last.isActive, isTrue);
-          if (outcome == 'burst rollback') {
-            clock = clock.subtract(const Duration(hours: 1));
-            bob.requestGroupHistoryCatchUp(group.groupId);
-            expect(scheduled.last.$1, Duration.zero);
-            await scheduled.removeAt(0).$2();
-            expect(scans, 1, reason: 'the replaced timer must be stale');
-            await scheduled.removeAt(0).$2();
-            expect(scans, 2);
-            // A second rollback after an actual pull still gets a cooldown.
-            clock = clock.subtract(const Duration(hours: 1));
-            bob.requestGroupHistoryCatchUp(group.groupId);
-            expect(scheduled.single.$1, const Duration(seconds: 5));
-            return;
-          }
-          clock = clock.add(const Duration(seconds: 1));
-        }
         if (queued) {
           bob.requestGroupHistoryCatchUp(group.groupId);
           expect(
@@ -232,18 +188,6 @@ void registerMessengerControllerShard04() {
         mimeType: 'application/octet-stream',
       );
       await _waitForIroh(() => scheduled.isNotEmpty);
-      if (burst) {
-        await _waitForIroh(
-          () => bob.messagesForGroup(group.groupId).any((m) => m.id == id),
-        );
-        expect(scans, 2);
-        expect(timers, hasLength(3));
-        expect(timers.last.isActive, isFalse);
-        scheduled.clear();
-        bob.requestGroupHistoryCatchUp(group.groupId);
-        expect(scheduled.single.$1, const Duration(seconds: 5));
-        return;
-      }
       if (queued) {
         if (outcome == 'queued direct') {
           await _waitForIroh(() => !timers.last.isActive);

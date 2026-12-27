@@ -20,7 +20,6 @@ import 'group_call/group_call_media.dart';
 import 'group_call/group_call_policy.dart';
 import 'group_history_coordinator.dart';
 import 'group_history_event.dart';
-import 'group_history_text_burst.dart';
 import 'link/link_archive.dart';
 import 'link/link_choice.dart';
 import 'group_file_manifest.dart';
@@ -2869,14 +2868,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   final _groupHistoryTimers =
-      <
-        String,
-        ({
-          Timer timer,
-          Future<void> Function()? expedite,
-          GroupHistoryTextBurst? burst,
-        })
-      >{};
+      <String, ({Timer timer, Future<void> Function()? expedite})>{};
   @visibleForTesting
   Timer Function(Duration, Future<void> Function())? groupHistoryTimerForTesting;
   final _groupHistoryLastSync = <String, DateTime>{};
@@ -3062,46 +3054,32 @@ class MessengerController extends ChangeNotifier {
     String peer, {
     bool passOn = true,
     bool directNotice = false,
-    String? directTextId,
   }) {
     if (_disposed) return;
     final key = jsonEncode([groupId, peer]);
     if (passOn) _groupHistoryPassOn.add(key);
     final pending = _groupHistoryTimers[key];
-    final now = _now();
-    var burst = pending?.burst;
-    Duration? replacement;
     if (pending != null) {
-      // A direct notice can arrive during the debounce for chat open or
-      // ordinary text. Run that same pull now. Never shorten a
+      // A direct notice can arrive during the one-second debounce for chat
+      // open or ordinary text. Run that same pull now. Never shorten a
       // cooldown or restart a callback already waiting for an active pull.
       final expedite = pending.expedite;
-      if (expedite == null || !pending.timer.isActive) return;
-      if (directNotice) {
+      if (directNotice && expedite != null && pending.timer.isActive) {
         pending.timer.cancel();
         scheduleMicrotask(expedite);
-        return;
       }
-      replacement = burst?.join(now, directTextId);
-      if (replacement == null) return;
-      pending.timer.cancel();
+      return;
     }
-    final elapsed = now.difference(
+    final elapsed = _now().difference(
       _groupHistoryLastSync[key] ?? DateTime.fromMillisecondsSinceEpoch(0),
     );
-    // A replacement keeps the idle slot already granted before a clock
-    // rollback. Only a new request after a real pull owes a cooldown.
+    // Give direct notices the next event turn when idle. Keep a full
+    // cooldown after a clock rollback without waiting for wall time to catch up.
     const cooldown = Duration(seconds: 5);
-    final idle = replacement != null || elapsed >= cooldown;
-    final debounce = directNotice
-        ? Duration.zero
-        : replacement ?? GroupHistoryTextBurst.debounce;
-    final delay = idle
+    final debounce = directNotice ? Duration.zero : const Duration(seconds: 1);
+    final delay = elapsed >= cooldown
         ? debounce
         : cooldown - (elapsed.isNegative ? Duration.zero : elapsed);
-    if (idle && directTextId != null) {
-      burst ??= GroupHistoryTextBurst(directTextId, now);
-    }
     late final Timer timer;
     Future<void> run() async {
       if (!identical(_groupHistoryTimers[key]?.timer, timer)) return;
@@ -3148,8 +3126,7 @@ class MessengerController extends ChangeNotifier {
     timer = (groupHistoryTimerForTesting ?? Timer.new)(delay, run);
     _groupHistoryTimers[key] = (
       timer: timer,
-      expedite: !directNotice && idle ? run : null,
-      burst: burst,
+      expedite: !directNotice && elapsed >= cooldown ? run : null,
     );
   }
 
@@ -30178,19 +30155,7 @@ class MessengerController extends ChangeNotifier {
     if (historySupported) {
       // Everyone else got it from its author too: nothing to pass on
       // (unless the author asks, see _askMemberToPassOn).
-      final route = _ingressRoute;
-      final freshDirectText =
-          !alreadyKnown &&
-          payload.body.isNotEmpty &&
-          envelope.messageId.isNotEmpty &&
-          envelope.messageId.length <= 128 &&
-          (route == MessageRoute.lanDirect || route == MessageRoute.irohDirect);
-      _scheduleGroupHistorySync(
-        group.groupId,
-        sender.deviceId,
-        passOn: false,
-        directTextId: freshDirectText ? envelope.messageId : null,
-      );
+      _scheduleGroupHistorySync(group.groupId, sender.deviceId, passOn: false);
     }
   }
 
