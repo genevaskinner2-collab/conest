@@ -60,13 +60,35 @@ class _ChatPreview {
   bool? _chronological;
 }
 
+/// Retained only by an open search. Never hold a vault snapshot or create a
+/// second copy of the message bodies. The weak key changes on edits and reads.
+final class ChatListSearch {
+  Expando<_ChatPreview>? _owner;
+  Expando<_ChatSearchResult> _results = Expando();
+
+  void _bind(Expando<_ChatPreview> owner) {
+    if (identical(_owner, owner)) return;
+    if (_owner != null) _results = Expando();
+    _owner = owner;
+  }
+}
+
+typedef _ChatSearchResult = ({
+  String query,
+  ChatMessage? last,
+  ChatMessage? match,
+  int unread,
+});
+
 /// A single build's lookups. Keep the first match, just like the individual
 /// controller getters, and keep direct peers and groups in separate namespaces.
 /// Only previews for unchanged immutable histories are reused between builds.
 class ChatListIndex {
-  ChatListIndex(this._controller)
-    : _previews = _controller._chatPreviews,
+  ChatListIndex(this._controller, {ChatListSearch? search})
+    : _search = search,
+      _previews = _controller._chatPreviews,
       _records = _controller._snapshot.reachabilityRecords {
+    _search?._bind(_previews);
     final snapshot = _controller._snapshot;
     for (final chat in snapshot.conversations) {
       switch (chat.kind) {
@@ -81,6 +103,7 @@ class ChatListIndex {
   }
 
   final MessengerController _controller;
+  final ChatListSearch? _search;
   final Expando<_ChatPreview> _previews;
   final _direct = <String, ConversationRecord>{};
   ConversationRecord? _lobby;
@@ -261,58 +284,10 @@ class ChatListIndex {
         last = preview.last;
         unread = preview.unread;
       } else {
-        // Search and preview share one pass. Sort only when the timeline's
-        // unstable ties or mixed group ordering can affect the result.
-        bool? orderedHistory;
-        var needsSort = false;
-        var lastTied = false;
-        var matchTied = false;
-        int compare(ChatMessage a, ChatMessage b) => group
-            ? MessengerController._compareGroupTimelineMessages(a, b)
-            : a.createdAt.compareTo(b.createdAt);
-        for (final message in chat.messages) {
-          if (!MessengerController._isRenderableMessage(message)) continue;
-          if (MessengerController._isUnreadByArrival(chat, message)) {
-            unread++;
-          }
-          if (group) {
-            final ordered = message.groupHistoryLamport != null &&
-                message.groupHistoryAuthorDeviceId != null &&
-                message.groupHistorySequence != null &&
-                message.groupHistoryEventId != null;
-            if (orderedHistory != null && orderedHistory != ordered) {
-              needsSort = true;
-            }
-            orderedHistory ??= ordered;
-          }
-          final order = last == null ? 1 : compare(message, last);
-          if (order > 0) {
-            last = message;
-            lastTied = false;
-          } else if (order == 0) {
-            lastTied = true;
-          }
-          if (message.bodyPreview.toLowerCase().contains(query)) {
-            final matchOrder = match == null ? 1 : compare(message, match);
-            if (matchOrder > 0) {
-              match = message;
-              matchTied = false;
-            } else if (matchOrder == 0) {
-              matchTied = true;
-            }
-          }
-        }
-        if (needsSort || lastTied || matchTied) {
-          final messages = MessengerController._orderedMessages(chat);
-          last = messages.lastOrNull;
-          match = null;
-          for (final message in messages.reversed) {
-            if (message.bodyPreview.toLowerCase().contains(query)) {
-              match = message;
-              break;
-            }
-          }
-        }
+        final result = _searchSummary(chat, query);
+        last = result.last;
+        match = result.match;
+        unread = result.unread;
       }
     }
     return (
@@ -324,5 +299,100 @@ class ChatListIndex {
       muted: chat?.mutedAt(_controller._now()) ?? false,
       draft: chat?.draft ?? '',
     );
+  }
+
+  _ChatSearchResult _searchSummary(ConversationRecord chat, String query) {
+    // Limit retained user input. An arbitrary caller-owned list may mutate
+    // without replacing its ConversationRecord, so never memoize those.
+    final cache =
+        query.length <= 128 &&
+            identical(_search?._owner, _previews) &&
+            _hasImmutableHistory(chat)
+        ? _search?._results
+        : null;
+    final hit = cache?[chat];
+    // Narrowing the query cannot introduce a newer matching message.
+    if (hit != null &&
+        (query == hit.query ||
+            (query.startsWith(hit.query) &&
+                (hit.match == null ||
+                    hit.match!.bodyPreview.toLowerCase().contains(query))))) {
+      return hit;
+    }
+    ActivityCounters.instance.noteRebuild('chatSearchScan');
+    final preview = _previews[chat];
+    final result = preview != null && preview.readyForTimeline
+        ? (
+            query: query,
+            last: preview.last,
+            match: chat.messages.reversed
+                .where((row) => row.bodyPreview.toLowerCase().contains(query))
+                .firstOrNull,
+            unread: preview.unread,
+          )
+        : _scanSearch(chat, query);
+    if (cache != null) cache[chat] = result;
+    return result;
+  }
+
+  _ChatSearchResult _scanSearch(ConversationRecord chat, String query) {
+    final group = chat.kind == ConversationKind.group;
+    ChatMessage? last;
+    ChatMessage? match;
+    var unread = 0;
+    // Search and preview share one pass. Sort only when the timeline's
+    // unstable ties or mixed group ordering can affect the result.
+    bool? orderedHistory;
+    var needsSort = false;
+    var lastTied = false;
+    var matchTied = false;
+    int compare(ChatMessage a, ChatMessage b) => group
+        ? MessengerController._compareGroupTimelineMessages(a, b)
+        : a.createdAt.compareTo(b.createdAt);
+    for (final message in chat.messages) {
+      if (!MessengerController._isRenderableMessage(message)) continue;
+      if (MessengerController._isUnreadByArrival(chat, message)) {
+        unread++;
+      }
+      if (group) {
+        final ordered =
+            message.groupHistoryLamport != null &&
+            message.groupHistoryAuthorDeviceId != null &&
+            message.groupHistorySequence != null &&
+            message.groupHistoryEventId != null;
+        if (orderedHistory != null && orderedHistory != ordered) {
+          needsSort = true;
+        }
+        orderedHistory ??= ordered;
+      }
+      final order = last == null ? 1 : compare(message, last);
+      if (order > 0) {
+        last = message;
+        lastTied = false;
+      } else if (order == 0) {
+        lastTied = true;
+      }
+      if (message.bodyPreview.toLowerCase().contains(query)) {
+        final matchOrder = match == null ? 1 : compare(message, match);
+        if (matchOrder > 0) {
+          match = message;
+          matchTied = false;
+        } else if (matchOrder == 0) {
+          matchTied = true;
+        }
+      }
+    }
+    if (needsSort || lastTied || matchTied) {
+      final messages = MessengerController._orderedMessages(chat);
+      last = messages.lastOrNull;
+      match = null;
+      for (final message in messages.reversed) {
+        if (message.bodyPreview.toLowerCase().contains(query)) {
+          match = message;
+          break;
+        }
+      }
+    }
+    return (query: query, last: last, match: match, unread: unread);
   }
 }

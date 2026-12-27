@@ -4630,6 +4630,7 @@ class _CourierHomeState extends State<_CourierHome> {
 
   // Keep edits since the list snapshot for rows first mounted after typing.
   // Only mounted previews subscribe, and only the edited row rebuilds.
+  ChatListSearch? _listSearch;
   final _drafts = <(ConversationKind, String), String>{};
   late StreamSubscription<(ConversationKind, String, String)> _draftSubscription;
 
@@ -5319,7 +5320,11 @@ class _CourierHomeState extends State<_CourierHome> {
       _source = 'all';
     }
     final showConest = _source == 'all' || _source == 'conest';
-    late final chats = ChatListIndex(widget.controller);
+    if (query.isEmpty) _listSearch = null;
+    late final chats = ChatListIndex(
+      widget.controller,
+      search: query.isEmpty ? null : (_listSearch ??= ChatListSearch()),
+    );
     ContactReachabilityState Function(String)? presence;
     for (final contact
         in showConest ? widget.controller.contacts : const <ContactRecord>[]) {

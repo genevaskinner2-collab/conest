@@ -2266,6 +2266,7 @@ void _registerContactScaling() {
     vault._snapshot = vault._snapshot.copyWith(groups: [group], conversations: [conversation]);
     final controller = await _createController(relayClient: relay, displayName: 'Owner', vaultStore: vault, createIdentity: false);
     addTearDown(controller.dispose);
+    final activeSearch = ChatListSearch();
     void check({bool linear = false}) {
       final expected = controller.messagesForGroup('group').lastOrNull;
       final unread = controller.unreadGroupCountFor('group');
@@ -2279,7 +2280,8 @@ void _registerContactScaling() {
       expect(panel.messages, timeline);
       expect(panel.messages.where(panel.isUnread).length, unread);
       final matching = timeline.reversed.where((m) => m.bodyPreview.contains('message 1')).firstOrNull;
-      final search = ChatListIndex(controller).summary('group', group: true, query: 'message 1');
+      final search = ChatListIndex(controller, search: activeSearch)
+          .summary('group', group: true, query: 'message 1');
       expect(search.last, same(timeline.lastOrNull));
       expect(search.match, same(matching));
       expect(search.unread, unread);
@@ -2350,6 +2352,45 @@ void _registerContactScaling() {
     vault._snapshot = secondVault._snapshot;
     await controller.initialize();
     expect(ChatListIndex(controller).summary('group', group: true).last?.id, 'm999');
+  });
+
+  test('active search reuses unchanged results and respects edits and deletes', () async {
+    final wasEnabled = ActivityCounters.enabled;
+    ActivityCounters.enabled = true;
+    addTearDown(() => ActivityCounters.enabled = wasEnabled);
+    final owner = await _createController(
+      relayClient: _FakeRelayClient(), displayName: 'Owner',
+    );
+    addTearDown(owner.dispose);
+    final saved = owner.savedMessagesContact!;
+    final id = saved.deviceId;
+    await owner.sendMessage(contact: saved, body: 'river bank');
+    await owner.sendMessage(contact: saved, body: 'river trail');
+    final latest = ChatListIndex(owner).summary(id).last!;
+    final active = ChatListSearch();
+    ChatMessage? find(String query) =>
+        ChatListIndex(owner, search: active).summary(id, query: query).match;
+    int scans() =>
+        ActivityCounters.instance.snapshot().rebuilds['chatSearchScan'] ?? 0;
+    final start = scans();
+    expect(find('riv'), same(latest));
+    expect(find('river'), same(latest));
+    expect(find('riv'), same(latest));
+    expect(scans() - start, 1);
+    expect(find('river b')?.body, 'river bank');
+    expect(find('river ba')?.body, 'river bank');
+    expect(find('missing'), isNull);
+    expect(find('missing word'), isNull);
+    expect(scans() - start, 3);
+    await owner.editMessage(
+      contact: saved, messageId: latest.id, body: 'missing word',
+    );
+    expect(find('missing word')?.id, latest.id);
+    await owner.deleteMessage(contact: saved, messageId: latest.id);
+    expect(find('missing word'), isNull);
+    expect(find('river')?.body, 'river bank');
+    await owner.resetIdentity();
+    expect(find('river'), isNull);
   });
 
   test('correcting only a future read mark preserves decoded history reuse', () async {
