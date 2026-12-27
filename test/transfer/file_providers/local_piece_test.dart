@@ -42,6 +42,22 @@ Future<Uint8List?> _read(LocalPieceRead reader) =>
     reader.fetch(binding: _key, length: 3, digest: _digest);
 
 void main() {
+  testWidgets('a stalled read stops without cancellation', (tester) async {
+    final dir = _Directory();
+    final reader = LocalPieceRead(dir);
+    final pending = _read(reader);
+    var stopped = false;
+    dir.stop.then((_) => stopped = true);
+    await tester.pump(const Duration(seconds: 59));
+    expect(stopped, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(stopped, isTrue);
+    expect(await pending, isNull);
+    dir.result.completeError(Exception('late failure'));
+    await tester.pump();
+    expect(await _read(reader), isNull);
+  });
+
   test('rejects paths, aliases and bad sizes before lookup', () async {
     final dir = _Directory();
     for (final key in ['../x', '/tmp', 'a/b', _key.toUpperCase(), '$_key\n']) {
