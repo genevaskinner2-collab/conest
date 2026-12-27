@@ -804,6 +804,7 @@ void _registerContactScaling() {
       await tester.pumpAndSettle();
       final field = find.byType(TextField).last;
       final composer = tester.widget<TextField>(field).controller!;
+      expect(find.byTooltip('Send'), findsOneWidget);
       Future<void> submit(String text) async {
         await tester.enterText(field, text);
         await tester.pump();
@@ -949,6 +950,11 @@ void _registerContactScaling() {
         ),
         findsWidgets,
       );
+      expect(find.byIcon(Icons.mic_none_outlined), findsOneWidget);
+      expect(find.byTooltip('Send'), findsNothing);
+      await tester.enterText(find.byType(TextField).last, 'Draft');
+      await tester.pump();
+      expect(find.byIcon(Icons.mic_none_outlined), findsNothing);
       final send = tester.widget<IconButton>(find.byWidgetPredicate((w) => w is IconButton && w.tooltip == 'Send'));
       expect(send.style!.foregroundColor!.resolve({}), palette.onPrimary);
       expect(send.onPressed, isNotNull);
@@ -1382,6 +1388,9 @@ void _registerContactScaling() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('Back'), findsWidgets);
       expect(find.byTooltip('Attach a file or image'), findsOneWidget);
+      expect(find.byIcon(Icons.mic_none_outlined), findsOneWidget);
+      await tester.enterText(find.byType(TextField).last, 'Saved draft');
+      await tester.pump();
       expect(find.byTooltip('Send'), findsOneWidget);
       expect(find.byType(TextField), findsWidgets);
       await tester.pumpWidget(const SizedBox.shrink());

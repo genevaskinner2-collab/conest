@@ -8732,12 +8732,8 @@ InputDecoration _chatComposerDecoration({
     hintText: hintText,
     hintMaxLines: hintMaxLines,
     contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
-    filled: true,
-    fillColor: WidgetStateColor.resolveWith(
-      (states) => states.contains(WidgetState.focused)
-          ? palette.primary.withValues(alpha: .08)
-          : Colors.transparent,
-    ),
+    filled: false,
+    hintStyle: TextStyle(color: palette.inkSoft, letterSpacing: 0),
     border: InputBorder.none,
     enabledBorder: InputBorder.none,
     disabledBorder: InputBorder.none,
@@ -10221,6 +10217,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     return _AlbumBubble(
       key: _rows.register(members.last),
       members: members,
+      courier: widget.telegramLayout,
       controller: controller,
       palette: palette,
       outbound: members.first.outbound,
@@ -10262,14 +10259,22 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
         : l10nOf(context).messageDeliveredToCount(
             fileProgress.delivered, fileProgress.total,
           );
+    final joinPrevious = widget.telegramLayout &&
+        index > 0 &&
+        _joinsMessages(timeline[index - 1], message, _anchoredFirstUnreadId);
+    final joinNext = widget.telegramLayout &&
+        index + 1 < timeline.length &&
+        _joinsMessages(message, timeline[index + 1], _anchoredFirstUnreadId);
     final selected = _selectedMessageIds.contains(message.id);
     final flashing = _flashingMessageId == message.id;
-    final baseColor = outbound ? palette.outboundBubble : palette.inboundBubble;
+    final courier = widget.telegramLayout;
+    final baseColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
     final attachmentDescriptor = message.attachment;
     final attachmentRow = attachmentDescriptor == null
         ? null
         : _AttachmentRow(
             descriptor: attachmentDescriptor,
+            courier: courier,
             outbound: outbound,
             palette: palette,
             controller: controller,
@@ -10317,37 +10322,43 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
             ? AlignmentDirectional.centerEnd
             : AlignmentDirectional.centerStart,
         child: AnimatedContainer(
-          duration: _replyFlashDuration,
+          duration: widget.telegramLayout
+              ? (MediaQuery.disableAnimationsOf(context) || flashing
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150))
+              : _replyFlashDuration,
           curve: Curves.easeOut,
           constraints: widget.telegramLayout &&
                   !message.hasAttachment && message.groupFile == null && message.poll == null
               ? BoxConstraints(maxWidth: math.min(560.0, MediaQuery.sizeOf(context).width * .80))
               : const BoxConstraints(maxWidth: 560),
-          margin: EdgeInsets.only(bottom: widget.telegramLayout ? 6 : 12),
+          margin: EdgeInsets.only(
+            bottom: widget.telegramLayout ? (joinNext ? 2 : 7) : 12,
+          ),
           padding: widget.telegramLayout
-              ? const EdgeInsetsDirectional.fromSTEB(12, 8, 10, 5)
+              ? const EdgeInsetsDirectional.fromSTEB(11, 6, 9, 6)
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: (outbound && !selected && !flashing)
+            color: (!courier && outbound && !selected && !flashing)
                 ? null
                 : (flashing
                       ? Color.alphaBlend(
-                          palette.primary.withValues(alpha: 0.28),
+                          palette.primary.withValues(alpha: courier ? 0.14 : 0.28),
                           baseColor,
                         )
                       : baseColor),
-            gradient: (outbound && !selected && !flashing)
+            gradient: (!courier && outbound && !selected && !flashing)
                 ? palette.outboundBubbleGradient
                 : null,
             borderRadius: widget.telegramLayout
                 ? BorderRadiusDirectional.only(
-                    topStart: const Radius.circular(16),
-                    topEnd: const Radius.circular(16),
-                    bottomStart: Radius.circular(outbound ? 16 : 5),
-                    bottomEnd: Radius.circular(outbound ? 5 : 16),
+                    topStart: Radius.circular(!outbound && joinPrevious ? 5 : 15),
+                    topEnd: Radius.circular(outbound && joinPrevious ? 5 : 15),
+                    bottomStart: Radius.circular(outbound ? 15 : (joinNext ? 5 : 2)),
+                    bottomEnd: Radius.circular(outbound ? (joinNext ? 5 : 2) : 15),
                   ).resolve(Directionality.of(context))
                 : BorderRadius.circular(18),
-            boxShadow: (outbound && !selected && !flashing) && palette.glow
+            boxShadow: (!courier && outbound && !selected && !flashing) && palette.glow
                 ? [
                     BoxShadow(
                       color: palette.primary.withValues(alpha: 0.22),
@@ -10357,7 +10368,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                 : null,
             border: selected
                 ? Border.all(
-                    color: outbound ? palette.outboundText : palette.primaryInk,
+                    color: outbound ? palette.sentText(courier) : palette.primaryInk,
                     width: 2,
                   )
                 : (outbound
@@ -10368,23 +10379,24 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                               : palette.border,
                         )),
           ),
-          child: Column(
-            crossAxisAlignment: widget.telegramLayout && outbound
-                ? CrossAxisAlignment.end
-                : CrossAxisAlignment.start,
-            children: [
-              if (!widget.telegramLayout || !outbound) ...[
-                Text(
-                  _messageSenderLabel(message),
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: outbound ? palette.outboundMeta : palette.inboundMeta,
-                    fontWeight: FontWeight.w700,
+          child: _MessageLayout(
+            courier: widget.telegramLayout,
+            sender: widget.telegramLayout && (outbound || joinPrevious)
+                ? null
+                : Text(
+                    _messageSenderLabel(message),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: widget.telegramLayout
+                          ? palette.primaryInk
+                          : outbound ? palette.sentMeta(courier) : palette.inboundMeta,
+                      fontWeight: FontWeight.w700,
+                      fontSize: widget.telegramLayout ? 13 : null,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 6),
-              ],
-              BubbleSelectionArea(
-                outbound: outbound,
+            content: BubbleSelectionArea(
+                outbound: outbound && !courier,
                 palette: palette,
                 onSelectionChanged: (content) {
                   _selectedTextMessageId = message.id;
@@ -10401,6 +10413,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   children: [
                     if (message.hasReplyPreview) ...[
                       _QuotedReference(
+                        courier: courier,
+                        onReveal: courier
+                            ? () => _revealMessage(message.replyToMessageId!)
+                            : null,
                         palette: palette,
                         outbound: outbound,
                         senderLabel: _replyReferenceLabel(message),
@@ -10521,13 +10537,17 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         message.body,
                         openUrl: controller.openExternalUrl,
                         linkColor: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.primaryInk,
                         style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                           color: outbound
-                              ? palette.outboundText
+                              ? palette.sentText(courier)
                               : palette.inboundText,
-                          height: 1.35,
+                          height: widget.telegramLayout ? 1.25 : 1.35,
+                          letterSpacing: widget.telegramLayout ? 0 : null,
+                          fontSize: widget.telegramLayout
+                              ? (_desktopPointer ? 15 : 16)
+                              : null,
                         ),
                       ),
                     if (message.body.isNotEmpty)
@@ -10545,10 +10565,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                                 false),
                         openUrl: controller.openExternalUrl,
                         accent: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.primaryInk,
                         textColor: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.inboundText,
                       ),
                     if (message.reactions.isNotEmpty) ...[
@@ -10581,9 +10601,8 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   ],
                 ),
               ),
-              SizedBox(height: widget.telegramLayout ? 2 : 8),
-              Wrap(
-                alignment: widget.telegramLayout && outbound
+            metadata: Wrap(
+                alignment: widget.telegramLayout
                     ? WrapAlignment.end
                     : WrapAlignment.start,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -10612,7 +10631,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                       l10nOf(context).uiEditedA22FCA,
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: outbound
-                            ? palette.outboundMeta
+                            ? palette.sentMeta(courier)
                             : palette.inboundMeta,
                       ),
                     ),
@@ -10639,7 +10658,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                             ? '${_messageSenderLabel(message)}, $delivery'
                             : null,
                         size: 16,
-                        color: palette.outboundMeta,
+                        color: palette.sentMeta(courier),
                       ),
                     ),
                   ],
@@ -10878,7 +10897,6 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   ),
                 ],
               ),
-            ],
           ),
         ),
       ),
@@ -10929,7 +10947,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
         final foreignPreview =
             state == VoiceRecordingState.preview &&
             !ownsPreview;
-        return GestureDetector(
+        final microphone = GestureDetector(
           onLongPressStart:
               preview ||
                   foreignPreview ||
@@ -11001,6 +11019,16 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   : null,
             ),
           ),
+        );
+        if (!widget.telegramLayout || _voiceRecordingStarting ||
+            (recording && ownsPreview) || preview) {
+          return microphone;
+        }
+        return _ComposerAction(
+          draft: widget.composerController,
+          palette: palette,
+          microphone: microphone,
+          onSend: canSend ? widget.onSend : null,
         );
       },
     );
@@ -11247,7 +11275,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
             ),
             Container(
               padding: widget.telegramLayout
-                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
+                  ? const EdgeInsets.symmetric(horizontal: 4, vertical: 3)
                   : const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: widget.telegramLayout ? palette.panel : null,
@@ -11357,6 +11385,13 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                             child: TextField(
                               controller: widget.composerController,
                               focusNode: _composerFocus,
+                              style: widget.telegramLayout
+                                  ? TextStyle(
+                                      fontSize: _desktopPointer ? 15 : 16,
+                                      color: palette.ink,
+                                      letterSpacing: 0,
+                                    )
+                                  : null,
                               contentInsertionConfiguration:
                                   widget.onContentInserted == null
                                   ? null
@@ -11415,21 +11450,19 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         onPressed: canSend ? _scheduleText : null,
                         icon: const Icon(Icons.schedule_send_outlined),
                       ),
-                      if (widget.telegramLayout || MediaQuery.sizeOf(context).width < 500)
-                        IconButton.filled(
-                          onPressed: canSend ? widget.onSend : null,
-                          style: widget.telegramLayout
-                              ? IconButton.styleFrom(foregroundColor: palette.onPrimary)
-                              : null,
-                          icon: const Icon(Icons.send),
-                          tooltip: l10nOf(context).composerSend,
-                        )
-                      else
-                        FilledButton.icon(
-                          onPressed: canSend ? widget.onSend : null,
-                          icon: const Icon(Icons.send),
-                          label: Text(l10nOf(context).composerSend),
-                        ),
+                      if (!widget.telegramLayout)
+                        if (MediaQuery.sizeOf(context).width < 500)
+                          IconButton.filled(
+                            onPressed: canSend ? widget.onSend : null,
+                            icon: const Icon(Icons.send),
+                            tooltip: l10nOf(context).composerSend,
+                          )
+                        else
+                          FilledButton.icon(
+                            onPressed: canSend ? widget.onSend : null,
+                            icon: const Icon(Icons.send),
+                            label: Text(l10nOf(context).composerSend),
+                          ),
                     ],
                   ),
                 ],
@@ -12374,6 +12407,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     return _AlbumBubble(
       key: _rows.register(members.last),
       members: members,
+      courier: widget.telegramLayout,
       controller: controller,
       palette: palette,
       outbound: members.first.outbound,
@@ -12406,13 +12440,20 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     final message = timeline[index];
     final outbound = message.outbound;
 
+    final joinPrevious = widget.telegramLayout &&
+        index > 0 &&
+        _joinsMessages(timeline[index - 1], message, _anchoredFirstUnreadId);
+    final joinNext = widget.telegramLayout &&
+        index + 1 < timeline.length &&
+        _joinsMessages(message, timeline[index + 1], _anchoredFirstUnreadId);
     final selected = _selectedMessageIds.contains(message.id);
     final flashing = _flashingMessageId == message.id;
-    final baseColor = outbound ? palette.outboundBubble : palette.inboundBubble;
+    final courier = widget.telegramLayout;
+    final baseColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
     // Signature: the outbound (self) bubble is the mint→teal gradient with a
     // faint bloom when the theme wants glow; inbound stays a flat panel with a
     // hairline border. Selection/flash states fall back to a flat fill.
-    final useSelfGradient = outbound && !selected && !flashing;
+    final useSelfGradient = !courier && outbound && !selected && !flashing;
     final attachmentDescriptor = message.attachment;
     final waitingForFile = outbound &&
         attachmentDescriptor != null &&
@@ -12428,6 +12469,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
         ? null
         : _AttachmentRow(
             descriptor: attachmentDescriptor,
+            courier: courier,
             outbound: outbound,
             palette: palette,
             controller: controller,
@@ -12480,32 +12522,38 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
             ? AlignmentDirectional.centerEnd
             : AlignmentDirectional.centerStart,
         child: AnimatedContainer(
-          duration: _replyFlashDuration,
+          duration: widget.telegramLayout
+              ? (MediaQuery.disableAnimationsOf(context) || flashing
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150))
+              : _replyFlashDuration,
           curve: Curves.easeOut,
           constraints: widget.telegramLayout &&
                   !message.hasAttachment && message.groupFile == null && message.poll == null
               ? BoxConstraints(maxWidth: math.min(520.0, MediaQuery.sizeOf(context).width * .80))
               : const BoxConstraints(maxWidth: 520),
-          margin: EdgeInsets.only(bottom: widget.telegramLayout ? 6 : 12),
+          margin: EdgeInsets.only(
+            bottom: widget.telegramLayout ? (joinNext ? 2 : 7) : 12,
+          ),
           padding: widget.telegramLayout
-              ? const EdgeInsetsDirectional.fromSTEB(12, 8, 10, 5)
+              ? const EdgeInsetsDirectional.fromSTEB(11, 6, 9, 6)
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: useSelfGradient
                 ? null
                 : (flashing
                       ? Color.alphaBlend(
-                          palette.primary.withValues(alpha: 0.28),
+                          palette.primary.withValues(alpha: courier ? 0.14 : 0.28),
                           baseColor,
                         )
                       : baseColor),
             gradient: useSelfGradient ? palette.outboundBubbleGradient : null,
             borderRadius: widget.telegramLayout
                 ? BorderRadiusDirectional.only(
-                    topStart: const Radius.circular(16),
-                    topEnd: const Radius.circular(16),
-                    bottomStart: Radius.circular(outbound ? 16 : 5),
-                    bottomEnd: Radius.circular(outbound ? 5 : 16),
+                    topStart: Radius.circular(!outbound && joinPrevious ? 5 : 15),
+                    topEnd: Radius.circular(outbound && joinPrevious ? 5 : 15),
+                    bottomStart: Radius.circular(outbound ? 15 : (joinNext ? 5 : 2)),
+                    bottomEnd: Radius.circular(outbound ? (joinNext ? 5 : 2) : 15),
                   ).resolve(Directionality.of(context))
                 : BorderRadius.circular(18),
             boxShadow: useSelfGradient && palette.glow
@@ -12518,7 +12566,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                 : null,
             border: selected
                 ? Border.all(
-                    color: outbound ? palette.outboundText : palette.primaryInk,
+                    color: outbound ? palette.sentText(courier) : palette.primaryInk,
                     width: 2,
                   )
                 : (outbound
@@ -12529,13 +12577,10 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                               : palette.border,
                         )),
           ),
-          child: Column(
-            crossAxisAlignment: widget.telegramLayout && outbound
-                ? CrossAxisAlignment.end
-                : CrossAxisAlignment.start,
-            children: [
-              BubbleSelectionArea(
-                outbound: outbound,
+          child: _MessageLayout(
+            courier: widget.telegramLayout,
+            content: BubbleSelectionArea(
+                outbound: outbound && !courier,
                 palette: palette,
                 onSelectionChanged: (content) {
                   _selectedTextMessageId = message.id;
@@ -12552,6 +12597,10 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                   children: [
                     if (message.hasReplyPreview) ...[
                       _QuotedReference(
+                        courier: courier,
+                        onReveal: courier
+                            ? () => _revealMessage(message.replyToMessageId!)
+                            : null,
                         palette: palette,
                         outbound: outbound,
                         senderLabel: _replyReferenceLabel(message),
@@ -12568,13 +12617,17 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         message.body,
                         openUrl: controller.openExternalUrl,
                         linkColor: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.primaryInk,
                         style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                           color: outbound
-                              ? palette.outboundText
+                              ? palette.sentText(courier)
                               : palette.inboundText,
-                          height: 1.35,
+                          height: widget.telegramLayout ? 1.25 : 1.35,
+                          letterSpacing: widget.telegramLayout ? 0 : null,
+                          fontSize: widget.telegramLayout
+                              ? (_desktopPointer ? 15 : 16)
+                              : null,
                         ),
                       ),
                     if (message.body.isNotEmpty)
@@ -12589,10 +12642,10 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                             contact.deviceId == controller.identity?.deviceId,
                         openUrl: controller.openExternalUrl,
                         accent: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.primaryInk,
                         textColor: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.inboundText,
                       ),
                     if (message.reactions.isNotEmpty) ...[
@@ -12623,9 +12676,8 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                   ],
                 ),
               ),
-              SizedBox(height: widget.telegramLayout ? 2 : 8),
-              Wrap(
-                alignment: widget.telegramLayout && outbound
+            metadata: Wrap(
+                alignment: widget.telegramLayout
                     ? WrapAlignment.end
                     : WrapAlignment.start,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -12654,7 +12706,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                       l10nOf(context).uiEditedA22FCA,
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: outbound
-                            ? palette.outboundMeta
+                            ? palette.sentMeta(courier)
                             : palette.inboundMeta,
                       ),
                     ),
@@ -12699,7 +12751,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                             ? '${_messageSenderLabel(message)}, $delivery'
                             : null,
                         size: 16,
-                        color: palette.outboundMeta,
+                        color: palette.sentMeta(courier),
                       ),
                     ),
                   ],
@@ -12944,7 +12996,6 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                   ),
                 ],
               ),
-            ],
           ),
         ),
       ),
@@ -13330,7 +13381,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               ),
             Container(
               padding: widget.telegramLayout
-                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
+                  ? const EdgeInsets.symmetric(horizontal: 4, vertical: 3)
                   : const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: widget.telegramLayout ? palette.panel : null,
@@ -13413,6 +13464,13 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                             child: TextField(
                               controller: widget.composerController,
                               focusNode: _composerFocus,
+                              style: widget.telegramLayout
+                                  ? TextStyle(
+                                      fontSize: _desktopPointer ? 15 : 16,
+                                      color: palette.ink,
+                                      letterSpacing: 0,
+                                    )
+                                  : null,
                               contentInsertionConfiguration:
                                   widget.onContentInserted == null
                                   ? null
@@ -13462,7 +13520,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                           ),
                         ),
                       ),
-                      const SizedBox(width: 12),
+                      if (!widget.telegramLayout) const SizedBox(width: 12),
                       StreamBuilder<VoiceRecordingState>(
                         stream: controller.voiceMessageService.states,
                         initialData: controller.voiceMessageService.state,
@@ -13483,7 +13541,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                           final foreignPreview =
                               state == VoiceRecordingState.preview &&
                               !ownsPreview;
-                          return GestureDetector(
+                          final microphone = GestureDetector(
                             onLongPressStart:
                                 preview ||
                                     foreignPreview ||
@@ -13541,6 +13599,18 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                               ),
                             ),
                           );
+                          if (!widget.telegramLayout || _voiceRecordingStarting ||
+                              (recording && ownsPreview) || preview) {
+                            return microphone;
+                          }
+                          return _ComposerAction(
+                            draft: widget.composerController,
+                            palette: palette,
+                            microphone: microphone,
+                            onSend: contact.canComposeOutbound ? widget.onSend : null,
+                            controller: controller,
+                            deviceId: contact.deviceId,
+                          );
                         },
                       ),
                       if (!widget.telegramLayout) IconButton(
@@ -13550,19 +13620,10 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                             : null,
                         icon: const Icon(Icons.schedule_send_outlined),
                       ),
-                      if (widget.telegramLayout)
-                        IconButton.filled(
-                          tooltip: l10nOf(context).composerSend,
-                          style: IconButton.styleFrom(foregroundColor: palette.onPrimary),
+                      if (!widget.telegramLayout)
+                        FilledButton.icon(
                           onPressed: contact.canComposeOutbound
                               ? widget.onSend
-                              : null,
-                          icon: const Icon(Icons.send_rounded),
-                        )
-                      else
-                        FilledButton.icon(
-                        onPressed: contact.canComposeOutbound
-                            ? widget.onSend
                               : null,
                           icon: const Icon(Icons.north_east),
                           label: Text(l10nOf(context).composerSend),
@@ -21046,6 +21107,7 @@ Future<String?> bulkSaveAttachments(
 /// Save / Copy actions stay one-tile-deep.
 class _AlbumBubble extends StatelessWidget {
   const _AlbumBubble({
+    this.courier = false,
     super.key,
     required this.members,
     required this.controller,
@@ -21065,6 +21127,7 @@ class _AlbumBubble extends StatelessWidget {
   final List<ChatMessage> members;
   final MessengerController controller;
   final ConestPalette palette;
+  final bool courier;
   final bool outbound;
   final bool selectionMode;
   final bool selected;
@@ -21166,6 +21229,7 @@ class _AlbumBubble extends StatelessWidget {
   Widget _albumItem(BuildContext context, ChatMessage m) {
     final row = _AttachmentRow(
       descriptor: m.attachment!,
+      courier: courier,
       outbound: outbound,
       controller: controller,
       palette: palette,
@@ -21225,8 +21289,8 @@ class _AlbumBubble extends StatelessWidget {
     final bool anyFailed = members.any(
       (m) => m.outbound && m.state == DeliveryState.failed,
     );
-    final bubbleColor = outbound ? palette.outboundBubble : palette.inboundBubble;
-    final useSelfGradient = outbound && !selected;
+    final bubbleColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
+    final useSelfGradient = !courier && outbound && !selected;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: selectionMode && onToggleSelection != null
@@ -21288,7 +21352,7 @@ class _AlbumBubble extends StatelessWidget {
                       caption,
                       style: TextStyle(
                         color: outbound
-                            ? palette.outboundText
+                            ? palette.sentText(courier)
                             : palette.inboundText,
                       ),
                     ),
@@ -21309,7 +21373,7 @@ class _AlbumBubble extends StatelessWidget {
                         l10nOf(context).uiRetryFailed7B6CA4,
                         style: TextStyle(
                           color: outbound
-                              ? palette.outboundText
+                              ? palette.sentText(courier)
                               : palette.inboundText,
                           decoration: TextDecoration.underline,
                           fontSize: 12,
@@ -21329,7 +21393,7 @@ class _AlbumBubble extends StatelessWidget {
                       Icons.more_horiz,
                       size: 18,
                       color: outbound
-                          ? palette.outboundMeta
+                          ? palette.sentMeta(courier)
                           : palette.inboundMeta,
                     ),
                     onSelected: _onAlbumMenu,
@@ -21994,6 +22058,7 @@ Widget buildDeltaAttachment(
 
 class _AttachmentRow extends StatelessWidget {
   const _AttachmentRow({
+    this.courier = false,
     required this.descriptor,
     required this.outbound,
     required this.palette,
@@ -22006,6 +22071,7 @@ class _AttachmentRow extends StatelessWidget {
   });
 
   final AttachmentDescriptor descriptor;
+  final bool courier;
   final bool outbound;
   final ConestPalette palette;
   final MessengerController controller;
@@ -22548,8 +22614,8 @@ class _AttachmentRow extends StatelessWidget {
         ? snapshot.progress
         : outboundProgress ?? inboundProgress;
     final pauseState = controller.pauseStateFor(descriptor.id);
-    final textColor = outbound ? palette.outboundText : palette.inboundText;
-    final metaColor = outbound ? palette.outboundMeta : palette.inboundMeta;
+    final textColor = outbound ? palette.sentText(courier) : palette.inboundText;
+    final metaColor = outbound ? palette.sentMeta(courier) : palette.inboundMeta;
     final hasBytes = bytes != null;
     final hasLocalFile = controller.attachmentAvailableLocally(descriptor.id);
     final showImage = _isImage && (hasBytes || hasLocalFile);
@@ -22949,7 +23015,7 @@ class _AttachmentRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
               color: outbound
-                  ? palette.outboundBubble.withValues(alpha: 0.72)
+                  ? palette.sentFill(courier).withValues(alpha: 0.72)
                   : palette.inboundBubble,
               borderRadius: BorderRadius.circular(14),
             ),
@@ -23980,8 +24046,11 @@ Widget _chatTime(
         ? null
         : controller.clockOffsetFor(message.senderDeviceId),
     style: Theme.of(context).textTheme.labelSmall?.copyWith(
-      fontFamily: ConestPalette.monoFont,
-      color: message.outbound ? palette.outboundMeta : palette.inboundMeta,
+      fontFamily: courier ? null : ConestPalette.monoFont,
+      fontSize: courier ? 11.5 : null,
+      letterSpacing: courier ? 0 : null,
+      fontWeight: courier ? FontWeight.w400 : null,
+      color: message.outbound ? palette.sentMeta(courier) : palette.inboundMeta,
     ),
   );
   return courier && controller.userMode.showsNetworkDetail && message.effectiveRoute != null
@@ -24406,8 +24475,122 @@ class _ReachabilityChip extends StatelessWidget {
   }
 }
 
+extension _ConversationColors on ConestPalette {
+  Color sentFill(bool courier) => courier
+      ? Color.alphaBlend(primary.withValues(alpha: isLight ? .19 : .16), panel)
+      : outboundBubble;
+
+  Color sentText(bool courier) => courier ? ink : outboundText;
+
+  Color sentMeta(bool courier) => !courier
+      ? outboundMeta
+      : usingDynamicColor
+      ? ink.withValues(alpha: .82)
+      : primaryInk;
+}
+
+/// Keep the day and first-unread boundaries visible even within a run.
+bool _joinsMessages(ChatMessage previous, ChatMessage next, String? unread) {
+  if (next.id == unread ||
+      previous.senderDeviceId != next.senderDeviceId ||
+      previous.outbound != next.outbound ||
+      previous.albumId != null ||
+      next.albumId != null) {
+    return false;
+  }
+  final gap = next.createdAt.difference(previous.createdAt);
+  return !gap.isNegative &&
+      gap <= const Duration(minutes: 5) &&
+      sameChatDay(previous.createdAt, next.createdAt);
+}
+
+class _MessageLayout extends StatelessWidget {
+  const _MessageLayout({
+    required this.courier,
+    required this.content,
+    required this.metadata,
+    this.sender,
+  });
+
+  final bool courier;
+  final Widget content;
+  final Widget metadata;
+  final Widget? sender;
+
+  @override
+  Widget build(BuildContext context) {
+    // Let Flutter wrap the time and receipt together when the text, preview
+    // or a larger accessibility font needs the whole line.
+    final body = courier
+        ? Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.end,
+            spacing: 9,
+            runSpacing: 2,
+            children: [content, metadata],
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [content, const SizedBox(height: 8), metadata],
+          );
+    if (sender == null) return body;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [sender!, SizedBox(height: courier ? 2 : 6), body],
+    );
+  }
+}
+
+/// Only the trailing action listens to typing. An attachment can be sent
+/// without a caption, even if it is staged after the field gains focus.
+class _ComposerAction extends StatelessWidget {
+  const _ComposerAction({
+    required this.draft,
+    required this.palette,
+    required this.microphone,
+    required this.onSend,
+    this.controller,
+    this.deviceId,
+  });
+
+  final TextEditingController draft;
+  final ConestPalette palette;
+  final Widget microphone;
+  final VoidCallback? onSend;
+  final MessengerController? controller;
+  final String? deviceId;
+
+  @override
+  Widget build(BuildContext context) {
+    final send = IconButton.filled(
+      tooltip: l10nOf(context).composerSend,
+      style: IconButton.styleFrom(
+        backgroundColor: palette.primary,
+        foregroundColor: palette.onPrimary,
+      ),
+      onPressed: onSend,
+      icon: const Icon(Icons.send_rounded, size: 22),
+    );
+    final textAction = ValueListenableBuilder<TextEditingValue>(
+      valueListenable: draft,
+      builder: (context, value, _) =>
+          value.text.trim().isEmpty ? microphone : send,
+    );
+    final owner = controller;
+    if (owner == null) return textAction;
+    return ListenableBuilder(
+      listenable: owner,
+      child: textAction,
+      builder: (context, child) =>
+          owner.stagedAttachmentsFor(deviceId!).isNotEmpty ? send : child!,
+    );
+  }
+}
+
 class _QuotedReference extends StatelessWidget {
   const _QuotedReference({
+    this.courier = false,
+    this.onReveal,
     required this.palette,
     required this.outbound,
     required this.senderLabel,
@@ -24415,24 +24598,28 @@ class _QuotedReference extends StatelessWidget {
   });
 
   final ConestPalette palette;
+  final VoidCallback? onReveal;
+  final bool courier;
   final bool outbound;
   final String senderLabel;
   final String snippet;
 
   @override
   Widget build(BuildContext context) {
-    final baseColor = outbound ? palette.outboundText : palette.inboundText;
-    final borderColor = outbound
+    final baseColor = outbound ? palette.sentText(courier) : palette.inboundText;
+    final borderColor = courier
+        ? palette.primaryInk
+        : outbound
         ? palette.primary.withValues(alpha: 0.45)
         : palette.secondary.withValues(alpha: 0.42);
-    return Container(
+    final quote = Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
         color: outbound
             ? palette.primary.withValues(alpha: 0.10)
             : palette.selection,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(courier ? 5 : 12),
         border: BorderDirectional(start: BorderSide(color: borderColor, width: 3)),
       ),
       child: Column(
@@ -24458,6 +24645,9 @@ class _QuotedReference extends StatelessWidget {
         ],
       ),
     );
+    return onReveal == null
+        ? quote
+        : GestureDetector(onTap: onReveal, child: quote);
   }
 }
 
