@@ -1,3 +1,4 @@
+import 'package:conest/src/account/notification_routes.dart';
 import 'package:conest/src/windows_notification_action.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -30,6 +31,67 @@ void main() {
   const open = {'notificationId': 'a', 'action': 'open'};
   const read = {'notificationId': 'b', 'action': 'markRead'};
   const reply = {'notificationId': 'a', 'action': 'reply', 'text': ' hi '};
+
+  group('account routes', () {
+    late NotificationRoutes routes;
+    late NotificationSession issuer;
+    late String id;
+
+    setUp(() {
+      routes = NotificationRoutes();
+      issuer = routes.attach('two');
+      id = issuer.issue('same', throughMessageId: 'm2', canMarkRead: true);
+    });
+
+    BoundWindowsNotification<NotificationDispatch>? resolve(
+      Map<String, String> payload,
+    ) => resolveBoundWindowsNotification(
+      {...payload, 'notificationId': id},
+      routes.takeIfCurrent,
+      (handle) => handle.target,
+    );
+
+    test('denied reply preserves the original read through dispatch', () {
+      final other = routes.attach('one');
+      other.issue('same', throughMessageId: 'm1', canReply: true);
+      expect(resolve(reply), isNull);
+      final result = resolve(read)!;
+      expect(result.intent.target, _second);
+      expect(result.intent.action, WindowsNotificationAction.markRead);
+      expect(result.intent.text, isNull);
+      expect(resolve(read), isNull);
+
+      final newer = issuer.issue(
+        'same',
+        throughMessageId: 'm3',
+        canMarkRead: true,
+      );
+      final calls = <(NotificationRoute, String)>[];
+      void dispatch(NotificationRoute target, String action) {
+        calls.add((target, action));
+      }
+
+      expect(result.handle.dispatchIfCurrent(other, dispatch), isFalse);
+      expect(result.handle.dispatchIfCurrent(issuer, dispatch), isTrue);
+      expect(result.handle.dispatchIfCurrent(issuer, dispatch), isFalse);
+      expect(calls, [(_second, 'markRead')]);
+      final next = routes.takeIfCurrent(newer, 'markRead');
+      expect(next?.target?.throughMessageId, 'm3');
+    });
+
+    test('a consumed Windows read cannot cross a new login', () {
+      final result = resolve(read)!;
+      final replacement = routes.attach('two');
+      for (final session in [issuer, replacement]) {
+        expect(
+          result.handle.dispatchIfCurrent(session, (_, _) => fail('stale')),
+          isFalse,
+        );
+      }
+      expect(result.handle.target, isNull);
+      expect(resolve(read), isNull);
+    });
+  });
 
   test('an unoffered reply leaves the bound read available', () {
     final handle = Object();
