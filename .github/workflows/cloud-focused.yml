@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Temporary vault sweep at cbd08ac2a8
+run-name: Windows reply routing at a6497c4ceb
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: cbd08ac2a8e646719de1ae61aa5bc71a0326c6a2
+          ref: a6497c4cebb6ade089dd6ec20a4eb762b0707c8c
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check c83b412536091adebb343b2043841ed2259718d7 HEAD
+        run: git diff --check 2feca2811c09d7b90e059d8a0955e3a9fc1c13df HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,7 +38,6 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            path: 1.9.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -52,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart || {
-            dart format lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
+            dart format lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git diff -- lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+            git restore -- lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/temporary_vault_files.dart test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/temporary_vault_files_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart
