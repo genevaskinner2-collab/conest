@@ -8749,6 +8749,7 @@ class _TelegramChatHeader extends StatelessWidget {
     required this.seed,
     required this.onDetails,
     required this.onSearch,
+    this.online = false,
     this.avatar,
     this.onBack,
     this.onConnectionDetails,
@@ -8763,6 +8764,7 @@ class _TelegramChatHeader extends StatelessWidget {
   final String seed;
   final VoidCallback onDetails;
   final VoidCallback onSearch;
+  final bool online;
   final Widget? avatar;
   final VoidCallback? onBack;
   final VoidCallback? onConnectionDetails;
@@ -8826,7 +8828,11 @@ class _TelegramChatHeader extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: palette.inkSoft),
+                                ?.copyWith(
+                                  color: online ? palette.primaryInk : palette.inkSoft,
+                                  fontSize: 13,
+                                  letterSpacing: 0,
+                                ),
                           ),
                       ],
                     ),
@@ -9783,12 +9789,12 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
       );
       if (confirmed != true) return;
     } else {
-      body = await showDialog<String>(
-        context: context,
-        builder: (context) => _EditMessageDialog(
-          initialBody: message.body,
-          explanation: compatibility,
-        ),
+      body = await _editChatText(
+        context,
+        message.body,
+        courier: widget.telegramLayout,
+        palette: palette,
+        explanation: compatibility,
       );
       if (body == null || body.trim() == message.body) return;
     }
@@ -10216,6 +10222,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     return _AlbumBubble(
       key: _rows.register(members.last),
       members: members,
+      conversationGroupId: group.groupId,
       courier: widget.telegramLayout,
       controller: controller,
       palette: palette,
@@ -10273,6 +10280,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
         ? null
         : _AttachmentRow(
             descriptor: attachmentDescriptor,
+            conversationGroupId: group.groupId,
             courier: courier,
             outbound: outbound,
             palette: palette,
@@ -12397,11 +12405,16 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
   );
 
   Future<void> _editMessage(BuildContext context, ChatMessage message) async {
-    final updated = await showDialog<String>(
-      context: context,
-      builder: (context) => _EditMessageDialog(initialBody: message.body),
+    final deviceId = contact.deviceId;
+    final owner = controller;
+    final updated = await _editChatText(
+      context,
+      message.body,
+      courier: widget.telegramLayout,
+      palette: palette,
     );
-    if (updated == null) {
+    if (updated == null || !mounted || deviceId != contact.deviceId ||
+        !identical(owner, controller)) {
       return;
     }
     await controller.editMessage(
@@ -12472,6 +12485,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     return _AlbumBubble(
       key: _rows.register(members.last),
       members: members,
+      conversationPeerDeviceId: contact.deviceId,
       courier: widget.telegramLayout,
       controller: controller,
       palette: palette,
@@ -13171,6 +13185,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                 onSearch: _searchMessages,
                 palette: palette,
                 title: contact.alias,
+                online: reachabilityState == ContactReachabilityState.online,
                 subtitle: saved
                     ? l10nOf(context).uiOnlyOnThisDevice7D64C4
                     : reachabilityState == ContactReachabilityState.unknown
@@ -21241,6 +21256,8 @@ Future<String?> bulkSaveAttachments(
 /// Save / Copy actions stay one-tile-deep.
 class _AlbumBubble extends StatelessWidget {
   const _AlbumBubble({
+    this.conversationGroupId,
+    this.conversationPeerDeviceId,
     this.courier = false,
     super.key,
     required this.members,
@@ -21259,6 +21276,8 @@ class _AlbumBubble extends StatelessWidget {
   });
 
   final List<ChatMessage> members;
+  final String? conversationGroupId;
+  final String? conversationPeerDeviceId;
   final MessengerController controller;
   final ConestPalette palette;
   final bool courier;
@@ -21363,6 +21382,8 @@ class _AlbumBubble extends StatelessWidget {
   Widget _albumItem(BuildContext context, ChatMessage m) {
     final row = _AttachmentRow(
       descriptor: m.attachment!,
+      conversationGroupId: conversationGroupId,
+      conversationPeerDeviceId: conversationPeerDeviceId,
       courier: courier,
       outbound: outbound,
       controller: controller,
@@ -21449,8 +21470,8 @@ class _AlbumBubble extends StatelessWidget {
             : AlignmentDirectional.centerStart,
         child: Container(
           constraints: const BoxConstraints(maxWidth: 520),
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.all(8),
+          margin: EdgeInsets.only(bottom: courier ? 6 : 12),
+          padding: EdgeInsets.all(courier ? 5 : 8),
           foregroundDecoration: flashing
               ? BoxDecoration(
                   color: palette.primary.withValues(alpha: .24),
@@ -21518,17 +21539,15 @@ class _AlbumBubble extends StatelessWidget {
                 ],
               ),
               if (albumId != null && albumId.isNotEmpty)
-                Positioned(
-                  right: -8,
-                  top: -8,
+                PositionedDirectional(
+                  end: 0,
+                  top: 0,
                   child: PopupMenuButton<String>(
                     tooltip: l10nOf(context).uiAlbumActions7B6D70,
-                    icon: Icon(
-                      Icons.more_horiz,
-                      size: 18,
-                      color: outbound
-                          ? palette.sentMeta(courier)
-                          : palette.inboundMeta,
+                    icon: const CircleAvatar(
+                      radius: 15,
+                      backgroundColor: Colors.black54,
+                      child: Icon(Icons.more_horiz, size: 20, color: Colors.white),
                     ),
                     onSelected: _onAlbumMenu,
                     itemBuilder: (_) => _albumMenuItems(context, anyInFlight),
@@ -22199,6 +22218,7 @@ class _AttachmentRow extends StatelessWidget {
     required this.controller,
     required this.messageState,
     this.conversationPeerDeviceId,
+    this.conversationGroupId,
     this.onForward,
     this.onDelete,
     this.localContent = false,
@@ -22212,10 +22232,9 @@ class _AttachmentRow extends StatelessWidget {
   final DeliveryState messageState;
   final bool localContent;
 
-  /// Set on 1:1 chat bubbles so the full-screen viewer can list every
-  /// other image in the same conversation for swipe navigation. Null
-  /// for group bubbles (group-wide swipe is a future enhancement).
+  // Direct and group identifiers have separate namespaces.
   final String? conversationPeerDeviceId;
+  final String? conversationGroupId;
   final Future<void> Function()? onForward;
   final Future<void> Function()? onDelete;
 
@@ -22619,30 +22638,35 @@ class _AttachmentRow extends StatelessWidget {
   }
 
   void _openFullScreenImage(BuildContext context, Uint8List bytes) {
-    // Gather every other image in this 1:1 conversation so the viewer's
-    // PageView can swipe forward/backward across album boundaries. Falls
-    // back to the single-page case for group bubbles (peer id not set).
     final peer = conversationPeerDeviceId;
+    final group = conversationGroupId;
     final siblings = <_ViewerPage>[];
-    var initialIndex = 0;
-    if (peer != null) {
-      final messages = controller.imageAttachmentsFor(peer);
-      for (final m in messages) {
-        final att = m.attachment!;
-        final pageBytes = controller.attachmentBytesFor(att.id);
-        if (pageBytes == null) continue;
-        if (att.id == descriptor.id) initialIndex = siblings.length;
-        siblings.add(
-          _ViewerPage(
-            bytes: pageBytes,
-            fileName: att.fileName,
-            descriptorId: att.id,
-            mimeType: att.mimeType,
-          ),
-        );
-      }
+    int? initialIndex;
+    final messages = peer != null
+        ? controller.imageAttachmentsFor(peer)
+        : group != null
+        ? controller.messagesForGroup(group)
+        : const <ChatMessage>[];
+    for (final message in messages) {
+      final att = message.attachment;
+      if (att == null || !att.mimeType.startsWith('image/')) continue;
+      final pageBytes = controller.attachmentBytesFor(att.id);
+      if (pageBytes == null) continue;
+      if (att.id == descriptor.id) initialIndex = siblings.length;
+      siblings.add(
+        _ViewerPage(
+          bytes: pageBytes,
+          fileName: att.fileName,
+          descriptorId: att.id,
+          mimeType: att.mimeType,
+        ),
+      );
     }
-    if (siblings.isEmpty) {
+    // A transfer can disappear from history while a thumbnail is mounted.
+    // Always open the image that was actually tapped.
+    if (initialIndex == null) {
+      siblings.clear();
+      initialIndex = 0;
       siblings.add(
         _ViewerPage(
           bytes: bytes,
@@ -22652,11 +22676,12 @@ class _AttachmentRow extends StatelessWidget {
         ),
       );
     }
+    final start = initialIndex;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (context) => _ImageViewerScreen(
           pages: siblings,
-          initialIndex: initialIndex,
+          initialIndex: start,
           palette: palette,
           onCopy: (page) => _copyImageBytesFor(page.bytes, page.fileName),
           onSave: (page) => _saveToDiskFor(
@@ -23827,10 +23852,8 @@ class _PathImageViewerScreen extends StatelessWidget {
         builder: (context, constraints) {
           final dpr = MediaQuery.of(context).devicePixelRatio.clamp(1.0, 3.0);
           final cacheWidth = (constraints.maxWidth * dpr).round();
-          return InteractiveViewer(
-            minScale: 0.5,
-            maxScale: 5,
-            child: Center(
+          return Center(
+            child: _ZoomablePage(
               child: Image.file(
                 File(path),
                 cacheWidth: cacheWidth,
@@ -23965,7 +23988,17 @@ class _ImageViewerScreenState extends State<_ImageViewerScreen> {
               itemBuilder: (context, i) {
                 final page = widget.pages[i];
                 return Center(
-                  child: _ZoomablePage(bytes: page.bytes, cacheWidth: cacheW),
+                  child: _ZoomablePage(
+                    child: Image.memory(
+                      page.bytes,
+                      cacheWidth: cacheW,
+                      fit: BoxFit.contain,
+                      errorBuilder: (context, _, _) => Text(
+                        l10nOf(context).uiCouldNotDecodeThisImage3EAA16,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    ),
+                  ),
                 );
               },
             );
@@ -24276,10 +24309,9 @@ class _QueueBadge extends StatelessWidget {
 /// Once the user pinches in, pan re-enables so they can drag the
 /// zoomed image around inside the page.
 class _ZoomablePage extends StatefulWidget {
-  const _ZoomablePage({required this.bytes, required this.cacheWidth});
+  const _ZoomablePage({required this.child});
 
-  final Uint8List bytes;
-  final int cacheWidth;
+  final Widget child;
 
   @override
   State<_ZoomablePage> createState() => _ZoomablePageState();
@@ -24288,6 +24320,7 @@ class _ZoomablePage extends StatefulWidget {
 class _ZoomablePageState extends State<_ZoomablePage> {
   final TransformationController _tc = TransformationController();
   bool _zoomed = false;
+  Offset _tap = Offset.zero;
 
   @override
   void initState() {
@@ -24310,16 +24343,21 @@ class _ZoomablePageState extends State<_ZoomablePage> {
 
   @override
   Widget build(BuildContext context) {
-    return InteractiveViewer(
-      transformationController: _tc,
-      minScale: 1.0,
-      maxScale: 6,
-      panEnabled: _zoomed,
-      scaleEnabled: true,
-      child: Image.memory(
-        widget.bytes,
-        fit: BoxFit.contain,
-        cacheWidth: widget.cacheWidth,
+    return GestureDetector(
+      onDoubleTapDown: (details) => _tap = details.localPosition,
+      onDoubleTap: () {
+        _tc.value = _zoomed
+            ? Matrix4.identity()
+            : (Matrix4.identity()
+                ..translateByDouble(-_tap.dx, -_tap.dy, 0, 1)
+                ..scaleByDouble(2, 2, 1, 1));
+      },
+      child: InteractiveViewer(
+        transformationController: _tc,
+        minScale: 1.0,
+        maxScale: 6,
+        panEnabled: _zoomed,
+        child: widget.child,
       ),
     );
   }
@@ -24603,6 +24641,157 @@ class _ReachabilityChip extends StatelessWidget {
           Icon(state.icon, size: 16, color: accent),
           const SizedBox(width: 8),
           if (expand) Expanded(child: labelWidget) else labelWidget,
+        ],
+      ),
+    );
+  }
+}
+
+/// Keep an edit independent from the chat draft and any staged attachments.
+Future<String?> _editChatText(
+  BuildContext context,
+  String body, {
+  required bool courier,
+  required ConestPalette palette,
+  String? explanation,
+}) {
+  if (!courier) {
+    return showDialog<String>(
+      context: context,
+      builder: (_) => _EditMessageDialog(
+        initialBody: body,
+        explanation: explanation,
+      ),
+    );
+  }
+  final editor = _ConversationEditor(
+    initialBody: body,
+    palette: palette,
+    explanation: explanation,
+    shortcuts: composerSendShortcuts(context),
+  );
+  if (MediaQuery.sizeOf(context).width > 800) {
+    return showDialog<String>(
+      context: context,
+      builder: (_) => Dialog(
+        backgroundColor: palette.panel,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: SizedBox(width: 520, child: editor),
+      ),
+    );
+  }
+  return showModalBottomSheet<String>(
+    context: context,
+    backgroundColor: palette.panel,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (context) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(top: false, child: editor),
+    ),
+  );
+}
+
+class _ConversationEditor extends StatefulWidget {
+  const _ConversationEditor({
+    required this.initialBody,
+    required this.palette,
+    required this.explanation,
+    required this.shortcuts,
+  });
+
+  final String initialBody;
+  final ConestPalette palette;
+  final String? explanation;
+  final Map<ShortcutActivator, Intent> shortcuts;
+
+  @override
+  State<_ConversationEditor> createState() => _ConversationEditorState();
+}
+
+class _ConversationEditorState extends State<_ConversationEditor> {
+  late final _text = TextEditingController.fromValue(
+    TextEditingValue(
+      text: widget.initialBody,
+      selection: TextSelection.collapsed(offset: widget.initialBody.length),
+    ),
+  );
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  bool get _changed =>
+      _text.text.trim().isNotEmpty && _text.text.trim() != widget.initialBody;
+
+  void _save() {
+    if (_changed && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.pop(context, _text.text);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final labels = l10nOf(context);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.edit_outlined, color: widget.palette.primaryInk),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  labels.menuEditMessage,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(labels.actionCancel),
+              ),
+            ],
+          ),
+          if (widget.explanation case final explanation?) Text(explanation),
+          const Divider(),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: Shortcuts(
+                  shortcuts: widget.shortcuts,
+                  child: Actions(
+                    actions: composerSendActions(_text, _save),
+                    child: TextField(
+                      key: const ValueKey('edit-message-field'),
+                      autofocus: true,
+                      minLines: 1,
+                      maxLines: 6,
+                      controller: _text,
+                      decoration: _chatComposerDecoration(
+                        courier: true,
+                        palette: widget.palette,
+                        hintText: labels.uiMessage68F414,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _text,
+                builder: (context, _, _) => IconButton.filled(
+                  tooltip: labels.uiSaveEFC007,
+                  onPressed: _changed ? _save : null,
+                  icon: const Icon(Icons.check_rounded),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );

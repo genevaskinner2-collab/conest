@@ -181,8 +181,9 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
     var offset = 0;
     final accent = Theme.of(context).colorScheme.primaryContainer;
     for (final hit in _highlightPattern.allMatches(value)) {
-      if (offset < hit.start)
+      if (offset < hit.start) {
         spans.add(TextSpan(text: value.substring(offset, hit.start)));
+      }
       spans.add(
         TextSpan(
           text: hit.group(0),
@@ -195,8 +196,9 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
       );
       offset = hit.end;
     }
-    if (offset < value.length)
+    if (offset < value.length) {
       spans.add(TextSpan(text: value.substring(offset)));
+    }
     if (end < text.length) spans.add(const TextSpan(text: '…'));
     return Text.rich(
       TextSpan(children: spans),
@@ -235,8 +237,9 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
                       maxLength: 256,
                       onChanged: _onQueryChanged,
                       onSubmitted: (_) {
-                        if (_matches.isNotEmpty)
+                        if (_matches.isNotEmpty) {
                           Navigator.pop(context, _matches.first);
+                        }
                       },
                       decoration: InputDecoration(
                         counterText: '',
@@ -329,10 +332,11 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
                             await widget.loadOlder!();
                             if (mounted) _refresh();
                           } catch (_) {
-                            if (mounted)
+                            if (mounted) {
                               _error = strings.uiCouldNotLoadOlderGroup1A192E(
                                 strings.uiLoadOlderMessages07471F,
                               );
+                            }
                           } finally {
                             if (mounted) setState(() => _loading = false);
                           }
