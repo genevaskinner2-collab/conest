@@ -10,6 +10,43 @@ Color _over(Color top, Color bottom) => Color.alphaBlend(top, bottom);
 void main() {
   final palette = ConestPalette();
 
+  for (final direction in TextDirection.values) {
+    testWidgets('receipt uses free space on the last line $direction', (tester) async {
+      const receipt = ValueKey('receipt');
+      Future<void> check(String text, {required bool fits}) async {
+        await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: Directionality(
+              textDirection: direction,
+              child: SizedBox(
+                width: 280,
+                child: BubbleWithReceipt(
+                  plainText: true,
+                  content: BubbleSelectionArea(
+                    palette: palette,
+                    outbound: false,
+                    child: Text(text, style: const TextStyle(fontSize: 20)),
+                  ),
+                  receipt: const SizedBox(key: receipt, width: 60, height: 15),
+                ),
+              ),
+            ),
+          ),
+        ));
+        final message = tester.getRect(find.text(text));
+        final time = tester.getRect(find.byKey(receipt));
+        if (fits) {
+          expect(time.bottom, message.bottom);
+        } else {
+          expect(time.top, greaterThanOrEqualTo(message.bottom));
+        }
+      }
+
+      await check('A longer line\nHi', fits: true);
+      await check('Hi\nA longer line', fits: false);
+    });
+  }
+
   Future<(RenderParagraph, List<String>)> pump(
     WidgetTester tester, {
     required bool outbound,
