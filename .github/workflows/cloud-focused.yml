@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Temporary vault sweep at 7b7d800e07
+run-name: Temporary vault sweep at cbd08ac2a8
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7b7d800e07f2cfd1c695ed89df7f6bfdc65cd980
+          ref: cbd08ac2a8e646719de1ae61aa5bc71a0326c6a2
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
