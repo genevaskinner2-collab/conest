@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Clipboard preview invalidation at cc4267889d
+run-name: Email reservation recovery at 7e29768c8f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: cc4267889d389aac4d0f8ba54e04f96d70c5f032
+          ref: 7e29768c8f1cea44d4f92b775abbb01b32cdfd2f
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check bc9f2f1a215f24b1b3f0f6fb1f1482075fc8bee8 HEAD
+        run: git diff --check 14bc0aaa0c7dc57496782cf1e62b42d1c260143d HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/email/{carrier_mail,openpgp,aes}.dart lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -38,6 +38,7 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
+            crypto: 3.0.7
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -51,17 +52,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart || {
-            dart format lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart || {
+            dart format lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart
+            git diff -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart
+            git restore -- lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/manual_clipboard_send.dart lib/src/manual_clipboard_preview.dart test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/transfer/file_providers/provider.dart lib/src/transfer/file_providers/email_object_io.dart test/transfer/file_providers/email_object_io_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/manual_clipboard_send_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/transfer/file_providers/email_object_io_test.dart
