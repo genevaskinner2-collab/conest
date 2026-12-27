@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:conest/src/ui/profile_name_import.dart';
 import 'package:flutter/material.dart';
@@ -176,6 +177,35 @@ void main() {
     await tester.pumpAndSettle();
     expect(await result, isFalse);
     expect(writes, isEmpty);
+  });
+
+  testWidgets('names changed by UTF-8 encoding cannot be approved', (
+    tester,
+  ) async {
+    await mount(tester);
+    for (final name in ['A\ud800B', 'A\udfffB', '\udc00\ud800']) {
+      expect(utf8.decode(utf8.encode(name)), isNot(name));
+      expect(canImportProfileName(name, 'Alex'), isFalse);
+      preview.value = _proposal(name);
+      expect(await open(tester), isFalse);
+    }
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('emoji and literal replacement characters survive approval', (
+    tester,
+  ) async {
+    await mount(tester);
+    const name = 'Ada \u{1f680} \ufffd';
+    preview.value = _proposal(name);
+    final result = open(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(name), findsOneWidget);
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    expect(await result, isTrue);
+    expect(writes, [name]);
   });
 
   testWidgets('invalid or unchanged names never open a dialog', (tester) async {

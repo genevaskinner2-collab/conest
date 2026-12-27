@@ -21,6 +21,10 @@ final class ProfileNamePreview {
 bool canImportProfileName(String proposed, String current) {
   if (proposed.length > 128) return false;
   final name = proposed.trim();
+  // UTF-8 replaces unpaired surrogates, changing the approved name.
+  if (name.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff)) {
+    return false;
+  }
   final controls = RegExp(r'[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]');
   return name.isNotEmpty && name != current.trim() && !controls.hasMatch(name);
 }
