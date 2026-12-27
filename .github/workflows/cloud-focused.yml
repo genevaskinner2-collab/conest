@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 encrypted vault at 11d19ba8f5
+run-name: M33 settings clock restore at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -16,13 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     env:
-      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+      TARGET: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
       BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/m33_legacy_vault_test.dart
+      FILE: test/storage_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+          ref: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
           fetch-depth: 12
           persist-credentials: false
       - name: Verify the task checkout and scope
