@@ -1,10 +1,10 @@
-## Conest 0.4.3-canary.20261226.1
+## Conest 0.4.3-canary.20261227.1
 
-- Choose automatic, guided or manual connection setup when creating a profile.
-- Browse chat folders, jump to replies and select messages more easily.
-- Open large chat lists faster and keep typing without refreshing the whole list.
-- Set separate automatic download limits for private chats and groups.
-- Resume paused file transfers after restarting Conest.
-- Keep unsent text when retrying a file that already has a caption.
-- See group delivery progress by person, even when someone uses multiple devices.
-- Recover more reliably from a lost connection during calls.
+- See more messages at once with grouped bubbles and compact timestamps.
+- Find chats from the toolbar and spot drafts and muted conversations at a glance.
+- Search messages by caption or filename and jump back to the latest message.
+- Edit a message without replacing your draft.
+- Forward messages from a full-screen chat picker on phones.
+- Browse photos across albums and double-tap to zoom.
+- See which selected files are ready to save.
+- Revisit connection setup in Settings and retry individual connections.
