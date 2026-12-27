@@ -9814,16 +9814,15 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
   Future<void> _searchMessages() async {
     final generation = ++_searchGeneration;
     final conversationId = group.groupId;
-    final selected = await showModalBottomSheet<ChatMessage>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => ChatMessageSearch(
-        messages: () => controller.messagesForGroup(group.groupId),
-        changes: controller,
+    final owner = controller;
+    final selected = await showChatMessageSearch(
+      context,
+      ChatMessageSearch(
+        messages: () => ChatTimeline(owner, conversationId, group: true).messages,
+        changes: owner.conversationRevision,
         loadOlder: _historyExhausted ? null : _loadOlderHistory,
         searchRemote: (query) =>
-            controller.searchGroupMessages(group.groupId, query),
+            owner.searchGroupMessages(conversationId, query),
       ),
     );
     if (selected == null || !mounted || group.groupId != conversationId) return;
@@ -12127,13 +12126,12 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
   Future<void> _searchMessages() async {
     final generation = ++_searchGeneration;
     final conversationId = contact.deviceId;
-    final selected = await showModalBottomSheet<ChatMessage>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => ChatMessageSearch(
-        messages: () => controller.messagesFor(contact.deviceId),
-        changes: controller,
+    final owner = controller;
+    final selected = await showChatMessageSearch(
+      context,
+      ChatMessageSearch(
+        messages: () => ChatTimeline(owner, conversationId).messages,
+        changes: owner.conversationRevision,
       ),
     );
     if (selected == null || !mounted || contact.deviceId != conversationId) {

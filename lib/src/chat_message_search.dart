@@ -1,7 +1,31 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'app_locales.dart';
+import 'chat_day_separator.dart';
 import 'models.dart';
+
+Future<ChatMessage?> showChatMessageSearch(
+  BuildContext context,
+  ChatMessageSearch search,
+) {
+  if (MediaQuery.sizeOf(context).width >= 820) {
+    return showDialog<ChatMessage>(
+      context: context,
+      builder: (context) => Dialog(
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(width: 480, child: search),
+      ),
+    );
+  }
+  return showModalBottomSheet<ChatMessage>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => search,
+  );
+}
 
 /// Searches messages already available to this conversation on this device.
 class ChatMessageSearch extends StatefulWidget {
@@ -23,254 +47,303 @@ class ChatMessageSearch extends StatefulWidget {
 
 class _ChatMessageSearchState extends State<ChatMessageSearch> {
   final _query = TextEditingController();
+  final _focus = FocusNode();
   bool _loading = false;
   bool _searching = false;
+  bool _scanning = false;
   String? _error;
-  List<ChatMessage> _remoteMatches = const <ChatMessage>[];
+  List<ChatMessage> _matches = const [];
+  List<String> _terms = const [];
+  late RegExp _highlightPattern;
   int _searchGeneration = 0;
+  int _scanGeneration = 0;
   Timer? _searchDebounce;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.changes.addListener(_refresh);
+  }
+
+  @override
+  void didUpdateWidget(ChatMessageSearch oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.changes != oldWidget.changes) {
+      oldWidget.changes.removeListener(_refresh);
+      widget.changes.addListener(_refresh);
+      _refresh();
+    }
+  }
 
   @override
   void dispose() {
     _searchDebounce?.cancel();
+    widget.changes.removeListener(_refresh);
+    _focus.dispose();
     _query.dispose();
     super.dispose();
   }
 
   void _onQueryChanged(String value) {
-    setState(() {});
     final query = value.trim();
-    final search = widget.searchRemote;
-    _searchDebounce?.cancel();
-    if (search == null || query.length < 2) {
-      _searchGeneration++;
-      if (_remoteMatches.isNotEmpty || _searching) {
-        setState(() {
-          _remoteMatches = const <ChatMessage>[];
-          _searching = false;
-        });
-      }
-      return;
-    }
     final generation = ++_searchGeneration;
+    _scanGeneration++;
+    _searchDebounce?.cancel();
+    _terms =
+        query
+            .toLowerCase()
+            .split(RegExp(r'\s+'))
+            .where((word) => word.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort((a, b) => b.length.compareTo(a.length));
+    final search = widget.searchRemote;
     setState(() {
-      _searching = true;
-      _remoteMatches = const <ChatMessage>[];
+      _matches = const [];
+      _error = null;
+      _searching = search != null && query.length >= 2;
+      _scanning = _terms.isNotEmpty;
     });
-    _searchDebounce = Timer(const Duration(milliseconds: 180), () {
-      unawaited(() async {
-        try {
-          final matches = await search(query);
-          if (!mounted || generation != _searchGeneration) return;
-          setState(() {
-            _remoteMatches = matches;
-            _searching = false;
-          });
-        } catch (_) {
-          if (!mounted || generation != _searchGeneration) return;
-          setState(() {
-            _remoteMatches = const <ChatMessage>[];
-            _searching = false;
-          });
+    if (_terms.isEmpty) return;
+    _highlightPattern = RegExp(
+      _terms.map(RegExp.escape).join('|'),
+      caseSensitive: false,
+    );
+    _searchDebounce = Timer(const Duration(milliseconds: 150), () async {
+      _refresh();
+      if (!_searching || search == null) return;
+      try {
+        final results = await search(query);
+        if (!mounted || generation != _searchGeneration) return;
+        // The group search also projects older hits into the timeline.
+        unawaited(_scan(results));
+      } catch (_) {
+        if (!mounted || generation != _searchGeneration) return;
+        _error = l10nOf(
+          context,
+        ).uiCouldNotLoadOlderGroup1A192E(l10nOf(context).actionSearch);
+      } finally {
+        if (mounted && generation == _searchGeneration) {
+          setState(() => _searching = false);
         }
-      }());
+      }
     });
   }
 
-  Widget _highlight(String value, String query, TextStyle? style) {
-    if (query.isEmpty) {
-      return Text(
-        value,
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-        style: style,
-      );
-    }
-    final lower = value.toLowerCase();
-    final terms = query
-        .toLowerCase()
-        .split(RegExp(r'\s+'))
-        .where((term) => term.isNotEmpty)
-        .toSet()
-        .toList(growable: false);
-    if (terms.isEmpty) {
-      return Text(
-        value,
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-        style: style,
-      );
-    }
-    final spans = <TextSpan>[];
-    var start = 0;
-    while (start < value.length) {
-      var hit = -1;
-      var hitLength = 0;
-      for (final term in terms) {
-        final candidate = lower.indexOf(term, start);
-        if (candidate < 0 || (hit >= 0 && candidate > hit)) continue;
-        // Prefer the longer term when two query terms begin at the same
-        // character, so an overlapping term is highlighted as one span.
-        if (candidate == hit && term.length <= hitLength) continue;
-        hit = candidate;
-        hitLength = term.length;
+  void _refresh() {
+    if (_terms.isEmpty || (_searchDebounce?.isActive ?? false)) return;
+    unawaited(_scan(const []));
+  }
+
+  // Local timelines are already ordered. Scan newest first and yield on long
+  // histories, cancelling stale work immediately when the query changes.
+  Future<void> _scan(List<ChatMessage> retained) async {
+    final generation = ++_scanGeneration;
+    final rows = widget.messages();
+    final matches = <ChatMessage>[];
+    final extra = {for (final message in retained) message.id: message};
+    final budget = Stopwatch()..start();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      final message = rows[i];
+      if (extra.remove(message.id) != null ||
+          _terms.every(_searchable(message).toLowerCase().contains)) {
+        matches.add(message);
       }
-      if (hit < 0) {
-        spans.add(TextSpan(text: value.substring(start)));
-        break;
+      if (budget.elapsedMicroseconds >= 2500) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted || generation != _scanGeneration) return;
+        budget.reset();
       }
-      if (hit > start) spans.add(TextSpan(text: value.substring(start, hit)));
+    }
+    setState(() {
+      _matches = matches..addAll(extra.values);
+      _scanning = false;
+    });
+  }
+
+  String _searchable(ChatMessage message) {
+    final file = message.groupFile?.fileName ?? message.attachment?.fileName;
+    if (file == null) return message.body;
+    if (message.body.isEmpty) return file;
+    return '$file · ${message.body}';
+  }
+
+  Widget _highlight(BuildContext context, ChatMessage message) {
+    final text = _searchable(message);
+    final first = _highlightPattern.firstMatch(text)?.start ?? 0;
+    var start = first < 48 ? 0 : first - 32;
+    var end = (start + 320).clamp(0, text.length);
+    // Keep surrogate pairs intact when cropping a long result.
+    if (start > 0 && (text.codeUnitAt(start) & 0xfc00) == 0xdc00) start--;
+    if (end < text.length && (text.codeUnitAt(end) & 0xfc00) == 0xdc00) end++;
+    final value = text.substring(start, end);
+    final spans = <TextSpan>[if (start > 0) const TextSpan(text: '…')];
+    var offset = 0;
+    final accent = Theme.of(context).colorScheme.primaryContainer;
+    for (final hit in _highlightPattern.allMatches(value)) {
+      if (offset < hit.start)
+        spans.add(TextSpan(text: value.substring(offset, hit.start)));
       spans.add(
         TextSpan(
-          text: value.substring(hit, hit + hitLength),
-          style: const TextStyle(fontWeight: FontWeight.w800),
+          text: hit.group(0),
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            backgroundColor: accent,
+            color: Theme.of(context).colorScheme.onPrimaryContainer,
+          ),
         ),
       );
-      start = hit + hitLength;
+      offset = hit.end;
     }
+    if (offset < value.length)
+      spans.add(TextSpan(text: value.substring(offset)));
+    if (end < text.length) spans.add(const TextSpan(text: '…'));
     return Text.rich(
-      TextSpan(style: style, children: spans),
+      TextSpan(children: spans),
       maxLines: 3,
       overflow: TextOverflow.ellipsis,
     );
   }
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-    child: Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: SizedBox(
-        height: MediaQuery.sizeOf(context).height * .7,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Row(
+  Widget build(BuildContext context) {
+    final strings = l10nOf(context);
+    final locale = MaterialLocalizations.of(context);
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .7,
+          child: Column(
+            children: [
+              Row(
                 children: [
+                  IconButton(
+                    tooltip: strings.actionClose,
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.arrow_back),
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _query,
+                      focusNode: _focus,
                       autofocus: true,
+                      textInputAction: TextInputAction.search,
+                      maxLength: 256,
                       onChanged: _onQueryChanged,
-                      decoration: const InputDecoration(
-                        hintText: 'Search messages',
-                        prefixIcon: Icon(Icons.search),
+                      onSubmitted: (_) {
+                        if (_matches.isNotEmpty)
+                          Navigator.pop(context, _matches.first);
+                      },
+                      decoration: InputDecoration(
+                        counterText: '',
+                        hintText: strings.uiSearchMessagesABEA65,
+                        hintMaxLines: 1,
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        suffixIcon: _query.text.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: strings.uiClearSearch67300D,
+                                onPressed: () {
+                                  _query.clear();
+                                  _onQueryChanged('');
+                                  _focus.requestFocus();
+                                },
+                                icon: const Icon(Icons.close),
+                              ),
                       ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Close search',
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close),
-                  ),
                 ],
               ),
-            ),
-            Expanded(
-              child: ListenableBuilder(
-                listenable: widget.changes,
-                builder: (context, _) {
-                  final query = _query.text.trim().toLowerCase();
-                  final combined = <String, ChatMessage>{};
-                  if (query.isNotEmpty) {
-                    final terms = query
-                        .split(RegExp(r'\s+'))
-                        .where((term) => term.isNotEmpty)
-                        .toList(growable: false);
-                    for (final message in widget.messages()) {
-                      final text = message.body.isEmpty
-                          ? message.groupFile?.fileName ??
-                                message.attachment?.fileName ??
-                                ''
-                          : message.body;
-                      final lower = text.toLowerCase();
-                      if (terms.every(lower.contains)) {
-                        combined[message.id] = message;
-                      }
-                    }
-                    for (final message in _remoteMatches) {
-                      combined[message.id] = message;
-                    }
-                  }
-                  final matches = combined.values.toList()
-                    ..sort(
-                      (left, right) =>
-                          right.createdAt.compareTo(left.createdAt),
-                    );
-                  return Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(12),
+              if (_searching || _scanning)
+                const LinearProgressIndicator(minHeight: 2)
+              else
+                const Divider(height: 2),
+              Expanded(
+                child: ListView.builder(
+                  key: ValueKey(_searchGeneration),
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  itemCount: _matches.length + 1,
+                  itemBuilder: (context, index) {
+                    if (index == 0) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 12,
+                        ),
                         child: Text(
-                          query.isEmpty
-                              ? 'Search text or filenames on this device'
-                              : _searching
-                              ? 'Searching retained history…'
-                              : '${matches.length} matching messages',
+                          _error ??
+                              (_terms.isEmpty
+                                  ? '${strings.contentClassText} · ${strings.autoMediaFiles}'
+                                  : '${strings.contentClassText} · ${locale.formatDecimal(_matches.length)}'),
+                          style: theme.textTheme.labelLarge,
                         ),
+                      );
+                    }
+                    final message = _matches[index - 1];
+                    final date = message.createdAt.toLocal();
+                    return ListTile(
+                      key: ValueKey(message.id),
+                      leading: Icon(
+                        message.hasAttachment || message.groupFile != null
+                            ? Icons.attach_file
+                            : message.outbound
+                            ? Icons.north_east
+                            : Icons.south_west,
+                        size: 20,
                       ),
-                      Expanded(
-                        child: ListView.builder(
-                          itemCount: matches.length,
-                          itemBuilder: (context, index) {
-                            final message = matches[index];
-                            return ListTile(
-                              leading: Icon(
-                                message.hasAttachment ||
-                                        message.groupFile != null
-                                    ? Icons.attach_file
-                                    : Icons.chat_bubble_outline,
-                              ),
-                              title: _highlight(
-                                message.body.isEmpty
-                                    ? message.groupFile?.fileName ??
-                                          message.attachment?.fileName ??
-                                          ''
-                                    : message.body,
-                                query,
-                                Theme.of(context).textTheme.bodyLarge,
-                              ),
-                              subtitle: Text(
-                                message.createdAt.toLocal().toString(),
-                              ),
-                              onTap: () => Navigator.pop(context, message),
-                            );
-                          },
-                        ),
+                      title: _highlight(context, message),
+                      subtitle: Text(
+                        '${locale.formatShortDate(date)} · ${chatMessageTime(context, date)}',
+                        style: theme.textTheme.bodySmall,
                       ),
-                    ],
-                  );
-                },
-              ),
-            ),
-            if (_error != null) Text(_error!),
-            if (widget.loadOlder != null)
-              TextButton.icon(
-                icon: const Icon(Icons.history),
-                label: Text(
-                  _loading ? 'Loading…' : 'Load older messages to search',
+                      onTap: () => Navigator.pop(context, message),
+                    );
+                  },
                 ),
-                onPressed: _loading
-                    ? null
-                    : () async {
-                        setState(() {
-                          _loading = true;
-                          _error = null;
-                        });
-                        try {
-                          await widget.loadOlder!();
-                        } catch (_) {
-                          if (mounted) _error = 'Could not load older messages';
-                        } finally {
-                          if (mounted) setState(() => _loading = false);
-                        }
-                      },
               ),
-          ],
+              if (widget.loadOlder != null)
+                TextButton.icon(
+                  icon: const Icon(Icons.history),
+                  label: Text(
+                    _loading
+                        ? strings.uiLoadingHistory02CB12
+                        : strings.uiLoadOlderMessages07471F,
+                  ),
+                  onPressed: _loading
+                      ? null
+                      : () async {
+                          setState(() {
+                            _loading = true;
+                            _error = null;
+                          });
+                          try {
+                            await widget.loadOlder!();
+                            if (mounted) _refresh();
+                          } catch (_) {
+                            if (mounted)
+                              _error = strings.uiCouldNotLoadOlderGroup1A192E(
+                                strings.uiLoadOlderMessages07471F,
+                              );
+                          } finally {
+                            if (mounted) setState(() => _loading = false);
+                          }
+                        },
+                ),
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// The timeline draws one album bubble keyed by its newest member so
