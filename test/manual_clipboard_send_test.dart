@@ -43,6 +43,12 @@ void main() {
     );
   });
 
+  Future<void> pastePreview() {
+    // Create the fake read inside the widget test's clock.
+    clipboard = Completer<String?>()..complete('private preview');
+    return flow.paste();
+  }
+
   Widget preview(Listenable changes) => Directionality(
     textDirection: TextDirection.ltr,
     child: ManualClipboardPreview(flow: flow, targetChanges: changes),
@@ -53,8 +59,7 @@ void main() {
       tester,
     ) async {
       final changes = ValueNotifier<int>(0);
-      clipboard.complete('private preview');
-      await flow.paste();
+      await pastePreview();
       await tester.pumpWidget(preview(changes));
       expect(find.text('private preview'), findsOneWidget);
 
@@ -89,8 +94,7 @@ void main() {
   ) async {
     final first = ValueNotifier<int>(0);
     final second = ValueNotifier<int>(0);
-    clipboard.complete('private preview');
-    await flow.paste();
+    await pastePreview();
     await tester.pumpWidget(preview(first));
     await tester.pumpWidget(preview(second));
     expect(find.text('private preview'), findsNothing);
@@ -106,8 +110,7 @@ void main() {
     tester,
   ) async {
     final changes = ValueNotifier<int>(0);
-    clipboard.complete('private preview');
-    await flow.paste();
+    await pastePreview();
     await tester.pumpWidget(preview(changes));
     await tester.pumpWidget(const SizedBox.shrink());
     expect(flow.state, ClipboardSendState.cancelled);
