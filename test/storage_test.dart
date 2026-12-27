@@ -11,6 +11,7 @@ import 'package:conest/src/app_storage.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/ratchet.dart';
 import 'package:conest/src/storage.dart';
+import 'package:conest/src/sync/hybrid_clock.dart';
 import 'package:conest/src/sync/sync_prefs.dart';
 
 class _HeldClearKey extends FileVaultKeyProvider {
@@ -121,6 +122,65 @@ void main() {
       isNot(contains('ownDeviceSync')),
     );
     expect(restored.storageReserveEnabled, isFalse);
+  });
+
+  test('vault reload preserves the final tick of one shared setting', () async {
+    final root = await createTempRoot('conest_settings_limit_');
+    VaultStore open() => VaultStore(
+      vaultFileProvider: () async => File(p.join(root.path, 'vault')),
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    const limit = 8640000000000000;
+    const previous = HybridClock(limit - 1, 'phone');
+    expect(previous.canAdvance, isTrue);
+    final finalTick = HybridClock.next(
+      nowMilliseconds: 5,
+      deviceId: 'laptop',
+      lastSeen: previous,
+    );
+    expect(finalTick.milliseconds, limit);
+    final stamp = DateTime.fromMillisecondsSinceEpoch(limit, isUtc: true);
+    final me = IdentityRecord.fromJson({
+      'accountId': 'account',
+      'deviceId': 'laptop',
+      'displayName': 'Laptop',
+      'createdAt': '2026-01-01T12:00:00Z',
+      'publicKeyBase64': '',
+      'privateKeyBase64': '',
+      'safetyNumber': '',
+    });
+    final settings = me.connectivity.copyWith(
+      shareSettings: true,
+      settingsChangedAt: stamp,
+      settingsClocks: {
+        'storageReserveEnabled': finalTick.encode(),
+        'irohTransferLimitEnabled': previous.encode(),
+      },
+    );
+    final snapshot = VaultSnapshot.empty().copyWith(
+      identity: me.copyWith(connectivity: settings),
+    );
+    await open().save(snapshot);
+    final restored = (await open().load()).identity!.connectivity;
+    expect(restored.settingsChangedAt, stamp);
+    final clocks = restored.settingsClocks;
+    final exhausted = HybridClock.parse(clocks['storageReserveEnabled'])!;
+    expect(exhausted, finalTick);
+    expect(exhausted.canAdvance, isFalse);
+    expect(
+      () => HybridClock.next(
+        nowMilliseconds: 6,
+        deviceId: 'other',
+        lastSeen: exhausted,
+      ),
+      throwsStateError,
+    );
+    // The bundle timestamp must not replace the other setting's own stamp.
+    final other = HybridClock.parse(clocks['irohTransferLimitEnabled'])!;
+    expect(other, previous);
+    expect(other.canAdvance, isTrue);
   });
 
   test('an unreadable sync choice does not permit settings sharing', () {
