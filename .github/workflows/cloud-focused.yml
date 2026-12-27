@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Clipboard preview invalidation at a14231dd27
+run-name: Clipboard preview invalidation at cc4267889d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a14231dd27efcae2e5c4b0a3cfd01f9458747243
+          ref: cc4267889d389aac4d0f8ba54e04f96d70c5f032
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
