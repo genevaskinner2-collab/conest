@@ -922,10 +922,19 @@ void _registerContactScaling() {
       await tester.pump();
       expect(find.text('unknown'), findsNothing);
       expect(find.textContaining('untrusted'), findsOneWidget);
-      final fab = tester.widget<FloatingActionButton>(find.byWidgetPredicate((w) => w is FloatingActionButton && w.tooltip == 'New message'));
-      expect(fab.backgroundColor, palette.primary);
-      expect(fab.elevation, 0);
-      expect((fab.shape! as CircleBorder).side.style, BorderStyle.none);
+      final compose = find.byWidgetPredicate(
+        (w) => w is FloatingActionButton && w.tooltip == 'New message' ||
+            w is IconButton && w.tooltip == 'New message',
+      );
+      if (config.$1 > 920) {
+        expect(tester.widget<IconButton>(compose).color, palette.primaryInk);
+        expect(find.byType(FloatingActionButton), findsNothing);
+      } else {
+        final fab = tester.widget<FloatingActionButton>(compose);
+        expect(fab.backgroundColor, palette.primary);
+        expect(fab.elevation, 0);
+        expect((fab.shape! as CircleBorder).side.color, palette.panel);
+      }
       await tester.tap(find.text('Bob').first);
       await tester.pump();
       expect(find.text('unknown'), findsNothing);

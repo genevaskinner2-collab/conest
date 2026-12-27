@@ -5303,99 +5303,150 @@ class _CourierHomeState extends State<_CourierHome> {
 
   Widget _drawer() {
     final me = widget.controller.identity;
-    Widget action(IconData icon, String title, VoidCallback callback) =>
-        ListTile(
-          leading: Icon(icon),
-          title: Text(title),
-          onTap: () {
-            _scaffold.currentState?.closeDrawer();
-            callback();
-          },
-        );
+    final palette = widget.palette;
+    final l = l10nOf(context);
+    final requests = widget.controller.pendingContactRequests.length;
+    Widget action(
+      IconData icon,
+      String title,
+      VoidCallback callback, {
+      int count = 0,
+    }) => ListTile(
+      minTileHeight: 50,
+      minLeadingWidth: 32,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+      leading: Icon(icon, color: palette.inkSoft, size: 23),
+      title: Text(
+        title,
+        style: TextStyle(
+          fontSize: 15,
+          fontWeight: FontWeight.w500,
+          color: palette.ink,
+        ),
+      ),
+      trailing: count > 0
+          ? _UnreadBadge(count: count, palette: palette, compact: true)
+          : null,
+      onTap: () {
+        _scaffold.currentState?.closeDrawer();
+        callback();
+      },
+    );
     return Drawer(
-      backgroundColor: widget.palette.panel,
+      backgroundColor: palette.panel,
+      shape: const RoundedRectangleBorder(),
       child: SafeArea(
         child: ListView(
           padding: EdgeInsets.zero,
           children: [
-            Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SealAvatar(
-                    seed: me?.deviceId ?? 'me',
-                    label: me?.displayName ?? l10nOf(context).uiConest26885B,
-                    palette: widget.palette,
-                    size: 64,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    me?.displayName ?? l10nOf(context).uiConest26885B,
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  if (me?.bio.isNotEmpty == true)
-                    Text(me!.bio, maxLines: 2, overflow: TextOverflow.ellipsis),
-                ],
+            ColoredBox(
+              color: palette.panelStrong,
+              child: Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 8, 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SealAvatar(
+                          seed: me?.deviceId ?? 'me',
+                          label: me?.displayName ?? l.uiConest26885B,
+                          palette: palette,
+                          size: 68,
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          tooltip: l.uiMyInviteF80A7A,
+                          icon: const Icon(Icons.qr_code_2),
+                          color: palette.primaryInk,
+                          onPressed: () {
+                            _scaffold.currentState?.closeDrawer();
+                            unawaited(widget.onShowInvite());
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      me?.displayName ?? l.uiConest26885B,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: palette.ink,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 18,
+                      ),
+                    ),
+                    if (me != null)
+                      Text(
+                        me.bio.isEmpty ? l.uiConest26885B : me.bio,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: palette.inkSoft, fontSize: 14),
+                      ),
+                  ],
+                ),
               ),
             ),
-            const Divider(height: 1),
-            action(Icons.group_add_outlined, 'New group', widget.onCreateGroup),
+            const SizedBox(height: 6),
             action(
-              Icons.contacts_outlined,
-              'Contacts',
-              () => unawaited(_newChat()),
+              Icons.group_add_outlined,
+              l.uiNewGroupF9850C,
+              widget.onCreateGroup,
+            ),
+            action(Icons.contacts_outlined, l.uiContactsB0DD61, _newChat),
+            action(
+              Icons.person_add_alt_1_outlined,
+              l.uiContactRequests082691,
+              _showRequests,
+              count: requests,
             ),
             action(
-              Icons.forum_outlined,
-              'LAN lobby',
-              widget.onLanLobbySelected,
+              Icons.center_focus_strong,
+              widget.controller.allowBeamNotes
+                  ? l.beamNoteMenu
+                  : l.uiConestBeamE98B77,
+              widget.onShowBeam,
             ),
             if (widget.controller.matrixClient?.signedIn == true &&
                 widget.controller.appMode != AppMode.conest)
               action(
                 Icons.alternate_email,
-                'New Matrix chat',
-                () => unawaited(_newMatrixChat()),
+                l.uiNewMatrixChatC065C8,
+                _newMatrixChat,
               ),
+            Divider(height: 13, thickness: 0, color: palette.border),
+            action(
+              Icons.forum_outlined,
+              l.uiLANLobbyC16DC8,
+              widget.onLanLobbySelected,
+            ),
             action(
               Icons.archive_outlined,
-              'Archived chats',
+              l.archivedChats,
               () => setState(() => _showArchived = true),
             ),
             action(
-              Icons.person_add_alt_1_outlined,
-              'Contact requests (${widget.controller.pendingContactRequests.length})',
-              () => unawaited(_showRequests()),
+              Icons.swap_vert,
+              l.uiTransfers812412,
+              widget.onShowTransfers,
             ),
-            action(Icons.swap_vert, 'Transfers', widget.onShowTransfers),
             action(
               Icons.schedule_send_outlined,
-              'Scheduled messages',
-              () => unawaited(_showScheduledMessages()),
+              l.uiScheduledMessages98CEF4,
+              _showScheduledMessages,
             ),
-            const Divider(),
-            action(
-              Icons.qr_code_2,
-              'My invite',
-              () => unawaited(widget.onShowInvite()),
-            ),
-            action(
-              Icons.center_focus_strong,
-              widget.controller.allowBeamNotes
-                  ? l10nOf(context).beamNoteMenu
-                  : l10nOf(context).uiConestBeamE98B77,
-              () => unawaited(widget.onShowBeam()),
-            ),
+            Divider(height: 13, thickness: 0, color: palette.border),
             action(
               Icons.settings_outlined,
-              'Settings',
-              () => unawaited(widget.onShowSettings()),
+              l.tabSettings,
+              widget.onShowSettings,
             ),
             if (widget.onShowDebug != null)
               action(
                 Icons.bug_report_outlined,
-                'Debug tools',
+                l.uiDebugBD604D,
                 widget.onShowDebug!,
               ),
           ],
@@ -5693,21 +5744,35 @@ class _CourierHomeState extends State<_CourierHome> {
         ),
     ];
 
-    return Scaffold(
+    final home = Scaffold(
       key: _scaffold,
       backgroundColor: widget.palette.panel,
       drawer: _drawer(),
       floatingActionButton: widget.wide || _searchOpen
           ? null
-          : FloatingActionButton(
-              tooltip: l10n.uiNewMessage1ED2E7,
-              onPressed: _newChat,
-              backgroundColor: widget.palette.primary,
-              foregroundColor: widget.palette.onPrimary,
-              shape: const CircleBorder(),
-              elevation: 3,
-              heroTag: 'courier-new-chat',
-              child: const Icon(Icons.edit),
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: widget.palette.ink.withValues(alpha: .14),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: FloatingActionButton(
+                tooltip: l10n.uiNewMessage1ED2E7,
+                onPressed: _newChat,
+                backgroundColor: widget.palette.primary,
+                foregroundColor: widget.palette.onPrimary,
+                shape: CircleBorder(
+                  side: BorderSide(color: widget.palette.panel, width: 1.5),
+                ),
+                elevation: 0,
+                heroTag: 'courier-new-chat',
+                child: const Icon(Icons.edit),
+              ),
             ),
       body: Row(
         children: [
@@ -5721,7 +5786,7 @@ class _CourierHomeState extends State<_CourierHome> {
                       ? widget.palette.panel
                       : widget.palette.panelStrong,
                   child: Container(
-                    constraints: const BoxConstraints(minHeight: 56),
+                    constraints: BoxConstraints(minHeight: widget.wide ? 60 : 56),
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: Row(
                       children: [
@@ -5848,6 +5913,7 @@ class _CourierHomeState extends State<_CourierHome> {
                         : widget.palette.panelStrong,
                     child: SizedBox(
                       key: const ValueKey('courier-source-tabs'),
+                      width: double.infinity,
                       height: 44,
                       child: HorizontalChipRow(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -5990,8 +6056,9 @@ class _CourierHomeState extends State<_CourierHome> {
                               : state,
                           onTap: entry.onTap,
                         );
-                        if (query.isNotEmpty || entry.network != null)
+                        if (query.isNotEmpty || entry.network != null) {
                           return row('');
+                        }
                         return _draftRow(
                           entry.isGroup
                               ? ConversationKind.group
@@ -6009,6 +6076,14 @@ class _CourierHomeState extends State<_CourierHome> {
           ),
         ],
       ),
+    );
+    if (!widget.canaryFeatures || widget.wide) return home;
+    return PopScope(
+      canPop: !_searchOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _searchOpen) _closeSearch();
+      },
+      child: home,
     );
   }
 }
@@ -6037,109 +6112,153 @@ class _CourierNewChatScreenState extends State<_CourierNewChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final l = l10nOf(context);
     return Scaffold(
-      backgroundColor: widget.palette.panel,
+      backgroundColor: palette.panel,
       appBar: AppBar(
-        title: Text(l10nOf(context).uiNewMessage1ED2E7),
-        backgroundColor: widget.palette.panel,
+        title: Text(l.uiNewMessage1ED2E7),
+        backgroundColor: palette.panelStrong,
+        foregroundColor: palette.ink,
+        surfaceTintColor: Colors.transparent,
       ),
-      body: ListenableBuilder(
-        listenable: widget.controller,
-        builder: (context, _) {
-          final query = _search.text.trim().toLowerCase();
-          final contacts =
-              widget.controller.contacts
-                  .where(
-                    (contact) => contact.alias.toLowerCase().contains(query),
-                  )
-                  .toList()
-                ..sort(
-                  (a, b) =>
-                      a.alias.toLowerCase().compareTo(b.alias.toLowerCase()),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListenableBuilder(
+              listenable: widget.controller,
+              builder: (context, _) {
+                // Keep sorting out of the search and row build paths.
+                final contacts = [
+                  for (final contact in widget.controller.contacts)
+                    (contact.alias.toLowerCase(), contact),
+                ]..sort((a, b) => a.$1.compareTo(b.$1));
+                return StatefulBuilder(
+                  builder: (context, updateSearch) =>
+                      _contactList(context, contacts, updateSearch),
                 );
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640),
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: TextField(
-                      controller: _search,
-                      onChanged: (_) => setState(() {}),
-                      decoration: InputDecoration(
-                        hintText: l10nOf(context).searchContacts,
-                        prefixIcon: const Icon(Icons.search),
-                        suffixIcon: query.isEmpty
-                            ? null
-                            : IconButton(
-                                tooltip: l10nOf(context).uiClearSearch67300D,
-                                icon: const Icon(Icons.close),
-                                onPressed: () => setState(_search.clear),
-                              ),
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: ListView(
-                      children: [
-                        if (query.isEmpty) ...[
-                          ListTile(
-                            leading: const Icon(Icons.group_add_outlined),
-                            title: Text(l10nOf(context).uiNewGroupF9850C),
-                            onTap: () => Navigator.pop(context, 'group'),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.person_add_alt_1),
-                            title: Text(l10nOf(context).contactAdd),
-                            onTap: () => Navigator.pop(context, 'contact'),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.center_focus_strong),
-                            title: Text(
-                              l10nOf(context).uiAddWithConestBeam19D1E2,
-                            ),
-                            onTap: () => Navigator.pop(context, 'beam'),
-                          ),
-                          const Divider(),
-                        ],
-                        if (contacts.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Text(
-                              query.isEmpty
-                                  ? l10nOf(context).uiAddAContactToStart165431
-                                  : l10nOf(context).uiNoContactsFound816015,
-                            ),
-                          ),
-                        for (final contact in contacts)
-                          ListTile(
-                            leading: SealAvatar(
-                              seed: contact.deviceId,
-                              label: contact.alias,
-                              palette: widget.palette,
-                              size: 48,
-                            ),
-                            title: Text(contact.alias),
-                            subtitle: Text(
-                              reachabilityLabel(
-                                context,
-                                widget.controller.reachabilityStateFor(
-                                  contact.deviceId,
-                                ),
-                              ),
-                            ),
-                            onTap: () => Navigator.pop(context, contact),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _contactList(
+    BuildContext context,
+    List<(String, ContactRecord)> contacts,
+    StateSetter updateSearch,
+  ) {
+    final palette = widget.palette;
+    final l = l10nOf(context);
+    final query = _search.text.trim().toLowerCase();
+    final matches = query.isEmpty
+        ? contacts
+        : contacts.where((item) => item.$1.contains(query)).toList();
+    Widget action(IconData icon, String title, String result) => ListTile(
+      minTileHeight: 50,
+      minLeadingWidth: 44,
+      leading: SizedBox(
+        width: 44,
+        child: Icon(icon, color: palette.primaryInk),
+      ),
+      title: Text(title),
+      onTap: () => Navigator.pop(context, result),
+    );
+    final leading = [
+      if (query.isEmpty) ...[
+        action(Icons.group_add_outlined, l.uiNewGroupF9850C, 'group'),
+        action(Icons.person_add_alt_1_outlined, l.contactAdd, 'contact'),
+        action(Icons.center_focus_strong, l.uiAddWithConestBeam19D1E2, 'beam'),
+        ColoredBox(
+          color: palette.panelStrong,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Semantics(
+              header: true,
+              child: Text(
+                l.uiContactsB0DD61,
+                style: TextStyle(
+                  color: palette.primaryInk,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-          );
-        },
-      ),
+          ),
+        ),
+      ],
+      if (matches.isEmpty)
+        Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            query.isEmpty
+                ? l.uiAddAContactToStart165431
+                : l.uiNoContactsFound816015,
+            style: TextStyle(color: palette.inkSoft),
+            textAlign: TextAlign.center,
+          ),
+        ),
+    ];
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+          child: TextField(
+            controller: _search,
+            onChanged: (_) => updateSearch(() {}),
+            textInputAction: TextInputAction.search,
+            decoration: courierSearchDecoration(
+              context,
+              palette,
+              hint: l.searchContacts,
+              clear: _search.text.isEmpty
+                  ? null
+                  : () => updateSearch(_search.clear),
+            ),
+          ),
+        ),
+        Expanded(
+          child: ListView.builder(
+            key: const ValueKey('courier-contact-list'),
+            itemCount: leading.length + matches.length,
+            itemBuilder: (context, index) {
+              if (index < leading.length) return leading[index];
+              final contact = matches[index - leading.length].$2;
+              final state = widget.controller.reachabilityStateFor(
+                contact.deviceId,
+              );
+              return ListTile(
+                key: ValueKey(contact.deviceId),
+                leading: chatAvatar(
+                  avatar: deltaListAvatar(widget.controller, contact.deviceId),
+                  seed: contact.deviceId,
+                  label: contact.alias,
+                  palette: palette,
+                  size: 44,
+                ),
+                title: Text(
+                  contact.alias,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  reachabilityLabel(context, state),
+                  style: TextStyle(
+                    color: state == ContactReachabilityState.online
+                        ? palette.primaryInk
+                        : palette.inkSoft,
+                  ),
+                ),
+                onTap: () => Navigator.pop(context, contact),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }
@@ -14427,6 +14546,76 @@ class _LanLobbyPanel extends StatelessWidget {
   }
 }
 
+/// A short identity header shared by contact details and personal settings.
+class _CourierProfileSummary extends StatelessWidget {
+  const _CourierProfileSummary({
+    required this.seed,
+    required this.name,
+    required this.palette,
+    this.avatar,
+    this.subtitle,
+    this.compact = false,
+  });
+
+  final String seed;
+  final String name;
+  final ConestPalette palette;
+  final Widget? avatar;
+  final String? subtitle;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = compact ? 44.0 : 64.0;
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: compact ? 10 : 14),
+      child: Row(
+        children: [
+          SizedBox.square(
+            dimension: size,
+            child: chatAvatar(
+              avatar: avatar,
+              seed: seed,
+              label: name,
+              palette: palette,
+              size: size,
+            ),
+          ),
+          SizedBox(width: compact ? 8 : 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  overflow: TextOverflow.ellipsis,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: palette.ink,
+                    fontWeight: FontWeight.w600,
+                    fontSize: compact ? 16 : 20,
+                    letterSpacing: 0,
+                  ),
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty)
+                  Text(
+                    subtitle!,
+                    maxLines: compact ? 1 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: palette.inkSoft,
+                      fontSize: compact ? 13 : 14,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class ContactProfileDialog extends StatefulWidget {
   const ContactProfileDialog({
     super.key,
@@ -14605,13 +14794,10 @@ class _ContactProfileDialogState extends State<ContactProfileDialog> {
   @override
   Widget build(BuildContext context) {
     final checks = _checks;
-    var currentContact = widget.contact;
-    for (final contact in widget.controller.contacts) {
-      if (contact.deviceId == widget.contact.deviceId) {
-        currentContact = contact;
-        break;
-      }
-    }
+    final updated = widget.controller.contactByDeviceId(widget.contact.deviceId);
+    final currentContact = updated == null || updated.isHiddenDevice
+        ? widget.contact
+        : updated;
     final reachabilityRecord = widget.controller.reachabilityRecordFor(
       currentContact.deviceId,
     );
@@ -14621,6 +14807,7 @@ class _ContactProfileDialogState extends State<ContactProfileDialog> {
     final checkTwoWayConfirmed = _twoWayConfirmedForLastCheck();
     return AdaptiveChatDialog(
       fullscreenOnMobile: widget.fullscreenOnMobile,
+      backgroundColor: widget.fullscreenOnMobile ? widget.palette.panel : null,
       scrollable: true,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
       title: Text(l10nOf(context).uiContactProfile1B3A0E),
@@ -14631,6 +14818,14 @@ class _ContactProfileDialogState extends State<ContactProfileDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
+              _CourierProfileSummary(
+                seed: currentContact.deviceId,
+                name: currentContact.alias,
+                subtitle: reachabilityLabel(context, reachabilityState),
+                avatar: deltaListAvatar(widget.controller, currentContact.deviceId),
+                palette: widget.palette,
+              ),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 12,
                 runSpacing: 12,
@@ -14656,20 +14851,6 @@ class _ContactProfileDialogState extends State<ContactProfileDialog> {
                     ),
                   ),
                 ],
-              ),
-              const SizedBox(height: 16),
-              _ReachabilityChip(
-                state: reachabilityState,
-                palette: widget.palette,
-                expand: true,
-              ),
-              const SizedBox(height: 12),
-              SelectableText(
-                'last two-way success ${_formatProfileTimestamp(reachabilityRecord?.lastTwoWaySuccessAt)}\nlast heartbeat attempt ${_formatProfileTimestamp(reachabilityRecord?.lastHeartbeatAttemptAt)}\nlast heartbeat reply ${_formatProfileTimestamp(reachabilityRecord?.lastHeartbeatReplyAt)}\nlast available path ${_formatProfileTimestamp(reachabilityRecord?.lastAvailablePathAt)}\nlast signal ${_formatProfileTimestamp(reachabilityRecord?.lastAnySignalAt)}\nlast failure ${_formatProfileTimestamp(reachabilityRecord?.lastFailureAt)}',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: widget.palette.inkSoft,
-                  height: 1.5,
-                ),
               ),
               if (currentContact.accountKeysDiffer) ...[
                 const SizedBox(height: 16),
@@ -14717,23 +14898,42 @@ class _ContactProfileDialogState extends State<ContactProfileDialog> {
                   height: 1.5,
                 ),
               ),
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: 12),
+                expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                expandedAlignment: AlignmentDirectional.centerStart.resolve(
+                  Directionality.of(context),
+                ),
+                leading: const Icon(Icons.lan_outlined),
+                title: Text(l10nOf(context).uiConnectionDetailsAB30A5),
+                children: [
+                  SelectableText(
+                    'last two-way success ${_formatProfileTimestamp(reachabilityRecord?.lastTwoWaySuccessAt)}\nlast heartbeat attempt ${_formatProfileTimestamp(reachabilityRecord?.lastHeartbeatAttemptAt)}\nlast heartbeat reply ${_formatProfileTimestamp(reachabilityRecord?.lastHeartbeatReplyAt)}\nlast available path ${_formatProfileTimestamp(reachabilityRecord?.lastAvailablePathAt)}\nlast signal ${_formatProfileTimestamp(reachabilityRecord?.lastAnySignalAt)}\nlast failure ${_formatProfileTimestamp(reachabilityRecord?.lastFailureAt)}',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: widget.palette.inkSoft,
+                      height: 1.5,
+                    ),
+                  ),
+                ],
+              ),
               if (widget.controller.userMode.showsNetworkDetail) ...[
                 const SizedBox(height: 18),
-                Row(
+                Text(
+                  l10nOf(context).uiAvailablePaths6EE503,
+                  style: Theme.of(context).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
-                    Expanded(
-                      child: Text(
-                        l10nOf(context).uiAvailablePaths6EE503,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ),
                     OutlinedButton.icon(
                       onPressed: _busy ? null : _checkPaths,
                       icon: const Icon(Icons.network_check),
                       label: Text(l10nOf(context).uiCheckPaths917FF3),
                     ),
-                    const SizedBox(width: 8),
                     OutlinedButton.icon(
                       onPressed: checks == null || _busy
                           ? null
@@ -16573,9 +16773,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
     required Widget page,
   }) {
     if (!categorized) return SingleChildScrollView(child: page);
+    final identity = widget.controller.identity;
+    final profile = _classic && identity != null
+        ? _CourierProfileSummary(
+            seed: identity.deviceId,
+            name: identity.displayName,
+            subtitle: identity.bio.isEmpty
+                ? l10nOf(context).uiConest26885B
+                : identity.bio,
+            palette: widget.palette,
+            compact: wide,
+          )
+        : null;
     Widget tile(String category, {required bool selected}) => ListTile(
       key: ValueKey('settings-category-$category'),
       dense: wide,
+      minTileHeight: _classic ? (wide ? 48 : 64) : null,
+      minLeadingWidth: _classic ? 26 : null,
+      shape: _classic && wide
+          ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(8))
+          : null,
       selected: selected,
       contentPadding: _classic && !wide ? EdgeInsets.zero : null,
       selectedTileColor: _classic ? widget.palette.selection : null,
@@ -16584,17 +16801,32 @@ class _SettingsDialogState extends State<SettingsDialog> {
         _classic && category == 'Danger'
             ? Icons.restart_alt
             : _settingsCategoryIcon(category),
-        color: !_classic ? null : category == 'Danger'
+        color: !_classic
+            ? null
+            : category == 'Danger'
             ? widget.palette.danger
-            : widget.palette.primaryInk,
+            : selected
+            ? widget.palette.primaryInk
+            : widget.palette.inkSoft,
       ),
-      title: Text(_settingsCategoryLabel(context, category)),
+      title: Text(
+        _settingsCategoryLabel(context, category),
+        style: _classic
+            ? TextStyle(
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                fontSize: wide ? 14 : 16,
+                color: selected
+                    ? widget.palette.primaryInk
+                    : widget.palette.ink,
+              )
+            : null,
+      ),
       subtitle: _classic && !wide
           ? Text(
               _categoryHint(context, category),
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: widget.palette.inkSoft,
-              ),
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: widget.palette.inkSoft),
             )
           : null,
       trailing: wide || _classic ? null : const Icon(Icons.chevron_right),
@@ -16615,6 +16847,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
               width: 210,
               child: ListView(
                 children: [
+                  if (profile != null) ...[
+                    profile,
+                    Divider(
+                      color: widget.palette.border,
+                      height: 12,
+                      thickness: 0,
+                    ),
+                  ],
                   for (final category in _settingsCategories)
                     tile(category, selected: category == _settingsCategory),
                 ],
@@ -16637,9 +16877,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (profile != null) ...[
+              profile,
+              Divider(height: 12, thickness: 0, color: widget.palette.border),
+            ],
             for (final category in _settingsCategories) ...[
-              if (_classic && (category == 'Connectivity' || category == 'Updates'))
-                Divider(height: 12, color: widget.palette.stroke),
+              if (_classic &&
+                  (category == 'Connectivity' || category == 'Updates'))
+                Divider(height: 16, thickness: 0, color: widget.palette.border),
               tile(category, selected: false),
             ],
           ],

@@ -113,6 +113,63 @@ void _registerCourierFolders() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Courier folder drawer opens a lazy searchable contact list', (
+    tester,
+  ) async {
+    await showHome(tester);
+    final l = l10nOf(tester.element(list));
+    await tester.tap(find.byIcon(Icons.menu));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip(l.uiMyInviteF80A7A), findsOneWidget);
+    await tester.tap(find.text(l.uiContactsB0DD61));
+    await tester.pumpAndSettle();
+    final contacts = find.byKey(const ValueKey('courier-contact-list'));
+    expect(
+      tester.widget<ListView>(contacts).childrenDelegate,
+      isA<SliverChildBuilderDelegate>(),
+    );
+    await tester.enterText(find.byType(TextField), 'absent');
+    await tester.pumpAndSettle();
+    expect(find.text(l.uiNoContactsFound816015), findsOneWidget);
+    await tester.tap(find.byTooltip(l.uiClearSearch67300D));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bob'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hello Bob'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Courier folder system back leaves phone search first', (
+    tester,
+  ) async {
+    await showHome(tester);
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(search, 'no match');
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(search, findsNothing);
+    expect(find.text('Bob'), findsOneWidget);
+    expectActive(tester, 'All chats');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Courier folder phone tools fit with large text', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await showHome(tester, sources: true);
+    tester.view.physicalSize = const Size(320, 740);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Courier folder phone search replaces the title in place', (
     tester,
   ) async {
