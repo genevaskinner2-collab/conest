@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M61 synthetic history and M33 block sources at 4c6f181879
+run-name: M33 encrypted history and incremental save at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -51,30 +51,147 @@ jobs:
         run: |
           test "$(git rev-parse HEAD^)" = "$BASE"
           dart format --output=none --set-exit-if-changed "$FILE"
-      - name: Verify the benchmark registration and analyze focused tests
-        run: |
-          git grep -n '_registerLargeHistoryBenchmark()' -- 'test/*.dart'
-          flutter analyze --no-pub test/limiter_deferral_metadata_test.dart test/block_sources_test.dart test/performance_samples_test.dart
-      - name: Check block scheduling, adapter refusal and performance samples
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: flutter test --no-pub -r expanded test/limiter_deferral_metadata_test.dart test/block_sources_test.dart test/performance_samples_test.dart
-      - name: Measure synthetic history with loopback only
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+      - name: Measure real encrypted saves and reloads with one new message
         run: |
           set -euo pipefail
-          history_case() {
-            local log="$RUNNER_TEMP/history-$1-$2-$3.log"
-            sudo unshare --net /bin/bash -ec '
-              ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true /usr/bin/time -f "process peak %M KiB" "$2" --no-version-check test --no-pub -r expanded --dart-define=M61_ENABLE=true --dart-define=M61_STARTUP="$3" --dart-define=M61_CONTACTS="$4" --dart-define=M61_MESSAGES="$5" --plain-name "M61 synthetic history repeated list work" test/messenger_controller_test.dart
-            ' history "$(id -un)" "$(command -v flutter)" "$1" "$2" "$3" | tee "$log"
-            grep -qF '+1: All tests passed!' "$log"
-            grep -qF "contacts=$2 " "$log"
-            grep -qF "messages=$3 " "$log"
+          probe=test/m33_check_history_sizes_test.dart
+          test ! -e "$probe"
+          trap 'rm -f -- "$probe"' EXIT
+          cat > "$probe" <<'DART'
+          import 'dart:async';
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:conest/src/models.dart';
+          import 'package:conest/src/storage.dart';
+          import 'package:conest/src/transfer/own_device_sync_policy.dart';
+          import 'package:flutter/foundation.dart';
+          import 'package:flutter_test/flutter_test.dart';
+
+          const count = int.fromEnvironment('CONTACTS');
+          final epoch = DateTime.utc(2026, 12, 27);
+          String peer(int i) => 'peer-$i';
+          String key(int i) => base64Encode([i >> 8, i & 255, ...List<int>.filled(30, 0)]);
+
+          ChatMessage message(int i, int j) => ChatMessage(
+           id: 'm-$i-$j', conversationId: peer(i), senderDeviceId: peer(i),
+           recipientDeviceId: 'owner', body: 'Synthetic note $i/$j', outbound: false,
+           state: DeliveryState.delivered, createdAt: epoch.add(Duration(seconds: j)),
+          );
+
+          VaultSnapshot seed() => VaultSnapshot.empty().copyWith(
+           contacts: List.generate(count, (i) => ContactRecord(
+             accountId: 'acct-$i', deviceId: peer(i), alias: 'A$i', displayName: 'D$i',
+             bio: '', relayCapable: false, publicKeyBase64: key(i), routeHints: const [],
+             safetyNumber: '100$i', trustedAt: epoch,
+             pendingVerification: i == count - 1,
+             accountKeysDiffer: i == count - 2,
+             accountRevokedDeviceIds: ['retired-$i'],
+           )),
+           conversations: List.generate(count, (i) => ConversationRecord(
+             id: peer(i), peerDeviceId: peer(i), kind: ConversationKind.direct,
+             messages: List.generate(i == count - 2 ? 199 : 200, (j) => message(i,j)),
+           )),
+          );
+
+          Map<String, ChatDigest> summaries(VaultSnapshot s) => {
+           for (final c in s.conversations) c.id: ChatDigest.of(c.messages.map((m) => m.id)),
+          };
+
+          void verify(VaultSnapshot s, bool appended) {
+           expect(s.contacts, hasLength(count));
+           expect(s.conversations, hasLength(count));
+           for (var i = 0; i < count; i++) {
+             final c = s.contacts[i];
+             final pending = i == count - 1;
+             expect(c.deviceId, peer(i));
+             expect(c.accountRevokedDeviceIds, ['retired-$i']);
+             expect(c.accountKeysDiffer, i == count - 2);
+             expect(c.pendingVerification, pending);
+             expect(c.publicKeyBase64, pending ? '' : key(i));
+             if (pending) {
+               expect(c.unverifiedPublicKeyBase64, key(i));
+               expect(c.canSendOutbound, isFalse);
+             }
+             final chat = s.conversations[i];
+             expect(chat.peerDeviceId, c.deviceId);
+             expect(chat.messages, hasLength(i == count - 2 && !appended ? 199 : 200));
+             for (var j = 0; j < chat.messages.length; j++) {
+               final m = chat.messages[j];
+               if (m.id != 'm-$i-$j' || m.body != 'Synthetic note $i/$j') fail('Unexpected row $i/$j');
+             }
+           }
           }
-          history_case true 25 10000
-          history_case true 270 100000
-          history_case false 270 100000
+
+          Future<T> measure<T>(String phase, Future<T> Function() work) async {
+           final clock = Stopwatch()..start();
+           var last = 0;
+           var gap = 0;
+           void tick() {
+             final now = clock.elapsedMicroseconds;
+             if (now - last > gap) gap = now - last;
+             last = now;
+           }
+           final timer = Timer.periodic(const Duration(milliseconds: 5), (_) => tick());
+           try {
+             final pending = work();
+             final sync = clock.elapsedMicroseconds;
+             final result = await pending;
+             tick();
+             debugPrint('VAULT contacts=$count phase=$phase total_us=$last sync_call_us=$sync max_tick_gap_us=$gap rss_bytes=${ProcessInfo.currentRss}');
+             return result;
+           } finally {
+             timer.cancel();
+           }
+          }
+
+          void main() {
+           test('encrypted history with one changed conversation', () async {
+             expect(count, anyOf(25, 270));
+             final root = await Directory.systemTemp.createTemp('vault-bench-');
+             addTearDown(() async { await root.delete(recursive:true); });
+             final file = File('${root.path}/data');
+             Future<T> use<T>(String phase, Future<T> Function(VaultStore) work) async {
+               final store = VaultStore(
+                 vaultFileProvider: () async => file,
+                 keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
+               );
+               try {
+                 return await measure(phase, () => work(store));
+               } finally {
+                 await store.closeGroupHistory();
+               }
+             }
+             final original = seed();
+             await use('save', (store) => store.save(original));
+             final firstLength = await file.length();
+             final loaded = await use('load', (store) => store.load());
+             verify(loaded, false);
+             final before = summaries(loaded);
+             final i = count - 2;
+             final chats = loaded.conversations.toList();
+             chats[i] = chats[i].copyWith(messages: [...chats[i].messages,message(i,199)]);
+             final next = loaded.copyWith(conversations: chats);
+             await use('appendSave', (store) => store.save(next));
+             final after = await use('reopen', (store) => store.load());
+             verify(after, true);
+             final watch = Stopwatch()..start();
+             final changed = chatsToAsk(before, summaries(after));
+             watch.stop();
+             expect(changed, [peer(i)]);
+             expect(await File('${file.path}.bak').length(), firstLength);
+             debugPrint('VAULT contacts=$count rows=${count*200} digest_us=${watch.elapsedMicroseconds} changed=${changed.length} encrypted_bytes=${await file.length()}');
+           }, timeout: const Timeout(Duration(minutes: 5)));
+          }
+          DART
+          dart format "$probe"
+          dart format --output=none --set-exit-if-changed "$probe"
+          flutter analyze --no-pub "$probe"
+          for size in 25 270; do
+            log="$RUNNER_TEMP/bench-$size.log"
+            /usr/bin/time -f 'test process peak %M KiB' flutter test --no-pub -r expanded --dart-define=CONTACTS="$size" "$probe" | tee "$log"
+            grep -qF '+1: All tests passed!' "$log"
+            grep -qF "VAULT contacts=$size rows=" "$log"
+          done
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
