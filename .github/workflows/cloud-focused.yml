@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 settings, storage and traffic at 4c6f181879
+run-name: M33 storage, pacing and attachment checks at 11d19ba8f5
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,16 +14,23 @@ concurrency:
 jobs:
   focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 36
     env:
-      TARGET: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
+      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
       BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/storage_test.dart
+      FILE: test/m33_legacy_vault_test.dart
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      TESTS: >-
+        test/own_device_serve_gate_test.dart test/energy_budget_test.dart
+        test/attachment_file_io_test.dart test/attachment_block_worker_test.dart
+        test/transfer_v2_test.dart test/bulk_attachment_state_test.dart
+        test/own_sync_status_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
-          fetch-depth: 12
+          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+          fetch-depth: 104
           persist-credentials: false
       - name: Verify the task checkout and scope
         run: |
@@ -32,7 +39,9 @@ jobs:
           git merge-base --is-ancestor "$BASE" HEAD
           test "$(git diff --name-only "$BASE" HEAD)" = "$FILE"
           git diff --check "$BASE" HEAD
-          sha256sum "$FILE" pubspec.lock
+          sha256sum "$FILE" pubspec.lock Cargo.lock
+          git merge-base --is-ancestor a316c86b4a2568efbe7d95241df7a04e4fa6f7ba HEAD
+          git ls-files --error-unmatch $TESTS test/native_attachment_crypto_test.dart
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -50,19 +59,54 @@ jobs:
         run: |
           test "$(git rev-parse HEAD^)" = "$BASE"
           dart format --output=none --set-exit-if-changed "$FILE"
-      - name: Analyze storage and sync test files
+      - name: Verify public integration ancestry and find recovery coverage
         run: |
-          flutter analyze --no-pub "$FILE" test/hybrid_clock_test.dart test/sync_prefs_test.dart test/own_device_sync_policy_test.dart test/own_device_sync_traffic_test.dart
-      - name: Exercise settings restart, preferences, pacing and traffic limits
+          graph="$RUNNER_TEMP/public-graph.git"
+          git init --bare --quiet "$graph"
+          git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
+          git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
+          git grep -lE 'PartialTransfer|100 [*] 1024 [*] 1024|ownServeGate|100 MB|100 MiB|dailyBytes' -- 'test/*.dart' 'lib/src/*.dart' 'native/conest_native/*.rs'
+      - name: Analyze focused test files
+        run: flutter analyze --no-pub "$FILE" $TESTS test/native_attachment_crypto_test.dart
+      - name: Check vault, pacing, energy, file IO and status
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: flutter test --no-pub -r expanded "$FILE" $TESTS
+      - name: Install Linux build prerequisites
+        id: prerequisites
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
-          flutter test --no-pub -r expanded "$FILE" test/hybrid_clock_test.dart test/sync_prefs_test.dart test/own_device_sync_policy_test.dart test/own_device_sync_traffic_test.dart
-      - name: Discover existing resource and recovery tests
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-upgrade pkg-config libasound2-dev libdbus-1-dev libssl-dev
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Build the locked native library
+        id: native
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         run: |
-          git ls-files 'test/*_test.dart' | grep -Ei 'budget|reservation|fairness|own_device|sync_|transfer|file_chunk|resume|attachment|contacts?_'
-          git grep -lE 'SyncPacer|dailyBudget|refundReservation|SyncBudget|reservationId|maxInFlight' -- 'test/*.dart' 'lib/src/*.dart'
+          cargo build --locked -p conest_native --lib --quiet
+          sha256sum target/debug/libconest_native.so
+      - name: Check loaded Linux library and Dart interop
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -eo pipefail
+          export CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so"
+          LD_DEBUG=libs LD_DEBUG_OUTPUT="$RUNNER_TEMP/loader" flutter test --no-pub -r expanded test/native_attachment_crypto_test.dart | tee "$RUNNER_TEMP/interop.log"
+          grep -hF "calling init: $CONEST_NATIVE_LIBRARY" "$RUNNER_TEMP"/loader.*
+          grep -F '+2: All tests passed!' "$RUNNER_TEMP/interop.log"
+          sha256sum "$CONEST_NATIVE_LIBRARY"
+      - name: Check Rust transfer unit tests
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -eo pipefail
+          cargo test --locked -p conest_native --lib --quiet -- transfer::tests:: --show-output | tee "$RUNNER_TEMP/transfer.log"
+          grep -F 'test result: ok. 6 passed' "$RUNNER_TEMP/transfer.log"
+      - name: Lint native library
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: cargo clippy --locked -p conest_native --lib --quiet -- -D warnings
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
           git status --short --untracked-files=no
-          git diff --exit-code -- pubspec.lock
+          git diff --exit-code -- pubspec.lock Cargo.lock
           git diff --exit-code --quiet HEAD
