@@ -37,6 +37,71 @@ class _History extends ListBase<ChatMessage> {
 }
 
 void main() {
+  testWidgets('search matches captions and file names and opens the newest hit', (
+    tester,
+  ) async {
+    final changes = ValueNotifier(0);
+    addTearDown(changes.dispose);
+    final file = AttachmentDescriptor(
+      id: 'media',
+      fileName: 'Map.png',
+      mimeType: 'image/png',
+      sizeBytes: 120,
+      chunkSize: 64,
+      chunkHashes: const [],
+      encryptionKeyBase64: '',
+      createdAt: DateTime.utc(2026),
+    );
+    final latest = _message('latest').copyWith(
+      body: 'Weekend walk',
+      attachment: file,
+    );
+    int scans = 0;
+    ChatMessage? selected;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                selected = await showChatMessageSearch(
+                  context,
+                  ChatMessageSearch(
+                    changes: changes,
+                    messages: () {
+                      scans++;
+                      return [_message('Map walk'), latest];
+                    },
+                  ),
+                );
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'ma');
+    await tester.enterText(find.byType(TextField), 'map walk');
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pumpAndSettle();
+    expect(scans, 1);
+    expect(find.text('Messages · 2'), findsOneWidget);
+    expect(find.text('Map.png · Weekend walk', findRichText: true), findsOneWidget);
+    expect(find.textContaining('00:00:00'), findsNothing);
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ListTile), findsNothing);
+    await tester.enterText(find.byType(TextField), 'map');
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pumpAndSettle();
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(selected, same(latest));
+  });
+
   test('album targets stay in one contiguous run by one sender', () {
     final rows = [
       _message('a', album: 'one'),
