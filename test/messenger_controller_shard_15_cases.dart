@@ -1331,6 +1331,9 @@ void registerMessengerControllerShard15() {
         (widget) => widget is TextField && widget.maxLines != 1,
       );
       await tester.enterText(composer.first, 'first while slow');
+      // The first input frame replaces the microphone with Send.
+      await tester.pump();
+      expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
       await tester.runAsync(() async {
         await tester.tap(find.byTooltip('Send'));
         await Future<void>.delayed(const Duration(milliseconds: 300));
