@@ -663,6 +663,122 @@ void _registerContactScaling() {
     await tester.pump(const Duration(milliseconds: 100));
   });
 
+  testWidgets('Courier search jumps back through history and returns to latest', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final theme = _ListTheme(ConestShell.courier);
+    final updates = _createUpdateService();
+    addTearDown(theme.dispose);
+    addTearDown(updates.dispose);
+    final now = DateTime(2026, 1, 4, 12).toUtc();
+    final relay = _FakeRelayClient();
+    late _MemoryVaultStore vault;
+    late MessengerController controller;
+    await tester.runAsync(() async {
+      vault = _WidgetHistoryVault();
+      final owner = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        nowProvider: () => now,
+      );
+      await owner.flushPendingChanges();
+      owner.dispose();
+      final self = vault._snapshot.identity!.deviceId;
+      ChatMessage row(String id, DateTime at) => ChatMessage(
+        id: id,
+        conversationId: 'group',
+        senderDeviceId: 'peer',
+        recipientDeviceId: 'group',
+        body: id,
+        outbound: false,
+        state: DeliveryState.delivered,
+        createdAt: at,
+      );
+      final first = now.subtract(const Duration(days: 2));
+      final chat = ConversationRecord(
+        id: 'group',
+        peerDeviceId: 'group',
+        kind: ConversationKind.group,
+        lastReadAt: now,
+        messages: [
+          row('search-target', first),
+          for (int i = 1; i < 80; i++)
+            row('row-$i', first.add(Duration(minutes: i))),
+          row('latest', now),
+        ],
+      );
+      vault._snapshot = vault._snapshot.copyWith(
+        groups: [
+          GroupRecord(
+            groupId: 'group',
+            title: 'Team',
+            ownerDeviceId: self,
+            adminDeviceIds: const [],
+            memberDeviceIds: [self, 'peer'],
+            removedDeviceIds: const [],
+            membershipVersion: 1,
+            createdAt: first,
+            updatedAt: first,
+          ),
+        ],
+        conversations: [ConversationRecord.fromJson(chat.toJson())],
+      );
+      controller = await _createController(
+        relayClient: relay,
+        displayName: 'Owner',
+        vaultStore: vault,
+        createIdentity: false,
+        nowProvider: () => now,
+      );
+      await controller.pollNow();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: app.HomeScreen(
+          controller: controller,
+          updateService: updates,
+          buildInfo: _createBuildInfo(),
+          themeController: theme,
+          palette: app.ConestPalette(),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('courier-chat-group')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    final latest = find.byKey(const ValueKey('reply-swipe-latest'));
+    final jump = find.byTooltip('Go to latest messages');
+    expect(latest.hitTestable(), findsOneWidget);
+    expect(jump, findsNothing);
+    await tester.tap(find.byType(TextField).last);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'search-target');
+    await tester.pump(const Duration(milliseconds: 220));
+    // Local hits are actionable while the retained history search is active.
+    await tester.pump();
+    await tester.tap(find.text('search-target', findRichText: true).last);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('reply-swipe-search-target')).hitTestable(), findsOneWidget);
+    expect(jump.hitTestable(), findsOneWidget);
+    await tester.tap(jump);
+    await tester.pumpAndSettle();
+    expect(latest.hitTestable(), findsOneWidget);
+    expect(jump, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      controller.dispose();
+      await vault.closeGroupHistory();
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+  });
+
   testWidgets('Courier draft updates stay with the active profile', (
     tester,
   ) async {
