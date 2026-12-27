@@ -1,3 +1,5 @@
+import 'account/notification_routes.dart';
+
 /// Local action names match the desktop notification handlers.
 enum WindowsNotificationAction { open, markRead, reply }
 
@@ -29,6 +31,37 @@ typedef BoundWindowsNotification<T extends Object> = ({
   T handle,
   WindowsNotificationIntent intent,
 });
+
+/// Keeps the parsed reply and its one-use authorization together. The
+/// runtime must recheck chat permissions after any waits, then dispatch
+/// synchronously with its own login. Never send from the preview alone.
+final class WindowsAccountAction {
+  WindowsAccountAction._(this._bound);
+
+  final BoundWindowsNotification<NotificationDispatch> _bound;
+
+  static WindowsAccountAction? resolve(
+    Object? payload,
+    NotificationRoutes routes,
+  ) {
+    final bound = resolveBoundWindowsNotification(
+      payload,
+      routes.takeIfCurrent,
+      (handle) => handle.target,
+    );
+    return bound == null ? null : WindowsAccountAction._(bound);
+  }
+
+  WindowsNotificationIntent? get preview =>
+      _bound.handle.target == null ? null : _bound.intent;
+
+  bool dispatchIfCurrent(
+    NotificationSession session,
+    void Function(WindowsNotificationIntent intent) dispatch,
+  ) => _bound.handle.dispatchIfCurrent(session, (_, _) {
+    dispatch(_bound.intent);
+  });
+}
 
 // Dart exposes an unpaired UTF-16 code unit as a surrogate rune. Reject it
 // before consuming the ID so encoding cannot silently change the reply.

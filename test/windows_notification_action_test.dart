@@ -43,22 +43,49 @@ void main() {
       id = issuer.issue('same', throughMessageId: 'm2', canMarkRead: true);
     });
 
-    BoundWindowsNotification<NotificationDispatch>? resolve(
-      Map<String, String> payload,
-    ) => resolveBoundWindowsNotification(
-      {...payload, 'notificationId': id},
-      routes.takeIfCurrent,
-      (handle) => handle.target,
-    );
+    WindowsAccountAction? resolve(Map<String, String> payload) {
+      final input = {...payload, 'notificationId': id};
+      return WindowsAccountAction.resolve(input, routes);
+    }
+
+    test('out-of-order replies retain their own text and target', () {
+      WindowsAccountAction pending(String chat, String text) {
+        id = issuer.issue(chat, canReply: true);
+        return resolve({...reply, 'text': text})!;
+      }
+
+      final first = pending('a', ' first ');
+      final second = pending('b', 'second');
+      final sent = <(String, String?)>[];
+      void send(WindowsNotificationIntent intent) {
+        expect(intent.action, WindowsNotificationAction.reply);
+        sent.add((intent.target.chat, intent.text));
+      }
+
+      expect(second.dispatchIfCurrent(issuer, send), isTrue);
+      expect(first.dispatchIfCurrent(issuer, send), isTrue);
+      expect(first.preview, isNull);
+      expect(first.dispatchIfCurrent(issuer, send), isFalse);
+      expect(sent, [('b', 'second'), ('a', ' first ')]);
+    });
+
+    test('logout invalidates both reply preview and dispatch', () {
+      id = issuer.issue('same', canReply: true);
+      final result = resolve(reply)!;
+      expect(result.preview?.text, ' hi ');
+      issuer.close();
+      expect(result.preview, isNull);
+      expect(result.dispatchIfCurrent(issuer, (_) => fail('stale')), isFalse);
+    });
 
     test('denied reply preserves the original read through dispatch', () {
       final other = routes.attach('one');
       other.issue('same', throughMessageId: 'm1', canReply: true);
       expect(resolve(reply), isNull);
       final result = resolve(read)!;
-      expect(result.intent.target, _second);
-      expect(result.intent.action, WindowsNotificationAction.markRead);
-      expect(result.intent.text, isNull);
+      expect(result.preview!.target, _second);
+      expect(result.preview!.action, WindowsNotificationAction.markRead);
+      expect(result.preview!.text, isNull);
       expect(resolve(read), isNull);
 
       final newer = issuer.issue(
@@ -67,13 +94,13 @@ void main() {
         canMarkRead: true,
       );
       final calls = <(NotificationRoute, String)>[];
-      void dispatch(NotificationRoute target, String action) {
-        calls.add((target, action));
+      void dispatch(WindowsNotificationIntent intent) {
+        calls.add((intent.target, intent.action.name));
       }
 
-      expect(result.handle.dispatchIfCurrent(other, dispatch), isFalse);
-      expect(result.handle.dispatchIfCurrent(issuer, dispatch), isTrue);
-      expect(result.handle.dispatchIfCurrent(issuer, dispatch), isFalse);
+      expect(result.dispatchIfCurrent(other, dispatch), isFalse);
+      expect(result.dispatchIfCurrent(issuer, dispatch), isTrue);
+      expect(result.dispatchIfCurrent(issuer, dispatch), isFalse);
       expect(calls, [(_second, 'markRead')]);
       final next = routes.takeIfCurrent(newer, 'markRead');
       expect(next?.target?.throughMessageId, 'm3');
@@ -84,11 +111,11 @@ void main() {
       final replacement = routes.attach('two');
       for (final session in [issuer, replacement]) {
         expect(
-          result.handle.dispatchIfCurrent(session, (_, _) => fail('stale')),
+          result.dispatchIfCurrent(session, (_) => fail('stale')),
           isFalse,
         );
       }
-      expect(result.handle.target, isNull);
+      expect(result.preview, isNull);
       expect(resolve(read), isNull);
     });
   });
