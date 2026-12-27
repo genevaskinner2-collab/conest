@@ -117,7 +117,7 @@ jobs:
              expect(chat.messages, hasLength(i == count - 2 && !appended ? 199 : 200));
              for (var j = 0; j < chat.messages.length; j++) {
                final m = chat.messages[j];
-               if (m.id != 'm-$i-$j' || m.body != 'Synthetic note $i/$j') fail('Unexpected row $i/$j');
+               if (m.id != 'm-$i-$j' || m.body != 'Synthetic note $i/$j') { fail('Unexpected row $i/$j'); }
              }
            }
           }
@@ -128,7 +128,7 @@ jobs:
            var gap = 0;
            void tick() {
              final now = clock.elapsedMicroseconds;
-             if (now - last > gap) gap = now - last;
+             if (now - last > gap) { gap = now - last; }
              last = now;
            }
            final timer = Timer.periodic(const Duration(milliseconds: 5), (_) => tick());
