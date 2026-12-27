@@ -108,9 +108,33 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
     final compact =
         width >= (fullscreen ? 360 : 505) &&
         MediaQuery.textScalerOf(context).scale(16) <= 18;
+    final accent = classic
+        ? theme.textButtonTheme.style?.foregroundColor?.resolve({}) ??
+              theme.colorScheme.primary
+        : theme.colorScheme.primary;
     final heading = theme.textTheme.titleSmall?.copyWith(
-      color: theme.colorScheme.primary,
+      color: accent,
+      letterSpacing: 0,
     );
+    Widget categoryCell(DownloadCategory category) {
+      final label = Text(categoryLabel(category));
+      if (!classic || !compact) return label;
+      final icon = switch (category) {
+        DownloadCategory.photo => Icons.image_outlined,
+        DownloadCategory.video => Icons.play_circle_outline,
+        DownloadCategory.voice => Icons.mic_none,
+        DownloadCategory.music => Icons.music_note_outlined,
+        DownloadCategory.file => Icons.insert_drive_file_outlined,
+      };
+      return Row(
+        children: [
+          Icon(icon, size: 21, color: theme.colorScheme.onSurfaceVariant),
+          const SizedBox(width: 10),
+          Expanded(child: label),
+        ],
+      );
+    }
+
     Widget limit(DownloadCategory category, bool group) {
       final current = policy!.limit(category, group: group);
       final active = !_busy && policy.enabled && _current;
@@ -121,8 +145,17 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
         ),
         tooltip: '$label · ${categoryLabel(category)}',
         enabled: active,
+        initialValue: classic ? current : null,
         onSelected: (value) {
           if (value == current || !_current || _busy) return;
+          // A menu can outlive a policy change in another settings surface.
+          final live =
+              widget.controller.identity?.connectivity.automaticDownloads;
+          if (live == null ||
+              !live.enabled ||
+              live.limit(category, group: group) != current) {
+            return;
+          }
           _update((latest) => latest.withLimit(category, value, group: group));
         },
         itemBuilder: (_) => [
@@ -143,16 +176,16 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
                   sizeLabel(current),
                   textAlign: TextAlign.end,
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: active
-                        ? theme.colorScheme.primary
-                        : theme.disabledColor,
+                    color: active ? accent : theme.disabledColor,
+                    fontWeight: classic ? FontWeight.w500 : null,
+                    letterSpacing: classic ? 0 : null,
                   ),
                 ),
               ),
               Icon(
                 Icons.arrow_drop_down,
                 size: 20,
-                color: active ? theme.colorScheme.primary : theme.disabledColor,
+                color: active ? accent : theme.disabledColor,
               ),
             ],
           ),
@@ -236,7 +269,7 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
                   for (final category in DownloadCategory.values)
                     Row(
                       children: [
-                        Expanded(flex: 4, child: Text(categoryLabel(category))),
+                        Expanded(flex: 4, child: categoryCell(category)),
                         for (final group in [false, true])
                           Expanded(flex: 3, child: limit(category, group)),
                       ],
@@ -255,6 +288,7 @@ class _AutomaticDownloadSettingsState extends State<AutomaticDownloadSettings> {
                       ),
                     const Divider(),
                   ],
+                if (compact && classic) const Divider(height: 24),
                 const SizedBox(height: 8),
                 Text(l10n.autoMediaHelp, style: theme.textTheme.bodySmall),
                 const SizedBox(height: 8),

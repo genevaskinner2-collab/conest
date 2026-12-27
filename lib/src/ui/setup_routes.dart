@@ -649,7 +649,7 @@ class _RouteChoicesState extends State<RouteChoices> {
               backgroundColor: theme.colorScheme.primary.withValues(alpha: .12),
               child: Icon(
                 _routeIcon(kind),
-                color: theme.colorScheme.primary,
+                color: theme.colorScheme.onPrimaryContainer,
                 size: 30,
               ),
             ),
@@ -671,7 +671,7 @@ class _RouteChoicesState extends State<RouteChoices> {
               l.setupRecommended,
               textAlign: TextAlign.center,
               style: theme.textTheme.labelLarge?.copyWith(
-                color: theme.colorScheme.primary,
+                color: theme.colorScheme.onPrimaryContainer,
               ),
             ),
           const SizedBox(height: 12),

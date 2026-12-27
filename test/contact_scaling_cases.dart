@@ -1065,6 +1065,18 @@ void _registerContactScaling() {
     await tester.tap(find.byKey(const ValueKey('auto-media-reset')));
     await tester.pumpAndSettle();
     expect(controller.identity.connectivity.automaticDownloads!.limit(DownloadCategory.photo, group: false), beforeGroup);
+    final direct = find.byKey(const ValueKey('auto-media-direct-photo'));
+    await tester.ensureVisible(direct);
+    await tester.tap(direct);
+    await tester.pumpAndSettle();
+    final live = controller.identity.connectivity.automaticDownloads!;
+    await controller.updateAutomaticDownloads(live.withEnabled(false));
+    await tester.tap(find.widgetWithText(CheckedPopupMenuItem<int>, '1 MiB'));
+    await tester.pumpAndSettle();
+    final disabled = controller.identity.connectivity.automaticDownloads!;
+    expect(disabled.enabled, isFalse);
+    expect(disabled.limit(DownloadCategory.photo, group: false), beforeGroup);
+    await controller.updateAutomaticDownloads(live);
     controller.nostrSettingsOwner = Object();
     await tester.ensureVisible(enabled);
     await tester.tap(enabled);
