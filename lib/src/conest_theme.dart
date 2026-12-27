@@ -755,6 +755,8 @@ class ConestPalette {
           onSecondary: onSecondary,
           surface: surface,
           onSurface: textPrimary,
+          onSurfaceVariant: courier ? textMuted : null,
+          onPrimaryContainer: courier ? primaryInk : null,
           error: danger,
           outline: border,
         );
@@ -780,9 +782,58 @@ class ConestPalette {
       colorScheme: scheme,
       fontFamily: interfaceFont,
       useMaterial3: true,
+      // Keep utility screens on the same baseline as the Courier chat list.
+      listTileTheme: courier
+          ? ListTileThemeData(
+              iconColor: textMuted,
+              selectedColor: primaryInk,
+              titleTextStyle: baseTextTheme.bodyLarge?.copyWith(
+                letterSpacing: 0,
+                height: 1.25,
+              ),
+              subtitleTextStyle: baseTextTheme.bodyMedium?.copyWith(
+                color: textMuted,
+                letterSpacing: 0,
+                height: 1.35,
+              ),
+              horizontalTitleGap: 16,
+              minLeadingWidth: 24,
+            )
+          : null,
+      textSelectionTheme: courier
+          ? TextSelectionThemeData(
+              cursorColor: primaryInk,
+              selectionColor: primary.withValues(alpha: isLight ? 0.21 : 0.27),
+              selectionHandleColor: primaryInk,
+            )
+          : null,
+      bottomSheetTheme: courier
+          ? BottomSheetThemeData(
+              backgroundColor: panel,
+              surfaceTintColor: Colors.transparent,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+              ),
+            )
+          : null,
+      snackBarTheme: courier
+          ? SnackBarThemeData(
+              backgroundColor: textPrimary,
+              contentTextStyle: baseTextTheme.bodyMedium?.copyWith(
+                color: panel,
+                letterSpacing: 0,
+              ),
+              actionTextColor: isLight ? mint : const Color(0xFF005933),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+              behavior: SnackBarBehavior.floating,
+            )
+          : null,
       appBarTheme: AppBarTheme(
-        backgroundColor: panel,
+        backgroundColor: courier ? panelStrong : panel,
         foregroundColor: textPrimary,
+        scrolledUnderElevation: courier ? 0 : null,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         centerTitle: false,
@@ -793,7 +844,7 @@ class ConestPalette {
           fontWeight: FontWeight.w600,
         ),
       ),
-      dividerTheme: DividerThemeData(color: border, thickness: 1),
+      dividerTheme: DividerThemeData(color: border, thickness: courier ? 0 : 1),
       cardTheme: CardThemeData(
         elevation: 0,
         color: panel,
@@ -805,7 +856,7 @@ class ConestPalette {
         backgroundColor: panel,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radiusLg),
+          borderRadius: BorderRadius.circular(courier ? 12 : radiusLg),
         ),
         titleTextStyle: TextStyle(
           color: textPrimary,
@@ -835,10 +886,15 @@ class ConestPalette {
           disabledForegroundColor: textMuted,
           shape: buttonShape,
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-          textStyle: const TextStyle(
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.5,
-          ),
+          textStyle: courier
+              ? baseTextTheme.labelLarge?.copyWith(
+                  letterSpacing: 0,
+                  fontWeight: FontWeight.w600,
+                )
+              : const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.5,
+                ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -847,14 +903,24 @@ class ConestPalette {
           side: BorderSide(color: borderStrong),
           shape: buttonShape,
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600),
+          textStyle: courier
+              ? baseTextTheme.labelLarge?.copyWith(
+                  letterSpacing: 0,
+                  fontWeight: FontWeight.w600,
+                )
+              : const TextStyle(fontWeight: FontWeight.w600),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           foregroundColor: courier ? primaryInk : primary,
           shape: buttonShape,
-          textStyle: const TextStyle(fontWeight: FontWeight.w600),
+          textStyle: courier
+              ? baseTextTheme.labelLarge?.copyWith(
+                  letterSpacing: 0,
+                  fontWeight: FontWeight.w600,
+                )
+              : const TextStyle(fontWeight: FontWeight.w600),
         ),
       ),
       chipTheme: ChipThemeData(
@@ -874,9 +940,11 @@ class ConestPalette {
       popupMenuTheme: PopupMenuThemeData(
         color: surfaceElevated,
         surfaceTintColor: Colors.transparent,
-        textStyle: TextStyle(color: textPrimary),
+        textStyle: courier
+            ? baseTextTheme.bodyLarge?.copyWith(letterSpacing: 0)
+            : TextStyle(color: textPrimary),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radiusLg),
+          borderRadius: BorderRadius.circular(courier ? 8 : radiusLg),
         ),
       ),
       switchTheme: SwitchThemeData(

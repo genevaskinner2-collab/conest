@@ -1813,6 +1813,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     text: '$defaultRelayPort',
   );
   bool _nameRequired = false;
+  bool _creationFailed = false;
   bool _submitting = false;
 
   @override
@@ -1828,6 +1829,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     if (_submitting) {
       return;
     }
+    if (_creationFailed) setState(() => _creationFailed = false);
     final displayName = _displayNameController.text.trim();
     final internetRelayHost = _internetRelayHostController.text.trim();
     final internetRelayPort = int.tryParse(
@@ -1838,17 +1840,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       setState(() => _nameRequired = true);
       return;
     }
-    if (localRelayPort == null) {
+    if (localRelayPort == null || !isValidPeerEndpointPort(localRelayPort)) {
       widget.controller.setStatus(l10nOf(context).onbNameRequired);
       return;
     }
-    if (internetRelayHost.isNotEmpty && internetRelayPort == null) {
+    if (internetRelayHost.isNotEmpty &&
+        (internetRelayPort == null ||
+            !isValidPeerEndpointPort(internetRelayPort))) {
       widget.controller.setStatus(l10nOf(context).onbRelayPortInvalid);
       return;
     }
-    setState(() {
-      _submitting = true;
-    });
+    setState(() => _submitting = true);
     try {
       await widget.controller.createIdentity(
         displayName: displayName,
@@ -1857,8 +1859,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         localRelayPort: localRelayPort,
         detectRelayProtocols: true,
       );
-    } catch (error) {
-      widget.controller.setStatus(error.toString());
+    } catch (_) {
+      // Keep the entered name and allow a retry without exposing raw storage
+      // or network exceptions to the person setting up the device.
+      _creationFailed = true;
     } finally {
       if (mounted) {
         setState(() {
@@ -1889,27 +1893,74 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.forum_rounded, color: theme.colorScheme.primary, size: 54),
+                  Center(
+                    child: Image.asset(
+                      'assets/branding/conest_launcher.png',
+                      width: 76,
+                      height: 76,
+                      excludeFromSemantics: true,
+                      errorBuilder: (_, _, _) => Icon(
+                        Icons.forum_rounded,
+                        color: palette.primaryInk,
+                        size: 60,
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 12),
-                  Text('Conest', textAlign: TextAlign.center, style: theme.textTheme.titleLarge),
-                  const SizedBox(height: 28),
-                  Text(l.setupName, style: theme.textTheme.headlineSmall),
+                  Text(
+                    'Conest',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0,
+                    ),
+                  ),
+                  const SizedBox(height: 26),
+                  Text(
+                    l.setupName,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: 0,
+                    ),
+                  ),
                   const SizedBox(height: 8),
-                  Text(l.setupNameHint, style: theme.textTheme.bodyMedium?.copyWith(color: palette.inkSoft)),
-                  const SizedBox(height: 20),
+                  Text(
+                    l.setupNameHint,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: palette.inkSoft,
+                      letterSpacing: 0,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
                   TextField(
                     key: const ValueKey('setup-name'),
                     controller: _displayNameController,
+                    readOnly: _submitting,
                     textCapitalization: TextCapitalization.words,
                     textInputAction: TextInputAction.done,
                     onSubmitted: (_) => _submit(),
                     onChanged: (value) {
-                      if (_nameRequired && value.trim().isNotEmpty) {
-                        setState(() => _nameRequired = false);
+                      if (_creationFailed ||
+                          (_nameRequired && value.trim().isNotEmpty)) {
+                        setState(() {
+                          _creationFailed = false;
+                          _nameRequired = value.trim().isEmpty;
+                        });
                       }
                     },
                     decoration: InputDecoration(
                       labelText: l.onbDisplayName,
+                      floatingLabelStyle: TextStyle(color: palette.primaryInk),
+                      filled: false,
+                      enabledBorder: UnderlineInputBorder(
+                        borderSide: BorderSide(color: palette.borderStrong),
+                      ),
+                      focusedBorder: UnderlineInputBorder(
+                        borderSide: BorderSide(color: palette.primaryInk, width: 2),
+                      ),
                       errorText: _nameRequired ? l.setupName : null,
                       errorMaxLines: 3,
                     ),
@@ -1917,18 +1968,41 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   const SizedBox(height: 16),
                   FilledButton(
                     key: const ValueKey('setup-name-continue'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                    ),
                     onPressed: _submitting ? null : _submit,
                     child: _submitting
-                        ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        ? SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(
+                              color: palette.onPrimary,
+                              strokeWidth: 2,
+                            ),
+                          )
                         : Text(l.actionContinue),
                   ),
-                  if (widget.controller.statusMessage case final status?)
+                  if (_creationFailed)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          l.settingsActionFailed,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: palette.danger),
+                        ),
+                      ),
+                    )
+                  else if (widget.controller.statusMessage case final status?)
                     Padding(padding: const EdgeInsets.only(top: 8),
                       child: Text(localizedUiText(context, status),
                         style: theme.textTheme.bodySmall?.copyWith(color: palette.inkSoft))),
                   ExpansionTile(
                     key: const ValueKey('setup-name-options'),
                     tilePadding: EdgeInsets.zero,
+                    iconColor: palette.primaryInk,
+                    textColor: palette.primaryInk,
                     title: Text(l.setupOptions),
                     children: [
                       Text(relayModeNote),

@@ -68,6 +68,7 @@ flutter:
   generate: true
   # Link filters (ClearURLs, embed-fixer list); see assets/filters/SOURCES.md.
   assets:
+    - assets/branding/conest_launcher.png
     - assets/filters/
     - assets/xmpp/servers.json
   # Signature redesign typography — bundled OFL fonts (offline/deterministic,

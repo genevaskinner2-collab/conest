@@ -5,9 +5,18 @@ class _OfflineSetupController extends Fake implements MessengerController {
   final Object nostrSettingsOwner = Object();
   @override
   IdentityRecord? get identity => null;
+  final listeners = <VoidCallback>{};
+  @override
+  void addListener(VoidCallback listener) => listeners.add(listener);
+  @override
+  void removeListener(VoidCallback listener) => listeners.remove(listener);
+  bool failSave = false;
   UserMode? chosen;
   @override
-  Future<void> setUserMode(UserMode mode) async { chosen = mode; }
+  Future<void> setUserMode(UserMode mode) async {
+    if (failSave) throw StateError('internal save details');
+    chosen = mode;
+  }
 }
 
 class _OfflineInviteController extends _OfflineSetupController {
@@ -16,12 +25,6 @@ class _OfflineInviteController extends _OfflineSetupController {
 
   @override
   void activatePairingSession() {}
-
-  @override
-  void addListener(VoidCallback listener) {}
-
-  @override
-  void removeListener(VoidCallback listener) {}
 
   @override
   Future<ContactAdditionResult> addContactFromInvite({
@@ -49,7 +52,31 @@ void registerMessengerControllerShard11() {
       await tester.pump();
       expect(controller.chosen, UserMode.normal);
       await tester.pumpWidget(const SizedBox.shrink());
+      expect(controller.listeners, isEmpty);
       theme.dispose();
+    });
+
+    testWidgets('a failed setup save keeps the choices and permits retry', (tester) async {
+      final controller = _OfflineSetupController()..failSave = true;
+      await tester.pumpWidget(MaterialApp(
+        theme: app.ConestPalette().themeData(courier: true),
+        home: UserModeScreen(controller: controller),
+      ));
+      await tester.tap(find.byKey(const ValueKey('setup-automatic')));
+      await tester.pumpAndSettle();
+      final open = find.byKey(const ValueKey('setup-open-chats'));
+      await tester.tap(open);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(controller.chosen, isNull);
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.textContaining('internal save details'), findsNothing);
+      controller.failSave = false;
+      await tester.tap(open);
+      await tester.pump();
+      expect(controller.chosen, UserMode.normal);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(controller.listeners, isEmpty);
     });
 
     for (final config in [(320.0, const Locale('en')), (360.0, const Locale('ar')), (1000.0, const Locale('en'))]) {

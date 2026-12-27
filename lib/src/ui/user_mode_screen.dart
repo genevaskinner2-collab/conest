@@ -50,6 +50,12 @@ class _UserModeScreenState extends State<UserModeScreen> {
     setState(() => _saving = true);
     try {
       await widget.controller.setUserMode(_mode);
+    } catch (_) {
+      if (mounted && _current) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10nOf(context).settingsActionFailed)),
+        );
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -105,45 +111,50 @@ class _UserModeScreenState extends State<UserModeScreen> {
                         ..._modes(theme, l10n),
                       ],
                       _Step.choose => [
-                        Text(
-                          l10n.setupConnect,
-                          style: theme.textTheme.headlineSmall,
-                        ),
-                        const SizedBox(height: 16),
-                        Material(
-                          color: theme.colorScheme.primary.withValues(alpha: 0.08),
-                          borderRadius: BorderRadius.circular(12),
-                          clipBehavior: Clip.antiAlias,
-                          child: ListTile(
-                            key: const ValueKey('setup-automatic'),
-                            leading: Icon(Icons.auto_awesome_outlined,
-                              color: theme.colorScheme.primary),
-                            title: Text(l10n.uiAutomaticAC9041,
-                              style: const TextStyle(fontWeight: FontWeight.w600)),
-                            subtitle: Text(l10n.setupAutoHelp),
-                            onTap: _saving
-                                ? null
-                                : () => _automatic(background: false),
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            l10n.setupConnect,
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0,
+                            ),
                           ),
                         ),
-                        const Divider(),
-                        ListTile(
-                          key: const ValueKey('setup-guided'),
-                          leading: const Icon(Icons.explore_outlined),
-                          title: Text(l10n.setupGuided),
-                          subtitle: Text(l10n.setupGuidedHint),
-                          onTap: _saving
-                              ? null
-                              : () => setState(() => _step = _Step.guided),
-                        ),
-                        ListTile(
-                          key: const ValueKey('setup-manual'),
-                          leading: const Icon(Icons.tune),
-                          title: Text(l10n.setupManual),
-                          subtitle: Text(l10n.setupManualHint),
-                          onTap: _saving
-                              ? null
-                              : () => setState(() => _step = _Step.manual),
+                        const SizedBox(height: 24),
+                        Material(
+                          color: theme.colorScheme.surface,
+                          borderRadius: BorderRadius.circular(12),
+                          clipBehavior: Clip.antiAlias,
+                          child: Column(
+                            children: [
+                              _choice(
+                                'setup-automatic',
+                                Icons.bolt_rounded,
+                                l10n.uiAutomaticAC9041,
+                                l10n.setupAutoHelp,
+                                () => _automatic(background: false),
+                                recommended: true,
+                              ),
+                              const Divider(height: 1),
+                              _choice(
+                                'setup-guided',
+                                Icons.explore_outlined,
+                                l10n.setupGuided,
+                                l10n.setupGuidedHint,
+                                () => setState(() => _step = _Step.guided),
+                              ),
+                              const Divider(height: 1),
+                              _choice(
+                                'setup-manual',
+                                Icons.tune,
+                                l10n.setupManual,
+                                l10n.setupManualHint,
+                                () => setState(() => _step = _Step.manual),
+                              ),
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 16),
                         OutlinedButton(
@@ -183,6 +194,52 @@ class _UserModeScreenState extends State<UserModeScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _choice(
+    String key,
+    IconData icon,
+    String title,
+    String description,
+    VoidCallback choose, {
+    bool recommended = false,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final roomy =
+        MediaQuery.sizeOf(context).width >= 360 &&
+        MediaQuery.textScalerOf(context).scale(16) <= 20;
+    return ListTile(
+      key: ValueKey(key),
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: roomy ? 12 : 4,
+        vertical: 8,
+      ),
+      tileColor: recommended ? colors.primary.withValues(alpha: 0.09) : null,
+      leading: CircleAvatar(
+        radius: 18,
+        backgroundColor: recommended
+            ? colors.primary
+            : colors.onSurface.withValues(alpha: 0.07),
+        foregroundColor: recommended
+            ? colors.onPrimary
+            : colors.onSurfaceVariant,
+        child: Icon(icon, size: 21),
+      ),
+      title: Text(
+        title,
+        style: theme.textTheme.titleMedium?.copyWith(
+          letterSpacing: 0,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      subtitle: Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Text(description),
+      ),
+      trailing: roomy ? const Icon(Icons.chevron_right, size: 20) : null,
+      onTap: _saving ? null : choose,
     );
   }
 
