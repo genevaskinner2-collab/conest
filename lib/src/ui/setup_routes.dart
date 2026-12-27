@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../app_locales.dart';
+import '../bitchat_carrier.dart';
 import '../connection_setup.dart';
 import '../messenger_controller.dart';
 import '../models.dart' show defaultRelayPort;
@@ -194,46 +195,116 @@ Future<void> _configure(
   );
 }
 
-class SetupReport extends StatelessWidget {
-  const SetupReport({super.key, required this.controller, required this.setup});
+class SetupReport extends StatefulWidget {
+  const SetupReport({
+    super.key,
+    required this.controller,
+    required this.setup,
+    this.showSaved = false,
+  });
   final MessengerController controller;
   final ConnectionSetup setup;
+  final bool showSaved;
+
+  @override
+  State<SetupReport> createState() => _SetupReportState();
+}
+
+class _SetupReportState extends State<SetupReport> {
+  MessengerController get controller => widget.controller;
+  ConnectionSetup get setup => widget.setup;
+  Record? revision;
+  late Map<TransportKind, SetupResult> states;
+
+  @override
+  void initState() {
+    super.initState();
+    _listen();
+  }
+
+  @override
+  void didUpdateWidget(SetupReport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller == controller &&
+        oldWidget.setup == setup &&
+        oldWidget.showSaved == widget.showSaved) {
+      return;
+    }
+    _stop(oldWidget);
+    _listen();
+  }
+
+  void _listen() {
+    setup.addListener(_changed);
+    if (setup.stillConfigured != null) controller.addListener(_profileChanged);
+    _read();
+  }
+
+  void _stop(SetupReport report) {
+    report.setup.removeListener(_changed);
+    if (report.setup.stillConfigured != null) {
+      report.controller.removeListener(_profileChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    _stop(widget);
+    super.dispose();
+  }
+
+  Record? get _revision => !setup.current() || setup.stillConfigured == null
+      ? null
+      : (
+          controller.carrierAccountRevision,
+          controller.identity?.connectivity,
+          controller.identity?.configuredRelays.isNotEmpty,
+          controller.bitchatChannel?.state,
+        );
+
+  void _profileChanged() {
+    if (revision != _revision) _changed();
+  }
+
+  void _changed() => setState(_read);
+
+  void _read() {
+    revision = _revision;
+    states = setup.report(
+      showSaved: widget.showSaved,
+      bluetoothStarting:
+          revision != null &&
+          controller.bitchatChannel?.state == BitchatCarrierState.starting,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final l = l10nOf(context);
-    return ListenableBuilder(
-      listenable: setup,
-      builder: (context, _) {
-        if (!setup.current()) return const SizedBox.shrink();
-        final states = setup.states;
-        final completed = states.values
-            .where(
-              (state) =>
-                  state != SetupResult.pending && state != SetupResult.working,
-            )
-            .length;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              setup.busy ? l.setupRunning : l.setupResults,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            if (setup.busy && states.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: LinearProgressIndicator(
-                  value: completed / states.length,
-                ),
-              ),
-            // Keep each retry target in place while other checks finish.
-            for (final entry in states.entries)
-              _result(context, entry.key, entry.value),
-          ],
-        );
-      },
+    if (!setup.current()) return const SizedBox.shrink();
+    final completed = states.values
+        .where(
+          (state) =>
+              state != SetupResult.pending && state != SetupResult.working,
+        )
+        .length;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          setup.busy ? l.setupRunning : l.setupResults,
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        if (setup.busy && states.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: LinearProgressIndicator(value: completed / states.length),
+          ),
+        // Keep each retry target in place while other checks finish.
+        for (final entry in states.entries)
+          _result(context, entry.key, entry.value),
+      ],
     );
   }
 
@@ -241,8 +312,22 @@ class SetupReport extends StatelessWidget {
     final l = l10nOf(context);
     final colors = Theme.of(context).colorScheme;
     final supported = _supported(controller, kind);
+    final policy = controller.identity?.connectivity.policyFor(kind);
+    final blocked = switch (policy) {
+      TransportPolicy.disabled => l.uiDisabledF4F447,
+      TransportPolicy.askBeforeUse => l.uiAskFirst1AEB84,
+      _ => null,
+    };
+    final session = setup;
+    bool actionable() =>
+        mounted &&
+        identical(session, setup) &&
+        session.current() &&
+        states[kind] == status &&
+        controller.identity?.connectivity.policyFor(kind) == policy;
     final retry =
         supported &&
+        blocked == null &&
         (status == SetupResult.failed || status == SetupResult.needsInput);
     final (label, icon, color) = switch (status) {
       SetupResult.configured => (
@@ -263,30 +348,40 @@ class SetupReport extends StatelessWidget {
         colors.onSurfaceVariant,
       ),
     };
+    final signup =
+        retry &&
+        widget.showSaved &&
+        (kind == TransportKind.deltaChat || kind == TransportKind.xmpp);
+    final subtitle = supported ? blocked ?? label : l.setupUnavailable;
     return ListTile(
       key: ValueKey('setup-result-${kind.name}'),
       contentPadding: EdgeInsets.zero,
       leading: Icon(
-        supported ? icon : Icons.block,
-        color: supported ? color : colors.onSurfaceVariant,
+        supported && blocked == null ? icon : Icons.block,
+        color: supported && blocked == null ? color : colors.onSurfaceVariant,
       ),
       title: Text(kind.label),
-      subtitle: Text(supported ? label : l.setupUnavailable),
+      subtitle: Text(signup ? '$subtitle\n${l.setupSignup}' : subtitle),
       trailing: retry
           ? IconButton(
               tooltip: '${l.uiRetry9F5CD8} · ${kind.label}',
               icon: const Icon(Icons.refresh),
-              onPressed: () => setup.start(
-                [kind],
-                background: false,
-                solve: setupSolver(context, setup),
-              ),
+              onPressed: () {
+                if (!actionable()) return;
+                setup.start(
+                  [kind],
+                  background: false,
+                  solve: setupSolver(context, setup),
+                );
+              },
             )
           : null,
       onTap: retry && _hasPanel(kind)
           ? () async {
-              await _configure(context, controller, kind);
-              setup.refreshConfigured(controller, kind);
+              if (!actionable()) return;
+              final profile = controller;
+              await _configure(context, profile, kind);
+              session.refreshConfigured(profile, kind);
             }
           : null,
     );
@@ -298,51 +393,64 @@ class SetupBanner extends StatelessWidget {
     super.key,
     required this.controller,
     this.inSettings = false,
+    this.showSaved = false,
   });
   final bool inSettings;
+  final bool showSaved;
   final MessengerController controller;
 
   @override
   Widget build(BuildContext context) {
     final setup = ConnectionSetup.existing(controller);
-    if (setup == null) return const SizedBox.shrink();
+    final saved = inSettings && showSaved;
+    if (setup == null && !saved) return const SizedBox.shrink();
+    final owner = controller.nostrSettingsOwner;
     final l = l10nOf(context);
-    return ListenableBuilder(
-      listenable: setup,
-      builder: (context, _) {
-        if (!setup.current() ||
-            (!inSettings && setup.dismissed) ||
-            setup.states.isEmpty) {
-          return const SizedBox.shrink();
-        }
-        return Material(
-          color: inSettings
-              ? Colors.transparent
-              : Theme.of(context).colorScheme.surfaceContainerLow,
-          child: ListTile(
-            key: ValueKey(
-              inSettings ? 'settings-setup-results' : 'setup-banner',
-            ),
-            contentPadding: inSettings ? EdgeInsets.zero : null,
-            dense: !inSettings,
-            leading: Icon(
-              inSettings ? Icons.checklist_rounded : Icons.hub_outlined,
-            ),
-            title: Text(setup.busy ? l.setupRunning : l.setupResults),
-            trailing: inSettings
-                ? const Icon(Icons.chevron_right)
-                : IconButton(
-                    tooltip: l.actionClose,
-                    icon: const Icon(Icons.close),
-                    onPressed: setup.dismiss,
-                  ),
-            onTap: () => showDialog<void>(
+    Widget tile(BuildContext context, Widget? _) {
+      if (setup != null &&
+          (!setup.current() ||
+              (!inSettings && setup.dismissed) ||
+              (!saved && !setup.hasAttempts))) {
+        return const SizedBox.shrink();
+      }
+      return Material(
+        color: inSettings
+            ? Colors.transparent
+            : Theme.of(context).colorScheme.surfaceContainerLow,
+        child: ListTile(
+          key: ValueKey(inSettings ? 'settings-setup-results' : 'setup-banner'),
+          contentPadding: inSettings ? EdgeInsets.zero : null,
+          dense: !inSettings,
+          leading: Icon(
+            inSettings ? Icons.checklist_rounded : Icons.hub_outlined,
+          ),
+          title: Text(setup?.busy == true ? l.setupRunning : l.setupResults),
+          trailing: inSettings
+              ? const Icon(Icons.chevron_right)
+              : IconButton(
+                  tooltip: l.actionClose,
+                  icon: const Icon(Icons.close),
+                  onPressed: setup!.dismiss,
+                ),
+          onTap: () {
+            if (!context.mounted ||
+                !identical(owner, controller.nostrSettingsOwner) ||
+                controller.identity == null ||
+                !controller.conestActive) {
+              return;
+            }
+            final session = ConnectionSetup.forProfile(controller);
+            showDialog<void>(
               context: context,
               builder: (context) => AlertDialog(
                 content: SizedBox(
                   width: 440,
                   child: SingleChildScrollView(
-                    child: SetupReport(controller: controller, setup: setup),
+                    child: SetupReport(
+                      controller: controller,
+                      setup: session,
+                      showSaved: saved,
+                    ),
                   ),
                 ),
                 actions: [
@@ -352,11 +460,14 @@ class SetupBanner extends StatelessWidget {
                   ),
                 ],
               ),
-            ),
-          ),
-        );
-      },
-    );
+            );
+          },
+        ),
+      );
+    }
+
+    if (setup == null) return tile(context, null);
+    return ListenableBuilder(listenable: setup, builder: tile);
   }
 }
 

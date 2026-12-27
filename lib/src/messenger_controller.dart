@@ -6313,6 +6313,12 @@ class MessengerController extends ChangeNotifier {
   NostrCarrierChannel? _nostrChannel;
   /// Opaque profile lifetime for settings editors.
   Object get nostrSettingsOwner => _contactApprovalGeneration;
+
+  // The account map is replaced on edits. Expose its lifetime to the setup
+  // report without exposing credentials or retaining an obsolete snapshot.
+  final _accountRevisions = Expando<Object>();
+  Object get carrierAccountRevision =>
+      _accountRevisions[_snapshot.carrierAccounts] ??= Object();
   Object _nostrSettingsTurn = Object();
   NostrRouteDiagnostics? _nostrRouteDiagnostics;
   ReceiptDiagnostics? _receiptDiagnostics;
