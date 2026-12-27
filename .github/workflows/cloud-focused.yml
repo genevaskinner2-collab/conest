@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 settings clock restore at 4c6f181879
+run-name: M33 legacy preservation control at 11d19ba8f5
 on:
   push:
     branches: [checks/cloud-focused]
@@ -16,13 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     env:
-      TARGET: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
+      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
       BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/storage_test.dart
+      FILE: test/m33_legacy_vault_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
+          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
           fetch-depth: 12
           persist-credentials: false
       - name: Verify the task checkout and scope
@@ -64,6 +64,24 @@ jobs:
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: flutter test --no-pub -r expanded "$FILE"
+      - name: Confirm that the legacy reader fails the retention contract
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          log="$RUNNER_TEMP/retention-check.log"
+          if flutter test --no-pub -r expanded --dart-define=M33_REQUIRE_PRESERVATION=true "$FILE" --plain-name 'optional fields across a legacy rewrite' >"$log" 2>&1; then
+            echo "Legacy metadata behavior changed. Review the characterization."
+            exit 1
+          fi
+          grep -F 'optional fields across a legacy rewrite: candidate retention' "$log"
+          grep -F 'read model: unexpected presence or absence of fixtureSnapshot' "$log"
+          grep -F '+0 -1: Some tests failed' "$log"
+      - name: Verify public integration ancestry and relevant test coverage
+        run: |
+          graph="$RUNNER_TEMP/public-graph.git"
+          git init --bare --quiet "$graph"
+          git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
+          git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
+          git grep -lE 'mergeLinkedContactsForTesting|accountKeysDiffer|ContactVerification|settingsClocks|270 contacts' -- 'test/*.dart'
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
