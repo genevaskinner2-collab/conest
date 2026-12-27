@@ -75,6 +75,14 @@ final class TemporaryVaultFiles {
           await entry.delete(recursive: true);
         }
       }
+      // Deleting entries while enumerating can leave a sidecar unseen.
+      // Verify without mutating so a partial sweep remains retryable.
+      await _checkOwner();
+      await for (final entry in _root.list(followLinks: false)) {
+        if (!p.equals(entry.path, _marker.path)) {
+          throw StateError('Temporary vault cleanup incomplete');
+        }
+      }
       await _marker.delete();
     } catch (_) {
       _closing = null;
