@@ -5,10 +5,26 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
 import '../../email/carrier_mail.dart' show maxCarrierMailBytes;
+import 'provider.dart';
 
 /// Both ports are pinned to one account and one authenticated descriptor.
 /// Implementations must abort on cancellation and refuse session changes.
 abstract interface class ObjectSmtp {
+  /// Opaque local session identity. Replace on account/session change.
+  Object get incarnation;
+
+  /// Independently verify the full pinned descriptor, expiry, current account,
+  /// recipient, membership and retention consent. No external I/O.
+  bool permits(ProviderDescriptor descriptor);
+
+  /// Under the account owner's durable namespace, authenticate [descriptor]
+  /// again and atomically store an uncertain marker before returning true.
+  /// Only the first owner of a full binding may succeed. Unknown, missing
+  /// established, corrupt or full state must refuse. Never evict or erase a
+  /// marker on cancellation, failure or acceptance. A retry or restart must
+  /// consult the same owner even when this SMTP session has been replaced.
+  Future<bool> reserve(ProviderDescriptor descriptor, Future<void> cancelled);
+
   /// Build the complete encrypted message for the pinned recipient locally.
   Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled);
 
@@ -87,35 +103,65 @@ final class EmailObjectIo {
     return actual == _digest ? snapshot : null;
   }
 
-  /// A submitted message may already be in transit when cancelled.
-  Future<MailSubmission> send(ObjectSmtp smtp, Uint8List sealed) async {
-    if (_readOnly || !_begin()) return MailSubmission.skipped;
-    final bytes = await _verify(sealed);
-    if (bytes == null || !_active) return MailSubmission.skipped;
-    final message = await smtp.encode(bytes.asUnmodifiableView(), _stop.future);
-    if (!_active || message.isEmpty || message.length > maxCarrierMailBytes) {
+  /// The scheduler supplies the authenticated descriptor. The SMTP owner
+  /// pins the account independently. No production reservation owner exists.
+  Future<MailSubmission> send(
+    ObjectSmtp smtp,
+    Uint8List sealed, {
+    required ProviderDescriptor descriptor,
+  }) async {
+    if (_readOnly ||
+        !_begin() ||
+        descriptor.length != _length ||
+        descriptor.digest != _digest) {
       return MailSubmission.skipped;
     }
+    final session = smtp.incarnation;
+    bool current() =>
+        _active &&
+        smtp.permits(descriptor) &&
+        identical(smtp.incarnation, session) &&
+        !_stop.isCompleted;
+    if (!current()) return MailSubmission.skipped;
+    final bytes = await _verify(sealed);
+    if (bytes == null || !current()) return MailSubmission.skipped;
+    final message = await smtp.encode(bytes.asUnmodifiableView(), _stop.future);
+    if (!current() || message.isEmpty || message.length > maxCarrierMailBytes) {
+      return MailSubmission.skipped;
+    }
+
+    final frozen = Uint8List.fromList(message).asUnmodifiableView();
     var pending = true;
     var dispatched = false;
+    // From here on a cancellation or refusal cannot establish absence of
+    // an earlier handoff. No result grants receipt or cleanup authority.
+    final stopped = _stop.future.then((_) => false);
     try {
-      await smtp.submit(
-        Uint8List.fromList(message),
-        _stop.future,
-        authorize: () {
-          if (!pending) return false;
-          pending = false;
-          dispatched = _active;
-          return dispatched;
-        },
-      );
-      if (!dispatched) return MailSubmission.skipped;
-      return _active ? MailSubmission.accepted : MailSubmission.uncertain;
-    } on Exception {
-      // A lost acknowledgement or failed final permission check cannot
-      // rule out delivery once dispatch was authorized.
-      if (dispatched) return MailSubmission.uncertain;
-      rethrow;
+      final won = await Future.any<bool>([
+        smtp.reserve(descriptor, _stop.future),
+        stopped,
+      ]);
+      if (!won || !current()) return MailSubmission.uncertain;
+      final accepted = await Future.any<bool>([
+        smtp
+            .submit(
+              frozen,
+              _stop.future,
+              authorize: () {
+                if (!pending) return false;
+                pending = false;
+                dispatched = current();
+                return dispatched;
+              },
+            )
+            .then((_) => true),
+        stopped,
+      ]);
+      return accepted && dispatched && current()
+          ? MailSubmission.accepted
+          : MailSubmission.uncertain;
+    } catch (_) {
+      return MailSubmission.uncertain;
     } finally {
       pending = false;
     }
