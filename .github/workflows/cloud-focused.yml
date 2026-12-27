@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Avatar cache revocation at b2616b97a9
+run-name: Profile name encoding at 50d5703be8
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b2616b97a901fc1dad49a8114fd32d1448603e4f
+          ref: 50d5703be81ecfcfa6642c60ec29a95317bf9cfc
           fetch-depth: 10
           persist-credentials: false
       - name: Check commit whitespace
-        run: git diff --check 0039d75a4deaac9b8817e8de8cf9c645e082d3b8 HEAD
+        run: git diff --check c7379574b1c1094ff667945fe214bce9f81e66ff HEAD
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -28,7 +28,7 @@ jobs:
         id: deps
         run: |
           mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart "$RUNNER_TEMP/focused"
+          cp --parents analysis_options.yaml lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart "$RUNNER_TEMP/focused"
           git diff --exit-code -- pubspec.lock
           cd "$RUNNER_TEMP/focused"
           cat > pubspec.yaml <<'YAML'
@@ -51,17 +51,17 @@ jobs:
       - name: Format
         if: ${{ !cancelled() }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart || {
-            dart format lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart || {
+            dart format lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git diff -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+            git restore -- lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/profile/profile_avatar_cache.dart test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/ui/profile_name_import.dart test/profile_name_import_test.dart
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_avatar_cache_test.dart
+        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/profile_name_import_test.dart
