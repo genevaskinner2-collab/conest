@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Windows reply routing at a6497c4ceb
+run-name: M33 encrypted vault at 11d19ba8f5
 on:
   push:
     branches: [checks/cloud-focused]
@@ -7,61 +7,66 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cloud-focused
+  cancel-in-progress: false
+
 jobs:
   focused:
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+      BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
+      FILE: test/m33_legacy_vault_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a6497c4cebb6ade089dd6ec20a4eb762b0707c8c
-          fetch-depth: 10
+          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+          fetch-depth: 12
           persist-credentials: false
-      - name: Check commit whitespace
-        run: git diff --check 2feca2811c09d7b90e059d8a0955e3a9fc1c13df HEAD
+      - name: Verify the task checkout and scope
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          git merge-base --is-ancestor "$BASE" HEAD
+          test "$(git diff --name-only "$BASE" HEAD)" = "$FILE"
+          git diff --check "$BASE" HEAD
+          sha256sum "$FILE" pubspec.lock
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
-      - name: Prepare isolated source copy for the focused checks
+      - name: Verify SDK and resolve the locked application
         id: deps
         run: |
-          mkdir -p "$RUNNER_TEMP/focused"
-          cp --parents analysis_options.yaml lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart "$RUNNER_TEMP/focused"
+          flutter --version
+          dart --version
+          flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
+          flutter pub get --enforce-lockfile
           git diff --exit-code -- pubspec.lock
-          cd "$RUNNER_TEMP/focused"
-          cat > pubspec.yaml <<'YAML'
-          name: conest
-          environment:
-            sdk: ^3.11.4
-          dependencies:
-            flutter:
-              sdk: flutter
-          dev_dependencies:
-            flutter_test:
-              sdk: flutter
-            flutter_lints: 6.0.0
-            lints: 6.1.0
-          YAML
-          flutter pub get
-          cd "$GITHUB_WORKSPACE"
-          mkdir -p .dart_tool
-          cp "$RUNNER_TEMP/focused/.dart_tool/package_config.json" .dart_tool/
-      - name: Format
-        if: ${{ !cancelled() }}
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
-          dart format --output=none --set-exit-if-changed lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart || {
-            dart format lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
-            echo 'BEGIN_FORMAT_PATCH'
-            git diff -- lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
-            echo 'END_FORMAT_PATCH'
-            git restore -- lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+          dart format --output=none --set-exit-if-changed "$FILE" || {
+            cp "$FILE" "$RUNNER_TEMP/fixture.dart"
+            dart format "$FILE"
+            echo BEGIN_FORMAT_PATCH
+            git diff -- "$FILE"
+            echo END_FORMAT_PATCH
+            cp "$RUNNER_TEMP/fixture.dart" "$FILE"
             exit 1
           }
       - name: Analyze
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter analyze --no-pub lib/src/account/notification_routes.dart lib/src/windows_notification_action.dart test/windows_notification_action_test.dart
+        run: flutter analyze --no-pub "$FILE"
       - name: Test
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: cd "$RUNNER_TEMP/focused" && flutter test --no-pub --reporter expanded test/windows_notification_action_test.dart
+        run: flutter test --no-pub -r expanded "$FILE"
+      - name: Check tracked files and lockfiles
+        if: ${{ !cancelled() }}
+        run: |
+          git status --short --untracked-files=no
+          git diff --exit-code -- pubspec.lock
+          git diff --exit-code --quiet HEAD
