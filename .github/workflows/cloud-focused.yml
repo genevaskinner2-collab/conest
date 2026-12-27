@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 Rust transfer restart on 100 MB at 11d19ba8f5
+run-name: M33 queue cancellation and pacing at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,17 +14,15 @@ concurrency:
 jobs:
   focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 36
+    timeout-minutes: 18
     env:
-      TARGET: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+      TARGET: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
       BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/m33_legacy_vault_test.dart
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
+      FILE: test/storage_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 11d19ba8f52d90e4ca010ada2975ac2158c5dc1a
+          ref: 4c6f18187958a8aec5fe7260c35f627f0ed7901b
           fetch-depth: 104
           persist-credentials: false
       - name: Verify the task checkout and scope
@@ -34,202 +32,40 @@ jobs:
           git merge-base --is-ancestor "$BASE" HEAD
           test "$(git diff --name-only "$BASE" HEAD)" = "$FILE"
           git diff --check "$BASE" HEAD
-          sha256sum "$FILE" pubspec.lock Cargo.lock
           git merge-base --is-ancestor a316c86b4a2568efbe7d95241df7a04e4fa6f7ba HEAD
-      - name: Install Linux build prerequisites
-        id: prerequisites
+          sha256sum "$FILE" pubspec.lock Cargo.lock
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.41.9"
+          channel: stable
+          cache: true
+      - name: Verify SDK and resolve the locked application
+        id: deps
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-upgrade pkg-config libasound2-dev libdbus-1-dev libssl-dev
-          rustc --version
-          cargo --version
-          cargo clippy --version
-      - name: Measure a synthetic 100 MB transfer across receiver processes
+          flutter --version
+          dart --version
+          flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock
+      - name: Verify the single parent and format
         run: |
-          set -euo pipefail
-          src=native/conest_native/examples/m33_check_resume.rs
-          test ! -e "$src"
-          mkdir -p "$(dirname "$src")"
-          trap 'rm -f -- "$src"' EXIT
-          cat > "$src" <<'RUST'
-          // Rust transfer v2 only. The Flutter wire encoding has separate associated data.
-          use std::{
-              env,
-              fs::{self, File},
-              io::{Read, Seek, SeekFrom, Write},
-              path::Path,
-              process,
-          };
-
-          use anyhow::Result;
-          use conest_native::transfer::{
-              ATTACHMENT_BLOCK_SIZE, ATTACHMENT_PROTOCOL_VERSION, AttachmentBlockFrame,
-              AttachmentPresentation, PartialTransfer, TransferManifest,
-          };
-          use sha2::{Digest, Sha256};
-
-          const SIZE: u64 = 100_000_000;
-          const BLOCK: u64 = ATTACHMENT_BLOCK_SIZE as u64;
-          const COUNT: u32 = SIZE.div_ceil(BLOCK) as u32;
-          const KEY: [u8; 32] = [11; 32];
-
-          fn prepare(root: &Path) -> Result<()> {
-              // Each synthetic source holds only its own alternating blocks.
-              let mut files = [File::create(root.join("a"))?, File::create(root.join("b"))?];
-              let mut hash = Sha256::new();
-              let mut bytes = vec![0; BLOCK as usize];
-              for index in 0..COUNT {
-                  let n = (SIZE - BLOCK * u64::from(index)).min(BLOCK) as usize;
-                  bytes.fill(index as u8);
-                  bytes[..4].copy_from_slice(&index.to_be_bytes());
-                  files[index as usize % 2].write_all(&bytes[..n])?;
-                  hash.update(&bytes[..n]);
-              }
-              let manifest = TransferManifest {
-                  protocol_version: ATTACHMENT_PROTOCOL_VERSION,
-                  transfer_id: "resume-fixture".into(),
-                  message_id: "synthetic".into(),
-                  album_id: None,
-                  presentation: AttachmentPresentation::File,
-                  file_name: "complete.bin".into(),
-                  mime_type: "application/octet-stream".into(),
-                  media_metadata: None,
-                  thumbnail: vec![],
-                  size_bytes: SIZE,
-                  block_size: ATTACHMENT_BLOCK_SIZE,
-                  block_count: COUNT,
-                  whole_sha256: hash.finalize().into(),
-                  nonce_prefix: [7; 16],
-              };
-              fs::write(root.join("manifest"), serde_json::to_vec(&manifest)?)?;
-              Ok(())
-          }
-
-          fn receive(root: &Path, first: bool) -> Result<()> {
-              let m: TransferManifest = serde_json::from_slice(&fs::read(root.join("manifest"))?)?;
-              let mut files = [File::open(root.join("a"))?, File::open(root.join("b"))?];
-              let mut frame = |index: u32| -> Result<Vec<u8>> {
-                  let f = &mut files[index as usize % 2];
-                  f.seek(SeekFrom::Start(u64::from(index / 2) * BLOCK))?;
-                  let mut bytes = vec![0; m.expected_plaintext_len(index)? as usize];
-                  f.read_exact(&mut bytes)?;
-                  AttachmentBlockFrame::encrypt(&m, &KEY, index, &bytes)?.encode()
-              };
-              let partial = root.join("partial");
-              let journal = root.join("journal");
-              let dest = root.join("complete.bin");
-              let open = || PartialTransfer::open(m.clone(), KEY, &partial, &journal);
-              let mut rx = open()?;
-              if first {
-                  // Leave block zero missing. Even the last short block arrives first.
-                  for index in (2..COUNT).step_by(2).rev() {
-                      rx.receive_encoded_block(&frame(index)?)?;
-                  }
-                  rx.checkpoint()?;
-                  assert!(!rx.is_complete());
-                  assert_eq!(rx.durable_bytes(), SIZE - (1 + u64::from(COUNT / 2)) * BLOCK);
-                  assert!(!dest.exists());
-                  println!("Interrupted at {} durable bytes", rx.durable_bytes());
-                  // Stop without running the receiver's destructors.
-                  process::exit(23);
-              }
-
-              let prior = rx.durable_bytes();
-              assert_eq!(prior, SIZE - (1 + u64::from(COUNT / 2)) * BLOCK);
-              assert_eq!(rx.durable_blocks().len(), ((COUNT - 1) / 2) as usize);
-              assert_eq!(rx.receive_encoded_block(&frame(COUNT - 1)?)?, prior);
-              for index in (1..COUNT).step_by(2).rev() {
-                  rx.receive_encoded_block(&frame(index)?)?;
-              }
-              rx.checkpoint()?;
-              assert_eq!(rx.received_bytes(), SIZE - BLOCK);
-              assert!(!rx.is_complete());
-              let incomplete = rx.finalize(&dest).unwrap_err();
-              assert_eq!(incomplete.to_string(), "attachment is incomplete");
-              assert!(!dest.exists());
-
-              let mut rx = open()?;
-              assert_eq!(rx.durable_bytes(), SIZE - BLOCK);
-              assert_eq!(rx.receive_encoded_block(&frame(0)?)?, SIZE);
-              rx.checkpoint()?;
-              assert!(rx.is_complete());
-              assert_eq!(rx.durable_bytes(), SIZE);
-              rx.finalize(&dest)?;
-              assert!(!partial.exists());
-              let mut out = File::open(dest)?;
-              assert_eq!(out.metadata()?.len(), SIZE);
-              let mut hash = Sha256::new();
-              let mut buf = vec![0; BLOCK as usize];
-              loop {
-                  let n = out.read(&mut buf)?;
-                  if n == 0 {
-                      break;
-                  }
-                  hash.update(&buf[..n]);
-              }
-              assert_eq!(<[u8; 32]>::from(hash.finalize()), m.whole_sha256);
-              println!("Verified {SIZE} bytes after reopening, {COUNT} blocks");
-
-              // Observe progress for a duplicate received before the next checkpoint.
-              let a = frame(0)?;
-              let b = frame(1)?;
-              let mut probe = PartialTransfer::open(
-                  m.clone(),
-                  KEY,
-                  root.join("probe.data"),
-                  root.join("probe.journal"),
-              )?;
-              probe.receive_encoded_block(&a)?;
-              probe.checkpoint()?;
-              let once = probe.receive_encoded_block(&b)?;
-              let twice = probe.receive_encoded_block(&b)?;
-              let repeated_durable = probe.receive_encoded_block(&a)?;
-              let reported = probe.received_bytes();
-              probe.checkpoint()?;
-              let committed = probe.durable_bytes();
-              assert_eq!(committed, BLOCK * 2);
-              println!("Progress: first={once}, duplicate={twice}, old={repeated_durable}, before flush={reported}, committed={committed}");
-              drop(probe);
-
-              // Reopen an orphaned journal. Never promote it over the known good output.
-              fs::copy(&journal, root.join("orphan.journal"))?;
-              let orphan = PartialTransfer::open(m, KEY, root.join("orphan.data"), root.join("orphan.journal"))?;
-              println!("Missing partial: complete={}, durable={}", orphan.is_complete(), orphan.durable_bytes());
-              let rejected = root.join("unverified");
-              let error = orphan.finalize(&rejected).unwrap_err();
-              assert!(!rejected.exists());
-              println!("Missing partial refused: {error}");
-              Ok(())
-          }
-
-          fn main() -> Result<()> {
-              let mut args = env::args_os().skip(1);
-              let mode = args.next().expect("phase");
-              let path = args.next().expect("fresh fixture directory");
-              let root = Path::new(&path);
-              if mode == "interrupt" {
-                  fs::create_dir(root)?;
-                  prepare(root)?;
-                  receive(root, true)
-              } else {
-                  assert_eq!(mode, "resume");
-                  receive(root, false)
-              }
-          }
-          RUST
-          rustfmt --edition 2024 "$src"
-          rustfmt --edition 2024 --check "$src"
-          cargo build --locked -p conest_native --example m33_check_resume --quiet
-          cargo clippy --locked -p conest_native --example m33_check_resume --quiet --no-deps
-          runner=target/debug/examples/m33_check_resume
-          sha256sum "$runner"
-          data="$RUNNER_TEMP/transfer-100mb"
-          code=0
-          /usr/bin/time -f 'first phase %e s, peak %M KiB' "$runner" interrupt "$data" || code=$?
-          test "$code" = 23
-          /usr/bin/time -f 'second phase %e s, peak %M KiB' "$runner" resume "$data"
-          test "$(stat -c '%s' "$data/complete.bin")" = 100000000
-          echo "b421cb0a370f44fcfbe4001733a0fe67335b6b0e6ad0e2d0b09d3ca34d526833  $data/complete.bin" | sha256sum --check
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          dart format --output=none --set-exit-if-changed "$FILE"
+      - name: Analyze pacing and cancellation tests
+        run: |
+          flutter analyze --no-pub test/network_limiter_test.dart test/own_device_serve_gate_test.dart test/own_device_sync_traffic_test.dart
+      - name: Exercise queue, cancellation and pacing limits
+        run: |
+          flutter test --no-pub -r expanded test/network_limiter_test.dart test/own_device_serve_gate_test.dart test/own_device_sync_traffic_test.dart
+      - name: Inspect public ancestry and history benchmark coverage
+        if: ${{ !cancelled() }}
+        run: |
+          graph="$RUNNER_TEMP/public-graph.git"
+          git init --bare --quiet "$graph"
+          git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
+          git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
+          git ls-files 'test/*.dart' 'tool/*.dart' 'benchmark/*.dart' | grep -Ei 'benchmark|history|perf|limit|contact|scal(e|ing)|queue|vault|budget|fairness'
+          git grep -lE 'ProcessInfo|100000|100_000|50000|50_000|270 contacts' -- 'test/*.dart' 'tool/*.dart'
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
