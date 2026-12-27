@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:conest/src/manual_clipboard_preview.dart';
 import 'package:conest/src/manual_clipboard_send.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -39,6 +41,80 @@ void main() {
         return queue.future;
       },
     );
+  });
+
+  Widget preview(Listenable changes) => Directionality(
+    textDirection: TextDirection.ltr,
+    child: ManualClipboardPreview(flow: flow, targetChanges: changes),
+  );
+
+  for (final change in ['device', 'login', 'revocation']) {
+    testWidgets('clear rendered text on $change without sending', (
+      tester,
+    ) async {
+      final changes = ValueNotifier<int>(0);
+      clipboard.complete('private preview');
+      await flow.paste();
+      await tester.pumpWidget(preview(changes));
+      expect(find.text('private preview'), findsOneWidget);
+
+      current = switch (change) {
+        'device' => (
+          session: session,
+          accountId: 'a',
+          deviceId: 'tablet',
+          keyFingerprint: 'other',
+        ),
+        'login' => target(Object()),
+        _ => null,
+      };
+      changes.value++;
+      expect(flow.state, ClipboardSendState.cancelled);
+      current = phone;
+      changes.value++;
+      await tester.pump();
+      expect(find.text('private preview'), findsNothing);
+      expect(flow.preview, isNull);
+      expect(reads, 1);
+      expect(submissions, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      changes.value++;
+      expect(tester.takeException(), isNull);
+      changes.dispose();
+    });
+  }
+
+  testWidgets('replacing the target source retires the old preview', (
+    tester,
+  ) async {
+    final first = ValueNotifier<int>(0);
+    final second = ValueNotifier<int>(0);
+    clipboard.complete('private preview');
+    await flow.paste();
+    await tester.pumpWidget(preview(first));
+    await tester.pumpWidget(preview(second));
+    expect(find.text('private preview'), findsNothing);
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(reads, 1);
+    expect(submissions, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    first.dispose();
+    second.dispose();
+  });
+
+  testWidgets('dismissal clears the preview and detaches the listener', (
+    tester,
+  ) async {
+    final changes = ValueNotifier<int>(0);
+    clipboard.complete('private preview');
+    await flow.paste();
+    await tester.pumpWidget(preview(changes));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(flow.state, ClipboardSendState.cancelled);
+    expect(flow.preview, isNull);
+    changes.value++;
+    expect(tester.takeException(), isNull);
+    changes.dispose();
   });
 
   test('read once and queue only the confirmed preview once', () async {
