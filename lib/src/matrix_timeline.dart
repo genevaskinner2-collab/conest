@@ -169,10 +169,13 @@ class MatrixTimeline {
         if (reactionId is! String) return;
         // A redaction can arrive before the reaction, or while the reaction
         // is waiting for its message. Resolve it before indexing the sender.
-        final pending = _orphans.remove(reactionId);
+        final pending = _orphans[reactionId];
         if (pending?.any((e) => e['type'] == 'm.room.redaction') ?? false) {
+          pending!.removeWhere((e) => e['type'] == 'm.room.redaction');
+          if (pending.isEmpty) _orphans.remove(reactionId);
           return;
         }
+        if (item.kind == MatrixItemKind.redacted) return;
         if (key is String && sender is String) {
           item.reactions.putIfAbsent(key, () => {}).add(sender);
           _reactions[reactionId] = (item.eventId, key, sender);

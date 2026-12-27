@@ -311,5 +311,17 @@ void main() {
       expect(timeline['m']!.reactions['yes'], {'@b:x'});
       expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'new');
     });
+
+    test('a pending message redaction blocks later queued reactions', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([redaction('delete', 'm'), annotation])
+        ..prependPage([original]);
+      expect(timeline['m']!.kind, MatrixItemKind.redacted);
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+      timeline.appendAll([reaction('late', 'm', 'yes')]);
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+    });
   });
 }
