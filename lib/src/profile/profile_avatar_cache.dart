@@ -32,7 +32,8 @@ final class _SessionStatus implements ValueListenable<bool> {
   void addListener(VoidCallback listener) => _closed.addListener(listener);
 
   @override
-  void removeListener(VoidCallback listener) => _closed.removeListener(listener);
+  void removeListener(VoidCallback listener) =>
+      _closed.removeListener(listener);
 }
 
 /// Create one cache per import session. Close on cancellation, sign-out or
