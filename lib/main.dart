@@ -10380,7 +10380,11 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         )),
           ),
           child: _MessageLayout(
-            courier: widget.telegramLayout,
+            courier: courier,
+            plainText: message.body.length <= 2048 &&
+                !message.hasAttachment && !message.hasReplyPreview &&
+                message.groupFile == null && message.poll == null &&
+                message.reactions.isEmpty && message.linkPreview == null,
             sender: widget.telegramLayout && (outbound || joinPrevious)
                 ? null
                 : Text(
@@ -12641,7 +12645,11 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         )),
           ),
           child: _MessageLayout(
-            courier: widget.telegramLayout,
+            courier: courier,
+            plainText: message.body.length <= 2048 &&
+                !message.hasAttachment && !message.hasReplyPreview &&
+                message.groupFile == null && message.poll == null &&
+                message.reactions.isEmpty && message.linkPreview == null,
             content: BubbleSelectionArea(
                 outbound: outbound && !courier,
                 palette: palette,
@@ -24743,12 +24751,14 @@ bool _joinsMessages(ChatMessage previous, ChatMessage next, String? unread) {
 class _MessageLayout extends StatelessWidget {
   const _MessageLayout({
     required this.courier,
+    required this.plainText,
     required this.content,
     required this.metadata,
     this.sender,
   });
 
   final bool courier;
+  final bool plainText;
   final Widget content;
   final Widget metadata;
   final Widget? sender;
@@ -24758,12 +24768,10 @@ class _MessageLayout extends StatelessWidget {
     // Let Flutter wrap the time and receipt together when the text, preview
     // or a larger accessibility font needs the whole line.
     final body = courier
-        ? Wrap(
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.end,
-            spacing: 9,
-            runSpacing: 2,
-            children: [content, metadata],
+        ? BubbleWithReceipt(
+            content: content,
+            receipt: metadata,
+            plainText: plainText,
           )
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
