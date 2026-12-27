@@ -19757,23 +19757,29 @@ class _ThemeModeSelector extends StatelessWidget {
               ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 8),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SegmentedButton<ConestThemeMode>(
-                segments: [
-                  for (final mode in ConestThemeMode.values)
-                    ButtonSegment(
-                      value: mode,
-                      label: Text(themeModeLabel(context, mode)),
-                      icon: Icon(_themeModeIcon(mode)),
+            DropdownButton<ConestThemeMode>(
+              key: const ValueKey('settings-theme-mode'),
+              isExpanded: true,
+              value: controller.mode,
+              itemHeight: null,
+              items: [
+                for (final mode in ConestThemeMode.values)
+                  DropdownMenuItem(
+                    value: mode,
+                    child: Row(
+                      children: [
+                        Icon(_themeModeIcon(mode), color: palette.inkSoft),
+                        const SizedBox(width: 12),
+                        Expanded(child: Text(themeModeLabel(context, mode))),
+                      ],
                     ),
-                ],
-                selected: {controller.mode},
-                onSelectionChanged: (selected) {
-                  final mode = selected.single;
+                  ),
+              ],
+              onChanged: (mode) {
+                if (mode != null && mode != controller.mode) {
                   unawaited(controller.setMode(mode));
-                },
-              ),
+                }
+              },
             ),
             const SizedBox(height: 8),
             Text(
