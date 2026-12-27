@@ -139,6 +139,37 @@ void _registerCourierFolders() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Courier folder system back leaves phone search first', (
+    tester,
+  ) async {
+    await showHome(tester);
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(search, 'no match');
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(search, findsNothing);
+    expect(find.text('Bob'), findsOneWidget);
+    expectActive(tester, 'All chats');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Courier folder phone tools fit with large text', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await showHome(tester, sources: true);
+    tester.view.physicalSize = const Size(320, 740);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Courier folder phone search replaces the title in place', (
     tester,
   ) async {

@@ -5665,7 +5665,7 @@ class _CourierHomeState extends State<_CourierHome> {
         ),
     ];
 
-    return Scaffold(
+    final home = Scaffold(
       key: _scaffold,
       backgroundColor: widget.palette.panel,
       drawer: _drawer(),
@@ -5997,6 +5997,14 @@ class _CourierHomeState extends State<_CourierHome> {
           ),
         ],
       ),
+    );
+    if (!widget.canaryFeatures || widget.wide) return home;
+    return PopScope(
+      canPop: !_searchOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _searchOpen) _closeSearch();
+      },
+      child: home,
     );
   }
 }
