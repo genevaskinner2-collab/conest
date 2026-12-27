@@ -10666,9 +10666,16 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                     key: _messageActionKey(message.id),
                     tooltip: l10nOf(context).uiMessageActions949184,
                     padding: EdgeInsets.zero,
+                    shape: courier
+                        ? RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          )
+                        : null,
                     child: const SizedBox.shrink(),
                     onSelected: (value) async {
-                      if (value == 'details') {
+                      if (value == 'select') {
+                        _toggleMessageSelection(message);
+                      } else if (value == 'details') {
                         await MessageInfoDialog.show(
                           context,
                           message: message,
@@ -10782,20 +10789,33 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                       }
                     },
                     itemBuilder: (context) => [
-                      PopupMenuItem(
-                        value: 'details',
-                        child: Text(l10nOf(context).messageDetails),
+                      _messageMenuItem(
+                        courier,
+                        'reply',
+                        Icons.reply_rounded,
+                        l10nOf(context).menuReply,
                       ),
-                      PopupMenuItem(
-                        value: 'reply',
-                        child: Text(l10nOf(context).menuReply),
+                      if (courier)
+                        _messageMenuItem(
+                          courier,
+                          'select',
+                          Icons.check_circle_outline,
+                          l10nOf(context).menuSelect,
+                        ),
+                      _messageMenuItem(
+                        courier,
+                        'details',
+                        Icons.info_outline_rounded,
+                        l10nOf(context).messageDetails,
                       ),
                       if (!message.hasAttachment &&
                           message.groupFile == null &&
                           message.body.trim().isNotEmpty)
-                        PopupMenuItem(
-                          value: 'react',
-                          child: Text(l10nOf(context).menuReact),
+                        _messageMenuItem(
+                          courier,
+                          'react',
+                          Icons.add_reaction_outlined,
+                          l10nOf(context).menuReact,
                         ),
                       if (message.outbound &&
                           message.groupFile == null &&
@@ -10803,51 +10823,69 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                           group.hasActiveMember(
                             controller.identity?.deviceId ?? '',
                           )) ...[
-                        PopupMenuItem(
-                          value: 'edit',
-                          child: Text(l10nOf(context).menuEdit),
+                        _messageMenuItem(
+                          courier,
+                          'edit',
+                          Icons.edit_outlined,
+                          l10nOf(context).menuEdit,
                         ),
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: Text(l10nOf(context).menuDelete),
+                        _messageMenuItem(
+                          courier,
+                          'delete',
+                          Icons.delete_outline_rounded,
+                          l10nOf(context).menuDelete,
                         ),
                       ],
-                      PopupMenuItem(
-                        value: 'copy',
-                        child: Text(l10nOf(context).menuCopyMessage),
+                      _messageMenuItem(
+                        courier,
+                        'copy',
+                        Icons.content_copy_rounded,
+                        l10nOf(context).menuCopyMessage,
                       ),
                       if (_selectedTextMessageId == message.id &&
                           _selectedText.trim().isNotEmpty)
-                        PopupMenuItem(
-                          value: 'copy_selection',
-                          child: Text(l10nOf(context).menuCopySelection),
+                        _messageMenuItem(
+                          courier,
+                          'copy_selection',
+                          Icons.content_copy_rounded,
+                          l10nOf(context).menuCopySelection,
                         ),
                       if (embedFixedLinkIn(message.body) != null)
-                        PopupMenuItem(
-                          value: 'open_original_link',
-                          child: Text(l10nOf(context).menuOpenOriginalLink),
+                        _messageMenuItem(
+                          courier,
+                          'open_original_link',
+                          Icons.open_in_new_rounded,
+                          l10nOf(context).menuOpenOriginalLink,
                         ),
                       if (attachmentDescriptor != null && !outbound &&
                           !attachmentAvailable)
-                        PopupMenuItem(
-                          value: 'attachment_download',
-                          child: Text(l10nOf(context).menuDownloadAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_download',
+                          Icons.download_outlined,
+                          l10nOf(context).menuDownloadAttachment,
                         ),
                       if (attachmentAvailable)
-                        PopupMenuItem(
-                          value: 'attachment_save',
-                          child: Text(l10nOf(context).menuSaveAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_save',
+                          Icons.download_outlined,
+                          l10nOf(context).menuSaveAttachment,
                         ),
                       if (attachmentDescriptor?.mimeType.startsWith('image/') == true &&
                           controller.attachmentBytesFor(attachmentDescriptor!.id) != null)
-                        PopupMenuItem(
-                          value: 'attachment_copy_image',
-                          child: Text(l10nOf(context).menuCopyImage),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_copy_image',
+                          Icons.image_outlined,
+                          l10nOf(context).menuCopyImage,
                         ),
                       if (attachmentAvailable) ...[
-                        PopupMenuItem(
-                          value: 'attachment_copy_path',
-                          child: Text(l10nOf(context).uiCopyCachePathC23134),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_copy_path',
+                          Icons.content_copy_rounded,
+                          l10nOf(context).uiCopyCachePathC23134,
                         ),
                         PopupMenuItem(
                           value: 'attachment_keep_offline',
@@ -10859,39 +10897,51 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         ),
                         if (!controller.attachmentKeptOffline(attachmentDescriptor.id) &&
                             !attachmentInFlight)
-                          PopupMenuItem(
-                            value: 'attachment_evict',
-                            child: Text(l10nOf(context).menuFreeUpSpace),
+                          _messageMenuItem(
+                            courier,
+                            'attachment_evict',
+                            Icons.cleaning_services_outlined,
+                            l10nOf(context).menuFreeUpSpace,
                           ),
                       ],
                       if (attachmentInFlight)
-                        PopupMenuItem(
-                          value: 'attachment_cancel',
-                          child: Text(l10nOf(context).menuCancelTransfer),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_cancel',
+                          Icons.cancel_outlined,
+                          l10nOf(context).menuCancelTransfer,
                         ),
                       if (attachmentDescriptor != null && outbound &&
                           message.state == DeliveryState.failed)
-                        PopupMenuItem(
-                          value: 'attachment_retry',
-                          child: Text(l10nOf(context).menuRetryTransfer),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_retry',
+                          Icons.refresh_rounded,
+                          l10nOf(context).menuRetryTransfer,
                         ),
                       if (attachmentDescriptor != null)
-                        PopupMenuItem(
-                          value: 'forward_attachment',
-                          child: Text(l10nOf(context).menuForwardAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'forward_attachment',
+                          Icons.forward_rounded,
+                          l10nOf(context).menuForwardAttachment,
                         ),
                       if (message.groupFile != null &&
                           controller.groupFilePathFor(message.id) != null)
-                        PopupMenuItem(
-                          value: 'forward_group_file',
-                          child: Text(l10nOf(context).uiForwardFileC4B5CB),
+                        _messageMenuItem(
+                          courier,
+                          'forward_group_file',
+                          Icons.forward_rounded,
+                          l10nOf(context).uiForwardFileC4B5CB,
                         ),
                       if (!message.hasAttachment &&
                           message.groupFile == null &&
                           message.body.trim().isNotEmpty)
-                        PopupMenuItem(
-                          value: 'forward',
-                          child: Text(l10nOf(context).menuForward),
+                        _messageMenuItem(
+                          courier,
+                          'forward',
+                          Icons.forward_rounded,
+                          l10nOf(context).menuForward,
                         ),
                     ],
                   ),
@@ -11156,7 +11206,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
                   late final unreadCount = timeline.unreadCount;
-                  return StableScrollbar(
+                  final history = StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
@@ -11270,6 +11320,13 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                       },
                     ),
                   );
+                  return widget.telegramLayout
+                      ? _ChatHistory(
+                          scroll: _scrollController,
+                          palette: palette,
+                          child: history,
+                        )
+                      : history;
                 },
               ),
             ),
@@ -11482,6 +11539,12 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
               widget.onCancelReply();
             }
           },
+        if (_selectionMode && _desktopPointer) ...{
+          const SingleActivator(LogicalKeyboardKey.keyC, control: true):
+              () => _copySelectedMessagesText(messages),
+          const SingleActivator(LogicalKeyboardKey.keyC, meta: true):
+              () => _copySelectedMessagesText(messages),
+        },
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
             _searchMessages,
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
@@ -12759,10 +12822,17 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                     key: _messageActionKey(message.id),
                     tooltip: l10nOf(context).uiMessageActions949184,
                     padding: EdgeInsets.zero,
+                    shape: courier
+                        ? RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          )
+                        : null,
                     child: const SizedBox.shrink(),
                     onSelected: (value) async {
                       try {
-                        if (value == 'open_original_link') {
+                        if (value == 'select') {
+                          _toggleMessageSelection(message);
+                        } else if (value == 'open_original_link') {
                           await openOriginalLink(
                             context,
                             controller.openExternalUrl,
@@ -12883,61 +12953,90 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                       }
                     },
                     itemBuilder: (context) => [
-                      PopupMenuItem(
-                        value: 'details',
-                        child: Text(l10nOf(context).messageDetails),
+                      _messageMenuItem(
+                        courier,
+                        'reply',
+                        Icons.reply_rounded,
+                        l10nOf(context).menuReply,
                       ),
-                      PopupMenuItem(
-                        value: 'reply',
-                        child: Text(l10nOf(context).menuReply),
+                      if (courier)
+                        _messageMenuItem(
+                          courier,
+                          'select',
+                          Icons.check_circle_outline,
+                          l10nOf(context).menuSelect,
+                        ),
+                      _messageMenuItem(
+                        courier,
+                        'details',
+                        Icons.info_outline_rounded,
+                        l10nOf(context).messageDetails,
                       ),
                       if (message.state != DeliveryState.canceled)
-                        PopupMenuItem(
-                          value: 'react',
-                          child: Text(l10nOf(context).menuReact),
+                        _messageMenuItem(
+                          courier,
+                          'react',
+                          Icons.add_reaction_outlined,
+                          l10nOf(context).menuReact,
                         ),
                       if (!message.hasAttachment &&
                           message.body.trim().isNotEmpty)
-                        PopupMenuItem(
-                          value: 'forward',
-                          child: Text(l10nOf(context).menuForward),
+                        _messageMenuItem(
+                          courier,
+                          'forward',
+                          Icons.forward_rounded,
+                          l10nOf(context).menuForward,
                         ),
-                      PopupMenuItem(
-                        value: 'copy',
-                        child: Text(l10nOf(context).menuCopyMessage),
+                      _messageMenuItem(
+                        courier,
+                        'copy',
+                        Icons.content_copy_rounded,
+                        l10nOf(context).menuCopyMessage,
                       ),
                       if (_selectedTextMessageId == message.id &&
                           _selectedText.trim().isNotEmpty)
-                        PopupMenuItem(
-                          value: 'copy_selection',
-                          child: Text(l10nOf(context).menuCopySelection),
+                        _messageMenuItem(
+                          courier,
+                          'copy_selection',
+                          Icons.content_copy_rounded,
+                          l10nOf(context).menuCopySelection,
                         ),
                       if (embedFixedLinkIn(message.body) != null)
-                        PopupMenuItem(
-                          value: 'open_original_link',
-                          child: Text(l10nOf(context).menuOpenOriginalLink),
+                        _messageMenuItem(
+                          courier,
+                          'open_original_link',
+                          Icons.open_in_new_rounded,
+                          l10nOf(context).menuOpenOriginalLink,
                         ),
                       if (attachmentDescriptor != null && !outbound &&
                           !attachmentAvailable)
-                        PopupMenuItem(
-                          value: 'attachment_download',
-                          child: Text(l10nOf(context).menuDownloadAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_download',
+                          Icons.download_outlined,
+                          l10nOf(context).menuDownloadAttachment,
                         ),
                       if (attachmentAvailable)
-                        PopupMenuItem(
-                          value: 'attachment_save',
-                          child: Text(l10nOf(context).menuSaveAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_save',
+                          Icons.download_outlined,
+                          l10nOf(context).menuSaveAttachment,
                         ),
                       if (attachmentDescriptor?.mimeType.startsWith('image/') == true &&
                           controller.attachmentBytesFor(attachmentDescriptor!.id) != null)
-                        PopupMenuItem(
-                          value: 'attachment_copy_image',
-                          child: Text(l10nOf(context).menuCopyImage),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_copy_image',
+                          Icons.image_outlined,
+                          l10nOf(context).menuCopyImage,
                         ),
                       if (attachmentAvailable) ...[
-                        PopupMenuItem(
-                          value: 'attachment_copy_path',
-                          child: Text(l10nOf(context).uiCopyCachePathC23134),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_copy_path',
+                          Icons.content_copy_rounded,
+                          l10nOf(context).uiCopyCachePathC23134,
                         ),
                         PopupMenuItem(
                           value: 'attachment_keep_offline',
@@ -12949,48 +13048,64 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         ),
                         if (!controller.attachmentKeptOffline(attachmentDescriptor.id) &&
                             !attachmentInFlight)
-                          PopupMenuItem(
-                            value: 'attachment_evict',
-                            child: Text(l10nOf(context).menuFreeUpSpace),
+                          _messageMenuItem(
+                            courier,
+                            'attachment_evict',
+                            Icons.cleaning_services_outlined,
+                            l10nOf(context).menuFreeUpSpace,
                           ),
                       ],
                       if (attachmentInFlight)
-                        PopupMenuItem(
-                          value: 'attachment_cancel',
-                          child: Text(l10nOf(context).menuCancelTransfer),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_cancel',
+                          Icons.cancel_outlined,
+                          l10nOf(context).menuCancelTransfer,
                         ),
                       if (attachmentDescriptor != null && outbound &&
                           message.state == DeliveryState.failed)
-                        PopupMenuItem(
-                          value: 'attachment_retry',
-                          child: Text(l10nOf(context).menuRetryTransfer),
+                        _messageMenuItem(
+                          courier,
+                          'attachment_retry',
+                          Icons.refresh_rounded,
+                          l10nOf(context).menuRetryTransfer,
                         ),
                       if (attachmentDescriptor != null)
-                        PopupMenuItem(
-                          value: 'forward_attachment',
-                          child: Text(l10nOf(context).menuForwardAttachment),
+                        _messageMenuItem(
+                          courier,
+                          'forward_attachment',
+                          Icons.forward_rounded,
+                          l10nOf(context).menuForwardAttachment,
                         ),
                       if (outbound && message.state == DeliveryState.pending)
-                        PopupMenuItem(
-                          value: 'cancel',
-                          child: Text(l10nOf(context).menuCancelSending),
+                        _messageMenuItem(
+                          courier,
+                          'cancel',
+                          Icons.cancel_schedule_send_outlined,
+                          l10nOf(context).menuCancelSending,
                         ),
                       if (controller.canSendViaPlainMatrix(
                         contact.deviceId,
                         message,
                       ))
-                        PopupMenuItem(
-                          value: 'plain_matrix',
-                          child: Text(l10nOf(context).uiSendViaMatrix3868FE),
+                        _messageMenuItem(
+                          courier,
+                          'plain_matrix',
+                          Icons.alternate_email,
+                          l10nOf(context).uiSendViaMatrix3868FE,
                         ),
                       if (outbound)
-                        PopupMenuItem(
-                          value: 'edit',
-                          child: Text(l10nOf(context).menuEditMessage),
+                        _messageMenuItem(
+                          courier,
+                          'edit',
+                          Icons.edit_outlined,
+                          l10nOf(context).menuEditMessage,
                         ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        child: Text(l10nOf(context).menuDeleteMessage),
+                      _messageMenuItem(
+                        courier,
+                        'delete',
+                        Icons.delete_outline_rounded,
+                        l10nOf(context).menuDeleteMessage,
                       ),
                     ],
                   ),
@@ -13281,7 +13396,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
                   late final unreadCount = timeline.unreadCount;
-                  return StableScrollbar(
+                  final history = StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
@@ -13370,6 +13485,13 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                       },
                     ),
                   );
+                  return widget.telegramLayout
+                      ? _ChatHistory(
+                          scroll: _scrollController,
+                          palette: palette,
+                          child: history,
+                        )
+                      : history;
                 },
               ),
             ),
@@ -13647,6 +13769,12 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               widget.onCancelReply();
             }
           },
+        if (_selectionMode && _desktopPointer) ...{
+          const SingleActivator(LogicalKeyboardKey.keyC, control: true):
+              () => _copySelectedMessagesText(messages),
+          const SingleActivator(LogicalKeyboardKey.keyC, meta: true):
+              () => _copySelectedMessagesText(messages),
+        },
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
             _searchMessages,
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
@@ -24473,6 +24601,114 @@ class _ReachabilityChip extends StatelessWidget {
       ),
     );
   }
+}
+
+PopupMenuItem<String> _messageMenuItem(
+  bool courier,
+  String action,
+  IconData icon,
+  String label,
+) {
+  final text = Text(label);
+  return PopupMenuItem(
+    value: action,
+    height: courier && _desktopPointer ? 40 : kMinInteractiveDimension,
+    child: courier
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 20),
+              const SizedBox(width: 14),
+              Flexible(child: text),
+            ],
+          )
+        : text,
+  );
+}
+
+/// Listen only for threshold crossings. Scrolling does not rebuild the chat.
+class _ChatHistory extends StatefulWidget {
+  const _ChatHistory({
+    required this.scroll,
+    required this.palette,
+    required this.child,
+  });
+
+  final ScrollController scroll;
+  final ConestPalette palette;
+  final Widget child;
+
+  @override
+  State<_ChatHistory> createState() => _ChatHistoryState();
+}
+
+class _ChatHistoryState extends State<_ChatHistory> {
+  bool _showLatest = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.scroll.addListener(_onScroll);
+  }
+
+  @override
+  void didUpdateWidget(_ChatHistory oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.scroll != oldWidget.scroll) {
+      oldWidget.scroll.removeListener(_onScroll);
+      widget.scroll.addListener(_onScroll);
+      _showLatest = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.scroll.removeListener(_onScroll);
+    super.dispose();
+  }
+
+  void _onScroll() {
+    final show = widget.scroll.offset > 128;
+    if (show != _showLatest) setState(() => _showLatest = show);
+  }
+
+  void _latest() {
+    final scroll = widget.scroll;
+    if (!scroll.hasClients) return;
+    if (MediaQuery.disableAnimationsOf(context) ||
+        scroll.offset > scroll.position.viewportDimension * 2) {
+      scroll.jumpTo(0);
+    } else {
+      unawaited(scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      ));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      widget.child,
+      if (_showLatest)
+        PositionedDirectional(
+          end: 14,
+          bottom: 12,
+          child: Material(
+            color: widget.palette.panel,
+            shape: CircleBorder(side: BorderSide(color: widget.palette.stroke)),
+            elevation: 2,
+            child: IconButton(
+              tooltip: l10nOf(context).telegramLatestMessages,
+              icon: const Icon(Icons.keyboard_arrow_down_rounded),
+              onPressed: _latest,
+            ),
+          ),
+        ),
+    ],
+  );
 }
 
 extension _ConversationColors on ConestPalette {
