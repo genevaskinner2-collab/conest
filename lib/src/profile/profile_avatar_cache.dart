@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, ValueNotifier, VoidCallback;
 
 /// Opaque identifiers from the authenticated provider, never download URLs.
 typedef ProfileAvatarKey = ({String profileId, String revision});
@@ -16,6 +17,23 @@ typedef _PendingPreview = ({
   Completer<Uint8List?> request,
   Future<Uint8List?> delivery,
 });
+
+// Expose only observation. Returning the notifier itself would let a host
+// reset the session after revocation or dispose it before listeners run.
+final class _SessionStatus implements ValueListenable<bool> {
+  _SessionStatus(this._closed);
+
+  final ValueListenable<bool> _closed;
+
+  @override
+  bool get value => _closed.value;
+
+  @override
+  void addListener(VoidCallback listener) => _closed.addListener(listener);
+
+  @override
+  void removeListener(VoidCallback listener) => _closed.removeListener(listener);
+}
 
 /// Create one cache per import session. Close on cancellation, sign-out or
 /// revocation. Nothing is persisted or applied to the user's profile.
@@ -35,7 +53,7 @@ final class ProfileAvatarCache {
 
   /// Hide even an already decoded preview when this session ends. Hosts
   /// must listen while displaying it and release their own image references.
-  ValueListenable<bool> get closed => _closed;
+  late final ValueListenable<bool> closed = _SessionStatus(_closed);
 
   // A cache hit or completed read may still be awaiting delivery when
   // the user signs out. Check the session as the future resolves.

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conest/src/profile/profile_avatar_cache.dart';
+import 'package:flutter/foundation.dart' as foundation;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -31,6 +32,25 @@ void main() {
     source = _Source();
     cache = ProfileAvatarCache(source);
     addTearDown(cache.close);
+  });
+
+  test('observers cannot dispose or reopen a revoked session', () async {
+    final status = cache.closed;
+    final changes = <bool>[];
+    void observe() => changes.add(status.value);
+
+    status.addListener(observe);
+    expect(cache.closed, same(status));
+    cache.close();
+    if (status is foundation.ValueNotifier<bool>) status.value = false;
+    cache.close();
+    status.removeListener(observe);
+
+    expect(status, isNot(isA<foundation.ChangeNotifier>()));
+    expect(changes, [true]);
+    expect(status.value, isTrue);
+    expect(await cache.preview(_key(1)), isNull);
+    expect(source.reads, isEmpty);
   });
 
   testWidgets('close hides a visible avatar next frame', (tester) async {
