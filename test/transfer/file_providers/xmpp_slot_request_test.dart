@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:conest/src/transfer/file_providers/provider.dart';
 import 'package:conest/src/transfer/file_providers/xmpp_slot_request.dart';
 import 'package:conest/src/xmpp/xmpp_xml.dart';
 import 'package:crypto/crypto.dart';
@@ -23,7 +24,17 @@ void main() {
   late int requests;
   late int puts;
   late int now;
-  final digest = sha256.convert(piece).toString();
+  ProviderDescriptor descriptor(Uint8List bytes, {String recipient = 'peer'}) =>
+      ProviderDescriptor(
+        providerId: 'xmpp',
+        transferId: 'transfer',
+        objectId: 'piece',
+        recipientId: recipient,
+        length: bytes.length,
+        digest: sha256.convert(bytes).toString(),
+        expiresAtMs: 90000,
+      );
+  final expected = descriptor(piece);
 
   Future<XmppElement> request(XmppElement iq) async {
     requests++;
@@ -59,17 +70,17 @@ void main() {
 
   XmppSlotRequest start({
     bool Function()? check,
+    ProviderDescriptor? offer,
     Future<XmppElement> Function(XmppElement)? negotiate,
     int limit = 3,
     bool Function(String)? originCheck,
   }) => XmppSlotRequest(
     service: _service,
     advertisedLimit: limit,
-    digest: digest,
-    expiresAtMs: 90000,
+    descriptor: offer ?? expected,
     nowMs: () => now,
     request: negotiate ?? request,
-    allowed: check ?? () => allowed,
+    allowed: (d) => d.binding == expected.binding && (check?.call() ?? allowed),
     allowsOrigin: originCheck ?? (origin) => origin == _origin,
   );
 
@@ -128,11 +139,10 @@ void main() {
     final large = XmppSlotRequest(
       service: _service,
       advertisedLimit: input.length,
-      digest: sha256.convert(input).toString(),
-      expiresAtMs: 90000,
+      descriptor: descriptor(input),
       nowMs: () => now,
       request: request,
-      allowed: () => true,
+      allowed: (_) => true,
       allowsOrigin: (_) => true,
     );
     final pending = large.upload(input, put);
@@ -289,12 +299,21 @@ void main() {
     expect(puts, 1);
   });
 
-  test('expired offer or absent limit refuses IQ', () async {
-    expect(await start(limit: 0).upload(piece, put), isNull);
-    now = 90000;
-    expect(await attempt.upload(piece, put), isNull);
-    expect(requests, 0);
-  });
+  test(
+    'wrong recipient, expired descriptor or absent limit refuses IQ',
+    () async {
+      expect(
+        await start(
+          offer: descriptor(piece, recipient: 'other'),
+        ).upload(piece, put),
+        isNull,
+      );
+      expect(await start(limit: 0).upload(piece, put), isNull);
+      now = 90000;
+      expect(await attempt.upload(piece, put), isNull);
+      expect(requests, 0);
+    },
+  );
 
   test('queued PUT cannot reuse a denied login check', () async {
     final original = Object();
@@ -336,6 +355,49 @@ void main() {
     });
     expect(result, isNull);
     expect(stale(), isFalse);
+    expect(attempt.uncertain, isTrue);
+  });
+
+  test('membership replacement retires a queued group PUT', () async {
+    ProviderDescriptor groupOffer(String membership) => ProviderDescriptor(
+      providerId: 'xmpp',
+      transferId: 'transfer',
+      objectId: 'piece',
+      recipientId: 'peer',
+      length: piece.length,
+      digest: expected.digest,
+      expiresAtMs: 90000,
+      groupId: 'group',
+      membershipId: membership,
+    );
+
+    final original = groupOffer('first');
+    var current = original;
+    attempt = XmppSlotRequest(
+      service: _service,
+      advertisedLimit: piece.length,
+      descriptor: original,
+      nowMs: () => now,
+      request: request,
+      allowed: (offer) => offer.binding == current.binding,
+      allowsOrigin: (origin) => origin == _origin,
+    );
+    final result = await attempt.upload(piece, (
+      url,
+      headers,
+      bytes,
+      cancelled,
+      authorize,
+    ) async {
+      await Future<void>.value();
+      current = groupOffer('replacement');
+      if (authorize()) puts++;
+      current = original;
+      if (authorize()) puts++;
+    });
+    expect(requests, 1);
+    expect(puts, 0);
+    expect(result, isNull);
     expect(attempt.uncertain, isTrue);
   });
 

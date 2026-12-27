@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
 import '../../xmpp/xmpp_xml.dart';
+import 'provider.dart';
 
 /// Mock-only. No redirects, retries or credential forwarding. After any wait,
 /// call authorize exactly once immediately before sending, without yielding.
@@ -26,8 +27,7 @@ final class XmppSlotRequest {
   XmppSlotRequest({
     required this.service,
     required this.advertisedLimit,
-    required this.digest,
-    required this.expiresAtMs,
+    required this.descriptor,
     required this.nowMs,
     required this.request,
     required this.allowed,
@@ -36,15 +36,13 @@ final class XmppSlotRequest {
 
   final String service;
   final int advertisedLimit;
-  final String digest;
-  final int expiresAtMs;
+  final ProviderDescriptor descriptor;
   final int Function() nowMs;
   final Future<XmppElement> Function(XmppElement) request;
 
   /// Match the exact sealed descriptor, account incarnation, recipient,
   /// retention, membership and current discovered service and limit.
-  /// Bind this check to the original login, even for the same account ID.
-  final bool Function() allowed;
+  final bool Function(ProviderDescriptor) allowed;
   final bool Function(String origin) allowsOrigin;
   bool _started = false;
   final _stop = Completer<void>();
@@ -61,7 +59,10 @@ final class XmppSlotRequest {
   }
 
   bool get _active =>
-      !_cancelled && allowed() && nowMs() < expiresAtMs && !_cancelled;
+      !_cancelled &&
+      allowed(descriptor) &&
+      nowMs() < descriptor.expiresAtMs &&
+      !_cancelled;
 
   static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
 
@@ -74,13 +75,11 @@ final class XmppSlotRequest {
     if (_started) return null;
     _started = true;
     final length = sealed.length;
-    final remaining = expiresAtMs - nowMs();
-    if (service.trim().isEmpty ||
+    final remaining = descriptor.expiresAtMs - nowMs();
+    if (service.isEmpty ||
         service.length > 1024 ||
         service.contains(RegExp(r'[\x00-\x20\x7f]')) ||
-        digest.length != 64 ||
-        length < 1 ||
-        length > 4 * 1024 * 1024 ||
+        length != descriptor.length ||
         length > advertisedLimit ||
         remaining <= 0 ||
         _cancelled) {
@@ -98,7 +97,7 @@ final class XmppSlotRequest {
       final actual = length <= 64 * 1024
           ? _hash(bytes)
           : await _backgroundHash(bytes);
-      if (actual != digest || !_active) return null;
+      if (actual != descriptor.digest || !_active) return null;
       final iq = XmppElement(
         'iq',
         attributes: {'type': 'get', 'to': service},
