@@ -8661,17 +8661,17 @@ Future<void> _forwardPlainText(
   }
   try {
     await _sendTextTo(controller, destination, text);
-    if (context.mounted) {
+    if (context.mounted && identical(profile, controller.nostrSettingsOwner)) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(l10nOf(context).uiForwardedMessageQueuedC82DA4)),
       );
     }
-  } catch (error) {
-    if (context.mounted) {
+  } catch (_) {
+    if (context.mounted && identical(profile, controller.nostrSettingsOwner)) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            l10nOf(context).uiCouldNotForwardValue80193D((error).toString()),
+            l10nOf(context).forwardRetryRemaining,
           ),
         ),
       );
@@ -8937,75 +8937,144 @@ class _ForwardPickerDialogState extends State<_ForwardPickerDialog> {
         ? widget.controller.savedMessagesContact
         : null;
     final empty = saved == null && contacts.isEmpty && groups.isEmpty;
-    return AlertDialog(
-      title: Text(widget.title),
+    final l = l10nOf(context);
+    final palette = widget.palette;
+    final phone = MediaQuery.sizeOf(context).width < 700;
+    final title = Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis);
+    Widget row(Object destination, String name, Widget avatar, {Key? key}) =>
+        ListTile(
+          key: key,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          leading: avatar,
+          title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          onTap: () => Navigator.pop(context, destination),
+        );
+    final results = ListView.builder(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: EdgeInsets.zero,
+      itemCount: empty
+          ? 1
+          : (saved == null ? 0 : 1) + contacts.length + groups.length,
+      itemBuilder: (context, index) {
+        if (empty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Text(l.uiNoAvailableChats1FAA40, textAlign: TextAlign.center),
+          );
+        }
+        if (saved != null) {
+          if (index == 0) {
+            return row(
+              saved,
+              l.uiSavedMessagesC0FA7E,
+              CircleAvatar(
+                radius: 20,
+                backgroundColor: palette.primary,
+                foregroundColor: palette.onPrimary,
+                child: const Icon(Icons.bookmark_outline),
+              ),
+              key: const ValueKey('forward-to-saved'),
+            );
+          }
+          index--;
+        }
+        if (index < contacts.length) {
+          final contact = contacts[index];
+          return row(
+            contact,
+            contact.alias,
+            SealAvatar(
+              seed: contact.deviceId,
+              label: contact.alias,
+              palette: palette,
+              size: 40,
+            ),
+          );
+        }
+        final group = groups[index - contacts.length];
+        return row(
+          group,
+          group.title,
+          CircleAvatar(
+            radius: 20,
+            backgroundColor: palette.selection,
+            foregroundColor: palette.primaryInk,
+            child: const Icon(Icons.group_outlined),
+          ),
+        );
+      },
+    );
+    final search = TextField(
+      key: const ValueKey('forward-search'),
+      controller: _search,
+      autofocus: !phone,
+      textInputAction: TextInputAction.search,
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(
+        hintText: l.searchChats,
+        filled: true,
+        fillColor: palette.panelStrong,
+        contentPadding: const EdgeInsets.symmetric(vertical: 10),
+        prefixIcon: const Icon(Icons.search, size: 22),
+        suffixIcon: _search.text.isEmpty
+            ? null
+            : IconButton(
+                key: const ValueKey('forward-clear'),
+                tooltip: l.uiClearSearch67300D,
+                icon: const Icon(Icons.close, size: 20),
+                onPressed: () => setState(_search.clear),
+              ),
+        border: const OutlineInputBorder(
+          borderRadius: BorderRadius.all(Radius.circular(24)),
+          borderSide: BorderSide.none,
+        ),
+        enabledBorder: InputBorder.none,
+        focusedBorder: InputBorder.none,
+      ),
+    );
+    return AdaptiveChatDialog(
+      fullscreenOnMobile: true,
+      fullscreenAppBar: AppBar(leading: const BackButton(), title: title),
+      title: title,
       content: SizedBox(
         width: 420,
-        height: 400,
-        child: Column(
-          children: [
-            Text(widget.preview, maxLines: 3, overflow: TextOverflow.ellipsis),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _search,
-              autofocus: true,
-              onChanged: (_) => setState(() {}),
-              decoration: InputDecoration(
-                hintText: l10nOf(context).searchChats,
-                prefixIcon: Icon(Icons.search),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: ListView.builder(
-                itemCount: (saved == null ? 0 : 1) + (empty ? 1 : 0) + contacts.length + groups.length,
-                itemBuilder: (context, index) {
-                  if (saved != null) {
-                    if (index == 0) {
-                      return ListTile(
-                        key: const ValueKey('forward-to-saved'),
-                        leading: const Icon(Icons.bookmark_outline),
-                        title: Text(l10nOf(context).uiSavedMessagesC0FA7E),
-                        onTap: () => Navigator.pop(context, saved),
-                      );
-                    }
-                    index--;
-                  }
-                  if (empty) {
-                    return ListTile(
-                      title: Text(l10nOf(context).uiNoAvailableChats1FAA40),
-                    );
-                  }
-                  if (index < contacts.length) {
-                    final contact = contacts[index];
-                    return ListTile(
-                      leading: SealAvatar(
-                        seed: contact.deviceId,
-                        label: contact.alias,
-                        palette: widget.palette,
-                        size: 36,
-                      ),
-                      title: Text(contact.alias),
-                      onTap: () => Navigator.pop(context, contact),
-                    );
-                  }
-                  final group = groups[index - contacts.length];
-                  return ListTile(
-                      leading: const Icon(Icons.group_outlined),
-                      title: Text(group.title),
-                      onTap: () => Navigator.pop(context, group),
-                    );
-                },
-              ),
-            ),
-          ],
+        height: 440,
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (constraints.maxHeight > 230 && widget.preview.isNotEmpty)
+                Container(
+                  margin: const EdgeInsets.only(top: 4, bottom: 14),
+                  padding: const EdgeInsetsDirectional.only(start: 10),
+                  decoration: BoxDecoration(
+                    border: BorderDirectional(
+                      start: BorderSide(color: palette.primaryInk, width: 3),
+                    ),
+                  ),
+                  child: Text(
+                    widget.preview,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: palette.inkSoft,
+                      letterSpacing: 0,
+                    ),
+                  ),
+                ),
+              ClipRRect(borderRadius: BorderRadius.circular(24), child: search),
+              const SizedBox(height: 8),
+              Expanded(child: results),
+            ],
+          ),
         ),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: Text(l10nOf(context).actionCancel),
-        ),
+        if (!phone)
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(l.actionCancel),
+          ),
       ],
     );
   }
@@ -9134,16 +9203,10 @@ Future<void> _forwardFile(
         ),
       );
     }
-  } catch (error) {
-    if (context.mounted) {
+  } catch (_) {
+    if (context.mounted && current()) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            l10nOf(
-              context,
-            ).uiCouldNotForwardAttachmentValue5165FD((error).toString()),
-          ),
-        ),
+        SnackBar(content: Text(l10nOf(context).forwardRetryRemaining)),
       );
     }
   }
@@ -22211,42 +22274,73 @@ class _BulkSelectionProgressState extends State<_BulkSelectionProgress> {
     listenable: _monitor,
     builder: (context, _) {
       final counts = _monitor.counts;
-      return Row(children: [
-        Expanded(child: Padding(
-          padding: const EdgeInsetsDirectional.only(start: 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ListenableBuilder(
-                listenable: widget.exports,
-                builder: (context, _) {
-                  final exports = widget.exports;
-                  if (exports.total == 0 ||
-                      !identical(_profile, widget.controller.nostrSettingsOwner)) {
-                    return const SizedBox.shrink();
-                  }
-                  return Text(
-                    l10nOf(context).bulkExportProgress(
-                      exports.saved, exports.total, exports.failed,
+      final theme = Theme.of(context);
+      final total = _monitor.keys.length;
+      final l = l10nOf(context);
+      return Material(
+        color: theme.colorScheme.surface,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            LinearProgressIndicator(
+              key: const ValueKey('selection-local-availability'),
+              minHeight: 2,
+              value: counts == null ? null : counts.ready / math.max(1, total),
+              backgroundColor: theme.dividerColor,
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.only(start: 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ListenableBuilder(
+                          listenable: widget.exports,
+                          builder: (context, _) {
+                            final exports = widget.exports;
+                            if (exports.total == 0 ||
+                                !identical(_profile, widget.controller.nostrSettingsOwner)) {
+                              return const SizedBox.shrink();
+                            }
+                            return Text(
+                              l.bulkExportProgress(
+                                exports.saved, exports.total, exports.failed,
+                              ),
+                              key: const ValueKey('selection-export-progress'),
+                              style: theme.textTheme.labelLarge,
+                            );
+                          },
+                        ),
+                        if (counts != null)
+                          Text(
+                            [
+                              l.bulkMonitorSummary(
+                                counts.ready, counts.waiting, counts.unavailable,
+                              ),
+                              if (counts.paused > 0) l.bulkMonitorPaused(counts.paused),
+                            ].join(' '),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              letterSpacing: 0,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
                     ),
-                    key: const ValueKey('selection-export-progress'),
-                    style: Theme.of(context).textTheme.labelLarge,
-                  );
-                },
-              ),
-              if (counts == null)
-                const LinearProgressIndicator()
-              else
-                Text([
-                  l10nOf(context).bulkMonitorSummary(counts.ready, counts.waiting, counts.unavailable),
-                  if (counts.paused > 0) l10nOf(context).bulkMonitorPaused(counts.paused),
-                ].join(' ')),
-            ],
-          ),
-        )),
-        IconButton(onPressed: widget.onStop, tooltip: l10nOf(context).bulkMonitorStop,
-          icon: const Icon(Icons.close)),
-      ]);
+                  ),
+                ),
+                IconButton(
+                  onPressed: widget.onStop,
+                  tooltip: l.bulkMonitorStop,
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
     },
   );
 }
@@ -25614,9 +25708,15 @@ class _QuotedReference extends StatelessWidget {
         children: [
           Text(
             senderLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              color: baseColor.withValues(alpha: outbound ? 0.9 : 0.7),
-              fontWeight: FontWeight.w700,
+              color: courier
+                  ? palette.primaryInk
+                  : baseColor.withValues(alpha: outbound ? 0.9 : 0.7),
+              fontSize: courier ? 13 : null,
+              letterSpacing: courier ? 0 : null,
+              fontWeight: FontWeight.w600,
             ),
           ),
           const SizedBox(height: 2),
@@ -25670,13 +25770,13 @@ class _ComposerReplyPreview extends StatelessWidget {
                   children: [
                     SizedBox(
                       width: 48,
-                      child: Icon(Icons.reply_rounded, color: palette.primary),
+                      child: Icon(Icons.reply_rounded, color: palette.primaryInk),
                     ),
                     Expanded(
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           border: BorderDirectional(
-                            start: BorderSide(color: palette.primary, width: 3),
+                            start: BorderSide(color: palette.primaryInk, width: 3),
                           ),
                         ),
                         child: Padding(
@@ -25689,7 +25789,7 @@ class _ComposerReplyPreview extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: text.labelLarge?.copyWith(
-                                  color: palette.primary,
+                                  color: palette.primaryInk,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),

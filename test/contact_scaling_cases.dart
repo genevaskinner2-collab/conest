@@ -1521,7 +1521,16 @@ void _registerContactScaling() {
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('selection-forward')));
       await tester.pumpAndSettle();
-      expect(find.byType(AlertDialog), findsOneWidget);
+      final search = find.byKey(const ValueKey('forward-search'));
+      expect(search.hitTestable(), findsOneWidget);
+      await tester.enterText(search, 'Bob');
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(ListTile, 'Bob').hitTestable(), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(search, findsNothing);
+      expect(composer.controller!.text, 'Draft');
+      expect(find.byKey(const ValueKey('selection-forward')), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() async { alice.dispose(); bob.dispose(); theme.dispose(); updates.dispose(); });
     });
@@ -1681,6 +1690,38 @@ void _registerContactScaling() {
     });
   }
 
+  testWidgets('forward picker uses phone space and clears search above a keyboard', (tester) async {
+    tester.view.physicalSize = const Size(320, 570);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller = _ForwardPickerController([]);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => app.pickForwardDestinationForTesting(
+            context, controller, app.ConestPalette(),
+          ),
+          child: const Text('Open picker'),
+        ),
+      )),
+    ));
+    await tester.tap(find.text('Open picker'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(find.text('Preview'), findsOneWidget);
+    final field = find.byKey(const ValueKey('forward-search'));
+    await tester.enterText(field, 'Missing');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Preview'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('forward-clear')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(field, findsNothing);
+  });
   testWidgets('forward picker preserves Saved contact and group order', (tester) async {
     final now = DateTime.utc(2026, 1, 1);
     ContactRecord contact(String id, String alias) => ContactRecord(
