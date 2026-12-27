@@ -1,16 +1,12 @@
-import 'dart:async';
-import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
+import 'owned_piece.dart';
+import 'provider.dart';
 
-/// Minted locally for one app-owned directory. A native implementation must
-/// open only regular children relative to its pinned handle, refuse links,
-/// reject trailing bytes and stop I/O on cancellation. No path fallback.
-abstract interface class OwnedPieceDirectory {
-  /// Match all three fields against the current authenticated descriptor.
-  bool allows(String binding, int length, String digest);
-
+/// Requires a native pinned handle to the owned directory. No path fallback.
+abstract interface class OwnedPieceDirectory implements PieceGrant {
+  /// Open regular children only. Refuse links, reject trailing data, verify
+  /// the pinned grant at open and stop I/O on cancellation.
   Future<Uint8List?> readExact(
     String binding,
     int length,
@@ -18,61 +14,35 @@ abstract interface class OwnedPieceDirectory {
   );
 }
 
-/// Dormant, single-use read. The transfer owner authenticates the binding,
-/// length and digest together and cancels on expiry or loss of authority.
-/// Restart requires fresh authorization. No path or grant is persisted.
+/// Dormant read. Restart requires fresh authorization.
 final class LocalPieceRead {
-  LocalPieceRead(this._directory);
-
+  LocalPieceRead(this._directory) : _attempt = PieceAttempt(_directory);
   final OwnedPieceDirectory _directory;
-  final _stop = Completer<void>();
-  bool _started = false;
+  final PieceAttempt _attempt;
 
-  void cancel() {
-    if (!_stop.isCompleted) _stop.complete();
-  }
+  void cancel() => _attempt.cancel();
 
-  static bool _validHex(String value) =>
-      value.length == 64 && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
-
-  Future<Uint8List?> fetch({
-    required String binding,
-    required int length,
-    required String digest,
-  }) async {
-    if (_started || _stop.isCompleted) return null;
-    _started = true;
-    if (!_validHex(binding) ||
-        !_validHex(digest) ||
-        length < 1 ||
-        length > 4 * 1024 * 1024) {
-      return null;
-    }
-
-    // A grant lookup can itself cancel the read on account change.
-    bool authorized() =>
-        !_stop.isCompleted &&
-        _directory.allows(binding, length, digest) &&
-        !_stop.isCompleted;
-
+  Future<Uint8List?> fetch(ProviderDescriptor descriptor) async {
+    if (!_attempt.start(descriptor)) return null;
     try {
-      if (!authorized()) return null;
-      final data = await Future.any<Uint8List?>([
-        _directory.readExact(binding, length, _stop.future),
-        _stop.future.then((_) => null),
-      ]);
-      if (_stop.isCompleted || data == null || data.length != length) {
-        return null;
-      }
+      if (!_attempt.current(descriptor)) return null;
+      final data = await _attempt.wait(
+        _directory.readExact(
+          descriptor.binding,
+          descriptor.length,
+          _attempt.cancelled,
+        ),
+      );
+      if (data == null || data.length != descriptor.length) return null;
       final bytes = Uint8List.fromList(data);
-      final verified = await _matches(bytes, digest);
-      return verified && authorized() ? bytes : null;
+      return await PieceAttempt.digest(bytes) == descriptor.digest &&
+              _attempt.current(descriptor)
+          ? bytes
+          : null;
     } on Exception {
-      // Storage errors may include private paths.
       return null;
+    } finally {
+      cancel();
     }
   }
-
-  static Future<bool> _matches(Uint8List bytes, String digest) =>
-      Isolate.run(() => sha256.convert(bytes).toString() == digest);
 }
