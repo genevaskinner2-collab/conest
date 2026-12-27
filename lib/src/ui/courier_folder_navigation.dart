@@ -1,6 +1,50 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../app_locales.dart';
+import '../conest_theme.dart';
+
+/// The desktop sidebar and contact picker use the same inset search field.
+/// On a phone the chat search replaces the title directly in the app bar.
+InputDecoration courierSearchDecoration(
+  BuildContext context,
+  ConestPalette palette, {
+  required String hint,
+  required VoidCallback? clear,
+  bool inAppBar = false,
+}) {
+  final outline = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(20),
+    borderSide: BorderSide.none,
+  );
+  return InputDecoration(
+    hintText: hint,
+    hintMaxLines: 1,
+    hintStyle: TextStyle(color: palette.inkSoft, fontSize: inAppBar ? 17 : 14),
+    filled: !inAppBar,
+    fillColor: palette.panel2,
+    prefixIcon: inAppBar
+        ? null
+        : Icon(Icons.search, color: palette.inkSoft, size: 19),
+    prefixIconConstraints: const BoxConstraints(minWidth: 34),
+    suffixIcon: clear == null
+        ? null
+        : IconButton(
+            tooltip: l10nOf(context).uiClearSearch67300D,
+            icon: const Icon(Icons.close, size: 20),
+            onPressed: clear,
+          ),
+    suffixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+    isDense: true,
+    contentPadding: EdgeInsetsDirectional.fromSTEB(0, 9, inAppBar ? 0 : 10, 9),
+    border: outline,
+    enabledBorder: outline,
+    focusedBorder: inAppBar
+        ? outline
+        : outline.copyWith(borderSide: BorderSide(color: palette.primaryInk)),
+  );
+}
+
 /// Handle folder cycling inside the wide chat shell, including before the
 /// first click. Regular Tab and Shift+Tab keep their normal focus traversal.
 class CourierFolderShortcuts extends StatelessWidget {

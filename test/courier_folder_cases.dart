@@ -113,6 +113,39 @@ void _registerCourierFolders() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Courier folder phone search replaces the title in place', (
+    tester,
+  ) async {
+    await showHome(tester);
+    final top = tester.getTopLeft(list).dy;
+    expect(find.byType(FloatingActionButton), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('courier-open-search')));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(list).dy, top);
+    expect(find.byIcon(Icons.menu), findsNothing);
+    expect(find.text('Conest'), findsNothing);
+    await tester.tap(find.byIcon(Icons.arrow_back).first);
+    await tester.pumpAndSettle();
+    expect(search, findsNothing);
+    expect(find.byIcon(Icons.menu), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Courier folder desktop actions share one toolbar', (
+    tester,
+  ) async {
+    await showHome(tester, wide: true);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    final compose = find.byTooltip(l10nOf(tester.element(list)).uiNewMessage1ED2E7);
+    final y = tester.getCenter(search).dy;
+    expect(tester.getCenter(find.byIcon(Icons.menu)).dy, closeTo(y, 1));
+    expect(tester.getCenter(compose).dy, closeTo(y, 1));
+    await tester.tap(compose);
+    await tester.pumpAndSettle();
+    expect(find.text('New group'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: desktop);
+
   for (final rtl in [false, true]) {
     testWidgets(
       'Courier folder swipes follow visible tabs in both directions rtl=$rtl',

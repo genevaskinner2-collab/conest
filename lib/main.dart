@@ -4698,52 +4698,135 @@ class _CourierHomeState extends State<_CourierHome> {
     ),
   );
 
-  Widget _folderTab(String label, bool selected, VoidCallback onTap,
-      {VoidCallback? onLongPress}) {
+  Widget _folderTab(
+    String label,
+    bool selected,
+    VoidCallback onTap, {
+    VoidCallback? onLongPress,
+  }) {
     return Semantics(
-      selected: selected, button: true,
+      selected: selected,
+      button: true,
       child: InkWell(
-        onTap: onTap, onLongPress: onLongPress,
-        child: Container(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Padding(
           key: selected ? _selectedTab : null,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          decoration: BoxDecoration(border: Border(bottom: BorderSide(
-            color: selected ? widget.palette.primary : Colors.transparent, width: 3))),
-          alignment: Alignment.center,
-          child: Text(label, style: TextStyle(fontWeight: FontWeight.w600,
-            color: selected ? widget.palette.primaryInk : widget.palette.inkSoft)),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                constraints: const BoxConstraints(maxWidth: 220, minWidth: 32),
+                height: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Center(
+                  widthFactor: 1,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0,
+                      color: selected
+                          ? widget.palette.primaryInk
+                          : widget.palette.inkSoft,
+                    ),
+                  ),
+                ),
+              ),
+              if (selected)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 3,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: widget.palette.primary,
+                      borderRadius: const BorderRadius.vertical(
+                        top: Radius.circular(3),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _folderSidebar(List<ChatFolder> folders, int folderIndex) {
-    Widget item(String id, String label, IconData icon, {VoidCallback? onLongPress}) {
-      final selected = _activeFolderId == id && (id != 'all' || _source == 'all');
+    Widget item(
+      String id,
+      String label,
+      IconData icon, {
+      VoidCallback? onLongPress,
+    }) {
+      final selected =
+          _activeFolderId == id && (id != 'all' || _source == 'all');
       return Tooltip(
         message: label,
         child: InkWell(
           key: ValueKey('courier-folder-$id'),
-          onTap: () => setState(() { _activeFolderId = id; _source = 'all'; _showArchived = false; }),
+          onTap: () => setState(() {
+            _activeFolderId = id;
+            _source = 'all';
+            _showArchived = false;
+          }),
           onLongPress: onLongPress,
           child: Container(
             decoration: BoxDecoration(
-              color: selected ? widget.palette.primary.withValues(alpha: .12) : null,
-              border: BorderDirectional(start: BorderSide(
-                color: selected ? widget.palette.primary : Colors.transparent, width: 3)),
+              color: selected
+                  ? widget.palette.primary.withValues(alpha: .12)
+                  : null,
+              border: BorderDirectional(
+                start: BorderSide(
+                  color: selected ? widget.palette.primary : Colors.transparent,
+                  width: 3,
+                ),
+              ),
             ),
-            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(icon, color: selected ? widget.palette.primaryInk : null),
-              const SizedBox(height: 4),
-              Padding(padding: const EdgeInsets.symmetric(horizontal: 3), child: Text(
-                label, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: selected ? widget.palette.primaryInk : null),
-              )),
-            ]),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  selected
+                      ? id == 'all'
+                            ? Icons.forum
+                            : Icons.folder
+                      : icon,
+                  size: 25,
+                  color: selected
+                      ? widget.palette.primaryInk
+                      : widget.palette.inkSoft,
+                ),
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected
+                          ? widget.palette.primaryInk
+                          : widget.palette.inkSoft,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
     }
+
     return Container(
       key: const ValueKey('courier-folder-sidebar'),
       width: 72,
@@ -4753,7 +4836,11 @@ class _CourierHomeState extends State<_CourierHome> {
         itemCount: folders.length + 2,
         itemBuilder: (context, index) {
           if (index == 0) {
-            return item('all', l10nOf(context).uiAllChats398E5B, Icons.forum_outlined);
+            return item(
+              'all',
+              l10nOf(context).uiAllChats398E5B,
+              Icons.forum_outlined,
+            );
           }
           if (index > folders.length) {
             return Center(
@@ -4765,8 +4852,12 @@ class _CourierHomeState extends State<_CourierHome> {
             );
           }
           final folder = folders[index - 1];
-          return item(folder.id, folder.name, Icons.folder_outlined,
-            onLongPress: () => _editFolder(folder));
+          return item(
+            folder.id,
+            folder.name,
+            Icons.folder_outlined,
+            onLongPress: () => _editFolder(folder),
+          );
         },
       ),
     );
@@ -5451,8 +5542,10 @@ class _CourierHomeState extends State<_CourierHome> {
       widget.controller,
       widget.palette,
       context: context,
+      compact: widget.wide,
+      draft: draft,
       preview: draft.isNotEmpty
-          ? l10n.chatDraftPreview(draft)
+          ? ''
           : savedChat?.match?.bodyPreview ??
                 savedChat?.last?.bodyPreview ??
                 l10n.savedMessagesPreview,
@@ -5499,6 +5592,7 @@ class _CourierHomeState extends State<_CourierHome> {
       if (showLobby)
         _CourierRow(
           palette: widget.palette,
+          compact: widget.wide,
           icon: Icons.forum_outlined,
           title: l10nOf(context).uiLANLobbyC16DC8,
           preview: l10nOf(context).uiFreeForAllLocalChat5485CC,
@@ -5524,245 +5618,316 @@ class _CourierHomeState extends State<_CourierHome> {
       key: _scaffold,
       backgroundColor: widget.palette.panel,
       drawer: _drawer(),
-      floatingActionButton: FloatingActionButton(
-        tooltip: l10nOf(context).uiNewMessage1ED2E7,
-        onPressed: _newChat,
-        backgroundColor: widget.palette.primary,
-        foregroundColor: widget.palette.onPrimary,
-        shape: const CircleBorder(side: BorderSide.none),
-        elevation: 0,
-        focusElevation: 0,
-        hoverElevation: 0,
-        highlightElevation: 0,
-        heroTag: 'courier-new-chat',
-        child: const Icon(Icons.edit_outlined),
-      ),
+      floatingActionButton: widget.wide || _searchOpen
+          ? null
+          : FloatingActionButton(
+              tooltip: l10n.uiNewMessage1ED2E7,
+              onPressed: _newChat,
+              backgroundColor: widget.palette.primary,
+              foregroundColor: widget.palette.onPrimary,
+              shape: const CircleBorder(),
+              elevation: 3,
+              heroTag: 'courier-new-chat',
+              child: const Icon(Icons.edit),
+            ),
       body: Row(
         children: [
           if (widget.wide && !minimal && folders.isNotEmpty)
             _folderSidebar(folders, folderIndex),
-          Expanded(child: Column(
-        children: [
-          Container(
-            color: widget.wide ? null : widget.palette.panelStrong,
-            child: IconTheme.merge(
-            data: IconThemeData(color: widget.wide ? null : widget.palette.ink),
-            child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 8, 12, 4),
-            child: Row(
+          Expanded(
+            child: Column(
               children: [
-                IconButton(
-                  color: widget.wide ? null : widget.palette.ink,
-                  tooltip: _showArchived
-                      ? l10nOf(context).uiBackToChats8DE6F6
-                      : l10nOf(context).uiNavigationMenu6609F1,
-                  onPressed: () {
-                    if (_showArchived) {
-                      setState(() => _showArchived = false);
-                    } else {
-                      _scaffold.currentState?.openDrawer();
-                    }
-                  },
-                  icon: Icon(_showArchived ? Icons.arrow_back : Icons.menu),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _showArchived
-                        ? l10nOf(context).archivedChats
-                        : l10nOf(context).uiConest26885B,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: widget.wide ? null : widget.palette.ink,
+                Material(
+                  color: widget.wide
+                      ? widget.palette.panel
+                      : widget.palette.panelStrong,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 56),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Row(
+                      children: [
+                        IconButton(
+                          color: widget.palette.ink,
+                          tooltip: !widget.wide && _searchOpen
+                              ? MaterialLocalizations.of(
+                                  context,
+                                ).backButtonTooltip
+                              : _showArchived
+                              ? l10n.uiBackToChats8DE6F6
+                              : l10n.uiNavigationMenu6609F1,
+                          onPressed: () {
+                            if (!widget.wide && _searchOpen) {
+                              _closeSearch();
+                            } else if (_showArchived) {
+                              setState(() => _showArchived = false);
+                            } else {
+                              _scaffold.currentState?.openDrawer();
+                            }
+                          },
+                          icon: Icon(
+                            _showArchived || (!widget.wide && _searchOpen)
+                                ? Icons.arrow_back
+                                : Icons.menu,
+                          ),
+                        ),
+                        if (!widget.wide) const SizedBox(width: 12),
+                        if (widget.wide || _searchOpen)
+                          Expanded(
+                            child: CallbackShortcuts(
+                              bindings: {
+                                const SingleActivator(
+                                  LogicalKeyboardKey.escape,
+                                ): _closeSearch,
+                              },
+                              child: TextField(
+                                key: const ValueKey('courier-search'),
+                                controller: _search,
+                                focusNode: _searchFocus,
+                                style: TextStyle(
+                                  fontSize: widget.wide ? 14 : 17,
+                                  color: widget.palette.ink,
+                                ),
+                                textInputAction: TextInputAction.search,
+                                onSubmitted: (value) {
+                                  final search = value.trim().toLowerCase();
+                                  if (search.isEmpty || search != query) return;
+                                  if (showSaved) {
+                                    widget.onContactSelected(saved);
+                                  } else if (showLobby) {
+                                    widget.onLanLobbySelected();
+                                  } else if (entries.isNotEmpty) {
+                                    entries.first.onTap();
+                                  }
+                                },
+                                onChanged: (_) => setState(() {}),
+                                decoration: courierSearchDecoration(
+                                  context,
+                                  widget.palette,
+                                  inAppBar: !widget.wide,
+                                  hint: widget.wide
+                                      ? _showArchived
+                                            ? l10n.archivedChats
+                                            : l10n.actionSearch
+                                      : l10n.searchChatsAndMessages,
+                                  clear: _search.text.isEmpty
+                                      ? null
+                                      : () => setState(_search.clear),
+                                ),
+                              ),
+                            ),
+                          )
+                        else ...[
+                          Expanded(
+                            child: Text(
+                              _showArchived
+                                  ? l10n.archivedChats
+                                  : l10n.uiConest26885B,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: widget.palette.ink,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 20,
+                                letterSpacing: 0,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            key: const ValueKey('courier-open-search'),
+                            color: widget.palette.ink,
+                            tooltip: l10n.actionSearch,
+                            onPressed: _openSearch,
+                            icon: const Icon(Icons.search),
+                          ),
+                        ],
+                        if (widget.wide && !minimal && folders.isEmpty)
+                          IconButton(
+                            key: const ValueKey('courier-create-first-folder'),
+                            tooltip: l10n.uiNewFolderA71199,
+                            onPressed: _createFolder,
+                            icon: const Icon(Icons.create_new_folder_outlined),
+                          ),
+                        if (widget.wide)
+                          IconButton(
+                            tooltip: l10n.uiNewMessage1ED2E7,
+                            color: widget.palette.primaryInk,
+                            onPressed: _newChat,
+                            icon: const Icon(Icons.edit_square, size: 21),
+                          ),
+                      ],
                     ),
                   ),
                 ),
-                if (widget.wide && !minimal && folders.isEmpty)
-                  IconButton(
-                    key: const ValueKey('courier-create-first-folder'),
-                    tooltip: l10nOf(context).uiNewFolderA71199,
-                    onPressed: _createFolder,
-                    icon: const Icon(Icons.create_new_folder_outlined),
+                // Simple mode: one list of chats, no filters or folders.
+                if (!_showArchived &&
+                    query.isEmpty &&
+                    !minimal &&
+                    (!widget.wide || networks.isNotEmpty))
+                  Material(
+                    color: widget.wide
+                        ? widget.palette.panel
+                        : widget.palette.panelStrong,
+                    child: SizedBox(
+                      key: const ValueKey('courier-source-tabs'),
+                      height: 44,
+                      child: HorizontalChipRow(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        children: [
+                          _folderTab(
+                            l10nOf(context).uiAllChats398E5B,
+                            _activeFolderId == 'all' && _source == 'all',
+                            () => setState(() {
+                              _activeFolderId = 'all';
+                              _source = 'all';
+                            }),
+                          ),
+                          for (final (source, label) in sources) ...[
+                            _folderTab(
+                              label,
+                              _activeFolderId == 'all' && _source == source,
+                              () => setState(() {
+                                _activeFolderId = 'all';
+                                _source = source;
+                              }),
+                            ),
+                          ],
+                          if (!widget.wide)
+                            for (final folder in folders)
+                              _folderTab(
+                                folder.name,
+                                _activeFolderId == folder.id,
+                                () => setState(() {
+                                  _activeFolderId = folder.id;
+                                  _source = 'all';
+                                }),
+                                onLongPress: () => _editFolder(folder),
+                              ),
+                          if (!widget.wide)
+                            IconButton(
+                              tooltip: l10nOf(context).uiNewFolderA71199,
+                              icon: const Icon(Icons.add),
+                              onPressed: _createFolder,
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
-                if (!widget.wide) IconButton(
-                  key: const ValueKey('courier-open-search'),
-                  color: widget.palette.ink,
-                  tooltip: l10nOf(context).actionSearch,
-                  onPressed: _searchOpen ? _closeSearch : _openSearch,
-                  icon: Icon(_searchOpen ? Icons.close : Icons.search),
+                Divider(height: 1, thickness: 0, color: widget.palette.border),
+                if (_activeFolderId != 'all' && query.isNotEmpty)
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton.icon(
+                      onPressed: () => setState(() => _activeFolderId = 'all'),
+                      icon: const Icon(Icons.search),
+                      label: Text(l10nOf(context).uiSearchAllChatsC825C8),
+                    ),
+                  ),
+                Expanded(
+                  child: CourierFolderSwipe(
+                    owner: widget.controller.nostrSettingsOwner,
+                    allowDrag: widget.canaryFeatures && !widget.wide,
+                    onStep:
+                        !_showArchived &&
+                            query.isEmpty &&
+                            !minimal &&
+                            (folders.isNotEmpty ||
+                                (!widget.wide &&
+                                    sources.isNotEmpty &&
+                                    widget.canaryFeatures))
+                        ? (direction) =>
+                              _stepFolder(direction, sources: sources)
+                        : null,
+                    child: ListView.builder(
+                      key: const ValueKey('courier-chat-list'),
+                      padding: EdgeInsets.only(bottom: widget.wide ? 0 : 88),
+                      itemCount: headers.length + entries.length,
+                      itemBuilder: (context, index) {
+                        if (index < headers.length) return headers[index];
+                        final entry = entries[index - headers.length];
+                        // Only mounted rows need formatted previews, counts and presence.
+                        final members =
+                            entry.group?.activeMemberDeviceIds.length ??
+                            entry.network?.chat.memberCount ??
+                            0;
+                        final state = entry.isGroup || entry.network != null
+                            ? null
+                            : presence?.call(entry.seed);
+                        String preview() {
+                          if (entry.network != null) return '';
+                          return entry.preview?.bodyPreview ??
+                              (entry.isGroup
+                                  ? l10n.uiValueMembersCEF563(members)
+                                  : l10n.uiNoMessagesYetC04921);
+                        }
+
+                        Widget row(String draft) => _CourierRow(
+                          key: ValueKey('courier-chat-${entry.seed}'),
+                          avatar: deltaListAvatar(
+                            widget.controller,
+                            entry.seed,
+                          ),
+                          palette: widget.palette,
+                          seed: entry.seed,
+                          title: entry.title,
+                          compact: widget.wide,
+                          draft: draft,
+                          preview: draft.isEmpty ? preview() : '',
+                          pinned: entry.pinned,
+                          muted: entry.muted,
+                          badge: entry.network?.label,
+                          networkChat: entry.network?.chat,
+                          onLongPress: entry.network != null
+                              ? null
+                              : () => unawaited(
+                                  _chatActions(
+                                    entry.isGroup
+                                        ? ConversationKind.group
+                                        : ConversationKind.direct,
+                                    entry.seed,
+                                  ),
+                                ),
+                          onSecondaryTapDown: entry.network != null
+                              ? null
+                              : (event) => unawaited(
+                                  _chatActions(
+                                    entry.isGroup
+                                        ? ConversationKind.group
+                                        : ConversationKind.direct,
+                                    entry.seed,
+                                    at: event.globalPosition,
+                                  ),
+                                ),
+                          at: entry.at,
+                          pending: draft.isEmpty
+                              ? pendingState(entry.preview)
+                              : null,
+                          unread: entry.unread,
+                          selected: entry.selected,
+                          isGroup: entry.isGroup,
+                          memberCount: members,
+                          reachability:
+                              state == ContactReachabilityState.unknown
+                              ? null
+                              : state,
+                          onTap: entry.onTap,
+                        );
+                        if (query.isNotEmpty || entry.network != null)
+                          return row('');
+                        return _draftRow(
+                          entry.isGroup
+                              ? ConversationKind.group
+                              : ConversationKind.direct,
+                          entry.seed,
+                          entry.draft,
+                          row,
+                        );
+                      },
+                    ),
+                  ),
                 ),
               ],
             ),
-          ))),
-          // Simple mode: one list of chats, no filters or folders.
-          if (!_showArchived && query.isEmpty && !minimal &&
-              (!widget.wide || networks.isNotEmpty))
-            SizedBox(
-              key: const ValueKey('courier-source-tabs'),
-              height: 42,
-              child: HorizontalChipRow(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                children: [
-                  _folderTab(l10nOf(context).uiAllChats398E5B, _activeFolderId == 'all' && _source == 'all',
-                    () => setState(() { _activeFolderId = 'all'; _source = 'all'; })),
-                  for (final (source, label) in sources) ...[
-                    const SizedBox(width: 8),
-                    _folderTab(label, _activeFolderId == 'all' && _source == source,
-                      () => setState(() { _activeFolderId = 'all'; _source = source; })),
-                  ],
-                  if (!widget.wide) for (final folder in folders)
-                    _folderTab(folder.name, _activeFolderId == folder.id,
-                      () => setState(() { _activeFolderId = folder.id; _source = 'all'; }),
-                      onLongPress: () => _editFolder(folder)),
-                  if (!widget.wide) const SizedBox(width: 8),
-                  if (!widget.wide) IconButton(
-                    tooltip: l10nOf(context).uiNewFolderA71199,
-                    icon: const Icon(Icons.add), onPressed: _createFolder,
-                  ),
-                ],
-              ),
-            ),
-          if (_activeFolderId != 'all' && query.isNotEmpty)
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: TextButton.icon(
-                onPressed: () => setState(() => _activeFolderId = 'all'),
-                icon: const Icon(Icons.search),
-                label: Text(l10nOf(context).uiSearchAllChatsC825C8),
-              ),
-            ),
-          if (widget.wide || _searchOpen) Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: CallbackShortcuts(
-              bindings: {
-                const SingleActivator(LogicalKeyboardKey.escape): _closeSearch,
-              },
-              child: TextField(
-                key: const ValueKey('courier-search'),
-                controller: _search,
-                focusNode: _searchFocus,
-                textInputAction: TextInputAction.search,
-                onSubmitted: (value) {
-                  final search = value.trim().toLowerCase();
-                  if (search.isEmpty || search != query) return;
-                  if (showSaved) {
-                    widget.onContactSelected(saved);
-                  } else if (showLobby) {
-                    widget.onLanLobbySelected();
-                  } else if (entries.isNotEmpty) {
-                    entries.first.onTap();
-                  }
-                },
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  hintText: l10nOf(context).searchChatsAndMessages,
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: query.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: l10nOf(context).uiClearSearch67300D,
-                          icon: const Icon(Icons.close),
-                          onPressed: () => setState(_search.clear),
-                        ),
-                  filled: true,
-                  fillColor: widget.palette.panel2,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: BorderSide.none,
-                  ),
-                  isDense: true,
-                ),
-              ),
-            ),
           ),
-          Expanded(
-            child: CourierFolderSwipe(
-              owner: widget.controller.nostrSettingsOwner,
-              allowDrag: widget.canaryFeatures && !widget.wide,
-              onStep: !_showArchived && query.isEmpty && !minimal &&
-                      (folders.isNotEmpty || (!widget.wide && sources.isNotEmpty && widget.canaryFeatures))
-                  ? (direction) => _stepFolder(direction, sources: sources) : null,
-              child: ListView.builder(
-                key: const ValueKey('courier-chat-list'),
-                padding: const EdgeInsets.only(bottom: 88),
-                itemCount: headers.length + entries.length,
-                itemBuilder: (context, index) {
-                  if (index < headers.length) return headers[index];
-                  final entry = entries[index - headers.length];
-                  // Only mounted rows need formatted previews, counts and presence.
-                  final members = entry.group?.activeMemberDeviceIds.length ??
-                      entry.network?.chat.memberCount ?? 0;
-                  final state = entry.isGroup || entry.network != null
-                      ? null
-                      : presence?.call(entry.seed);
-                  String preview() {
-                    if (entry.network != null) return '';
-                    return entry.preview?.bodyPreview ??
-                        (entry.isGroup
-                            ? l10n.uiValueMembersCEF563(members)
-                            : l10n.uiNoMessagesYetC04921);
-                  }
-
-                  Widget row(String draft) => _CourierRow(
-                    key: ValueKey('courier-chat-${entry.seed}'),
-                    avatar: deltaListAvatar(widget.controller, entry.seed),
-                    palette: widget.palette,
-                    seed: entry.seed,
-                    title: entry.title,
-                    preview: draft.isNotEmpty
-                        ? l10n.chatDraftPreview(draft)
-                        : preview(),
-                    pinned: entry.pinned,
-                    muted: entry.muted,
-                    badge: entry.network?.label,
-                    networkChat: entry.network?.chat,
-                    onLongPress: entry.network != null
-                        ? null
-                        : () => unawaited(
-                      _chatActions(
-                        entry.isGroup
-                            ? ConversationKind.group
-                            : ConversationKind.direct,
-                        entry.seed,
-                      ),
-                    ),
-                    onSecondaryTapDown: entry.network != null
-                        ? null
-                        : (event) => unawaited(
-                      _chatActions(
-                        entry.isGroup
-                            ? ConversationKind.group
-                            : ConversationKind.direct,
-                        entry.seed,
-                        at: event.globalPosition,
-                      ),
-                    ),
-                    at: entry.at,
-                    pending: draft.isEmpty ? pendingState(entry.preview) : null,
-                    unread: entry.unread,
-                    selected: entry.selected,
-                    isGroup: entry.isGroup,
-                    memberCount: members,
-                    reachability: state == ContactReachabilityState.unknown ? null : state,
-                    onTap: entry.onTap,
-                  );
-                  if (query.isNotEmpty || entry.network != null) return row('');
-                  return _draftRow(
-                    entry.isGroup
-                        ? ConversationKind.group
-                        : ConversationKind.direct,
-                    entry.seed,
-                    entry.draft,
-                    row,
-                  );
-                },
-              ),
-            ),
-          ),
-        ],
-      )),
         ],
       ),
     );
@@ -5909,6 +6074,8 @@ Widget _savedMessagesRow(
   ConestPalette palette, {
   required BuildContext context,
   String? preview,
+  String draft = '',
+  bool compact = false,
   required String? selectedContactId,
   required ValueChanged<ContactRecord> onSelected,
 }) {
@@ -5917,6 +6084,8 @@ Widget _savedMessagesRow(
   return _CourierRow(
     key: const ValueKey('saved-messages-row'),
     palette: palette,
+    compact: compact,
+    draft: draft,
     icon: Icons.bookmark_outline,
     title: l10nOf(context).uiSavedMessagesC0FA7E,
     preview: preview ??
@@ -5939,6 +6108,8 @@ class _CourierRow extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.seed,
+    this.draft = '',
+    this.compact = false,
     this.avatar,
     this.icon,
     this.at,
@@ -5964,6 +6135,8 @@ class _CourierRow extends StatelessWidget {
   final ConestPalette palette;
   final String title;
   final String preview;
+  final String draft;
+  final bool compact;
   final int unread;
   final bool selected;
   final VoidCallback onTap;
@@ -5978,185 +6151,242 @@ class _CourierRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final avatarSize = compact ? 48.0 : 54.0;
+    final inset = compact ? 10.0 : 12.0;
+    final gap = compact ? 10.0 : 12.0;
+    final textStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
+      color: unread > 0 && !muted ? palette.ink : palette.inkSoft,
+      fontSize: compact ? 14 : 15,
+      height: 1.3,
+      letterSpacing: 0,
+    );
     return InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
       onSecondaryTapDown: onSecondaryTapDown,
-      child: Container(
-        color: selected ? palette.selection : Colors.transparent,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        child: Row(
+      child: Ink(
+        color: selected
+            ? palette.selection
+            : pinned
+            ? palette.ink.withValues(alpha: .035)
+            : null,
+        child: Stack(
           children: [
-            if (seed != null)
-              SizedBox(
-                width: 52,
-                height: 52,
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: chatAvatar(
-                        avatar: avatar,
-                        seed: seed!,
-                        palette: palette,
-                        size: 52,
-                        label: title,
+            PositionedDirectional(
+              start: inset + avatarSize + gap,
+              end: 0,
+              bottom: 0,
+              child: Divider(height: 1, thickness: 0, color: palette.border),
+            ),
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: inset,
+                vertical: compact ? 8 : 9,
+              ),
+              child: Row(
+                children: [
+                  if (seed != null)
+                    SizedBox(
+                      width: avatarSize,
+                      height: avatarSize,
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: chatAvatar(
+                              avatar: avatar,
+                              seed: seed!,
+                              palette: palette,
+                              size: avatarSize,
+                              label: title,
+                            ),
+                          ),
+                          if (isGroup && memberCount > 0)
+                            Positioned.directional(
+                              textDirection: Directionality.of(context),
+                              end: 0,
+                              bottom: 0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.panel3,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  "${(memberCount)}",
+                                  style: TextStyle(
+                                    color: palette.ink,
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    )
+                  else
+                    Container(
+                      width: avatarSize,
+                      height: avatarSize,
+                      decoration: BoxDecoration(
+                        color: pinned
+                            ? palette.primary
+                            : palette.primary.withValues(alpha: .15),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        icon,
+                        color: pinned ? palette.onPrimary : palette.primaryInk,
+                        size: compact ? 24 : 27,
                       ),
                     ),
-                    if (isGroup && memberCount > 0)
-                      Positioned.directional(
-                        textDirection: Directionality.of(context),
-                        end: 0,
-                        bottom: 0,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: palette.secondary,
-                            borderRadius: BorderRadius.circular(
-                              ConestPalette.radiusSm,
-                            ),
-                          ),
-                          child: Text(
-                            "${(memberCount)}",
-                            style: TextStyle(
-                              color: palette.onSecondary,
-                              fontSize: 9,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              )
-            else
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: palette.panel2,
-                  border: Border.all(color: palette.border),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(icon, color: palette.primaryInk, size: 26),
-              ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w600, fontSize: 16, letterSpacing: 0),
-                        ),
-                      ),
-                      if (badge != null)
-                        Container(
-                          margin: const EdgeInsetsDirectional.only(end: 6),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: palette.secondary.withValues(alpha: 0.18),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            badge!,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              color: palette.secondary,
-                            ),
-                          ),
-                        ),
-                      if (muted)
-                        Padding(
-                          padding: const EdgeInsetsDirectional.only(end: 6),
-                          child: Icon(
-                            Icons.notifications_off,
-                            size: 14,
-                            color: palette.inkSoft,
-                          ),
-                        ),
-                      if (pinned)
-                        Padding(
-                          padding: const EdgeInsetsDirectional.only(end: 6),
-                          child: Icon(
-                            Icons.push_pin,
-                            size: 14,
-                            color: palette.inkSoft,
-                          ),
-                        ),
-                      if (pending case final state?)
-                        Padding(
-                          padding: const EdgeInsetsDirectional.only(end: 4),
-                          child: Tooltip(
-                            message: deliveryStateLabel(context, state),
-                            child: Icon(
-                              state == DeliveryState.failed
-                                  ? Icons.error_outline
-                                  : Icons.schedule,
-                              size: 14,
-                              color: state == DeliveryState.failed
-                                  ? palette.danger
-                                  : palette.inkSoft,
-                            ),
-                          ),
-                        ),
-                      if (at != null)
-                        Text(
-                          chatMessageTime(context, at!),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: palette.inkSoft,
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          networkChat?.preview ?? preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: palette.inkSoft,
-                                fontSize: 14,
-                                letterSpacing: 0,
-                                fontWeight: unread > 0
-                                    ? FontWeight.w500
-                                    : FontWeight.w400,
+                  SizedBox(width: gap),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleSmall
+                                    ?.copyWith(
+                                      color: palette.ink,
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: compact ? 15 : 16,
+                                      height: 1.3,
+                                      letterSpacing: 0,
+                                    ),
                               ),
+                            ),
+                            if (badge != null)
+                              Container(
+                                margin: const EdgeInsetsDirectional.only(
+                                  end: 6,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.secondary.withValues(
+                                    alpha: 0.18,
+                                  ),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  badge!,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: palette.secondary,
+                                  ),
+                                ),
+                              ),
+                            if (muted)
+                              Padding(
+                                padding: const EdgeInsetsDirectional.only(
+                                  end: 6,
+                                ),
+                                child: Icon(
+                                  Icons.notifications_off,
+                                  size: 14,
+                                  color: palette.inkSoft,
+                                ),
+                              ),
+                            if (pending case final state?)
+                              Padding(
+                                padding: const EdgeInsetsDirectional.only(
+                                  end: 4,
+                                ),
+                                child: Tooltip(
+                                  message: deliveryStateLabel(context, state),
+                                  child: Icon(
+                                    state == DeliveryState.failed
+                                        ? Icons.error_outline
+                                        : Icons.schedule,
+                                    size: 14,
+                                    color: state == DeliveryState.failed
+                                        ? palette.danger
+                                        : palette.inkSoft,
+                                  ),
+                                ),
+                              ),
+                            if (at != null)
+                              Text(
+                                chatMessageTime(context, at!),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.inkSoft,
+                                ),
+                              ),
+                          ],
                         ),
-                      ),
-                      if (reachability != null) ...[
-                        const SizedBox(width: 6),
-                        _CourierPresenceMark(
-                          state: reachability!,
-                          palette: palette,
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: draft.isEmpty
+                                  ? Text(
+                                      networkChat?.preview ?? preview,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: textStyle,
+                                    )
+                                  : Text.rich(
+                                      TextSpan(
+                                        children: [
+                                          TextSpan(
+                                            text: l10nOf(
+                                              context,
+                                            ).chatDraftPreview(''),
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                              color: palette.danger,
+                                            ),
+                                          ),
+                                          TextSpan(text: draft),
+                                        ],
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: textStyle,
+                                    ),
+                            ),
+                            if (pinned) ...[
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.push_pin,
+                                color: palette.inkSoft,
+                                size: 15,
+                              ),
+                            ],
+                            if (reachability != null) ...[
+                              const SizedBox(width: 6),
+                              _CourierPresenceMark(
+                                state: reachability!,
+                                palette: palette,
+                              ),
+                            ],
+                            if (unread > 0) ...[
+                              const SizedBox(width: 6),
+                              _UnreadBadge(
+                                count: unread,
+                                muted: muted,
+                                palette: palette,
+                                compact: true,
+                              ),
+                            ],
+                          ],
                         ),
                       ],
-                      if (unread > 0) ...[
-                        const SizedBox(width: 6),
-                        _UnreadBadge(
-                          count: unread,
-                          palette: palette,
-                          compact: true,
-                        ),
-                      ],
-                    ],
+                    ),
                   ),
                 ],
               ),
@@ -24305,11 +24535,13 @@ class _UnreadBadge extends StatelessWidget {
     required this.count,
     required this.palette,
     this.compact = false,
+    this.muted = false,
   });
 
   final int count;
   final ConestPalette palette;
   final bool compact;
+  final bool muted;
 
   @override
   Widget build(BuildContext context) {
@@ -24322,14 +24554,14 @@ class _UnreadBadge extends StatelessWidget {
         vertical: compact ? 3 : 4,
       ),
       decoration: BoxDecoration(
-        color: palette.unread,
+        color: muted ? palette.inkSoft : palette.unread,
         borderRadius: BorderRadius.circular(999),
       ),
       alignment: Alignment.center,
       child: Text(
         label,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: palette.onSecondary,
+          color: muted ? palette.panel : palette.onSecondary,
           fontWeight: FontWeight.w800,
         ),
       ),
