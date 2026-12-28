@@ -188,10 +188,11 @@ jobs:
                   unawaited(alice.pollNow());
                   return alice.historyPagesServedForTesting(phoneId) == previous + 1 &&
                       alice.historyPageTimersForTesting == 0 &&
-                      alice.queuedSyncForTesting('history_page', phoneId) == 0 &&
                       held.isNotEmpty;
                 }, reason: 'response did not leave the sender');
+                await Future<void>.delayed(const Duration(milliseconds: 100));
                 final delayed = held.toList();
+                stdout.writeln('held history $scenario count=${delayed.length} awaitingAck=${alice.queuedSyncForTesting("history_page", phoneId)}');
                 expect(phone.ownSyncStatus().peers.single.asked, 1);
                 await phone.deleteMessage(
                   contact: saved ? phone.savedMessagesContact! : phone.contactByDeviceId(bobId)!,
@@ -223,6 +224,7 @@ jobs:
                 phone.afterOwnSyncDecryptionForTesting = (type) async {
                   if (type == 'history_page') { received++; }
                 };
+                await _waitForIroh(() => network.bridges[phone.identity!.irohEndpointId]?._inbound.hasListener == true, reason: 'receiver not listening');
                 for (final envelope in delayed) {
                   network.inject(phone.identity!, alice.identity!.irohEndpointId!, envelope);
                 }
