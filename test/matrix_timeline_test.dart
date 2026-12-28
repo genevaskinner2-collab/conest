@@ -257,6 +257,59 @@ void main() {
       expect(item.sizeBytes, isNull);
     });
 
+    test('sync keeps the file and next message after a non-string MIME', () {
+      final file = message(
+        'file',
+        'notes',
+        extra: {
+          'msgtype': 'm.file',
+          'url': 'mxc://x/notes',
+          'info': {'mimetype': 7, 'size': 42},
+        },
+      );
+      final timeline = MatrixTimeline()..appendAll([file, message('b', 'next')]);
+      final item = timeline.items.first;
+      expect(item.media, {'url': 'mxc://x/notes'});
+      expect(item.mimeType, isNull);
+      expect(item.sizeBytes, 42);
+      expect(timeline.items.last.body, 'next');
+    });
+
+    test('history keeps the page and MIME after a text size', () {
+      final file = message(
+        'file',
+        'notes',
+        extra: {
+          'msgtype': 'm.file',
+          'url': 'mxc://x/notes',
+          'info': {'mimetype': 'text/plain', 'size': '42'},
+        },
+      );
+      final timeline = MatrixTimeline()
+        ..appendAll([message('c', 'current')])
+        ..prependPage([file, message('a', 'older')]);
+      expect(timeline.items.map((item) => item.eventId), ['a', 'file', 'c']);
+      expect(timeline['file']!.mimeType, 'text/plain');
+      expect(timeline['file']!.sizeBytes, isNull);
+    });
+
+    test('invalid edit metadata cannot leave stale attachment details', () {
+      final change = edit('change', 'original', 'new');
+      change['content']['m.new_content'] = {
+        'msgtype': 'm.image',
+        'body': 'new.png',
+        'url': 'mxc://x/new',
+        'info': {'mimetype': false, 'size': -1},
+      };
+      final timeline = MatrixTimeline()..appendAll([attachment, change]);
+      final item = timeline.items.single;
+      expect(item.edited, isTrue);
+      expect(item.fileName, 'new.png');
+      expect(item.media, {'url': 'mxc://x/new'});
+      expect(item.mimeType, isNull);
+      expect(item.sizeBytes, isNull);
+    });
+
     test('replacement media without info keeps only its own details', () {
       final change = edit('change', 'original', 'new');
       change['content']['m.new_content'] = {
