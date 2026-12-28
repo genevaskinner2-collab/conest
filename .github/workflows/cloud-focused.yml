@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Strict M33, settings and client boundaries on c83a158e
+run-name: Matrix attachment controls and sessions on d000eb66
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,9 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c83a158e130d2fe9bb6341039c4981ee8ea3085c
-          repository: glitch-228/conest
-          fetch-depth: 2
+          ref: d000eb66f12bca6fc6ec9662eaaeacc82ffe4b1d
+          fetch-depth: 4
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -35,110 +34,61 @@ jobs:
       - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
-          test "$(git rev-parse HEAD^)" = "0db67fded9dfaa26859f7315b4018370c54a89b3"
-          git diff --check HEAD^ HEAD
+          test "$(git rev-parse HEAD)" = "d000eb66f12bca6fc6ec9662eaaeacc82ffe4b1d"
+          test "$(git rev-parse HEAD~~)" = "d3022f2bb3c67742c05b094fc6dff9a1831e43c4"
+          test "$(git rev-parse HEAD~~~)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
+          test "$(git diff --name-only HEAD~~ HEAD~)" = "lib/src/matrix_timeline.dart"
+          test "$(git diff --name-only HEAD~~~ HEAD~~)" = "test/matrix_timeline_test.dart"
+          git diff --check HEAD~~~ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD -- pubspec.lock Cargo.lock
           git diff --check
-      - name: Focused analysis
-        if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub test/telegram_chat_pages_test.dart test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart test/messenger_controller_shard_11_cases.dart test/app_mode_selector_lifetime_test.dart test/discord_panel_lifetime_test.dart test/matrix_account_panel_test.dart test/matrix_home_screen_test.dart test/matrix_room_lifetime_test.dart test/matrix_room_rows_test.dart test/matrix_service_test.dart test/matrix_session_lifetime_test.dart test/matrix_timeline_test.dart test/td_engine_flow_test.dart test/telegram_client_panel_lifetime_test.dart test/telegram_drafts_test.dart test/telegram_file_update_work_test.dart test/telegram_history_capacity_test.dart test/telegram_panel_retry_test.dart test/telegram_render_work_test.dart test/vault_rotation_short_read_test.dart test/xmpp_chat_navigation_test.dart
-      - name: Telegram channel coverage
-        if: ${{ !cancelled() }}
+      - name: Confirm failure before the fix
         run: |
           set -euo pipefail
-          sudo unshare --net /bin/bash -ec '
+          trap 'git show HEAD:test/matrix_timeline_test.dart > test/matrix_timeline_test.dart; git show HEAD:lib/src/matrix_timeline.dart > lib/src/matrix_timeline.dart' EXIT
+          git show HEAD~~:test/matrix_timeline_test.dart > test/matrix_timeline_test.dart
+          git show HEAD~~:lib/src/matrix_timeline.dart > lib/src/matrix_timeline.dart
+          git diff --exit-code HEAD~~ -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+          if sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/telegram_chat_pages_test.dart test/build_info_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/channels"
-          for label in nightly canary; do grep -F "M30 local chat search on $label" "$RUNNER_TEMP/channels"; done
-          grep -F 'All tests passed!' "$RUNNER_TEMP/channels"
-      - name: Strict linked acceptance with discovery check
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/strict.jsonl"
-          status=0
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
-          python3 - "$result" <<'PY'
-          import json, sys
-          expected = {f'M33 {group} {case}' for group, cases in [
-              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
-              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
-              ('transfer integrity', 'automatic manual cache'),
-          ] for case in cases.split()}
-          seen, outcomes = {}, {}
-          for line in open(sys.argv[1]):
-              if not line.startswith('{'): continue
-              e = json.loads(line)
-              if e.get('type') == 'testStart':
-                  for name in expected:
-                      if e['test']['name'].endswith(name):
-                          seen[e['test']['id']] = name
-              if e.get('type') == 'error': print(e.get('error','')[:500])
-              if e.get('type') == 'testDone' and e['testID'] in seen:
-                  n = seen[e['testID']]
-                  outcomes[n] = 'skipped' if e.get('skipped') else e['result']
-                  print(n, outcomes[n])
-          print('Missing', sorted(expected - outcomes.keys()))
-          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
-          PY
-          exit "$status"
-      - name: Settings tests
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/matrix_timeline_test.dart --name "sync keeps the file|history keeps the page|invalid edit metadata"
+          ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/control" 2>&1; then exit 1; fi
+          tail -65 "$RUNNER_TEMP/control"
+          test "$(grep -c 'is not a subtype' "$RUNNER_TEMP/control")" -ge 3
+      - name: Matrix timeline and room sessions
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           git diff --exit-code HEAD
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub test/messenger_controller_shard_11.dart --name "standalone settings work without a Matrix client|advanced settings show the transport policies on|Settings with a live cable on|Settings with a linked device across release channels|contact tier editor stays available on nightly|Courier canary routing menu rejects stale owners" --reporter json
-          ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/settings" || status=$?
-          python3 - "$RUNNER_TEMP/settings" <<'PY'
-          import json, sys
-          tests, done = {}, {}
-          for line in open(sys.argv[1]):
-              if not line.startswith('{'): continue
-              e = json.loads(line)
-              if e['type']=='testStart': tests[e['test']['id']] = e['test']['name']
-              if e['type']=='error': print(e.get('error','')[:900])
-              if e['type']=='testDone' and not e.get('hidden'):
-                  name = tests[e['testID']]
-                  done[name] = 'skipped' if e.get('skipped') else e['result']
-                  print(name,done[name])
-          assert len(done)==10 and set(done.values())=={'success'}
-          PY
-          exit "${status:-0}"
-      - name: Offline session, rendering, storage and packaging checks
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/matrix_timeline_test.dart test/matrix_service_test.dart test/matrix_room_lifetime_test.dart test/matrix_session_lifetime_test.dart test/matrix_home_screen_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/matrix"
+          grep -F 'sync keeps the file' "$RUNNER_TEMP/matrix"
+          grep -F 'history keeps the page' "$RUNNER_TEMP/matrix"
+          grep -F 'invalid edit metadata' "$RUNNER_TEMP/matrix"
+          grep -F 'All tests passed!' "$RUNNER_TEMP/matrix"
+      - name: Check formatting on new code
         if: ${{ !cancelled() }}
         run: |
-          set -euo pipefail
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r json test/app_mode_selector_lifetime_test.dart test/discord_panel_lifetime_test.dart test/matrix_account_panel_test.dart test/matrix_home_screen_test.dart test/matrix_room_lifetime_test.dart test/matrix_room_rows_test.dart test/matrix_service_test.dart test/matrix_session_lifetime_test.dart test/matrix_timeline_test.dart test/td_engine_flow_test.dart test/telegram_client_panel_lifetime_test.dart test/telegram_drafts_test.dart test/telegram_file_update_work_test.dart test/telegram_history_capacity_test.dart test/telegram_panel_retry_test.dart test/telegram_render_work_test.dart test/vault_rotation_short_read_test.dart test/xmpp_chat_navigation_test.dart test/telegram_packaging_test.dart test/network_chat_sources_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/clients" || status=$?
-          python3 - "$RUNNER_TEMP/clients" <<'PY'
-          import json, sys, collections
-          tests, done = {}, {}
-          for line in open(sys.argv[1]):
-              if not line.startswith('{'): continue
-              e = json.loads(line)
-              if e['type']=='testStart': tests[e['test']['id']] = e['test']['name']
-              if e['type']=='error': print(e.get('error','')[:600])
-              if e['type']=='testDone' and not e.get('hidden'):
-                  name = tests[e['testID']]
-                  result = 'skipped' if e.get('skipped') else e['result']
-                  done[e['testID']] = result
-                  if result!='success' or 'empty Matrix' in name or 'repeated Matrix page' in name: print(name,result)
-          print('Client results', collections.Counter(done.values()))
-          for key in ['empty Matrix pages keep','empty Matrix history waits','a repeated Matrix page token']:
-              assert [done[i] for i in done if key in tests[i]]==['success']
-          assert set(done.values())=={'success'}
+          set -eu
+          dart format -o show lib/src/matrix_timeline.dart > "$RUNNER_TEMP/service"
+          dart format -o show test/matrix_timeline_test.dart > "$RUNNER_TEMP/tests"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import sys
+          def case(path, start, end):
+              s=open(path).read()
+              i=s.index(start)
+              return s[i:s.index(end,i)].strip()
+          for src, formatted, start, end in [
+              ('test/matrix_timeline_test.dart','tests',"test('sync keeps the file", "test('replacement media without info"),
+              ('lib/src/matrix_timeline.dart','service','final mime = info','// Edits reuse')]:
+              assert case(sys.argv[1]+'/'+formatted,start,end)==case(src,start,end)
           PY
-          exit "${status:-0}"
+      - name: Analyze touched files
+        if: ${{ !cancelled() }}
+        run: flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
       - name: Verify tracked files
         if: ${{ always() }}
         run: git diff --exit-code --quiet HEAD
