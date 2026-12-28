@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Telegram release channels and strict M33 on 6e61d4da + e699d0f4
+run-name: Standalone settings control and channel navigation on 30c6802f
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,8 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e699d0f4a07adcbdb5352ca9d90c195238b9d840
-          fetch-depth: 2
+          ref: 30c6802f9fa2b00431003860f4503f8f9e3a1e5c
+          fetch-depth: 3
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -34,69 +34,68 @@ jobs:
       - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "e699d0f4a07adcbdb5352ca9d90c195238b9d840"
-          test "$(git rev-parse HEAD^)" = "6e61d4da08e1b829a271dc743b3b16fef0e23e72"
-          test "$(git diff --name-only HEAD^ HEAD)" = "test/telegram_chat_pages_test.dart"
-          git diff --check HEAD^ HEAD
+          test "$(git rev-parse HEAD)" = "30c6802f9fa2b00431003860f4503f8f9e3a1e5c"
+          test "$(git rev-parse HEAD^)" = "1b5454c0f2f443a290e9d2fe5be2761016e83165"
+          test "$(git rev-parse HEAD^^)" = "6e61d4da08e1b829a271dc743b3b16fef0e23e72"
+          test "$(git diff --name-only HEAD^ HEAD)" = "lib/main.dart"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "test/messenger_controller_shard_11_cases.dart"
+          git diff --check HEAD^^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD -- pubspec.lock Cargo.lock
           git diff --check
-      - name: Format
-        run: dart format --output=none --set-exit-if-changed test/telegram_chat_pages_test.dart
-      - name: Focused analysis
-        if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub test/telegram_chat_pages_test.dart test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart test/sync_quota_test.dart test/contact_core_test.dart
-      - name: Telegram channel coverage
+      - name: Verify the original failure
+        run: |
+          set -euo pipefail
+          trap 'git show HEAD:lib/main.dart > lib/main.dart' EXIT
+          git show HEAD^:lib/main.dart > lib/main.dart
+          git diff --exit-code HEAD^ -- lib/main.dart
+          if sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/messenger_controller_shard_11.dart --plain-name "standalone settings work without a Matrix client"
+          ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/control" 2>&1; then exit 1; fi
+          grep -F 'app-mode-xmppOnly' "$RUNNER_TEMP/control" || { tail -45 "$RUNNER_TEMP/control"; exit 1; }
+          grep -i 'zero widgets\|0 widgets\|no widgets' "$RUNNER_TEMP/control"
+      - name: Settings tests
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
+          git diff --exit-code HEAD
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/telegram_chat_pages_test.dart test/build_info_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/channels"
-          for label in nightly canary; do grep -F "M30 local chat search on $label" "$RUNNER_TEMP/channels"; done
-          grep -F 'All tests passed!' "$RUNNER_TEMP/channels"
-      - name: Strict linked acceptance with discovery check
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/strict.jsonl"
-          status=0
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
-          python3 - "$result" <<'PY'
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub test/messenger_controller_shard_11.dart --name "standalone settings work without a Matrix client|advanced settings show the transport policies on|Settings with a live cable on|Settings with a linked device across release channels|contact tier editor stays available on nightly|Courier canary routing menu rejects stale owners" --reporter json
+          ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/settings" || status=$?
+          python3 - "$RUNNER_TEMP/settings" <<'PY'
           import json, sys
-          expected = {f'M33 {group} {case}' for group, cases in [
-              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
-              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
-              ('transfer integrity', 'automatic manual cache'),
-          ] for case in cases.split()}
-          seen, outcomes = {}, {}
+          tests, done = {}, {}
           for line in open(sys.argv[1]):
               if not line.startswith('{'): continue
               e = json.loads(line)
-              if e.get('type') == 'testStart':
-                  for name in expected:
-                      if e['test']['name'].endswith(name):
-                          seen[e['test']['id']] = name
-              if e.get('type') == 'error': print(e.get('error','')[:500])
-              if e.get('type') == 'testDone' and e['testID'] in seen:
-                  n = seen[e['testID']]
-                  outcomes[n] = 'skipped' if e.get('skipped') else e['result']
-                  print(n, outcomes[n])
-          print('Missing', sorted(expected - outcomes.keys()))
-          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
+              if e['type']=='testStart': tests[e['test']['id']] = e['test']['name']
+              if e['type']=='error': print(e.get('error','')[:900])
+              if e['type']=='testDone' and not e.get('hidden'):
+                  name = tests[e['testID']]
+                  done[name] = 'skipped' if e.get('skipped') else e['result']
+                  print(name,done[name])
+          assert len(done)==10 and set(done.values())=={'success'}
           PY
-          exit "$status"
-      - name: Quota and contact compatibility
+          exit "${status:-0}"
+      - name: Check formatting on new code
         if: ${{ !cancelled() }}
         run: |
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true CONEST_QUOTA_NATIVE=0 CONEST_CONTACT_NATIVE=0 FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/sync_quota_test.dart test/contact_core_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)"
+          set -eu
+          dart format -o show lib/main.dart > "$RUNNER_TEMP/main"
+          dart format -o show test/messenger_controller_shard_11_cases.dart > "$RUNNER_TEMP/shard"
+          grep -F 'AppModeSelector(controller: widget.controller)' "$RUNNER_TEMP/main"
+          python3 - "$RUNNER_TEMP/shard" <<'PY'
+          import sys
+          def case(path):
+              s=open(path).read()
+              return s[s.index("testWidgets('standalone settings"):s.index('const releaseChannels')].strip()
+          assert case(sys.argv[1]) == case('test/messenger_controller_shard_11_cases.dart')
+          PY
+      - name: Analyze touched paths
+        if: ${{ !cancelled() }}
+        run: flutter analyze --no-pub lib/main.dart test/messenger_controller_shard_11_cases.dart
       - name: Verify tracked files
         if: ${{ always() }}
         run: git diff --exit-code --quiet HEAD
