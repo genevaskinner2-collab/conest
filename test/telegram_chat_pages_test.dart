@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/build_info.dart';
 import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
@@ -8,6 +9,7 @@ import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import 'support/fake_td_engine.dart';
 
@@ -100,6 +102,40 @@ void main() {
 
   Finder next(String list) => find.byKey(ValueKey('telegram-next-chats-$list'));
   Finder tab(String list) => find.byKey(ValueKey('telegram-tab-$list'));
+
+  // Run once per release channel with --dart-define=CONEST_BUILD_CHANNEL=...
+  const channel = String.fromEnvironment('CONEST_BUILD_CHANNEL');
+  testWidgets(
+    'M30 release chat search stays local on $channel',
+    (tester) async {
+      final build = await ConestBuildInfo.load(
+        packageInfoLoader: () async => PackageInfo(
+          appName: 'Conest',
+          packageName: 'conest',
+          version: '0.4.3',
+          buildNumber: '1',
+        ),
+      );
+      expect(build.channel.label, channel);
+      engine.addChat(30, 'Second thread');
+      await show(tester, canary: build.canaryFeatures);
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsOneWidget);
+      final before = engine.requests.length;
+      final search = find.byKey(const ValueKey('telegram-search'));
+      expect(search, findsOneWidget, reason: 'Missing chat filter on $channel');
+      await tester.enterText(search, 'SECOND');
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(find.text('Second thread'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsOneWidget);
+      expect(client.chats[10]!.unread, 3);
+      expect(engine.requests, hasLength(before));
+    },
+    skip: channel != 'canary' && channel != 'nightly',
+  );
 
   testWidgets(
     'M30 chat 101 appears without sending the filter or marking read',
