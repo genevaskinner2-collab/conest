@@ -68,7 +68,7 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['resume','missing','cancel']) {
+            for (final scenario in ["resume","missing","cancel","truncated","corrupt"]) {
               test('durable linked transfer $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
@@ -201,8 +201,25 @@ jobs:
                 final partial = File(p.join(root.path,'attachments',saved.relativePath));
                 expect(await partial.length(),length);
                 stdout.writeln('recovery=$scenario checkpoint=${saved.bytesTransferred} blocks=${offsets.length} beforeRestartMs=${elapsed.elapsedMilliseconds}');
-                final missing = scenario == 'missing';
-                if (missing) { await partial.delete(); }
+                final missing = scenario == 'missing' || scenario == 'truncated';
+                if (scenario == 'missing') { await partial.delete(); }
+                if (scenario == 'truncated') {
+                  final handle = await partial.open(mode:FileMode.append);
+                  try { await handle.truncate(length-1); } finally { await handle.close(); }
+                  expect(await partial.length(),length-1);
+                }
+                if (scenario == 'corrupt') {
+                  final at = offsets.first+53;
+                  final handle = await partial.open(mode:FileMode.append);
+                  try {
+                    await handle.setPosition(at);
+                    expect(await handle.readByte(),sample(at));
+                    await handle.setPosition(at);
+                    await handle.writeByte(sample(at)^1);
+                    await handle.flush();
+                  } finally { await handle.close(); }
+                  expect(await partial.length(),length);
+                }
                 await disk.closeGroupHistory();
                 disk = open();
                 await start();
@@ -243,6 +260,37 @@ jobs:
                   return;
                 }
                 await alice.resumeAttachment(id);
+                if (scenario == 'corrupt') {
+                  await _waitForIroh(() {
+                    poll();
+                    expect(alice.attachmentAvailableLocally(id),isFalse);
+                    return alice.attachmentTransferProgress(id) == null;
+                  },timeout:const Duration(seconds:30),reason:'corrupt partial not rejected');
+                  expect(await alice.attachmentCachePathFor(id),isNull);
+                  expect(await partial.exists(),isFalse);
+                  expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
+                  expect(offsets.intersection(after),isEmpty);
+                  await stop();
+                  disk = open();
+                  final failed = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+                  stdout.writeln('recovery=$scenario state=${failed.state.name} journalBytes=${failed.bytesTransferred}');
+                  expect(failed.state,TransferState.failed);
+                  expect(failed.lastError,contains('integrity verification failed'));
+                  await disk.closeGroupHistory();
+                  disk = open();
+                  await start();
+                  await _waitForIroh(() => alice.attachmentAwaitingAcceptance(id),reason:'fresh consent not requested');
+                  expect(alice.attachmentAvailableLocally(id),isFalse);
+                  expect(alice.attachmentTransferProgress(id),0.0);
+                  expect(await alice.attachmentCachePathFor(id),isNull);
+                  await alice.flushPendingChanges();
+                  final cleared = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+                  expect(cleared.completedChunks,isEmpty);
+                  expect(cleared.bytesTransferred,0);
+                  expect(cleared.relativePath,isEmpty);
+                  stdout.writeln('recovery=$scenario verified integrity failure, zero saved progress and explicit consent on reopen');
+                  return;
+                }
                 var last = missing ? 0.0 : progress;
                 try {
                   await _waitForIroh(() {
@@ -307,8 +355,8 @@ jobs:
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+3: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in resume missing cancel; do
+          grep -Fq '+5: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in resume missing cancel truncated corrupt; do
             grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
           done
       - name: Check tracked files and lockfiles
