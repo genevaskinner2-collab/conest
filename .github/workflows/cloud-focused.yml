@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 delayed history delivery across restart at 4c6f181879
+run-name: M33 own-device file pacing and cancellation at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Delay an in-process history response across deletion and restart
+      - name: Check deferred file blocks, capacity and cancellation
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -68,193 +68,123 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['saved-live', 'direct-live', 'saved-off', 'direct-off', 'saved-restart', 'direct-restart']) {
-              test('delayed history after deletion $scenario', () async {
-                final root = await Directory.systemTemp.createTemp('link-history-');
-                addTearDown(() async {
-                  for (var attempt = 0; await root.exists(); attempt++) {
-                    try {
-                      await root.delete(recursive: true);
-                    } on FileSystemException {
-                      if (attempt >= 20) { rethrow; }
-                      await Future<void>.delayed(const Duration(milliseconds: 50));
-                    }
-                  }
-                  expect(await root.exists(), isFalse);
-                });
-                VaultStore open() => VaultStore(
-                  vaultFileProvider: () async => File('${root.path}/data'),
-                  keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
-                );
-                final timeout = MessengerController.historyAskTimeout;
-                addTearDown(() { MessengerController.historyAskTimeout = timeout; });
-                MessengerController.historyAskTimeout = const Duration(seconds: 2);
+            for (final scenario in ['steady','paused','metered','deleted','revoked','saturated']) {
+              test('own file serving turn $scenario', () async {
                 final network = _InProcessIrohNetwork();
-                bool Function(RelayEnvelope)? capture;
-                final relay = _FakeRelayClient(shouldBlackholeStore: (_, _, _, _, envelope) => capture?.call(envelope) ?? false);
-                Future<MessengerController> start(String name, {bool restart = false}) async {
+                final relay = _FakeRelayClient();
+                var now = DateTime.now().toUtc();
+                Future<MessengerController> make(String name) async {
                   final c = await _createController(
-                    relayClient: relay, displayName: name,
-                    createIdentity: !restart,
+                    displayName: name,
+                    relayClient: relay,
+                    nowProvider: () => now,
                     transportRegistryFactory: network.registry,
-                    vaultStore: name == 'Phone' ? open() : null,
-                    attachmentRootProvider: name == 'Phone' ? () async => root : null,
                   );
+                  addTearDown(c.dispose);
                   return c;
                 }
-                final alice = await start('Alice');
-                addTearDown(alice.dispose);
-                final bob = await start('Bob');
-                addTearDown(bob.dispose);
-                var phone = await start('Phone');
-                var alive = true;
-                addTearDown(() async {
-                  if (alive) {
-                    try { await phone.flushPendingChanges(); } finally { phone.dispose(); }
-                  }
-                });
-                final saved = scenario.startsWith('saved-');
-                final phoneId = phone.identity!.deviceId;
-                final sourceId = alice.identity!.deviceId;
-                final bobId = bob.identity!.deviceId;
-                final target = saved ? phoneId : bobId;
-                final origin = saved ? sourceId : bobId;
-                final sender = saved ? alice : bob;
-                if (!saved) {
-                  await _pairControllers(alice, bob);
-                  await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
-                    ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off)));
-                }
-                final recipient = saved ? alice.savedMessagesContact! : bob.contactByDeviceId(sourceId)!;
-                for (final body in ['remove', 'keep']) {
-                  await sender.sendMessage(contact: recipient, body: body);
-                }
-                await _waitForIroh(() {
-                  unawaited(alice.pollNow());
-                  return alice.messagesFor(origin).length == 2;
-                }, reason: 'source did not receive both rows');
-                final removed = alice.messagesFor(origin).singleWhere((m) => m.body == 'remove');
-                final sibling = alice.messagesFor(origin).singleWhere((m) => m.body == 'keep');
-                expect(removed.outbound, saved);
-                int copies(ChatMessage row) => phone.messagesFor(target).where((m) => m.id == row.id && !m.deleted && m.body == row.body).length;
-                var round = 0;
-                Future<void> settle(int previous) async {
-                  round++;
-                  void report() {
-                    final peers = phone.ownSyncStatus().peers;
-                    stdout.writeln('round=$round chat=$scenario served=${alice.historyPagesServedForTesting(phoneId)} asks=${phone.historyAsksForTesting} pending=${peers.firstOrNull?.asked} deferred=${peers.firstOrNull?.deferred} retained=${copies(sibling)} matched=${copies(removed)}');
-                  }
-                  try {
-                  await _waitForIroh(() {
-                    unawaited(alice.pollNow());
-                    unawaited(phone.pollNow());
-                    final peers = phone.ownSyncStatus().peers;
-                    return alice.historyPagesServedForTesting(phoneId) > previous &&
-                        peers.length == 1 && peers.single.asked == 0 && peers.single.deferred == 0;
-                  }, reason: 'history request did not complete at round $round', timeout: const Duration(seconds: 10));
-                  } finally { report(); }
-                  await phone.flushPendingChanges();
-                  final pages = alice.historyPagesServedForTesting(phoneId) - previous;
-                  expect(pages, inInclusiveRange(1, 2), reason: 'single chat must finish before attempts are exhausted');
-                  expect(copies(sibling), 1);
-                }
-                Future<void> restart() async {
-                  await phone.flushPendingChanges();
-                  phone.dispose();
-                  alive = false;
-                  phone = await start('Phone', restart: true);
-                  alive = true;
-                  expect(phone.identity!.deviceId, phoneId);
-                  expect(phone.identity!.accountId, alice.identity!.accountId);
-                  expect(copies(sibling), 1);
-                }
+                final alice = await make('Alice');
+                final bob = await make('Bob');
+                final phone = await make('Phone');
+                await _pairControllers(alice, bob);
                 await link(alice, phone, [bob]);
-                await settle(0);
-                expect(copies(removed), 1);
-                // Use the normal retry interval for the delayed request.
-                MessengerController.historyAskTimeout = timeout;
-                final previous = alice.historyPagesServedForTesting(phoneId);
-                final initialAsks = phone.historyAsksForTesting;
-                final held = <RelayEnvelope>[];
-                final observed = <String>[];
-                capture = (envelope) {
-                  observed.add(envelope.kind);
-                  if (envelope.senderDeviceId != sourceId || envelope.recipientDeviceId != phoneId || envelope.kind != 'account_sync') {
-                    return false;
-                  }
-                  if (!held.any((e) => e.messageId == envelope.messageId)) { held.add(envelope); }
-                  return true;
-                };
-                network.holdEnvelope = (envelope) async => capture!(envelope);
-                phone.askHistoryForTesting(sourceId);
-                expect(phone.historyAsksForTesting, initialAsks + 1);
-                try {
+                final device = phone.identity!.deviceId;
+                final peer = bob.identity!.deviceId;
                 await _waitForIroh(() {
-                  unawaited(alice.pollNow());
-                  return alice.historyPagesServedForTesting(phoneId) == previous + 1 &&
-                      alice.historyPageTimersForTesting == 0 &&
-                      held.isNotEmpty;
-                }, reason: 'response did not leave the sender');
-                } finally {
-                  stdout.writeln('held history $scenario pages=${alice.historyPagesServedForTesting(phoneId)-previous} frames=${observed.take(8).toList()} timers=${alice.historyPageTimersForTesting}');
+                  for (final c in [phone, bob, alice]) { unawaited(c.pollNow()); }
+                  return alice.ownDevices.any((d) => d.deviceId == device) &&
+                      bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty;
+                }, reason: 'link did not settle');
+                final many = scenario == 'saturated';
+                final ids = <String>[];
+                const size = 200 * 1024;
+                for (var n = 0; n < (many ? 10 : 1); n++) {
+                  final name = 'turn-$n.bin';
+                  final bytes = Uint8List(size);
+                  for (var j = 0; j < bytes.length; j += 7) { bytes[j] = (j * 31 + n) & 255; }
+                  await phone.sendAttachment(contact: phone.contacts.single, bytes: bytes, fileName: name);
+                  String? id;
+                  await _waitForIroh(() {
+                    for (final c in [alice, phone, bob]) { unawaited(c.pollNow()); }
+                    id = alice.messagesFor(peer).where((m) => m.attachment?.fileName == name).firstOrNull?.attachment?.id;
+                    return id != null && alice.attachmentAvailableLocally(id!);
+                  }, timeout: const Duration(seconds: 20), reason: 'file missing at $n');
+                  ids.add(id!);
+                  now = now.add(const Duration(seconds: 10));
                 }
-                await Future<void>.delayed(const Duration(milliseconds: 100));
-                final delayed = held.toList();
-                stdout.writeln('held history $scenario count=${delayed.length} awaitingAck=${alice.queuedSyncForTesting("history_page", phoneId)}');
-                expect(phone.ownSyncStatus().peers.single.asked, 1);
-                await phone.deleteMessage(
-                  contact: saved ? phone.savedMessagesContact! : phone.contactByDeviceId(bobId)!,
-                  messageId: removed.id,
-                );
-                await phone.flushPendingChanges();
-                expect(copies(removed), 0);
-                final disk = await open().load();
-                final rows = disk.conversations.where((c) => c.peerDeviceId == target).expand((c) => c.messages);
-                expect(rows.where((m) => m.id == removed.id), isEmpty);
-                expect(rows.where((m) => m.id == sibling.id), hasLength(1));
-                final live = scenario.endsWith('-live');
-                final disabled = scenario.endsWith('-off');
-                if (!live) {
-                  await restart();
-                  expect(phone.historyAsksForTesting, 0);
-                  expect(phone.ownSyncStatus().peers.single.asked, 0);
-                }
-                if (disabled) {
-                  final prefs = phone.identity!.connectivity;
-                  final category = saved ? SyncCategory.saved : SyncCategory.messages;
-                  await phone.updateGlobalConnectivity(prefs.copyWith(
-                    ownDeviceSync: prefs.ownDeviceSync.withCategory(category, SyncAmount.off),
-                  ));
-                  expect(phone.identity!.connectivity.ownDeviceSync.allows(category), isFalse);
-                }
-                expect(copies(removed), 0);
-                var received = 0;
-                phone.afterOwnSyncDecryptionForTesting = (type) async {
-                  if (type == 'history_page') { received++; }
+                expect(ids.toSet(), hasLength(ids.length));
+                final route = (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!);
+                final attempts = <String>[];
+                network.onAttachmentRange = (path, range, _) async {
+                  if (path == route) { attempts.add(range.attachmentId); }
                 };
-                for (final envelope in delayed) {
-                  relay.deliverDirectly(phoneId, envelope);
+                Future<void> ask(int n) => alice.serveOwnBlockForTesting(device, {
+                  'attachmentId': ids[n], 'index': 0, 'senderIrohBinaryVersion': 1,
+                });
+                int timers() => alice.ownServeTimerCountForTesting;
+                DateTime? busy() => alice.ownServeBusyUntilForTesting(device);
+                expect(timers(), 0);
+                for (final id in ids) { expect(await alice.ownDeviceServesForTesting(device,id),isTrue); }
+                await ask(0);
+                expect(attempts, [ids.first]);
+                final first = busy()!;
+                final cost = first.difference(now);
+                expect(cost, Duration(microseconds: (size * 1e6 / alice.ownDeviceSyncPolicy.steadyBytesPerSecond).ceil()));
+                final registered = <Timer>[];
+                final count = many ? 8 : 1;
+                for (var i = 1; i <= count; i++) {
+                  final index = many ? i : 0;
+                  await runZoned(() => ask(index), zoneSpecification: ZoneSpecification(
+                    createTimer: (self,parent,zone,duration,callback) {
+                      final t = parent.createTimer(zone,duration,callback);
+                      if (duration == cost * i) { registered.add(t); }
+                      return t;
+                    },
+                  ));
+                  expect(timers(), i);
+                  expect(busy(), first.add(cost * i));
+                  await ask(index);
+                  expect(timers(), i);
+                  expect(busy(), first.add(cost * i));
                 }
-                await phone.pollNow();
-                await _waitForIroh(() { unawaited(phone.pollNow()); return received > 0; }, reason: 'held history page was not received');
-                await Future<void>.delayed(Duration.zero);
-                await phone.flushPendingChanges();
-                expect(received, 1);
-                expect(phone.historyAsksForTesting, live ? initialAsks + 1 : 0);
-                expect(alice.historyPagesServedForTesting(phoneId), previous + 1);
-                expect(phone.ownSyncStatus().peers.single.asked, 0);
-                final after = copies(removed);
-                expect(after, lessThanOrEqualTo(1));
-                expect(copies(sibling), 1);
-                if (live || disabled) { expect(after, 0); }
-                final finalAsks = phone.historyAsksForTesting;
-                await restart();
-                expect(copies(removed), after);
-                expect(phone.historyAsksForTesting, 0);
-                stdout.writeln('delayed=$scenario delivered=$received asksAtDelivery=$finalAsks before=0 after=$after reopened=${copies(removed)} sibling=${copies(sibling)}');
-                if (const bool.fromEnvironment('REQUIRE_ABSENT') && !live && !disabled) {
-                  expect(after, 0, reason: 'delayed page restored deletion $scenario');
+                expect(registered, hasLength(count));
+                expect(registered.every((t) => t.isActive), isTrue);
+                final reserved = busy()!;
+                if (many) {
+                  for (var n = 0; n < 32; n++) { await ask(9); }
+                  expect(timers(), 8);
+                  expect(busy(), reserved);
                 }
+                expect(attempts, [ids.first]);
+                if (scenario == 'paused') { await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused); }
+                if (scenario == 'metered') { alice.onConnectivityChanged(interfaceLabel: 'mobile'); }
+                if (scenario == 'deleted') {
+                  await alice.deleteMessage(contact: alice.contactByDeviceId(peer)!, messageId: alice.messageForAttachment(ids.first)!.id);
+                  expect(alice.messageForAttachment(ids.first), isNull);
+                }
+                if (scenario == 'revoked' || many) {
+                  await alice.revokeAccountDevice(device);
+                  expect(registered.every((t) => !t.isActive), isTrue);
+                  expect(timers(), 0);
+                  expect(busy(), isNull);
+                  for (final id in ids) { expect(alice.ownServingHeldForTesting(device,id),isFalse); }
+                  await ask(0);
+                  expect(busy(), isNull);
+                }
+                final immediately = timers();
+                now = first;
+                if (scenario == 'steady') {
+                  await _waitForIroh(() => attempts.length >= 2, reason: 'steady turn missing');
+                  expect(attempts, [ids.first,ids.first]);
+                  expect(busy(), reserved);
+                } else {
+                  await Future<void>.delayed(cost + const Duration(milliseconds: 150));
+                  expect(attempts, [ids.first]);
+                  if (scenario != 'revoked' && !many) { expect(busy(), first); }
+                }
+                expect(timers(), 0);
+                expect(registered.every((t) => !t.isActive), isTrue);
+                stdout.writeln('pacing=$scenario queued=$count immediate=$immediately final=${timers()} attempts=${attempts.length} remainingUs=${busy()?.difference(now).inMicroseconds}');
               });
             }
           }
@@ -279,30 +209,14 @@ jobs:
           offline() {
             sudo unshare --net /bin/bash -ec '
               ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "delayed history after deletion" test/messenger_controller_test.dart "${@:3}"
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "own file serving turn" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
           grep -Fq '+6: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in saved-live direct-live saved-off direct-off saved-restart direct-restart; do
-            grep -Fq "delayed=$label " "$RUNNER_TEMP/result.log"
+          for label in steady paused metered deleted revoked saturated; do
+            grep -Fq "pacing=$label " "$RUNNER_TEMP/result.log"
           done
-          if offline --dart-define=REQUIRE_ABSENT=true > "$RUNNER_TEMP/strict.log" 2>&1; then
-            echo "Both preservation conditions held"
-          else
-            grep -E 'delayed=|delayed page restored deletion|Some tests failed' "$RUNNER_TEMP/strict.log"
-            python3 - "$RUNNER_TEMP/strict.log" <<'PY'
-          import sys
-          from pathlib import Path
-          log = Path(sys.argv[1]).read_text()
-          failures = [line for line in log.splitlines() if '[E]' in line]
-          reasons = ['delayed page restored deletion ' + label for label in ('saved-restart', 'direct-restart')]
-          assert 'Some tests failed' in log
-          assert 0 < len(failures) == sum(r in log for r in reasons)
-          assert 'Exception:' not in log and 'Error:' not in log
-          assert all(any('deletion ' + tag + ' [E]' in f for tag in ('saved-restart', 'direct-restart')) for f in failures)
-          PY
-          fi
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
