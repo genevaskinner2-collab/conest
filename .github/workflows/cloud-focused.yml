@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 alternate holder discovery on manual and automatic resume at 4c6f181879
+run-name: M33 holder discovery after manual retry and automatic resume at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -68,7 +68,7 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['manual','automatic']) {
+            for (final scenario in ['automatic','manual']) {
               test('durable linked transfer $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
@@ -251,13 +251,25 @@ jobs:
                 final sources = alice.blockSourcesForTesting(id)!;
                 if (manual) { await alice.resumeAttachment(id); }
                 final watch = Stopwatch()..start();
-                while (!sources.contains(secondary) && watch.elapsed < const Duration(seconds:8)) {
+                var retried = false;
+                while (!sources.contains(secondary) && watch.elapsed < const Duration(seconds:40)) {
+                  if (manual && !retried && watch.elapsed >= const Duration(seconds:10)) {
+                    expect(alice.attachmentTransferProgress(id),progress);
+                    expect(alice.pauseStateFor(id)?.pausedByMe,isFalse);
+                    stdout.writeln('recovery=$scenario retryAtMs=${watch.elapsedMilliseconds} queries=$queries');
+                    retried = true;
+                    alice.retryAttachment(id);
+                  }
                   poll();
                   await Future<void>.delayed(const Duration(milliseconds:50));
                 }
                 final learned = sources.contains(secondary);
                 stdout.writeln('recovery=$scenario queries=$queries learned=$learned elapsedMs=${watch.elapsedMilliseconds} progress=${alice.attachmentTransferProgress(id)}');
                 if (!learned) {
+                  expect(manual,isTrue);
+                  expect(retried,isTrue);
+                  expect(queries,0);
+                  expect(after,isEmpty);
                   expect(alice.attachmentTransferProgress(id),progress);
                   alice.askForOtherSourcesForTesting(id,forgetDevice:alternate);
                   await _waitForIroh(() { poll(); return sources.contains(secondary); },reason:'explicit rediscovery failed');
@@ -301,6 +313,7 @@ jobs:
                 expect(alice.attachmentAvailableLocally(id),isTrue);
                 expect(await alice.attachmentCachePathFor(id),file.path);
                 stdout.writeln('recovery=$scenario verified bytes=$pos blocks=${descriptor.effectiveChunkCount} ms=${elapsed.elapsedMilliseconds}');
+                expect(learned,isTrue,reason:'resume did not rediscover the available holder');
               }, timeout: const Timeout(Duration(minutes: 6)));
             }
           }
@@ -328,8 +341,20 @@ jobs:
               exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "durable linked transfer" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
-          offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/result.log"
+          result="$RUNNER_TEMP/result.log"
+          if offline > "$result" 2>&1; then
+            cat "$result"
+            grep -Fq '+2: All tests passed!' "$result"
+          else
+            cat "$result"
+            grep -Fq '+1 -1: Some tests failed.' "$result"
+            test "$(grep -Fc '[E]' "$result")" -eq 1
+            grep -Fq 'durable linked transfer manual [E]' "$result"
+            grep -Fq 'resume did not rediscover the available holder' "$result"
+            grep -Fq 'recovery=manual explicitQueries=1 learnedAfterHook=true' "$result"
+            grep -Fq 'recovery=automatic queries=1 learned=true' "$result"
+            if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
+          fi
           for label in manual automatic; do
             grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
           done
