@@ -118,6 +118,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   int? _replyRevision;
   Object? _targetRoom;
   MatrixTimeline? _loadingTimeline;
+  MatrixTimeline? _emptyPageTimeline;
   bool _handlingInvite = false;
   bool _acceptingInvite = false;
   bool _sending = false;
@@ -162,6 +163,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _partnerStateFor = null;
     _partnerStateRoom = null;
     _loadingTimeline = null;
+    _emptyPageTimeline = null;
     _handlingInvite = false;
     _acceptingInvite = false;
     _sending = false;
@@ -316,7 +318,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     // old page is still pending. The new cursor must be usable immediately.
     final timeline = _client.timeline(widget.roomId);
     if (!identical(_loadingTimeline, timeline)) _loadingTimeline = null;
+    if (!identical(_emptyPageTimeline, timeline)) _emptyPageTimeline = null;
     if (timeline.isEmpty &&
+        _emptyPageTimeline == null &&
         _client.hasOlder(widget.roomId) &&
         _loadingTimeline == null) {
       unawaited(_loadOlder());
@@ -412,7 +416,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         identical(_loadingTimeline, timeline);
     setState(() => _loadingTimeline = timeline);
     try {
-      await client.loadOlder(roomId);
+      final more = await client.loadOlder(roomId);
+      // An unrelated sync notification must not keep walking empty pages.
+      // A new timeline can still load automatically after a gap.
+      if (pending()) {
+        _emptyPageTimeline = more && timeline.isEmpty ? timeline : null;
+      }
     } catch (error) {
       if (pending() && _canAct(generation)) {
         _show('Could not load history: $error');
