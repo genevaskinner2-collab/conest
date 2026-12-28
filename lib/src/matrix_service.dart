@@ -601,11 +601,14 @@ class MatrixClientService extends ChangeNotifier {
             .toList();
         final end = page['end'] as String?;
         before.prependPage(events);
+        // A filtered /messages page can be empty before history ends.
+        // Leave the next request to the caller, but never repeat a cursor.
+        final more = end != null && end != _olderFrom[roomId];
         _olderFrom[roomId] = end;
-        if (end == null || events.isEmpty) _exhausted.add(roomId);
+        if (!more) _exhausted.add(roomId);
         _pages.remove(roomId);
         _notify();
-        return end != null && events.isNotEmpty;
+        return more;
       } catch (_) {
         if (!current()) return hasOlder(roomId);
         rethrow;
