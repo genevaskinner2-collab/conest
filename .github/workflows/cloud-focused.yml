@@ -90,7 +90,8 @@ jobs:
                 addTearDown(() { MessengerController.historyAskTimeout = timeout; });
                 MessengerController.historyAskTimeout = const Duration(seconds: 2);
                 final network = _InProcessIrohNetwork();
-                final relay = _FakeRelayClient();
+                bool Function(RelayEnvelope)? capture;
+                final relay = _FakeRelayClient(shouldBlackholeStore: (_, _, _, _, envelope) => capture?.call(envelope) ?? false);
                 Future<MessengerController> start(String name, {bool restart = false}) async {
                   final c = await _createController(
                     relayClient: relay, displayName: name,
@@ -175,21 +176,28 @@ jobs:
                 final previous = alice.historyPagesServedForTesting(phoneId);
                 final initialAsks = phone.historyAsksForTesting;
                 final held = <RelayEnvelope>[];
-                network.holdEnvelope = (envelope) async {
+                final observed = <String>[];
+                capture = (envelope) {
+                  observed.add(envelope.kind);
                   if (envelope.senderDeviceId != sourceId || envelope.recipientDeviceId != phoneId || envelope.kind != 'account_sync') {
                     return false;
                   }
-                  held.add(envelope);
+                  if (!held.any((e) => e.messageId == envelope.messageId)) { held.add(envelope); }
                   return true;
                 };
+                network.holdEnvelope = (envelope) async => capture!(envelope);
                 phone.askHistoryForTesting(sourceId);
                 expect(phone.historyAsksForTesting, initialAsks + 1);
+                try {
                 await _waitForIroh(() {
                   unawaited(alice.pollNow());
                   return alice.historyPagesServedForTesting(phoneId) == previous + 1 &&
                       alice.historyPageTimersForTesting == 0 &&
                       held.isNotEmpty;
                 }, reason: 'response did not leave the sender');
+                } finally {
+                  stdout.writeln('held history $scenario pages=${alice.historyPagesServedForTesting(phoneId)-previous} frames=${observed.take(8).toList()} timers=${alice.historyPageTimersForTesting}');
+                }
                 await Future<void>.delayed(const Duration(milliseconds: 100));
                 final delayed = held.toList();
                 stdout.writeln('held history $scenario count=${delayed.length} awaitingAck=${alice.queuedSyncForTesting("history_page", phoneId)}');
@@ -224,11 +232,11 @@ jobs:
                 phone.afterOwnSyncDecryptionForTesting = (type) async {
                   if (type == 'history_page') { received++; }
                 };
-                await _waitForIroh(() => network.bridges[phone.identity!.irohEndpointId]?._inbound.hasListener == true, reason: 'receiver not listening');
                 for (final envelope in delayed) {
-                  network.inject(phone.identity!, alice.identity!.irohEndpointId!, envelope);
+                  relay.deliverDirectly(phoneId, envelope);
                 }
-                await _waitForIroh(() => received > 0, reason: 'held history page was not received');
+                await phone.pollNow();
+                await _waitForIroh(() { unawaited(phone.pollNow()); return received > 0; }, reason: 'held history page was not received');
                 await Future<void>.delayed(Duration.zero);
                 await phone.flushPendingChanges();
                 expect(received, 1);
