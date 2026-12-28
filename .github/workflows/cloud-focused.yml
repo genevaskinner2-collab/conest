@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 per-device pacing under selective revocation at 4c6f181879
+run-name: M33 linked transfer checkpoint and restart at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Check deferred file blocks, capacity and cancellation
+      - name: Verify encrypted linked transfer recovery
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -68,167 +68,176 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['steady','paused','metered','deleted','revoked','saturated','isolated']) {
-              test('own file serving turn $scenario', () async {
+            for (final scenario in ['resume']) {
+              test('durable linked transfer $scenario', () async {
+                final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
                 final relay = _FakeRelayClient();
-                var now = DateTime.now().toUtc();
-                Future<MessengerController> make(String name) async {
-                  final c = await _createController(
-                    displayName: name,
-                    relayClient: relay,
-                    nowProvider: () => now,
-                    transportRegistryFactory: network.registry,
+                VaultStore open() => VaultStore(
+                  vaultFileProvider: () async => File(p.join(root.path,'vault')),
+                  keyProvider: FileVaultKeyProvider(fileProvider: () async => File(p.join(root.path,'key'))),
+                );
+                var disk = open();
+                var running = false;
+                late MessengerController alice;
+                Future<void> start({bool fresh = false}) async {
+                  alice = await _createController(
+                    displayName: 'Alice', relayClient: relay, vaultStore: disk,
+                    createIdentity: fresh, transportRegistryFactory: network.registry,
+                    attachmentRootProvider: () async => Directory(p.join(root.path,'attachments')),
                   );
+                  running = true;
+                }
+                Future<void> stop() async {
+                  await alice.flushPendingChanges();
+                  alice.dispose();
+                  running = false;
+                  await alice.flushPendingChanges();
+                  await disk.closeGroupHistory();
+                }
+                addTearDown(() async {
+                  if (running) { await stop(); } else { await disk.closeGroupHistory(); }
+                  for (var n = 0; await root.exists(); n++) {
+                    try { await root.delete(recursive:true); } on FileSystemException {
+                      if (n > 20) { rethrow; }
+                      await Future<void>.delayed(const Duration(milliseconds: 50));
+                    }
+                  }
+                });
+                Future<MessengerController> make(String name) async {
+                  final c = await _createController(displayName: name, relayClient: relay, transportRegistryFactory: network.registry);
                   addTearDown(c.dispose);
                   return c;
                 }
-                final alice = await make('Alice');
+                await start(fresh:true);
                 final bob = await make('Bob');
                 final phone = await make('Phone');
                 await _pairControllers(alice, bob);
                 await link(alice, phone, [bob]);
                 final device = phone.identity!.deviceId;
                 final peer = bob.identity!.deviceId;
+                final self = alice.identity!.deviceId;
+                void poll() {
+                  for (final c in [alice, phone, bob]) { unawaited(c.pollNow()); }
+                }
                 await _waitForIroh(() {
-                  for (final c in [phone, bob, alice]) { unawaited(c.pollNow()); }
+                  poll();
                   return alice.ownDevices.any((d) => d.deviceId == device) &&
-                      bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty;
+                      bob.linkedDevicesOf(self).isNotEmpty;
                 }, reason: 'link did not settle');
-                final isolated = scenario == 'isolated';
-                final many = scenario == 'saturated' || isolated;
-                final ids = <String>[];
-                const size = 200 * 1024;
-                for (var n = 0; n < (many ? 10 : 1); n++) {
-                  final name = 'turn-$n.bin';
-                  final bytes = Uint8List(size);
-                  for (var j = 0; j < bytes.length; j += 7) { bytes[j] = (j * 31 + n) & 255; }
-                  await phone.sendAttachment(contact: phone.contacts.single, bytes: bytes, fileName: name);
-                  String? id;
-                  await _waitForIroh(() {
-                    for (final c in [alice, phone, bob]) { unawaited(c.pollNow()); }
-                    id = alice.messagesFor(peer).where((m) => m.attachment?.fileName == name).firstOrNull?.attachment?.id;
-                    return id != null && alice.attachmentAvailableLocally(id!);
-                  }, timeout: const Duration(seconds: 20), reason: 'file missing at $n');
-                  ids.add(id!);
-                  now = now.add(const Duration(seconds: 10));
-                }
-                expect(ids.toSet(), hasLength(ids.length));
-                final otherAttempts = <String>[];
-                late final String other;
-                late final String otherEndpoint;
-                if (isolated) {
-                  final tablet = await make('Tablet');
-                  await tablet.updateGlobalConnectivity(tablet.identity!.connectivity.copyWith(
-                    ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.messages, SyncAmount.off)));
-                  await link(alice, tablet, [phone,bob]);
-                  other = tablet.identity!.deviceId;
-                  otherEndpoint = tablet.identity!.irohEndpointId!;
-                  await _waitForIroh(() {
-                    for (final c in [alice, phone, tablet, bob]) { unawaited(c.pollNow()); }
-                    return alice.ownDevices.any((d) => d.deviceId == other) &&
-                        alice.ownDevices.any((d) => d.deviceId == device);
-                  }, reason: 'two devices not listed');
-                  expect(await alice.ownDeviceServesForTesting(other, ids.first), isTrue);
-                }
-                final route = (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!);
-                final attempts = <String>[];
-                network.onAttachmentRange = (path, range, _) async {
-                  if (isolated && path == (route.$1, otherEndpoint)) { otherAttempts.add(range.attachmentId); }
-                  if (path == route) { attempts.add(range.attachmentId); }
-                };
-                Future<void> ask(int n) => alice.serveOwnBlockForTesting(device, {
-                  'attachmentId': ids[n], 'index': 0, 'senderIrohBinaryVersion': 1,
-                });
-                int timers() => alice.ownServeTimerCountForTesting;
-                DateTime? busy() => alice.ownServeBusyUntilForTesting(device);
-                expect(timers(), 0);
-                for (final id in ids) { expect(await alice.ownDeviceServesForTesting(device,id),isTrue); }
-                await ask(0);
-                expect(attempts, [ids.first]);
-                final first = busy()!;
-                final cost = first.difference(now);
-                expect(cost, Duration(microseconds: (size * 1e6 / alice.ownDeviceSyncPolicy.steadyBytesPerSecond).ceil()));
-                final registered = <Timer>[];
-                final count = many ? 8 : 1;
-                for (var i = 1; i <= count; i++) {
-                  final index = many ? i : 0;
-                  await runZoned(() => ask(index), zoneSpecification: ZoneSpecification(
-                    createTimer: (self,parent,zone,duration,callback) {
-                      final t = parent.createTimer(zone,duration,callback);
-                      if (duration == cost * i) { registered.add(t); }
-                      return t;
-                    },
-                  ));
-                  expect(timers(), i);
-                  expect(busy(), first.add(cost * i));
-                  await ask(index);
-                  expect(timers(), i);
-                  expect(busy(), first.add(cost * i));
-                }
-                expect(registered, hasLength(count));
-                expect(registered.every((t) => t.isActive), isTrue);
-                final reserved = busy()!;
-                if (many) {
-                  for (var n = 0; n < 32; n++) { await ask(9); }
-                  expect(timers(), 8);
-                  expect(busy(), reserved);
-                }
-                expect(attempts, [ids.first]);
-                if (scenario == 'paused') { await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused); }
-                if (scenario == 'metered') { alice.onConnectivityChanged(interfaceLabel: 'mobile'); }
-                if (scenario == 'deleted') {
-                  await alice.deleteMessage(contact: alice.contactByDeviceId(peer)!, messageId: alice.messageForAttachment(ids.first)!.id);
-                  expect(alice.messageForAttachment(ids.first), isNull);
-                }
-                if (isolated) {
-                  Future<void> requestOther() => alice.serveOwnBlockForTesting(other, {
-                    'attachmentId': ids.first, 'index': 0, 'senderIrohBinaryVersion': 1,
-                  });
-                  expect(alice.ownServeBusyUntilForTesting(other), isNull);
-                  await requestOther();
-                  expect(otherAttempts, [ids.first]);
-                  expect(alice.ownServeBusyUntilForTesting(other), first);
-                  await requestOther();
-                  expect(otherAttempts, [ids.first]);
-                  expect(timers(), 9);
-                  expect(busy(), reserved);
-                  expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
-                }
-                if (scenario == 'revoked' || many) {
-                  await alice.revokeAccountDevice(device);
-                  expect(registered.every((t) => !t.isActive), isTrue);
-                  expect(timers(), isolated ? 1 : 0);
-                  expect(busy(), isNull);
-                  if (isolated) {
-                    expect(alice.ownServingHeldForTesting(other, ids.first), isTrue);
-                    expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
+                await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast:true);
+                expect(phone.ownDeviceSyncPolicy.fastConfirmed,isTrue);
+                final route = (phone.identity!.irohEndpointId!,alice.identity!.irohEndpointId!);
+                final before = <int>{};
+                final after = <int>{};
+                var reopened = false;
+                var droppedCount = 0;
+                network.onAttachmentRange = (path,range,dropped) async {
+                  if (path != route) return;
+                  if (dropped) { droppedCount++; return; }
+                  if (reopened) {
+                    after.add(range.offset);
+                  } else {
+                    before.add(range.offset);
+                    if (before.length == 2) { network.droppedPairs.add(route); }
                   }
-                  for (final id in ids) { expect(alice.ownServingHeldForTesting(device,id),isFalse); }
-                  await ask(0);
-                  expect(busy(), isNull);
+                };
+                final length = scenario == 'resume' ? 100000000 : 9 * 1024 * 1024 + 17;
+                int sample(int i) => ((i * 131) ^ (i >> 7) ^ (i >> 19)) & 255;
+                Future<void> send() async {
+                  final data = Uint8List(length);
+                  for (var i = 0; i < length; i++) { data[i] = sample(i); }
+                  await phone.sendAttachment(contact:phone.contacts.single, bytes:data, fileName:'restart.bin');
                 }
-                final immediately = timers();
-                now = first;
-                if (scenario == 'steady') {
-                  await _waitForIroh(() => attempts.length >= 2, reason: 'steady turn missing');
-                  expect(attempts, [ids.first,ids.first]);
-                  expect(busy(), reserved);
-                } else {
-                  await Future<void>.delayed(cost + const Duration(milliseconds: 150));
-                  expect(attempts, [ids.first]);
-                  if (scenario != 'revoked' && !many) { expect(busy(), first); }
+                final elapsed = Stopwatch()..start();
+                await send();
+                stdout.writeln('recovery=$scenario offered bytes=$length ms=${elapsed.elapsedMilliseconds}');
+                String? found;
+                await _waitForIroh(() {
+                  poll();
+                  found = alice.messagesFor(peer).where((m) => m.attachment?.fileName == 'restart.bin').firstOrNull?.attachment?.id;
+                  return found != null && alice.attachmentTransferProgress(found!) != null;
+                }, timeout:const Duration(seconds: 30), reason:'linked attachment did not arrive');
+                final id = found!;
+                if (alice.attachmentAwaitingAcceptance(id)) { await alice.acceptIncomingAttachment(id); }
+                final descriptor = alice.messageForAttachment(id)!.attachment!;
+                final chunk = descriptor.chunkSize;
+                stdout.writeln('recovery=$scenario chunk=$chunk parts=${descriptor.effectiveChunkCount}');
+                try {
+                  await _waitForIroh(() {
+                    poll();
+                    return droppedCount > 0 && (alice.attachmentTransferProgress(id) ?? 0) > 0;
+                  }, timeout:const Duration(seconds: 30), reason:'no partial delivery');
+                } finally {
+                  stdout.writeln('recovery=$scenario offsets=${before.length} dropped=$droppedCount progress=${alice.attachmentTransferProgress(id)}');
                 }
-                if (isolated) {
-                  await _waitForIroh(() => otherAttempts.length >= 2, reason: 'unaffected device missed its turn');
-                  expect(otherAttempts, [ids.first,ids.first]);
-                  expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
-                  expect(attempts, [ids.first]);
+                await alice.pauseAttachment(id);
+                await Future<void>.delayed(const Duration(seconds:3));
+                final progress = alice.attachmentTransferProgress(id)!;
+                expect(progress,allOf(greaterThan(0),lessThan(1)));
+                expect(alice.attachmentAvailableLocally(id),isFalse);
+                expect(await alice.attachmentCachePathFor(id),isNull);
+                await stop();
+                disk = open();
+                final saved = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+                final offsets = saved.completedChunks.map((i) => i*chunk).toSet();
+                expect(offsets,isNotEmpty);
+                expect(offsets.difference(before),isEmpty);
+                expect(saved.chatDeviceId,peer);
+                expect(saved.pausedByMe,isTrue);
+                expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
+                expect(progress,saved.bytesTransferred / length);
+                final partial = File(p.join(root.path,'attachments',saved.relativePath));
+                expect(await partial.length(),length);
+                stdout.writeln('recovery=$scenario checkpoint=${saved.bytesTransferred} blocks=${offsets.length} beforeRestartMs=${elapsed.elapsedMilliseconds}');
+                await disk.closeGroupHistory();
+                disk = open();
+                await start();
+                expect(alice.identity!.deviceId,self);
+                expect(alice.identity!.irohEndpointId,route.$2);
+                expect(alice.attachmentAvailableLocally(id),isFalse);
+                expect(alice.attachmentTransferProgress(id),progress);
+                expect(alice.pauseStateFor(id)?.pausedByMe,isTrue);
+                reopened = true;
+                expect(network.droppedPairs.remove(route),isTrue);
+                await alice.resumeAttachment(id);
+                var last = progress;
+                try {
+                  await _waitForIroh(() {
+                    poll();
+                    final value = alice.attachmentTransferProgress(id);
+                    if (value != null) {
+                      expect(value,inInclusiveRange(last,1.0));
+                      last = value;
+                    }
+                    return alice.attachmentAvailableLocally(id);
+                  }, timeout:const Duration(minutes:3), reason:'transfer did not finish');
+                } finally {
+                  stdout.writeln('recovery=$scenario progress=$last postRestart=${after.length} repeated=${offsets.intersection(after).length} ms=${elapsed.elapsedMilliseconds}');
                 }
-                expect(timers(), 0);
-                expect(registered.every((t) => !t.isActive), isTrue);
-                stdout.writeln('pacing=$scenario queued=$count immediate=$immediately final=${timers()} other=${otherAttempts.length} attempts=${attempts.length} remainingUs=${busy()?.difference(now).inMicroseconds}');
-              });
+                expect(offsets.intersection(after),isEmpty);
+                expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
+                expect(alice.attachmentTransferProgress(id),isNull);
+                final file = File((await alice.attachmentCachePathFor(id))!);
+                var pos = 0;
+                await for (final block in file.openRead()) {
+                  for (final byte in block) {
+                    if (byte != sample(pos)) { fail('unexpected byte at $pos'); }
+                    pos++;
+                  }
+                }
+                expect(pos,length);
+                expect(await partial.exists(),isFalse);
+                await stop();
+                disk = open();
+                expect((await disk.load()).transferSessions.where((s) => s.id == id),isEmpty);
+                await disk.closeGroupHistory();
+                disk = open();
+                await start();
+                expect(alice.attachmentAvailableLocally(id),isTrue);
+                expect(await alice.attachmentCachePathFor(id),file.path);
+                stdout.writeln('recovery=$scenario verified bytes=$pos blocks=${descriptor.effectiveChunkCount} ms=${elapsed.elapsedMilliseconds}');
+              }, timeout: const Timeout(Duration(minutes: 6)));
             }
           }
           DART
@@ -252,13 +261,13 @@ jobs:
           offline() {
             sudo unshare --net /bin/bash -ec '
               ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "own file serving turn" test/messenger_controller_test.dart "${@:3}"
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "durable linked transfer" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+7: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in steady paused metered deleted revoked saturated isolated; do
-            grep -Fq "pacing=$label " "$RUNNER_TEMP/result.log"
+          grep -Fq '+1: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in resume; do
+            grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
           done
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
