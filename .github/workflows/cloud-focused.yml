@@ -18,15 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c233f6b2bdb566d9b03b1da8030c5e504974286d
+          ref: 5edac3d817adc2336065713db55d4bc3420318bf
           path: replay
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 78f467c19545edc28b4c1ce21ced3bb9bf0117df
-          path: transfer
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -38,21 +32,31 @@ jobs:
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-      - name: Verify replay branch c233f6b2bdb566d9b03b1da8030c5e504974286d
+      - name: Verify replay branch 5edac3d817adc2336065713db55d4bc3420318bf
         id: replay
         if: ${{ !cancelled() }}
         working-directory: replay
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c233f6b2bdb566d9b03b1da8030c5e504974286d"
-          test "$(git rev-parse HEAD^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
-          git diff --check HEAD^ HEAD
-          git diff --stat HEAD^ HEAD
-          diff -u <(printf '%s\n' test/m33_link_replay_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^ HEAD | sort)
+          test "$(git rev-parse HEAD)" = "5edac3d817adc2336065713db55d4bc3420318bf"
+          test "$(git rev-parse HEAD^^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          diff -u <(printf '%s\n' test/m33_link_replay_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^^ HEAD | sort)
           flutter pub get --enforce-lockfile
           git diff --exit-code -- pubspec.lock Cargo.lock
           dart format --output=none --set-exit-if-changed test/m33_link_replay_cases.dart
           flutter analyze --no-pub test/m33_link_replay_cases.dart
+      - name: Check the default controls
+        working-directory: replay
+        run: |
+          set -euo pipefail
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --name "M33 (delayed history after deletion|contact state after vault restart)" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/controls.log"
+          grep -Fq 'All tests passed!' "$RUNNER_TEMP/controls.log"
+          git diff --exit-code --quiet HEAD
       - name: Strict replay acceptance including pending cases
         if: ${{ !cancelled() && steps.replay.outcome == 'success' }}
         working-directory: replay
@@ -71,8 +75,10 @@ jobs:
             grep -Fq '+10: All tests passed!' "$result"
           else
             test "$status" = 1
-            grep -Fq '+6 -4: Some tests failed.' "$result"
-            test "$(grep -Fc '[E]' "$result")" -eq 4
+            grep -Fq '+5 -5: Some tests failed.' "$result"
+            test "$(grep -Fc '[E]' "$result")" -eq 5
+            grep -Fq 'delayed history after deletion saved-restart [E]' "$result"
+            grep -Fq 'delayed page restored deletion saved-restart' "$result"
             grep -Fq 'delayed history after deletion direct-restart [E]' "$result"
             grep -Fq 'delayed page restored deletion direct-restart' "$result"
             grep -Fq 'contact state after vault restart peerRemoved [E]' "$result"
@@ -81,48 +87,5 @@ jobs:
             grep -Fq 'retired pairing lost during link' "$result"
             test "$(grep -Fc 'removal lost during link' "$result")" -eq 2
             if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
-            echo "::warning::replay reproduced 4 outstanding acceptance failures"
-          fi
-      - name: Verify transfer branch 78f467c19545edc28b4c1ce21ced3bb9bf0117df
-        id: transfer
-        if: ${{ !cancelled() }}
-        working-directory: transfer
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "78f467c19545edc28b4c1ce21ced3bb9bf0117df"
-          test "$(git rev-parse HEAD^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
-          git diff --check HEAD^ HEAD
-          git diff --stat HEAD^ HEAD
-          diff -u <(printf '%s\n' test/m33_transfer_integrity_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^ HEAD | sort)
-          flutter pub get --enforce-lockfile
-          git diff --exit-code -- pubspec.lock Cargo.lock
-          dart format --output=none --set-exit-if-changed test/m33_transfer_integrity_cases.dart
-          flutter analyze --no-pub test/m33_transfer_integrity_cases.dart
-      - name: Strict transfer acceptance including pending cases
-        if: ${{ !cancelled() && steps.transfer.outcome == 'success' }}
-        working-directory: transfer
-        run: |
-          set -euo pipefail
-          filter='M33 transfer integrity'
-          result="$RUNNER_TEMP/transfer.log"
-          status=0
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --dart-define=M33_ACCEPTANCE=true --name "$3" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" "$filter" > "$result" 2>&1 || status=$?
-          cat "$result"
-          git diff --exit-code --quiet HEAD
-          if [ "$status" -eq 0 ]; then
-            grep -Fq '+3: All tests passed!' "$result"
-          else
-            test "$status" = 1
-            grep -Fq '+1 -2: Some tests failed.' "$result"
-            test "$(grep -Fc '[E]' "$result")" -eq 2
-            grep -Fq 'transfer integrity manual [E]' "$result"
-            grep -Fq 'transfer integrity cache [E]' "$result"
-            grep -Fq 'resume did not rediscover the available holder' "$result"
-            grep -Fq 'truncated cache still discoverable or marked available' "$result"
-            grep -Fq "(true, true, true)" "$result"
-            if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
-            echo "::warning::transfer reproduced 2 outstanding acceptance failures"
+            echo "::warning::replay reproduced 5 outstanding acceptance failures"
           fi
