@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 sequential transfer after manual resume and second reopen at 4c6f181879
+run-name: M33 completed cache availability across vault reopen at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Compare sequential recovery after automatic and manual resume
+      - name: Check intact, short and absent completed copies after reopen
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -68,8 +68,8 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['automatic','manual']) {
-              test('durable linked transfer $scenario', () async {
+              test('durable linked transfer cache consistency', () async {
+                const scenario = 'cache';
                 final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
                 final relay = _FakeRelayClient();
@@ -114,7 +114,6 @@ jobs:
                 final phone = await make('Phone');
                 await _pairControllers(alice, bob);
                 await link(alice, phone, [bob]);
-                final manual = scenario == 'manual';
                 final tablet = await make('Tablet');
                 await link(alice,tablet,[phone,bob]);
                 final alternate = tablet.identity!.deviceId;
@@ -188,7 +187,6 @@ jobs:
                   return alice.attachmentTransferProgress(id)==chunk/length;
                 }, timeout:const Duration(seconds:30),reason:'no sequential first block');
                 expect(before,[0]);
-                if (manual) { await alice.pauseAttachment(id); }
                 await _waitForIroh(() { poll(); return tablet.blockSourcesForTesting(id) != null; }, reason:'tablet did not receive offer', timeout:const Duration(seconds:20));
                 if (tablet.attachmentAwaitingAcceptance(id)) { await tablet.acceptIncomingAttachment(id); }
                 await _waitForIroh(() {
@@ -210,7 +208,7 @@ jobs:
                 expect(offsets,isNotEmpty);
                 expect(saved.completedChunks,[0]);
                 expect(saved.chatDeviceId,peer);
-                expect(saved.pausedByMe,manual);
+                expect(saved.pausedByMe,isFalse);
                 expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
                 expect(progress,saved.bytesTransferred / length);
                 final partial = File(p.join(root.path,'attachments',saved.relativePath));
@@ -232,43 +230,10 @@ jobs:
                 expect(alice.identity!.irohEndpointId,route.$2);
                 expect(alice.attachmentAvailableLocally(id),isFalse);
                 expect(alice.attachmentTransferProgress(id),progress);
-                expect(alice.pauseStateFor(id)?.pausedByMe,manual);
-                var sources = alice.blockSourcesForTesting(id)!;
-                if (manual) { await alice.resumeAttachment(id); }
-                final watch = Stopwatch()..start();
-                var retried = false;
-                while (!sources.contains(secondary) && watch.elapsed < const Duration(seconds:40)) {
-                  if (manual && !retried && watch.elapsed >= const Duration(seconds:10)) {
-                    expect(alice.attachmentTransferProgress(id),progress);
-                    expect(alice.pauseStateFor(id)?.pausedByMe,isFalse);
-                    stdout.writeln('recovery=$scenario retryAtMs=${watch.elapsedMilliseconds} queries=$queries');
-                    retried = true;
-                    alice.retryAttachment(id);
-                  }
-                  poll();
-                  await Future<void>.delayed(const Duration(milliseconds:50));
-                }
-                final learned = sources.contains(secondary);
-                stdout.writeln('recovery=$scenario queries=$queries learned=$learned elapsedMs=${watch.elapsedMilliseconds} progress=${alice.attachmentTransferProgress(id)}');
-                if (!learned) {
-                  expect(manual,isTrue);
-                  expect(retried,isTrue);
-                  expect(queries,0);
-                  expect(after,isEmpty);
-                  expect(alice.attachmentTransferProgress(id),progress);
-                  await stop();
-                  disk = open();
-                  final active = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
-                  expect(active.pausedByMe,isFalse);
-                  expect(active.completedChunks,[0]);
-                  expect(active.bytesTransferred,chunk);
-                  await disk.closeGroupHistory();
-                  disk = open();
-                  await start();
-                  sources = alice.blockSourcesForTesting(id)!;
-                  await _waitForIroh(() { poll(); return sources.contains(secondary); },timeout:const Duration(seconds:15), reason:'no alternate after second reopen');
-                  stdout.writeln('recovery=$scenario reopenQueries=$queries learnedAfterReopen=${sources.contains(secondary)}');
-                }
+                expect(alice.pauseStateFor(id)?.pausedByMe,isFalse);
+                final sources = alice.blockSourcesForTesting(id)!;
+                await _waitForIroh(() { poll(); return sources.contains(secondary); },timeout:const Duration(seconds:15), reason:'no alternate after automatic reopen');
+                expect(queries,greaterThan(0));
                 var last = progress;
                 try {
                   await _waitForIroh(() {
@@ -307,9 +272,39 @@ jobs:
                 expect(alice.attachmentAvailableLocally(id),isTrue);
                 expect(await alice.attachmentCachePathFor(id),file.path);
                 stdout.writeln('recovery=$scenario verified bytes=$pos blocks=${descriptor.effectiveChunkCount} ms=${elapsed.elapsedMilliseconds}');
-                expect(learned,isTrue,reason:'resume did not rediscover the available holder');
-              }, timeout: const Timeout(Duration(minutes: 6)));
-            }
+                expect(p.isWithin(p.join(root.path,'attachments','cache'),file.path),isTrue);
+                Future<bool> inspect(String label, int? size) async {
+                  final snapshot = alice.transferSnapshotFor(id)!;
+                  final local = alice.attachmentAvailableLocally(id);
+                  final path = await alice.attachmentCachePathFor(id);
+                  final usable = await alice.ownDeviceServesForTesting(alternate,id);
+                  final actual = await file.exists() ? await file.length() : null;
+                  stdout.writeln('recovery=cache state=$label size=$actual local=$local path=${path != null} serves=$usable phase=${snapshot.phase.name} reported=${snapshot.bytesTransferred}');
+                  expect(actual,size);
+                  expect(snapshot.totalBytes,length);
+                  expect(usable,label=='intact');
+                  if (path != null) { expect(path,file.path); }
+                  if (label=='intact') {
+                    expect(local,isTrue);
+                    expect(path,isNotNull);
+                    expect(snapshot.bytesTransferred,length);
+                  }
+                  return !local && path==null && snapshot.bytesTransferred==0;
+                }
+                await inspect('intact',length);
+                await stop();
+                final handle = await file.open(mode:FileMode.append);
+                try { await handle.truncate(length-1); } finally { await handle.close(); }
+                disk = open();
+                await start();
+                final shortHidden = await inspect('short',length-1);
+                await stop();
+                if (await file.exists()) { await file.delete(); }
+                disk = open();
+                await start();
+                expect(await inspect('missing',null),isTrue);
+                expect(shortHidden,isTrue,reason:'short completed cache still exposed after restart');
+              }, timeout: const Timeout(Duration(minutes: 4)));
           }
           DART
           dart format "$probe"
@@ -338,20 +333,19 @@ jobs:
           result="$RUNNER_TEMP/result.log"
           if offline > "$result" 2>&1; then
             cat "$result"
-            grep -Fq '+2: All tests passed!' "$result"
+            grep -Fq '+1: All tests passed!' "$result"
           else
             cat "$result"
-            grep -Fq '+1 -1: Some tests failed.' "$result"
+            grep -Fq '+0 -1: Some tests failed.' "$result"
             test "$(grep -Fc '[E]' "$result")" -eq 1
-            grep -Fq 'durable linked transfer manual [E]' "$result"
-            grep -Fq 'resume did not rediscover the available holder' "$result"
-            grep -Fq 'recovery=manual reopenQueries=1 learnedAfterReopen=true' "$result"
-            grep -Fq 'recovery=automatic queries=1 learned=true' "$result"
+            grep -Fq 'durable linked transfer cache consistency [E]' "$result"
+            grep -Fq 'short completed cache still exposed after restart' "$result"
+            grep -Fq 'state=short size=99999999 local=true path=true serves=false phase=completed reported=100000000' "$result"
             if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
           fi
-          for label in manual automatic; do
-            grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
-          done
+          grep -Fq 'recovery=cache verified bytes=100000000' "$result"
+          grep -Fq 'state=intact size=100000000 local=true path=true serves=true' "$result"
+          grep -Fq 'state=missing size=null local=false path=false serves=false' "$result"
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
