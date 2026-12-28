@@ -86,6 +86,9 @@ jobs:
                   vaultFileProvider: () async => File('${root.path}/data'),
                   keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
                 );
+                final timeout = MessengerController.historyAskTimeout;
+                addTearDown(() { MessengerController.historyAskTimeout = timeout; });
+                MessengerController.historyAskTimeout = const Duration(seconds: 2);
                 final network = _InProcessIrohNetwork();
                 final relay = _FakeRelayClient();
                 Future<MessengerController> start(String name, {bool restart = false}) async {
@@ -150,6 +153,8 @@ jobs:
                   }, reason: 'history request did not complete at round $round', timeout: const Duration(seconds: 10));
                   } finally { report(); }
                   await phone.flushPendingChanges();
+                  final pages = alice.historyPagesServedForTesting(phoneId) - previous;
+                  expect(pages, inInclusiveRange(1, 2), reason: 'single chat must finish before attempts are exhausted');
                   expect(copies(sibling), 1);
                 }
                 Future<void> request() async {
