@@ -68,7 +68,7 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['resume']) {
+            for (final scenario in ['resume','missing','cancel']) {
               test('durable linked transfer $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
@@ -142,12 +142,23 @@ jobs:
                     if (before.length == 2) { network.droppedPairs.add(route); }
                   }
                 };
-                final length = scenario == 'resume' ? 100000000 : 9 * 1024 * 1024 + 17;
+                final length = scenario == 'resume' ? 100000000 : 13 * 1024 * 1024 + 17;
                 int sample(int i) => ((i * 131) ^ (i >> 7) ^ (i >> 19)) & 255;
                 Future<void> send() async {
-                  final data = Uint8List(length);
-                  for (var i = 0; i < length; i++) { data[i] = sample(i); }
-                  await phone.sendAttachment(contact:phone.contacts.single, bytes:data, fileName:'restart.bin');
+                  final input = File(p.join(root.path,'restart.bin'));
+                  final out = await input.open(mode:FileMode.write);
+                  try {
+                    final data = Uint8List(256 * 1024);
+                    for (var offset = 0; offset < length; offset += data.length) {
+                      final count = min(data.length,length-offset);
+                      for (var i = 0; i < count; i++) { data[i] = sample(offset+i); }
+                      await out.writeFrom(data,0,count);
+                    }
+                  } finally { await out.close(); }
+                  expect(await input.length(),length);
+                  await phone.sendAttachmentSource(contact:phone.contacts.single,
+                    source: StagedAttachment(id:'restart', fileName:'restart.bin',
+                        mimeType:'application/octet-stream',sizeBytes:length,filePath:input.path));
                 }
                 final elapsed = Stopwatch()..start();
                 await send();
@@ -190,18 +201,49 @@ jobs:
                 final partial = File(p.join(root.path,'attachments',saved.relativePath));
                 expect(await partial.length(),length);
                 stdout.writeln('recovery=$scenario checkpoint=${saved.bytesTransferred} blocks=${offsets.length} beforeRestartMs=${elapsed.elapsedMilliseconds}');
+                final missing = scenario == 'missing';
+                if (missing) { await partial.delete(); }
                 await disk.closeGroupHistory();
                 disk = open();
                 await start();
                 expect(alice.identity!.deviceId,self);
                 expect(alice.identity!.irohEndpointId,route.$2);
                 expect(alice.attachmentAvailableLocally(id),isFalse);
-                expect(alice.attachmentTransferProgress(id),progress);
+                expect(alice.attachmentTransferProgress(id),missing ? 0.0 : progress);
+                if (missing) {
+                  expect(alice.attachmentAwaitingAcceptance(id),isTrue);
+                  await alice.flushPendingChanges();
+                  final reset = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+                  expect(reset.bytesTransferred,0);
+                  expect(reset.completedChunks,isEmpty);
+                  expect(reset.relativePath,isEmpty);
+                  await alice.acceptIncomingAttachment(id);
+                }
                 expect(alice.pauseStateFor(id)?.pausedByMe,isTrue);
                 reopened = true;
                 expect(network.droppedPairs.remove(route),isTrue);
+                if (scenario == 'cancel') {
+                  await alice.cancelTransfer(id);
+                  expect(await partial.exists(),isFalse);
+                  expect(alice.attachmentTransferProgress(id),isNull);
+                  await stop();
+                  disk = open();
+                  final canceled = (await disk.load()).transferSessions.where((s) => s.id == id);
+                  expect(canceled.every((s) => s.state == TransferState.canceled),isTrue);
+                  await disk.closeGroupHistory();
+                  disk = open();
+                  await start();
+                  await alice.pollNow();
+                  expect(alice.attachmentAvailableLocally(id),isFalse);
+                  expect(alice.attachmentTransferProgress(id),isNull);
+                  expect(await alice.attachmentCachePathFor(id),isNull);
+                  expect(await partial.exists(),isFalse);
+                  expect(after,isEmpty);
+                  stdout.writeln('recovery=$scenario verified canceled, no partial or resumed ranges');
+                  return;
+                }
                 await alice.resumeAttachment(id);
-                var last = progress;
+                var last = missing ? 0.0 : progress;
                 try {
                   await _waitForIroh(() {
                     poll();
@@ -215,7 +257,7 @@ jobs:
                 } finally {
                   stdout.writeln('recovery=$scenario progress=$last postRestart=${after.length} repeated=${offsets.intersection(after).length} ms=${elapsed.elapsedMilliseconds}');
                 }
-                expect(offsets.intersection(after),isEmpty);
+                if (missing) { expect(after,hasLength(descriptor.effectiveChunkCount)); } else { expect(offsets.intersection(after),isEmpty); }
                 expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
                 expect(alice.attachmentTransferProgress(id),isNull);
                 final file = File((await alice.attachmentCachePathFor(id))!);
@@ -265,8 +307,8 @@ jobs:
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+1: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in resume; do
+          grep -Fq '+3: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in resume missing cancel; do
             grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
           done
       - name: Check tracked files and lockfiles
