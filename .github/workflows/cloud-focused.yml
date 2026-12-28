@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 own-device file pacing and cancellation at 4c6f181879
+run-name: M33 per-device pacing under selective revocation at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -68,7 +68,7 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['steady','paused','metered','deleted','revoked','saturated']) {
+            for (final scenario in ['steady','paused','metered','deleted','revoked','saturated','isolated']) {
               test('own file serving turn $scenario', () async {
                 final network = _InProcessIrohNetwork();
                 final relay = _FakeRelayClient();
@@ -95,7 +95,8 @@ jobs:
                   return alice.ownDevices.any((d) => d.deviceId == device) &&
                       bob.linkedDevicesOf(alice.identity!.deviceId).isNotEmpty;
                 }, reason: 'link did not settle');
-                final many = scenario == 'saturated';
+                final isolated = scenario == 'isolated';
+                final many = scenario == 'saturated' || isolated;
                 final ids = <String>[];
                 const size = 200 * 1024;
                 for (var n = 0; n < (many ? 10 : 1); n++) {
@@ -113,9 +114,27 @@ jobs:
                   now = now.add(const Duration(seconds: 10));
                 }
                 expect(ids.toSet(), hasLength(ids.length));
+                final otherAttempts = <String>[];
+                late final String other;
+                late final String otherEndpoint;
+                if (isolated) {
+                  final tablet = await make('Tablet');
+                  await tablet.updateGlobalConnectivity(tablet.identity!.connectivity.copyWith(
+                    ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.messages, SyncAmount.off)));
+                  await link(alice, tablet, [phone,bob]);
+                  other = tablet.identity!.deviceId;
+                  otherEndpoint = tablet.identity!.irohEndpointId!;
+                  await _waitForIroh(() {
+                    for (final c in [alice, phone, tablet, bob]) { unawaited(c.pollNow()); }
+                    return alice.ownDevices.any((d) => d.deviceId == other) &&
+                        alice.ownDevices.any((d) => d.deviceId == device);
+                  }, reason: 'two devices not listed');
+                  expect(await alice.ownDeviceServesForTesting(other, ids.first), isTrue);
+                }
                 final route = (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!);
                 final attempts = <String>[];
                 network.onAttachmentRange = (path, range, _) async {
+                  if (isolated && path == (route.$1, otherEndpoint)) { otherAttempts.add(range.attachmentId); }
                   if (path == route) { attempts.add(range.attachmentId); }
                 };
                 Future<void> ask(int n) => alice.serveOwnBlockForTesting(device, {
@@ -162,11 +181,29 @@ jobs:
                   await alice.deleteMessage(contact: alice.contactByDeviceId(peer)!, messageId: alice.messageForAttachment(ids.first)!.id);
                   expect(alice.messageForAttachment(ids.first), isNull);
                 }
+                if (isolated) {
+                  Future<void> requestOther() => alice.serveOwnBlockForTesting(other, {
+                    'attachmentId': ids.first, 'index': 0, 'senderIrohBinaryVersion': 1,
+                  });
+                  expect(alice.ownServeBusyUntilForTesting(other), isNull);
+                  await requestOther();
+                  expect(otherAttempts, [ids.first]);
+                  expect(alice.ownServeBusyUntilForTesting(other), first);
+                  await requestOther();
+                  expect(otherAttempts, [ids.first]);
+                  expect(timers(), 9);
+                  expect(busy(), reserved);
+                  expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
+                }
                 if (scenario == 'revoked' || many) {
                   await alice.revokeAccountDevice(device);
                   expect(registered.every((t) => !t.isActive), isTrue);
-                  expect(timers(), 0);
+                  expect(timers(), isolated ? 1 : 0);
                   expect(busy(), isNull);
+                  if (isolated) {
+                    expect(alice.ownServingHeldForTesting(other, ids.first), isTrue);
+                    expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
+                  }
                   for (final id in ids) { expect(alice.ownServingHeldForTesting(device,id),isFalse); }
                   await ask(0);
                   expect(busy(), isNull);
@@ -182,9 +219,15 @@ jobs:
                   expect(attempts, [ids.first]);
                   if (scenario != 'revoked' && !many) { expect(busy(), first); }
                 }
+                if (isolated) {
+                  await _waitForIroh(() => otherAttempts.length >= 2, reason: 'unaffected device missed its turn');
+                  expect(otherAttempts, [ids.first,ids.first]);
+                  expect(alice.ownServeBusyUntilForTesting(other), first.add(cost));
+                  expect(attempts, [ids.first]);
+                }
                 expect(timers(), 0);
                 expect(registered.every((t) => !t.isActive), isTrue);
-                stdout.writeln('pacing=$scenario queued=$count immediate=$immediately final=${timers()} attempts=${attempts.length} remainingUs=${busy()?.difference(now).inMicroseconds}');
+                stdout.writeln('pacing=$scenario queued=$count immediate=$immediately final=${timers()} other=${otherAttempts.length} attempts=${attempts.length} remainingUs=${busy()?.difference(now).inMicroseconds}');
               });
             }
           }
@@ -213,8 +256,8 @@ jobs:
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+6: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in steady paused metered deleted revoked saturated; do
+          grep -Fq '+7: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in steady paused metered deleted revoked saturated isolated; do
             grep -Fq "pacing=$label " "$RUNNER_TEMP/result.log"
           done
       - name: Check tracked files and lockfiles
