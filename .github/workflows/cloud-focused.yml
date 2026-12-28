@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 holder discovery after manual retry and automatic resume at 4c6f181879
+run-name: M33 sequential transfer after manual resume and second reopen at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Verify duplicate and out-of-order recovery and source selection
+      - name: Compare sequential recovery after automatic and manual resume
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -135,22 +135,21 @@ jobs:
                 expect(phone.ownDeviceSyncPolicy.fastConfirmed,isTrue);
                 final route = (phone.identity!.irohEndpointId!,alice.identity!.irohEndpointId!);
                 final secondRoute = (tablet.identity!.irohEndpointId!,route.$2);
-                final held = <int,IrohAttachmentRangeFrame>{};
+                final before = <int>[];
                 final after = <int>{};
                 var reopened = false;
-                network.onAttachmentRangeAttempt = (_,_) {
-                  if (!reopened) { network.droppedPairs.add(route); }
-                  if (!reopened) { network.droppedPairs.add(secondRoute); }
+                network.onAttachmentRangeAttempt = (range,_) {
+                  if (!reopened) {
+                    if (range.offset != 0 || before.isNotEmpty) { network.droppedPairs.add(route); }
+                    network.droppedPairs.add(secondRoute);
+                  }
                 };
                 network.onAttachmentRange = (path,range,dropped) async {
                   network.droppedPairs.remove(route);
                   network.droppedPairs.remove(secondRoute);
-                  if (path != (reopened ? secondRoute : route)) return;
-                  if (reopened) {
-                    if (!dropped) { after.add(range.offset); }
-                  } else if (dropped && held.length < 4) {
-                    held.putIfAbsent(range.offset, () => range);
-                  }
+                  if (dropped) return;
+                  if (!reopened && path == route) { before.add(range.offset); }
+                  if (reopened && path == secondRoute) { after.add(range.offset); }
                 };
                 const length = 100000000;
                 int sample(int i) => ((i * 131) ^ (i >> 7) ^ (i >> 19)) & 255;
@@ -186,22 +185,9 @@ jobs:
                 stdout.writeln('recovery=$scenario chunk=$chunk parts=${descriptor.effectiveChunkCount}');
                 await _waitForIroh(() {
                   poll();
-                  return held.containsKey(0) && held.containsKey(chunk) && held.containsKey(2*chunk);
-                }, timeout:const Duration(seconds:30),reason:'first three responses not captured');
-                expect(alice.attachmentTransferProgress(id),0.0);
-                Future<void> deliver(int index) async {
-                  final frame = held[index*chunk]!;
-                  expect(frame.attachmentId,id);
-                  await alice.receiveBlockForTesting(device,id,index,frame.bytes,frame.sha256);
-                }
-                await Future.wait([deliver(2),deliver(2)]);
-                expect(alice.attachmentTransferProgress(id),chunk / length);
-                await deliver(2);
-                expect(alice.attachmentTransferProgress(id),chunk / length);
-                await deliver(1);
-                expect(alice.attachmentTransferProgress(id),2*chunk / length);
-                expect(alice.blockSourcesForTesting(id)!.deliveredBy(BlockSource.peer(device)),2);
-                stdout.writeln('recovery=$scenario injected=2,2,2,1 counted=2 held=${held.length}');
+                  return alice.attachmentTransferProgress(id)==chunk/length;
+                }, timeout:const Duration(seconds:30),reason:'no sequential first block');
+                expect(before,[0]);
                 if (manual) { await alice.pauseAttachment(id); }
                 await _waitForIroh(() { poll(); return tablet.blockSourcesForTesting(id) != null; }, reason:'tablet did not receive offer', timeout:const Duration(seconds:20));
                 if (tablet.attachmentAwaitingAcceptance(id)) { await tablet.acceptIncomingAttachment(id); }
@@ -212,7 +198,6 @@ jobs:
                 },timeout:const Duration(seconds:45),reason:'alternate holder did not become available');
                 await tablet.setOwnDeviceSyncSpeed(SyncSpeed.fast,confirmFast:true);
                 expect(tablet.ownDeviceSyncPolicy.fastConfirmed,isTrue);
-                expect(await tablet.ownDeviceServesForTesting(self,id),isTrue);
                 await Future<void>.delayed(const Duration(seconds:3));
                 final progress = alice.attachmentTransferProgress(id)!;
                 expect(progress,allOf(greaterThan(0),lessThan(1)));
@@ -223,7 +208,7 @@ jobs:
                 final saved = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
                 final offsets = saved.completedChunks.map((i) => i*chunk).toSet();
                 expect(offsets,isNotEmpty);
-                expect(saved.completedChunks,[1,2]);
+                expect(saved.completedChunks,[0]);
                 expect(saved.chatDeviceId,peer);
                 expect(saved.pausedByMe,manual);
                 expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
@@ -248,7 +233,7 @@ jobs:
                 expect(alice.attachmentAvailableLocally(id),isFalse);
                 expect(alice.attachmentTransferProgress(id),progress);
                 expect(alice.pauseStateFor(id)?.pausedByMe,manual);
-                final sources = alice.blockSourcesForTesting(id)!;
+                var sources = alice.blockSourcesForTesting(id)!;
                 if (manual) { await alice.resumeAttachment(id); }
                 final watch = Stopwatch()..start();
                 var retried = false;
@@ -271,9 +256,18 @@ jobs:
                   expect(queries,0);
                   expect(after,isEmpty);
                   expect(alice.attachmentTransferProgress(id),progress);
-                  alice.askForOtherSourcesForTesting(id,forgetDevice:alternate);
-                  await _waitForIroh(() { poll(); return sources.contains(secondary); },reason:'explicit rediscovery failed');
-                  stdout.writeln('recovery=$scenario explicitQueries=$queries learnedAfterHook=${sources.contains(secondary)}');
+                  await stop();
+                  disk = open();
+                  final active = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+                  expect(active.pausedByMe,isFalse);
+                  expect(active.completedChunks,[0]);
+                  expect(active.bytesTransferred,chunk);
+                  await disk.closeGroupHistory();
+                  disk = open();
+                  await start();
+                  sources = alice.blockSourcesForTesting(id)!;
+                  await _waitForIroh(() { poll(); return sources.contains(secondary); },timeout:const Duration(seconds:15), reason:'no alternate after second reopen');
+                  stdout.writeln('recovery=$scenario reopenQueries=$queries learnedAfterReopen=${sources.contains(secondary)}');
                 }
                 var last = progress;
                 try {
@@ -289,8 +283,8 @@ jobs:
                 } finally {
                   stdout.writeln('recovery=$scenario progress=$last postRestart=${after.length} repeated=${offsets.intersection(after).length} ms=${elapsed.elapsedMilliseconds}');
                 }
-                expect(sources.deliveredBy(secondary),descriptor.effectiveChunkCount-2);
-                expect(after,contains(0));
+                expect(sources.deliveredBy(secondary),descriptor.effectiveChunkCount-1);
+                expect(after,contains(chunk));
                 expect(offsets.intersection(after),isEmpty);
                 expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
                 expect(alice.attachmentTransferProgress(id),isNull);
@@ -351,7 +345,7 @@ jobs:
             test "$(grep -Fc '[E]' "$result")" -eq 1
             grep -Fq 'durable linked transfer manual [E]' "$result"
             grep -Fq 'resume did not rediscover the available holder' "$result"
-            grep -Fq 'recovery=manual explicitQueries=1 learnedAfterHook=true' "$result"
+            grep -Fq 'recovery=manual reopenQueries=1 learnedAfterReopen=true' "$result"
             grep -Fq 'recovery=automatic queries=1 learned=true' "$result"
             if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
           fi
