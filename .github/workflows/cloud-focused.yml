@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 local deletion through history refresh at 4c6f181879
+run-name: M33 delayed history delivery across restart at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Check deletion through linked history and encrypted restart
+      - name: Delay an in-process history response across deletion and restart
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -68,8 +68,8 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['saved', 'direct']) {
-              test('local deletion across history requests $scenario', () async {
+            for (final scenario in ['saved-live', 'direct-live', 'saved-off', 'direct-off', 'saved-restart', 'direct-restart']) {
+              test('delayed history after deletion $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('link-history-');
                 addTearDown(() async {
                   for (var attempt = 0; await root.exists(); attempt++) {
@@ -112,7 +112,7 @@ jobs:
                     try { await phone.flushPendingChanges(); } finally { phone.dispose(); }
                   }
                 });
-                final saved = scenario == 'saved';
+                final saved = scenario.startsWith('saved-');
                 final phoneId = phone.identity!.deviceId;
                 final sourceId = alice.identity!.deviceId;
                 final bobId = bob.identity!.deviceId;
@@ -157,13 +157,6 @@ jobs:
                   expect(pages, inInclusiveRange(1, 2), reason: 'single chat must finish before attempts are exhausted');
                   expect(copies(sibling), 1);
                 }
-                Future<void> request() async {
-                  final previous = alice.historyPagesServedForTesting(phoneId);
-                  final asks = phone.historyAsksForTesting;
-                  phone.askHistoryForTesting(sourceId);
-                  expect(phone.historyAsksForTesting, greaterThan(asks));
-                  await settle(previous);
-                }
                 Future<void> restart() async {
                   await phone.flushPendingChanges();
                   phone.dispose();
@@ -177,30 +170,80 @@ jobs:
                 await link(alice, phone, [bob]);
                 await settle(0);
                 expect(copies(removed), 1);
+                // Use the normal retry interval for the delayed request.
+                MessengerController.historyAskTimeout = timeout;
+                final previous = alice.historyPagesServedForTesting(phoneId);
+                final initialAsks = phone.historyAsksForTesting;
+                final held = <RelayEnvelope>[];
+                network.holdEnvelope = (envelope) async {
+                  if (envelope.senderDeviceId != sourceId || envelope.recipientDeviceId != phoneId || envelope.kind != 'account_sync') {
+                    return false;
+                  }
+                  held.add(envelope);
+                  return true;
+                };
+                phone.askHistoryForTesting(sourceId);
+                expect(phone.historyAsksForTesting, initialAsks + 1);
+                await _waitForIroh(() {
+                  unawaited(alice.pollNow());
+                  return alice.historyPagesServedForTesting(phoneId) == previous + 1 &&
+                      alice.historyPageTimersForTesting == 0 &&
+                      alice.queuedSyncForTesting('history_page', phoneId) == 0 &&
+                      held.isNotEmpty;
+                }, reason: 'response did not leave the sender');
+                final delayed = held.toList();
+                expect(phone.ownSyncStatus().peers.single.asked, 1);
                 await phone.deleteMessage(
                   contact: saved ? phone.savedMessagesContact! : phone.contactByDeviceId(bobId)!,
                   messageId: removed.id,
                 );
+                await phone.flushPendingChanges();
                 expect(copies(removed), 0);
-                await request();
-                expect(copies(removed), 0, reason: 'deleted row returned in current session');
-                expect(alice.messagesFor(origin).where((m) => m.id == removed.id && !m.deleted), hasLength(1));
                 final disk = await open().load();
                 final rows = disk.conversations.where((c) => c.peerDeviceId == target).expand((c) => c.messages);
                 expect(rows.where((m) => m.id == removed.id), isEmpty);
                 expect(rows.where((m) => m.id == sibling.id), hasLength(1));
-                await restart();
-                expect(copies(removed), 0, reason: 'deleted row present before explicit request');
-                await request();
+                final live = scenario.endsWith('-live');
+                final disabled = scenario.endsWith('-off');
+                if (!live) {
+                  await restart();
+                  expect(phone.historyAsksForTesting, 0);
+                  expect(phone.ownSyncStatus().peers.single.asked, 0);
+                }
+                if (disabled) {
+                  final prefs = phone.identity!.connectivity;
+                  final category = saved ? SyncCategory.saved : SyncCategory.messages;
+                  await phone.updateGlobalConnectivity(prefs.copyWith(
+                    ownDeviceSync: prefs.ownDeviceSync.withCategory(category, SyncAmount.off),
+                  ));
+                  expect(phone.identity!.connectivity.ownDeviceSync.allows(category), isFalse);
+                }
+                expect(copies(removed), 0);
+                var received = 0;
+                phone.afterOwnSyncDecryptionForTesting = (type) async {
+                  if (type == 'history_page') { received++; }
+                };
+                for (final envelope in delayed) {
+                  network.inject(phone.identity!, alice.identity!.irohEndpointId!, envelope);
+                }
+                await _waitForIroh(() => received > 0, reason: 'held history page was not received');
+                await Future<void>.delayed(Duration.zero);
+                await phone.flushPendingChanges();
+                expect(received, 1);
+                expect(phone.historyAsksForTesting, live ? initialAsks + 1 : 0);
+                expect(alice.historyPagesServedForTesting(phoneId), previous + 1);
+                expect(phone.ownSyncStatus().peers.single.asked, 0);
                 final after = copies(removed);
                 expect(after, lessThanOrEqualTo(1));
-                await request();
-                expect(copies(removed), after);
+                expect(copies(sibling), 1);
+                if (live || disabled) { expect(after, 0); }
+                final finalAsks = phone.historyAsksForTesting;
                 await restart();
                 expect(copies(removed), after);
-                stdout.writeln('deletion=$scenario currentSession=0 disk=0 firstReopen=0 afterRequest=$after secondReopen=${copies(removed)} sibling=${copies(sibling)} pages=${alice.historyPagesServedForTesting(phoneId)}');
-                if (const bool.fromEnvironment('REQUIRE_ABSENT')) {
-                  expect(after, 0, reason: 'deleted row reimported after restart $scenario');
+                expect(phone.historyAsksForTesting, 0);
+                stdout.writeln('delayed=$scenario delivered=$received asksAtDelivery=$finalAsks before=0 after=$after reopened=${copies(removed)} sibling=${copies(sibling)}');
+                if (const bool.fromEnvironment('REQUIRE_ABSENT') && !live && !disabled) {
+                  expect(after, 0, reason: 'delayed page restored deletion $scenario');
                 }
               });
             }
@@ -226,28 +269,28 @@ jobs:
           offline() {
             sudo unshare --net /bin/bash -ec '
               ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "local deletion across history requests" test/messenger_controller_test.dart "${@:3}"
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "delayed history after deletion" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in saved direct; do
-            grep -Fq "deletion=$label " "$RUNNER_TEMP/result.log"
+          grep -Fq '+6: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in saved-live direct-live saved-off direct-off saved-restart direct-restart; do
+            grep -Fq "delayed=$label " "$RUNNER_TEMP/result.log"
           done
           if offline --dart-define=REQUIRE_ABSENT=true > "$RUNNER_TEMP/strict.log" 2>&1; then
             echo "Both preservation conditions held"
           else
-            grep -E 'deletion=|deleted row reimported|Some tests failed' "$RUNNER_TEMP/strict.log"
+            grep -E 'delayed=|delayed page restored deletion|Some tests failed' "$RUNNER_TEMP/strict.log"
             python3 - "$RUNNER_TEMP/strict.log" <<'PY'
           import sys
           from pathlib import Path
           log = Path(sys.argv[1]).read_text()
           failures = [line for line in log.splitlines() if '[E]' in line]
-          reasons = ['deleted row reimported after restart ' + label for label in ('saved', 'direct')]
+          reasons = ['delayed page restored deletion ' + label for label in ('saved-restart', 'direct-restart')]
           assert 'Some tests failed' in log
           assert 0 < len(failures) == sum(r in log for r in reasons)
           assert 'Exception:' not in log and 'Error:' not in log
-          assert all(any('requests ' + tag + ' [E]' in f for tag in ('saved', 'direct')) for f in failures)
+          assert all(any('deletion ' + tag + ' [E]' in f for tag in ('saved-restart', 'direct-restart')) for f in failures)
           PY
           fi
       - name: Check tracked files and lockfiles
