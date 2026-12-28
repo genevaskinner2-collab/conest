@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 controller restart and cancellation at 4c6f181879
+run-name: M33 contact merge and evidence checks at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,23 +57,133 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Analyze storage regression and test the saved clock
+      - name: Exercise merge and vault reopen before adding any draft code
         run: |
-          flutter analyze --no-pub "$FILE"
-          flutter test --no-pub -r expanded --plain-name 'vault reload preserves the final tick' "$FILE"
-      - name: Exercise existing controller cases with loopback only
+          set -euo pipefail
+          probe=test/isolated_contact_merge_test.dart
+          test ! -e "$probe"
+          trap 'rm -f "$probe"' EXIT
+          cat > "$probe" <<'DART'
+          import 'dart:io';
+          import 'package:conest/src/messenger_controller.dart';
+          import 'package:conest/src/models.dart';
+          import 'package:conest/src/relay_client.dart' show RelayClient;
+          import 'package:conest/src/storage.dart';
+          import 'package:flutter_test/flutter_test.dart';
+
+          class _Offline extends Fake implements RelayClient {}
+
+          void main() {
+            TestWidgetsFlutterBinding.ensureInitialized();
+            for (final count in [25, 270]) {
+              test('contact merge and encrypted reopen for $count records', () async {
+                final dir = await Directory.systemTemp.createTemp('merge-');
+                addTearDown(() => dir.delete(recursive: true));
+                VaultStore open() => VaultStore(
+                  vaultFileProvider: () async => File('${dir.path}/data'),
+                  keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${dir.path}/key')),
+                );
+                final controller = MessengerController(
+                  vaultStore: open(), relayClient: _Offline(), dataRoot: () async => dir,
+                  enableLongPoll: false, enablePairingBeacon: false, loadNativeMatrixClient: false,
+                  matrixCarrierEnabled: false, tdEngineFactory: () => null,
+                );
+                addTearDown(controller.dispose);
+                ContactRecord row(int i, bool local) => ContactRecord(
+                  accountId: 'contact-$i', deviceId: 'device-$i',
+                  alias: local ? 'mine-$i' : 'theirs-$i', displayName: 'contact', bio: '',
+                  relayCapable: false, publicKeyBase64: !local && i % 3 == 1 ? 'BBBB' : 'AAAA',
+                  signingPublicKeyBase64: !local && i % 3 == 2 ? 'DDDD' : 'CCCC',
+                  safetyNumber: 'test', routeHints: const [], trustedAt: DateTime.utc(2026),
+                  accountDeviceListVersion: local ? 5 : 3,
+                  accountRevokedDeviceIds: [local ? 'a' : 'b'],
+                  pairingRequestId: 'current-$i',
+                  retiredPairingRequestIds: [local ? 'old-local-$i' : 'old-peer-$i'],
+                );
+                final local = List.generate(count, (i) => row(i, true));
+                await open().save(VaultSnapshot.empty().copyWith(contacts: local));
+                final before = await open().load();
+                expect(before.contacts, hasLength(count));
+                for (var i = 0; i < count; i++) {
+                  expect(before.contacts[i].retiredPairingRequestIds, ['old-local-$i']);
+                }
+                final granted = List.generate(count, (i) => ContactRecord.fromJson(row(i, false).toJson()));
+                final merged = controller.mergeLinkedContactsForTesting(granted.reversed.toList(), before.contacts);
+                // The public test hook returns the grant prefix before controller deduplication.
+                final prefix = merged.take(count).toList();
+                expect(prefix.map((c) => c.deviceId).toSet(), hasLength(count));
+                await open().save(before.copyWith(contacts: prefix));
+                final after = (await open().load()).contacts;
+                expect(after, hasLength(count));
+                var missingBeforeSave = 0;
+                var missingAfterSave = 0;
+                for (var i = 0; i < count; i++) {
+                  final c = after[count-1-i];
+                  expect(c.deviceId, 'device-$i');
+                  expect(c.alias, 'mine-$i');
+                  expect(c.publicKeyBase64, 'AAAA');
+                  expect(c.signingPublicKeyBase64, 'CCCC');
+                  expect(c.accountKeysDiffer, i % 3 != 0);
+                  expect(c.accountDeviceListVersion, 5);
+                  expect(c.accountRevokedDeviceIds, unorderedEquals(i % 3 == 0 ? ['a', 'b'] : ['a']));
+                  expect(c.pairingRequestId, 'current-$i');
+                  if (!prefix[count-1-i].retiredPairingRequestIds.contains('old-local-$i')) {
+                    missingBeforeSave++;
+                  }
+                  if (!c.retiredPairingRequestIds.contains('old-local-$i')) {
+                    missingAfterSave++;
+                    expect(i % 3, 0);
+                    expect(c.retiredPairingRequestIds, ['old-peer-$i']);
+                  }
+                }
+                print('records=$count sameKeys=${(count+2)~/3} missingLocalAtMerge=$missingBeforeSave missingLocalOnReopen=$missingAfterSave');
+                expect(missingAfterSave, missingBeforeSave);
+                if (const bool.fromEnvironment('REQUIRE_LOCAL_RETIRED')) {
+                  expect(missingAfterSave, 0, reason: 'local retired pairing ID missing');
+                }
+              });
+            }
+          }
+          DART
+          dart format "$probe"
+          dart format --output=none --set-exit-if-changed "$probe"
+          flutter analyze --no-pub "$probe" "$FILE"
+          offline_test() {
+            sudo unshare --net /bin/bash -ec '
+              ip link set lo up
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded "${@:3}"
+            ' offline "$(id -un)" "$(command -v flutter)" "$@"
+          }
+          offline_test "$probe" | tee "$RUNNER_TEMP/merge.log"
+          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/merge.log"
+          if grep -Eq 'missingLocalOnReopen=[1-9]' "$RUNNER_TEMP/merge.log"; then
+            if offline_test --dart-define=REQUIRE_LOCAL_RETIRED=true "$probe" > "$RUNNER_TEMP/control.log" 2>&1; then
+              echo 'Unexpected preservation result'
+              exit 1
+            fi
+            grep -F 'local retired pairing ID missing' "$RUNNER_TEMP/control.log"
+            grep -F 'Some tests failed' "$RUNNER_TEMP/control.log"
+          fi
+      - name: Check the two public draft files separately on this app graph
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
           set -euo pipefail
-          cases='settings dispatch after decrypt and|settings dispatch retires notice|settings are shared only between|shared settings settle equal-time edits|shared settings advance after restart|shared settings ignore unmatched|settings sharing respects the saved category|turning sharing off withdraws|paused sync holds settings|alias and routing carry over for the same device|a contact under other keys keeps|a contact learns the account|one deferred block spends one turn|an own-device Iroh retry stops|cold background history retries wait|fast confirmation does not survive restart|fast sync confirmation expires|Fast consent cannot outlive|Fast consent survives only|retry skips a queued update replaced|explicit deletion persists cancellation across restart|direct file checkpoint recovers '
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --name "$3" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" "$cases" | tee "$RUNNER_TEMP/controller.log"
-          grep -qF 'All tests passed!' "$RUNNER_TEMP/controller.log"
-          while IFS= read -r label; do
-            grep -qF "$label" "$RUNNER_TEMP/controller.log" || { echo "Missing case $label"; exit 1; }
-          done < <(tr '|' '\n' <<< "$cases")
+          draft=c263748277e86b457f1cc6dda3070bef1c54eefc
+          helper=lib/src/sync/contact_verification.dart
+          suite=test/contact_verification_test.dart
+          test ! -e "$helper"
+          test ! -e "$suite"
+          trap 'rm -f "$helper" "$suite"' EXIT
+          git fetch --quiet --no-tags --depth=1 https://github.com/genevaskinner2-collab/conest.git "$draft"
+          test "$(git rev-parse FETCH_HEAD)" = "$draft"
+          git show "$draft:$helper" > "$helper"
+          git show "$draft:$suite" > "$suite"
+          echo "014e7fd5ebf1d937692a5f06628373448478c2836c23e77cc52bc0cb55532973  $helper" | sha256sum -c
+          echo "3cb3e2d23cb7045e5c3d29cc8496b6ef926e2b50f97d197cb9dadbc74bcab9e5  $suite" | sha256sum -c
+          dart format --output=none --set-exit-if-changed "$helper" "$suite"
+          flutter analyze --no-pub "$helper" "$suite"
+          flutter test --no-pub -r expanded "$suite" | tee "$RUNNER_TEMP/evidence.log"
+          grep -Fq '+8: All tests passed!' "$RUNNER_TEMP/evidence.log"
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
