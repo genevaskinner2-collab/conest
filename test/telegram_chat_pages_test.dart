@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/build_info.dart';
 import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
@@ -101,6 +102,34 @@ void main() {
   Finder next(String list) => find.byKey(ValueKey('telegram-next-chats-$list'));
   Finder tab(String list) => find.byKey(ValueKey('telegram-tab-$list'));
 
+  for (final channel in [UpdateChannel.canary, UpdateChannel.nightly]) {
+    testWidgets('M30 local chat search on ${channel.label}', (tester) async {
+      final build = ConestBuildInfo(
+        appName: 'Conest',
+        packageName: 'dev.conest.conest',
+        version: '0.4.3',
+        buildNumber: '1',
+        channel: channel,
+        isDebugBuild: false,
+      );
+      engine.addChat(30, 'Second thread');
+      await show(tester, canary: build.decemberFeatures);
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsOneWidget);
+      final before = engine.requests.length;
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'SECOND');
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(find.text('Second thread'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsOneWidget);
+      expect(client.chats[10]!.unread, 3);
+      expect(engine.requests, hasLength(before));
+    });
+  }
+
   testWidgets(
     'M30 chat 101 appears without sending the filter or marking read',
     (tester) async {
@@ -185,7 +214,7 @@ void main() {
     );
   });
 
-  testWidgets('M30 chat paging stays off outside the canary', (tester) async {
+  testWidgets('M30 disabled paging hides the next page', (tester) async {
     await show(tester, canary: false);
     expect(next('main'), findsNothing);
     expect(find.text('Current'), findsOneWidget);
