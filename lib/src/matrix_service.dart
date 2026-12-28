@@ -118,6 +118,7 @@ class MatrixClientService extends ChangeNotifier {
   final Set<String> _exhausted = {};
   final _pages = <String, ({bool preview, Future<bool> page})>{};
   Timer? _roomRefresh;
+  bool _roomRefreshPending = false;
   MatrixOAuthLoopback? _browserSignIn;
   Object? _browserOwner;
   Object? _browserCancelled;
@@ -452,6 +453,9 @@ class MatrixClientService extends ChangeNotifier {
   static const Map<String, dynamic> _none = {};
 
   void _clearLocal() {
+    _roomRefresh?.cancel();
+    _roomRefresh = null;
+    _roomRefreshPending = false;
     _revocationTurn = null;
     _sessionIncarnation = null;
     _roomRequestSequence++;
@@ -875,6 +879,27 @@ class MatrixClientService extends ChangeNotifier {
     return sent['eventId'] as String;
   }
 
+  // A busy sync stream must not keep pushing the first refresh back.
+  // While a read is running, collapse later changes into one follow-up.
+  void _queueRoomRefresh() {
+    final session = sessionIncarnation;
+    if (_disposed || session == null) return;
+    if (_roomRefresh != null) {
+      if (!_roomRefresh!.isActive) _roomRefreshPending = true;
+      return;
+    }
+    _roomRefresh = Timer(const Duration(milliseconds: 300), () async {
+      if (!identical(sessionIncarnation, session)) return;
+      await refreshRooms().catchError((Object _) {});
+      if (!identical(sessionIncarnation, session)) return;
+      _roomRefresh = null;
+      if (_roomRefreshPending) {
+        _roomRefreshPending = false;
+        _queueRoomRefresh();
+      }
+    });
+  }
+
   void _handleEvent(Map<String, dynamic> event) {
     if (_disposed || (_accountChange != null && _sessionIncarnation == null)) {
       return;
@@ -882,11 +907,7 @@ class MatrixClientService extends ChangeNotifier {
     switch (event['type']) {
       case 'sync':
         _lastError = null;
-        _roomRefresh?.cancel();
-        _roomRefresh = Timer(const Duration(milliseconds: 300), () {
-          if (_disposed || !signedIn) return;
-          unawaited(refreshRooms().catchError((Object _) {}));
-        });
+        _queueRoomRefresh();
       case 'timeline':
         final roomId = event['roomId'];
         if (roomId is! String) return;
