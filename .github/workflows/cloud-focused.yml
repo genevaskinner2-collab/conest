@@ -71,7 +71,17 @@ jobs:
             for (final scenario in ['continuous', 'source', 'receiver', 'both', 'replace']) {
               test('pairing history boundary $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('link-history-');
-                addTearDown(() => root.delete(recursive: true));
+                addTearDown(() async {
+                  for (var attempt = 0; await root.exists(); attempt++) {
+                    try {
+                      await root.delete(recursive: true);
+                    } on FileSystemException {
+                      if (attempt >= 20) { rethrow; }
+                      await Future<void>.delayed(const Duration(milliseconds: 50));
+                    }
+                  }
+                  expect(await root.exists(), isFalse);
+                });
                 VaultStore open() => VaultStore(
                   vaultFileProvider: () async => File('${root.path}/data'),
                   keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
@@ -140,7 +150,13 @@ jobs:
                   relayClient: _FakeRelayClient(), displayName: 'Phone',
                   vaultStore: open(), createIdentity: false, attachmentRootProvider: () async => root,
                 );
-                addTearDown(again.dispose);
+                addTearDown(() async {
+                  try {
+                    await again.flushPendingChanges();
+                  } finally {
+                    again.dispose();
+                  }
+                });
                 expect(again.identity!.deviceId, phoneId);
                 expect(again.identity!.accountId, alice.identity!.accountId);
                 expect(contact(again).revivedAt, merged);
@@ -203,6 +219,8 @@ jobs:
           reasons = ['earlier history crossed receiver cutoff ' + label for label in ('receiver', 'both')]
           assert 'Some tests failed' in log
           assert 0 < len(failures) == sum(r in log for r in reasons)
+          assert 'Exception:' not in log and 'Error:' not in log
+          assert all(any('boundary ' + tag + ' [E]' in f for tag in ('receiver', 'both')) for f in failures)
           PY
           fi
       - name: Check tracked files and lockfiles
