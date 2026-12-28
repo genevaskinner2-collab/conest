@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 strict replay, contacts, transfer and quota on 7d1bc48c
+run-name: Telegram release channels and strict M33 on 6e61d4da + e699d0f4
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,9 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7d1bc48c7b28016f5ac39f2afe2796bbf4170a63
-          repository: glitch-228/conest
-          fetch-depth: 1
+          ref: e699d0f4a07adcbdb5352ca9d90c195238b9d840
+          fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -35,12 +34,28 @@ jobs:
       - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "7d1bc48c7b28016f5ac39f2afe2796bbf4170a63"
+          test "$(git rev-parse HEAD)" = "e699d0f4a07adcbdb5352ca9d90c195238b9d840"
+          test "$(git rev-parse HEAD^)" = "6e61d4da08e1b829a271dc743b3b16fef0e23e72"
+          test "$(git diff --name-only HEAD^ HEAD)" = "test/telegram_chat_pages_test.dart"
+          git diff --check HEAD^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD -- pubspec.lock Cargo.lock
           git diff --check
+      - name: Format
+        run: dart format --output=none --set-exit-if-changed test/telegram_chat_pages_test.dart
       - name: Focused analysis
-        run: flutter analyze --no-pub test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart test/sync_quota_test.dart test/contact_core_test.dart
+        if: ${{ !cancelled() }}
+        run: flutter analyze --no-pub test/telegram_chat_pages_test.dart test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart test/sync_quota_test.dart test/contact_core_test.dart
+      - name: Telegram channel coverage
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/telegram_chat_pages_test.dart test/build_info_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/channels"
+          for label in nightly canary; do grep -F "M30 local chat search on $label" "$RUNNER_TEMP/channels"; done
+          grep -F 'All tests passed!' "$RUNNER_TEMP/channels"
       - name: Strict linked acceptance with discovery check
         if: ${{ !cancelled() }}
         run: |
