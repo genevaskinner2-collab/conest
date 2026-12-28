@@ -231,6 +231,7 @@ part 'messenger_controller_shard_07_cases.dart';
 part 'messenger_controller_shard_08_cases.dart';
 part 'messenger_controller_shard_09_cases.dart';
 part 'messenger_controller_shard_10_cases.dart';
+part 'm33_transfer_integrity_cases.dart';
 part 'attachment_checkpoint_controller_cases.dart';
 part 'attachment_hedge_controller_cases.dart';
 part 'messenger_controller_shard_11_cases.dart';

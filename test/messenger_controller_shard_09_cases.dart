@@ -1057,6 +1057,8 @@ void registerMessengerControllerShard09() {
       );
     });
 
+    _registerTransferIntegrity(link);
+
     test('paused link replacement retires the archived digest', () async {
       final (alice, bob, phone, _) = await withData();
       final bobId = bob.identity!.deviceId;
