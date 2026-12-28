@@ -136,7 +136,7 @@ jobs:
                     expect(c.retiredPairingRequestIds, ['old-peer-$i']);
                   }
                 }
-                print('records=$count sameKeys=${(count+2)~/3} missingLocalAtMerge=$missingBeforeSave missingLocalOnReopen=$missingAfterSave');
+                stdout.writeln('records=$count sameKeys=${(count+2)~/3} missingLocalAtMerge=$missingBeforeSave missingLocalOnReopen=$missingAfterSave');
                 expect(missingAfterSave, missingBeforeSave);
                 if (const bool.fromEnvironment('REQUIRE_LOCAL_RETIRED')) {
                   expect(missingAfterSave, 0, reason: 'local retired pairing ID missing');
@@ -184,6 +184,42 @@ jobs:
           flutter analyze --no-pub "$helper" "$suite"
           flutter test --no-pub -r expanded "$suite" | tee "$RUNNER_TEMP/evidence.log"
           grep -Fq '+8: All tests passed!' "$RUNNER_TEMP/evidence.log"
+      - name: Trace the declined contact in the existing in-process link case
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          shard=test/messenger_controller_shard_09_cases.dart
+          echo "3e878811fbd635a63e551a15d7e0301d734ca89282de7b567fa140c737cc422e  $shard" | sha256sum -c
+          saved=$(mktemp)
+          cp "$shard" "$saved"
+          trap 'cp "$saved" "$shard"; rm -f "$saved"' EXIT
+          python3 - "$shard" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          data = path.read_text()
+          a = "      expect(counts['contacts'], 1, reason: 'declined contacts are not told');"
+          b = "      expect(phone.identity!.accountId, isNot(phoneAccount));"
+          assert data.count(a) == data.count(b) == 1
+          data = data.replace(a, a + """
+                expect(phone.contactByDeviceId(carolId), isNull);
+                expect(alice.contactByDeviceId(carolId)!.pairingState, ContactPairingState.declined);""")
+          data = data.replace(b, b + """
+                final imported = phone.contactByDeviceId(carolId);
+                stdout.writeln('declined absentBefore=true inPreview=false presentAfter=${imported != null} state=${imported?.pairingState.name} outbound=${imported?.canSendOutbound}');
+                if (imported != null) {
+                  expect(imported.pairingState, ContactPairingState.declined);
+                  expect(imported.canSendOutbound, isFalse);
+                }""")
+          path.write_text(data)
+          PY
+          git diff --check
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "the offer holds counts only" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/link.log"
+          grep -Fq 'declined absentBefore=true inPreview=false' "$RUNNER_TEMP/link.log"
+          grep -Fq '+1: All tests passed!' "$RUNNER_TEMP/link.log"
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
