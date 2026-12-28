@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Matrix attachment controls and sessions on d000eb66
+run-name: Matrix sustained sync on 111ef11d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d000eb66f12bca6fc6ec9662eaaeacc82ffe4b1d
+          ref: 111ef11dab6e371560ce091c78d25796adca479f
           fetch-depth: 4
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -34,28 +34,30 @@ jobs:
       - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "d000eb66f12bca6fc6ec9662eaaeacc82ffe4b1d"
-          test "$(git rev-parse HEAD~~)" = "d3022f2bb3c67742c05b094fc6dff9a1831e43c4"
-          test "$(git rev-parse HEAD~~~)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
-          test "$(git diff --name-only HEAD~~ HEAD~)" = "lib/src/matrix_timeline.dart"
-          test "$(git diff --name-only HEAD~~~ HEAD~~)" = "test/matrix_timeline_test.dart"
-          git diff --check HEAD~~~ HEAD
+          test "$(git rev-parse HEAD)" = "111ef11dab6e371560ce091c78d25796adca479f"
+          test "$(git rev-parse HEAD~)" = "fe25316b0ad8f84bd247c9f70121e5abbc5727ab"
+          test "$(git rev-parse HEAD~~)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
+          test "$(git diff --name-only HEAD~ HEAD)" = "lib/src/matrix_service.dart"
+          test "$(git diff --name-only HEAD~~ HEAD~)" = "test/matrix_service_test.dart"
+          git diff --check HEAD~~ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD -- pubspec.lock Cargo.lock
           git diff --check
       - name: Confirm failure before the fix
         run: |
           set -euo pipefail
-          trap 'git show HEAD:test/matrix_timeline_test.dart > test/matrix_timeline_test.dart; git show HEAD:lib/src/matrix_timeline.dart > lib/src/matrix_timeline.dart' EXIT
-          git show HEAD~~:test/matrix_timeline_test.dart > test/matrix_timeline_test.dart
-          git show HEAD~~:lib/src/matrix_timeline.dart > lib/src/matrix_timeline.dart
-          git diff --exit-code HEAD~~ -- lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+          trap 'git show HEAD:test/matrix_service_test.dart > test/matrix_service_test.dart; git show HEAD:lib/src/matrix_service.dart > lib/src/matrix_service.dart' EXIT
+          git show HEAD~:test/matrix_service_test.dart > test/matrix_service_test.dart
+          git show HEAD~:lib/src/matrix_service.dart > lib/src/matrix_service.dart
+          git diff --exit-code HEAD~ -- lib/src/matrix_service.dart test/matrix_service_test.dart
           if sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/matrix_timeline_test.dart --name "sync keeps the file|history keeps the page|invalid edit metadata"
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/matrix_service_test.dart --name "busy sync refreshes rooms"
           ' offline "$(id -un)" "$(command -v flutter)" > "$RUNNER_TEMP/control" 2>&1; then exit 1; fi
           tail -65 "$RUNNER_TEMP/control"
-          test "$(grep -c 'is not a subtype' "$RUNNER_TEMP/control")" -ge 3
+          grep -E 'Expected: (2|<2>)' "$RUNNER_TEMP/control"
+          grep -E 'Actual: (1|<1>)' "$RUNNER_TEMP/control"
+          grep -F '+0 -2:' "$RUNNER_TEMP/control"
       - name: Matrix timeline and room sessions
         if: ${{ !cancelled() }}
         run: |
@@ -65,30 +67,34 @@ jobs:
             ip link set lo up
             exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/matrix_timeline_test.dart test/matrix_service_test.dart test/matrix_room_lifetime_test.dart test/matrix_session_lifetime_test.dart test/matrix_home_screen_test.dart
           ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/matrix"
-          grep -F 'sync keeps the file' "$RUNNER_TEMP/matrix"
-          grep -F 'history keeps the page' "$RUNNER_TEMP/matrix"
-          grep -F 'invalid edit metadata' "$RUNNER_TEMP/matrix"
+          grep -F 'busy sync refreshes rooms with replacement=false' "$RUNNER_TEMP/matrix"
+          grep -F 'busy sync refreshes rooms with replacement=true' "$RUNNER_TEMP/matrix"
+          grep -F 'empty Matrix pages keep earlier messages reachable' "$RUNNER_TEMP/matrix"
           grep -F 'All tests passed!' "$RUNNER_TEMP/matrix"
       - name: Check formatting on new code
         if: ${{ !cancelled() }}
         run: |
           set -eu
-          dart format -o show lib/src/matrix_timeline.dart > "$RUNNER_TEMP/service"
-          dart format -o show test/matrix_timeline_test.dart > "$RUNNER_TEMP/tests"
+          dart format -o show lib/src/matrix_service.dart > "$RUNNER_TEMP/service"
+          dart format -o show test/matrix_service_test.dart > "$RUNNER_TEMP/tests"
           python3 - "$RUNNER_TEMP" <<'PY'
-          import sys
+          import sys,difflib
           def case(path, start, end):
               s=open(path).read()
               i=s.index(start)
               return s[i:s.index(end,i)].strip()
           for src, formatted, start, end in [
-              ('test/matrix_timeline_test.dart','tests',"test('sync keeps the file", "test('replacement media without info"),
-              ('lib/src/matrix_timeline.dart','service','final mime = info','// Edits reuse')]:
-              assert case(sys.argv[1]+'/'+formatted,start,end)==case(src,start,end)
+              ('test/matrix_service_test.dart','tests',"for (final replace in", "for (final relogin in"),
+              ('lib/src/matrix_service.dart','service','// A busy sync','void _handleEvent(')]:
+              before=case(src,start,end)
+              after=case(sys.argv[1]+'/'+formatted,start,end)
+              if before!=after:
+                  print(*difflib.unified_diff(before.splitlines(),after.splitlines()),sep='\n')
+                  sys.exit(1)
           PY
       - name: Analyze touched files
         if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub lib/src/matrix_timeline.dart test/matrix_timeline_test.dart
+        run: flutter analyze --no-pub lib/src/matrix_service.dart test/matrix_service_test.dart
       - name: Verify tracked files
         if: ${{ always() }}
         run: git diff --exit-code --quiet HEAD
