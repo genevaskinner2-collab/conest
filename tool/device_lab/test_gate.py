@@ -1,4 +1,6 @@
 """Tests for gate.py:  python3 -m unittest tool/device_lab/test_gate.py"""
+import contextlib
+import io
 import json
 import pathlib
 import sys
@@ -132,6 +134,147 @@ class GateTest(unittest.TestCase):
             (folder / f"{name}.json").write_text(
                 json.dumps(report(messages=[file(available=False)])))
         self.assertEqual(gate.main(["check", str(baseline), f"lan={folder}"]), 1)
+
+
+class ProfileGateTest(unittest.TestCase):
+    build = "debug-synthetic@abcd1234"
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.folder = pathlib.Path(root.name)
+        self.reports = {}
+        for device in gate.DEVICES:
+            data = perf(frames=100)
+            data["frames"].update(sampledFrames=100, slow=0,
+                                  buildP50Ms=4, rasterP50Ms=2,
+                                  buildRunMaxMs=12, rasterRunMaxMs=10)
+            data["handling"].update(p50Ms=1, maxMs=30)
+            data["frameCapture"] = {
+                "mode": "profile", "registered": True, "bindingAvailable": True,
+                "dispatcherListenerChanged": False, "timingBatches": 5,
+                "current": {"dispatcherListener": True, "hasRenderView": True,
+                            "firstFrameRasterized": True},
+            }
+            self.reports[device] = dict(
+                report(perf=data), kind="contacts", onlyTransport="lan",
+                name=f"lab-{device}", deviceId=f"peer-{device}", build=self.build)
+
+    def write(self):
+        for device, data in self.reports.items():
+            (self.folder / f"{device}.json").write_text(json.dumps(data))
+
+    def pilot(self):
+        self.write()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = gate.main(["performance", self.build, str(self.folder)])
+        return status, output.getvalue()
+
+    def test_profile_budget_pass_leaves_startup_and_idle_separate(self):
+        # A long run retains exactly the most recent 4096 samples.
+        self.reports["windows"]["performance"]["frames"].update(
+            frames=9000, sampledFrames=4096, slow=90, slowShare=.01,
+            buildP95Ms=16, buildRunMaxMs=55)
+        self.reports["android"]["performance"]["frames"].update(
+            slow=10, slowShare=.10, rasterP95Ms=32, rasterRunMaxMs=35)
+        status, out = self.pilot()
+        self.assertEqual(status, 0)
+        self.assertIn("Profile frame and handling budgets met", out)
+        self.assertIn("Startup latency: UNVERIFIED", out)
+        self.assertIn("Idle CPU: UNVERIFIED", out)
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+
+    def test_measured_budget_failures_and_unverified_coverage_are_distinct(self):
+        self.reports["android"]["performance"]["frameCapture"]["mode"] = "debug"
+        self.reports["linux"]["performance"]["frames"].update(
+            slow=10, slowShare=.1, buildP95Ms=17, buildRunMaxMs=60)
+        self.reports["windows"]["performance"]["handling"].update(
+            p95Ms=51, maxMs=55)
+        status, out = self.pilot()
+        self.assertEqual(status, 1)
+        self.assertIn("UNVERIFIED: android: profile mode required", out)
+        self.assertIn("OVER BUDGET: linux: 10.0% of frames slow", out)
+        self.assertIn("OVER BUDGET: linux: p95 frame 17.0 ms", out)
+        self.assertIn("OVER BUDGET: windows: messages handled in 51 ms", out)
+
+    def test_idle_only_samples_do_not_imply_a_frame_or_cold_start_pass(self):
+        linux = self.reports["linux"]
+        linux["idle"] = {"seconds": 10}
+        linux["performance"].update(
+            dartEntryToFirstRasterNotificationUs=123456,
+            idleCpu={"elapsedUs": 10000000, "processUs": 50000})
+        linux["performance"]["frames"]["frames"] = 2
+        windows = self.reports["windows"]
+        windows["idle"] = {"seconds": 10}
+        windows["performance"]["idleCpu"] = {"elapsedUs": 10001000, "processUs": 0}
+        status, out = self.pilot()
+        self.assertEqual(status, 1)
+        self.assertIn("linux: fewer than 100", out)
+        self.assertIn("123.456 ms (Dart entry to first raster notification)", out)
+        self.assertIn("50000 us over 10000000 us (0.500% of one core)", out)
+        self.assertIn("windows: Startup latency: UNVERIFIED. Idle CPU: 0 us", out)
+        self.assertIn("android: Startup latency: UNVERIFIED. Idle CPU: UNVERIFIED", out)
+        for value in (None, -1, True):
+            linux["performance"]["idleCpu"]["processUs"] = value
+            self.assertIn("Idle CPU: UNVERIFIED", gate._supplementary(linux))
+
+    def test_pilot_rejects_mixed_participants_and_warm_phases(self):
+        for change in ({"onlyTransport": "matrix"}, {"kind": "burst"},
+                       {"deviceId": "peer-linux"}, {"phase": "warm"},
+                       {"deadlineReached": True}, {"name": "lab-android"}):
+            with self.subTest(change=change):
+                original = self.reports["windows"]
+                self.reports["windows"] = {**original, **change}
+                status, out = self.pilot()
+                self.assertEqual(status, 1)
+                self.assertIn("windows: incomplete or mismatched run", out)
+                self.reports["windows"] = original
+
+    def test_no_false_success_for_missing_malformed_or_stale_samples(self):
+        data = self.reports["linux"]["performance"]
+        for group, key, value in [
+                ("frameCapture", "registered", False),
+                ("frameCapture", "dispatcherListenerChanged", True),
+                ("frameCapture", "timingBatches", 0),
+                ("frameCapture", "current", {"engineFrameNumber": 100}),
+                ("frames", "frames", 0), ("frames", "frames", 99),
+                ("frames", "sampledFrames", 99), ("frames", "slowShare", .5),
+                ("frames", "slow", False), ("frames", "rasterP95Ms", None),
+                ("frames", "buildP95Ms", float("nan")),
+                ("frames", "rasterP50Ms", -1), ("frames", "buildRunMaxMs", 1),
+                ("handling", "count", 0), ("handling", "count", True),
+                ("handling", "p95Ms", float("inf"))]:
+            with self.subTest(group=group, key=key, value=value):
+                old = data[group][key]
+                data[group][key] = value
+                self.assertTrue(gate._profile_gaps(self.reports["linux"]))
+                data[group][key] = old
+        self.reports["linux"].pop("performance")
+        self.reports["windows"]["build"] = "older"
+        del self.reports["android"]
+        status, out = self.pilot()
+        self.assertEqual(status, 1)
+        self.assertIn("linux: missing performance", out)
+        self.assertIn("windows: incomplete or mismatched run", out)
+        self.assertIn("android: missing report", out)
+
+    def test_only_full_qualification_requires_profile_evidence_before_promotion(self):
+        baseline = self.folder / "baseline.out"
+        archive = self.folder / "archive.out"
+        label = f"lan-normal-contacts={self.folder}"
+        self.write()
+        self.assertEqual(gate.main(["record", str(baseline), label]), 0)
+        original = baseline.read_bytes()
+        self.reports["windows"]["performance"]["frames"]["frames"] = 0
+        self.write()
+        command = ["qualify", str(baseline), str(archive)]
+        with self.assertRaisesRegex(SystemExit, "windows: UNVERIFIED"):
+            gate.main(command + ["--budgets", label])
+        self.assertFalse(archive.exists())
+        self.assertEqual(baseline.read_bytes(), original)
+        self.assertEqual(gate.main(command + [label]), 0)
+        self.assertTrue(archive.exists())
 
 
 if __name__ == "__main__":

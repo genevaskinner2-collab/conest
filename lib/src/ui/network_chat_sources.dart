@@ -129,7 +129,7 @@ List<NetworkChatSource> networkChatSources(
   MatrixChatSource(controller, palette, ownerCurrent: discordOwnerCurrent),
   NostrChatSource(controller),
   DeltaChatSource(controller),
-  XmppChatSource(controller),
+  XmppChatSource(controller, ownerCurrent: discordOwnerCurrent),
   TelegramChatSource(
     controller,
     canaryFeatures: canaryFeatures,
@@ -269,9 +269,10 @@ class DeltaChatSource extends NetworkChatSource {
 
 /// XMPP chats: people, requests and group chats (M51).
 class XmppChatSource extends NetworkChatSource {
-  const XmppChatSource(this.controller);
+  const XmppChatSource(this.controller, {this.ownerCurrent});
 
   final MessengerController controller;
+  final bool Function()? ownerCurrent;
 
   @override
   String get id => 'xmpp';
@@ -280,25 +281,50 @@ class XmppChatSource extends NetworkChatSource {
   String get label => 'XMPP';
 
   @override
-  bool get active => controller.xmppChatClient != null;
+  bool get active => controller.xmppChatClient?.readGeneration != null;
 
   @override
-  List<NetworkChat> chats([BuildContext? context]) => [
-    if (active)
+  List<NetworkChat> chats([BuildContext? context]) {
+    final login = XmppChatLogin.of(controller);
+    if (login == null) return const [];
+    return [
       for (final chat in controller.xmppChats.chats.values)
-        NetworkChat(
-          network: id,
-          id: chat.jid,
-          title: xmppChatTitle(controller, chat),
-          preview: xmppPreview(context, chat.messages.lastOrNull),
-          at: chat.messages.lastOrNull?.at.toLocal(),
-          unread: chat.unread,
-          isGroup: chat.room,
-          searchText: () =>
-              chat.messages.map((message) => message.text).join('\n'),
-          open: (context) => openXmppChat(context, controller, chat.jid),
-        ),
-  ];
+        () {
+          final jid = chat.jid;
+          final incarnation = chat.incarnation;
+          final last = chat.messages.lastOrNull;
+          final revision = last?.revision;
+          bool current() =>
+              (ownerCurrent?.call() ?? true) &&
+              login.current(controller) &&
+              identical(
+                controller.xmppChats.chats[jid]?.incarnation,
+                incarnation,
+              ) &&
+              controller.showsChatNetwork(id);
+          return NetworkChat(
+            network: id,
+            id: jid,
+            session: login.sessionOf(chat),
+            current: current,
+            title: xmppChatTitle(controller, chat),
+            preview: xmppPreview(context, last),
+            previewVisible: () => identical(
+              controller.xmppChats.chats[jid]?.messages.lastOrNull?.revision,
+              revision,
+            ),
+            at: last?.at.toLocal(),
+            unread: chat.unread,
+            isGroup: chat.room,
+            messages: () =>
+                controller.xmppChats.chats[jid]?.messages.map((m) => m.text) ??
+                const [],
+            open: (context) =>
+                openXmppChat(context, controller, jid, ownerCurrent: current),
+          );
+        }(),
+    ];
+  }
 }
 
 /// Telegram chats relayed from another of the account's devices (M30).

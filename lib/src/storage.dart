@@ -66,11 +66,15 @@ Future<Uint8List> _encodeAndEncryptVault(
       ? utf8.encode(jsonEncode(request.snapshotJson))
       : _AppendRows.encode(request, previous);
   try {
-    return await VaultEnvelope.encode(
+    final envelope = await VaultEnvelope.encode(
       clear,
       key: request.key,
       nonce: request.nonce,
     );
+    if (request.append != null) {
+      _AppendRows.finish(request, clear, envelope.length);
+    }
+    return envelope;
   } finally {
     clear.fillRange(0, clear.length, 0);
   }
@@ -393,6 +397,8 @@ class VaultStore {
   static bool get nativeAppendAvailable => _AppendRows.native != null;
   @visibleForTesting
   int get reusedEncodeBytes => _lastEncoded?.encoded.reusedBytes ?? 0;
+  @visibleForTesting
+  bool get hasAppendWitness => _lastEncoded?.rows != null;
   @visibleForTesting
   static bool get nativeRowValidationAvailable => _BackupRows._project != null;
   @visibleForTesting
@@ -767,7 +773,10 @@ class VaultStore {
       );
       _lastValidated = validated;
       if (encoded == null || selected == null) return null;
-      return (rows: selected.rows, encoded: encoded);
+      return (
+        rows: encoded.digest == null ? null : selected.rows,
+        encoded: encoded,
+      );
     }
     _requireCurrent(current);
     try {
@@ -810,13 +819,13 @@ class VaultStore {
     // this limit keep the streaming copy to avoid retaining two buffers.
     final Uint8List? bytes;
     if (append != null) {
-      bytes = await _rotationBytes(file, size);
+      bytes = await readRotationBytes(file, size);
     } else if (!buffersBackup(size)) {
       bytes = null;
     } else if (size <= _mib) {
       bytes = await file.readAsBytes();
     } else {
-      bytes = await _rotationBytes(file, size);
+      bytes = await readRotationBytes(file, size);
     }
     final checked = await _validPrimary(
       file, key, bytes, prior, keepClear: append != null,
@@ -840,13 +849,26 @@ class VaultStore {
       length >= 0 &&
       length <= (_largerRotation && !_parallelBackup ? 2 * _mib : _mib);
 
-  static Future<Uint8List> _rotationBytes(File file, int size) async {
+  @visibleForTesting
+  static Future<Uint8List> readRotationBytes(File file, int size) async {
     // The primary may have grown since stat(). Bound the actual read as
     // well as the admission check. Never authenticate a truncated prefix.
+    if (!buffersBackup(size)) throw RangeError.value(size, 'size');
     final handle = await file.open();
     try {
-      final bytes = await handle.read(size);
-      if (bytes.length != size || await handle.length() != size) {
+      var bytes = await handle.read(size);
+      var filled = bytes.length;
+      if (filled > 0 && filled < size) {
+        // A short read can make progress without reaching EOF. Keep the
+        // same handle, filling only the remainder of the admitted size.
+        bytes = Uint8List(size)..setAll(0, bytes);
+        while (filled < size) {
+          final n = await handle.readInto(bytes, filled, size);
+          if (n <= 0 || n > size - filled) break;
+          filled += n;
+        }
+      }
+      if (filled != size || await handle.length() != size) {
         throw FileSystemException('Vault size changed during backup.', file.path);
       }
       return bytes;

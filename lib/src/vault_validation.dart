@@ -107,14 +107,14 @@ typedef _AppendNative =
     );
 typedef _AppendCall =
     int Function(ffi.Pointer<ffi.Uint8>, int, int, int, int, int);
-typedef _AppendResult = ({Uint8List digest, int reusedBytes});
+typedef _AppendResult = ({Uint8List? digest, int reusedBytes});
 typedef _AppendPlan = ({int chat, int count, int prefix, Uint8List? digest});
 typedef _HeldRows = ({
   WeakReference<IdentityRecord> owner,
   int chat,
   List<WeakReference<ChatMessage>> messages,
 });
-typedef _PublishedRows = ({_HeldRows rows, _AppendResult encoded});
+typedef _PublishedRows = ({_HeldRows? rows, _AppendResult encoded});
 
 // Bound the speculative encoding itself. A single new message or unrelated
 // metadata can be larger than the entire prior vault. Keep the chunks for
@@ -125,18 +125,94 @@ final class _SparseJson implements Sink<List<int>> {
   final int limit;
   final chunks = <List<int>>[];
   int length = 0;
-  bool _overflow = false;
+  bool _retryFull = false;
+
+  // Both JSON encoders read Lists and Maps directly, bypassing toEncodable.
+  // Admit concrete SDK containers only. In particular a view (even a
+  // read-only one) can forward every access to caller code. Other element
+  // types and container implementations stay on the ordinary encoder.
+  static final _plain = _containerTypes();
+  static Set<Type> _containerTypes() {
+    final types = <Type>{};
+    void add<T>(List<T> list, Map<String, T> map) {
+      types.addAll([
+        map.runtimeType,
+        <String, T>{}.runtimeType,
+        list.runtimeType,
+        <T>[].runtimeType,
+        List<T>.empty().runtimeType,
+      ]);
+    }
+
+    add<dynamic>(const [], const {});
+    add<Object?>(const [], const {});
+    add<Object>(const [], const {});
+    add<String>(const [], const {});
+    add<int>(const [], const {});
+    add<double>(const [], const {});
+    add<bool>(const [], const {});
+    add<Map<String, dynamic>>(const [], const {});
+    add<Map<String, Object?>>(const [], const {});
+    add<Map<String, Object>>(const [], const {});
+    add<List<Object>>(const [], const {});
+    add<List<Object?>>(const [], const {});
+    add<List<String>>(const [], const {});
+    add<List<int>>(const [], const {});
+    return types;
+  }
+
+  // Check only the sparse graph, without copying it. Cap both wide and
+  // cyclic metadata before descending or allocating any output chunks.
+  int _remaining = 32768;
+  final _messageLists = Set<List>.identity();
+  bool _canRetry(Object? value, int depth, {bool row = false}) {
+    if (--_remaining < 0 || depth > 64) return false;
+    if (value == null || value is String || value is num || value is bool) {
+      return true;
+    }
+    if (row && value is ChatMessage && value.runtimeType == ChatMessage) {
+      return true;
+    }
+    if (value is! List && value is! Map) return false;
+    if (!_plain.contains(value.runtimeType)) return false;
+    if (value is List) {
+      if (value.length > _remaining) return false;
+      final messages = _messageLists.remove(value);
+      for (final item in value) {
+        if (!_canRetry(item, depth + 1, row: messages)) return false;
+      }
+    } else {
+      final map = value as Map;
+      if (map.length > _remaining) return false;
+      for (final item in map.values) {
+        if (!_canRetry(item, depth + 1)) return false;
+      }
+    }
+    return true;
+  }
 
   bool encode(Map<String, dynamic> snapshot) {
+    // The worker owns these detached lists (at most one per chat). The
+    // same message object elsewhere in metadata is not a deferred row.
+    for (final chat in snapshot['conversations'] as List) {
+      _messageLists.add((chat as Map)['messages'] as List);
+    }
+    if (!_canRetry(snapshot, 0)) return false;
+    Object? encodeRow(Object? value) {
+      if (value is ChatMessage) return value.toJson();
+      _retryFull = true;
+      throw const FormatException('Vault field needs the full encoder.');
+    }
+
     try {
-      JsonUtf8Encoder(null, null, 16384).startChunkedConversion(this)
+      JsonUtf8Encoder(null, encodeRow, 16384).startChunkedConversion(this)
         ..add(snapshot)
         ..close();
       return true;
     } catch (_) {
-      // The encoder can wrap a sink exception inside a toJson error.
-      // Only a rejection by our own byte counter permits a retry.
-      if (!_overflow) rethrow;
+      // The encoder can wrap either rejection in a toJson error. Preserve
+      // errors from the actual message conversion.
+      if (!_retryFull) rethrow;
       return false;
     }
   }
@@ -145,7 +221,7 @@ final class _SparseJson implements Sink<List<int>> {
   void add(List<int> chunk) {
     if (chunk.length > limit - length) {
       chunk.fillRange(0, chunk.length, 0);
-      _overflow = true;
+      _retryFull = true;
       throw StateError('Vault append budget exceeded.');
     }
     chunks.add(chunk);
@@ -189,9 +265,21 @@ abstract final class _AppendRows {
     return null;
   }
 
+  // Eligibility looks at membership before the one authoritative capture.
+  // Caller-defined lists and views can run arbitrary getters on that pass.
+  static final _membershipLists = <Type>{
+    <ConversationRecord>[].runtimeType,
+    List<ConversationRecord>.empty().runtimeType,
+    const <ConversationRecord>[].runtimeType,
+    <ChatMessage>[].runtimeType,
+    List<ChatMessage>.empty().runtimeType,
+    const <ChatMessage>[].runtimeType,
+  };
+
   static bool supports(VaultSnapshot snapshot) {
     if (snapshot.runtimeType != VaultSnapshot ||
         snapshot.identity?.runtimeType != IdentityRecord ||
+        !_membershipLists.contains(snapshot.conversations.runtimeType) ||
         snapshot.conversations.length > _maxChats) {
       return false;
     }
@@ -199,10 +287,17 @@ abstract final class _AppendRows {
     var total = 0;
     for (final chat in snapshot.conversations) {
       if (chat.runtimeType != ConversationRecord) return false;
-      total += chat.messages.length;
+      if (!_membershipLists.contains(chat.messages.runtimeType) &&
+          !chat.hasDecodedHistory) {
+        // Controller-owned views and arbitrary getters look alike here.
+        // Defer this length check until the rows have been detached.
+        if (chat.kind == ConversationKind.direct) possible = true;
+        continue;
+      }
+      final count = chat.messages.length;
+      total += count;
       if (total > _maxRows) return false;
-      if (chat.kind == ConversationKind.direct &&
-          chat.messages.length >= _minRows) {
+      if (chat.kind == ConversationKind.direct && count >= _minRows) {
         possible = true;
       }
     }
@@ -220,14 +315,15 @@ abstract final class _AppendRows {
     final chats = snapshot['conversations'] as List;
     if (chats.length > _maxChats) return null;
     var index = -1;
+    var total = 0;
     List? messages;
     for (var i = 0; i < chats.length; i++) {
       final chat = chats[i] as Map;
-      if (chat['kind'] != ConversationKind.direct.name) continue;
       final rows = chat['messages'] as List;
-      if (rows.length >= _minRows &&
-          rows.length <= _maxRows &&
-          rows.length > (messages?.length ?? 0)) {
+      total += rows.length;
+      if (total > _maxRows) return null;
+      if (chat['kind'] != ConversationKind.direct.name) continue;
+      if (rows.length >= _minRows && rows.length > (messages?.length ?? 0)) {
         index = i;
         messages = rows;
       }
@@ -298,13 +394,22 @@ abstract final class _AppendRows {
         if (previous is Uint8List) previous.fillRange(0, previous.length, 0);
       }
     }
-    final full = utf8.encode(jsonEncode(snapshot));
-    try {
-      _apply(request, [full], full.length, null);
-      return full;
-    } catch (_) {
-      full.fillRange(0, full.length, 0);
-      rethrow;
+    return utf8.encode(jsonEncode(snapshot));
+  }
+
+  // Only an encrypted primary admitted by the next rotation can serve as
+  // a witness. Wait for its actual length before copying and hashing a full
+  // encoding. An append which crosses the limit still reused this prefix.
+  static void finish(
+    _VaultEncryptRequest request,
+    Uint8List clear,
+    int sealedLength,
+  ) {
+    final assembled = request.encoded;
+    if (VaultStore.buffersBackup(sealedLength)) {
+      if (assembled == null) _apply(request, [clear], clear.length, null);
+    } else if (assembled != null) {
+      request.encoded = (digest: null, reusedBytes: assembled.reusedBytes);
     }
   }
 

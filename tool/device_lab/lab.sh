@@ -44,7 +44,6 @@ win_user=${WINDOWS%@*}
 WINDOWS_DIR=${WINDOWS_DIR:-C:\\Users\\$win_user\\conest-lab\\conest-debug-windows-x64}
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 out=device-lab-reports/$stamp
-mkdir -p "$out"
 
 relay_arg=()
 [ -n "$RELAY" ] && relay_arg=("--debug-relay=$RELAY")
@@ -75,16 +74,94 @@ MATRIX_TUNNEL=${MATRIX_TUNNEL:-}
 # TUNNELS="PORT …" does the same for other lab services on this machine
 # (a Reticulum node: RETICULUM=localhost:PORT), past its firewall.
 TUNNELS=${TUNNELS:-}
+
+# Only the explicitly selected three-device gate uses this adapter. It
+# validates the profiles and private fixtures before any reset. The same
+# preflight runs for direct lab invocations in this mode.
+EXISTING_ACCOUNTS_ONLY=${EXISTING_ACCOUNTS_ONLY-0}
+cleanup_accounts=0
+account_preflight() {
+  case "$EXISTING_ACCOUNTS_ONLY" in
+    0) return 0 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  unset MATRIX_PASSWORD
+  local helper=${CONEST_LAB_ACCOUNT_HELPER:-}
+  [[ "$helper" = /* && -f "$helper" && -x "$helper" && ! -L "$helper" &&
+     "$PACKAGE" = dev.conest.conest.debug && "${FRESH:-0}" = 1 &&
+     "${ANDROID:-1}" = 1 && -z "${ANDROID2:-}" && "$WIN_ON" = 1 &&
+     ! -v ANDROID_CARRIERS && ! -v LINUX_CARRIERS && ! -v WINDOWS_CARRIERS ]] || return 1
+  if [ "$ONLY" = deltaChat ]; then
+    [ "$CARRIERS" = email ] || return 1
+  elif [[ -n "$ONLY" && ",$CARRIERS," = *,email,* ]]; then
+    return 1
+  fi
+  if [ "$ONLY" = matrix ]; then
+    MATRIX_URL=${MATRIX_URL:-http://localhost:${MATRIX_TUNNEL:-8008}}
+  elif [ -n "$ONLY" ]; then
+    MATRIX_URL=
+  fi
+  [ -n "$MATRIX_URL" ] || MATRIX_TUNNEL=
+  export MATRIX_URL MATRIX_TUNNEL
+  "$helper" preflight </dev/null >/dev/null 2>&1
+}
+
+# The private helper stages one bounded, one-use account tuple directly
+# in the selected app's private storage. No credentials in the generated
+# Windows batch file, Android intents, command line or report directory.
+stage_accounts() {
+  [ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 ] || return 0
+  local selection=
+  if [[ ",$CARRIERS," = *,email,* ]]; then selection=email; fi
+  if [ -n "$MATRIX_URL" ]; then selection=${selection:+email,}matrix; fi
+  [ -n "$selection" ] || return 0
+  cleanup_accounts=1
+  if ! "$CONEST_LAB_ACCOUNT_HELPER" stage "$1" "$selection" </dev/null >/dev/null 2>&1; then
+    echo 'Could not stage private lab accounts.' >&2
+    return 1
+  fi
+}
+
+# These paths also appear in cmd.exe strings and bounded shell probes.
+# Restrict alternate bundle paths to ordinary absolute drive paths.
+valid_windows_dir() {
+  local pattern='^[A-Za-z]:\\([[:alnum:]_ .-]+\\)*[[:alnum:]_ .-]+$'
+  [[ "$1" =~ $pattern && "$1\\" != *'.\'* && "$1\\" != *' \'* ]]
+}
+
+if [ "$WIN_ON" = 1 ] && ! valid_windows_dir "$WINDOWS_DIR"; then
+  echo 'Expected an absolute local Windows bundle path.' >&2
+  exit 1
+fi
+if ! account_preflight; then
+  echo 'Existing account lab preflight failed. Check the private adapter and approved Debug targets.' >&2
+  exit 1
+fi
+mkdir -p "$out"
+
 # Per device: ANDROID_CARRIERS, LINUX_CARRIERS, WINDOWS_CARRIERS.
 carrier_args() { # device name
   local args=() var carriers
   var=$(echo "${1#lab-}" | tr '[:lower:]' '[:upper:]')_CARRIERS
   carriers=${!var-$CARRIERS}
-  [ -n "$carriers" ] && args+=("--debug-carriers=$carriers")
   [ -n "$RETICULUM" ] && args+=("--debug-reticulum=$RETICULUM")
-  [ -n "$CHATMAIL" ] && args+=("--debug-chatmail=$CHATMAIL")
-  [ -s "$EMAIL_DIR/$1" ] && args+=("--debug-email=$(tr -d '\r\n' <"$EMAIL_DIR/$1")")
-  [ -n "$MATRIX_URL" ] && args+=("--debug-matrix=$MATRIX_URL,$1,$MATRIX_PASSWORD")
+  if [ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 ]; then
+    # Older builds ignore both switches. They must never receive the
+    # ordinary --debug-carriers=email which would start registration.
+    args+=(--debug-existing-accounts-only)
+    [ -n "$carriers" ] && args+=("--debug-existing-carriers=$carriers")
+    [ -n "$MATRIX_URL" ] && args+=(--debug-existing-matrix)
+  else
+    [ -n "$carriers" ] && args+=("--debug-carriers=$carriers")
+    if [[ ",$carriers," = *,email,* ]]; then
+      [ -n "$CHATMAIL" ] && args+=("--debug-chatmail=$CHATMAIL")
+      [ -s "$EMAIL_DIR/$1" ] && args+=("--debug-email=$(tr -d '\r\n' <"$EMAIL_DIR/$1")")
+    fi
+    if [[ -n "$MATRIX_URL" && ( -z "$ONLY" || "$ONLY" = matrix ) ]]; then
+      args+=("--debug-matrix=$MATRIX_URL,$1,$MATRIX_PASSWORD")
+    fi
+  fi
   [ -n "$ONLY" ] && args+=("--debug-only-transport=$ONLY")
   # Explicit, default-off route evidence for all three launch paths.
   [ "${NOSTR_ROUTE_DIAGNOSTICS:-0}" = 1 ] && args+=(--debug-nostr-route-diagnostics)
@@ -108,9 +185,15 @@ contacts_each=2
 [ -n "$ANDROID2" ] && contacts_each=3
 [ "$WIN_ON" = 0 ] && contacts_each=$((contacts_each - 1))
 
-# FRESH=1: every device starts from empty lab data (new identities, no
-# contacts), so pairing is tested again. Only the lab instances' data.
-if [ "${FRESH:-0}" = 1 ]; then
+# A protected run needs fresh synthetic profiles on all three devices.
+# Only the adapter holding the verified backup and exclusive lease can
+# prepare these profiles. Never fall through to the legacy reset path.
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  if ! "$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null >/dev/null 2>&1; then
+    echo 'Could not prepare reversible lab profiles.' >&2
+    exit 1
+  fi
+elif [ "${FRESH:-0}" = 1 ]; then
   # pm clear needs a permission some phones (Xiaomi) withhold from adb;
   # the debug app's own data can be removed with run-as instead.
   if [ "${ANDROID:-1}" = 1 ]; then
@@ -190,6 +273,9 @@ cleanup_lab() {
   trap - EXIT
   # Capture each isolated step's status without stopping the remaining ones.
   set +e
+  if [ "${cleanup_accounts:-0}" = 1 ]; then
+    cleanup_step private_accounts "$CONEST_LAB_ACCOUNT_HELPER" cleanup </dev/null
+  fi
   if [ -n "${tunnel_pid:-}" ]; then
     cleanup_step tunnel_stop kill "$tunnel_pid"
   fi
@@ -307,6 +393,7 @@ start_phone() { # serial ("" = adb's default), name, group title or "", invites�
   local args="--debug-run=$RUN --debug-name=$name --debug-power=$POWER --debug-approve --debug-no-reserve --debug-linger=$LINGER --debug-deadline=$DEADLINE --debug-idle=$IDLE --debug-serve=600 --debug-expect-contacts=$contacts_each --debug-wait=$WAIT ${relay_arg[*]:-} $(carrier_args "$name")"
   if [ -n "$group" ]; then args="$args --debug-group=$group"; else args="$args --debug-expect-group=lab-all"; fi
   for invite in "$@"; do args="$args --debug-accept-invite=$invite"; done
+  stage_accounts "$name" || return 1
   "${adb[@]}" shell am start -n "$PACKAGE/dev.conest.conest.MainActivity" \
     --es conestDebugArgs "'$args'" >/dev/null
   wait_for "the $name invite" "${adb[*]} shell run-as $PACKAGE test -s $android_report.invite" 300
@@ -332,7 +419,8 @@ start_linux() { # group title or "", invites…
   local args=()
   if [ -n "$group" ]; then args+=("--debug-group=$group"); else args+=("--debug-expect-group=lab-all"); fi
   for invite in "$@"; do args+=("--debug-accept-invite=$invite"); done
-  "$LINUX_BUNDLE/conest" --debug-run="$RUN" --debug-name=lab-linux \
+  stage_accounts lab-linux || return 1
+  env -u SSHPASS -u MATRIX_PASSWORD "$LINUX_BUNDLE/conest" --debug-run="$RUN" --debug-name=lab-linux \
     "${args[@]}" --debug-power="$POWER" --debug-approve --debug-no-reserve --debug-linger="$LINGER" --debug-idle="$IDLE" --debug-serve=540 --debug-expect-contacts="$contacts_each" \
     --debug-wait="$WAIT" --debug-deadline="$DEADLINE" "${relay_arg[@]}" $(carrier_args lab-linux) --debug-report="$linux_report" \
     --debug-exit >"$out/linux.log" 2>&1 &
@@ -370,6 +458,7 @@ Register-ScheduledTask -TaskName ConestLab -Action $a -Settings $s -Principal $p
 Start-ScheduledTask -TaskName ConestLab
 PS1
   sshpass -e scp -q "$out/lab-task.ps1" "$WINDOWS:conest-lab/lab-task.ps1"
+  stage_accounts lab-windows || return 1
   win "powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\\conest-lab\\lab-task.ps1" >/dev/null
   wait_for "the Windows invite" "win \"if exist \\\"$win_report.invite\\\" (exit 0) else (exit 1)\"" 300
   invite_windows=$(win "type \"$win_report.invite\"" | tr -d '\r\n')
@@ -440,8 +529,7 @@ if [ -n "$linux_pid" ]; then
 fi
 # A missing report must not cost the others (or the clean-up below).
 if [ "$WIN_ON" = 1 ] && wait_for "the Windows report" "win \"if exist \\\"$win_report\\\" (exit 0) else (exit 1)\"" 300; then
-  sshpass -e scp -q "$WINDOWS:conest-lab/conest-debug-windows-x64/lab-report.json" "$out/windows.json" ||
-    win "type \"$win_report\"" >"$out/windows.json"
+  win "type \"$win_report\"" >"$out/windows.json"
 fi
 if [ "$ANDROID" = 1 ]; then
   if wait_for "the Android report" "adb shell run-as $PACKAGE test -s $android_report" 300; then
@@ -457,22 +545,24 @@ if [ -n "$ANDROID2" ]; then
 fi
 # Mail accounts signed up this run, kept for the next (and not left next
 # to the reports).
-mkdir -p "$EMAIL_DIR"
 keep_email() { # device name, file with the account (removed)
   [ -s "$2" ] && cp "$2" "$EMAIL_DIR/$1"
   rm -f "$2"
 }
-keep_email lab-linux "$linux_report.email"
-win "type \"$win_report.email\"" 2>/dev/null | tr -d '\r\n' >"$out/.windows.email" || true
-win "if exist \"$win_report.email\" del \"$win_report.email\"" >/dev/null 2>&1 || true
-keep_email lab-windows "$out/.windows.email"
-if [ "$ANDROID" = 1 ]; then
-  adb exec-out run-as "$PACKAGE" cat "$android_report.email" >"$out/.android.email" 2>/dev/null || true
-  keep_email lab-android "$out/.android.email"
-fi
-if [ -n "$ANDROID2" ]; then
-  adb -s "$ANDROID2" exec-out run-as "$PACKAGE" cat "$android_report.email" >"$out/.android2.email" 2>/dev/null || true
-  keep_email lab-android2 "$out/.android2.email"
+if [ "$EXISTING_ACCOUNTS_ONLY" = 0 ]; then
+  mkdir -p "$EMAIL_DIR"
+  keep_email lab-linux "$linux_report.email"
+  win "type \"$win_report.email\"" 2>/dev/null | tr -d '\r\n' >"$out/.windows.email" || true
+  win "if exist \"$win_report.email\" del \"$win_report.email\"" >/dev/null 2>&1 || true
+  keep_email lab-windows "$out/.windows.email"
+  if [ "$ANDROID" = 1 ]; then
+    adb exec-out run-as "$PACKAGE" cat "$android_report.email" >"$out/.android.email" 2>/dev/null || true
+    keep_email lab-android "$out/.android.email"
+  fi
+  if [ -n "$ANDROID2" ]; then
+    adb -s "$ANDROID2" exec-out run-as "$PACKAGE" cat "$android_report.email" >"$out/.android2.email" 2>/dev/null || true
+    keep_email lab-android2 "$out/.android2.email"
+  fi
 fi
 # The lab build only (by its folder): the user's own Conest keeps running.
 win "powershell -NoProfile -Command \"Get-Process conest -ErrorAction SilentlyContinue | Where-Object Path -Like '*\\conest-lab\\*' | Stop-Process -Force\"" >/dev/null 2>&1 || true

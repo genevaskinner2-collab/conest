@@ -111,6 +111,7 @@ import 'src/ui/group_accounts_summary.dart';
 import 'src/ui/connections_screen.dart';
 import 'src/ui/error_history_screen.dart';
 import 'src/debug_auto_run.dart';
+import 'src/debug_startup_metrics.dart';
 import 'src/ui/route_test_panel.dart';
 import 'src/ui/user_mode_screen.dart';
 import 'src/ui/setup_routes.dart';
@@ -162,6 +163,7 @@ export 'src/conest_theme.dart'
 Future<void> _startDebugRunIfAsked(
   MessengerController controller, {
   required String dataRoot,
+  DebugStartupMetrics? startup,
 }) async {
   final request = _debugRequest;
   if (request == null) return;
@@ -170,6 +172,7 @@ Future<void> _startDebugRunIfAsked(
     final path = await runDebugRequest(
       controller,
       request,
+      startup: startup,
       // Private to the app (on Android, pulled with `adb exec-out run-as`).
       defaultReportPath: () async => Platform.isAndroid
           ? '${(await getApplicationSupportDirectory()).path}/conest-debug-report.json'
@@ -300,17 +303,24 @@ class _BrokenPart extends StatelessWidget {
 }
 
 Future<void> main(List<String> args) async {
+  const debugChannel =
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'debug';
+  final entry = debugChannel ? (Stopwatch()..start()) : null;
   // Every error nothing else caught is written down (crash_catcher.dart).
   final crashes = CrashCatcher.instance;
   await runZonedGuarded(
-    () => _main(args, crashes),
+    () => _main(args, crashes, entry),
     crashes.zoneError,
     // Counts the timers made (only while a debug run asks for it).
     zoneSpecification: ActivityCounters.timerZone,
   );
 }
 
-Future<void> _main(List<String> args, CrashCatcher crashes) async {
+Future<void> _main(
+  List<String> args,
+  CrashCatcher crashes,
+  Stopwatch? entry,
+) async {
   WidgetsFlutterBinding.ensureInitialized();
   crashes.install();
   if (!kDebugMode) {
@@ -329,7 +339,17 @@ Future<void> _main(List<String> args, CrashCatcher crashes) async {
   final storageResolver = AppStorageResolver();
   var storageResolution = await storageResolver.resolve();
   _debugRequest = await _readDebugRequest(args);
+  DebugStartupMetrics? startup;
   if (_debugRequest != null) {
+    // Only the first profile launch can claim the app's first raster.
+    final binding = WidgetsBinding.instance;
+    if (entry != null && binding.rootElement == null) {
+      startup = DebugStartupMetrics(
+        alreadyRasterized: binding.firstFrameRasterized,
+        firstRasterized: binding.waitUntilFirstFrameRasterized,
+        elapsedMicros: () => entry.elapsedMicroseconds,
+      );
+    }
     // A lab run: the report says what the app does while idle.
     ActivityCounters.enabled = true;
     ActivityCounters.instance.reset();
@@ -365,7 +385,7 @@ Future<void> _main(List<String> args, CrashCatcher crashes) async {
   );
   if (storageResolution.status == AppStorageResolutionStatus.ready) {
     try {
-      await _runConestWithProfile(storageResolution.profile!);
+      await _runConestWithProfile(storageResolution.profile!, startup: startup);
       return;
     } on SavedRecoveryRequired {
       // The lock has been released. Show recovery for this same profile,
@@ -397,6 +417,7 @@ bool _mediaKitAvailable = true;
 
 Future<void> _runConestWithProfile(
   AppStorageProfile profile, {
+  DebugStartupMetrics? startup,
   String? passphrase,
   File? requiredSavedReceipt,
 }) async {
@@ -422,7 +443,13 @@ Future<void> _runConestWithProfile(
   // Vault recovery can write the primary file. Only its lock owner may load
   // it, and an unsuccessful unlock must leave the profile open for retry.
   try {
-    await _openLockedProfile(profile, vaultStore, themeController, instanceLock);
+    await _openLockedProfile(
+      profile,
+      vaultStore,
+      themeController,
+      instanceLock,
+      startup,
+    );
   } catch (_) {
     await instanceLock.release();
     rethrow;
@@ -434,6 +461,7 @@ Future<void> _openLockedProfile(
   VaultStore vaultStore,
   ConestThemeController themeController,
   AppInstanceLock instanceLock,
+  DebugStartupMetrics? startup,
 ) async {
   // Use the bundled media-kit implementation on Windows. Linux delegates to
   // the system player because a libmpv native crash cannot be caught in Dart.
@@ -539,7 +567,11 @@ Future<void> _openLockedProfile(
   if (!crashes.previousRun.crashed) crashes.dismissPrevious();
   if (buildInfo.channel == UpdateChannel.debug) {
     unawaited(
-      _startDebugRunIfAsked(controller, dataRoot: profile.dataRoot.path),
+      _startDebugRunIfAsked(
+        controller,
+        dataRoot: profile.dataRoot.path,
+        startup: startup,
+      ),
     );
   }
   if (androidNetwork != null) {

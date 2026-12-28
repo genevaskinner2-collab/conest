@@ -33,6 +33,11 @@
 ///                                         use this mail account instead of
 ///                                         signing up (a lab device's own,
 ///                                         kept from an earlier run)
+///          [--debug-existing-accounts-only] fresh three-device gate only,
+///                                         no sign-up or inline credentials
+///          [--debug-existing-carriers=…]   gate's carrier list (never send
+///                                         legacy auto-registration args)
+///          [--debug-existing-matrix]      use a staged Matrix login too
 ///          [--debug-link-new]             join another lab device's account
 ///          [--debug-link-from=LINK_TEXT]  link that new device into this one
 ///          [--debug-matrix=URL,USER,PASSWORD]  sign in to Matrix (lab
@@ -63,15 +68,19 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:path/path.dart' as p;
 
 import 'activity_counters.dart';
 import 'debug_file_timings.dart';
 import 'debug_frame_capture.dart';
 import 'debug_lab_payload.dart';
+import 'debug_startup_metrics.dart';
+import 'email/carrier_mail.dart' show isPlausibleMailAddress;
 import 'energy_budget_setting.dart';
 import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
 import 'group_file_manifest.dart';
+import 'matrix_client.dart' show requireSecureHomeserver;
 import 'messenger_controller.dart';
 import 'isolated_contact_markers.dart';
 import 'isolated_lab_files.dart';
@@ -107,6 +116,8 @@ class DebugRunRequest {
     this.chatmail,
     this.email,
     this.matrix,
+    this.existingAccountsOnly = false,
+    this.existingMatrix = false,
     this.onlyTransport,
     this.expectContacts = 0,
     this.expectGroup,
@@ -150,6 +161,8 @@ class DebugRunRequest {
       invites.isEmpty &&
       relay == null &&
       carriers.isEmpty &&
+      !existingAccountsOnly &&
+      !existingMatrix &&
       matrix == null &&
       !linkNew &&
       linkFrom == null;
@@ -234,6 +247,25 @@ class DebugRunRequest {
   /// URL,USER,PASSWORD of a lab Matrix account.
   final String? matrix;
 
+  final bool existingAccountsOnly;
+  final bool existingMatrix;
+
+  bool get _validAccountRun {
+    final only = onlyTransport;
+    return existingAccountsOnly &&
+        const {'lab-android', 'lab-linux', 'lab-windows'}.contains(name) &&
+        isolatedOrder == null &&
+        !linkNew &&
+        linkFrom == null &&
+        chatmail == null &&
+        email == null &&
+        matrix == null &&
+        (only == null ||
+            (existingMatrix == (only == TransportKind.matrix) &&
+                carriers.contains('email') ==
+                    (only == TransportKind.deltaChat)));
+  }
+
   /// The one transport left on for the whole run (pairing included).
   final TransportKind? onlyTransport;
 
@@ -312,6 +344,35 @@ class DebugRunRequest {
     final name = value('debug-name');
     final group = value('debug-group');
     final ordered = args.any((arg) => arg.startsWith('--debug-isolated-'));
+    const accountsFlag = '--debug-existing-accounts-only';
+    const stagedCarriers = '--debug-existing-carriers';
+    const matrixFlag = '--debug-existing-matrix';
+    final existing = args.any((arg) => arg.startsWith('--debug-existing'));
+    if (existing) {
+      // Check the raw flags. The older parser ignores unknown arguments
+      // and treats malformed credentials like a request to register.
+      final seen = <String>{};
+      for (final arg in args) {
+        final key = arg.split('=').first;
+        if (key == '--debug-accept-invite') continue;
+        if (!seen.add(key) ||
+            key == '--debug-carriers' ||
+            key == '--debug-email' ||
+            key == '--debug-matrix' ||
+            key == '--debug-chatmail' ||
+            arg == '--debug-only-transport' ||
+            key.startsWith('--debug-link-') ||
+            (key.startsWith('--debug-existing') &&
+                arg != accountsFlag &&
+                !(key == stagedCarriers && arg.length > key.length + 1) &&
+                arg != matrixFlag)) {
+          return null;
+        }
+      }
+      if (!seen.contains(accountsFlag) || ordered) return null;
+    }
+    final carrierList =
+        value(existing ? 'debug-existing-carriers' : 'debug-carriers') ?? '';
     final order = ordered
         ? IsolatedLabOrder.values
               .where((entry) => entry.name == value('debug-isolated-order'))
@@ -341,7 +402,7 @@ class DebugRunRequest {
       linger: seconds('debug-linger', Duration.zero, 3600),
       idle: seconds('debug-idle', Duration.zero, 4 * 3600),
       carriers: [
-        for (final name in (value('debug-carriers') ?? '').split(','))
+        for (final name in carrierList.split(','))
           if (carrierNames.contains(name.trim())) name.trim(),
       ],
       reticulum: value('debug-reticulum'),
@@ -354,6 +415,8 @@ class DebugRunRequest {
         _ => null,
       },
       matrix: value('debug-matrix'),
+      existingAccountsOnly: existing,
+      existingMatrix: args.contains(matrixFlag),
       onlyTransport: TransportKind.values
           .where((kind) => kind.name == value('debug-only-transport'))
           .firstOrNull,
@@ -379,6 +442,13 @@ class DebugRunRequest {
         _ => null,
       },
     );
+    if (existing &&
+        (!request._validAccountRun ||
+            carrierList != request.carriers.join(',') ||
+            request.carriers.toSet().length != request.carriers.length ||
+            value('debug-only-transport') != request.onlyTransport?.name)) {
+      return null;
+    }
     if (ordered) {
       // Only accept the exact parsed options. The ordinary debug parser
       // ignores unknown switches and defaults malformed timings.
@@ -422,6 +492,142 @@ class DebugRunRequest {
     return kinds.contains(extra.trim())
         ? DebugRunRequest(what: extra.trim())
         : null;
+  }
+}
+
+typedef _LabMail = ({
+  String mail,
+  String password,
+  String imap,
+  String smtp,
+  bool chatmail,
+});
+
+// The private gate adapter supplies a single JSON tuple [participant,
+// mail | null, matrix | null]. Never put it in argv or beside a report
+// selected by --debug-report, or include input in a failure message.
+class _LabAccounts {
+  const _LabAccounts(this.email, this.matrix);
+
+  final _LabMail? email;
+  final ({String server, String user, String password})? matrix;
+
+  static const _limit = 4096;
+
+  static Future<_LabAccounts> consume(
+    DebugRunRequest request,
+    Future<String> Function() defaultReportPath,
+  ) async {
+    try {
+      final root = File(await defaultReportPath()).parent;
+      if (!p.isAbsolute(root.path) ||
+          p.basename(root.path) !=
+              (Platform.isAndroid ? 'files' : 'conest_data') ||
+          !p.equals(root.path, await root.resolveSymbolicLinks()) ||
+          await FileSystemEntity.type(root.path, followLinks: false) !=
+              FileSystemEntityType.directory) {
+        throw const FormatException();
+      }
+      final file = File(p.join(root.path, 'conest-debug-accounts.json'));
+      final type = await FileSystemEntity.type(file.path, followLinks: false);
+      final wantsMail = request.carriers.contains('email');
+      if (type == FileSystemEntityType.notFound &&
+          !wantsMail &&
+          !request.existingMatrix) {
+        return const _LabAccounts(null, null);
+      }
+      if (type != FileSystemEntityType.file) throw const FormatException();
+      late final Uint8List bytes;
+      try {
+        final input = await file.open();
+        try {
+          final length = await input.length();
+          if (length <= 0 || length > _limit) throw const FormatException();
+          bytes = await input.read(length + 1);
+          if (bytes.length != length) throw const FormatException();
+        } finally {
+          await input.close();
+        }
+      } finally {
+        // Even a malformed or oversized file must not survive for a retry.
+        await file.delete();
+      }
+      if (!wantsMail && !request.existingMatrix) throw const FormatException();
+      final [name, mail, matrix] = jsonDecode(utf8.decode(bytes)) as List;
+      if (name != request.name ||
+          wantsMail != (mail != null) ||
+          request.existingMatrix != (matrix != null)) {
+        throw const FormatException();
+      }
+      return _LabAccounts(
+        mail == null ? null : _parseMail(mail),
+        matrix == null ? null : _parseMatrix(matrix, name as String),
+      );
+    } catch (_) {
+      throw StateError('Expected a private account fixture for this lab run.');
+    }
+  }
+
+  static bool _validPassword(String value) =>
+      value.trim().isNotEmpty &&
+      value.length <= 1024 &&
+      !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value);
+
+  static final _label = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
+  );
+  static bool _validHost(String host) =>
+      host.length <= 253 && host.split('.').every(_label.hasMatch);
+
+  static _LabMail _parseMail(Object input) {
+    final [
+      String mail,
+      String password,
+      String imap,
+      String smtp,
+      bool chatmail,
+    ] = input as List;
+    if (!isPlausibleMailAddress(mail.toLowerCase()) ||
+        !_validPassword(password) ||
+        !_validHost(imap) ||
+        !_validHost(smtp)) {
+      throw const FormatException();
+    }
+    return (
+      mail: mail,
+      password: password,
+      imap: imap,
+      smtp: smtp,
+      chatmail: chatmail,
+    );
+  }
+
+  static ({String server, String user, String password}) _parseMatrix(
+    Object input,
+    String name,
+  ) {
+    final [String server, String user, String password] = input as List;
+    final uri = Uri.parse(server);
+    if (user != name ||
+        !_validPassword(password) ||
+        (uri.host != '::1' && !_validHost(uri.host)) ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.path.isNotEmpty && uri.path != '/') ||
+        uri.port < 1 ||
+        uri.port > 65535) {
+      throw const FormatException();
+    }
+    requireSecureHomeserver(uri);
+    return (server: server, user: user, password: password);
+  }
+
+  String redact(String text) {
+    for (final password in [email?.password, matrix?.password]) {
+      if (password != null) text = text.replaceAll(password, '[redacted]');
+    }
+    return text;
   }
 }
 
@@ -547,6 +753,7 @@ Future<String> runDebugRequest(
   MessengerController controller,
   DebugRunRequest request, {
   required Future<String> Function() defaultReportPath,
+  DebugStartupMetrics? startup,
 }) async {
   if (request.isolatedOrder != null &&
       (!request._validOrder ||
@@ -560,8 +767,13 @@ Future<String> runDebugRequest(
   final output = request.isolatedOrder == null
       ? null
       : IsolatedRunOutput(request, controller.debugBuildId);
-  Future<String> execute() =>
-      _executeDebugRequest(controller, request, defaultReportPath, output);
+  Future<String> execute() => _executeDebugRequest(
+    controller,
+    request,
+    defaultReportPath,
+    output,
+    startup,
+  );
   return output == null ? execute() : output.run(execute);
 }
 
@@ -570,6 +782,7 @@ Future<String> _executeDebugRequest(
   DebugRunRequest request,
   Future<String> Function() defaultReportPath,
   IsolatedRunOutput? output,
+  DebugStartupMetrics? startup,
 ) async {
   final cleanup = <void Function()>[];
   final trace = request.nostrRouteDiagnostics
@@ -587,6 +800,7 @@ Future<String> _executeDebugRequest(
       receipts: receipts,
       cleanup: cleanup,
       output: output,
+      startup: startup,
     );
   } finally {
     for (final stop in cleanup) {
@@ -608,9 +822,28 @@ Future<String> _runDebugRequest(
   required ReceiptDiagnostics? receipts,
   required List<void Function()> cleanup,
   required IsolatedRunOutput? output,
+  required DebugStartupMetrics? startup,
 }) async {
   final startedAt = DateTime.now().toUtc();
   const isolated = bool.fromEnvironment('CONEST_ISOLATED_LAB');
+  var accounts = const _LabAccounts(null, null);
+  if (request.existingAccountsOnly || request.existingMatrix) {
+    if (isolated ||
+        controller.debugBuildId == null ||
+        !request._validAccountRun ||
+        request.name != 'lab-${Platform.operatingSystem}') {
+      throw StateError('Expected a standard debug gate participant.');
+    }
+    accounts = await _LabAccounts.consume(request, defaultReportPath);
+    if (controller.hasIdentity ||
+        controller.contacts.isNotEmpty ||
+        controller.pendingContactRequests.isNotEmpty ||
+        controller.groups.isNotEmpty) {
+      throw StateError('Expected a fresh debug gate profile.');
+    }
+  }
+  List<Map<String, Object?>> carrierReport() =>
+      _carrierReport(controller, accounts);
   final progress = IsolatedLabTiming.start();
   IsolatedLabFiles? fixture;
   IsolatedLabPairing? pairing;
@@ -673,7 +906,9 @@ Future<String> _runDebugRequest(
                   'build': controller.debugBuildId,
                   'deviceId': controller.identity?.deviceId,
                   'steps': steps,
-                  'errorHistory': controller.exportErrorHistory(),
+                  'errorHistory': accounts.redact(
+                    controller.exportErrorHistory(),
+                  ),
                 }),
               ),
           deadline: true,
@@ -696,8 +931,9 @@ Future<String> _runDebugRequest(
     } on _DebugStepSuperseded {
       steps.add({'step': name, 'ok': false, 'status': 'superseded'});
     } catch (error) {
-      steps.add({'step': name, 'ok': false, 'error': '$error'});
-      controller.recordError('test', 'Lab step $name failed: $error');
+      final message = accounts.redact('$error');
+      steps.add({'step': name, 'ok': false, 'error': message});
+      controller.recordError('test', 'Lab step $name failed: $message');
     }
   }
 
@@ -875,7 +1111,16 @@ Future<String> _runDebugRequest(
         }
         continue;
       }
-      if (lab && request.approve && joining.add(room.callId)) {
+      if (lab &&
+          request.approve &&
+          debugClaimGroupInvitation(
+            localDeviceId: controller.identity?.deviceId,
+            startedBy: room.startedBy,
+            callId: room.callId,
+            joinedBefore: joinedAt.containsKey(room.callId),
+            leaving: room.leaving || leaving.contains(room.callId),
+            attempts: joining,
+          )) {
         unawaited(
           controller
               .joinOrStartGroupCall(room.groupId)
@@ -946,7 +1191,16 @@ Future<String> _runDebugRequest(
             case 'tor':
               await controller.enableTorCarrier();
             case 'email':
-              if (request.email case final account?) {
+              if (request.existingAccountsOnly) {
+                final account = accounts.email!;
+                await controller.enableOwnEmailCarrier(
+                  mail: account.mail,
+                  password: account.password,
+                  imapHost: account.imap,
+                  smtpHost: account.smtp,
+                  chatmail: account.chatmail,
+                );
+              } else if (request.email case final account?) {
                 final [mail, password, imap, smtp, ...rest] = account.split(
                   ',',
                 );
@@ -1003,7 +1257,10 @@ Future<String> _runDebugRequest(
         return null;
       });
     }
-    final matrix = request.matrix?.split(',');
+    final matrix = switch (accounts.matrix) {
+      final account? => [account.server, account.user, account.password],
+      null => request.matrix?.split(','),
+    };
     if (matrix != null && matrix.length == 3) {
       await step('matrix', () async {
         await controller.signInToMatrix(
@@ -1330,7 +1587,7 @@ Future<String> _runDebugRequest(
         }
       };
     }
-    final carriersAtStart = _carrierReport(controller);
+    final carriersAtStart = carrierReport();
     progress?.mark(IsolatedMilestone.actionsStarted);
 
     if (what == 'routes' || what == 'all') {
@@ -1551,6 +1808,7 @@ Future<String> _runDebugRequest(
   // What happened since [from]: the whole run, or one serve phase (whose
   // chats then hold only what was sent or arrived during it).
   Map<String, Object?>? idleActivity;
+  Map<String, int>? idleCpu;
   Map<String, Object?> reportFrom(
     ({DateTime at, int steps, int calls, int events}) from, {
     required String what,
@@ -1597,13 +1855,17 @@ Future<String> _runDebugRequest(
         relay.label,
     ],
     'watchedRelay': controller.watchedRelay?.label,
-    'carriers': {'start': carriersAtStart, 'end': _carrierReport(controller)},
+    'carriers': {'start': carriersAtStart, 'end': carrierReport()},
     'chats': _chatReport(controller, since: phase == null ? null : from.at),
     // Frames drawn and how long the app took with incoming messages, for
     // the release gate (the app's own stutter and latency, not the network).
     'performance': {
       'frames': frameCapture.frames.toJson(),
       'frameCapture': frameCapture.diagnostics(),
+      if (phase == null)
+        'dartEntryToFirstRasterNotificationUs':
+            ?startup?.dartEntryToFirstRasterNotificationUs,
+      if (idleFrom != null) 'idleCpu': ?idleCpu,
       if (receipts != null)
         'contactExchanges': ?controller.isolatedContactTimings(receipts),
       if (receipts != null)
@@ -1619,7 +1881,7 @@ Future<String> _runDebugRequest(
       ...ActivityCounters.instance.toJson(),
       'idle': ?idleActivity,
     },
-    'errorHistory': controller.exportErrorHistory(),
+    'errorHistory': accounts.redact(controller.exportErrorHistory()),
   };
 
   final contacts = <Map<String, Object?>>[];
@@ -1651,7 +1913,7 @@ Future<String> _runDebugRequest(
         (at: startedAt, steps: 0, calls: 0, events: 0),
         what: request.what,
         only: request.onlyTransport,
-        carriersAtStart: carriersAtStart ?? _carrierReport(controller),
+        carriersAtStart: carriersAtStart ?? carrierReport(),
         contacts: contacts,
         timings: timings,
         deadlineReached: true,
@@ -1774,7 +2036,10 @@ Future<String> _runDebugRequest(
     final counters = ActivityCounters.instance;
     final snapshot = counters.snapshot();
     idleFrom = snapshot.at.toUtc();
-    await Future<void>.delayed(request.idle);
+    idleCpu = await measureDebugIdle(
+      request.idle,
+      debugRun: controller.debugBuildId != null && ActivityCounters.enabled,
+    );
     // Close the idle interval before formatting any part of the report.
     idleActivity = counters.toJson(since: snapshot);
   }
@@ -1794,7 +2059,7 @@ Future<String> _runDebugRequest(
     (at: startedAt, steps: 0, calls: 0, events: 0),
     what: request.what,
     only: request.onlyTransport,
-    carriersAtStart: carriersAtStart ?? _carrierReport(controller),
+    carriersAtStart: carriersAtStart ?? carrierReport(),
     contacts: contacts,
     timings: timings,
     idleFrom: idleFrom,
@@ -2476,23 +2741,43 @@ Future<void> _untilConfirmed(
 }
 
 /// Each carrier's state: ready or not, and its last error.
-List<Map<String, Object?>> _carrierReport(MessengerController controller) => [
+List<Map<String, Object?>> _carrierReport(
+  MessengerController controller,
+  _LabAccounts accounts,
+) => [
   for (final status in controller.carrierStatuses)
     {
       'kind': status.kind.name,
       'ready': status.ready,
-      if (status.lastError != null) 'error': status.lastError,
+      if (status.lastError case final error?) 'error': accounts.redact(error),
     },
   if (controller.matrixStatus case final matrix?)
     {
       'kind': 'matrix',
       'ready': matrix.signedIn && matrix.syncing,
-      if (matrix.lastError != null) 'error': matrix.lastError,
+      if (matrix.lastError case final error?) 'error': accounts.redact(error),
     },
 ];
 
 /// Sent to every contact when this device's tests are over.
 const String _doneBody = 'lab-done';
+
+/// Leaving while others remain exposes an idle invitation with the same
+/// call ID. The next poll must not reopen that call after taking its stats.
+@visibleForTesting
+bool debugClaimGroupInvitation({
+  required String? localDeviceId,
+  required String startedBy,
+  required String callId,
+  required bool joinedBefore,
+  required bool leaving,
+  required Set<String> attempts,
+}) =>
+    localDeviceId != null &&
+    startedBy != localDeviceId &&
+    !joinedBefore &&
+    !leaving &&
+    attempts.add(callId);
 
 /// The caller signals completion only after leaving the group. The other
 /// answerers send their markers before the calls start. Use local receipt

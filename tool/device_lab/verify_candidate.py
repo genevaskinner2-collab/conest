@@ -89,6 +89,13 @@ REQUIRED = {
 }
 
 
+# Android profile builds use AOT code with the same Debug sandbox. Require
+# that layout explicitly. Runtime reports establish the actual Flutter mode.
+ANDROID_JIT = frozenset(f'assets/flutter_assets/{name}' for name in (
+    'kernel_blob.bin', 'vm_snapshot_data', 'isolate_snapshot_data'))
+ANDROID_AOT = 'lib/arm64-v8a/libapp.so'
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -210,7 +217,7 @@ def _inspect(data, platform, role, tag):
         found = _elf(data, 183 if platform == 'android' else 62, executable, needed)
     if needed and needed - found:
         raise ValueError('missing exports ' + ', '.join(sorted(needed - found)))
-    if role == 'app':
+    if role in ('app', 'android_aot'):
         tags = set(re.findall(rb'debug-[0-9]{1,14}-[a-f0-9]{40}', data))
         require(tags == {tag.encode()}, 'missing or conflicting Flutter build ID')
     if role == 'bridge':
@@ -248,10 +255,13 @@ def _td_notice(data, platform):
     return head[1].decode() if platform == 'windows' else None
 
 
-def inspect_package(stream, platform, tag):
+def inspect_package(stream, platform, tag, *, android_aot=False):
     td_digest = None
     root = '' if platform == 'android' else f'conest-debug-{PLATFORMS[platform]}/'
     required = REQUIRED[platform]
+    if platform == 'android' and android_aot:
+        required = {name: role for name, role in required.items() if name not in ANDROID_JIT}
+        required[ANDROID_AOT] = 'android_aot'
     seen, report = set(), {}
     with zipfile.ZipFile(stream) as archive:
         entries = archive.infolist()
@@ -275,6 +285,9 @@ def inspect_package(stream, platform, tag):
             if path.endswith('/'):
                 continue
             name = path.removeprefix(root)
+            if platform == 'android':
+                require(name not in ANDROID_JIT if android_aot else name != ANDROID_AOT,
+                        'unexpected Android Flutter mode')
             if platform == 'android' and name.startswith('lib/'):
                 require(name.startswith('lib/arm64-v8a/'), 'unexpected Android ABI')
             with archive.open(info) as source:
@@ -313,7 +326,7 @@ def _metadata(path):
     return path.read_bytes()
 
 
-def _artifact(folder, item, platform, tag):
+def _artifact(folder, item, platform, tag, *, android_aot=False):
     name = item['name']
     choices = [folder / f'{name}{suffix}' for suffix in ('.github.zip', '-github.zip')]
     paths = [p for p in choices if p.exists()]
@@ -335,19 +348,19 @@ def _artifact(folder, item, platform, tag):
             with wrapper.open(entry) as source:
                 sha = hashlib.file_digest(source, 'sha256').hexdigest()
                 source.seek(0)
-                details = inspect_package(source, platform, tag)
+                details = inspect_package(source, platform, tag, android_aot=android_aot)
     return dict(id=item['id'], artifactSha256=digest, artifactBytes=size,
                 name=payload, sha256=sha, bytes=entry.file_size, **details)
 
 
-def verify(folder, build_id, artifacts_sha256):
+def verify(folder, build_id, artifacts_sha256, *, android_aot=False):
     try:
-        return _verify(folder, build_id, artifacts_sha256)
+        return _verify(folder, build_id, artifacts_sha256, android_aot=android_aot)
     except (OSError, KeyError, TypeError, RuntimeError, EOFError) as error:
         raise ValueError('missing or unreadable CI input') from error
 
 
-def _verify(folder, build_id, artifacts_sha256):
+def _verify(folder, build_id, artifacts_sha256, *, android_aot=False):
     metadata = _metadata(folder / 'artifacts.json')
     require(hashlib.sha256(metadata).hexdigest() == artifacts_sha256, 'metadata digest mismatch')
     run = json.loads(_metadata(folder / 'run.json'))
@@ -374,7 +387,8 @@ def _verify(folder, build_id, artifacts_sha256):
                 and origin['id'] == run['id'] and origin['head_sha'] == head
                 and origin['head_branch'] == run['head_branch'], 'artifact run mismatch')
         try:
-            packages[platform] = _artifact(folder, item, platform, build_id)
+            packages[platform] = _artifact(folder, item, platform, build_id,
+                                           android_aot=android_aot)
         except (ValueError, struct.error, zipfile.BadZipFile, zlib.error) as error:
             raise ValueError(f'{platform} package rejected: {error}') from error
     return dict(scope='debug-packaging', buildId=build_id, protocolId=f'{build_id}@{head}',
@@ -386,9 +400,12 @@ def main():
     parser.add_argument('kit', type=Path)
     parser.add_argument('--build-id', required=True)
     parser.add_argument('--artifacts-sha256', required=True)
+    parser.add_argument('--android-aot', action='store_true',
+                        help='Require an Android AOT image for a profile-mode Debug run')
     args = parser.parse_args()
     try:
-        report = verify(args.kit, args.build_id, args.artifacts_sha256)
+        report = verify(args.kit, args.build_id, args.artifacts_sha256,
+                        android_aot=args.android_aot)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True, indent=2))

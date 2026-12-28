@@ -9,6 +9,7 @@ import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_td_engine.dart';
@@ -34,6 +35,7 @@ class _Engine extends FakeTdEngine {
 
   Completer<void>? beforeSend;
   Completer<void>? afterSend;
+  Completer<void>? beforeTranslation;
   bool reject = false;
   int attempts = 0;
 
@@ -42,6 +44,9 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'translateText') {
+      await beforeTranslation?.future;
+    }
     if (request['@type'] != 'sendMessage') {
       return super.send(request, timeout: timeout);
     }
@@ -151,6 +156,211 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  Map<String, dynamic> document() => {
+    '@type': 'messageDocument',
+    'caption': {'text': 'Trip notes'},
+    'document': {
+      'file_name': 'notes.pdf',
+      'document': {'id': 77, 'size': 100, 'local': {}},
+    },
+  };
+
+  Future<void> showDocument(WidgetTester tester) async {
+    engine.history[10]!.first = FakeTdEngine.message(
+      id: 1,
+      chatId: 10,
+      content: document(),
+    );
+    await start(tester);
+    await open(tester);
+    expect(find.text('Trip notes'), findsOneWidget);
+  }
+
+  void progress(int bytes) => engine.emit({
+    '@type': 'updateFile',
+    'file': {
+      'id': 77,
+      'size': 100,
+      'local': {'is_downloading_active': true, 'downloaded_size': bytes},
+    },
+  });
+
+  test('M30 media progress keeps distinct versions for shared files', () {
+    const file = TgFile(id: 77, name: 'notes.pdf');
+    const first = TgContent(TgContentKind.document, file: file);
+    final second = TgContent(TgContentKind.document, file: file);
+    final active = first.withFile(
+      const TgFile(id: 77, name: 'notes.pdf', downloading: true),
+    );
+    expect(active.revision, same(first.revision));
+    expect(active.revision, isNot(same(second.revision)));
+    expect(active.revision, isNot(isA<TgContent>()));
+    expect(active.revision, isNot(isA<TgFile>()));
+    for (final replacement in [
+      const TgFile(id: 78, name: 'notes.pdf'),
+      const TgFile(id: 77, name: 'changed.pdf'),
+      null,
+    ]) {
+      expect(
+        active.withFile(replacement).revision,
+        isNot(same(first.revision)),
+      );
+    }
+  });
+
+  for (final reopen in [false, true]) {
+    testWidgets(
+      'M30 media progress keeps a file reply through completion reopen=$reopen',
+      (tester) async {
+        await showDocument(tester);
+        await choose(tester);
+        await tester.enterText(field, 'My reply');
+        engine.downloadsFinish = Completer<void>();
+        await tester.tap(find.byKey(const ValueKey('telegram-download-1')));
+        await tester.pumpAndSettle();
+        expect(client.activeDownloads.single.downloadedBytes, 40);
+        if (reopen) await leave(tester);
+        progress(80);
+        engine.downloadsFinish.complete();
+        await tester.pumpAndSettle();
+        if (reopen) await open(tester);
+        expect(find.byKey(const ValueKey('telegram-open-1')), findsOneWidget);
+        expect(draft(tester), 'My reply');
+        expect(find.text('Trip notes'), findsNWidgets(2));
+        expect(client.draftReply(10), same(client.visibleMessage(10, 1)));
+        await tester.tap(send);
+        await tester.pumpAndSettle();
+        final request = engine.requests.singleWhere(
+          (r) => r['@type'] == 'sendMessage',
+        );
+        expect((request['reply_to'] as Map)['message_id'], 1);
+        expect(draft(tester), isEmpty);
+        await leave(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'M30 media progress preserves an open reply menu but not a content replacement',
+    (tester) async {
+      await showDocument(tester);
+      final original = client.visibleMessage(10, 1)!;
+      await tester.longPress(find.text('Trip notes'));
+      await tester.pumpAndSettle();
+      progress(10);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-reply')));
+      await tester.pumpAndSettle();
+      expect(client.hasCurrentTarget(original), isTrue);
+      expect(client.draftReply(10)?.id, 1);
+      await tester.enterText(field, 'Keep the words');
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 1,
+        'new_content': document(),
+      });
+      progress(40);
+      await tester.pumpAndSettle();
+      expect(client.hasCurrentTarget(original), isFalse);
+      expect(client.draftReply(10), isNull);
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(engine.attempts, 0);
+      expect(draft(tester), 'Keep the words');
+      await leave(tester);
+    },
+  );
+
+  testWidgets(
+    'M30 media progress preserves caption translation only for its source',
+    (tester) async {
+      client.mods.translateTo = 'es';
+      engine.beforeTranslation = Completer<void>();
+      await showDocument(tester);
+      await tester.longPress(find.text('Trip notes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-translate')));
+      await tester.pumpAndSettle();
+      progress(10);
+      await tester.pumpAndSettle();
+      engine.beforeTranslation!.complete();
+      await tester.pumpAndSettle();
+      final translation = find.text('[es] Trip notes');
+      expect(translation, findsOneWidget);
+      progress(70);
+      await tester.pumpAndSettle();
+      expect(translation, findsOneWidget);
+      engine.emit({
+        '@type': 'updateMessageContent',
+        'chat_id': 10,
+        'message_id': 1,
+        'new_content': document(),
+      });
+      await tester.pumpAndSettle();
+      expect(translation, findsNothing);
+      expect(
+        engine.requests.where((r) => r['@type'] == 'translateText'),
+        hasLength(1),
+      );
+      await leave(tester);
+    },
+  );
+
+  testWidgets(
+    'M30 media progress cannot send a picker result under a root dialog',
+    (tester) async {
+      await start(tester);
+      final screen = TelegramChatScreen(controller: _Owner(client), chatId: 10);
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Navigator(
+            onGenerateRoute: (_) =>
+                MaterialPageRoute<void>(builder: (_) => screen),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final gate = Completer<void>();
+      var launches = 0;
+      const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        launches++;
+        await gate.future;
+        return [
+          {'name': 'demo.txt', 'path': '/synthetic/demo.txt', 'size': 1},
+        ];
+      });
+      await tester.enterText(field, 'Pending caption');
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pump();
+      expect(launches, 1);
+      unawaited(
+        showDialog<void>(
+          context: tester.element(field),
+          builder: (_) => const AlertDialog(content: Text('Cover')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(engine.attempts, 0);
+      Navigator.of(tester.element(find.text('Cover'))).pop();
+      await tester.pumpAndSettle();
+      expect(draft(tester), 'Pending caption');
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pumpAndSettle();
+      expect(launches, 2);
+      expect(engine.attempts, 1);
+      expect(draft(tester), isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('M30 drafts restore per chat and send only a current reply', (
     tester,

@@ -106,9 +106,10 @@ class MatrixRoomScreen extends StatefulWidget {
 class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     with WidgetsBindingObserver {
   final _composer = TextEditingController();
-  final _scroll = ScrollController();
+  final _scroll = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
   final _newestKey = GlobalKey();
+  MatrixTimelineRows? _rows;
   MatrixTimelineItem? _renderedNewest;
   int? _renderedRevision;
   bool _readScheduled = false;
@@ -118,6 +119,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   int? _replyRevision;
   Object? _targetRoom;
   MatrixTimeline? _loadingTimeline;
+  MatrixTimeline? _emptyPageTimeline;
   bool _handlingInvite = false;
   bool _acceptingInvite = false;
   bool _sending = false;
@@ -156,12 +158,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _replyRevision = null;
     _targetRoom = null;
     _lastRead = null;
+    _rows = null;
     _renderedNewest = null;
     _renderedRevision = null;
     _partnerState = null;
     _partnerStateFor = null;
     _partnerStateRoom = null;
     _loadingTimeline = null;
+    _emptyPageTimeline = null;
     _handlingInvite = false;
     _acceptingInvite = false;
     _sending = false;
@@ -316,7 +320,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     // old page is still pending. The new cursor must be usable immediately.
     final timeline = _client.timeline(widget.roomId);
     if (!identical(_loadingTimeline, timeline)) _loadingTimeline = null;
+    if (!identical(_emptyPageTimeline, timeline)) _emptyPageTimeline = null;
     if (timeline.isEmpty &&
+        _emptyPageTimeline == null &&
         _client.hasOlder(widget.roomId) &&
         _loadingTimeline == null) {
       unawaited(_loadOlder());
@@ -412,7 +418,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         identical(_loadingTimeline, timeline);
     setState(() => _loadingTimeline = timeline);
     try {
-      await client.loadOlder(roomId);
+      final more = await client.loadOlder(roomId);
+      // An unrelated sync notification must not keep walking empty pages.
+      // A new timeline can still load automatically after a gap.
+      if (pending()) {
+        _emptyPageTimeline = more && timeline.isEmpty ? timeline : null;
+      }
     } catch (error) {
       if (pending() && _canAct(generation)) {
         _show('Could not load history: $error');
@@ -740,11 +751,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     final generation = _viewGeneration;
     final target = _editing ?? _replyTo;
     final timeline = _client.timeline(widget.roomId);
-    final items = _displayRows(
-      timeline.items,
+    final rows = timeline.displayRows(
       showMembership: _client.showMembershipEvents,
+      reuse: _rows,
     );
-    _renderedNewest = items.isEmpty ? null : items.last.last;
+    _rows = rows;
+    _renderedNewest = rows.length == 0 ? null : rows[rows.length - 1];
     _renderedRevision = _renderedNewest?.contentRevision;
     if (allContainingRoutesCurrent(context)) _scheduleRead();
     return Scaffold(
@@ -814,12 +826,15 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             child: SizedBox.expand(
               key: _viewportKey,
               child: ListView.builder(
+                // Preserve the reverse-list anchor across history pages.
+                // A gap or a different login has no matching scroll offset.
+                key: ValueKey((generation, timeline)),
                 controller: _scroll,
                 reverse: true,
                 padding: courierHistoryInsets,
-                itemCount: items.length + 1,
+                itemCount: rows.length + 1,
                 itemBuilder: (context, index) {
-                  if (index == items.length) {
+                  if (index == rows.length) {
                     if (room?.invited == true ||
                         !_client.hasOlder(widget.roomId)) {
                       return const SizedBox(height: 8);
@@ -845,21 +860,21 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                       ),
                     );
                   }
-                  final row = items[items.length - 1 - index];
-                  if (row.length > 1 ||
-                      row.single.kind == MatrixItemKind.membership) {
-                    final summary = _MembershipSummary(items: row);
+                  final row = rows.length - 1 - index;
+                  final item = rows[row];
+                  if (item.kind == MatrixItemKind.membership) {
+                    final group = rows.membershipAt(row);
+                    final summary = _MembershipSummary(
+                      key: ObjectKey(group.anchor),
+                      items: group.items,
+                    );
                     return index == 0
                         ? KeyedSubtree(key: _newestKey, child: summary)
                         : summary;
                   }
-                  final item = row.single;
                   final revision = item.contentRevision;
-                  final previousIndex = items.length - 2 - index;
                   final bubble = _MatrixBubble(
-                    previousTime: previousIndex < 0
-                        ? null
-                        : items[previousIndex].last.timestamp,
+                    previousTime: row == 0 ? null : rows[row - 1].timestamp,
                     key: ValueKey((generation, item, revision)),
                     roomId: widget.roomId,
                     item: item,
@@ -982,33 +997,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   }
 }
 
-/// Timeline rows: one message each, or a run of membership changes shown
-/// as one line (skipped unless the user turned them on).
-List<List<MatrixTimelineItem>> _displayRows(
-  List<MatrixTimelineItem> items, {
-  required bool showMembership,
-}) {
-  final rows = <List<MatrixTimelineItem>>[];
-  for (final item in items) {
-    if (item.kind != MatrixItemKind.membership) {
-      rows.add([item]);
-    } else if (showMembership) {
-      final last = rows.isEmpty ? null : rows.last;
-      if (last != null && last.first.kind == MatrixItemKind.membership) {
-        last.add(item);
-      } else {
-        rows.add([item]);
-      }
-    }
-  }
-  return rows;
-}
-
 /// Joins, leaves and profile changes, collapsed like other Matrix apps.
 class _MembershipSummary extends StatefulWidget {
-  const _MembershipSummary({required this.items});
+  const _MembershipSummary({super.key, required this.items});
 
-  final List<MatrixTimelineItem> items;
+  final Iterable<MatrixTimelineItem> items;
 
   @override
   State<_MembershipSummary> createState() => _MembershipSummaryState();
@@ -1019,7 +1012,7 @@ class _MembershipSummaryState extends State<_MembershipSummary> {
 
   @override
   Widget build(BuildContext context) {
-    final texts = widget.items.map((item) => item.body).toList();
+    final texts = widget.items.map((item) => item.body);
     final style = Theme.of(context).textTheme.bodySmall?.copyWith(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );

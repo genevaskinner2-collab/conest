@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,15 +8,68 @@ import 'package:conest/src/storage.dart';
 import 'package:conest/src/vault_envelope.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-// Placed after the oversized field. A speculative pass must stop at its
-// budget before visiting this value. Only the full write should reach it.
-class _TrailingField {
+// A sparse attempt must leave custom JSON conversion to the full write,
+// regardless of where the field appears relative to an oversized value.
+class _SingleUseField {
   bool _visited = false;
 
   bool toJson() {
-    if (_visited) throw StateError('Encoded past the append budget.');
+    if (_visited) throw StateError('Custom field encoded twice.');
     _visited = true;
     return true;
+  }
+}
+
+// Lists are visited directly by both Dart JSON encoders. Keep the overflow
+// sentinel independent of the sparse encoder's custom conversion guard.
+class _TrailingList extends ListBase<bool> {
+  final _marker = _SingleUseField();
+
+  @override
+  int get length => 1;
+  @override
+  set length(int value) => throw UnsupportedError('Fixed length');
+  @override
+  bool operator [](int index) {
+    RangeError.checkValidIndex(index, this);
+    return _marker.toJson();
+  }
+
+  @override
+  void operator []=(int index, bool value) =>
+      throw UnsupportedError('Read only');
+}
+
+class _OneChat extends ListBase<ConversationRecord> {
+  _OneChat(this.value);
+  final ConversationRecord value;
+  bool _read = false;
+
+  @override
+  int get length => 1;
+  @override
+  set length(int value) => throw UnsupportedError('Fixed length');
+  @override
+  ConversationRecord operator [](int index) {
+    RangeError.checkValidIndex(index, this);
+    if (_read) throw StateError('Conversation read twice.');
+    _read = true;
+    return value;
+  }
+
+  @override
+  void operator []=(int index, ConversationRecord value) =>
+      throw UnsupportedError('Read only');
+}
+
+class _SingleUseMap extends MapView<String, bool> {
+  _SingleUseMap() : super(const {'value': true});
+  final _marker = _SingleUseField();
+
+  @override
+  void forEach(void Function(String key, bool value) action) {
+    _marker.toJson();
+    super.forEach(action);
   }
 }
 
@@ -125,6 +179,75 @@ void main() {
     },
   );
 
+  test('eligibility does not read a custom conversation list', () async {
+    final current = image('only');
+    final snapshot = current.copyWith(
+      conversations: _OneChat(current.conversations.single),
+    );
+    await store.save(snapshot);
+    expect(await read(file), jsonEncode(current.toJson()));
+    expect(store.hasAppendWitness, isFalse);
+  });
+
+  test('append keeps detached view eligibility and enforces the total limit', () async {
+    final backing = rows;
+    rows = UnmodifiableListView(backing);
+    await store.save(image('first'));
+    backing.add(row(200));
+    await store.save(image('second'));
+    checkReuse(true);
+    expect(await read(file), jsonEncode(image('second').toJson()));
+
+    // Each list fits independently. Their combined size rules out a witness.
+    final same = image('total');
+    final other = ConversationRecord(
+      id: 'large',
+      kind: ConversationKind.direct,
+      peerDeviceId: 'other',
+      messages: UnmodifiableListView(List.generate(3900, row)),
+    );
+    final over = same.copyWith(conversations: [...same.conversations, other]);
+    await store.save(over);
+    expect(await read(file), jsonEncode(over.toJson()));
+    expect(store.hasAppendWitness, isFalse);
+  });
+
+  test('append evidence follows the encrypted rotation limit', () async {
+    const mib = 1024 * 1024;
+    final cap = VaultStore.buffersBackup(2 * mib) ? 2 * mib : mib;
+    final eligible =
+        VaultStore.appendRowsEnabled && VaultStore.nativeAppendAvailable;
+    rows[0] = row(0, body: '');
+    await store.save(image('sized'));
+    // Pad the retained prefix in whole base64 groups. This leaves less
+    // than four envelope bytes spare at either rotation setting.
+    final groups = (cap - await file.length()) ~/ 4;
+    rows[0] = row(0, body: 'x' * (groups * 3));
+    await store.save(image('sized'));
+    expect(await file.length(), inInclusiveRange(cap - 3, cap));
+    expect(store.hasAppendWitness, eligible);
+
+    // The append itself still fits the Rust assembly budget. Only the
+    // resulting encrypted file is too large to reuse on the next save.
+    rows.add(row(200));
+    await store.save(image('sized'));
+    expect(await file.length(), greaterThan(cap));
+    checkReuse(true);
+    expect(store.hasAppendWitness, isFalse);
+    rows.add(row(201));
+    await store.save(image('sized'));
+    checkReuse(false);
+    expect(store.hasAppendWitness, isFalse);
+    expect(await read(file) == jsonEncode(image('sized').toJson()), isTrue);
+
+    rows[0] = row(0);
+    await store.save(image('small'));
+    expect(store.hasAppendWitness, eligible);
+    rows.add(row(202));
+    await store.save(image('again'));
+    checkReuse(true);
+  });
+
   for (final body in [true, false]) {
     final field = body ? 'body' : 'metadata';
     test(
@@ -142,13 +265,15 @@ void main() {
         ).copyWith(seenEnvelopeIds: [if (!body) '\n' * (1 << 20)]);
         final input = full.copyWith(
           pinnedDeviceLists: [
-            {'tail': _TrailingField()},
+            {'tail': _TrailingList()},
           ],
         );
         await store.save(input);
         final expected = full.copyWith(
           pinnedDeviceLists: [
-            {'tail': true},
+            {
+              'tail': [true],
+            },
           ],
         );
         expect(await read(file) == jsonEncode(expected.toJson()), isTrue);
@@ -163,6 +288,172 @@ void main() {
       },
     );
   }
+
+  for (final oversized in [false, true]) {
+    test(
+      'custom JSON runs only on the full pass with later overflow=$oversized',
+      () async {
+        await store.save(image('initial'));
+        rows.add(row(200));
+        await store.save(image('eligible'));
+        checkReuse(true);
+        final old = await file.readAsBytes();
+        rows.add(row(201));
+        final tail = oversized ? '\n' * (1 << 20) : 'small';
+        VaultSnapshot withField(Object value) => image('custom').copyWith(
+          pinnedDeviceLists: [
+            {'first': value, 'tail': tail},
+          ],
+        );
+        await store.save(withField(_SingleUseField()));
+        // Even when every byte fits, user code belongs to the full pass.
+        checkReuse(false);
+        expect(
+          await read(file) == jsonEncode(withField(true).toJson()),
+          isTrue,
+        );
+        expect(
+          await File('${file.path}.bak').readAsBytes(),
+          orderedEquals(old),
+        );
+      },
+    );
+  }
+
+  for (final map in [false, true]) {
+    for (final overflow in [false, true]) {
+      test(
+        'custom collection before fallback map=$map overflow=$overflow',
+        () async {
+          await store.save(image('initial'));
+          rows.add(row(200));
+          await store.save(image('eligible'));
+          checkReuse(true);
+          if (!overflow) {
+            // Replace the primary with a different authenticated snapshot.
+            // The append witness is rejected only after sparse encoding.
+            final other = VaultStore(
+              vaultFileProvider: () async => file,
+              keyProvider: keys,
+            );
+            await other.save(image('other'));
+          }
+          final old = await file.readAsBytes();
+          rows.add(row(201));
+          final tail = overflow ? '\n' * (1 << 20) : 'small';
+          VaultSnapshot withField(Object value) => image('custom').copyWith(
+            pinnedDeviceLists: [
+              {'first': value, 'tail': tail},
+            ],
+          );
+          await store.save(withField(map ? _SingleUseMap() : _TrailingList()));
+          checkReuse(false);
+          final expected = withField(map ? {'value': true} : [true]);
+          expect(await read(file) == jsonEncode(expected.toJson()), isTrue);
+          expect(
+            await File('${file.path}.bak').readAsBytes(),
+            orderedEquals(old),
+          );
+        },
+      );
+    }
+  }
+
+  test('a message in metadata is not a deferred conversation row', () async {
+    await store.save(image('initial'));
+    rows.add(row(200));
+    final next = image('metadata').copyWith(
+      pinnedDeviceLists: [
+        {'extra': row(300)},
+      ],
+    );
+    await store.save(next);
+    checkReuse(false);
+    expect(await read(file), jsonEncode(next.toJson()));
+  });
+
+  test('a metadata alias before its deferred row uses one full pass', () async {
+    final metadata = <String, Object?>{};
+    final owner = me.copyWith(accountUpgrade: metadata);
+    await store.save(image('initial').copyWith(identity: owner));
+    rows.add(row(200));
+    await store.save(image('eligible').copyWith(identity: owner));
+    checkReuse(true);
+    final extra = row(201);
+    rows.add(extra);
+    metadata['first'] = extra;
+    final next = image('alias').copyWith(identity: owner);
+    await store.save(next);
+    checkReuse(false);
+    expect(await read(file), jsonEncode(next.toJson()));
+  });
+
+  test('decoded string views and typed metadata remain eligible', () async {
+    final decoded = VaultSnapshot.fromJson(
+      jsonDecode(
+            jsonEncode(
+              image('old')
+                  .copyWith(
+                    identity: me.copyWith(lanAddresses: ['127.0.0.1']),
+                    seenEnvelopeIds: ['seen'],
+                  )
+                  .toJson(),
+            ),
+          )
+          as Map<String, dynamic>,
+    );
+    VaultSnapshot current() => decoded.copyWith(
+      conversations: image('new').conversations,
+      syncQuota: <Object>[
+        1,
+        'owner',
+        3,
+        [
+          ['key', 1, 2, 3, 4],
+        ],
+      ],
+      historyService: <Object>[
+        1,
+        'owner',
+        {
+          'peer': [1, 2],
+        },
+      ],
+      pinnedDeviceLists: [
+        {
+          'constant': const <String>['value'],
+          'fixed': List<int>.filled(3, 1),
+        },
+      ],
+    );
+    await store.save(current());
+    rows.add(row(200));
+    await store.save(current());
+    checkReuse(true);
+    expect(await read(file), jsonEncode(current().toJson()));
+  });
+
+  test('a view over custom metadata never enters the sparse pass', () async {
+    await store.save(image('initial'));
+    rows.add(row(200));
+    VaultSnapshot withViews(Object flags, Object entries) =>
+        image('views').copyWith(
+          pinnedDeviceLists: [
+            {'flags': flags, 'entries': entries},
+          ],
+        );
+    await store.save(
+      withViews(
+        _TrailingList().cast<bool>(),
+        UnmodifiableMapView(_SingleUseMap()),
+      ),
+    );
+    checkReuse(false);
+    expect(
+      await read(file),
+      jsonEncode(withViews([true], {'value': true}).toJson()),
+    );
+  });
 
   test(
     'failed encoding leaves both files intact and drops the pending prefix',

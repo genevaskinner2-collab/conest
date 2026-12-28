@@ -105,6 +105,7 @@ class MatrixClientService extends ChangeNotifier {
   MatrixClientState _state = MatrixClientState.signedOut;
   Map<String, dynamic>? _session;
   Object? _sessionIncarnation;
+  Object? _writingSession;
   Object? _accountChange;
   Object? _revocationTurn;
   int _roomRequestSequence = 0;
@@ -135,6 +136,12 @@ class MatrixClientService extends ChangeNotifier {
       _session == null ? null : Map.unmodifiable(_session!);
   String? get lastError => _lastError;
   bool get signedIn => _state == MatrixClientState.ready;
+
+  bool get canRetryRestore =>
+      !_disposed &&
+      _revocationTurn == null &&
+      _lastError != null &&
+      (_state == MatrixClientState.signedOut || _state == MatrixClientState.error);
 
   /// Opaque identity for one locally active session, never credentials.
   Object? get sessionIncarnation => signedIn ? _sessionIncarnation : null;
@@ -351,6 +358,26 @@ class MatrixClientService extends ChangeNotifier {
     }
   }
 
+  // A refresh can arrive while the very first vault write is pending.
+  // Keep one writer for this login and only its newest pending value.
+  Future<void> _persistSession(Object incarnation) async {
+    if (identical(_writingSession, incarnation)) return;
+    _writingSession = incarnation;
+    try {
+      while (identical(incarnation, _sessionIncarnation)) {
+        final value = _session!;
+        try {
+          await _onSession(value);
+        } catch (_) {
+          if (identical(value, _session)) rethrow;
+        }
+        if (identical(value, _session)) break;
+      }
+    } finally {
+      if (identical(_writingSession, incarnation)) _writingSession = null;
+    }
+  }
+
   Future<void> _started(Object owner, Map<String, dynamic> session) async {
     // A successful new login must not expose the preceding account's rooms.
     _clearLocal();
@@ -358,7 +385,7 @@ class MatrixClientService extends ChangeNotifier {
     _sessionIncarnation = incarnation;
     _session = session;
     try {
-      await _onSession(session);
+      await _persistSession(incarnation);
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       await _api.request('start_sync');
     } catch (_) {
@@ -601,11 +628,14 @@ class MatrixClientService extends ChangeNotifier {
             .toList();
         final end = page['end'] as String?;
         before.prependPage(events);
+        // A filtered /messages page can be empty before history ends.
+        // Leave the next request to the caller, but never repeat a cursor.
+        final more = end != null && end != _olderFrom[roomId];
         _olderFrom[roomId] = end;
-        if (end == null || events.isEmpty) _exhausted.add(roomId);
+        if (!more) _exhausted.add(roomId);
         _pages.remove(roomId);
         _notify();
-        return end != null && events.isNotEmpty;
+        return more;
       } catch (_) {
         if (!current()) return hasOlder(roomId);
         rethrow;
@@ -882,14 +912,38 @@ class MatrixClientService extends ChangeNotifier {
         }
         _notify();
       case 'session':
-        // The SDK refreshed the access token; keep the stored copy current.
+        // The SDK may rotate tokens before start_sync returns. Sign-in is
+        // still private to the installed session until sync is ready.
+        final incarnation = _sessionIncarnation;
         final session = event['session'];
-        if (signedIn && _sessionIncarnation != null && session is Map<String, dynamic> &&
-            userId != null && deviceId != null &&
-            session['userId'] == userId && session['deviceId'] == deviceId) {
-          _session = session;
-          unawaited(_onSession(session).catchError((Object _) {}));
+        if (incarnation == null ||
+            (!signedIn && _state != MatrixClientState.signingIn) ||
+            session is! Map<String, dynamic>) {
+          return;
         }
+        final token = session['accessToken'];
+        if (userId == null ||
+            deviceId == null ||
+            session['userId'] != userId ||
+            session['deviceId'] != deviceId ||
+            token is! String ||
+            token.isEmpty) {
+          return;
+        }
+        if (session['homeserver'] != _session?['homeserver'] ||
+            session['store'] != _session?['store'] ||
+            session['oauthClientId'] != _session?['oauthClientId']) {
+          // The installed client no longer agrees with our vault. Retire
+          // pending sends too, without replacing the saved sign-in.
+          _sessionIncarnation = null;
+          _roomRequestSequence++;
+          _roomRefresh?.cancel();
+          _retirePendingConnection();
+          _fail('The Matrix account changed. Sign in again.');
+          return;
+        }
+        _session = session;
+        unawaited(_persistSession(incarnation).catchError((Object _) {}));
       case 'session_revoked':
         if (_sessionIncarnation != null) unawaited(_sessionRevoked());
       case 'verification_request' || 'verification':

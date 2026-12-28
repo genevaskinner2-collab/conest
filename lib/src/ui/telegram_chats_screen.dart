@@ -695,7 +695,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
   @override
   void didUpdateWidget(_ChatSession oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.canaryFeatures) _earlier?.close();
+    if (!widget.canaryFeatures && _earlier?.searching == true) {
+      _earlier?.close();
+    }
   }
 
   @override
@@ -759,6 +761,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   bool _historyScroll(ScrollNotification notification) {
     if (notification.depth != 0) return false;
+    if (!widget.canaryFeatures && !_requireScrollAfterHistory) return false;
     if (!_ready &&
         (notification is ScrollStartNotification &&
                 notification.dragDetails != null ||
@@ -1022,7 +1025,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         final path = picked.files.single.path;
         if (path == null || path.isEmpty) return;
         // A platform result can precede the app's resumed notification.
-        if (ModalRoute.isCurrentOf(context) != true) return;
+        if (!allContainingRoutesCurrent(context)) return;
         if (!sameDraft() ||
             (reply != null && !client.hasCurrentTarget(reply))) {
           _toast(StateError(l10nOf(context).uiNotSentBE2B9D));
@@ -1066,7 +1069,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   Future<void> _menu(TgMessage message) async {
     final client = _client;
-    if (client == null) return;
+    if (client == null || !mounted || !_visible) return;
     final l10n = l10nOf(context);
     final text = message.content.text;
     final action = await showModalBottomSheet<String>(
@@ -1130,7 +1133,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         ),
       ),
     );
-    if (!mounted || action == null || !_current()) return;
+    if (!mounted || action == null || !_current() || !_visible) return;
     if (!client.hasCurrentTarget(message)) {
       _toast(StateError(l10nOf(context).telegramStaleTarget));
       return;
@@ -1158,7 +1161,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
           final result = await client.translate(text);
           if (!_current() || !client.hasCurrentTarget(message)) return;
           setState(() {
-            _translated[message.content] = (
+            _translated[message.content.revision] = (
               editedAt: message.editedAt,
               text: result,
             );
@@ -1188,7 +1191,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }) async {
     bool current() =>
         mounted &&
-        widget.canaryFeatures &&
+        (!search || widget.canaryFeatures) &&
         identical(client, _client) &&
         identical(chat, client.chats[widget.chatId]);
     if (!current() || !_visible || !_ready || _busy) return;
@@ -1385,7 +1388,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ),
           ),
         if (content.text.isNotEmpty) Text(content.text),
-        if (_translated[content] case final translation?
+        if (_translated[content.revision] case final translation?
             when translation.editedAt == message.editedAt)
           Text(
             translation.text,
@@ -1437,7 +1440,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
         if (!_ready) return const SizedBox(height: 8);
         final id = widget.chatId;
         if (client.historyComplete(id)) return const SizedBox(height: 8);
-        if (widget.canaryFeatures && client.historyWindowFull(id)) {
+        // The live window evicts its oldest rows, even those hidden by
+        // filters. Beyond the raw limit only the separate viewer can
+        // preserve an older page.
+        if (client.historyWindowFull(id)) {
           return Padding(
             padding: const EdgeInsets.all(12),
             child: Column(
@@ -1458,27 +1464,26 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ),
           );
         }
+        bool current() =>
+            mounted &&
+            identical(client, _client) &&
+            identical(chat, client.chats[id]) &&
+            _visible &&
+            !client.historyComplete(id) &&
+            !client.historyWindowFull(id);
+        void loadOlder() {
+          if (_busy || !current()) return;
+          unawaited(
+            _run(
+              () => client.loadOlder(id, stillCurrent: current),
+              stillCurrent: current,
+            ),
+          );
+        }
+
         return TextButton(
           key: const ValueKey('telegram-load-older'),
-          onPressed: () {
-            bool current() =>
-                mounted &&
-                identical(client, _client) &&
-                identical(chat, client.chats[id]) &&
-                _visible;
-            if (!current() ||
-                _busy ||
-                client.historyComplete(id) ||
-                (widget.canaryFeatures && client.historyWindowFull(id))) {
-              return;
-            }
-            unawaited(
-              _run(
-                () => client.loadOlder(id, stillCurrent: current),
-                stillCurrent: current,
-              ),
-            );
-          },
+          onPressed: _busy ? null : loadOlder,
           child: Text(l10n.telegramLoadOlder),
         );
       }
@@ -1521,8 +1526,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
           ),
       ];
       return CourierRoomBubble(
-        key: widget.canaryFeatures && index == 0 ? _newestKey : null,
-        contentKey: ObjectKey(message.content),
+        key: index == 0 ? _newestKey : null,
+        contentKey: ObjectKey(message.content.revision),
         bubbleKey: ValueKey('telegram-message-${message.id}'),
         outgoing: mine,
         sender:
@@ -1665,15 +1670,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
           Expanded(
             child: Padding(
               padding: courierHistoryInsets,
-              child: !widget.canaryFeatures
-                  ? history
-                  : SizedBox.expand(
-                      key: _viewportKey,
-                      child: NotificationListener<ScrollNotification>(
-                        onNotification: _historyScroll,
-                        child: history,
-                      ),
-                    ),
+              child: SizedBox.expand(
+                key: _viewportKey,
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _historyScroll,
+                  child: history,
+                ),
+              ),
             ),
           ),
           for (final ad in _sponsored)

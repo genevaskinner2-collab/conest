@@ -42,6 +42,8 @@ class MatrixHomeScreen extends StatefulWidget {
 
 class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
   late final MatrixVerificationRequests _requests;
+  MatrixClientService? _shownClient;
+  Object? _shownSession;
   MessengerController get controller => widget.controller;
   ConestPalette get palette => widget.palette;
 
@@ -65,7 +67,15 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
 
   void _changed() {
     if (!mounted) return;
-    _requests.bind(controller.matrixClient);
+    final client = controller.matrixClient;
+    _requests.bind(client);
+    // The active room list listens to Matrix directly. Other controller
+    // activity cannot change its previews or the signed-in controls.
+    if (_shownSession != null &&
+        identical(client, _shownClient) &&
+        identical(client?.sessionIncarnation, _shownSession)) {
+      return;
+    }
     setState(() {});
   }
 
@@ -80,6 +90,8 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
   Widget build(BuildContext context) {
     final client = controller.matrixClient;
     final session = client?.sessionIncarnation;
+    _shownClient = client;
+    _shownSession = session;
     // The room filter, scroll state and context for starting a DM belong
     // to one login. A sign-in challenge keeps the same account panel.
     return Builder(
@@ -133,7 +145,14 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
             )
           : null,
       body: session != null && client != null
-          ? _MatrixRoomList(client: client, palette: palette, current: current)
+          ? ListenableBuilder(
+              listenable: client,
+              builder: (context, _) => _MatrixRoomList(
+                client: client,
+                palette: palette,
+                current: current,
+              ),
+            )
           : client == null
           ? _unavailable(context)
           // The panel stays mounted while signing in: it holds the browser
@@ -208,6 +227,7 @@ class _MatrixRoomList extends StatefulWidget {
 class _MatrixRoomListState extends State<_MatrixRoomList>
     with WidgetsBindingObserver {
   List<MatrixRoom>? _ordered;
+  List<MatrixRoom> _matches = const [];
   Widget? _body;
   String _query = '';
   Object _revision = Object();
@@ -225,12 +245,6 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
   }
 
   @override
-  void didUpdateWidget(_MatrixRoomList oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _ordered = null;
-  }
-
-  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) setState(() {});
   }
@@ -240,6 +254,7 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
     if (!mounted || !widget.current() || next == _query) return;
     setState(() {
       _query = next;
+      _ordered = null;
       _revision = Object();
     });
   }
@@ -283,21 +298,24 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
 
   @override
   Widget build(BuildContext context) {
-    // Reading rooms sorts the entire account. Defer it while covered and
-    // reuse the snapshot for filter edits and text selection.
-    if (!TickerMode.valuesOf(context).enabled || !_foreground) {
-      return _body ?? const SizedBox.shrink();
-    }
+    if (!widget.current()) return const SizedBox.shrink();
+    if (!_visible(context)) return _body ?? const SizedBox.shrink();
     final client = widget.client;
-    final ordered = _ordered ??= client.rooms;
+    final ordered = client.orderedRooms;
     final revision = _revision;
     final query = _query;
-    final rooms = query.isEmpty
-        ? ordered
-        : [
-            for (final room in ordered)
-              if (room.name.toLowerCase().contains(query)) room,
-          ];
+    // The service only replaces this immutable order on room refresh.
+    // Live messages, edits and redactions still refresh visible previews.
+    if (!identical(_ordered, ordered)) {
+      _ordered = ordered;
+      _matches = query.isEmpty
+          ? ordered
+          : [
+              for (final room in ordered)
+                if (room.name.toLowerCase().contains(query)) room,
+            ];
+    }
+    final rooms = _matches;
     return _body = Column(
       children: [
         Padding(
@@ -325,6 +343,14 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
                   itemCount: rooms.length,
                   itemBuilder: (context, index) {
                     final room = rooms[index];
+                    // A lazy delegate can outlive a login or membership.
+                    // Never pair an old title with a replacement's preview.
+                    if (!mounted ||
+                        !widget.current() ||
+                        !identical(revision, _revision) ||
+                        !identical(client.room(room.roomId), room)) {
+                      return const SizedBox.shrink();
+                    }
                     final incarnation = client.roomIncarnation(room.roomId);
                     final last = room.invited
                         ? null

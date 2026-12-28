@@ -161,6 +161,46 @@ class VerifyCandidateTest(unittest.TestCase):
                 self.assertEqual(item['components'][path], dict(bytes=len(data), sha256=sha(data)))
         self.assertNotIn(str(self.root), json.dumps(result))
 
+    def android_aot(self, image, *, extra=None, omit=None):
+        data = BytesIO()
+        with zipfile.ZipFile(BytesIO(self.inner['android'])) as src, zipfile.ZipFile(data, 'w') as dst:
+            for name in src.namelist():
+                if name not in vc.ANDROID_JIT and name != omit:
+                    dst.writestr(name, src.read(name))
+            dst.writestr(vc.ANDROID_AOT, image)
+            if extra:
+                dst.writestr(extra, b'unexpected')
+        return data.getvalue()
+
+    def test_aot_requires_explicit_mode_and_full_package_proof(self):
+        with self.assertRaises(ValueError):
+            vc.verify(self.root, TAG, self.metadata(), android_aot=True)
+        item, = [r for r in self.records if 'android-arm64' in r['name']]
+        raw = self.root / (item['name'] + '.github.zip')
+        image = elf(183, False, set()) + TAG.encode()
+        with zipfile.ZipFile(raw, 'w') as z:
+            z.writestr(item['name'] + '.apk', self.android_aot(image))
+        item.update(digest='sha256:' + sha(raw.read_bytes()), size_in_bytes=raw.stat().st_size)
+        digest = self.metadata()
+        with self.assertRaisesRegex(ValueError, 'Flutter mode'):
+            vc.verify(self.root, TAG, digest)
+        report = vc.verify(self.root, TAG, digest, android_aot=True)
+        components = report['packages']['android']['components']
+        self.assertEqual(components[vc.ANDROID_AOT]['sha256'], sha(image))
+        self.assertFalse(vc.ANDROID_JIT.intersection(components))
+
+    def test_aot_rejects_mixed_modes_wrong_tag_abi_or_missing_dependencies(self):
+        good = elf(183, False, set()) + TAG.encode()
+        for data in [
+            self.android_aot(elf(62, False, set()) + TAG.encode()),
+            self.android_aot(elf(183, False, set()) + TAG[:-1].encode()),
+            self.android_aot(component('android', 'app')),
+            self.android_aot(good, omit='lib/arm64-v8a/libtdjson.so'),
+            *(self.android_aot(good, extra=name) for name in vc.ANDROID_JIT),
+        ]:
+            with self.assertRaises(ValueError):
+                vc.inspect_package(BytesIO(data), 'android', TAG, android_aot=True)
+
     def test_metadata_digest_build_head_and_run_required(self):
         digest = self.metadata()
         with self.assertRaisesRegex(ValueError, 'metadata digest'):

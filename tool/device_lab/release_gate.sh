@@ -3,7 +3,8 @@
 # gate that passed, so a release never delivers less than the one before.
 #
 #   SSHPASS=… WINDOWS=user@host LINUX_BUNDLE=… RELAY=host:7667 \
-#     [MATRIX_PASSWORD=… MATRIX_TUNNEL=8008 TUNNELS=4242 RETICULUM=localhost:4242] \
+#     CONEST_LAB_ACCOUNT_HELPER=/absolute/private/adapter \
+#     [MATRIX_TUNNEL=8008 TUNNELS=4242 RETICULUM=localhost:4242] \
 #     tool/device_lab/release_gate.sh quick|full
 #
 #   quick (before every nightly tag, about an hour): all transports together
@@ -15,13 +16,13 @@
 # Install the build first (tool/device_lab/install.sh <run id>). The
 # baseline is ~/conest-lab/gate/<mode>-last-pass.json; a passing run
 # replaces it (a dated copy stays). Exit 1 on a regression (gate.py says
-# why). Credentials only in the environment.
+# why). The private adapter validates existing lab accounts and the
+# authorized candidate profiles without writing anything on preflight.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-quick}
 gate_dir=${GATE_DIR:-$HOME/conest-lab/gate}
-mkdir -p "$gate_dir"
 baseline="$gate_dir/$mode-last-pass.json"
 labels=()
 planned=()
@@ -44,6 +45,7 @@ run_lab() { # label, then env assignments for lab.sh
   # They finish promptly when all peers have actually signalled completion.
   if [[ "$label" == *-calls ]] && [ "$linger" -lt 600 ]; then linger=600; fi
   env -u ANDROID_CARRIERS -u LINUX_CARRIERS -u WINDOWS_CARRIERS \
+    EXISTING_ACCOUNTS_ONLY=1 \
     LINGER="$linger" WAIT="${WAIT:-20}" "$@" \
     "$here/lab.sh" >"gate-$label.log" 2>&1 || status=$?
   run=$(ls device-lab-reports 2>/dev/null | tail -1)
@@ -108,7 +110,14 @@ scenarios() {
 
 # Generate the preflight from the same cases the live run will dispatch.
 scenarios
+unset MATRIX_PASSWORD
 python3 "$here/gate.py" preflight "$baseline" "${planned[@]}" || exit 1
+helper=${CONEST_LAB_ACCOUNT_HELPER:-}
+if [[ "$helper" != /* || ! -f "$helper" || ! -x "$helper" || -L "$helper" ]] ||
+   ! "$helper" preflight </dev/null >/dev/null 2>&1; then
+  echo 'gate FAILED: set CONEST_LAB_ACCOUNT_HELPER to an approved private adapter with existing email and Matrix fixtures for all three devices' >&2
+  exit 1
+fi
 planning=0
 scenarios
 

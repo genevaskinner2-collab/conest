@@ -29,6 +29,9 @@ val isolatedLab = providers.environmentVariable("CONEST_ISOLATED_LAB").orNull ==
 val packageDebugTdlib = !isolatedLab &&
     providers.environmentVariable("CONEST_ANDROID_TDLIB").orNull == "true"
 
+val labProfile = providers.environmentVariable("CONEST_ANDROID_LAB_PROFILE").orNull == "true"
+check(!labProfile || packageDebugTdlib) { "Android lab profile requires the standard Debug kit" }
+
 val conestAndroidTargets =
     (System.getenv("CON_ANDROID_TARGETS")
         ?: "arm64-v8a,armeabi-v7a,x86,x86_64")
@@ -100,6 +103,17 @@ android {
             versionNameSuffix = "-debug"
             manifestPlaceholders["conestAppLabel"] = if (isolatedLab) "Conest Lab" else "Conest Debug"
         }
+        if (labProfile) {
+            // Flutter defines profile before this block runs. Set the sandbox
+            // explicitly as the custom debug suffix is assigned above.
+            getByName("profile") {
+                applicationIdSuffix = ".debug"
+                versionNameSuffix = "-debug"
+                signingConfig = signingConfigs.getByName("debug")
+                isDebuggable = true
+                manifestPlaceholders["conestAppLabel"] = "Conest Debug"
+            }
+        }
         release {
             signingConfig = signingConfigs.getByName("release")
         }
@@ -116,6 +130,11 @@ android {
     if (packageDebugTdlib) {
         sourceSets.getByName("debug").jniLibs.srcDir(layout.buildDirectory.dir("tdlib/jniLibs"))
         sourceSets.getByName("debug").assets.srcDir(layout.buildDirectory.dir("tdlib/assets"))
+    }
+    if (labProfile) {
+        val staged = layout.buildDirectory.dir("tdlib")
+        sourceSets.getByName("profile").jniLibs.srcDir(staged.map { it.dir("jniLibs") })
+        sourceSets.getByName("profile").assets.srcDir(staged.map { it.dir("assets") })
     }
     // Extract native libraries on install: Android only runs programs from
     // the native library directory, and lyrebird is one.

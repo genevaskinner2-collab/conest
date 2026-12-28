@@ -1,0 +1,169 @@
+import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_td_engine.dart';
+
+void main() {
+  late FakeTdEngine engine;
+  late TelegramClient client;
+
+  Future<void> drain() => Future<void>.delayed(Duration.zero);
+
+  setUp(() async {
+    engine = FakeTdEngine(loggedIn: true)
+      ..addChat(10, 'First')
+      ..addChat(11, 'Second');
+    client = TelegramClient(
+      engine: engine,
+      keys: const TelegramApiKeys(1, 'fake'),
+      databaseDirectory: 'db',
+      filesDirectory: 'files',
+      databaseKey: 'fixture',
+    );
+    addTearDown(client.dispose);
+    await client.start();
+    await drain();
+    expect(client.bridgeLogin, isNotNull);
+  });
+
+  Map<String, dynamic> document(int file, String name) => {
+    '@type': 'messageDocument',
+    'document': {
+      'file_name': name,
+      'document': {'id': file, 'size': 100, 'local': {}},
+    },
+  };
+
+  void add(int chat, int id, [int? file]) => engine.emit({
+    '@type': 'updateNewMessage',
+    'message': FakeTdEngine.message(
+      chatId: chat,
+      id: id,
+      content: file == null ? null : document(file, '$chat-$id.pdf'),
+    ),
+  });
+
+  void edit(int chat, int id, int file) => engine.emit({
+    '@type': 'updateMessageContent',
+    'chat_id': chat,
+    'message_id': id,
+    'new_content': document(file, 'revised.pdf'),
+  });
+
+  void progress(int file, int bytes) => engine.emit({
+    '@type': 'updateFile',
+    'file': {
+      'id': file,
+      'size': 100,
+      'local': {'is_downloading_active': true, 'downloaded_size': bytes},
+    },
+  });
+
+  TgFile? row(int chat, int id) =>
+      client.visibleMessage(chat, id)?.content.file;
+
+  test('M30 live traffic preserves file lookups and progress order', () async {
+    add(10, 4, 77);
+    add(11, 4, 77);
+    progress(77, 10);
+    progress(88, 10);
+    await drain();
+    final first = client.files[77];
+    final notices = <int?>[];
+    client.addListener(() => notices.add(client.files[77]?.downloadedBytes));
+
+    add(10, 5);
+    add(11, 5, 99);
+    add(11, 4, 77);
+    edit(10, 4, 77);
+    engine.emit({
+      '@type': 'updateMessageInteractionInfo',
+      'chat_id': 10,
+      'message_id': 4,
+      'interaction_info': {'reactions': []},
+    });
+    await drain();
+    expect(client.cachedFileRowsForTesting(77), 2);
+    expect(client.cachedFileRowsForTesting(88), 0);
+    progress(77, 20);
+    progress(77, 30);
+    await drain();
+    expect(notices, [10, 10, 10, 10, 10, 20, 30]);
+    expect(client.files[77], isNot(same(first)));
+    expect(row(10, 4)?.name, 'revised.pdf');
+    expect(row(11, 4)?.name, '11-4.pdf');
+    expect(row(10, 4)?.downloadedBytes, 30);
+    expect(row(11, 4)?.downloadedBytes, 30);
+    expect(row(11, 5)?.downloadedBytes, 0);
+  });
+
+  test('M30 shifted file rows stay indexed in a full window', () async {
+    for (var i = 1; i <= maxTelegramMessagesPerChat; i++) {
+      add(10, i, i == 5 || i == 20 ? 77 : null);
+    }
+    add(11, 5, 77);
+    for (var id = 77; id <= 84; id++) {
+      progress(id, 10);
+    }
+    await drain();
+    add(10, maxTelegramMessagesPerChat + 1);
+    add(11, 2, 99);
+    await drain();
+    expect(client.cachedFileRowsForTesting(77), 3);
+    progress(77, 20);
+    await drain();
+    expect(row(10, 5)?.downloadedBytes, 20);
+    expect(row(10, 20)?.downloadedBytes, 20);
+    expect(row(11, 5)?.downloadedBytes, 20);
+    expect(row(11, 2)?.downloadedBytes, 0);
+
+    // Rebuilding the index on a shift would have moved 77 to the end of
+    // the FIFO. A ninth lookup must still evict it, leaving 78 in place.
+    progress(85, 10);
+    await drain();
+    expect(client.cachedFileRowsForTesting(77), isNull);
+    expect(client.cachedFileRowsForTesting(78), 0);
+  });
+
+  test(
+    'M30 changing file membership updates empty and duplicate matches',
+    () async {
+      add(10, 4, 77);
+      add(11, 4, 77);
+      add(11, 9, 99);
+      progress(77, 10);
+      progress(88, 10);
+      progress(99, 10);
+      await drain();
+      expect(client.cachedFileRowsForTesting(88), 0);
+      edit(10, 4, 88);
+      progress(77, 20);
+      progress(88, 30);
+      await drain();
+      expect(client.cachedFileRowsForTesting(77), 1);
+      expect(client.cachedFileRowsForTesting(88), 1);
+      expect(client.cachedFileRowsForTesting(99), 1);
+      expect(row(10, 4)?.downloadedBytes, 30);
+      expect(row(11, 4)?.downloadedBytes, 20);
+
+      add(11, 4, 88);
+      add(10, 5, 88);
+      progress(88, 40);
+      progress(77, 50);
+      await drain();
+      expect(client.cachedFileRowsForTesting(77), 0);
+      expect(client.cachedFileRowsForTesting(88), 3);
+      expect(row(10, 4)?.downloadedBytes, 40);
+      expect(row(11, 4)?.downloadedBytes, 40);
+      expect(row(10, 5)?.downloadedBytes, 40);
+      client.retireSession();
+      progress(88, 60);
+      await drain();
+      expect(client.cachedFileRowsForTesting(88), isNull);
+      expect(client.files, isEmpty);
+      expect(client.messagesOf(11), isEmpty);
+    },
+  );
+}

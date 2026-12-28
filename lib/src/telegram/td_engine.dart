@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -112,6 +113,55 @@ class TdReaderHandle {
   TdReaderHandle({required this.exited, required this.requestStop});
   final Future<void> exited;
   final void Function() requestStop;
+
+  /// Dispatch each object in its own turn. An exit on the same port follows
+  /// every object already sent, including the final close confirmation.
+  static Future<TdReaderHandle> spawn(
+    String path,
+    TdRouter router, {
+    required void Function((String, SendPort)) reader,
+  }) async {
+    final port = ReceivePort();
+    final exited = Completer<void>();
+    SendPort? control;
+    var stopping = false;
+    port.listen((message) {
+      if (message is SendPort) {
+        control = message;
+        message.send(!stopping);
+      } else if (message is String) {
+        try {
+          router.dispatch(message);
+        } finally {
+          // Junk and retired clients consume a slot too.
+          if (!stopping) control!.send(true);
+        }
+      } else if (message == null) {
+        port.close();
+        exited.complete();
+      }
+    });
+    try {
+      await Isolate.spawn(
+        reader,
+        (path, port.sendPort),
+        debugName: 'conest-tdlib',
+        onExit: port.sendPort,
+        onError: port.sendPort,
+      );
+    } catch (_) {
+      port.close();
+      rethrow;
+    }
+    return TdReaderHandle(
+      exited: exited.future,
+      requestStop: () {
+        if (stopping) return;
+        stopping = true;
+        control?.send(false);
+      },
+    );
+  }
 }
 
 /// Keeps exactly one reader alive while any TDLib client exists: a dead
@@ -195,47 +245,13 @@ class _SharedTdReader {
   static String? _path;
 
   static final TdReaderSupervisor supervisor = TdReaderSupervisor(
-    () => _spawnNative(_path!),
+    () => TdReaderHandle.spawn(_path!, router, reader: _readUpdates),
     onDied: router.readerDied,
   );
 
   static Future<void> ensure(String libraryPath) {
     _path = libraryPath;
     return supervisor.ensure();
-  }
-
-  static Future<TdReaderHandle> _spawnNative(String libraryPath) async {
-    final port = ReceivePort();
-    port.listen((message) {
-      if (message is String) router.dispatch(message);
-    });
-    final exitPort = ReceivePort();
-    final stopFlag = calloc<Int32>();
-    final exited = Completer<void>();
-    exitPort.listen((_) {
-      if (!exited.isCompleted) exited.complete();
-      exitPort.close();
-      port.close();
-      calloc.free(stopFlag);
-    });
-    try {
-      await Isolate.spawn(
-        _readUpdates,
-        (libraryPath, port.sendPort, stopFlag.address),
-        debugName: 'conest-tdlib',
-        onExit: exitPort.sendPort,
-        onError: exitPort.sendPort,
-      );
-    } catch (_) {
-      port.close();
-      exitPort.close();
-      calloc.free(stopFlag);
-      rethrow;
-    }
-    return TdReaderHandle(
-      exited: exited.future,
-      requestStop: () => stopFlag.value = 1,
-    );
   }
 }
 
@@ -446,25 +462,61 @@ class NativeTdEngine implements TdEngine {
   }
 }
 
-/// Background isolate: blocks in `td_receive` and forwards each object. It
-/// is the only caller of `td_receive` in the process, and leaves when the
-/// shared stop flag is set (checked once per receive timeout).
-void _readUpdates((String, SendPort, int) arguments) {
-  final (libraryPath, port, flagAddress) = arguments;
-  final stop = Pointer<Int32>.fromAddress(flagAddress);
-  try {
-    final library = DynamicLibrary.open(libraryPath);
-    final receive = library.lookupFunction<_ReceiveNative, _ReceiveDart>(
-      'td_receive',
-    );
-    while (stop.value == 0) {
-      final pointer = receive(1.0);
-      // TDLib owns this string until the next td_receive call; it is copied
-      // before that call.
-      if (pointer == nullptr) continue;
-      port.send(pointer.toDartString());
+/// Keep a small window of immutable strings in transit. Deliver the first
+/// object immediately, with no delay to fill the window. An indivisible
+/// object may cross the size limit, then the reader waits for dispatch.
+ReceivePort startTdReads(SendPort destination, String? Function() receive) {
+  const maxObjects = 8;
+  const maxCodeUnits = 32 * 1024;
+  final pending = ListQueue<int>();
+  var units = 0;
+  var scheduled = false;
+  final control = ReceivePort();
+  control.listen((signal) {
+    if (signal == false) {
+      control.close();
+      return;
     }
-  } catch (_) {
-    // The supervisor sees the exit and starts a new reader when needed.
-  }
+    if (signal == true) {
+      // Initial demand or acknowledgement of the oldest delivered object.
+      if (pending.isNotEmpty) units -= pending.removeFirst();
+    } else {
+      scheduled = false;
+      final String? raw;
+      try {
+        raw = receive();
+      } catch (_) {
+        // The supervisor reports the exit to each registered client.
+        control.close();
+        return;
+      }
+      if (raw != null) {
+        pending.add(raw.length);
+        units += raw.length;
+        destination.send(raw);
+      }
+    }
+    if (!scheduled && pending.length < maxObjects && units < maxCodeUnits) {
+      scheduled = true;
+      // Yield to stop and acknowledgement messages between blocking reads.
+      // A timeout schedules only a local read, never an idle UI wake-up.
+      control.sendPort.send(null);
+    }
+  });
+  destination.send(control.sendPort);
+  return control;
+}
+
+/// This isolate is the only caller of `td_receive` in the process.
+void _readUpdates((String, SendPort) arguments) {
+  final (libraryPath, port) = arguments;
+  final library = DynamicLibrary.open(libraryPath);
+  final receive = library.lookupFunction<_ReceiveNative, _ReceiveDart>(
+    'td_receive',
+  );
+  startTdReads(port, () {
+    final pointer = receive(1.0);
+    // TDLib owns this string until the next receive call.
+    return pointer == nullptr ? null : pointer.toDartString();
+  });
 }

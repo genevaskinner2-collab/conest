@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/conest_theme.dart';
@@ -12,6 +13,19 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_matrix_native.dart';
 
+class _Order extends UnmodifiableListView<MatrixRoom> {
+  _Order(this.source) : super(source);
+
+  final List<MatrixRoom> source;
+  int reads = 0;
+
+  @override
+  MatrixRoom operator [](int index) {
+    reads++;
+    return super[index];
+  }
+}
+
 class _Client extends MatrixClientService {
   _Client(FakeMatrixNative native)
     : super(
@@ -22,6 +36,16 @@ class _Client extends MatrixClientService {
 
   int sorts = 0;
   int previews = 0;
+  _Order? order;
+
+  @override
+  List<MatrixRoom> get orderedRooms {
+    final source = super.orderedRooms;
+    if (!identical(source, order?.source)) order = _Order(source);
+    return order!;
+  }
+
+  void changed() => notifyListeners();
 
   @override
   List<MatrixRoom> get rooms {
@@ -48,13 +72,34 @@ class _Controller extends Fake implements MessengerController {
   @override
   final _Client matrixClient;
 
-  @override
-  void addListener(VoidCallback listener) => matrixClient.addListener(listener);
+  final _listeners = <VoidCallback>{};
 
   @override
-  void removeListener(VoidCallback listener) =>
-      matrixClient.removeListener(listener);
+  void addListener(VoidCallback listener) {
+    _listeners.add(listener);
+    matrixClient.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+    matrixClient.removeListener(listener);
+  }
+
+  void unrelatedChange() {
+    for (final notify in _listeners.toList()) {
+      notify();
+    }
+  }
 }
+
+Map<String, dynamic> _message(String id, String body) => {
+  'event_id': id,
+  'type': 'm.room.message',
+  'sender': '@bob:test',
+  'origin_server_ts': 1,
+  'content': {'msgtype': 'm.text', 'body': body},
+};
 
 Map<String, dynamic> _room(String name, {bool invited = false}) => {
   'roomId': '!room:test',
@@ -86,6 +131,130 @@ void main() {
   final search = find.byType(TextField);
   NavigatorState navigator(WidgetTester tester) =>
       Navigator.of(tester.element(room));
+
+  testWidgets(
+    'Matrix home work ignores unrelated controller churn for an active login',
+    (tester) async {
+      final native = FakeMatrixNative(FakeMatrixHub())..rooms = [_room('Room')];
+      final owner = await _controller(native);
+      await _show(tester, owner);
+      final client = owner.matrixClient;
+      final previews = client.previews;
+      for (var i = 0; i < 5; i++) {
+        owner.unrelatedChange();
+        await tester.pump();
+      }
+      expect(client.previews, previews);
+      client.timeline('!room:test').appendAll([_message('m', 'Visible')]);
+      client.changed();
+      await tester.pumpAndSettle();
+      expect(find.text('bob: Visible'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Matrix home work refreshes previews without copying or refiltering a stable order',
+    (tester) async {
+      final native = FakeMatrixNative(FakeMatrixHub())
+        ..rooms = [
+          _room('Original'),
+          for (var i = 0; i < 1024; i++)
+            {'roomId': '!room$i:test', 'name': 'Room $i', 'invited': true},
+        ];
+      final owner = await _controller(native);
+      final client = owner.matrixClient;
+      await _show(tester, owner);
+      await tester.enterText(search, 'original');
+      await tester.pumpAndSettle();
+      final order = client.order!;
+      order.reads = 0;
+      final copies = client.sorts;
+      final history = client.timeline('!room:test');
+      for (var i = 1; i <= 3; i++) {
+        history.appendAll([_message('m$i', 'Update $i')]);
+        client.changed();
+        await tester.pump();
+        expect(find.text('bob: Update $i'), findsOneWidget);
+      }
+      history.appendAll([
+        {'event_id': 'delete', 'type': 'm.room.redaction', 'redacts': 'm3'},
+      ]);
+      client.changed();
+      await tester.pumpAndSettle();
+      expect(find.text('bob: Message deleted'), findsOneWidget);
+      expect(client.sorts, copies);
+      expect(order.reads, 0);
+      native.rooms[0] = _room('Updated');
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      expect(room, findsNothing);
+      await tester.enterText(search, 'updated');
+      await tester.pumpAndSettle();
+      expect(find.text('Updated'), findsOneWidget);
+    },
+  );
+
+  for (final login in [false, true]) {
+    testWidgets(
+      'Matrix home work rejects an old lazy row before reading a replacement preview login=$login',
+      (tester) async {
+        final native = FakeMatrixNative(FakeMatrixHub())
+          ..rooms = [_room('First')];
+        final owner = await _controller(native);
+        final client = owner.matrixClient;
+        await _show(tester, owner);
+        final list = tester.widget<ListView>(find.byType(ListView));
+        final build =
+            (list.childrenDelegate as SliverChildBuilderDelegate).builder;
+        if (login) {
+          native.rooms = [_room('Second')];
+          await client.login();
+        } else {
+          native.rooms = [];
+          await client.refreshRooms();
+          native.rooms = [_room('Second')];
+          await client.refreshRooms();
+        }
+        client.timeline('!room:test').appendAll([_message('m', 'Private')]);
+        final previews = client.previews;
+        final stale = build(tester.element(room), 0);
+        expect(client.previews, previews);
+        expect(stale, isNot(isA<ListTile>()));
+        await tester.pumpAndSettle();
+        expect(find.text('Second'), findsOneWidget);
+        expect(find.text('bob: Private'), findsOneWidget);
+      },
+    );
+  }
+
+  testWidgets(
+    'Matrix home work defers previews behind a modal and catches up on return',
+    (tester) async {
+      final native = FakeMatrixNative(FakeMatrixHub())
+        ..rooms = [_room('First')];
+      final owner = await _controller(native);
+      final client = owner.matrixClient;
+      await _show(tester, owner);
+      final nav = navigator(tester);
+      unawaited(
+        showDialog<void>(
+          context: tester.element(room),
+          builder: (_) => const AlertDialog(content: Text('Dialog')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final previews = client.previews;
+      for (var i = 1; i <= 3; i++) {
+        client.timeline('!room:test').appendAll([_message('m$i', 'Update $i')]);
+        client.changed();
+        await tester.pump();
+      }
+      expect(client.previews, previews);
+      nav.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('bob: Update 3'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'Matrix home reuses one room order while filtering and rejects stale taps',

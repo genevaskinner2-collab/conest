@@ -194,6 +194,38 @@ void main() {
     },
   );
 
+  testWidgets('empty Matrix history waits for an explicit next page', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    await _show(tester, client);
+    native.cursors.clear();
+    final empty = native.hold('messages');
+    client.resetTimelines();
+    await tester.pump();
+    empty.complete({'events': [], 'end': 'next'});
+    await tester.pumpAndSettle();
+    expect(find.text('Load earlier messages'), findsOneWidget);
+    native.emit({
+      'type': 'timeline',
+      'roomId': _otherId,
+      'events': [_message],
+    });
+    await tester.pumpAndSettle();
+    expect(native.cursors, [null]);
+    final earlier = native.hold('messages');
+    await tester.tap(find.text('Load earlier messages'));
+    await tester.pump();
+    expect(native.cursors, [null, 'next']);
+    earlier.complete({
+      'events': [_message],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Hello'), findsOneWidget);
+    expect(find.text('Load earlier messages'), findsNothing);
+  });
+
   testWidgets(
     'Matrix room lifetime restarts a gap while the old page is pending',
     (tester) async {

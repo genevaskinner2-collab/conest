@@ -31,30 +31,102 @@ String xmppPreview(BuildContext? context, XmppChatMessage? message) {
   return message.text;
 }
 
+bool _visible(BuildContext context) {
+  final state = WidgetsBinding.instance.lifecycleState;
+  return context.mounted &&
+      (state == null || state == AppLifecycleState.resumed) &&
+      TickerMode.valuesOf(context).enabled &&
+      allContainingRoutesCurrent(context);
+}
+
+/// One started XMPP client in one profile. A saved chat can survive replacing
+/// the client, and a stopped client can start again with the same address.
+final class XmppChatLogin {
+  XmppChatLogin._(this._client, this._profile, this._generation);
+
+  final XmppChatClient _client;
+  final Object _profile;
+  final int _generation;
+  static final _logins = Expando<XmppChatLogin>();
+  final _sessions = Expando<Object>();
+
+  static XmppChatLogin? of(MessengerController controller) {
+    final client = controller.xmppChatClient;
+    if (client == null) return null;
+    final profile = controller.appModeOwner;
+    final generation = client.readGeneration;
+    if (profile == null || generation == null) return null;
+    final previous = _logins[client];
+    if (previous != null && previous.current(controller)) return previous;
+    return _logins[client] = XmppChatLogin._(client, profile, generation);
+  }
+
+  bool current(MessengerController controller) =>
+      identical(_profile, controller.appModeOwner) &&
+      identical(_client, controller.xmppChatClient) &&
+      _client.readGeneration == _generation;
+
+  /// Identity for desktop selection. Ordinary message updates keep it stable.
+  Object sessionOf(XmppChat chat) => _sessions[chat.incarnation] ??= Object();
+}
+
 void openXmppChat(
   BuildContext context,
   MessengerController controller,
-  String jid,
-) => unawaited(
-  Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (_) => XmppChatScreen(controller: controller, jid: jid),
+  String jid, {
+  bool Function()? ownerCurrent,
+}) {
+  final login = XmppChatLogin.of(controller);
+  final profile = controller.appModeOwner;
+  final chat = controller.xmppChats.chats[jid]?.incarnation;
+  // Keep the standalone client's cached history readable while offline.
+  bool current() =>
+      profile != null &&
+      identical(controller.appModeOwner, profile) &&
+      (login?.current(controller) ?? controller.xmppChatClient == null) &&
+      chat != null &&
+      identical(controller.xmppChats.chats[jid]?.incarnation, chat);
+  bool allowed() => current() && (ownerCurrent?.call() ?? true);
+  if (!_visible(context) || !allowed()) return;
+  bool? admitted;
+  unawaited(
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) => (admitted ??= allowed() && _visible(context))
+            ? XmppChatScreen(controller: controller, jid: jid, current: current)
+            : _chatGone(context),
+      ),
     ),
-  ),
+  );
+}
+
+Widget _chatGone(BuildContext context) => Scaffold(
+  appBar: AppBar(),
+  body: Center(child: Text(l10nOf(context).xmppChatGone)),
 );
 
 /// Asks for an address or `xmpp:` link and opens the chat: a person, or a
 /// group chat joined under a nickname.
 Future<void> startXmppChat(
   BuildContext context,
-  MessengerController controller,
-) async {
-  final client = controller.xmppChatClient;
-  if (client == null) return;
-  final address = TextEditingController();
-  final nick = TextEditingController();
+  MessengerController controller, {
+  bool Function()? ownerCurrent,
+}) async {
+  final login = XmppChatLogin.of(controller);
+  if (login == null) return;
+  bool current() => login.current(controller) && (ownerCurrent?.call() ?? true);
+  if (!_visible(context) || !current()) return;
+  final client = login._client;
+  var address = '';
+  var nick = '';
   var room = false;
   final l10n = l10nOf(context);
+  void answer(BuildContext dialog, bool open) {
+    if (dialog.mounted && ModalRoute.isCurrentOf(dialog) == true) {
+      Navigator.of(dialog).pop(open);
+    }
+  }
+
   final result = await showDialog<bool>(
     context: context,
     builder: (context) => StatefulBuilder(
@@ -65,11 +137,11 @@ Future<void> startXmppChat(
           children: [
             TextField(
               key: const ValueKey('xmpp-new-chat-address'),
-              controller: address,
               autofocus: true,
               autocorrect: false,
               decoration: InputDecoration(labelText: l10n.xmppNewChatAddress),
               onChanged: (value) {
+                address = value;
                 final link = parseXmppUri(value);
                 if (link?.action == 'join' && !room) {
                   setState(() => room = true);
@@ -84,36 +156,42 @@ Future<void> startXmppChat(
               onChanged: (value) => setState(() => room = value ?? false),
             ),
             if (room)
-              TextField(
-                controller: nick,
+              TextFormField(
+                initialValue: nick,
+                onChanged: (value) => nick = value,
                 decoration: InputDecoration(labelText: l10n.xmppNickname),
               ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => answer(context, false),
             child: Text(l10n.actionCancel),
           ),
           FilledButton(
             key: const ValueKey('xmpp-new-chat-open'),
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => answer(context, true),
             child: Text(l10n.xmppOpenChat),
           ),
         ],
       ),
     ),
   );
-  if (result != true || !context.mounted) return;
+  if (result != true || !context.mounted || !_visible(context) || !current()) {
+    return;
+  }
   try {
     final jid = room
         ? client.joinRoom(
-            address.text,
-            nick: nick.text.trim().isEmpty ? null : nick.text.trim(),
+            address,
+            nick: nick.trim().isEmpty ? null : nick.trim(),
           )
-        : client.startChat(address.text);
-    openXmppChat(context, controller, jid);
+        : client.startChat(address);
+    if (current()) {
+      openXmppChat(context, controller, jid, ownerCurrent: current);
+    }
   } catch (error) {
+    if (!current() || !_visible(context)) return;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(describeActionError(error))));
@@ -127,10 +205,12 @@ class XmppChatScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.jid,
+    this.current,
   });
 
   final MessengerController controller;
   final String jid;
+  final bool Function()? current;
 
   @override
   State<XmppChatScreen> createState() => _XmppChatScreenState();
@@ -158,6 +238,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   XmppChatMessage? _replyTo;
   XmppChatMessage? _editing;
   bool _busy = false;
+  bool _retired = false;
   int _seen = -1;
 
   static const _quickReactions = ['👍', '❤', '😂', '😮', '😢', '🎉'];
@@ -179,12 +260,16 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   bool _currentComposer(Object token) {
+    if (!mounted || _retired || widget.current?.call() == false) return false;
     final client = _viewClient;
     final chat = widget.controller.xmppChats.chats[widget.jid];
-    return mounted && identical(token, _viewToken) && client != null &&
+    return identical(token, _viewToken) &&
+        client != null &&
         identical(client, widget.controller.xmppChatClient) &&
-        _viewGeneration != null && client.readGeneration == _viewGeneration &&
-        chat != null && identical(chat.incarnation, _viewChat);
+        _viewGeneration != null &&
+        client.readGeneration == _viewGeneration &&
+        chat != null &&
+        identical(chat.incarnation, _viewChat);
   }
 
   void _replaceComposerScope() {
@@ -252,7 +337,15 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   void _changed() {
-    if (!mounted) return;
+    if (!mounted || _retired) return;
+    if (widget.current?.call() == false) {
+      _readPending = false;
+      _text.clear();
+      _replyTo = null;
+      _editing = null;
+      setState(() => _retired = true);
+      return;
+    }
     if (!_currentComposer(_viewToken)) _replaceComposerScope();
     setState(() {});
     _requestRead();
@@ -286,6 +379,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   void _markRead() {
+    if (_retired || widget.current?.call() == false) return;
     final client = _readClient;
     final chat = widget.controller.xmppChats.chats[widget.jid];
     final lifecycle = WidgetsBinding.instance.lifecycleState;
@@ -546,20 +640,17 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
+    if (_retired || widget.current?.call() == false) return _chatGone(context);
     final l10n = l10nOf(context);
     final controller = widget.controller;
     final chat = controller.xmppChats.chats[widget.jid];
     final client = _client;
+    final view = _viewToken;
     _renderedNewest = chat?.messages.lastOrNull;
     _renderedRevision = _renderedNewest?.revision;
     if (allContainingRoutesCurrent(context)) _scheduleRead();
     final palette = ConestPalette.of(context);
-    if (chat == null) {
-      return Scaffold(
-        appBar: AppBar(),
-        body: Center(child: Text(l10n.xmppChatGone)),
-      );
-    }
+    if (chat == null) return _chatGone(context);
     return Scaffold(
       appBar: courierRoomHeader(
         context,
@@ -588,6 +679,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
         actions: [
           PopupMenuButton<String>(
             onSelected: (value) async {
+              if (!_currentComposer(view) || !_visible(context)) return;
               if (value == 'leave') {
                 client?.removeChat(widget.jid);
                 if (context.mounted) Navigator.pop(context);
@@ -898,6 +990,12 @@ class _XmppChatsPanelState extends State<XmppChatsPanel> {
         final controller = widget.controller;
         final config = controller.xmppClientConfig;
         final client = controller.xmppChatClient;
+        final login = XmppChatLogin.of(controller);
+        bool current() =>
+            mounted &&
+            identical(widget.controller, controller) &&
+            login != null &&
+            login.current(controller);
         final carrier = controller.xmppCarrierConfig;
         final useOther = _other || carrier == null;
         return Column(
@@ -964,9 +1062,19 @@ class _XmppChatsPanelState extends State<XmppChatsPanel> {
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.add_comment_outlined),
                 title: Text(l10n.xmppNewChat),
-                onTap: client == null
+                onTap: login == null
                     ? null
-                    : () => startXmppChat(context, controller),
+                    : () {
+                        if (current()) {
+                          unawaited(
+                            startXmppChat(
+                              context,
+                              controller,
+                              ownerCurrent: current,
+                            ),
+                          );
+                        }
+                      },
               ),
             ],
             if (_error != null)

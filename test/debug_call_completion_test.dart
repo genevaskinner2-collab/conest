@@ -9,6 +9,50 @@ void main() {
   final old = start.subtract(const Duration(seconds: 1));
   const cohort = {'caller', 'answerer'};
 
+  test('the caller cannot rejoin its own idle room after leaving', () {
+    final attempts = <String>{};
+    // The automatic watcher never added the originating call to attempts.
+    // A short call can also end before the first joined-room poll.
+    for (final joinedBefore in [true, false]) {
+      expect(
+        debugClaimGroupInvitation(
+          localDeviceId: 'caller',
+          startedBy: 'caller',
+          callId: 'original',
+          joinedBefore: joinedBefore,
+          leaving: false,
+          attempts: attempts,
+        ),
+        isFalse,
+      );
+    }
+    expect(attempts, isEmpty);
+  });
+
+  test('only fresh peer invitations can be claimed, once per call', () {
+    final attempts = <String>{};
+    bool claim(
+      String id, {
+      String? local = 'answerer',
+      bool joinedBefore = false,
+      bool leaving = false,
+    }) => debugClaimGroupInvitation(
+      localDeviceId: local,
+      startedBy: 'caller',
+      callId: id,
+      joinedBefore: joinedBefore,
+      leaving: leaving,
+      attempts: attempts,
+    );
+    expect(claim('first', local: null), isFalse);
+    expect(claim('completed', joinedBefore: true), isFalse);
+    expect(claim('closing', leaving: true), isFalse);
+    expect(claim('first'), isTrue);
+    expect(claim('first'), isFalse);
+    expect(claim('next'), isTrue);
+    expect(attempts, {'first', 'next'});
+  });
+
   ChatMessage marker(
     String peer,
     DateTime? received, {

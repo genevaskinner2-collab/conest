@@ -76,6 +76,55 @@ const _session = {
 };
 
 void main() {
+  for (final legacy in [false, true]) {
+    for (final revoked in [false, true]) {
+      test(
+        'Matrix startup accepts adjacent notice legacy=$legacy revoked=$revoked',
+        () async {
+          final bridge = _Bridge()..legacy = legacy;
+          final saved = <_Command?>[];
+          final service = MatrixClientService(
+            api: bridge.create(),
+            store: () async => (path: '/unused', passphrase: 'fixture'),
+            onSession: (value) async => saved.add(value),
+          );
+          addTearDown(service.dispose);
+          final login = service.restore(_session);
+          await _turn();
+          final command = bridge.commands.single;
+          bridge.reply(command, _session);
+          // No event-loop turn between the login result and the first
+          // change from the SDK observer.
+          bridge.emit(jsonEncode({
+            'type': revoked ? 'session_revoked' : 'session',
+            if (!legacy) 'clientScope': command['clientScope'],
+            if (!revoked) 'session': {..._session, 'accessToken': 'latest'},
+          }));
+          await _turn();
+          if (revoked) {
+            expect(bridge.ops.last, 'forget');
+            for (final pending in bridge.commands.skip(1)) {
+              bridge.reply(pending);
+            }
+            await _turn();
+            expect(service.session, isNull);
+            expect(saved.last, isNull);
+            expect(service.signedIn, isFalse);
+          } else {
+            expect(bridge.ops.last, 'start_sync');
+            expect(saved.last?['accessToken'], 'latest');
+            bridge.reply(bridge.commands.last);
+            await _turn();
+            expect(bridge.ops.last, 'rooms');
+            bridge.reply(bridge.commands.last);
+          }
+          await login;
+          expect(service.signedIn, !revoked);
+        },
+      );
+    }
+  }
+
   test(
     'one reader serves concurrent requests and rejects foreign replies',
     () async {

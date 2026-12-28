@@ -14,6 +14,7 @@ import 'support/fake_matrix_native.dart';
 class _Native extends FakeMatrixNative {
   _Native() : super(FakeMatrixHub());
 
+  String? failure;
   final _held = <String, Completer<Map<String, dynamic>>>{};
   Completer<Map<String, dynamic>> hold(String operation) =>
       _held[operation] = Completer<Map<String, dynamic>>();
@@ -28,6 +29,10 @@ class _Native extends FakeMatrixNative {
     if (held != null) {
       ops.add(op);
       return held.future;
+    }
+    if (failure == op) {
+      ops.add(op);
+      throw StateError('unpublished native details');
     }
     if (op == 'logout') {
       ops.add(op);
@@ -48,6 +53,8 @@ class _Controller extends Fake
   @override
   MatrixClientService? matrixClient;
   Object _binding = Object();
+  Map<String, dynamic>? _stored;
+  int restores = 0;
   int signOuts = 0;
   int forced = 0;
   int launches = 0;
@@ -72,7 +79,7 @@ class _Controller extends Fake
   }
 
   @override
-  bool get conestActive => true;
+  bool conestActive = true;
 
   @override
   bool get matrixShowMembership => false;
@@ -80,23 +87,48 @@ class _Controller extends Fake
   @override
   bool Function() matrixAccountGuard() {
     final binding = _binding;
-    return () => identical(_binding, binding);
+    final stored = _stored;
+    return () => identical(_binding, binding) && identical(_stored, stored);
+  }
+
+  void replaceStored(Map<String, dynamic>? next) {
+    _stored = next;
+    notifyListeners();
   }
 
   @override
-  MatrixCarrierStatus? get matrixStatus => matrixClient != null
-      ? null
-      : const MatrixCarrierStatus(
-          signedIn: true,
-          syncing: false,
-          userId: '@test:example.test',
-        );
+  MatrixCarrierStatus? get matrixStatus {
+    if (matrixClient == null) {
+      return const MatrixCarrierStatus(
+        signedIn: true,
+        syncing: false,
+        userId: '@test:example.test',
+      );
+    }
+    if (_stored == null) return null;
+    return MatrixCarrierStatus(
+      signedIn: true,
+      syncing: false,
+      userId: _stored!['userId'] as String,
+    );
+  }
+
+  @override
+  Future<void> retryMatrixClientRestore() async {
+    restores++;
+    try {
+      await matrixClient!.restore(_stored!);
+    } on StateError {
+      // Like the controller, leave any failure on the client.
+    }
+  }
 
   @override
   Future<void> signOutOfMatrix({bool force = false}) async {
     signOuts++;
     if (force) forced++;
     await matrixClient?.signOut(force: force);
+    if (_stored != null) replaceStored(null);
   }
 
   @override
@@ -171,6 +203,244 @@ void main() {
   final password = field('Password');
   bool empty(WidgetTester tester, Finder field) =>
       tester.widget<TextField>(field).controller!.text.isEmpty;
+
+  final retry = find.byKey(const ValueKey('matrix-retry-restore'));
+  final unavailable = find.byKey(const ValueKey('matrix-saved-account'));
+  const saved = <String, dynamic>{
+    'userId': '@saved:matrix.test',
+    'homeserver': 'https://matrix.test',
+    'deviceId': 'one',
+  };
+  Future<_Controller> failedRestore(WidgetTester tester, _Native native) async {
+    final client = _client(native);
+    final owner = _Controller(client)
+      ..conestActive = false
+      ..replaceStored(saved);
+    await expectLater(client.restore(saved), throwsStateError);
+    expect(client.sessionIncarnation, isNull);
+    await _show(tester, owner);
+    return owner;
+  }
+
+  for (final step in ['restore', 'start_sync']) {
+    testWidgets('Matrix saved account retries $step without a new login', (
+      tester,
+    ) async {
+      final native = _Native()..failure = step;
+      final owner = await failedRestore(tester, native);
+      expect(unavailable, findsOneWidget);
+      expect(find.textContaining('@saved:matrix.test'), findsOneWidget);
+      expect(find.text('Unavailable'), findsOneWidget);
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      expect(password, findsOneWidget);
+      expect(find.text('Set up recovery'), findsNothing);
+      expect(signOut, findsOneWidget);
+      final stale = tester.widget<ButtonStyleButton>(retry).onPressed!;
+      final held = native.hold('restore');
+      await tester.tap(retry);
+      stale();
+      await tester.pump();
+      expect(owner.restores, 1);
+      expect(native.ops.where((op) => op == 'restore'), hasLength(2));
+      expect(retry, findsNothing);
+      expect(signOut, findsNothing);
+      expect(tester.widget<TextField>(password).enabled, isFalse);
+      held.completeError(StateError('unpublished native details'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      expect(retry, findsOneWidget);
+      expect(owner._stored, same(saved));
+      native.failure = null;
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(unavailable, findsNothing);
+      expect(retry, findsNothing);
+      expect(find.text('Set up recovery'), findsOneWidget);
+      expect(native.ops, isNot(contains('login_password')));
+      expect(native.ops, isNot(contains('logout')));
+      expect(owner.restores, 2);
+      expect(owner.matrixClient!.signedIn, isTrue);
+      stale();
+      expect(owner.restores, 2);
+    });
+  }
+
+  testWidgets(
+    'Matrix saved account allows keeping or removing an unavailable session',
+    (tester) async {
+      final native = _Native()..failure = 'restore';
+      final owner = await failedRestore(tester, native);
+      native.failure = 'logout';
+      await tester.tap(signOut);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      await tester.tap(find.text('Keep signed in'));
+      await tester.pumpAndSettle();
+      expect(owner.forced, 0);
+      expect(owner._stored, same(saved));
+      await tester.tap(signOut);
+      await tester.pumpAndSettle();
+      await tester.tap(force);
+      await tester.pumpAndSettle();
+      expect(owner.forced, 1);
+      expect(owner._stored, isNull);
+      expect(native.ops.where((op) => op == 'forget'), hasLength(1));
+      expect(unavailable, findsNothing);
+      expect(retry, findsNothing);
+      expect(empty(tester, password), isTrue);
+    },
+  );
+
+  testWidgets(
+    'Matrix saved account rejects stale controls for a replacement with the same user',
+    (tester) async {
+      final native = _Native()..failure = 'restore';
+      final owner = await failedRestore(tester, native);
+      final oldRetry = tester.widget<ButtonStyleButton>(retry).onPressed!;
+      final oldSignOut = tester.widget<TextButton>(signOut).onPressed!;
+      await tester.enterText(password, 'fixture');
+      await tester.tap(signOut);
+      await tester.pumpAndSettle();
+      final confirm = tester.widget<FilledButton>(force).onPressed!;
+      final replacement = {...saved, 'deviceId': 'two'};
+      owner.replaceStored(replacement);
+      confirm();
+      await tester.pumpAndSettle();
+      oldRetry();
+      oldSignOut();
+      await tester.pumpAndSettle();
+      expect(owner.restores, 0);
+      expect(owner.signOuts, 1);
+      expect(owner.forced, 0);
+      expect(owner._stored, same(replacement));
+      expect(empty(tester, password), isTrue);
+      expect(force, findsNothing);
+      expect(retry, findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Matrix saved account retires actions while a restore is pending',
+    (tester) async {
+      final native = _Native()..failure = 'restore';
+      final owner = await failedRestore(tester, native);
+      final oldRetry = tester.widget<ButtonStyleButton>(retry).onPressed!;
+      final oldSignOut = tester.widget<TextButton>(signOut).onPressed!;
+      final held = native.hold('restore');
+      final pending = owner.matrixClient!.restore(saved);
+      await tester.pump();
+      oldRetry();
+      oldSignOut();
+      await tester.pump();
+      expect(owner.restores, 0);
+      expect(owner.signOuts, 0);
+      expect(unavailable, findsNothing);
+      held.complete(saved);
+      await pending;
+      await tester.pumpAndSettle();
+      expect(owner.matrixClient!.signedIn, isTrue);
+      expect(retry, findsNothing);
+      expect(find.text('Set up recovery'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Matrix saved account drops a late form failure on same-client replacement',
+    (tester) async {
+      final native = _Native()..failure = 'restore';
+      final owner = await failedRestore(tester, native);
+      owner.passwordRequest = Completer<void>();
+      await tester.enterText(password, 'fixture');
+      final submit = find.text('Sign in to Matrix');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pump();
+      expect(tester.widget<TextField>(password).enabled, isFalse);
+      owner.replaceStored({...saved, 'deviceId': 'two'});
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(password).enabled, isTrue);
+      await tester.enterText(password, 'new fixture');
+      owner.passwordRequest!.completeError(
+        StateError('unpublished native details'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      expect(
+        find.text(
+          AppLocalizations.of(tester.element(password)).settingsActionFailed,
+        ),
+        findsNothing,
+      );
+      expect(empty(tester, password), isFalse);
+    },
+  );
+
+  testWidgets(
+    'Matrix saved account keeps sync and logout errors private on a live session',
+    (tester) async {
+      final native = _Native()..failure = 'logout';
+      final client = _client(native);
+      await _login(client);
+      final owner = _Controller(client);
+      await _show(tester, owner);
+      native.emit({
+        'type': 'sync_error',
+        'error': 'SocketException unpublished native details',
+      });
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Server not reached'), findsOneWidget);
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      await tester.tap(signOut);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('unpublished native details'), findsNothing);
+      final old = tester.widget<FilledButton>(force).onPressed!;
+      unawaited(
+        showDialog<void>(
+          context: tester.element(force),
+          builder: (_) => const AlertDialog(content: Text('Cover')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      old();
+      await tester.pumpAndSettle();
+      expect(find.text('Cover'), findsOneWidget);
+      expect(owner.forced, 0);
+      Navigator.of(tester.element(find.text('Cover'))).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Keep signed in'));
+      await tester.pumpAndSettle();
+      expect(client.signedIn, isTrue);
+    },
+  );
+
+  testWidgets(
+    'Matrix saved account keeps browser callbacks local to the visible form',
+    (tester) async {
+      final owner = _Controller(_client());
+      await _show(tester, owner);
+      await tester.tap(find.text('Sign in with browser'));
+      await tester.pump();
+      unawaited(
+        showDialog<void>(
+          context: tester.element(password),
+          builder: (_) => const AlertDialog(content: Text('Cover')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await owner.open(Uri.parse('https://signin.example.test/'));
+      await tester.pumpAndSettle();
+      expect(owner.launches, 0);
+      Navigator.of(tester.element(find.text('Cover'))).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Copy link'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(owner.cancelled, 1);
+      owner.browserRequest.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Copy link'), findsNothing);
+    },
+  );
 
   testWidgets(
     'Matrix account lifetime permits retry and local sign-out for the same login',

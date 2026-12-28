@@ -261,10 +261,15 @@ class TelegramMods {
     if (message.outgoing || message.content.kind == TgContentKind.deleted) {
       return false;
     }
-    final text = message.content.text.toLowerCase();
-    if (hiddenWords.any((word) => text.contains(word.toLowerCase()))) {
-      return true;
+    // History and search ask about every cached row. Only the word filter
+    // needs a lowercased copy of this body. Plugins apply their own rules.
+    if (hiddenWords.isNotEmpty) {
+      final text = message.content.text.toLowerCase();
+      if (hiddenWords.any((word) => text.contains(word.toLowerCase()))) {
+        return true;
+      }
     }
+    if (plugins.isEmpty) return false;
     return _with(
       TelegramPermission.readMessages,
     ).any((plugin) => plugin.hideIncoming(message));

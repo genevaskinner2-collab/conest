@@ -114,6 +114,146 @@ void main() {
     expect(service.room('!old:x'), isNull);
   });
 
+  const restored = <String, dynamic>{
+    'userId': '@person:example.test',
+    'deviceId': 'one',
+    'homeserver': 'https://example.test/',
+    'store': 'profile',
+    'accessToken': 'initial',
+  };
+
+  test('startup refresh is coalesced during the first vault write', () async {
+    final gate = Completer<void>();
+    final saved = <Object?>[];
+    final other = MatrixClientService(
+      api: api,
+      store: () async => (path: '/store', passphrase: 'fixture'),
+      onSession: (value) async {
+        if (value == restored) await gate.future;
+        saved.add(value?['accessToken']);
+      },
+    );
+    addTearDown(other.dispose);
+    api.respond('restore', restored);
+    final login = other.restore(restored);
+    await Future<void>.delayed(Duration.zero);
+    for (final token in ['intermediate', 'latest']) {
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': token},
+      });
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(other.sessionIncarnation, isNull);
+    expect(saved, isEmpty);
+    gate.complete();
+    await login;
+    expect(other.signedIn, isTrue);
+    expect(saved, ['initial', 'latest']);
+    expect(other.session?['accessToken'], 'latest');
+  });
+
+  test('startup refresh during start_sync is kept before readiness', () async {
+    final gate = api.gates['start_sync'] = Completer<void>();
+    api.respond('restore', restored);
+    final login = service.restore(restored);
+    await Future<void>.delayed(Duration.zero);
+    expect(api.ops.last, 'start_sync');
+    api.emit({
+      'type': 'session',
+      'session': {...restored, 'accessToken': 'latest'},
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(service.sessionIncarnation, isNull);
+    expect(sessions.last?['accessToken'], 'latest');
+    gate.complete();
+    await login;
+    expect(service.signedIn, isTrue);
+    expect(service.session?['accessToken'], 'latest');
+  });
+
+  for (final change in [
+    {'homeserver': 'https://elsewhere.test/'},
+    {'store': 'different'},
+    {'oauthClientId': 'other'},
+  ]) {
+    test('refresh cannot switch ${change.keys.single} of a live login', () async {
+      api.respond('restore', restored);
+      await service.restore(restored);
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': 'wrong', ...change},
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(service.session, restored);
+      expect(sessions, [restored]);
+      expect(service.sessionIncarnation, isNull);
+      expect(service.state, MatrixClientState.error);
+      await service.restore(restored);
+      expect(service.signedIn, isTrue);
+    });
+  }
+
+  test('incomplete and foreign refreshes leave the login intact', () async {
+    api.respond('restore', restored);
+    await service.restore(restored);
+    final owner = service.sessionIncarnation;
+    for (final change in [
+      {'deviceId': 'another'},
+      {'accessToken': ''},
+    ]) {
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': 'wrong', ...change},
+      });
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(service.session, restored);
+    expect(sessions, [restored]);
+    expect(service.sessionIncarnation, same(owner));
+  });
+
+  for (final retire in ['revoked', 'replaced']) {
+    test('pending startup refresh is discarded when $retire', () async {
+      final gate = Completer<void>();
+      final writes = <Object?>[];
+      final other = MatrixClientService(
+        api: api,
+        store: () async => (path: '/store', passphrase: 'fixture'),
+        onSession: (value) async {
+          writes.add(value?['accessToken']);
+          if (identical(value, restored)) await gate.future;
+        },
+      );
+      addTearDown(other.dispose);
+      api.respond('restore', restored);
+      final old = other.restore(restored);
+      await Future<void>.delayed(Duration.zero);
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': 'stale'},
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(other.session?['accessToken'], 'stale');
+      if (retire == 'revoked') {
+        api.emit({'type': 'session_revoked'});
+        await Future<void>.delayed(Duration.zero);
+      } else {
+        final next = {...restored, 'accessToken': 'next'};
+        api.responses['restore'] = [next];
+        await other.restore(next);
+      }
+      gate.complete();
+      await old;
+      expect(writes, ['initial', retire == 'revoked' ? null : 'next']);
+      expect(other.signedIn, retire == 'replaced');
+      expect(
+        api.ops.where((op) => op == 'start_sync'),
+        hasLength(retire == 'revoked' ? 0 : 1),
+      );
+    });
+  }
+
   test('ordinary token refresh keeps the current room request valid', () async {
     api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
     api.respond('rooms', {'rooms': []});
@@ -492,6 +632,37 @@ void main() {
     expect(service.timeline('!r:x').items.single.body, 'rejoined');
     expect(api.ops.where((op) => op == 'messages'), hasLength(2));
     expect(api.last('messages'), isNot(contains('from')));
+  });
+
+  test('empty Matrix pages keep earlier messages reachable', () async {
+    api
+      ..respond('messages', {'events': [], 'end': 'p1'})
+      ..respond('messages', {'events': [], 'end': 'p2'})
+      ..respond('messages', {
+        'events': [_message(r'$1', 'earlier', 1)],
+      });
+    await startRoom();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.last('messages')['limit'], 10);
+    expect(service.hasOlder('!r:x'), isTrue);
+    expect(await service.loadOlder('!r:x'), isTrue);
+    expect(api.last('messages')['from'], 'p1');
+    expect(service.timeline('!r:x').isEmpty, isTrue);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.last('messages')['from'], 'p2');
+    expect(service.timeline('!r:x').items.single.body, 'earlier');
+    expect(api.ops.where((op) => op == 'messages'), hasLength(3));
+  });
+
+  test('a repeated Matrix page token stops further requests', () async {
+    api.respond('messages', {'events': [], 'end': 'same'});
+    await startRoom();
+    await Future<void>.delayed(Duration.zero);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.last('messages')['from'], 'same');
+    expect(service.hasOlder('!r:x'), isFalse);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.ops.where((op) => op == 'messages'), hasLength(2));
   });
 
   test('history paging stops at the start of the room', () async {

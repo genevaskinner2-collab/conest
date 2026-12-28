@@ -142,6 +142,101 @@ void _attachmentHedgeControllerTests(
   }
 
   test(
+    'M33 replay of a checkpointed block keeps the missing block retry',
+    () async {
+      final vault = _MemoryVaultStore();
+      final (alice, bob, phone, network, _, advance) = await linkedPair(
+        aliceVault: vault,
+      );
+      final holder = BlockSource.peer(phone.identity!.deviceId);
+      await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+      final bytes = Uint8List(4 * 1024 * 1024 + 1)
+        ..first = 113
+        ..last = 29;
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      IrohAttachmentRangeFrame? first;
+      network.onAttachmentRange = (path, range, dropped) async {
+        if (dropped || path.$2 != alice.identity!.irohEndpointId) return;
+        if (range.offset == 0) {
+          first ??= range;
+        } else {
+          await release.future;
+        }
+      };
+      Timer? retry;
+      alice.inboundRetryTimerForTesting = (delay, callback) {
+        return retry = Timer(delay, callback);
+      };
+      await phone.sendAttachment(
+        contact: phone.contacts.single,
+        bytes: bytes,
+        fileName: 'replay.bin',
+      );
+      await _waitForIroh(
+        () {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          unawaited(phone.pollNow());
+          return first != null &&
+              vault._snapshot.transferSessions.any(
+                (s) =>
+                    s.id == first!.attachmentId && s.completedChunks.isNotEmpty,
+              );
+        },
+        reason: 'Missing partial linked checkpoint',
+        timeout: const Duration(seconds: 10),
+      );
+      final frame = first!;
+      final id = frame.attachmentId;
+      final journal = vault._snapshot.transferSessions.singleWhere(
+        (s) => s.id == id,
+      );
+      expect(journal.completedChunks, [0]);
+      expect(journal.bytesTransferred, journal.attachment.chunkSize);
+      expect(journal.bytesTransferred, lessThan(bytes.length));
+      final sources = alice.blockSourcesForTesting(id)!;
+      expect(sources.deliveredBy(holder), 1);
+      expect(sources.hasRequest(0), isFalse);
+      final missing = sources.requestTurn(1, holder);
+      expect(missing, isNotNull);
+      final deadline = retry!;
+      expect(deadline.isActive, isTrue);
+      await alice.receiveBlockForTesting(
+        holder.id,
+        id,
+        0,
+        frame.bytes,
+        frame.sha256,
+      );
+      expect(retry, same(deadline), reason: 'A duplicate postponed recovery');
+      expect(deadline.isActive, isTrue);
+      expect(sources.requestTurn(1, holder), same(missing));
+      expect(sources.deliveredBy(holder), 1);
+      expect(
+        alice.attachmentTransferProgress(id),
+        journal.bytesTransferred / bytes.length,
+      );
+      int received() {
+        final rows = (vault._snapshot.syncQuota as List)[3] as List;
+        return rows.fold<int>(0, (n, r) => n + (r[3] as int));
+      }
+
+      await alice.flushPendingChanges();
+      expect(received(), journal.bytesTransferred);
+      advance(const Duration(seconds: 45));
+      release.complete();
+      await _waitForIroh(() => alice.attachmentAvailableLocally(id));
+      final path = await alice.attachmentCachePathFor(id);
+      expect(await File(path!).readAsBytes(), bytes);
+      await alice.flushPendingChanges();
+      expect(received(), bytes.length);
+    },
+  );
+
+  test(
     'a resumed holder request outlives its previous write authorization',
     () async {
       final vault = _MemoryVaultStore();

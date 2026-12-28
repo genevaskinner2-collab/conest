@@ -1,0 +1,405 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/models.dart' show IdentityRecord;
+import 'package:conest/src/telegram/td_engine.dart';
+import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_service.dart';
+import 'package:conest/src/ui/telegram_client_panel.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_td_engine.dart';
+
+class _Engine extends FakeTdEngine {
+  _Engine({super.loggedIn, super.password});
+
+  final calls = <String>[];
+  final _pending = <String, (Completer<void>, bool)>{};
+  Completer<void>? releaseClose;
+
+  Completer<void> hold(String command, {bool advance = false}) {
+    final release = Completer<void>();
+    _pending[command] = (release, advance);
+    return release;
+  }
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final operation = request['@type'] as String;
+    calls.add(operation);
+    // Reject remote logout before any database cleanup. The retry stays
+    // inside the real service and never touches a local directory.
+    if (operation == 'logOut') throw const TdError(503, 'offline');
+    final pending = _pending.remove(operation);
+    if (pending == null) return super.send(request, timeout: timeout);
+    final answer = pending.$2
+        ? await super.send(request, timeout: timeout)
+        : {'@type': 'ok'};
+    await pending.$1.future;
+    return answer;
+  }
+
+  @override
+  Future<void> close() async {
+    calls.add('close');
+    if (releaseClose != null) await releaseClose!.future;
+    await super.close();
+  }
+}
+
+class _Owner extends Fake implements MessengerController {
+  _Owner(List<_Engine> engines, {bool multiple = false}) {
+    var next = 0;
+    Map<String, Object?>? account = {
+      'enabled': true,
+      'dbKey': 'first',
+      if (multiple) ...{
+        'selectedSession': 'primary',
+        'localSessions': [
+          {'number': 2, 'id': '1' * 32, 'dbKey': 'second'},
+        ],
+      },
+    };
+    telegram = TelegramService(
+      keys: const TelegramApiKeys(1, 'fixture'),
+      probe: () => true,
+      engineFactory: () => engines[next++],
+      directory: () async {
+        if (next >= engines.length) {
+          throw StateError('Unexpected directory request');
+        }
+        return Directory('/fixture/unused');
+      },
+      bridgeOwner: () => profile,
+      readAccount: () => account,
+      writeAccount: (value) async => account = value,
+      readMods: () => null,
+      writeMods: (_) {},
+    );
+    addTearDown(telegram.dispose);
+  }
+
+  Object profile = Object();
+
+  @override
+  late final TelegramService telegram;
+
+  @override
+  IdentityRecord? get identity => null;
+
+  @override
+  void addListener(VoidCallback listener) => telegram.addListener(listener);
+
+  @override
+  void removeListener(VoidCallback listener) =>
+      telegram.removeListener(listener);
+}
+
+Future<void> _show(WidgetTester tester, _Owner owner) async {
+  await owner.telegram.start();
+  await tester.pumpWidget(
+    MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: TelegramClientPanel(controller: owner),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  Finder control(String name) => find.byKey(ValueKey('telegram-$name'));
+  final phone = control('phone-field');
+  final submitPhone = control('phone-continue');
+  final code = control('code-field');
+  final submitCode = control('code-continue');
+  final password = control('password-field');
+  final submitPassword = control('password-continue');
+  final confirm = control('account-remove-confirm');
+  final remove = control('account-remove');
+  bool enabled(WidgetTester tester, Finder button) =>
+      tester.widget<FilledButton>(button).onPressed != null;
+  bool empty(WidgetTester tester, Finder field) =>
+      tester.widget<TextField>(field).controller!.text.isEmpty;
+  Future<void> startCode(WidgetTester tester, _Engine engine) async {
+    await tester.enterText(phone, engine.phone);
+    await tester.tap(submitPhone);
+    await tester.pumpAndSettle();
+    expect(code, findsOneWidget);
+  }
+
+  testWidgets(
+    'M30 panel advances to a new challenge before the previous reply and keeps the new submit locked',
+    (tester) async {
+      final engine = _Engine();
+      final previous = engine.hold(
+        'setAuthenticationPhoneNumber',
+        advance: true,
+      );
+      final current = engine.hold('checkAuthenticationCode');
+      await _show(tester, _Owner([engine]));
+      await startCode(tester, engine);
+      expect(enabled(tester, submitCode), isTrue);
+      await tester.enterText(code, engine.code);
+      final submit = tester.widget<FilledButton>(submitCode).onPressed!;
+      submit();
+      submit();
+      await tester.pumpAndSettle();
+      expect(
+        engine.calls.where((op) => op == 'checkAuthenticationCode'),
+        hasLength(1),
+      );
+      expect(empty(tester, code), isTrue);
+      previous.completeError(StateError('superseded'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('superseded'), findsNothing);
+      expect(enabled(tester, submitCode), isFalse);
+      current.completeError(const TdError(400, 'PHONE_CODE_INVALID'));
+      await tester.pumpAndSettle();
+      expect(enabled(tester, submitCode), isTrue);
+      expect(find.textContaining('PHONE_CODE_INVALID'), findsOneWidget);
+      expect(empty(tester, code), isTrue);
+    },
+  );
+
+  testWidgets(
+    'M30 panel clears rejected codes and passwords and allows a fresh retry',
+    (tester) async {
+      final engine = _Engine(password: 'fixture');
+      await _show(tester, _Owner([engine]));
+      await startCode(tester, engine);
+      await tester.enterText(code, 'bad');
+      await tester.tap(submitCode);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('PHONE_CODE_INVALID'), findsOneWidget);
+      expect(empty(tester, code), isTrue);
+      await tester.enterText(code, engine.code);
+      await tester.tap(submitCode);
+      await tester.pumpAndSettle();
+      expect(password, findsOneWidget);
+      expect(tester.widget<TextField>(password).obscureText, isTrue);
+      await tester.enterText(password, 'bad');
+      await tester.tap(submitPassword);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('PASSWORD_HASH_INVALID'), findsOneWidget);
+      expect(empty(tester, password), isTrue);
+      await tester.enterText(password, engine.password!);
+      await tester.tap(submitPassword);
+      await tester.pumpAndSettle();
+      expect(control('signed-in'), findsOneWidget);
+      expect(control('auth-error'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'M30 panel ignores retained code controls after a QR round trip',
+    (tester) async {
+      final engine = _Engine();
+      await _show(tester, _Owner([engine]));
+      await startCode(tester, engine);
+      final old = tester.widget<FilledButton>(submitCode).onPressed!;
+      await tester.enterText(code, 'first');
+      await tester.tap(control('qr-login'));
+      await tester.pumpAndSettle();
+      await tester.tap(control('back-to-phone'));
+      await tester.pumpAndSettle();
+      await startCode(tester, engine);
+      expect(empty(tester, code), isTrue);
+      await tester.enterText(code, engine.code);
+      old();
+      await tester.pumpAndSettle();
+      expect(engine.calls, isNot(contains('checkAuthenticationCode')));
+      expect(empty(tester, code), isFalse);
+      await tester.tap(submitCode);
+      await tester.pumpAndSettle();
+      expect(control('signed-in'), findsOneWidget);
+    },
+  );
+
+  testWidgets('M30 panel can switch accounts during a stalled code request', (
+    tester,
+  ) async {
+    final closing = Completer<void>();
+    final a = _Engine()..releaseClose = closing;
+    final b = _Engine();
+    final pending = a.hold('checkAuthenticationCode');
+    final owner = _Owner([a, b], multiple: true);
+    await _show(tester, owner);
+    await startCode(tester, a);
+    await tester.enterText(code, a.code);
+    await tester.tap(submitCode);
+    await tester.pump();
+    expect(
+      a.calls.where((op) => op == 'checkAuthenticationCode'),
+      hasLength(1),
+    );
+    expect(pending.isCompleted, isFalse);
+    expect(enabled(tester, submitCode), isFalse);
+    final second = control('account-2');
+    expect(tester.widget<ChoiceChip>(second).onSelected, isNotNull);
+    await tester.tap(second);
+    await tester.pump();
+    expect(owner.telegram.client, isNull);
+    // Cancelling the broadcast subscription resumes on Dart's root microtask
+    // queue. A fake frame alone cannot drive that step of TelegramClient.close.
+    await tester.runAsync(() => Future<void>.microtask(() {}));
+    await tester.pump();
+    expect(a.calls.last, 'close');
+    expect(a.closed, isFalse);
+    expect(b.calls, isEmpty);
+    expect(owner.telegram.accounts.first.selected, isTrue);
+    expect(pending.isCompleted, isFalse);
+    closing.complete();
+    await tester.pumpAndSettle();
+    expect(a.closed, isTrue);
+    expect(owner.telegram.client!.engine, same(b));
+    expect(pending.isCompleted, isFalse);
+    expect(tester.widget<ChoiceChip>(second).selected, isTrue);
+    await startCode(tester, b);
+    await tester.enterText(code, b.code);
+    pending.completeError(StateError('earlier request'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('earlier request'), findsNothing);
+    expect(empty(tester, code), isFalse);
+    await tester.tap(submitCode);
+    await tester.pumpAndSettle();
+    expect(owner.telegram.client!.engine, same(b));
+    expect(owner.telegram.client!.bridgeLogin, isNotNull);
+  });
+
+  testWidgets(
+    'M30 panel retires pending sign-in and typed values on profile change',
+    (tester) async {
+      final engine = _Engine();
+      final owner = _Owner([engine]);
+      final pending = engine.hold('setAuthenticationPhoneNumber');
+      await _show(tester, owner);
+      await tester.enterText(phone, engine.phone);
+      await tester.tap(submitPhone);
+      await tester.pump();
+      expect(enabled(tester, submitPhone), isFalse);
+      owner.profile = Object();
+      owner.telegram.client!.refresh();
+      await tester.pumpAndSettle();
+      expect(empty(tester, phone), isTrue);
+      expect(enabled(tester, submitPhone), isTrue);
+      pending.completeError(StateError('previous profile'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('previous profile'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'M30 panel cannot reuse relay or account controls after the same client relogs',
+    (tester) async {
+      final engine = _Engine(loggedIn: true);
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      final relay = control('relay-saved');
+      final oldRelay = tester.widget<SwitchListTile>(relay).onChanged!;
+      final oldAdd = tester
+          .widget<ActionChip>(control('account-add'))
+          .onPressed!;
+      final oldSwitch = tester
+          .widget<SwitchListTile>(control('client-switch'))
+          .onChanged!;
+      final original = owner.telegram.client!.bridgeLogin;
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'},
+      });
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client!.bridgeLogin, isNot(same(original)));
+      oldRelay(true);
+      oldSwitch(false);
+      oldAdd();
+      await tester.pumpAndSettle();
+      expect(owner.telegram.bridge.savedMessages, isFalse);
+      expect(engine.calls, isNot(contains('logOut')));
+      expect(owner.telegram.accounts, hasLength(1));
+      await tester.tap(relay);
+      await tester.pumpAndSettle();
+      expect(owner.telegram.bridge.savedMessages, isTrue);
+    },
+  );
+
+  testWidgets('M30 panel lets a failed logout retry the original account', (
+    tester,
+  ) async {
+    final engine = _Engine(loggedIn: true);
+    final owner = _Owner([engine]);
+    await _show(tester, owner);
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      tester.widget<SwitchListTile>(control('client-switch')).onChanged!(false);
+      await tester.pumpAndSettle();
+      expect(engine.calls.where((op) => op == 'logOut'), hasLength(attempt));
+      expect(find.textContaining('sign-out failed'), findsOneWidget);
+      expect(owner.telegram.enabled, isTrue);
+      expect(owner.telegram.accounts, hasLength(1));
+    }
+  });
+
+  testWidgets('M30 panel confirms removal only for the selected login', (
+    tester,
+  ) async {
+    final engine = _Engine(loggedIn: true);
+    final owner = _Owner([engine], multiple: true);
+    await _show(tester, owner);
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(engine.calls.where((op) => op == 'logOut'), hasLength(1));
+    expect(find.textContaining('sign-out failed'), findsOneWidget);
+    expect(owner.telegram.accounts, hasLength(2));
+    expect(tester.widget<TextButton>(remove).onPressed, isNotNull);
+  });
+
+  for (final change in ['cancel', 'replace', 'close', 'relogin']) {
+    testWidgets('M30 panel discards removal on settings $change', (
+      tester,
+    ) async {
+      final engine = _Engine(loggedIn: true);
+      final owner = _Owner([engine], multiple: true);
+      await _show(tester, owner);
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(confirm, findsOneWidget);
+      final stale = tester.widget<FilledButton>(confirm).onPressed!;
+      switch (change) {
+        case 'cancel':
+          await tester.tap(find.text('Cancel'));
+        case 'replace':
+          await _show(
+            tester,
+            _Owner([_Engine(loggedIn: true)], multiple: true),
+          );
+        case 'close':
+          await tester.pumpWidget(
+            const MaterialApp(home: Scaffold(body: Text('Closed'))),
+          );
+        case 'relogin':
+          engine.emit({
+            '@type': 'updateAuthorizationState',
+            'authorization_state': {'@type': 'authorizationStateReady'},
+          });
+      }
+      await tester.pumpAndSettle();
+      expect(confirm, findsNothing);
+      stale();
+      await tester.pumpAndSettle();
+      expect(engine.calls, isNot(contains('logOut')));
+      expect(owner.telegram.accounts, hasLength(2));
+    });
+  }
+}

@@ -95,12 +95,22 @@ done
 """
         )
         lab.chmod(0o755)
+        self.helper = self.root / "private adapter"
+        self.helper.write_text(
+            '#!/usr/bin/env bash\n'
+            'echo SENSITIVE-FIXTURE-OUTPUT >&2\n'
+            '[[ "$*" == preflight && -z "${MATRIX_PASSWORD+x}" ]] || exit 44\n'
+            'echo preflight >> adapter-trace\n'
+            'exit "${PREFLIGHT_RESULT:-0}"\n')
+        self.helper.chmod(0o700)
 
     def tearDown(self):
         self.temp.cleanup()
 
     def run_gate(self, mode="quick", **extra_env):
-        env = os.environ.copy()
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root),
+               "MATRIX_PASSWORD": "LEGACY-NOT-FOR-CHILDREN",
+               "CONEST_LAB_ACCOUNT_HELPER": str(self.helper)}
         env.update(
             GATE_DIR=str(self.root / "gate-state"),
             CONEST_GATE_BUILD="candidate",
@@ -124,6 +134,7 @@ done
             "pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[3:]))\n")
         (self.tools / "lab.sh").write_text(
             '#!/usr/bin/env bash\n'
+            '[[ $EXISTING_ACCOUNTS_ONLY == 1 && -z "${MATRIX_PASSWORD+x}" ]] || exit 21\n'
             'echo "${ONLY:-all}-$ORDER-$RUN $LINGER $WAIT $FRESH" >> dispatch\n')
         for mode, count, ordinary in (("quick", 8, 180), ("full", 30, 180), ("quick", 8, 700)):
             with self.subTest(mode=mode, linger=ordinary):
@@ -146,6 +157,25 @@ done
                     expected.append(f"{label} {seconds} 20 1")
                 self.assertEqual(dispatch.read_text().splitlines(), expected)
 
+    def test_missing_or_unapproved_adapter_never_dispatches(self):
+        symlink = self.root / "alias"
+        symlink.symlink_to(self.helper)
+        for path in ["", self.helper.name, str(symlink), str(self.root),
+                     str(self.root / "absent"), str(self.helper)]:
+            with self.subTest(path=path):
+                result = self.run_gate(CONEST_LAB_ACCOUNT_HELPER=path,
+                                       PREFLIGHT_RESULT="20")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CONEST_LAB_ACCOUNT_HELPER", result.stderr)
+                self.assertNotIn("SENSITIVE", result.stdout + result.stderr)
+                self.assertFalse((self.root / "lab-runs").exists())
+                self.assertFalse((self.root / "device-lab-reports").exists())
+                self.assertEqual(self.baseline.read_bytes(), self.original)
+        self.assertEqual((self.root / "adapter-trace").read_text(), "preflight\n")
+        self.helper.chmod(0o600)
+        self.assertNotEqual(self.run_gate().returncode, 0)
+        self.assertFalse((self.root / "lab-runs").exists())
+
     def test_missing_comparator_stops_before_touching_devices(self):
         prior = json.loads(self.original)
         del prior["iroh-normal-burst"]
@@ -153,6 +183,7 @@ done
         result = self.run_gate()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "lab-runs").exists())
+        self.assertFalse((self.root / "adapter-trace").exists())
         self.assertEqual(json.loads(self.baseline.read_text()), prior)
 
     def test_missing_baseline_stops_before_touching_devices(self):
@@ -195,6 +226,16 @@ done
             shutil.copyfile(self.root / f"{device}.normal", self.root / f"{device}.reverse")
         self.assertNotEqual(self.run_gate().returncode, 0)
         self.assertEqual(self.baseline.read_bytes(), self.original)
+
+    def test_reverse_calls_cannot_replace_normal_baseline(self):
+        for device, report in call_reports("reverse").items():
+            report.update(build="candidate")
+            (self.root / (device + ".calls")).write_text(json.dumps(report))
+        result = self.run_gate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("all-normal-calls: missing or incorrect group owner", result.stderr)
+        self.assertEqual(self.baseline.read_bytes(), self.original)
+        self.assertEqual(list(self.baseline.parent.glob("quick-*.json")), [self.baseline])
 
     def test_different_group_cannot_replace_baseline(self):
         self.change_burst(lambda r: r["chats"][-1].update(groupId="unrelated"))

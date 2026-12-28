@@ -108,18 +108,20 @@ class TelegramService extends ChangeNotifier {
         client.mods.notificationActor == client.selfUserId;
   }
 
-  bool _currentLogin(TelegramClient client, TelegramBridgeLogin login) {
-    if (!_canStart(_ownerAtStart) ||
-        !identical(client, _client) ||
-        !identical(login, client.bridgeLogin) ||
-        !enabled) {
-      return false;
-    }
-    final active = _Sessions.read(readAccount())?.active;
+  /// Whether this engine still belongs to the selected account. This can be
+  /// checked before getMe confirms a login and during a profile replacement.
+  bool ownsClient(TelegramClient client) {
+    if (!identical(client, _client) || !_canStart(_ownerAtStart)) return false;
+    final account = readAccount();
+    if (account?['enabled'] != true) return false;
+    final active = _Sessions.read(account)?.active;
     return active != null &&
         active.id == _sessionAtStart &&
         active.key == _databaseAtStart;
   }
+
+  bool _currentLogin(TelegramClient client, TelegramBridgeLogin login) =>
+      identical(login, client.bridgeLogin) && ownsClient(client);
 
   Future<void> setNotificationsEnabled(
     TelegramBridgeLogin login,

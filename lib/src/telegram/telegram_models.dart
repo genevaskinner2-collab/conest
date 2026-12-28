@@ -115,8 +115,20 @@ class TgContent {
 
   static const deleted = TgContent(TgContentKind.deleted);
 
-  TgContent withFile(TgFile? next) =>
-      TgContent(kind, text: text, file: next, typeName: typeName);
+  // A transfer can appear in many messages with different captions. Share
+  // only an opaque token between progress snapshots of the same content.
+  // Weak keys let old snapshots and local file paths leave memory.
+  static final _fileRevisions = Expando<Object>();
+  Object get revision =>
+      file == null ? this : (_fileRevisions[this] ??= Object());
+
+  TgContent withFile(TgFile? next) {
+    final updated = TgContent(kind, text: text, file: next, typeName: typeName);
+    if (next != null && next.id == file?.id && next.name == file?.name) {
+      _fileRevisions[updated] = revision;
+    }
+    return updated;
+  }
 
   static TgContent parse(Object? json) {
     if (json is! Map) return const TgContent(TgContentKind.other);

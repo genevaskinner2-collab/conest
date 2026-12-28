@@ -27,6 +27,17 @@ enum TgAuth {
   closed,
 }
 
+enum _ListResult { loaded, complete, failed }
+
+typedef _FileLocation = ({int chat, int index, int message});
+
+// Paging a healthy list and retrying an initial load share one turn. Either
+// consumes both controls without forgetting which lists still need a retry.
+final class _ListTurn {
+  _ListTurn(this.missing);
+  final List<String> missing;
+}
+
 /// Ephemeral identity of one successful getMe. A same-account reconnect
 /// can retain pending relay copies without reviving controls from the old UI.
 final class TelegramBridgeLogin {
@@ -53,7 +64,7 @@ final class TelegramDraft {
               sender: reply.senderId,
               outgoing: reply.outgoing,
               edited: reply.editedAt,
-              content: WeakReference(reply.content),
+              revision: WeakReference(reply.content.revision),
             );
 
   final String text;
@@ -63,7 +74,7 @@ final class TelegramDraft {
     int sender,
     bool outgoing,
     DateTime? edited,
-    WeakReference<TgContent> content,
+    WeakReference<Object> revision,
   })? _reply;
   int? _pendingId;
   bool _submitting = false;
@@ -188,7 +199,7 @@ class TelegramClient extends ChangeNotifier {
         row.senderId != reply.sender ||
         row.outgoing != reply.outgoing ||
         row.editedAt != reply.edited ||
-        !identical(row.content, reply.content.target) ||
+        !identical(row.content.revision, reply.revision.target) ||
         row.content.kind == TgContentKind.deleted) {
       return null;
     }
@@ -220,11 +231,11 @@ class TelegramClient extends ChangeNotifier {
   }
 
   final Map<int, List<TgMessage>> _messages = {};
-  // updateFile replaces progress only. Other history writes must invalidate
-  // these locations before changing row order or file associations.
+  // Cache complete sets of (chat, message) pairs, including empty sets.
+  // Indexes are hints since inserts and trims can shift existing rows.
   static const _trackedFiles = 8;
   static const _locationsPerFile = 256;
-  final _fileLocations = <int, List<({int chat, int index, int message})>>{};
+  final _fileLocations = <int, List<_FileLocation>>{};
   final Map<int, String> userNames = {};
 
   /// Users that are bots (their chats get no plugin command expansion).
@@ -236,12 +247,15 @@ class TelegramClient extends ChangeNotifier {
   Future<void>? _closing;
   int _startupGeneration = 0;
   VoidCallback? _retryChats;
-  Object? _nextListPage;
+  _ListTurn? _nextListPage;
   final _completeLists = <String>{};
   final _failedLists = <String>{};
 
   /// Single-use recovery for this login. Cached chats remain available.
-  VoidCallback? get retryChats => _retryChats;
+  VoidCallback? get retryChats =>
+      _nextListPage != null && chats.length >= maxTelegramChats
+      ? null
+      : _retryChats;
   final Set<int> _fullyLoaded = {};
   final _historyTurns = <int, Object>{};
   // A chat-list snapshot may be older than the next history reply. A
@@ -362,14 +376,42 @@ class TelegramClient extends ChangeNotifier {
     return _earlier = result;
   }
 
+  // Only the sequence of order values determines the sort permutation,
+  // including ties. Keep one numeric plan, never chats or their previews.
+  ({List<int> keys, List<int> indices})? _chatOrder;
+
   /// The chats of a list (`main`, `archive`, `folder:<id>`), newest first.
   List<TgChat> chatList([String list = 'main']) {
     if (bridgeLogin == null) return const [];
-    final shown = [
-      for (final chat in chats.values)
-        if (chat.orders.containsKey(list)) chat,
-    ]..sort((a, b) => b.orders[list]!.compareTo(a.orders[list]!));
-    return shown;
+    final previous = _chatOrder;
+    final prior = previous?.keys ?? const <int>[];
+    final rows = <TgChat>[];
+    List<int>? changed;
+    for (final chat in chats.values) {
+      final key = chat.orders[list];
+      if (key == null) continue;
+      // Both maps are mutable. Check the actual keys in iteration order,
+      // copying an unchanged prefix only at the first discrepancy.
+      final i = rows.length;
+      if (changed == null && (i >= prior.length || prior[i] != key)) {
+        changed = prior.sublist(0, i);
+      }
+      changed?.add(key);
+      rows.add(chat);
+    }
+    if (rows.length < 2) return rows;
+    final List<int> indices;
+    if (previous != null && changed == null && rows.length == prior.length) {
+      indices = previous.indices;
+    } else {
+      final keys = changed ?? prior.sublist(0, rows.length);
+      indices = List.generate(rows.length, (i) => i, growable: false)
+        ..sort((a, b) => keys[b].compareTo(keys[a]));
+      if (rows.length <= maxTelegramChats) {
+        _chatOrder = (keys: keys, indices: indices);
+      }
+    }
+    return List.generate(rows.length, (i) => rows[indices[i]]);
   }
 
   String nameOf(int userId) => userNames[userId] ?? '';
@@ -700,8 +742,12 @@ class TelegramClient extends ChangeNotifier {
             _finishDraft(message.chatId, old, failed: false);
           }
           final list = _messages[message.chatId];
-          _fileLocations.clear();
-          list?.removeWhere((m) => m.id == old);
+          if (list != null) {
+            final index = _position(list, old);
+            if (index < list.length && list[index].id == old) {
+              _fileChanged(list.removeAt(index), null);
+            }
+          }
           final chat = chats[message.chatId];
           final last = chat?.lastMessage;
           if (auth == TgAuth.ready &&
@@ -846,13 +892,12 @@ class TelegramClient extends ChangeNotifier {
   void _offerChatRetry(int generation, Future<void> Function() action) {
     final actor = selfUserId;
     void retry() {
-      if (!identical(_retryChats, retry) ||
+      if (!identical(retryChats, retry) ||
           !_startupCurrent(generation) ||
           selfUserId != actor) {
         return;
       }
-      _retryChats = null;
-      notifyListeners();
+      _beginListRequest();
       if (_startupCurrent(generation) && selfUserId == actor) {
         unawaited(action());
       }
@@ -889,39 +934,64 @@ class TelegramClient extends ChangeNotifier {
       _offerChatRetry(generation, () => _afterReady(generation, null));
       return;
     }
-    await _loadChatLists(generation, const ['chatListMain', 'chatListArchive']);
+    await _loadChatLists(generation, const ['main', 'archive']);
+  }
+
+  void _beginListRequest() {
+    _nextListPage = null;
+    _retryChats = null;
+    notifyListeners();
+  }
+
+  Future<_ListResult> _requestChatList(String list, {TgFolder? folder}) async {
+    final remaining = maxTelegramChats - chats.length;
+    if (remaining <= 0) return _ListResult.failed;
+    try {
+      final answer = await engine.send({
+        '@type': 'loadChats',
+        'chat_list': {
+          '@type': switch (list) {
+            'main' => 'chatListMain',
+            'archive' => 'chatListArchive',
+            _ => 'chatListFolder',
+          },
+          if (folder != null) 'chat_folder_id': folder.id,
+        },
+        'limit': remaining > 100 ? 100 : remaining,
+      });
+      return answer['@type'] == 'ok' ? _ListResult.loaded : _ListResult.failed;
+    } on TdError catch (error) {
+      // TDLib answers 404 once everything in this list is loaded.
+      if (error.code == 404) return _ListResult.complete;
+      return _ListResult.failed;
+    } catch (_) {
+      return _ListResult.failed;
+    }
   }
 
   Future<void> _loadChatLists(int generation, List<String> lists) async {
     final actor = selfUserId;
     final failed = <String>[];
     for (final list in lists) {
-      try {
-        await engine.send({
-          '@type': 'loadChats',
-          'chat_list': {'@type': list},
-          'limit': 100,
-        });
-      } catch (error) {
-        if (!_startupCurrent(generation) || selfUserId != actor) return;
-        // TDLib answers 404 once everything in this list is loaded.
-        if (error is TdError && error.code == 404) {
-          _completeLists.add(list == 'chatListMain' ? 'main' : 'archive');
-        } else {
-          failed.add(list);
-        }
-      }
+      final result = await _requestChatList(list);
       if (!_startupCurrent(generation) || selfUserId != actor) return;
+      if (result == _ListResult.complete) _completeLists.add(list);
+      if (result == _ListResult.failed) failed.add(list);
     }
-    if (failed.isEmpty) {
-      _nextListPage = Object();
+    _offerListControls(generation, failed);
+  }
+
+  void _offerListControls(int generation, List<String> missing) {
+    _nextListPage = _ListTurn(missing);
+    if (missing.isEmpty) {
       notifyListeners();
     } else {
-      _offerChatRetry(generation, () => _loadChatLists(generation, failed));
+      _offerChatRetry(generation, () => _loadChatLists(generation, missing));
     }
   }
 
   void _resetListPages() {
+    _chatOrder = null;
     _nextListPage = null;
     _completeLists.clear();
     _failedLists.clear();
@@ -935,6 +1005,7 @@ class TelegramClient extends ChangeNotifier {
     final turn = _nextListPage;
     if (login == null ||
         turn == null ||
+        turn.missing.contains(list) ||
         chats.length >= maxTelegramChats ||
         _completeLists.contains(list)) {
       return null;
@@ -945,44 +1016,24 @@ class TelegramClient extends ChangeNotifier {
     if (folder == null && list != 'main' && list != 'archive') return null;
     bool currentFolder() => folder == null || folders.contains(folder);
     Future<void> load() async {
-      final remaining = maxTelegramChats - chats.length;
-      if (remaining <= 0 ||
+      if (chats.length >= maxTelegramChats ||
           !identical(turn, _nextListPage) ||
           !identical(login, bridgeLogin) ||
           !currentFolder()) {
         return;
       }
-      _nextListPage = null;
       _failedLists.remove(list);
-      notifyListeners();
-      if (!identical(login, bridgeLogin)) return;
-      var complete = false;
-      var failed = false;
-      try {
-        final answer = await engine.send({
-          '@type': 'loadChats',
-          'chat_list': {
-            '@type': switch (list) {
-              'main' => 'chatListMain',
-              'archive' => 'chatListArchive',
-              _ => 'chatListFolder',
-            },
-            if (folder != null) 'chat_folder_id': folder.id,
-          },
-          'limit': remaining > 100 ? 100 : remaining,
-        });
-        failed = answer['@type'] != 'ok';
-      } catch (error) {
-        complete = error is TdError && error.code == 404;
-        failed = !complete;
-      }
+      _beginListRequest();
       if (!identical(login, bridgeLogin)) return;
       if (currentFolder()) {
-        if (complete) _completeLists.add(list);
-        if (failed) _failedLists.add(list);
+        final result = await _requestChatList(list, folder: folder);
+        if (!identical(login, bridgeLogin)) return;
+        if (currentFolder()) {
+          if (result == _ListResult.complete) _completeLists.add(list);
+          if (result == _ListResult.failed) _failedLists.add(list);
+        }
       }
-      _nextListPage = Object();
-      notifyListeners();
+      _offerListControls(_startupGeneration, turn.missing);
     }
 
     return (retry: _failedLists.contains(list), run: () => unawaited(load()));
@@ -1094,19 +1145,19 @@ class TelegramClient extends ChangeNotifier {
     if (pending != null && message.id >= pending) {
       _pendingPreview.remove(message.chatId);
     }
-    _fileLocations.clear();
     final list = _messages.putIfAbsent(message.chatId, () => []);
     final index = _position(list, message.id);
     if (index < list.length && list[index].id == message.id) {
+      _fileChanged(list[index], message);
       list[index] = message;
     } else {
+      _fileChanged(null, message);
       list.insert(index, message);
       // Pending outgoing messages are relayed once, when they are sent.
       if (live && message.sendState == TgSendState.sent) _relay(message);
       while (list.length > maxTelegramMessagesPerChat) {
-        _fileLocations.clear();
         _fullyLoaded.remove(message.chatId);
-        list.removeAt(0);
+        _fileChanged(list.removeAt(0), null);
       }
     }
     final chat = chats[message.chatId];
@@ -1157,8 +1208,9 @@ class TelegramClient extends ChangeNotifier {
       return;
     }
     if (chatId != null) _noteHistoryChange(chatId);
-    _fileLocations.clear();
-    list[index] = change(list[index]);
+    final next = change(list[index]);
+    _fileChanged(list[index], next);
+    list[index] = next;
     final chat = chats[chatId];
     if (chat?.lastMessage?.id == messageId) chat!.lastMessage = list[index];
     notifyListeners();
@@ -1170,7 +1222,6 @@ class TelegramClient extends ChangeNotifier {
     final chatId = tdInt(update['chat_id']);
     if (chatId != null) _noteHistoryChange(chatId);
     final list = chatId == null ? null : _messages[chatId];
-    _fileLocations.clear();
     final ids = {for (final id in _list(update['message_ids'])) tdInt(id)};
     if (ids.contains(_pendingPreview[chatId])) _pendingPreview.remove(chatId);
     if (chatId != null && onWithdrawMessage != null) {
@@ -1183,6 +1234,7 @@ class TelegramClient extends ChangeNotifier {
     var cachedLast = false;
     for (var i = 0; list != null && i < list.length; i++) {
       if (!ids.contains(list[i].id)) continue;
+      _fileChanged(list[i], null);
       if (last?.id == list[i].id) cachedLast = true;
       if (mods.deletedNotice && !list[i].outgoing) {
         // A notice only: the content is dropped, not kept.
@@ -1225,6 +1277,39 @@ class TelegramClient extends ChangeNotifier {
   @visibleForTesting
   int? cachedFileRowsForTesting(int id) => _fileLocations[id]?.length;
 
+  // A new reference could otherwise escape validation of the cached rows.
+  // Bulk window replacement and login changes still clear the entire cache.
+  void _fileChanged(TgMessage? before, TgMessage? after) {
+    final oldId = before?.content.file?.id;
+    final newId = after?.content.file?.id;
+    if (oldId == newId) return;
+    if (oldId != null) _fileLocations.remove(oldId);
+    if (newId != null) _fileLocations.remove(newId);
+  }
+
+  // Validate every reference before applying progress to any of them.
+  bool _locateFileRows(int id, List<_FileLocation> locations) {
+    for (var i = 0; i < locations.length; i++) {
+      final location = locations[i];
+      final rows = _messages[location.chat];
+      if (rows == null) return false;
+      var index = location.index;
+      if (index >= rows.length || rows[index].id != location.message) {
+        index = _position(rows, location.message);
+        if (index == rows.length || rows[index].id != location.message) {
+          return false;
+        }
+        locations[i] = (
+          chat: location.chat,
+          index: index,
+          message: location.message,
+        );
+      }
+      if (rows[index].content.file?.id != id) return false;
+    }
+    return true;
+  }
+
   void _refreshFileRows(int id, TgFile next) {
     void refresh(List<TgMessage> rows, int index) {
       final message = rows[index];
@@ -1245,14 +1330,7 @@ class TelegramClient extends ChangeNotifier {
 
     final cached = _fileLocations[id];
     if (cached != null) {
-      final valid = cached.every((location) {
-        final rows = _messages[location.chat];
-        return rows != null &&
-            location.index < rows.length &&
-            rows[location.index].id == location.message &&
-            rows[location.index].content.file?.id == id;
-      });
-      if (valid) {
+      if (_locateFileRows(id, cached)) {
         for (final location in cached) {
           refresh(_messages[location.chat]!, location.index);
         }
@@ -1261,7 +1339,7 @@ class TelegramClient extends ChangeNotifier {
       _fileLocations.remove(id);
     }
 
-    final locations = <({int chat, int index, int message})>[];
+    final locations = <_FileLocation>[];
     var overflow = false;
     for (final rows in _messages.values) {
       for (var i = 0; i < rows.length; i++) {
@@ -1661,7 +1739,7 @@ class TelegramClient extends ChangeNotifier {
         current.senderId == target.senderId &&
         current.outgoing == target.outgoing &&
         current.editedAt == target.editedAt &&
-        identical(current.content, target.content) &&
+        identical(current.content.revision, target.content.revision) &&
         current.content.kind != TgContentKind.deleted;
   }
 

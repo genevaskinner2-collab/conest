@@ -43,7 +43,9 @@ class DiscordService extends ChangeNotifier {
         identical(account, readAccount());
   }
 
-  String? get _savedProfile {
+  /// Only an accepted profile from the in-memory preview directory.
+  /// Unavailable and legacy accounts never expose an identifier.
+  String? get savedPreviewId {
     if (!supported) return null;
     final account = readAccount();
     final id = account?['previewProfile'];
@@ -57,7 +59,7 @@ class DiscordService extends ChangeNotifier {
     return id;
   }
 
-  bool get enabled => _savedProfile != null;
+  bool get enabled => savedPreviewId != null;
 
   /// Only an explicit selection from the offline directory may open.
   /// Never reinterpret or overwrite a legacy account as a preview.
@@ -77,7 +79,7 @@ class DiscordService extends ChangeNotifier {
 
   Future<void> start() async {
     if (_disposed || _saving || _opening != null || _client != null) return;
-    final id = _savedProfile;
+    final id = savedPreviewId;
     if (id == null) return;
     try {
       await _open(id, save: false);
@@ -114,7 +116,7 @@ class DiscordService extends ChangeNotifier {
           _saving = false;
         }
       }
-      if (!current() || _savedProfile != id) return;
+      if (!current() || savedPreviewId != id) return;
       _opening = null;
       _client = candidate..addListener(notifyListeners);
       notifyListeners();

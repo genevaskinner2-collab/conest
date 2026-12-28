@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 # pwsh -NoProfile -File tool/build_tdlib_windows.ps1 -Destination <bundle>
-# Requires an x64 Windows runner with VS 2022 C++, CMake, Git, Python 3.11+ and LLVM.
+# Requires x64 Windows, VS 2022 or 2026 C++, CMake, Git, Python 3.11+ and LLVM.
 # The build follows https://tdlib.github.io/td/build.html with static inputs
 # so the portable client doesn't depend on a vcpkg installation or its PATH.
 [CmdletBinding()]
@@ -177,6 +177,89 @@ if ($VerifyOnly) {
 if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Build TDLib on a Windows x64 runner'
 }
+# CMake can advertise VS 2022 even when only VS 2026 is installed. Match
+# actual VC + MSBuild instances with a generator that can target x64.
+# See github.com/microsoft/vswhere/wiki/Find-VC and cmake -E capabilities.
+$selectTdToolchain = @'
+from pathlib import Path
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+
+def query(executable, *args):
+    output = subprocess.run([str(executable), *args], check=True, timeout=30,
+                            capture_output=True).stdout
+    return json.loads(output.decode('utf-8-sig'))
+
+
+def select(vswhere, system_cmake):
+    if not vswhere.is_file():
+        raise ValueError('Visual Studio Installer vswhere.exe is required')
+    instances = query(vswhere, '-products', '*', '-requires',
+                      'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                      'Microsoft.Component.MSBuild', '-format', 'json', '-utf8', '-nologo')
+    generators = {17: 'Visual Studio 17 2022', 18: 'Visual Studio 18 2026'}
+    available = []
+    for item in instances:
+        version = item.get('installationVersion', '')
+        if (not re.fullmatch(r'(?:17|18)(?:\.[0-9]+){3}', version)
+                or not item.get('isComplete') or item.get('isPrerelease')
+                or item.get('isRebootRequired')):
+            continue
+        location = Path(item.get('installationPath', ''))
+        if location.is_absolute() and location.is_dir() and ',' not in str(location):
+            available.append((tuple(map(int, version.split('.'))), location))
+    if not available:
+        raise ValueError('Install VS 2022 or 2026 with MSBuild and x64 C++ tools')
+
+    capabilities = {}
+    for version, location in sorted(available, reverse=True):
+        generator = generators[version[0]]
+        # Flutter may have used its VS-bundled CMake while PATH points
+        # to an older standalone CMake without the VS 2026 generator.
+        bundled = location / 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+        for cmake in (bundled, system_cmake):
+            if not cmake or not cmake.is_file():
+                continue
+            if cmake not in capabilities:
+                try:
+                    entries = query(cmake, '-E', 'capabilities')['generators']
+                    capabilities[cmake] = {
+                        g['name'] for g in entries if g.get('platformSupport') is True
+                        and 'x64' in g.get('supportedPlatforms', ['x64'])
+                    }
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    capabilities[cmake] = set()
+            if generator in capabilities[cmake]:
+                return dict(cmake=str(cmake), generator=generator, instance=str(location))
+    raise ValueError('No matching x64 CMake generator. VS 2026 requires CMake 4.2+, '
+                     'VS 2022 requires CMake 3.21+')
+
+
+if __name__ == '__main__':
+    if sys.version_info < (3, 11):
+        sys.exit('TDLib requires Python 3.11 or newer')
+    for program in ('git.exe', 'llvm-readobj.exe'):
+        if not shutil.which(program):
+            sys.exit(f'TDLib requires {program} on PATH')
+    finder = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    system = shutil.which('cmake.exe')
+    try:
+        print(json.dumps(select(finder, Path(system) if system else None)))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f'TDLib toolchain discovery failed: {error}')
+'@
+$selection = $selectTdToolchain | & python -I -
+if ($LASTEXITCODE -ne 0) { throw 'No supported Windows TDLib build toolchain' }
+$toolchain = $selection | ConvertFrom-Json
+$cmake = $toolchain.cmake
+$instance = $toolchain.instance
+$env:VCPKG_VISUAL_STUDIO_PATH = $instance
+Write-Host "TDLib generator $($toolchain.generator) x64, CMake $cmake"
 $base = $env:RUNNER_TEMP
 if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
 $root = Join-Path $base ('ctd-' + [System.IO.Path]::GetRandomFileName())
@@ -206,8 +289,9 @@ try {
     )
 
     $env:PATH = (Join-Path $ports 'installed/x64-windows/tools/gperf') + ';' + $env:PATH
-    Invoke-TdBuildCommand 'cmake' @(
-        '-S', $source, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+    Invoke-TdBuildCommand $cmake @(
+        '-S', $source, '-B', $build, '-G', $toolchain.generator, '-A', 'x64',
+        "-DCMAKE_GENERATOR_INSTANCE=$instance",
         "-DCMAKE_TOOLCHAIN_FILE=$ports/scripts/buildsystems/vcpkg.cmake",
         '-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_TARGET_TRIPLET=x64-windows-static',
         '-DVCPKG_HOST_TRIPLET=x64-windows', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
@@ -216,7 +300,7 @@ try {
         '-DOPENSSL_MSVC_STATIC_RT=TRUE', '-DCMAKE_DISABLE_FIND_PACKAGE_Crc32c=TRUE',
         '-DTD_ENABLE_LTO=OFF'
     )
-    Invoke-TdBuildCommand 'cmake' @(
+    Invoke-TdBuildCommand $cmake @(
         '--build', $build, '--config', 'Release', '--target', 'tdjson', '--parallel', '2'
     )
     Install-TdBundle @(

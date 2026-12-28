@@ -14,9 +14,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 import android_snapshot as snap  # noqa: E402
 
 
-def member(name, data=None, mode=0o700, fmt=tarfile.USTAR_FORMAT, mtime=1):
+def member(name, data=None, mode=0o700, fmt=tarfile.USTAR_FORMAT, mtime=1, uid=0, gid=0):
     info = tarfile.TarInfo(name)
     info.mode = mode
+    info.uid, info.gid = uid, gid
     info.mtime = mtime
     info.type = tarfile.DIRTYPE if data is None else tarfile.REGTYPE
     info.size = len(data or b'')
@@ -73,6 +74,73 @@ class SnapshotTest(unittest.TestCase):
                         member('files', fmt=tarfile.GNU_FORMAT))
         self.assertTrue(snap.compare(left, right)['identical'])
 
+    def test_group_pieces_match_across_ustar_gnu_and_path_only_pax(self):
+        groups = './files/attachments/groups'
+        event = groups + '/' + 'a' * 64
+        directory = event + '/' + 'b' * 64
+
+        def capture(fmt, mode=0o600):
+            entries = [member(path, fmt=fmt) for path in
+                       ('.', './files', './files/attachments', groups, event, directory)]
+            for item in ('0.piece', '1.piece'):
+                entries.append(member(directory + '/' + item, b'piece', mode=mode, fmt=fmt))
+            return snap.inspect_archive(Pipe(archive(*entries)))
+
+        original = capture(tarfile.USTAR_FORMAT)
+        for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT):
+            with self.subTest(fmt=fmt):
+                self.assertTrue(snap.compare(original, capture(fmt))['identical'])
+                changed = snap.compare(original, capture(fmt, mode=0o640))
+                self.assertEqual(changed['differences']['modes'], 2)
+
+    def test_long_name_must_not_override_a_different_entry(self):
+        parent = './files/' + 'a' * 90
+        name = parent + '/piece.bin'
+        dirs = (member('.'), member('./files'), member(parent))
+        for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT):
+            raw = member(name, b'x', fmt=fmt)
+            extension, file = raw[:1024], raw[1024:]
+            self.assertEqual(file[:100], name.encode()[:100])
+            for bad in (
+                    extension, extension + raw,
+                    extension + replace(file, 0, b'./cache/'),
+                    extension + replace(file, 99, b'\0'),
+                    extension + replace(file, 156, b'2'),
+                    extension + replace(file, 156, b'1'),
+                    extension + replace(file, 157, b'target'),
+                    extension + replace(file, 100, b'0100000\0'),
+                    extension + replace(file, 156, b'5'),
+                    replace(raw, 0, b'bad'),
+                    replace(raw, 100, b'0004755\0'),
+                    replace(raw, 157, b'link'),
+                    replace(raw, 124, b'77777777777\0'),
+                    raw[:1023] + b'x' + file,
+                    raw + member(name, b'x'),
+                    member(parent + '/piece/../file', b'x', fmt=fmt),
+                    member(parent + '/piece//file', b'x', fmt=fmt),
+                    member(parent + '/piece\nfile', b'x', fmt=fmt),
+                    member(parent + '/piece\\file', b'x', fmt=fmt),
+                    member(parent + '/' + 'x' * snap.MAX_PATH, b'x', fmt=fmt)):
+                self.invalid(archive(*dirs, bad))
+            size = int(raw[124:136].strip(b'\0 '), 8)
+            self.invalid(archive(*dirs, raw[:511 + size] + b'x' + raw[512 + size:]))
+            self.invalid(archive(*dirs, raw[:512 + size // 2])[:-1024])
+
+    def test_pax_requires_exactly_one_path_and_no_embedded_overrides(self):
+        parent = './files/' + 'a' * 90
+        raw = member(parent + '/piece', b'contents', fmt=tarfile.PAX_FORMAT)
+        size = int(raw[124:136].strip(b'\0 '), 8)
+        payload = raw[512:512 + size]
+        for bad in (
+                b'0' + payload[1:],
+                payload.replace(b'path=', b'uid ='),
+                payload.replace(b'path=', b'linkpath='),
+                payload[:-1] + b'\n10 size=1\n',
+                payload[:-1] + b'\0\n'):
+            header = replace(raw[:512], 124, f'{len(bad):011o}\0'.encode())
+            self.invalid(archive(member('./files'), member(parent), header,
+                                 bad.ljust(512, b'\0'), raw[1024:]))
+
     def test_compare_each_field_and_same_size_hash(self):
         before = inspect(member('.', mode=0o711), member('files'), member('files/old', b''),
                          member('files/x', b'x'), member('files/y', b'y'),
@@ -83,7 +151,25 @@ class SnapshotTest(unittest.TestCase):
         report = snap.compare(before, after)
         self.assertFalse(report['identical'])
         self.assertEqual(report['differences'],
-                         dict(missing=1, extra=1, types=1, modes=2, sizes=1, contents=3))
+                         dict(missing=1, extra=1, types=1, modes=2, uids=0, gids=0, sizes=1, contents=3))
+
+    def test_numeric_owners_survive_long_headers_and_secondary_user_ids(self):
+        uid = 3010037
+        prefix = './files/' + 'a' * 91 + '/'
+        self.assertEqual(len(prefix), 100)
+
+        def capture(user, group):
+            return inspect(member('./files'), member(prefix),
+                           member(prefix + 'test', b'abc', uid=user, gid=group, fmt=tarfile.GNU_FORMAT))
+        original = capture(uid, uid)
+        self.assertTrue(snap.compare(original, capture(uid, uid))['identical'])
+        changed = snap.compare(original, capture(uid + 1, uid + 2))
+        self.assertFalse(changed['identical'])
+        self.assertEqual(changed['differences']['uids'], 1)
+        self.assertEqual(changed['differences']['gids'], 1)
+        for offset in (108, 116):
+            for value in (b'junk', b'\xff' * 8, b'\x80' + bytes(3) + b'\xff' * 4):
+                self.invalid(archive(replace(member('./files'), offset, value)))
 
     def test_reject_ambiguous_names_and_unapproved_roots(self):
         for path in ('/files/foo', '././files/foo', 'files//foo', 'files/../cache',
@@ -129,6 +215,8 @@ class SnapshotTest(unittest.TestCase):
 
     def test_bounds_include_headers_file_padding_and_trailer(self):
         raw = archive(member('files'), member('files/x', b'abc'))
+        with patch.object(snap, 'MAX_NAME_BYTES', 11):
+            self.invalid(raw)
         with patch.object(snap, 'MAX_ENTRIES', 1):
             self.invalid(raw)
         with patch.object(snap, 'MAX_BYTES', len(raw) - 1):
@@ -163,6 +251,146 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual(run(1, original, '-', data=changed)['differences']['contents'], 1)
             self.assertFalse(run(2, original, '-', data=raw[:-1])['valid'])
             self.assertFalse(run(2, '-', '-')['valid'])
+
+
+class RestoreStreamTest(unittest.TestCase):
+    uid = 10137
+    gid = 20137
+    long_dir = './files/' + 'a' * 91
+
+    def profile(self, *, change=None, payload=b'data'):
+        values = {
+            '.': (None, 0o700, self.uid, self.uid),
+            './cache': (None, 0o2771, self.uid, self.gid),
+            './code_cache': (None, 0o2771, self.uid, self.gid),
+            './files': (None, 0o700, self.uid, self.uid),
+            self.long_dir: (None, 0o700, self.uid, self.uid),
+            self.long_dir + '/x': (payload, 0o600, self.uid, self.uid),
+            './cache/x': (b'cached', 0o600, self.uid, self.gid),
+        }
+        if change:
+            change(values)
+        return archive(*(member(name, body, mode, tarfile.GNU_FORMAT, uid=uid, gid=gid)
+                         for name, (body, mode, uid, gid) in values.items()), pad=True)
+
+    def stage(self, source, target, original, live):
+        return snap.copy_restore_stream(Pipe(source), target, expected=original, current=live,
+                                        app_uid=self.uid, cache_gid=self.gid)
+
+    def test_partial_writes_preserve_descendants_and_leave_anchors_alone(self):
+        class ShortWriter(BytesIO):
+            def write(self, data):
+                if len(data) > snap.CHUNK:
+                    raise AssertionError('unbounded write')
+                return super().write(data[:137])
+
+        payload = b'Z' * (snap.CHUNK + 1)
+        raw = self.profile(payload=payload)
+        saved = snap.inspect_archive(Pipe(raw))
+        current = snap.inspect_archive(Pipe(self.profile()))
+        out = ShortWriter()
+        self.assertEqual(self.stage(raw, out, saved, current), saved.summary())
+        self.assertTrue(out.getvalue().endswith(bytes(1024)))
+        with tarfile.open(fileobj=BytesIO(out.getvalue())) as staged:
+            self.assertEqual(staged.getnames(),
+                             ['./files', self.long_dir, self.long_dir + '/x', './cache/x'])
+            self.assertEqual(staged.extractfile(self.long_dir + '/x').read(), payload)
+            self.assertEqual(staged.getmember('./cache/x').gid, self.gid)
+            self.assertEqual(staged.getmember('./cache/x').mode, 0o600)
+
+    def test_anchors_and_inherited_groups_checked_before_output(self):
+        raw = self.profile()
+        saved = snap.inspect_archive(Pipe(raw))
+        for edit in [
+                lambda rows: rows.pop('.'),
+                lambda rows: rows.pop('./code_cache'),
+                lambda rows: rows.update({'.': (None, 0o755, self.uid, self.uid)}),
+                lambda rows: rows.update({'./cache': (None, 0o771, self.uid, self.gid)}),
+                lambda rows: rows.update({'./code_cache': (None, 0o2771, self.uid, self.uid)}),
+                lambda rows: rows.update({'./cache/x': (b'x', 0o600, self.uid, self.uid)}),
+                lambda rows: rows.update({'./cache/x': (b'x', 0o600, self.uid + 1, self.gid)}),
+                lambda rows: rows.update({'./cache/x': (b'x', 0o4600, self.uid, self.gid)})]:
+            invalid = snap.inspect_archive(Pipe(self.profile(change=edit)))
+            for old, live in ((saved, invalid), (invalid, saved)):
+                out = BytesIO()
+                with self.assertRaises(snap.InvalidSnapshot):
+                    self.stage(raw, out, old, live)
+                self.assertEqual(out.getvalue(), b'')
+        for uid, gid in ((self.uid + 1, self.gid + 1), (self.uid, self.uid), (0, 10000)):
+            with self.assertRaises(snap.InvalidSnapshot):
+                snap.validate_restore_anchors(saved, app_uid=uid, cache_gid=gid)
+
+    def test_nested_cache_setgid_directories_must_survive_in_place(self):
+        def nested(rows):
+            rows['./code_cache/compiled'] = (None, 0o2700, self.uid, self.gid)
+            rows['./code_cache/compiled/index'] = (b'abc', 0o600, self.uid, self.gid)
+
+        raw = self.profile(change=nested)
+        saved = snap.inspect_archive(Pipe(raw))
+        preserve = snap.preserved_directories(saved, app_uid=self.uid, cache_gid=self.gid)
+        self.assertEqual(preserve, {b'', b'cache', b'code_cache', b'code_cache/compiled'})
+        out = BytesIO()
+        self.stage(raw, out, saved, saved)
+        with tarfile.open(fileobj=BytesIO(out.getvalue())) as staged:
+            self.assertNotIn('./code_cache/compiled', staged.getnames())
+            self.assertIn('./code_cache/compiled/index', staged.getnames())
+        out = BytesIO()
+        with self.assertRaises(snap.InvalidSnapshot):
+            self.stage(raw, out, saved, snap.inspect_archive(Pipe(self.profile())))
+        self.assertEqual(out.getvalue(), b'')
+
+    def test_api35_primary_group_cache_layout_is_exact_and_cannot_switch(self):
+        def primary(rows):
+            for path in ('./cache', './code_cache'):
+                rows[path] = (None, 0o771, self.uid, self.uid)
+            rows['./cache/x'] = (b'cached', 0o600, self.uid, self.uid)
+
+        raw = self.profile(change=primary)
+        saved = snap.inspect_archive(Pipe(raw))
+        flags = dict(app_uid=self.uid, cache_gid=self.uid)
+        self.assertEqual(snap.preserved_directories(saved, **flags), snap.ANCHORS)
+        out = BytesIO()
+        snap.copy_restore_stream(Pipe(raw), out, expected=saved, current=saved, **flags)
+        with tarfile.open(fileobj=BytesIO(out.getvalue())) as staged:
+            self.assertNotIn('./cache', staged.getnames())
+            self.assertNotIn('./code_cache', staged.getnames())
+            self.assertEqual(staged.getmember('./cache/x').gid, self.uid)
+
+        alternate = snap.inspect_archive(Pipe(self.profile()))
+        self.assertFalse(snap.compare(saved, alternate)['identical'])
+        for old, live, gid in [(saved, alternate, self.uid), (alternate, saved, self.gid),
+                               (saved, saved, self.gid), (alternate, alternate, self.uid)]:
+            out = BytesIO()
+            with self.assertRaises(snap.InvalidSnapshot):
+                snap.copy_restore_stream(Pipe(raw), out, expected=old, current=live,
+                                         app_uid=self.uid, cache_gid=gid)
+            self.assertEqual(out.getvalue(), b'')
+
+        for mode, group in [(0o2771, self.uid), (0o771, self.gid), (0o2771, self.gid),
+                            (0o770, self.uid)]:
+            def mixed(rows):
+                primary(rows)
+                rows['./code_cache'] = (None, mode, self.uid, group)
+
+            trial = snap.inspect_archive(Pipe(self.profile(change=mixed)))
+            for gid in (self.uid, self.gid):
+                with self.assertRaises(snap.InvalidSnapshot):
+                    snap.validate_restore_anchors(trial, app_uid=self.uid, cache_gid=gid)
+
+    def test_interruption_changed_source_or_stalled_writer_never_completes(self):
+        raw = self.profile()
+        saved = snap.inspect_archive(Pipe(raw))
+        for source in (raw[:2100], raw + b'!', self.profile(payload=b'edit'),
+                       self.profile(change=lambda rows: rows.pop('./cache/x'))):
+            with self.assertRaises(snap.InvalidSnapshot):
+                self.stage(source, BytesIO(), saved, saved)
+
+        class Stalled:
+            def write(self, _):
+                return 0
+
+        with self.assertRaises(snap.InvalidSnapshot):
+            self.stage(raw, Stalled(), saved, saved)
 
 
 if __name__ == '__main__':

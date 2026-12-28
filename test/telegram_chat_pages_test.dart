@@ -24,6 +24,7 @@ class _PageEngine extends FakeTdEngine {
   }
 
   bool initial = true;
+  String? failedInitialList;
   final pages = <Completer<Map<String, dynamic>>>[];
 
   @override
@@ -35,6 +36,10 @@ class _PageEngine extends FakeTdEngine {
       return super.send(request, timeout: timeout);
     }
     if (initial) {
+      if ((request['chat_list'] as Map)['@type'] == failedInitialList) {
+        requests.add(request);
+        throw const TdError(503, 'private startup detail');
+      }
       if ((request['chat_list'] as Map)['@type'] == 'chatListMain' &&
           !requests.any((r) => r['@type'] == 'loadChats')) {
         return super.send(request, timeout: timeout);
@@ -415,6 +420,175 @@ void main() {
     expect(find.text('Current'), findsOneWidget);
     expect(engine.pages, isEmpty);
   });
+
+  testWidgets(
+    'M30 partial startup keeps the main list usable during archive failure',
+    (tester) async {
+      engine.failedInitialList = 'chatListArchive';
+      await show(tester);
+      final retry = find.byKey(const ValueKey('telegram-retry-list'));
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.textContaining('private'), findsNothing);
+      expect(client.nextChatPage('archive'), isNull);
+      final oldRetry = tester.widget<TextButton>(retry).onPressed!;
+      final load = tester.widget<TextButton>(next('main')).onPressed!;
+      load();
+      oldRetry();
+      await tester.pump();
+      expect(retry, findsNothing);
+      expect(next('main'), findsNothing);
+      expect(engine.pages, hasLength(1));
+      expect(engine.requests.last['chat_list'], {'@type': 'chatListMain'});
+      engine.receive(51, 'Another room');
+      engine.pages.single.complete({'@type': 'ok'});
+      await tester.pumpAndSettle();
+      expect(find.text('Another room'), findsOneWidget);
+      expect(retry, findsOneWidget);
+      oldRetry();
+      load();
+      expect(engine.pages, hasLength(1));
+
+      final stale = tester.widget<TextButton>(next('main')).onPressed!;
+      await tester.tap(retry);
+      stale();
+      await tester.pump();
+      expect(next('main'), findsNothing);
+      expect(client.nextChatPage('folder:7'), isNull);
+      expect(engine.pages, hasLength(2));
+      expect(engine.requests.last['chat_list'], {'@type': 'chatListArchive'});
+      engine.pages.last.completeError(const TdError(503, 'private detail'));
+      await tester.pumpAndSettle();
+      expect(next('main'), findsOneWidget);
+      expect(retry, findsOneWidget);
+      expect(find.textContaining('private'), findsNothing);
+
+      await tester.tap(retry);
+      engine.pages.last.completeError(const TdError(404, 'complete'));
+      await tester.pumpAndSettle();
+      expect(retry, findsNothing);
+      expect(next('main'), findsOneWidget);
+      await tester.tap(tab('archive'));
+      await tester.pumpAndSettle();
+      expect(find.text('Archived'), findsOneWidget);
+      expect(next('archive'), findsNothing);
+      expect(engine.pages, hasLength(3));
+      expect(client.chats[10]!.unread, 3);
+      expect(
+        engine.requests.map((r) => r['@type']),
+        isNot(contains('viewMessages')),
+      );
+    },
+  );
+
+  test(
+    'M30 partial startup keeps archive paging independent of main retry',
+    () async {
+      engine.failedInitialList = 'chatListMain';
+      await start();
+      expect(client.nextChatPage('main'), isNull);
+      final retry = client.retryChats!;
+      client.nextChatPage('archive')!.run();
+      expect(engine.requests.last['chat_list'], {'@type': 'chatListArchive'});
+      engine.pages.single.completeError(const TdError(503, 'offline'));
+      await Future<void>.delayed(Duration.zero);
+      expect(client.nextChatPage('archive')!.retry, isTrue);
+      retry();
+      expect(engine.pages, hasLength(1));
+      client.retryChats!();
+      expect(engine.requests.last['chat_list'], {'@type': 'chatListMain'});
+      engine.pages.last.complete({'@type': 'wrong'});
+      await Future<void>.delayed(Duration.zero);
+      expect(client.nextChatPage('main'), isNull);
+      expect(client.nextChatPage('archive')!.retry, isTrue);
+      client.retryChats!();
+      engine.pages.last.complete({'@type': 'ok'});
+      await Future<void>.delayed(Duration.zero);
+      expect(client.retryChats, isNull);
+      expect(client.nextChatPage('main')!.retry, isFalse);
+      expect(client.nextChatPage('archive')!.retry, isTrue);
+      expect(engine.pages, hasLength(3));
+    },
+  );
+
+  test(
+    'M30 partial startup folder changes never trigger a retry or page',
+    () async {
+      engine.failedInitialList = 'chatListArchive';
+      await start();
+      client.nextChatPage('folder:7')!.run();
+      for (var i = 0; i < 10; i++) {
+        engine.emit({
+          '@type': 'updateChatFolders',
+          'chat_folders': [
+            {'@type': 'chatFolderInfo', 'id': 7, 'title': 'Revision $i'},
+          ],
+        });
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(client.retryChats, isNull);
+      expect(client.nextChatPage('main'), isNull);
+      expect(engine.pages, hasLength(1));
+      engine.pages.single.completeError(const TdError(404, 'replaced'));
+      await Future<void>.delayed(Duration.zero);
+      expect(client.retryChats, isNotNull);
+      expect(client.nextChatPage('folder:7')!.retry, isFalse);
+      expect(client.nextChatPage('archive'), isNull);
+      expect(engine.pages, hasLength(1));
+    },
+  );
+
+  test('M30 partial startup retry cannot end a newer login page', () async {
+    engine.failedInitialList = 'chatListArchive';
+    await start();
+    final oldRetry = client.retryChats!;
+    final previous = client.bridgeLogin;
+    oldRetry();
+    engine.initial = true;
+    engine.failedInitialList = null;
+    engine.emit({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {'@type': 'authorizationStateReady'},
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(client.bridgeLogin, isNot(same(previous)));
+    engine.initial = false;
+    client.nextChatPage('main')!.run();
+    expect(engine.pages, hasLength(2));
+    engine.pages.first.completeError(const TdError(503, 'old login'));
+    await Future<void>.delayed(Duration.zero);
+    expect(client.retryChats, isNull);
+    expect(client.nextChatPage('archive'), isNull);
+    engine.pages.last.complete({'@type': 'ok'});
+    await Future<void>.delayed(Duration.zero);
+    oldRetry();
+    expect(client.nextChatPage('archive')!.retry, isFalse);
+    expect(client.retryChats, isNull);
+    expect(engine.pages, hasLength(2));
+  });
+
+  test(
+    'M30 partial startup retry respects the remaining chat capacity',
+    () async {
+      engine.failedInitialList = 'chatListArchive';
+      await start();
+      for (var i = client.chats.length; i < maxTelegramChats - 1; i++) {
+        engine.receive(2000 + i, 'Room $i');
+      }
+      await Future<void>.delayed(Duration.zero);
+      client.retryChats!();
+      expect(engine.requests.last['limit'], 1);
+      engine.pages.single.completeError(const TdError(503, 'offline'));
+      await Future<void>.delayed(Duration.zero);
+      final retry = client.retryChats!;
+      engine.receive(999, 'Last');
+      await Future<void>.delayed(Duration.zero);
+      retry();
+      expect(client.chats, hasLength(maxTelegramChats));
+      expect(client.retryChats, isNull);
+      expect(client.nextChatPage('main'), isNull);
+      expect(engine.pages, hasLength(1));
+    },
+  );
 
   test('M30 a retired login cannot finish a page for the same actor', () async {
     await start();

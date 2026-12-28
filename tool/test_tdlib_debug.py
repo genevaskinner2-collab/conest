@@ -114,6 +114,56 @@ class DebugPackaging(unittest.TestCase):
                 self.assertEqual([arg for arg in args if 'disable-abi-filtering' in arg],
                                  [] if isolated == 'true' else ['--android-project-arg=disable-abi-filtering=true'])
 
+    def test_incompatible_profile_stops_before_builds(self):
+        check = step('Check Android profile compatibility')
+        self.assertIn(check, job('cadence'))
+        self.assertIn('if: ${{ inputs.android_profile && inputs.isolated_lab }}', check)
+        self.assertIn('exit 1', check)
+        for platform in ('android', 'android-bootstrap', 'linux', 'windows'):
+            self.assertIn('needs: cadence', job(platform))
+
+    def test_profile_targets_the_debug_sandbox_and_preserves_feature_flags(self):
+        output = self.root / 'build/app/outputs/flutter-apk/app-profile.apk'
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b'profile')
+        apk = self.root / 'dist/conest-debug-android-arm64-123.apk'
+        script = "flutter() { printf '%s\n' \"$@\"; }\n" + commands('Build isolated debug APK')
+        for isolated, staged in [('true', 'true'), ('false', 'false'), ('false', 'true')]:
+            env = dict(PATH=os.defpath, GITHUB_RUN_NUMBER='123', CONEST_ISOLATED_LAB=isolated,
+                       CONEST_ANDROID_TDLIB=staged, CONEST_ANDROID_LAB_PROFILE='true')
+            result = subprocess.run(['bash', '-ec', script], cwd=self.root, timeout=5,
+                                    env=env, capture_output=True, text=True)
+            if isolated != 'false' or staged != 'true':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(apk.exists())
+                continue
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = result.stdout.splitlines()
+            self.assertEqual(args[:5], ['build', 'apk', '--profile', '--target-platform', 'android-arm64'])
+            self.assertIn('--android-project-arg=disable-abi-filtering=true', args)
+            self.assertIn('--dart-define=CONEST_BUILD_CHANNEL=debug', args)
+            self.assertIn('--dart-define=CONEST_MATRIX=true', args)
+            self.assertNotIn('--release', args)
+            self.assertEqual(apk.read_bytes(), b'profile')
+        profile = GRADLE.split('getByName("profile") {', 1)[1].split('}', 1)[0]
+        for field in ('applicationIdSuffix = ".debug"', 'signingConfig = signingConfigs.getByName("debug")',
+                      'isDebuggable = true'):
+            self.assertIn(field, profile)
+        for kind in ('jniLibs', 'assets'):
+            self.assertIn(f'sourceSets.getByName("profile").{kind}.srcDir', GRADLE)
+
+    def test_final_manifest_and_flutter_mode_precede_upload(self):
+        target = job('android')
+        check = step('Verify standard Debug APK sandbox and Flutter layout')
+        self.assertIn('if: ${{ !inputs.isolated_lab }}', check)
+        self.assertIn("inputs.android_profile && 'profile' || 'debug'", check)
+        self.assertIn('set -euo pipefail', check)
+        self.assertIn('apkanalyzer" manifest print "$apk" |', check)
+        self.assertIn('verify_debug_manifest.py "$apk" --mode "$MODE"', check)
+        self.assertNotIn('secrets.', check)
+        self.assertLess(target.index('flutter build apk'), target.index(check))
+        self.assertLess(target.index(check), target.index('actions/upload-artifact'))
+
     def test_android_preupload_check_rejects_stray_plugin_abis(self):
         name = 'Verify standard Debug APK native ABIs'
         block = step(name)

@@ -9,7 +9,7 @@
 mod event_queue;
 mod sync_task;
 
-use self::event_queue::EventQueue;
+use self::event_queue::{EventQueue, SessionNotice, watch_session};
 use self::sync_task::SyncTask;
 use std::{
     path::Path,
@@ -60,7 +60,11 @@ use matrix_sdk::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use tokio::{runtime::Runtime, sync::broadcast::error::RecvError, task::JoinHandle};
+use tokio::{
+    runtime::Runtime,
+    sync::{broadcast, oneshot},
+    task::JoinHandle,
+};
 
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Runtime::new().expect("create Conest Matrix Tokio runtime"));
@@ -196,7 +200,7 @@ impl ClientScope {
     async fn emit(self, event: Value) {
         let reservation = {
             let Ok(_owner) = self.guard() else { return };
-            EVENTS.reserve_update()
+            EVENTS.reserve_notification(event["type"].as_str())
         };
         if let Some(ticket) = reservation.await {
             EVENTS.push(ticket, self.encode(event)).await;
@@ -222,6 +226,37 @@ fn detach_client() {
 /// Waits up to `timeout` for the next event.
 pub fn next_event(timeout: Duration) -> Option<String> {
     EVENTS.pop(timeout)
+}
+
+// json! serializes embedded expressions by reference, rebuilding an entire
+// Value tree. Move already parsed batches into their wire envelopes instead.
+fn success_frame(request_id: &str, value: Value) -> Value {
+    let mut frame = json!({"type": "result", "requestId": request_id, "ok": true});
+    frame["value"] = value;
+    frame
+}
+
+fn message_page(events: Vec<Value>, end: Option<&str>) -> Value {
+    let mut page = json!({"events": null, "end": end});
+    page["events"] = Value::Array(events);
+    page
+}
+
+fn timeline_frame(
+    room_id: &str,
+    events: Vec<Value>,
+    limited: bool,
+    prev_batch: Option<&str>,
+) -> Value {
+    let mut frame = json!({
+        "type": "timeline",
+        "roomId": room_id,
+        "events": null,
+        "limited": limited,
+        "prevBatch": prev_batch,
+    });
+    frame["events"] = Value::Array(events);
+    frame
 }
 
 /// Queues one command. Returns at once; the outcome arrives as a `result`
@@ -259,21 +294,26 @@ pub fn call(request: Value) -> Result<()> {
         (next, reply)
     };
     RUNTIME.spawn(async move {
-        let outcome = run(scope, &op, &request).await;
+        let mut installed = None;
+        let outcome = run(scope, &op, &request, &mut installed).await;
         drop(request);
         let wire = scope.encode(match outcome {
-            Ok(value) => json!({"type": "result", "requestId": request_id, "ok": true, "value": value}),
+            Ok(value) => success_frame(&request_id, value),
             Err(error) => {
+                installed = None;
                 json!({"type": "result", "requestId": request_id, "ok": false, "error": format!("{error:#}")})
             }
         });
         if matches!(op.as_str(), "logout" | "forget") {
             EVENTS.push(reply, wire).await;
         } else {
-            EVENTS.reply(reply, wire, || scope.encode(json!({
+            let published = EVENTS.reply(reply, wire, || scope.encode(json!({
                 "type": "result", "requestId": request_id, "ok": false,
                 "error": "Matrix session retired"
             }))).await;
+            if published && let Some(ready) = installed {
+                let _ = ready.send(());
+            }
         }
     });
     Ok(())
@@ -382,7 +422,13 @@ fn oauth_registration(redirect_uri: &Url) -> Result<ClientRegistrationData> {
     Ok(Raw::new(&metadata)?.into())
 }
 
-fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
+fn install(
+    scope: ClientScope,
+    client: Client,
+    store: String,
+    changes: broadcast::Receiver<SessionChange>,
+    installed: &mut Option<oneshot::Sender<()>>,
+) -> Result<()> {
     let _owner = scope.guard()?;
     stop_sync();
     *STORE_NAME
@@ -446,33 +492,32 @@ fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
     );
     // Refreshed tokens must reach the vault copy, or a restart would restore
     // a dead token; a refused refresh means the session is gone.
-    let mut changes = client.subscribe_to_session_changes();
+    let (release, queued) = oneshot::channel();
     let watcher = client.clone();
-    let task = RUNTIME.spawn(async move {
-        loop {
-            let change = match changes.recv().await {
-                Ok(change) => change,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
-            };
-            match change {
+    let task = RUNTIME.spawn(watch_session(
+        changes,
+        queued,
+        move |change| {
+            let notice = match change {
                 SessionChange::TokensRefreshed => {
-                    if let Ok(session) = session_json(&watcher) {
-                        scope
-                            .emit(json!({"type": "session", "session": session}))
-                            .await;
-                    }
+                    SessionNotice::Refresh(session_json(&watcher).ok()?)
                 }
-                SessionChange::UnknownToken(_) => {
-                    scope.emit(json!({"type": "session_revoked"})).await;
-                }
-            }
-        }
-    });
+                SessionChange::UnknownToken(_) => SessionNotice::Revoked,
+            };
+            scope.current().then_some(notice)
+        },
+        move |notice| {
+            scope.emit(match notice {
+                SessionNotice::Refresh(session) => json!({"type": "session", "session": session}),
+                SessionNotice::Revoked => json!({"type": "session_revoked"}),
+            })
+        },
+    ));
     replace_task(&SESSION_TASK, Some(task));
     *CLIENT
         .lock()
         .map_err(|_| anyhow!("Matrix client lock poisoned"))? = Some(client);
+    *installed = Some(release);
     Ok(())
 }
 
@@ -552,7 +597,12 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
     })
 }
 
-async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
+async fn run(
+    scope: ClientScope,
+    op: &str,
+    request: &Value,
+    installed: &mut Option<oneshot::Sender<()>>,
+) -> Result<Value> {
     scope.require()?;
     match op {
         "login_password" => {
@@ -566,8 +616,11 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
                 login = login.device_id(device_id);
             }
             scope.require()?;
+            // The SDK starts encryption initialization before authentication
+            // returns. Subscribe before that work can refresh or reject a token.
+            let changes = client.subscribe_to_session_changes();
             login.send().await?;
-            install(scope, client.clone(), store.clone())?;
+            install(scope, client.clone(), store.clone(), changes, installed)?;
             prune_stores(scope, request, &store);
             session_json(&client)
         }
@@ -598,8 +651,9 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
                 .pending_oauth()?
                 .context("no browser sign-in in progress")?;
             let callback = Url::parse(text(request, "callbackUrl")?)?;
+            let changes = client.subscribe_to_session_changes();
             client.oauth().finish_login(callback.into()).await?;
-            install(scope, client.clone(), store.clone())?;
+            install(scope, client.clone(), store.clone(), changes, installed)?;
             prune_stores(scope, request, &store);
             session_json(&client)
         }
@@ -635,10 +689,11 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
                 None => MatrixSession { meta, tokens }.into(),
             };
             scope.require()?;
+            let changes = client.subscribe_to_session_changes();
             client
                 .restore_session_with(auth, RoomLoadSettings::default())
                 .await?;
-            install(scope, client.clone(), store)?;
+            install(scope, client.clone(), store, changes, installed)?;
             session_json(&client)
         }
         "start_sync" => {
@@ -661,7 +716,9 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
             for room in client.invited_rooms() {
                 rooms.push(room_summary(&room, true).await);
             }
-            Ok(json!({"rooms": rooms}))
+            let mut result = json!({});
+            result["rooms"] = Value::Array(rooms);
+            Ok(result)
         }
         "messages" => {
             let room = room(&scope.client()?, request)?;
@@ -674,7 +731,7 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
                 .iter()
                 .filter_map(|event| serde_json::from_str(event.raw().json().get()).ok())
                 .collect();
-            Ok(json!({"events": events, "end": page.end}))
+            Ok(message_page(events, page.end.as_deref()))
         }
         "send_text" => {
             let room = room(&scope.client()?, request)?;
@@ -1148,13 +1205,12 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                         .collect();
                     if !events.is_empty() || update.timeline.limited {
                         scope
-                            .emit(json!({
-                                "type": "timeline",
-                                "roomId": room_id.to_string(),
-                                "events": events,
-                                "limited": update.timeline.limited,
-                                "prevBatch": update.timeline.prev_batch,
-                            }))
+                            .emit(timeline_frame(
+                                room_id.as_str(),
+                                events,
+                                update.timeline.limited,
+                                update.timeline.prev_batch.as_deref(),
+                            ))
                             .await;
                     }
                 }
@@ -1166,21 +1222,23 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                             .as_str()
                             .is_some_and(|kind| kind.starts_with("dev.conest."))
                         {
-                            scope
-                                .emit(json!({"type": "to_device", "event": value}))
-                                .await;
+                            let mut frame = json!({"type": "to_device"});
+                            frame["event"] = value;
+                            scope.emit(frame).await;
                         }
                     }
                 }
-                let changed: Vec<String> = response
+                let changed = response
                     .rooms
                     .joined
                     .keys()
                     .chain(response.rooms.invited.keys())
                     .chain(response.rooms.left.keys())
-                    .map(ToString::to_string)
+                    .map(|id| Value::String(id.to_string()))
                     .collect();
-                scope.emit(json!({"type": "sync", "rooms": changed})).await;
+                let mut frame = json!({"type": "sync"});
+                frame["rooms"] = Value::Array(changed);
+                scope.emit(frame).await;
             }
             Err(error) => {
                 scope
@@ -1195,9 +1253,68 @@ async fn sync_loop(scope: ClientScope, client: Client) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientScope, OWNER, call, next_event};
+    use super::{
+        ClientScope, OWNER, call, message_page, next_event, success_frame, timeline_frame,
+    };
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[test]
+    fn timeline_batches_keep_their_storage_and_existing_wire() {
+        let scope = ClientScope {
+            tag: Some(0x12),
+            serial: 3,
+        };
+        let room = "!room:example.org";
+        let events = vec![
+            json!({"event_id": "$2", "content": {"body": "Hello 🌍\n".repeat(8192)}}),
+            json!({"event_id": "$1", "content": {"nested": [true, null, 2]}}),
+        ];
+        let expected = scope.encode(json!({
+            "type": "timeline", "roomId": room, "events": events,
+            "limited": false, "prevBatch": "prev",
+        }));
+        let storage = events.as_ptr();
+        let body = events[0]["content"]["body"].as_str().unwrap().as_ptr();
+        let frame = timeline_frame(room, events, false, Some("prev"));
+        assert_eq!(frame["events"].as_array().unwrap().as_ptr(), storage);
+        assert_eq!(
+            frame["events"][0]["content"]["body"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            body
+        );
+        assert_eq!(scope.encode(frame), expected);
+        assert_eq!(
+            timeline_frame(room, vec![], true, None),
+            json!({
+                "type": "timeline", "roomId": room, "events": [],
+                "limited": true, "prevBatch": null,
+            })
+        );
+    }
+
+    #[test]
+    fn history_page_moves_through_the_command_reply_without_copying() {
+        let scope = ClientScope::default();
+        for end in [None, Some("more")] {
+            let events = vec![json!({"event_id": "$2"}), json!({"event_id": "$1"})];
+            let expected = scope.encode(json!({
+                "type": "result", "requestId": "id", "ok": true,
+                "value": {"events": events, "end": end},
+            }));
+            let storage = events.as_ptr();
+            let page = message_page(events, end);
+            assert_eq!(page["events"].as_array().unwrap().as_ptr(), storage);
+            let reply = success_frame("id", page);
+            assert_eq!(
+                reply["value"]["events"].as_array().unwrap().as_ptr(),
+                storage
+            );
+            assert_eq!(scope.encode(reply), expected);
+        }
+    }
 
     fn result_for(request_id: &str) -> Value {
         for _ in 0..50 {

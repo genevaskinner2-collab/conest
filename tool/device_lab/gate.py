@@ -6,14 +6,20 @@ that passed. A run is named by its label (transport and order, such as
   python3 gate.py qualify <baseline.json> <archive.json> [--budgets] <label>=<run folder> ...
   python3 gate.py record <out.json> <label>=<run folder> ...
   python3 gate.py check <baseline.json> [--budgets] <label>=<run folder> ...
+  python3 gate.py performance <expected-build> <run folder>
 
 Qualification requires a complete baseline before any lab operations. It
 archives and promotes only the exact reports checked, all from one build.
 
 `check` prints each regression and exits 1 when there is one; with no
 baseline yet (the file missing) it only checks that every device reported.
-With --budgets (the full gate, before a stable) the app's own stutter and
-latency must also stay within fixed budgets, whatever the baseline.
+With --budgets the app's own stutter and latency must stay within fixed
+budgets. Qualification with budgets also requires actual profile evidence.
+
+The read-only performance pilot checks the same frame and handling budgets
+on all three devices without a baseline. Its exit status covers only those
+budgets. Dart entry to first raster notification and process idle CPU are
+reported separately, without implying a cold-start or CPU budget verdict.
 """
 import json
 import os
@@ -35,6 +41,8 @@ TEXT_SLACK = 0.05
 TROUBLE_FLOOR = 50
 # Frames are judged only with enough of them drawn.
 MIN_FRAMES = 100
+# FrameStats retains the latest 4096 timings for percentiles.
+FRAME_WINDOW = 4096
 # The full gate's budgets for the app itself (not the network).
 DESKTOP_SLOW_SHARE = 0.01
 DESKTOP_FRAME_P95_MS = 16.0
@@ -59,6 +67,19 @@ def metrics(folder):
     return _metrics(_reports(folder))
 
 
+def _performance(report):
+    perf = report.get("performance") or {}
+    frames = perf.get("frames") or {}
+    handling = perf.get("handling") or {}
+    return {
+        "frames": frames.get("frames", 0),
+        "slow_share": frames.get("slowShare", 0.0),
+        "frame_p95_ms": max(frames.get("buildP95Ms", 0.0),
+                            frames.get("rasterP95Ms", 0.0)),
+        "handling_p95_ms": handling.get("p95Ms", 0.0),
+    }
+
+
 def _metrics(reports):
     out = {
         "devices": sorted(reports),
@@ -81,16 +102,7 @@ def _metrics(reports):
         "performance": {},
     }
     for name, report in reports.items():
-        perf = report.get("performance") or {}
-        frames = perf.get("frames") or {}
-        handling = perf.get("handling") or {}
-        out["performance"][name] = {
-            "frames": frames.get("frames", 0),
-            "slow_share": frames.get("slowShare", 0.0),
-            "frame_p95_ms": max(frames.get("buildP95Ms", 0.0),
-                                frames.get("rasterP95Ms", 0.0)),
-            "handling_p95_ms": handling.get("p95Ms", 0.0),
-        }
+        out["performance"][name] = _performance(report)
         for chat in report.get("chats", []):
             for m in chat.get("messages", []):
                 if m.get("file"):
@@ -113,6 +125,118 @@ def _metrics(reports):
                 (call.get("frames") or {}).get("trouble", {}).values())
     out["failed_steps"].sort()
     return out
+
+
+def _distribution(row, *fields):
+    values = [row.get(k) for k in fields]
+    return (all(type(v) in (float, int) and 0 <= v < 2**63 for v in values)
+            and values == sorted(values))
+
+
+def _profile_gaps(report):
+    """Validate the writer's raw samples before legacy numeric defaults."""
+    perf = report.get("performance")
+    if not isinstance(perf, dict):
+        return ["missing performance report"]
+    gaps = []
+    capture = perf.get("frameCapture")
+    if not isinstance(capture, dict) or capture.get("mode") != "profile":
+        gaps.append("profile mode required")
+    else:
+        batches = capture.get("timingBatches")
+        current = capture.get("current")
+        if (capture.get("bindingAvailable") is not True or
+                capture.get("registered") is not True or
+                capture.get("dispatcherListenerChanged") is not False or
+                type(batches) is not int or batches <= 0 or
+                not isinstance(current, dict) or
+                current.get("dispatcherListener") is not True or
+                current.get("hasRenderView") is not True or
+                current.get("firstFrameRasterized") is not True):
+            gaps.append("unverified engine timing listener or rasterization")
+    frames = perf.get("frames")
+    if not isinstance(frames, dict):
+        frames = {}
+    n, sampled, slow = (frames.get(k) for k in ("frames", "sampledFrames", "slow"))
+    if type(n) is not int or n < MIN_FRAMES:
+        gaps.append(f"fewer than {MIN_FRAMES} verified frame timings")
+    elif (type(sampled) is not int or sampled != min(n, FRAME_WINDOW) or
+          type(slow) is not int or not 0 <= slow <= n or
+          type(frames.get("slowShare")) not in (int, float) or
+          frames["slowShare"] != slow / n or
+          not all(_distribution(frames, stage + "P50Ms", stage + "P95Ms",
+                                stage + "RunMaxMs") for stage in ("build", "raster"))):
+        gaps.append("missing or inconsistent frame statistics")
+    handling = perf.get("handling")
+    if (not isinstance(handling, dict) or
+            type(handling.get("count")) is not int or handling["count"] <= 0 or
+            not _distribution(handling, "p50Ms", "p95Ms", "maxMs")):
+        gaps.append("missing or inconsistent handling samples")
+    return gaps
+
+
+def _supplementary(report):
+    """Whole-run energy and a rasterized flag cannot fill these samples."""
+    startup = cpu = "UNVERIFIED"
+    perf = report.get("performance")
+    capture = perf.get("frameCapture") if isinstance(perf, dict) else None
+    if not isinstance(capture, dict) or capture.get("mode") != "profile":
+        return "Startup latency: UNVERIFIED. Idle CPU: UNVERIFIED."
+    current = capture.get("current")
+    micros = perf.get("dartEntryToFirstRasterNotificationUs")
+    if (type(micros) is int and 0 < micros < 2**63 and
+            isinstance(current, dict) and current.get("firstFrameRasterized") is True):
+        startup = f"{micros / 1000:.3f} ms (Dart entry to first raster notification)"
+    idle, sample = report.get("idle"), perf.get("idleCpu")
+    if (isinstance(idle, dict) and isinstance(sample, dict) and
+            type(idle.get("seconds")) is int and idle["seconds"] > 0):
+        elapsed, used = sample.get("elapsedUs"), sample.get("processUs")
+        if (type(elapsed) is int and 0 < elapsed < 2**63 and
+                type(used) is int and 0 <= used < 2**63):
+            cpu = (f"{used} us over {elapsed} us "
+                   f"({100 * used / elapsed:.3f}% of one core)")
+    return f"Startup latency: {startup}. Idle CPU: {cpu}."
+
+
+def _pilot(build, folder):
+    """Check current app reports directly. Never read or promote a baseline."""
+    reports = _reports(folder)
+    identities = set()
+    performance = {}
+    gaps = []
+    scenario = None
+    for device in DEVICES:
+        report = reports.get(device)
+        if not isinstance(report, dict):
+            gaps.append(f"{device}: missing report")
+            continue
+        identity = report.get("deviceId")
+        purpose = report.get("kind"), report.get("onlyTransport")
+        if (not build.strip() or report.get("build") != build or
+                report.get("name") != f"lab-{device}" or
+                type(identity) is not str or not identity or identity in identities or
+                type(purpose[0]) is not str or not purpose[0] or
+                (scenario is not None and purpose != scenario) or
+                report.get("deadlineReached", False) is not False or
+                report.get("phase") is not None):
+            gaps.append(f"{device}: incomplete or mismatched run")
+            continue
+        scenario = purpose
+        identities.add(identity)
+        print(f"{device}: {_supplementary(report)}")
+        missing = _profile_gaps(report)
+        if missing:
+            gaps.extend(f"{device}: {issue}" for issue in missing)
+        else:
+            performance[device] = _performance(report)
+    missed = over_budget({"performance": performance})
+    for issue in gaps:
+        print(f"UNVERIFIED: {issue}")
+    for issue in missed:
+        print(f"OVER BUDGET: {issue}")
+    if not gaps and not missed:
+        print("Profile frame and handling budgets met.")
+    return int(bool(gaps or missed))
 
 
 def over_budget(current):
@@ -210,10 +334,10 @@ def _baseline(path, labels):
     return baseline
 
 
-def _validate_burst(label, order, reports, devices):
+def _validate_pairing(label, order, reports, devices):
     # lab.sh starts the group owner last. Its creation result ties every
     # participant to this run even if a stale folder has the same build.
-    owner = "android" if order == "reverse" else "windows"
+    owner = {"normal": "windows", "reverse": "android"}.get(order)
     created = [(name, step.get("result")) for name, report in reports.items()
                for step in report.get("steps", []) if step.get("step") == "group" and step.get("ok")]
     if len(created) != 1 or created[0][0] != owner or not created[0][1]:
@@ -225,7 +349,27 @@ def _validate_burst(label, order, reports, devices):
         groups = [chat.get("groupId") for chat in chats if chat.get("group")]
         if len(direct) != len(others) or set(direct) != others or groups != [created[0][1]]:
             raise SystemExit(f"{label}: missing peers or mismatched group on {name}.")
-        for chat in chats:
+    return owner, created[0][1]
+
+
+def _validate_call_roles(label, reports, owner, group):
+    # Ordinary runs record the initiating session in timings and the two
+    # answers in calls. A host that rejoined after leaving can have both.
+    starts = []
+    for name, report in reports.items():
+        if report.get("name") != f"lab-{name}" or report.get("phase") is not None:
+            raise SystemExit(f"{label}: mismatched call participant or phase.")
+        starts.extend((name, t.get("groupId")) for t in report.get("timings", [])
+                      if t.get("task") == "group-call")
+    if starts != [(owner, group)]:
+        raise SystemExit(f"{label}: group call does not match the group creator.")
+    if any("groupCall" in event for event in reports[owner].get("calls", [])):
+        raise SystemExit(f"{label}: repeated group call on the initiator.")
+
+
+def _validate_burst(label, reports):
+    for name, report in reports.items():
+        for chat in report.get("chats", []):
             numbers = [int(match[1]) for msg in chat.get("messages", [])
                        if msg.get("outbound") and
                        (match := re.match(r"lab burst ([0-9]+) from ", msg.get("body") or ""))]
@@ -235,7 +379,7 @@ def _validate_burst(label, order, reports, devices):
         # distinct from a missing attempt or evidence of received bytes.
         steps = [s.get("step") or "" for s in report.get("steps", [])]
         for mib in (1, 10, 50):
-            for prefix, total in (("burst file ", len(others)), ("burst group file ", 1)):
+            for prefix, total in (("burst file ", len(reports) - 1), ("burst group file ", 1)):
                 attempts = [s for s in steps if s.startswith(prefix) and s.endswith(f" {mib << 20}")]
                 if len(attempts) != total or len(set(attempts)) != total:
                     raise SystemExit(f"{label}: missing or repeated {mib} MiB file step on {name}.")
@@ -264,8 +408,12 @@ def _validate_reports(label, reports, build):
                         for msg in chat.get("messages", []) if msg.get("outbound")]
             if not any(msg.get("file") for msg in outgoing):
                 raise SystemExit(f"{label}: no outgoing file on {name}.")
-    if kind == "burst":
-        _validate_burst(label, order, reports, devices)
+    if kind in ("burst", "calls"):
+        owner, group = _validate_pairing(label, order, reports, devices)
+        if kind == "calls":
+            _validate_call_roles(label, reports, owner, group)
+        else:
+            _validate_burst(label, reports)
     return build
 
 
@@ -283,7 +431,7 @@ def _promote(path, archive, runs):
         pending.replace(path)
 
 
-def _runs(args, *, qualifying=False):
+def _runs(args, *, qualifying=False, strict_performance=False):
     runs = {}
     build = os.getenv("CONEST_GATE_BUILD") if qualifying else None
     for arg in args:
@@ -293,6 +441,11 @@ def _runs(args, *, qualifying=False):
         reports = _reports(folder)
         if qualifying:
             build = _validate_reports(label, reports, build)
+        if strict_performance:
+            for name, report in reports.items():
+                missing = _profile_gaps(report)
+                if missing:
+                    raise SystemExit(f"{label}: {name}: UNVERIFIED: " + ", ".join(missing))
         runs[label] = _metrics(reports)
         if qualifying:
             runs[label]["build"] = build
@@ -302,6 +455,8 @@ def _runs(args, *, qualifying=False):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[0] == "performance":
+        return _pilot(argv[1], argv[2])
     if len(argv) < 3 or argv[0] not in ("record", "check", "preflight", "qualify"):
         raise SystemExit(__doc__)
     path = pathlib.Path(argv[1])
@@ -316,7 +471,7 @@ def main(argv):
     args = [arg for arg in rest if arg != "--budgets"]
     if qualifying:
         baseline = _baseline(path, [arg.partition("=")[0] for arg in args])
-    runs = _runs(args, qualifying=qualifying)
+    runs = _runs(args, qualifying=qualifying, strict_performance=qualifying and budgets)
     if argv[0] == "record":
         if any(run.get("call_problems") for run in runs.values()):
             print("Incomplete call evidence. Baseline unchanged.")

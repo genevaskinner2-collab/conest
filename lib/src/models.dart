@@ -1442,7 +1442,9 @@ class IdentityRecord {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson() => _capture(false);
+
+  Map<String, dynamic> _capture(bool worker) {
     return {
       'accountId': accountId,
       'deviceId': deviceId,
@@ -1477,7 +1479,9 @@ class IdentityRecord {
         'advertisedFeatureCapabilities': advertisedFeatureCapabilities,
       'suppressReadReceipts': suppressReadReceipts,
       'connectivity': connectivity.toJson(),
-      'lanAddresses': lanAddresses,
+      'lanAddresses': worker
+          ? VaultSnapshot._workerStrings(lanAddresses)
+          : lanAddresses,
       'safetyNumber': safetyNumber,
       'createdAt': createdAt.toIso8601String(),
       if (signingPublicKeyBase64 != null)
@@ -6270,6 +6274,18 @@ class VaultSnapshot {
           ? _captureSnapshot(excludeSaved, true)
           : toJson(excludeSaved: excludeSaved);
 
+  // The decoder keeps lazy string casts for these two lists. A cast view
+  // may wrap caller code, so detach it once before a worker can retry JSON.
+  // Ordinary typed lists and views larger than the entire sparse node
+  // budget travel directly to the worker, which never retries such views.
+  static final _stringView = <dynamic>[].cast<String>().runtimeType;
+  static List<String> _workerStrings(List<String> values) {
+    if (values.runtimeType != _stringView) return values;
+    final count = values.length;
+    if (count > 32768) return values;
+    return List<String>.generate(count, (i) => values[i], growable: false);
+  }
+
   Map<String, dynamic> _captureSnapshot(Set<String>? excludeSaved, bool worker) {
     Map<String, dynamic> capture(ConversationRecord conversation) {
       final omitted = excludeSaved != null &&
@@ -6283,14 +6299,18 @@ class VaultSnapshot {
     }
 
     return {
-      'identity': identity?.toJson(),
+      'identity': worker && identity?.runtimeType == IdentityRecord
+          ? identity!._capture(true)
+          : identity?.toJson(),
       'contacts': contacts.map((contact) => contact.toJson()).toList(),
       'reachabilityRecords': reachabilityRecords
           .map((record) => record.toJson())
           .toList(),
       'conversations': conversations.map(capture).toList(),
       'groups': groups.map((group) => group.toJson()).toList(),
-      'seenEnvelopeIds': seenEnvelopeIds,
+      'seenEnvelopeIds': worker
+          ? _workerStrings(seenEnvelopeIds)
+          : seenEnvelopeIds,
       'relayHealthScores': relayHealthScores.map(
         (key, score) => MapEntry(key, score.toJson()),
       ),

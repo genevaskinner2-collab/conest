@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../matrix_service.dart';
 import '../messenger_controller.dart';
+import '../network_errors.dart';
 import 'matrix_verification_dialog.dart';
 import 'route_visibility.dart';
 
@@ -32,29 +33,35 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
   String? _error;
   MatrixClientService? _client;
   Object? _login;
-  bool Function()? _carrierCurrent;
+  bool Function()? _savedCurrent;
   Object _account = Object();
   DialogRoute<dynamic>? _dialog;
 
   void _bind() {
     _client = widget.controller.matrixClient;
     _login = _client?.sessionIncarnation;
-    _carrierCurrent = _client == null
+    // A failed restore has no active login. The stored account can still be
+    // replaced on the same client, including by another device of this user.
+    _savedCurrent = _login == null
         ? widget.controller.matrixAccountGuard()
         : null;
   }
 
   bool get _sameAccount =>
       identical(widget.controller.matrixClient, _client) &&
-      (_client == null
-          ? _carrierCurrent!()
-          : identical(_client!.sessionIncarnation, _login));
+      identical(_client?.sessionIncarnation, _login) &&
+      (_savedCurrent?.call() ?? true);
 
   bool _current(Object account) =>
       mounted && identical(account, _account) && _sameAccount;
 
-  bool _visible(Object account) =>
-      _current(account) && allContainingRoutesCurrent(context);
+  bool _visible(Object account) {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return _current(account) &&
+        (state == null || state == AppLifecycleState.resumed) &&
+        TickerMode.valuesOf(context).enabled &&
+        allContainingRoutesCurrent(context);
+  }
 
   void _retire() {
     _account = Object();
@@ -112,7 +119,12 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
 
   void _changed() {
     if (!mounted) return;
-    if (!_sameAccount) _rebind();
+    if (!_sameAccount ||
+        (_dialog != null &&
+            _login == null &&
+            _client?.canRetryRestore == false)) {
+      _rebind();
+    }
     setState(() {});
   }
 
@@ -140,6 +152,26 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
     }
   }
 
+  // Provider errors can contain private server responses. Keep their details
+  // out of the account screen, including after a delayed sync or sign-out.
+  String _failureLabel(Object error, {bool sync = false}) {
+    final l10n = l10nOf(context);
+    final text = error.toString();
+    if (text.contains('M_UNKNOWN_TOKEN')) {
+      return l10n.statusTheMatrixSignInExpired76ABA4;
+    }
+    if (text.contains('The browser sign-in was cancelled.')) {
+      return l10n.callCancelled;
+    }
+    if (isTransientNetworkError(error) ||
+        text.contains('SocketException') ||
+        text.contains('TimeoutException') ||
+        text.contains('timed out')) {
+      return l10n.uiServerNotReached62FED2;
+    }
+    return sync ? l10n.uiUnavailable2C9C1F : l10n.settingsActionFailed;
+  }
+
   Future<void> _run(Object account, Future<void> Function() action) async {
     if (!_visible(account) || _busy || _dialog != null) return;
     setState(() {
@@ -149,13 +181,20 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
     try {
       await action();
     } catch (error) {
-      if (_current(account)) setState(() => _error = '$error');
+      if (_current(account)) setState(() => _error = _failureLabel(error));
     } finally {
       if (_current(account)) setState(() => _busy = false);
     }
   }
 
-  Future<void> _signOutOfMatrix(Object account) async {
+  Future<void> _signOutOfMatrix(Object account, {bool saved = false}) async {
+    bool current() =>
+        _current(account) && (!saved || _client?.canRetryRestore == true);
+    if (!current()) return;
+    final userId =
+        _client?.userId ??
+        widget.controller.matrixStatus?.userId ??
+        l10nOf(context).uiMatrixAccountD69140;
     Object? failure;
     await _run(account, () async {
       try {
@@ -166,7 +205,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         failure = error;
       }
     });
-    if (failure == null || !_current(account)) return;
+    if (failure == null || !current()) return;
     final text = '$failure';
     // A server that answered but has no sign-out here (sessions handled by a
     // separate account service) is not a network problem.
@@ -174,6 +213,15 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         text.contains('M_UNRECOGNIZED') ||
         text.contains('404') ||
         text.contains('M_FORBIDDEN');
+    void answer(BuildContext context, bool force) {
+      if (current() &&
+          context.mounted &&
+          _dialog?.isCurrent == true &&
+          identical(ModalRoute.of(context), _dialog)) {
+        Navigator.pop(context, force);
+      }
+    }
+
     final force = await _prompt<bool>(
       account,
       builder: (context) => AlertDialog(
@@ -184,24 +232,22 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         ),
         content: Text(
           refused
-              ? l10nOf(context).uiThisServerDoesNotLet9EEC1F((text).toString())
-              : l10nOf(
-                  context,
-                ).uiConestCouldNotSignThis3C1074((text).toString()),
+              ? l10nOf(context).uiThisServerDoesNotLet9EEC1F(userId)
+              : l10nOf(context).uiConestCouldNotSignThis3C1074(userId),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => answer(context, false),
             child: Text(l10nOf(context).uiKeepSignedIn611A13),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => answer(context, true),
             child: Text(l10nOf(context).uiSignOutHereA6F129),
           ),
         ],
       ),
     );
-    if (force == true) {
+    if (force == true && current()) {
       await _run(account, () => widget.controller.signOutOfMatrix(force: true));
     }
   }
@@ -398,8 +444,11 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
 
     final status = widget.controller.matrixStatus;
     final client = _client;
-    // The full client is the account; the carrier status covers builds
-    // without it (and has no session in Matrix-only mode).
+    if (client == null && status == null) {
+      return Text(l10nOf(context).uiTheMatrixClientIsNot01A5B4);
+    }
+    // A stored account can outlive a failed restore. Only the live client
+    // can expose recovery and verification controls.
     final signedIn = client == null ? status?.signedIn == true : _login != null;
     final userId = client?.userId ?? status?.userId;
     final carrier = widget.controller.conestActive;
@@ -411,6 +460,9 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
               'rooms.';
     if (signedIn) {
       final error = client?.lastError ?? status?.lastError;
+      final detail = client == null || !carrier
+          ? privacy
+          : 'Your Matrix chats appear in the chat list. $privacy';
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -420,7 +472,9 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
               l10nOf(context).uiMatrixValueED6C29((userId).toString()),
             ),
             subtitle: Text(
-              "${(client == null || !carrier ? privacy : 'Your Matrix chats appear in the chat list. $privacy')}${(error == null ? '' : '\nLast error: $error')}",
+              error == null
+                  ? detail
+                  : '$detail\n${_failureLabel(error, sync: true)}',
             ),
             trailing: TextButton(
               onPressed: _busy ? null : () => _signOutOfMatrix(account),
@@ -482,6 +536,10 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         ],
       );
     }
+    final savedUser =
+        client?.canRetryRestore == true && status != null && status.signedIn
+        ? status.userId
+        : null;
     return Padding(
       padding: const EdgeInsets.only(top: 12),
       child: Column(
@@ -497,6 +555,43 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
           ),
           const SizedBox(height: 4),
           Text(privacy),
+          if (savedUser != null && client != null) ...[
+            ListTile(
+              key: const ValueKey('matrix-saved-account'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(l10nOf(context).uiMatrixValueED6C29(savedUser)),
+              subtitle: Text(l10nOf(context).uiUnavailable2C9C1F),
+            ),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('matrix-retry-restore'),
+                  icon: const Icon(Icons.refresh),
+                  label: Text(l10nOf(context).uiRetry9F5CD8),
+                  onPressed: _busy
+                      ? null
+                      : () {
+                          if (!client.canRetryRestore) return;
+                          unawaited(
+                            _run(account, () {
+                              _matrixPasswordController.clear();
+                              return widget.controller
+                                  .retryMatrixClientRestore();
+                            }),
+                          );
+                        },
+                ),
+                if (client.userId == null || client.userId == savedUser)
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => _signOutOfMatrix(account, saved: true),
+                    child: Text(l10nOf(context).uiSignOutDC1649),
+                  ),
+              ],
+            ),
+          ],
           Wrap(
             spacing: 12,
             runSpacing: 8,
@@ -582,7 +677,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
                   Text(l10nOf(context).uiFinishSigningInInYour9F41A4),
                   TextButton(
                     onPressed: () {
-                      if (_current(account) &&
+                      if (_visible(account) &&
                           identical(_browser, browser) &&
                           identical(_matrixBrowserUrl, url)) {
                         unawaited(
@@ -596,7 +691,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
                   ),
                   TextButton(
                     onPressed: () {
-                      if (_current(account) &&
+                      if (_visible(account) &&
                           identical(_browser, browser) &&
                           identical(_matrixBrowserUrl, url)) {
                         setState(() => _matrixBrowserUrl = null);
@@ -624,6 +719,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         openUrl: (url) async {
           if (!current()) return;
           setState(() => _matrixBrowserUrl = url);
+          if (!_visible(account)) return;
           try {
             await widget.controller.openExternalUrl(url);
           } catch (_) {

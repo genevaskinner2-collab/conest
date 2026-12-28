@@ -882,6 +882,7 @@ class MessengerController extends ChangeNotifier {
   final bool _loadNativeMatrixClient;
   MatrixClientService? _matrixClient;
   Object? _matrixAccountChange;
+  Object? _matrixInteractiveChange;
 
   /// The full Matrix client, when this build has the native client.
   MatrixClientService? get matrixClient => _matrixClient;
@@ -899,13 +900,16 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  /// Whether this build has the full Matrix client (and so app modes).
+  /// Whether this build offers Matrix rooms alongside the other clients.
   bool get matrixAvailable => _matrixClient != null;
 
-  /// What the app is used as. Builds without the Matrix client are Conest
-  /// only; an identity from before app modes reads as both. A stored
-  /// Matrix-only choice holds even if the Matrix client failed to load, so
-  /// Conest stays dormant instead of silently starting.
+  /// A pending mode confirmation belongs to one open profile, including
+  /// a client-only profile without a Conest identity.
+  Object? get appModeOwner =>
+      _disposed || _contactApprovalResets != 0 ? null : _contactApprovalGeneration;
+
+  /// Existing client-only choices keep Conest dormant even when a provider
+  /// fails to load. Older profiles use both chat lists when Matrix is available.
   AppMode get appMode {
     final stored = _snapshot.appMode;
     if (stored != null && stored.clientOnly) return stored;
@@ -27737,7 +27741,8 @@ class MessengerController extends ChangeNotifier {
     if (!state.accepted ||
         state.partialPath == null ||
         index < 0 ||
-        index >= state.descriptor.effectiveChunkCount) {
+        index >= state.descriptor.effectiveChunkCount ||
+        state.received.contains(index)) {
       return;
     }
     final offset = index * state.descriptor.chunkSize;
@@ -27813,71 +27818,70 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     if (via != null && providerCurrent?.call() != true) return;
-    if (!state.received.contains(index)) {
-      QuotaTicket? grant;
-      try {
-        if (own) {
-          if (authorized()) {
-            grant = _reserveQuota(sender, QuotaFlow.receivedFile, bytes.length);
-          }
-          if (grant == null ||
-              (!grant.durable && !await grant.ensure(_saveQuota)) ||
-              !_quotaCurrent(grant, true) ||
-              !authorized() || state.received.contains(index)) {
-            state.cancelBlockRequest(index, source, turn);
-            return;
-          }
+    // A competing response may have won during decryption. A replay must
+    // leave the retry deadline for every still-missing range untouched.
+    if (state.received.contains(index)) return;
+    QuotaTicket? grant;
+    try {
+      if (own) {
+        if (authorized()) {
+          grant = _reserveQuota(sender, QuotaFlow.receivedFile, bytes.length);
         }
-        await state.writeChunk(offset, bytes);
-        if (via != null && providerCurrent?.call() != true) return;
-        if (grant != null) {
-          final hook = ownBlockWrittenForTesting;
-          if (hook != null) await hook(attachmentId, index);
-          // A physical write alone never promotes a range. A cancelled
-          // range remains unmarked and must be fetched and verified again.
-          if (!_quotaCurrent(grant, true) || !authorized()) {
-            state.cancelBlockRequest(index, source, turn);
-            return;
-          }
+        if (grant == null ||
+            (!grant.durable && !await grant.ensure(_saveQuota)) ||
+            !_quotaCurrent(grant, true) ||
+            !authorized() || state.received.contains(index)) {
+          state.cancelBlockRequest(index, source, turn);
+          return;
         }
-        if (!identical(_inboundAttachments[attachmentId], state)) return;
-        // Two sources can finish a hedged block while its write is pending.
-        // Only the first completion advances progress or credits a route.
-        if (!state.recordReceived(index, bytes.length)) return;
-        grant?.commit();
-      } finally {
-        grant?.refund();
       }
-      state.sources.delivered(index, source);
-      if (via == null && !state.isComplete) _noteTransferIngress(state, route);
-      if (route != null) {
-        state.routeBytes[route] = (state.routeBytes[route] ?? 0) + bytes.length;
-      }
-      state.recordProgress();
-      // Persist only crash-safe checkpoints. The old path flushed, closed and
-      // rewrote the encrypted vault for every block, which made large files
-      // progressively slower. A crash can now replay at most 8 MiB / 2 s.
-      if (state.shouldCheckpoint || state.isComplete) {
-        try {
-          await _checkpointInboundTransfer(attachmentId, state);
-        } on FileSystemException {
-          if (_disposed ||
-              !identical(_inboundAttachments[attachmentId], state) ||
-              state.isComplete) {
-            return;
-          }
-          // Keep the verified ranges for a later save. Nothing beyond the
-          // previous successful checkpoint is assumed durable after restart.
-          _scheduleInboundCheckpoint(attachmentId, state, retry: true);
+      await state.writeChunk(offset, bytes);
+      if (via != null && providerCurrent?.call() != true) return;
+      if (grant != null) {
+        final hook = ownBlockWrittenForTesting;
+        if (hook != null) await hook(attachmentId, index);
+        // A physical write alone never promotes a range. A cancelled
+        // range remains unmarked and must be fetched and verified again.
+        if (!_quotaCurrent(grant, true) || !authorized()) {
+          state.cancelBlockRequest(index, source, turn);
+          return;
         }
-      } else {
-        _scheduleInboundCheckpoint(attachmentId, state);
       }
+      if (!identical(_inboundAttachments[attachmentId], state)) return;
+      // Two sources can finish a hedged block while its write is pending.
+      // Only the first completion advances progress or credits a route.
+      if (!state.recordReceived(index, bytes.length)) return;
+      grant?.commit();
+    } finally {
+      grant?.refund();
     }
-    // Whatever the path was, this index is no longer outstanding.
+    state.sources.delivered(index, source);
+    if (via == null && !state.isComplete) _noteTransferIngress(state, route);
+    if (route != null) {
+      state.routeBytes[route] = (state.routeBytes[route] ?? 0) + bytes.length;
+    }
+    state.recordProgress();
+    // Persist only crash-safe checkpoints. The old path flushed, closed and
+    // rewrote the encrypted vault for every block, which made large files
+    // progressively slower. A crash can now replay at most 8 MiB / 2 s.
+    if (state.shouldCheckpoint || state.isComplete) {
+      try {
+        await _checkpointInboundTransfer(attachmentId, state);
+      } on FileSystemException {
+        if (_disposed ||
+            !identical(_inboundAttachments[attachmentId], state) ||
+            state.isComplete) {
+          return;
+        }
+        // Keep the verified ranges for a later save. Nothing beyond the
+        // previous successful checkpoint is assumed durable after restart.
+        _scheduleInboundCheckpoint(attachmentId, state, retry: true);
+      }
+    } else {
+      _scheduleInboundCheckpoint(attachmentId, state);
+    }
+    // Only a newly verified block replenishes the retry budget.
     state.requestedInFlight.remove(index);
-    // Reset the retry budget on any successful chunk arrival; the transfer
-    // is making forward progress so we don't need to escalate.
     state.retryAttempts = 0;
     state.nextRetryAt = null;
     appendDebugLog(
@@ -42421,6 +42425,7 @@ class MessengerController extends ChangeNotifier {
 
   void _createMatrixTransport() {
     if (!_matrixCarrierEnabled || _matrixTransport != null) return;
+    _matrixInteractiveChange = null;
     MatrixTransportAdapter? binding;
     bool current() => _matrixBindingCurrent(binding);
     final api = _matrixNativeApi ??= _loadNativeMatrixClient
@@ -42525,8 +42530,22 @@ class MessengerController extends ChangeNotifier {
     try {
       await client.restore(stored);
     } catch (error) {
-      appendDebugLog('Matrix client could not resume: $error');
+      appendDebugLog('Matrix client could not resume: ${error.runtimeType}');
     }
+  }
+
+  /// Retry a saved client login even when the Conest carrier is dormant.
+  /// A discovery or sign-out may own the account before the SDK is busy.
+  Future<void> retryMatrixClientRestore() async {
+    final client = _matrixClient;
+    if (!_matrixBindingCurrent(_matrixTransport) ||
+        _matrixInteractiveChange != null ||
+        client == null ||
+        !client.canRetryRestore ||
+        _snapshot.matrixSession == null) {
+      return;
+    }
+    await _restoreMatrixClient();
   }
 
   /// Signs this device in to a Matrix account: the full client when this
@@ -42541,7 +42560,7 @@ class MessengerController extends ChangeNotifier {
     if (matrix == null) {
       throw StateError('Matrix is not available in this build.');
     }
-    final turn = _matrixAccountChange = Object();
+    final turn = _matrixAccountChange = _matrixInteractiveChange = Object();
     _matrixClient?.supersedePendingSignIn();
     bool current() =>
         identical(turn, _matrixAccountChange) && _matrixBindingCurrent(matrix);
@@ -42579,6 +42598,9 @@ class MessengerController extends ChangeNotifier {
         );
       }
     } finally {
+      if (identical(turn, _matrixInteractiveChange)) {
+        _matrixInteractiveChange = null;
+      }
       http?.close();
     }
     if (!current()) return;
@@ -42598,7 +42620,7 @@ class MessengerController extends ChangeNotifier {
     if (matrix == null || client == null) {
       throw StateError('Browser sign-in needs the full Matrix client.');
     }
-    final turn = _matrixAccountChange = Object();
+    final turn = _matrixAccountChange = _matrixInteractiveChange = Object();
     client.supersedePendingSignIn();
     bool current() =>
         identical(turn, _matrixAccountChange) && _matrixBindingCurrent(matrix);
@@ -42618,6 +42640,9 @@ class MessengerController extends ChangeNotifier {
         deviceId: me == null ? null : _matrixDeviceIdFor(me),
       );
     } finally {
+      if (identical(turn, _matrixInteractiveChange)) {
+        _matrixInteractiveChange = null;
+      }
       http?.close();
     }
     if (!current()) return;
@@ -42675,23 +42700,30 @@ class MessengerController extends ChangeNotifier {
     final turn = _matrixAccountChange = Object();
     bool current() =>
         identical(turn, _matrixAccountChange) && _matrixBindingCurrent(matrix);
-    if (client != null) {
-      await client.signOut(force: force);
+    _matrixInteractiveChange = turn;
+    try {
+      if (client != null) {
+        await client.signOut(force: force);
+        if (!current()) return;
+        matrix?.detach();
+      } else if (matrix != null) {
+        try {
+          await matrix.signOut();
+        } catch (error) {
+          appendDebugLog('Matrix sign-out was not confirmed: $error');
+        }
+      }
       if (!current()) return;
-      matrix?.detach();
-    } else if (matrix != null) {
-      try {
-        await matrix.signOut();
-      } catch (error) {
-        appendDebugLog('Matrix sign-out was not confirmed: $error');
+      _snapshot = _snapshot.copyWith(clearMatrixSession: true);
+      await _detachMatrixTransport();
+      if (!current() || _snapshot.matrixSession != null) return;
+      await _persist('Signed out of Matrix.');
+      if (current()) _advertiseProfileToContacts();
+    } finally {
+      if (identical(turn, _matrixInteractiveChange)) {
+        _matrixInteractiveChange = null;
       }
     }
-    if (!current()) return;
-    _snapshot = _snapshot.copyWith(clearMatrixSession: true);
-    await _detachMatrixTransport();
-    if (!current() || _snapshot.matrixSession != null) return;
-    await _persist('Signed out of Matrix.');
-    if (current()) _advertiseProfileToContacts();
   }
 
   MatrixAddress? get _ownMatrixAddress {

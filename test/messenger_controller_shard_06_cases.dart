@@ -1,5 +1,30 @@
 part of 'messenger_controller_test.dart';
 
+class _RetryMatrixNative extends FakeMatrixNative {
+  _RetryMatrixNative(this.failure) : super(FakeMatrixHub());
+
+  final String failure;
+  final pause = Completer<void>();
+  Completer<void>? closing;
+  int attempts = 0;
+  bool failed = false;
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String op, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(minutes: 2),
+  ]) async {
+    if (op == 'restore' && ++attempts == 2) await pause.future;
+    if (op == failure && !failed) {
+      failed = true;
+      throw StateError('synthetic private restore error');
+    }
+    if (op == 'forget') await closing?.future;
+    return super.request(op, parameters, timeout);
+  }
+}
+
 class _ContactDecisionStore extends _MemoryVaultStore {
   late VaultSnapshot atCommit;
 
@@ -5220,6 +5245,86 @@ void registerMessengerControllerShard06() {
       addTearDown(controller.dispose);
       expect(controller.matrixAvailable, isFalse);
       expect(controller.appMode, AppMode.conest);
+    });
+
+    for (final failure in ['restore', 'start_sync']) {
+      test('Matrix-only retries a saved session once after $failure fails', () async {
+        final native = _RetryMatrixNative(failure);
+        final relay = _FakeRelayClient();
+        final vault = _MemoryVaultStore();
+        vault._snapshot = vault._snapshot.copyWith(
+          appMode: AppMode.matrixOnly,
+          matrixSession: {
+            'homeserver': 'https://fake.test/',
+            'userId': '@person:fake.test',
+            'deviceId': 'one',
+            'accessToken': 'fixture',
+          },
+        );
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: 'Matrix',
+          vaultStore: vault,
+          createIdentity: false,
+          matrixCarrierEnabled: true,
+          matrixNativeApi: native,
+        );
+        addTearDown(controller.dispose);
+        final client = controller.matrixClient!;
+        await _waitForIroh(() => client.canRetryRestore);
+        expect(controller.matrixStatus?.signedIn, isTrue);
+        expect(client.signedIn, isFalse);
+        final retry = controller.retryMatrixClientRestore();
+        await _waitForIroh(() => native.attempts == 2);
+        await controller.retryMatrixClientRestore();
+        expect(native.attempts, 2);
+        native.pause.complete();
+        await retry;
+        expect(client.signedIn, isTrue);
+        expect(client.userId, '@person:fake.test');
+        expect(controller.hasIdentity, isFalse);
+        expect(controller.conestActive, isFalse);
+        expect(controller.matrixStatus?.syncing, isFalse);
+        expect(relay.fetchAttempts, isEmpty);
+        await controller.retryMatrixClientRestore();
+        expect(native.attempts, 2);
+        await controller.signOutOfMatrix(force: true);
+        await controller.retryMatrixClientRestore();
+        expect(native.attempts, 2);
+        expect(controller.matrixStatus?.signedIn, isFalse);
+      });
+    }
+
+    test('Matrix-only retry cannot interrupt removal after restore fails', () async {
+      final native = _RetryMatrixNative('restore');
+      final vault = _MemoryVaultStore();
+      vault._snapshot = vault._snapshot.copyWith(
+        appMode: AppMode.matrixOnly,
+        matrixSession: {
+          'homeserver': 'https://fake.test/',
+          'userId': '@person:fake.test',
+          'deviceId': 'one',
+          'accessToken': 'fixture',
+        },
+      );
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Matrix',
+        vaultStore: vault,
+        createIdentity: false,
+        matrixCarrierEnabled: true,
+        matrixNativeApi: native,
+      );
+      addTearDown(controller.dispose);
+      await _waitForIroh(() => controller.matrixClient!.canRetryRestore);
+      native.closing = Completer<void>();
+      final removal = controller.signOutOfMatrix(force: true);
+      await controller.retryMatrixClientRestore();
+      expect(native.attempts, 1);
+      native.closing!.complete();
+      await removal;
+      expect(controller.matrixStatus?.signedIn, isFalse);
+      expect(controller.matrixClient!.signedIn, isFalse);
     });
 
     test(

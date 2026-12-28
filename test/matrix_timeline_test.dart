@@ -63,6 +63,148 @@ Map<String, dynamic> redaction(String id, String target) => {
 };
 
 void main() {
+  group('Matrix timeline rows', () {
+    Map<String, dynamic> joined(String id) => {
+      'event_id': id,
+      'type': 'm.room.member',
+      'sender': '@a:x',
+      'state_key': '@a:x',
+      'origin_server_ts': 1,
+      'content': {'membership': 'join', 'displayname': id},
+    };
+
+    List<String> ids(MatrixTimelineRows rows) => [
+      for (var index = 0; index < rows.length; index++) rows[index].eventId,
+    ];
+
+    test(
+      'direct indexing survives both ends growing and live message edits',
+      () {
+        final timeline = MatrixTimeline()..appendAll([message('m', 'hello')]);
+        final rows = timeline.displayRows(showMembership: false);
+        expect(ids(rows), ['m']);
+        final frozen = timeline.items;
+        timeline
+          ..prependPage([
+            message('older', 'earlier'),
+            message('first', 'first'),
+          ])
+          ..appendAll([
+            edit('edit', 'm', 'changed'),
+            message('later', 'later'),
+          ]);
+        // A lazy builder reading its prior index before the next build still
+        // addresses the same item, even after history was inserted before it.
+        expect(ids(rows), ['m']);
+        expect(rows[0], same(frozen.single));
+        expect(rows[0].body, 'changed');
+        expect(
+          timeline.displayRows(showMembership: false, reuse: rows),
+          same(rows),
+        );
+        expect(ids(rows), ['first', 'older', 'm', 'later']);
+        expect(() => rows[-1], throwsRangeError);
+        expect(() => rows[rows.length], throwsRangeError);
+        expect(frozen, hasLength(1));
+      },
+    );
+
+    test(
+      'merge runs across page boundaries and skip duplicates on both sides',
+      () {
+        final timeline = MatrixTimeline()..appendAll([joined('middle')]);
+        final shown = timeline.displayRows(showMembership: true);
+        final hidden = timeline.displayRows(showMembership: false);
+        expect(ids(hidden), isEmpty);
+        timeline
+          ..prependPage([joined('middle'), joined('before')])
+          ..appendAll([joined('after'), message('tail', 'tail')]);
+        expect(
+          timeline.displayRows(showMembership: true, reuse: shown),
+          same(shown),
+        );
+        expect(ids(shown), ['after', 'tail']);
+        final group = shown.membershipAt(0);
+        expect(group.items.map((m) => m.eventId), [
+          'before',
+          'middle',
+          'after',
+        ]);
+        timeline
+          ..prependPage(
+            [joined('first'), message('head', 'head')].where((_) => true),
+          )
+          ..appendAll([joined('last')]);
+        expect(
+          timeline.displayRows(showMembership: true, reuse: shown),
+          same(shown),
+        );
+        expect(
+          timeline.displayRows(showMembership: false, reuse: hidden),
+          same(hidden),
+        );
+        expect(ids(shown), ['head', 'after', 'tail', 'last']);
+        expect(ids(hidden), ['head', 'tail']);
+        expect(shown.membershipAt(1).anchor, same(group.anchor));
+        expect(shown.membershipAt(1).items.map((m) => m.eventId), [
+          'first',
+          'before',
+          'middle',
+          'after',
+        ]);
+        expect(group.items.map((m) => m.eventId), [
+          'before',
+          'middle',
+          'after',
+        ]);
+        expect(shown.membershipAt(3).items.single.eventId, 'last');
+        expect(
+          ids(timeline.displayRows(showMembership: false, reuse: shown)),
+          ids(hidden),
+        );
+      },
+    );
+
+    test(
+      'a redacted or edited join becomes a bubble, including parked changes',
+      () {
+        final timeline = MatrixTimeline()
+          ..appendAll([joined('a'), joined('b'), joined('c')]);
+        final shown = timeline.displayRows(showMembership: true);
+        final hidden = timeline.displayRows(showMembership: false);
+        expect(ids(shown), ['c']);
+        expect(ids(hidden), isEmpty);
+        timeline.appendAll([redaction('delete', 'b')]);
+        final split = timeline.displayRows(showMembership: true, reuse: shown);
+        expect(ids(split), ['a', 'b', 'c']);
+        expect(
+          ids(timeline.displayRows(showMembership: false, reuse: hidden)),
+          ['b'],
+        );
+        timeline.prependPage([
+          edit('change', 'a', 'updated'),
+          redaction('parked', 'old'),
+          joined('old'),
+        ]);
+        final refreshed = timeline.displayRows(
+          showMembership: false,
+          reuse: hidden,
+        );
+        expect(ids(refreshed), ['old', 'a', 'b']);
+        expect(refreshed[0].kind, MatrixItemKind.redacted);
+        expect(refreshed[1].body, 'updated');
+        final replacement = MatrixTimeline()
+          ..appendAll([message('a', 'other')]);
+        final next = replacement.displayRows(
+          showMembership: false,
+          reuse: refreshed,
+        );
+        expect(ids(next), ['a']);
+        expect(next[0].body, 'other');
+      },
+    );
+  });
+
   group('attachment metadata', () {
     final attachment = message(
       'original',
@@ -214,6 +356,93 @@ void main() {
         message('\$1', 'original'),
       ]);
     expect(timeline.items.single.body, 'second edit');
+  });
+
+  test('batched history preserves live items and relationship order', () {
+    final sync = [
+      for (var i = 0; i < 2048; i++) message('live$i', 'current'),
+      edit('pending', 'old', 'from sync', ts: 12),
+    ];
+    final batch = MatrixTimeline()..appendAll(sync);
+    final streamed = MatrixTimeline()..appendAll(sync);
+    final prior = batch.items;
+    final page = [
+      message('live0', 'overlap'),
+      edit('update', 'live0', 'updated in place'),
+      for (var i = 84; i >= 0; i--) message('page$i', 'older'),
+      reaction('keep', 'page2', 'yes'),
+      redaction('drop', 'gone'),
+      reaction('gone', 'old', 'no'),
+      edit('older', 'old', 'stale edit', ts: 8),
+      message('old', 'original'),
+      message('old', 'duplicate'),
+      edit('tie1', 'first', 'earlier in delivery'),
+      edit('tie2', 'first', 'later in delivery'),
+      message('first', 'initial'),
+      redaction('delete', 'page3'),
+      reaction('pending-reaction', 'previous', 'earlier'),
+    ];
+    batch.prependPage(page);
+    streamed.prependPage(page.where((_) => true));
+    for (final timeline in [batch, streamed]) {
+      timeline
+        ..prependPage([message('previous', 'another page')])
+        ..appendAll([message('next', 'next sync')]);
+    }
+
+    expect(batch.items.map((row) => row.eventId), [
+      'previous',
+      'first',
+      'old',
+      for (var i = 0; i < 85; i++) 'page$i',
+      for (var i = 0; i < 2048; i++) 'live$i',
+      'next',
+    ]);
+    expect(prior, hasLength(2048));
+    expect(batch['live0'], same(prior.first));
+    expect(prior.first.body, 'updated in place');
+    expect(batch['first']!.body, 'later in delivery');
+    expect(batch['old']!.body, 'from sync');
+    expect(batch['old']!.reactions, isEmpty);
+    expect(batch['page3']!.kind, MatrixItemKind.redacted);
+    expect(batch.reactionEventId('page2', 'yes', '@b:x'), 'keep');
+    expect(
+      batch.reactionEventId('previous', 'earlier', '@b:x'),
+      'pending-reaction',
+    );
+    expect(batch.reactionEventId('old', 'no', '@b:x'), isNull);
+    expect(
+      batch.visibleBodies(showMembership: true),
+      orderedEquals(streamed.visibleBodies(showMembership: true)),
+    );
+    for (final id in ['live0', 'first', 'old', 'page2', 'page3', 'previous']) {
+      expect(batch[id]!.contentRevision, streamed[id]!.contentRevision);
+      expect(batch[id]!.reactions, streamed[id]!.reactions);
+    }
+  });
+
+  test('partial and lazy pages keep the ID index and visible list in sync', () {
+    final timeline = MatrixTimeline()..appendAll([message('now', 'new')]);
+    final broken = <Object>[
+      message('older', 'old'),
+      message('oldest', 'first'),
+      42,
+    ].cast<Map<String, dynamic>>();
+    expect(() => timeline.prependPage(broken), throwsA(isA<TypeError>()));
+    expect(timeline.items.first, same(timeline['oldest']));
+    Iterable<Map<String, dynamic>> history() sync* {
+      yield message('before', 'before');
+      expect(timeline.items.first, same(timeline['before']));
+      yield message('older', 'duplicate');
+    }
+
+    timeline.prependPage(history());
+    expect(timeline.items.map((row) => row.eventId), [
+      'before',
+      'oldest',
+      'older',
+      'now',
+    ]);
   });
 
   const limit = 8640000000000000;

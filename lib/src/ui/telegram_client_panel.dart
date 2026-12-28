@@ -8,6 +8,16 @@ import '../network_errors.dart';
 import '../telegram/telegram_client.dart';
 import '../telegram/telegram_mods.dart';
 import '../telegram/telegram_service.dart';
+import 'route_visibility.dart';
+
+typedef _LoginScope = ({
+  TelegramService service,
+  Object? profile,
+  TelegramClient? client,
+  TgAuth? auth,
+  TelegramBridgeLogin? login,
+  bool enabled,
+});
 
 /// The Telegram client in Settings → Connectivity: turn it on, sign in with
 /// a phone number (or a QR code), see who is signed in, open the mod
@@ -26,30 +36,94 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   final _phone = TextEditingController();
   final _code = TextEditingController();
   final _password = TextEditingController();
-  late TelegramClient? _client;
+  late _LoginScope _scope;
+  Object _view = Object();
+  Object? _accountOperation;
+  Object? _loginOperation;
+  DialogRoute<bool>? _removing;
   bool _enterPhone = false;
-  bool _busy = false;
   String? _error;
+
+  bool get _accountBusy => _accountOperation != null;
+  bool get _busy => _accountBusy || _loginOperation != null;
+
+  // A restored profile can be visible before the previous engine closes.
+  // Its late getMe result or list retry must not belong to this panel.
+  TelegramClient? _panelClient(TelegramService service) {
+    final client = service.client;
+    if (client != null &&
+        client.auth == TgAuth.ready &&
+        !service.ownsClient(client)) {
+      return null;
+    }
+    return client;
+  }
+
+  _LoginScope _readScope() {
+    final service = widget.controller.telegram;
+    final client = _panelClient(service);
+    final owner = service.bridgeOwner;
+    return (
+      service: service,
+      profile: owner == null ? service : owner(),
+      client: client,
+      auth: client?.auth,
+      login: client?.bridgeLogin,
+      enabled: service.enabled,
+    );
+  }
+
+  bool _current(Object view) =>
+      mounted &&
+      identical(_view, view) &&
+      _scope.profile != null &&
+      _scope == _readScope();
+
+  bool _visible(Object view) =>
+      _current(view) && allContainingRoutesCurrent(context);
 
   @override
   void initState() {
     super.initState();
-    _client = widget.controller.telegram.client;
+    _scope = _readScope();
     widget.controller.addListener(_changed);
   }
 
   @override
   void didUpdateWidget(covariant TelegramClientPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (identical(oldWidget.controller, widget.controller)) return;
-    oldWidget.controller.removeListener(_changed);
-    widget.controller.addListener(_changed);
-    _busy = false;
-    _resetLogin();
+    final replaced = !identical(oldWidget.controller, widget.controller);
+    if (replaced) {
+      oldWidget.controller.removeListener(_changed);
+      widget.controller.addListener(_changed);
+    }
+    _refreshLogin(replaced: replaced);
   }
 
-  void _resetLogin() {
-    _client = widget.controller.telegram.client;
+  void _closeRemoval() {
+    final dialog = _removing;
+    if (dialog == null) return;
+    _removing = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
+    });
+  }
+
+  void _refreshLogin({bool replaced = false}) {
+    final next = _readScope();
+    if (!replaced && next == _scope) return;
+    if (replaced ||
+        !identical(next.service, _scope.service) ||
+        !identical(next.profile, _scope.profile) ||
+        _removing != null) {
+      _accountOperation = null;
+      _closeRemoval();
+    }
+    // TDLib can announce the next challenge before the previous request
+    // completes. Only that challenge owns its fields and submit button.
+    _scope = next;
+    _view = Object();
+    _loginOperation = null;
     _enterPhone = false;
     _error = null;
     _phone.clear();
@@ -60,6 +134,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   @override
   void dispose() {
     widget.controller.removeListener(_changed);
+    _closeRemoval();
     _phone.dispose();
     _code.dispose();
     _password.dispose();
@@ -68,44 +143,58 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
 
   void _changed() {
     if (!mounted) return;
-    final client = widget.controller.telegram.client;
-    if (!identical(_client, client) ||
-        client?.auth == TgAuth.loggedOut ||
-        client?.auth == TgAuth.closed) {
-      _resetLogin();
-    }
-    if (client?.auth != TgAuth.waitQr && client?.auth != TgAuth.noAccount) {
-      _enterPhone = false;
-    }
+    _refreshLogin();
     setState(() {});
   }
 
   Future<void> _run(
+    Object view,
     Future<void> Function() action, {
     bool disabling = false,
+    bool signIn = false,
   }) async {
-    final owner = widget.controller;
-    final service = owner.telegram;
-    final profile = service.bridgeOwner?.call();
-    final client = _client;
-    bool current() => mounted && identical(owner, widget.controller);
+    if (!_visible(view) || _accountBusy || (signIn && _busy)) return;
+    final scope = _scope;
+    final service = scope.service;
+    final operation = Object();
+    bool current() =>
+        mounted &&
+        identical(operation, signIn ? _loginOperation : _accountOperation) &&
+        identical(service, widget.controller.telegram) &&
+        identical(scope.profile, _readScope().profile);
     setState(() {
-      _busy = true;
+      if (signIn) {
+        _loginOperation = operation;
+      } else {
+        _accountOperation = operation;
+      }
       _error = null;
     });
     try {
       await action();
     } catch (error) {
+      // retireSession can revoke the login before a failed logout returns,
+      // without emitting an authorization update. Keep retries usable.
+      if (current()) _refreshLogin();
       // A failed close detaches the client but retains the local key.
       // Keep that failure visible for retry on the same vault only.
       if (current() &&
-          identical(profile, service.bridgeOwner?.call()) &&
-          (identical(client, _client) ||
+          (!signIn || (!_accountBusy && scope.client?.authError == null)) &&
+          (identical(scope.client, service.client) ||
               (disabling && service.enabled && service.client == null))) {
         setState(() => _error = describeActionError(error));
       }
     } finally {
-      if (current()) setState(() => _busy = false);
+      if (current()) {
+        setState(() {
+          _refreshLogin();
+          if (signIn) {
+            _loginOperation = null;
+          } else {
+            _accountOperation = null;
+          }
+        });
+      }
     }
   }
 
@@ -127,40 +216,53 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
     ),
   );
 
-  Future<void> _remove(TelegramLocalAccount account) async {
+  Future<void> _remove(Object view, TelegramLocalAccount account) async {
     final service = widget.controller.telegram;
     final l10n = l10nOf(context);
-    final yes = await showDialog<bool>(
+    void answer(BuildContext dialog, bool yes) {
+      if (_current(view) &&
+          dialog.mounted &&
+          _removing?.isCurrent == true &&
+          identical(ModalRoute.of(dialog), _removing)) {
+        Navigator.pop(dialog, yes);
+      }
+    }
+
+    final route = DialogRoute<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('Telegram · ${l10n.settingsAccount} ${account.number}'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => answer(context, false),
             child: Text(l10n.actionCancel),
           ),
           FilledButton(
             key: const ValueKey('telegram-account-remove-confirm'),
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => answer(context, true),
             child: Text(l10n.telegramLogOut),
           ),
         ],
       ),
     );
-    if (yes == true &&
-        mounted &&
-        identical(service, widget.controller.telegram)) {
-      await service.removeAccount(account);
+    _removing = route;
+    try {
+      final yes = await Navigator.of(context, rootNavigator: true).push(route);
+      if (yes != true || !_visible(view)) return;
+    } finally {
+      if (identical(_removing, route)) _removing = null;
     }
+    await service.removeAccount(account);
   }
 
   @override
   Widget build(BuildContext context) {
+    final view = _view;
     final service = widget.controller.telegram;
     if (!service.supported) return const SizedBox.shrink();
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
-    final client = service.client;
+    final client = _panelClient(service);
     final on = service.enabled;
     final accounts = service.accounts;
     final multiple = accounts.length > 1;
@@ -174,9 +276,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
           title: Text(l10n.telegramClientTitle),
           subtitle: Text(l10n.telegramClientSubtitle),
           value: on,
-          onChanged: _busy || (multiple && on)
+          onChanged: _accountBusy || (multiple && on)
               ? null
               : (value) => _run(
+                  view,
                   value
                       ? service.enable
                       : accounts.length == 1
@@ -196,9 +299,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
                   key: ValueKey('telegram-account-${account.number}'),
                   label: Text('${l10n.settingsAccount} ${account.number}'),
                   selected: account.selected,
-                  onSelected: _busy || account.selected
+                  onSelected: _accountBusy || account.selected
                       ? null
                       : (_) => _run(
+                          view,
                           () => service.selectAccount(account),
                           disabling: true,
                         ),
@@ -208,18 +312,21 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
                   key: const ValueKey('telegram-account-add'),
                   avatar: const Icon(Icons.person_add_alt_1, size: 18),
                   label: Text(l10n.uiAdd61CC55),
-                  onPressed: _busy
+                  onPressed: _accountBusy
                       ? null
-                      : () => _run(service.addAccount, disabling: true),
+                      : () => _run(view, service.addAccount, disabling: true),
                 ),
               if (multiple)
                 TextButton(
                   key: const ValueKey('telegram-account-remove'),
-                  onPressed: _busy
+                  onPressed: _accountBusy
                       ? null
                       : () => _run(
-                          () =>
-                              _remove(accounts.singleWhere((a) => a.selected)),
+                          view,
+                          () => _remove(
+                            view,
+                            accounts.singleWhere((a) => a.selected),
+                          ),
                           disabling: true,
                         ),
                   child: Text(l10n.telegramLogOut),
@@ -231,7 +338,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
         else if (on && client == null && !_busy)
           TextButton(
             key: const ValueKey('telegram-account-resume'),
-            onPressed: () => _run(service.start),
+            onPressed: () => _run(view, service.start),
             child: Text(l10n.uiRetry9F5CD8),
           ),
         if (on && client != null) ..._signIn(client, l10n, theme),
@@ -246,19 +353,43 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
     AppLocalizations l10n,
     ThemeData theme,
   ) {
+    final view = _view;
     final authError = client.authError;
     final service = widget.controller.telegram;
     final login = client.bridgeLogin;
+    final retry = client.retryChats;
     final master = widget.controller.identity?.notificationsEnabled ?? true;
-    Widget action(String label, Key key, Future<void> Function() run) =>
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: FilledButton(
-            key: key,
-            onPressed: _busy ? null : () => _run(run),
-            child: Text(label),
-          ),
-        );
+    Widget action(
+      String label,
+      Key key,
+      Future<void> Function() run, {
+      bool signIn = true,
+    }) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: FilledButton(
+        key: key,
+        onPressed: _busy ? null : () => _run(view, run, signIn: signIn),
+        child: Text(label),
+      ),
+    );
+    void enterPhone() {
+      if (!_visible(view) || _busy) return;
+      setState(() {
+        _view = Object();
+        _enterPhone = true;
+      });
+    }
+
+    Future<void> requestQr() => _run(view, () {
+      // Going back to the QR from manual phone entry can leave TDLib on
+      // the same waitQr stage. Retire that phone control immediately.
+      if (_enterPhone) _view = Object();
+      _enterPhone = false;
+      _phone.clear();
+      _code.clear();
+      return client.requestQrLogin();
+    }, signIn: true);
+
     return [
       switch (_enterPhone ? TgAuth.waitPhone : client.auth) {
         TgAuth.starting => ListTile(
@@ -274,6 +405,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
           l10n.uiRetry9F5CD8,
           const ValueKey('telegram-restart-sign-in'),
           service.start,
+          signIn: false,
         ),
         TgAuth.waitPhone => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -290,12 +422,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             ),
             TextButton(
               key: const ValueKey('telegram-qr-login'),
-              onPressed: _busy
-                  ? null
-                  : () {
-                      _enterPhone = false;
-                      _run(client.requestQrLogin);
-                    },
+              onPressed: _busy ? null : requestQr,
               child: Text(l10n.telegramQrLogin),
             ),
           ],
@@ -311,13 +438,15 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             action(
               l10n.actionContinue,
               const ValueKey('telegram-code-continue'),
-              () async {
-                await client.submitCode(_code.text);
-                if (mounted && identical(client, _client)) _code.clear();
+              () {
+                final code = _code.text;
+                _code.clear();
+                return client.submitCode(code);
               },
             ),
             TextButton(
-              onPressed: _busy ? null : () => _run(client.requestQrLogin),
+              key: const ValueKey('telegram-qr-login'),
+              onPressed: _busy ? null : requestQr,
               child: Text(l10n.telegramQrLogin),
             ),
           ],
@@ -334,9 +463,10 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             action(
               l10n.actionContinue,
               const ValueKey('telegram-password-continue'),
-              () async {
-                await client.submitPassword(_password.text);
-                if (mounted && identical(client, _client)) _password.clear();
+              () {
+                final password = _password.text;
+                _password.clear();
+                return client.submitPassword(password);
               },
             ),
           ],
@@ -356,9 +486,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             Text(l10n.telegramQrHint, style: theme.textTheme.bodySmall),
             TextButton(
               key: const ValueKey('telegram-back-to-phone'),
-              onPressed: _busy
-                  ? null
-                  : () => setState(() => _enterPhone = true),
+              onPressed: _busy ? null : enterPhone,
               child: Text(l10n.telegramPhoneField),
             ),
           ],
@@ -372,9 +500,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
             ),
             TextButton(
               key: const ValueKey('telegram-back-to-phone'),
-              onPressed: _busy
-                  ? null
-                  : () => setState(() => _enterPhone = true),
+              onPressed: _busy ? null : enterPhone,
               child: Text(l10n.telegramPhoneField),
             ),
           ],
@@ -382,17 +508,48 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
         TgAuth.ready => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ListTile(
-              key: const ValueKey('telegram-signed-in'),
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.circle, size: 12, color: Colors.green),
-              title: Text(
-                l10n.telegramSignedInAs(
-                  client.selfName.isEmpty ? '?' : client.selfName,
+            // TDLib can be ready before getMe confirms which account it opened.
+            if (login != null)
+              ListTile(
+                key: const ValueKey('telegram-signed-in'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(
+                  Icons.circle,
+                  size: 12,
+                  color: Colors.green,
                 ),
+                title: Text(
+                  l10n.telegramSignedInAs(
+                    client.selfName.isEmpty ? '?' : client.selfName,
+                  ),
+                ),
+              )
+            else if (retry == null && !_busy && _error == null)
+              Text(
+                l10n.telegramConnecting,
+                key: const ValueKey('telegram-panel-connecting'),
               ),
-            ),
+            if (retry != null)
+              TextButton.icon(
+                key: const ValueKey('telegram-panel-retry-list'),
+                icon: const Icon(Icons.refresh),
+                label: Text(l10n.telegramRetryList),
+                onPressed: _busy
+                    ? null
+                    : () {
+                        final state = WidgetsBinding.instance.lifecycleState;
+                        if (!_visible(view) ||
+                            _busy ||
+                            (state != null &&
+                                state != AppLifecycleState.resumed) ||
+                            !TickerMode.valuesOf(context).enabled ||
+                            !identical(client.retryChats, retry)) {
+                          return;
+                        }
+                        retry();
+                      },
+              ),
             if (login != null && service.supportsNotifications)
               SwitchListTile.adaptive(
                 key: const ValueKey('telegram-notifications'),
@@ -403,41 +560,56 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
                 onChanged: _busy || (!master && !service.notificationsEnabled)
                     ? null
                     : (on) => _run(
+                        view,
                         () => service.setNotificationsEnabled(login, on),
                       ),
               ),
-            if (widget.controller.telegram.bridgeAvailable)
+            if (login != null && service.bridgeAvailable)
               SwitchListTile.adaptive(
                 key: const ValueKey('telegram-relay-saved'),
                 contentPadding: EdgeInsets.zero,
                 title: Text(l10n.telegramRelaySaved),
                 subtitle: Text(l10n.telegramRelayNote),
-                value: widget.controller.telegram.bridge.savedMessages,
-                onChanged: (value) {
-                  final service = widget.controller.telegram;
-                  if (!identical(client, service.client) ||
-                      !service.bridgeAvailable) {
-                    return;
-                  }
-                  service.bridge.savedMessages = value;
-                  service.saveBridge();
-                },
+                value: service.bridge.savedMessages,
+                onChanged: _busy
+                    ? null
+                    : (value) {
+                        if (!_visible(view) ||
+                            _busy ||
+                            !service.bridgeAvailable) {
+                          return;
+                        }
+                        service.bridge.savedMessages = value;
+                        service.saveBridge();
+                      },
               ),
-            Row(
-              children: [
-                OutlinedButton.icon(
-                  key: const ValueKey('telegram-mods-open'),
-                  onPressed: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute(
-                      builder: (_) =>
-                          TelegramModsScreen(controller: widget.controller),
-                    ),
+            if (login != null)
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('telegram-mods-open'),
+                    onPressed: _busy
+                        ? null
+                        : () {
+                            if (!_visible(view) || _busy) return;
+                            final owner = widget.controller;
+                            Navigator.of(context).push<void>(
+                              MaterialPageRoute(
+                                builder: (_) => _current(view)
+                                    ? TelegramModsScreen(controller: owner)
+                                    : Scaffold(
+                                        appBar: AppBar(
+                                          title: Text(l10n.telegramMods),
+                                        ),
+                                      ),
+                              ),
+                            );
+                          },
+                    icon: const Icon(Icons.tune),
+                    label: Text(l10n.telegramMods),
                   ),
-                  icon: const Icon(Icons.tune),
-                  label: Text(l10n.telegramMods),
-                ),
-              ],
-            ),
+                ],
+              ),
           ],
         ),
       },

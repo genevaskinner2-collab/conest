@@ -7,6 +7,10 @@ on:
         description: "Build a synthetic device lab kit only, without live service tests or release qualification"
         type: boolean
         default: false
+      android_profile:
+        description: "Use Flutter profile mode in the standard Debug sandbox for Android timing runs"
+        type: boolean
+        default: false
       quick_build:
         description: "Build interim tester artifacts without qualification tests (milestone checkpoint required)"
         type: boolean
@@ -39,6 +43,11 @@ jobs:
     name: Check debug cadence
     runs-on: ubuntu-latest
     steps:
+      - name: Check Android profile compatibility
+        if: ${{ inputs.android_profile && inputs.isolated_lab }}
+        run: |
+          echo "::error::Choose standard Debug for Android profile timing."
+          exit 1
       - name: Reject an unqualified quick build without a milestone checkpoint
         if: ${{ inputs.quick_build && (inputs.milestone_checkpoint == 'none' || inputs.milestone_id == '') }}
         run: |
@@ -547,6 +556,7 @@ jobs:
           echo 'CONEST_ANDROID_TDLIB=true' >> "$GITHUB_ENV"
       - name: Build isolated debug APK
         env:
+          CONEST_ANDROID_LAB_PROFILE: ${{ inputs.android_profile && 'true' || 'false' }}
           CONEST_TELEGRAM_API_ID: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_ID || '' }}
           CONEST_TELEGRAM_API_HASH: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_HASH || '' }}
         run: |
@@ -557,7 +567,16 @@ jobs:
           if [[ "$CONEST_ISOLATED_LAB" == false ]]; then
             abi_args+=(--android-project-arg=disable-abi-filtering=true)
           fi
-          flutter build apk --debug --target-platform android-arm64 \
+          # Use the same Dart features, ABI and debug-only application ID.
+          # The bootstrap and isolated builds always use the debug kernel.
+          build=(flutter build apk --debug)
+          apk=app-debug.apk
+          if [[ "$CONEST_ANDROID_LAB_PROFILE" == true ]]; then
+            [[ "$CONEST_ISOLATED_LAB" == false && "$CONEST_ANDROID_TDLIB" == true ]] || exit 1
+            build=(flutter build apk --profile)
+            apk=app-profile.apk
+          fi
+          "${build[@]}" --target-platform android-arm64 \
             "${abi_args[@]}" \
             --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
@@ -570,8 +589,18 @@ jobs:
             "--dart-define=CONEST_TELEGRAM_API_HASH=${CONEST_TELEGRAM_API_HASH}" \
             --dart-define=CONEST_EXPERIMENTAL_ANDROID_BACKGROUND_RUNTIME=true
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-debug.apk \
+          cp "build/app/outputs/flutter-apk/$apk" \
             "dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+      - name: Verify standard Debug APK sandbox and Flutter layout
+        if: ${{ !inputs.isolated_lab }}
+        shell: bash
+        env:
+          MODE: ${{ inputs.android_profile && 'profile' || 'debug' }}
+        run: |
+          set -euo pipefail
+          apk="dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" |
+            python3 -B tool/device_lab/verify_debug_manifest.py "$apk" --mode "$MODE"
       - name: Verify standard Debug APK native ABIs
         if: ${{ !inputs.isolated_lab }}
         run: |
