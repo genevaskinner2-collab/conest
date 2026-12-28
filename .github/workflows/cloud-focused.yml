@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 contact merge and evidence checks at 4c6f181879
+run-name: M33 contact removal through link and restart at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,89 +57,98 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Exercise merge and vault reopen before adding any draft code
+      - name: Check removal state through in-process linking and encrypted reopen
         run: |
           set -euo pipefail
-          probe=test/isolated_contact_merge_test.dart
-          test ! -e "$probe"
-          trap 'rm -f "$probe"' EXIT
+          shard=test/messenger_controller_shard_09_cases.dart
+          echo "3e878811fbd635a63e551a15d7e0301d734ca89282de7b567fa140c737cc422e  $shard" | sha256sum -c
+          saved=$(mktemp)
+          probe="$RUNNER_TEMP/probe.dart"
+          cp "$shard" "$saved"
+          trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
-          import 'dart:io';
-          import 'package:conest/src/messenger_controller.dart';
-          import 'package:conest/src/models.dart';
-          import 'package:conest/src/relay_client.dart' show RelayClient;
-          import 'package:conest/src/storage.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          class _Offline extends Fake implements RelayClient {}
-
-          void main() {
-            TestWidgetsFlutterBinding.ensureInitialized();
-            for (final count in [25, 270]) {
-              test('contact merge and encrypted reopen for $count records', () async {
-                final dir = await Directory.systemTemp.createTemp('merge-');
-                addTearDown(() => dir.delete(recursive: true));
+          void probe() {
+            for (final scenario in ['control', 'peerRemoved', 'localRemoved', 'reapproved']) {
+              test('contact state after vault restart $scenario', () async {
+                final root = await Directory.systemTemp.createTemp('link-state-');
+                addTearDown(() => root.delete(recursive: true));
                 VaultStore open() => VaultStore(
-                  vaultFileProvider: () async => File('${dir.path}/data'),
-                  keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${dir.path}/key')),
+                  vaultFileProvider: () async => File('${root.path}/data'),
+                  keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
                 );
-                final controller = MessengerController(
-                  vaultStore: open(), relayClient: _Offline(), dataRoot: () async => dir,
-                  enableLongPoll: false, enablePairingBeacon: false, loadNativeMatrixClient: false,
-                  matrixCarrierEnabled: false, tdEngineFactory: () => null,
-                );
-                addTearDown(controller.dispose);
-                ContactRecord row(int i, bool local) => ContactRecord(
-                  accountId: 'contact-$i', deviceId: 'device-$i',
-                  alias: local ? 'mine-$i' : 'theirs-$i', displayName: 'contact', bio: '',
-                  relayCapable: false, publicKeyBase64: !local && i % 3 == 1 ? 'BBBB' : 'AAAA',
-                  signingPublicKeyBase64: !local && i % 3 == 2 ? 'DDDD' : 'CCCC',
-                  safetyNumber: 'test', routeHints: const [], trustedAt: DateTime.utc(2026),
-                  accountDeviceListVersion: local ? 5 : 3,
-                  accountRevokedDeviceIds: [local ? 'a' : 'b'],
-                  pairingRequestId: 'current-$i',
-                  retiredPairingRequestIds: [local ? 'old-local-$i' : 'old-peer-$i'],
-                );
-                final local = List.generate(count, (i) => row(i, true));
-                await open().save(VaultSnapshot.empty().copyWith(contacts: local));
+                final (alice, bob, phone, _) = await withData(phoneVault: open(), phoneRoot: root);
+                var closed = false;
+                addTearDown(() { if (!closed) { phone.dispose(); } });
+                final bobId = bob.identity!.deviceId;
+                final phoneId = phone.identity!.deviceId;
+                ContactRecord? local() => phone.contactByDeviceId(bobId);
+                final original = local()!.pairingRequestId!;
+                expect(local()!.canSendOutbound, isTrue);
+                expect(alice.contactByDeviceId(bobId)!.canSendOutbound, isTrue);
+                if (scenario == 'localRemoved') {
+                  await phone.removeContact(bobId, notifyPeer: false);
+                  expect(local(), isNull);
+                } else {
+                  await bob.removeContact(phoneId);
+                  await _waitForIroh(() {
+                    unawaited(phone.pollNow());
+                    return local()?.remoteRemovedAt != null;
+                  });
+                  expect(local()!.canSendOutbound, isFalse);
+                  if (scenario == 'reapproved') {
+                    await _pairControllers(phone, bob);
+                    expect(local()!.retiredPairingRequestIds, contains(original));
+                    expect(local()!.pairingRequestId, isNot(original));
+                    expect(local()!.canSendOutbound, isTrue);
+                  }
+                }
+                await phone.flushPendingChanges();
                 final before = await open().load();
-                expect(before.contacts, hasLength(count));
-                for (var i = 0; i < count; i++) {
-                  expect(before.contacts[i].retiredPairingRequestIds, ['old-local-$i']);
+                final prior = before.contacts.where((c) => c.deviceId == bobId).firstOrNull;
+                if (scenario == 'localRemoved') {
+                  expect(prior, isNull);
+                  expect(before.contactRemovalTombstones.containsKey(bobId), isTrue);
+                } else if (scenario == 'reapproved') {
+                  expect(prior!.retiredPairingRequestIds, contains(original));
+                } else {
+                  expect(prior!.remoteRemovedAt, isNotNull);
                 }
-                final granted = List.generate(count, (i) => ContactRecord.fromJson(row(i, false).toJson()));
-                final merged = controller.mergeLinkedContactsForTesting(granted.reversed.toList(), before.contacts);
-                // The public test hook returns the grant prefix before controller deduplication.
-                final prefix = merged.take(count).toList();
-                expect(prefix.map((c) => c.deviceId).toSet(), hasLength(count));
-                await open().save(before.copyWith(contacts: prefix));
-                final after = (await open().load()).contacts;
-                expect(after, hasLength(count));
-                var missingBeforeSave = 0;
-                var missingAfterSave = 0;
-                for (var i = 0; i < count; i++) {
-                  final c = after[count-1-i];
-                  expect(c.deviceId, 'device-$i');
-                  expect(c.alias, 'mine-$i');
-                  expect(c.publicKeyBase64, 'AAAA');
-                  expect(c.signingPublicKeyBase64, 'CCCC');
-                  expect(c.accountKeysDiffer, i % 3 != 0);
-                  expect(c.accountDeviceListVersion, 5);
-                  expect(c.accountRevokedDeviceIds, unorderedEquals(i % 3 == 0 ? ['a', 'b'] : ['a']));
-                  expect(c.pairingRequestId, 'current-$i');
-                  if (!prefix[count-1-i].retiredPairingRequestIds.contains('old-local-$i')) {
-                    missingBeforeSave++;
-                  }
-                  if (!c.retiredPairingRequestIds.contains('old-local-$i')) {
-                    missingAfterSave++;
-                    expect(i % 3, 0);
-                    expect(c.retiredPairingRequestIds, ['old-peer-$i']);
-                  }
+                if (scenario != 'control') {
+                  await link(alice, phone, [bob]);
+                  expect(phone.identity!.accountId, alice.identity!.accountId);
                 }
-                stdout.writeln('records=$count sameKeys=${(count+2)~/3} missingLocalAtMerge=$missingBeforeSave missingLocalOnReopen=$missingAfterSave');
-                expect(missingAfterSave, missingBeforeSave);
-                if (const bool.fromEnvironment('REQUIRE_LOCAL_RETIRED')) {
-                  expect(missingAfterSave, 0, reason: 'local retired pairing ID missing');
+                await phone.flushPendingChanges();
+                final after = local();
+                final disk = await open().load();
+                expect(disk.identity!.accountId, phone.identity!.accountId);
+                final saved = disk.contacts.where((c) => c.deviceId == bobId).firstOrNull;
+                expect(saved?.canSendOutbound, after?.canSendOutbound);
+                phone.dispose();
+                closed = true;
+                final again = await _createController(
+                  relayClient: _FakeRelayClient(), displayName: 'Phone',
+                  vaultStore: open(), createIdentity: false, attachmentRootProvider: () async => root,
+                );
+                addTearDown(again.dispose);
+                expect(again.identity!.deviceId, phoneId);
+                final restored = again.contactByDeviceId(bobId);
+                expect(restored?.remoteRemovedAt, saved?.remoteRemovedAt);
+                expect(restored?.canSendOutbound, saved?.canSendOutbound);
+                expect(restored?.retiredPairingRequestIds, saved?.retiredPairingRequestIds);
+                final outbound = restored?.canSendOutbound ?? false;
+                final retired = restored?.retiredPairingRequestIds.contains(original) ?? false;
+                stdout.writeln('linkState=$scenario beforeOutbound=${prior?.canSendOutbound ?? false} afterOutbound=${after?.canSendOutbound ?? false} restoredOutbound=$outbound archived=${restored?.isArchived} tombstone=${disk.contactRemovalTombstones.containsKey(bobId)} retiredOriginal=$retired pairingPreserved=${prior != null && restored?.pairingRequestId == prior.pairingRequestId}');
+                if (scenario == 'control') {
+                  expect(restored!.remoteRemovedAt, isNotNull);
+                  expect(outbound, isFalse);
+                }
+                if (const bool.fromEnvironment('CHECK_REMOVAL')) {
+                  if (scenario == 'peerRemoved') {
+                    expect(outbound, isFalse, reason: 'peer removal lost during link');
+                  }
+                  if (scenario == 'reapproved') {
+                    expect(retired, isTrue, reason: 'retired pairing lost during link');
+                  }
                 }
               });
             }
@@ -147,79 +156,46 @@ jobs:
           DART
           dart format "$probe"
           dart format --output=none --set-exit-if-changed "$probe"
-          flutter analyze --no-pub "$probe" "$FILE"
-          offline_test() {
-            sudo unshare --net /bin/bash -ec '
-              ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded "${@:3}"
-            ' offline "$(id -un)" "$(command -v flutter)" "$@"
-          }
-          offline_test "$probe" | tee "$RUNNER_TEMP/merge.log"
-          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/merge.log"
-          if grep -Eq 'missingLocalOnReopen=[1-9]' "$RUNNER_TEMP/merge.log"; then
-            if offline_test --dart-define=REQUIRE_LOCAL_RETIRED=true "$probe" > "$RUNNER_TEMP/control.log" 2>&1; then
-              echo 'Unexpected preservation result'
-              exit 1
-            fi
-            grep -F 'local retired pairing ID missing' "$RUNNER_TEMP/control.log"
-            grep -F 'Some tests failed' "$RUNNER_TEMP/control.log"
-          fi
-      - name: Check the two public draft files separately on this app graph
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          draft=c263748277e86b457f1cc6dda3070bef1c54eefc
-          helper=lib/src/sync/contact_verification.dart
-          suite=test/contact_verification_test.dart
-          test ! -e "$helper"
-          test ! -e "$suite"
-          trap 'rm -f "$helper" "$suite"' EXIT
-          git fetch --quiet --no-tags --depth=1 https://github.com/genevaskinner2-collab/conest.git "$draft"
-          test "$(git rev-parse FETCH_HEAD)" = "$draft"
-          git show "$draft:$helper" > "$helper"
-          git show "$draft:$suite" > "$suite"
-          echo "014e7fd5ebf1d937692a5f06628373448478c2836c23e77cc52bc0cb55532973  $helper" | sha256sum -c
-          echo "3cb3e2d23cb7045e5c3d29cc8496b6ef926e2b50f97d197cb9dadbc74bcab9e5  $suite" | sha256sum -c
-          dart format --output=none --set-exit-if-changed "$helper" "$suite"
-          flutter analyze --no-pub "$helper" "$suite"
-          flutter test --no-pub -r expanded "$suite" | tee "$RUNNER_TEMP/evidence.log"
-          grep -Fq '+8: All tests passed!' "$RUNNER_TEMP/evidence.log"
-      - name: Trace the declined contact in the existing in-process link case
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          shard=test/messenger_controller_shard_09_cases.dart
-          echo "3e878811fbd635a63e551a15d7e0301d734ca89282de7b567fa140c737cc422e  $shard" | sha256sum -c
-          saved=$(mktemp)
-          cp "$shard" "$saved"
-          trap 'cp "$saved" "$shard"; rm -f "$saved"' EXIT
-          python3 - "$shard" <<'PY'
-          import sys
+          python3 - "$shard" "$probe" <<'PY'
+          import sys,textwrap
           from pathlib import Path
           path = Path(sys.argv[1])
           data = path.read_text()
-          a = "      expect(counts['contacts'], 1, reason: 'declined contacts are not told');"
-          b = "      expect(phone.identity!.accountId, isNot(phoneAccount));"
-          assert data.count(a) == data.count(b) == 1
-          data = data.replace(a, a + """
-                expect(phone.contactByDeviceId(carolId), isNull);
-                expect(alice.contactByDeviceId(carolId)!.pairingState, ContactPairingState.declined);""")
-          data = data.replace(b, b + """
-                final imported = phone.contactByDeviceId(carolId);
-                stdout.writeln('declined absentBefore=true inPreview=false presentAfter=${imported != null} state=${imported?.pairingState.name} outbound=${imported?.canSendOutbound}');
-                if (imported != null) {
-                  expect(imported.pairingState, ContactPairingState.declined);
-                  expect(imported.canSendOutbound, isFalse);
-                }""")
-          path.write_text(data)
+          anchor = "    test('paused link replacement retires the archived digest'"
+          assert data.count(anchor) == 1
+          fragment = Path(sys.argv[2]).read_text().splitlines()
+          assert fragment[0] == 'void probe() {' and fragment[-1] == '}'
+          body = textwrap.indent('\n'.join(fragment[1:-1]), '  ')
+          path.write_text(data.replace(anchor, body + '\n\n' + anchor))
           PY
           git diff --check
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "the offer holds counts only" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/link.log"
-          grep -Fq 'declined absentBefore=true inPreview=false' "$RUNNER_TEMP/link.log"
-          grep -Fq '+1: All tests passed!' "$RUNNER_TEMP/link.log"
+          test "$(git diff --name-only)" = "$shard"
+          flutter analyze --no-pub "$FILE" "$shard"
+          offline() {
+            sudo unshare --net /bin/bash -ec '
+              ip link set lo up
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "contact state after vault restart" test/messenger_controller_test.dart "${@:3}"
+            ' offline "$(id -un)" "$(command -v flutter)" "$@"
+          }
+          offline | tee "$RUNNER_TEMP/result.log"
+          grep -Fq '+4: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in control peerRemoved localRemoved reapproved; do
+            grep -Fq "linkState=$label " "$RUNNER_TEMP/result.log"
+          done
+          if offline --dart-define=CHECK_REMOVAL=true > "$RUNNER_TEMP/strict.log" 2>&1; then
+            echo "Both preservation conditions held"
+          else
+            grep -E 'linkState=|lost during link|Some tests failed' "$RUNNER_TEMP/strict.log"
+            python3 - "$RUNNER_TEMP/strict.log" <<'PY'
+          import sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text()
+          failures = [line for line in log.splitlines() if '[E]' in line]
+          reasons = ['peer removal lost during link', 'retired pairing lost during link']
+          assert 'Some tests failed' in log
+          assert 0 < len(failures) == sum(r in log for r in reasons)
+          PY
+          fi
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
