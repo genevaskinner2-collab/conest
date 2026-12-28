@@ -116,7 +116,11 @@ jobs:
                 final target = saved ? phoneId : bobId;
                 final origin = saved ? sourceId : bobId;
                 final sender = saved ? alice : bob;
-                if (!saved) { await _pairControllers(alice, bob); }
+                if (!saved) {
+                  await _pairControllers(alice, bob);
+                  await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
+                    ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off)));
+                }
                 final recipient = saved ? alice.savedMessagesContact! : bob.contactByDeviceId(sourceId)!;
                 for (final body in ['remove', 'keep']) {
                   await sender.sendMessage(contact: recipient, body: body);
@@ -129,14 +133,22 @@ jobs:
                 final sibling = alice.messagesFor(origin).singleWhere((m) => m.body == 'keep');
                 expect(removed.outbound, saved);
                 int copies(ChatMessage row) => phone.messagesFor(target).where((m) => m.id == row.id && !m.deleted && m.body == row.body).length;
+                var round = 0;
                 Future<void> settle(int previous) async {
+                  round++;
+                  void report() {
+                    final peers = phone.ownSyncStatus().peers;
+                    stdout.writeln('round=$round chat=$scenario served=${alice.historyPagesServedForTesting(phoneId)} asks=${phone.historyAsksForTesting} pending=${peers.firstOrNull?.asked} deferred=${peers.firstOrNull?.deferred} retained=${copies(sibling)} matched=${copies(removed)}');
+                  }
+                  try {
                   await _waitForIroh(() {
                     unawaited(alice.pollNow());
                     unawaited(phone.pollNow());
                     final peers = phone.ownSyncStatus().peers;
                     return alice.historyPagesServedForTesting(phoneId) > previous &&
                         peers.length == 1 && peers.single.asked == 0 && peers.single.deferred == 0;
-                  }, reason: 'history request did not complete', timeout: const Duration(seconds: 10));
+                  }, reason: 'history request did not complete at round $round', timeout: const Duration(seconds: 10));
+                  } finally { report(); }
                   await phone.flushPendingChanges();
                   expect(copies(sibling), 1);
                 }
