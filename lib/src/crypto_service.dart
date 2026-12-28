@@ -910,7 +910,11 @@ class CryptoService {
     return 'conv-${ordered.join('-')}';
   }
 
-  Future<String> deriveSafetyNumber(List<List<int>> values) async {
+  Future<String> deriveSafetyNumber(List<List<int>> values) =>
+      safetyNumberForKeys(values);
+
+  // The link worker only needs public keys, never this service's identity.
+  static Future<String> safetyNumberForKeys(List<List<int>> values) async {
     final sorted = values.map(base64Encode).toList()..sort();
     final digest = await Sha256().hash(utf8.encode(sorted.join(':')));
     final hex = digest.bytes

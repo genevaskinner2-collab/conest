@@ -31,6 +31,7 @@ BACKENDS = {
     'test/contact_core_test.dart': 'CONEST_CONTACT_NATIVE',
     'test/sync_quota_test.dart': 'CONEST_QUOTA_NATIVE',
     'test/sync_policy_core_test.dart': 'CONEST_SYNC_POLICY_NATIVE',
+    'test/settings_core_test.dart': 'CONEST_SETTINGS_NATIVE',
     'test/group_authority_core_test.dart': 'CONEST_AUTHORITY_NATIVE',
     'test/group_departure_test.dart': 'CONEST_DEPARTURE_NATIVE',
     'test/group_signed_accounts_test.dart': 'CONEST_SIGNED_ACCOUNTS_NATIVE',
@@ -139,6 +140,10 @@ def phase_environment(phase, paths):
         flags['CONEST_CONTACT_LINK_NATIVE'] = '1'
         flags['CONEST_CONTACT_HELD_NATIVE'] = '1'
         flags['CONEST_CONTACT_SPACE_NATIVE'] = '1'
+        flags['CONEST_CONTACT_ROSTER_NATIVE'] = '1'
+        flags['CONEST_CONTACT_ADMISSION_NATIVE'] = '1'
+    if 'CONEST_HISTORY_WINDOW_NATIVE' in flags:
+        flags['CONEST_HISTORY_DIGEST_NATIVE'] = '1'
     if 'CONEST_SYNC_POLICY_NATIVE' in flags:
         flags['CONEST_SYNC_PACING_NATIVE'] = '1'
     if 'CONEST_REQUIRE_ATTACHMENT_BLOCK_V2' in flags:

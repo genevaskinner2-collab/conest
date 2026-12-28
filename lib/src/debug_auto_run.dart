@@ -67,6 +67,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'activity_counters.dart';
 import 'debug_file_timings.dart';
 import 'debug_frame_capture.dart';
+import 'debug_lab_payload.dart';
 import 'energy_budget_setting.dart';
 import 'group_call/group_call_service.dart';
 import 'group_file_download.dart';
@@ -1855,8 +1856,13 @@ IsolatedLabFiles? _fixture(MessengerController controller) {
 Future<void> _sendFiles(MessengerController controller, _Step step) async {
   const sizes = [64 * 1024, 1024 * 1024, 8 * 1024 * 1024];
   final random = Random();
-  Uint8List bytes(int size) =>
-      Uint8List.fromList(List<int>.generate(size, (_) => random.nextInt(256)));
+  Uint8List bytes(int size) {
+    final result = Uint8List(size);
+    for (var i = 0; i < size; i++) {
+      result[i] = random.nextInt(256);
+    }
+    return result;
+  }
   for (final contact in _contacts(controller)) {
     for (final size in sizes) {
       await step('file ${contact.alias} $size', () async {
@@ -1883,21 +1889,24 @@ Future<void> _sendFiles(MessengerController controller, _Step step) async {
       });
     }
   }
-  final folder = await Directory.systemTemp.createTemp('conest-lab-');
   for (final group in _labGroups(controller)) {
     for (final size in sizes) {
       await step('group file ${group.title} $size', () async {
         if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
           await controller.checkLabStaging('lab-$size.bin', size);
         }
-        final file = File('${folder.path}/lab-$size.bin');
-        await file.writeAsBytes(bytes(size), flush: true);
-        return controller.publishGroupFile(
-          groupId: group.groupId,
-          path: file.path,
-          fileName: 'lab-$size.bin',
-          mimeType: 'application/octet-stream',
-          keepMetadata: true,
+        return DebugLabPayload.stage(
+          size,
+          (source) => source.read(
+            (file) => controller.publishGroupFile(
+              groupId: group.groupId,
+              path: file.path,
+              fileName: 'lab-$size.bin',
+              mimeType: 'application/octet-stream',
+              keepMetadata: true,
+            ),
+          ),
+          random: random,
         );
       });
     }
@@ -1983,38 +1992,38 @@ Future<void> _interact(
       // Big enough to be still on its way a moment later, even on LAN.
       const size = 128 * 1024 * 1024;
       if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
-        await controller.checkLabStaging('lab-cancel.bin', size, cancelPeer: peer);
+        await controller.checkLabStaging(
+          'lab-cancel.bin',
+          size,
+          cancelPeer: peer,
+        );
       }
-      final folder = await Directory.systemTemp.createTemp('conest-lab-');
-      final file = File('${folder.path}/lab-cancel.bin');
-      final out = await file.open(mode: FileMode.write);
-      final chunk = Uint8List(1024 * 1024);
-      for (var i = 0; i < size ~/ chunk.length; i++) {
-        await out.writeFrom(chunk);
-      }
-      await out.close();
-      await controller.sendAttachmentSource(
-        contact: contact,
-        labSource: _fixture(controller),
-        source: StagedAttachment(
-          id: 'lab-cancel',
-          fileName: 'lab-cancel.bin',
-          mimeType: 'application/octet-stream',
-          sizeBytes: size,
-          filePath: file.path,
-          presentation: AttachmentPresentation.file,
-        ),
+      return DebugLabPayload.stage(
+        size,
+        (source) => source.read((file) async {
+          await controller.sendAttachmentSource(
+            contact: contact,
+            labSource: _fixture(controller),
+            source: StagedAttachment(
+              id: 'lab-cancel',
+              fileName: 'lab-cancel.bin',
+              mimeType: 'application/octet-stream',
+              sizeBytes: size,
+              filePath: file.path,
+              presentation: AttachmentPresentation.file,
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          final message = controller
+              .messagesFor(peer)
+              .where(
+                (m) => m.outbound && m.attachment?.fileName == 'lab-cancel.bin',
+              )
+              .last;
+          await controller.cancelAttachmentById(message.attachment!.id);
+          return message.state.name;
+        }),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      final message = controller
-          .messagesFor(peer)
-          .where(
-            (m) => m.outbound && m.attachment?.fileName == 'lab-cancel.bin',
-          )
-          .last;
-      await controller.cancelAttachmentById(message.attachment!.id);
-      await folder.delete(recursive: true);
-      return message.state.name;
     });
   }
   for (final group in _labGroups(controller)) {
@@ -2350,67 +2359,64 @@ Future<Set<String>> _burst(
     }
     await Future<void>.delayed(const Duration(milliseconds: 500));
   }
-  final folder = await Directory.systemTemp.createTemp('conest-lab-');
   final random = Random();
   for (final size in sizes) {
     if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
       await controller.checkLabStaging('lab-$size.bin', size);
     }
-    final file = File('${folder.path}/lab-$size.bin');
-    final out = await file.open(mode: FileMode.write);
-    final chunk = Uint8List(min(size, 1024 * 1024));
-    for (var written = 0; written < size; written += chunk.length) {
-      for (var i = 0; i < chunk.length; i++) {
-        chunk[i] = random.nextInt(256);
+    await DebugLabPayload.stage(size, (source) async {
+      for (final contact in _contacts(controller)) {
+        await step(
+          'burst file ${contact.alias} $size',
+          () => source.read((file) async {
+            // Over what the routes in use carry (50 MB over a relay): not a
+            // failure of the app, nothing to send.
+            if (size > controller.effectiveMaxAttachmentSizeFor(contact)) {
+              return 'skipped: over the size the routes in use carry';
+            }
+            await controller.sendAttachmentSource(
+              contact: contact,
+              labSource: _fixture(controller),
+              source: StagedAttachment(
+                id: 'lab-burst-$size',
+                fileName: 'lab-$size.bin',
+                mimeType: 'application/octet-stream',
+                sizeBytes: size,
+                filePath: file.path,
+                presentation: AttachmentPresentation.file,
+              ),
+            );
+            return null;
+          }),
+        );
       }
-      await out.writeFrom(chunk);
-    }
-    await out.close();
-    for (final contact in _contacts(controller)) {
-      await step('burst file ${contact.alias} $size', () async {
-        // Over what the routes in use carry (50 MB over a relay): not a
-        // failure of the app, nothing to send.
-        if (size > controller.effectiveMaxAttachmentSizeFor(contact)) {
-          return 'skipped: over the size the routes in use carry';
+      for (final group in _labGroups(controller)) {
+        String? publication;
+        await step(
+          'burst group file ${group.title} $size',
+          () => source.read((file) async {
+            publication = await controller.publishGroupFile(
+              groupId: group.groupId,
+              path: file.path,
+              fileName: 'lab-$size.bin',
+              mimeType: 'application/octet-stream',
+              keepMetadata: true,
+            );
+            return publication;
+          }),
+        );
+        // Iroh announcements schedule a later history pull. A premature done
+        // can retire the receiver before that pull. Take only successful
+        // publications in this phase, below the automatic download limit.
+        final id = publication;
+        if (id != null &&
+            only == TransportKind.iroh &&
+            size < GroupFileManifest.onlineAutoDownloadLimit &&
+            groupFiles.length < DebugFileTimings.maxMessages) {
+          groupFiles.add(id);
         }
-        await controller.sendAttachmentSource(
-          contact: contact,
-          labSource: _fixture(controller),
-          source: StagedAttachment(
-            id: 'lab-burst-$size',
-            fileName: 'lab-$size.bin',
-            mimeType: 'application/octet-stream',
-            sizeBytes: size,
-            filePath: file.path,
-            presentation: AttachmentPresentation.file,
-          ),
-        );
-        return null;
-      });
-    }
-    for (final group in _labGroups(controller)) {
-      String? publication;
-      await step('burst group file ${group.title} $size', () async {
-        publication = await controller.publishGroupFile(
-          groupId: group.groupId,
-          path: file.path,
-          fileName: 'lab-$size.bin',
-          mimeType: 'application/octet-stream',
-          keepMetadata: true,
-        );
-        return publication;
-      });
-      // Iroh announcements schedule a later history pull. A premature done
-      // can retire the receiver before that pull. Take only successful
-      // publications in this phase, below the automatic download limit.
-      final id = publication;
-      if (id != null &&
-          only == TransportKind.iroh &&
-          size < GroupFileManifest.onlineAutoDownloadLimit &&
-          groupFiles.length < DebugFileTimings.maxMessages) {
-        groupFiles.add(id);
       }
-    }
+    }, random: random);
   }
   return groupFiles;
 }

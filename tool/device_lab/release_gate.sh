@@ -24,10 +24,16 @@ gate_dir=${GATE_DIR:-$HOME/conest-lab/gate}
 mkdir -p "$gate_dir"
 baseline="$gate_dir/$mode-last-pass.json"
 labels=()
+planned=()
+planning=1
 lab_failures=()
 
 run_lab() { # label, then env assignments for lab.sh
   local label=$1
+  if [ "$planning" = 1 ]; then
+    planned+=("$label")
+    return 0
+  fi
   shift
   local before run
   before=$(ls device-lab-reports 2>/dev/null | tail -1)
@@ -63,49 +69,57 @@ alone() { # transport, order, scenario
 }
 
 together() { # order, scenario
-  run_lab "all-$1-$2" FRESH=1 ORDER="$1" RUN="$2"
+  run_lab "all-$1-$2" FRESH=1 ONLY= ORDER="$1" RUN="$2"
 }
 
-case "$mode" in
-  quick)
-    together normal burst
-    together reverse burst
-    for transport in conestRelay iroh nostr matrix deltaChat; do
-      alone "$transport" normal burst
-    done
-    together normal calls
-    ;;
-  full)
-    for transport in lan conestRelay iroh nostr deltaChat matrix tor reticulum bitchat; do
-      for order in normal reverse; do alone "$transport" "$order" burst; done
-    done
-    for transport in lan conestRelay iroh nostr deltaChat matrix; do
-      alone "$transport" normal contacts
-    done
-    for order in normal reverse; do
-      together "$order" burst
-      together "$order" interactions
-      together "$order" calls
-    done
-    ;;
-  *)
-    echo "usage: $0 quick|full" >&2
-    exit 2
-    ;;
-esac
+scenarios() {
+  case "$mode" in
+    quick)
+      together normal burst
+      together reverse burst
+      for transport in conestRelay iroh nostr matrix deltaChat; do
+        alone "$transport" normal burst
+      done
+      together normal calls
+      ;;
+    full)
+      for transport in lan conestRelay iroh nostr deltaChat matrix tor reticulum bitchat; do
+        for order in normal reverse; do alone "$transport" "$order" burst; done
+      done
+      for transport in lan conestRelay iroh nostr deltaChat matrix; do
+        alone "$transport" normal contacts
+      done
+      for order in normal reverse; do
+        together "$order" burst
+        together "$order" interactions
+        together "$order" calls
+      done
+      ;;
+    *)
+      echo "usage: $0 quick|full" >&2
+      exit 2
+      ;;
+  esac
+}
+
+# Generate the preflight from the same cases the live run will dispatch.
+scenarios
+python3 "$here/gate.py" preflight "$baseline" "${planned[@]}" || exit 1
+planning=0
+scenarios
 
 echo "=== gate ($mode) against $baseline"
 budgets=()
 # Before a stable, the app's own stutter and latency must also stay within
 # fixed budgets (gate.py), whatever the last run did.
 [ "$mode" = full ] && budgets=(--budgets)
-if python3 "$here/gate.py" check "$baseline" "${budgets[@]}" "${labels[@]}"; then
-  if [ "${#lab_failures[@]}" -gt 0 ]; then
-    echo "gate FAILED: lab runs exited nonzero (${lab_failures[*]}); no baseline recorded" >&2
-    exit 1
-  fi
-  python3 "$here/gate.py" record "$baseline" "${labels[@]}"
-  cp "$baseline" "$gate_dir/$mode-$(date -u +%Y%m%dT%H%M%SZ).json"
+if [ "${#lab_failures[@]}" -gt 0 ]; then
+  python3 "$here/gate.py" check "$baseline" "${budgets[@]}" "${labels[@]}"
+  echo "gate FAILED: lab runs exited nonzero (${lab_failures[*]}); no baseline recorded" >&2
+  exit 1
+fi
+archive="$gate_dir/$mode-$(date -u +%Y%m%dT%H%M%SZ).json"
+if python3 "$here/gate.py" qualify "$baseline" "$archive" "${budgets[@]}" "${labels[@]}"; then
   echo "gate passed"
 else
   echo "gate FAILED: no tag until this is explained or fixed"

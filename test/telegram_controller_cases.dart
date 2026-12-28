@@ -1191,7 +1191,7 @@ void _telegramControllerTests() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      final (owner, _) = await start(
+      final (owner, engine) = await start(
         tester,
         loggedIn: true,
         seed: (engine) {
@@ -1257,6 +1257,38 @@ void _telegramControllerTests() {
       expect(sidebar, findsOneWidget);
       await tester.tap(find.text('Room 10'));
       await tester.pumpAndSettle();
+      await tester.enterText(draft, 'Keep only in this login');
+      await tester.tap(find.descendant(of: sidebar, matching: find.text('Room 10')));
+      await tester.pumpAndSettle();
+      expect(find.text('Keep only in this login'), findsOneWidget);
+      final client = owner.telegram.client!;
+      final previous = client.bridgeLogin;
+      expect(previous, isNotNull);
+      await tester.runAsync(() async {
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateWaitPhoneNumber'},
+        });
+        await _waitForIroh(() => client.auth == TgAuth.waitPhone);
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Keep only in this login'), findsNothing);
+      await tester.runAsync(() async {
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'},
+        });
+        await _waitForIroh(
+          () => client.bridgeLogin != null &&
+              !identical(client.bridgeLogin, previous) &&
+              client.chats.containsKey(10),
+        );
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: sidebar, matching: find.text('Room 10')));
+      await tester.pumpAndSettle();
+      expect(draft, findsOneWidget);
+      expect(find.text('Keep only in this login'), findsNothing);
       await tester.tap(find.text('LAN lobby'));
       await tester.pumpAndSettle();
       expect(draft, findsNothing);

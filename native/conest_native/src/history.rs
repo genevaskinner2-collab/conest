@@ -180,3 +180,54 @@ mod window_tests {
         assert_eq!(window(-1, 0, 0, 0, 0), -1);
     }
 }
+
+/// Low nine bits carry the number of direct/group slots, bit nine reserves
+/// Saved. The remaining bits are a raw local position, never a peer id.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_digest_v1(
+    rows: i64,
+    current: i64,
+    resume: i64,
+    age_ms: i64,
+    flags: i64,
+) -> i64 {
+    let (Ok(rows), Ok(current), Ok(resume)) = (
+        u32::try_from(rows),
+        u32::try_from(current),
+        u32::try_from(resume),
+    ) else {
+        return -1;
+    };
+    if age_ms < -1 || !(0..=3).contains(&flags) {
+        return -1;
+    }
+    let window = conest_core::history::digest_window(
+        rows,
+        current,
+        resume,
+        u64::try_from(age_ms).ok(),
+        flags & 1 != 0,
+        flags & 2 != 0,
+    );
+    i64::from(window.start) << 10 | i64::from(window.saved) << 9 | window.slots as i64
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::conest_history_digest_v1 as plan;
+
+    #[test]
+    fn digest_offsets_and_flags_are_checked_before_narrowing() {
+        assert_eq!(plan(1000, 1, 500, -1, 3), (500 << 10) | 767);
+        assert_eq!(plan(1000, 1, 500, 300, 1), (1 << 10) | 256);
+        assert_eq!(plan(1000, 1, 500, -1, 2), 512);
+        assert_eq!(plan(0, 1, 500, -1, 0), 0);
+        assert_eq!(plan(0, 0, 0, -2, 1), -1);
+        assert_eq!(plan(0, 0, 0, -1, 4), -1);
+        for value in [-1, 1 << 32, i64::MAX] {
+            assert_eq!(plan(value, 0, 0, 0, 1), -1);
+            assert_eq!(plan(0, value, 0, 0, 1), -1);
+            assert_eq!(plan(0, 0, value, 0, 1), -1);
+        }
+    }
+}

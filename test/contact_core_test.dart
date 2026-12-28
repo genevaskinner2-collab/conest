@@ -5,6 +5,36 @@ import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('contact roster decisions use the selected backend', () {
+    final expected = Platform.environment['CONEST_CONTACT_ROSTER_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeRoster, expected == '1');
+    const limit = 1 << 30;
+    for (final known in [-1, 0, 1, 10, limit, limit + 1]) {
+      for (final next in [0, 1, 10, 11, 26, 27, limit, limit + 1]) {
+        for (var flags = 0; flags < 8; flags++) {
+          final actual = ContactCore.roster(
+            current: known,
+            offered: next,
+            pinned: flags & 1 != 0,
+            newRevocation: flags & 2 != 0,
+            restricted: flags & 4 != 0,
+          );
+          var want = ContactRosterAction.ignore;
+          if (known >= 0 && known <= limit && next >= 1 && next <= limit) {
+            if (flags < 4 &&
+                next > known &&
+                (known == 0 || next <= known + 16)) {
+              want = ContactRosterAction.update;
+            } else if (flags & 3 == 3) {
+              want = ContactRosterAction.revokeOnly;
+            }
+          }
+          expect(actual, want, reason: 'known=$known next=$next flags=$flags');
+        }
+      }
+    }
+  });
+
   test('contact inbox capacity is checked by the selected backend', () {
     final expected = Platform.environment['CONEST_CONTACT_SPACE_NATIVE'];
     if (expected != null) expect(ContactCore.nativeInboxSpace, expected == '1');
@@ -203,6 +233,50 @@ void main() {
       () => ContactCore.decide([...full, ProposalState.protected], 0, 1),
       throwsArgumentError,
     );
+  });
+
+  test('contact admission reserves withdrawals before draft evidence', () {
+    final expected = Platform.environment['CONEST_CONTACT_ADMISSION_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeAdmission, expected == '1');
+    const keep = ProposalAction.keep;
+    const add = ProposalAction.propose;
+    const remember = ProposalAction.remember;
+    const revise = ProposalAction.revise;
+    const withdraw = ProposalAction.withdraw;
+    final vacant = List.filled(20, ProposalState.vacant);
+    expect(ContactCore.decide(vacant, 1 << 19, 20, evidenceRoom: 1), [
+      ...List.filled(19, keep),
+      remember,
+    ]);
+    const rows = [
+      ProposalState.vacant,
+      ProposalState.sameSource,
+      ProposalState.vacant,
+      ProposalState.vacant,
+      ProposalState.incomingPreferred,
+    ];
+    expect(
+      ContactCore.decide(rows, 20, 3, evidenceRoom: 1),
+      [keep, revise, remember, keep, withdraw],
+    );
+    expect(
+      ContactCore.decide(rows, 28, 1, evidenceRoom: 1, recorded: 9),
+      [add, revise, remember, remember, withdraw],
+    );
+    expect(
+      ContactCore.decide(rows, 28, 0, evidenceRoom: 0, recorded: 9),
+      [keep, revise, keep, remember, withdraw],
+    );
+    expect(
+      ContactCore.decide(rows, 13, 0, evidenceRoom: 1),
+      [remember, revise, keep, keep, revise],
+    );
+    for (final (free, used) in [(-1, 0), (4097, 0), (1, -1), (2, 32)]) {
+      expect(
+        () => ContactCore.decide(rows, 0, 0, evidenceRoom: free, recorded: used),
+        throwsArgumentError,
+      );
+    }
   });
 
   test('a complete contact page takes one bounded decision batch', () {

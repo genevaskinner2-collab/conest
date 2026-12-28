@@ -1428,6 +1428,54 @@ void registerMessengerControllerShard01() {
     },
   );
 
+  test('an update retries a failed draft write even after its timer is gone', () async {
+    final vault = _MemoryVaultStore();
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    addTearDown(controller.dispose);
+    await controller.flushPendingChanges();
+    vault.failSaves = true;
+    final draft = controller.setConversationDraft(
+      ConversationKind.direct,
+      'peer',
+      'save on retry',
+    );
+    final failed = expectLater(draft, throwsA(isA<FileSystemException>()));
+    await expectLater(controller.saveForUpdate(), throwsA(isA<FileSystemException>()));
+    await failed;
+    vault.failSaves = false;
+    await controller.saveForUpdate();
+    expect((await vault.load()).conversations.single.draft, 'save on retry');
+  });
+
+  test('an update drains a draft entered while the first write is stalled', () async {
+    final vault = _DelayedVaultStore();
+    final controller = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    addTearDown(controller.dispose);
+    await controller.flushPendingChanges();
+    final release = Completer<void>();
+    vault.releaseWrite = release;
+    vault.writeStarted = Completer<void>();
+    final update = controller.saveForUpdate();
+    await vault.writeStarted!.future.timeout(const Duration(seconds: 5));
+    final draft = controller.setConversationDraft(
+      ConversationKind.direct,
+      'peer',
+      'during upgrade',
+    );
+    release.complete();
+    await update;
+    expect((await vault.load()).conversations.single.draft, 'during upgrade');
+    await draft;
+  });
+
   test(
     'background and disposal flush drafts before the debounce expires',
     () async {
@@ -1508,7 +1556,8 @@ void registerMessengerControllerShard01() {
         await releasing;
         await closing;
       }
-      expect(await File(p.join(root.path, 'conest.lock')).exists(), isFalse);
+      // A new instance and the updater must contend on the same inode.
+      expect(await File(p.join(root.path, 'conest.lock')).exists(), isTrue);
       final fresh = open();
       final next = AppInstanceLock(directory: root, vaultStore: fresh);
       expect(await next.acquire(), isTrue);

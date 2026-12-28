@@ -556,18 +556,17 @@ void main() {
         ]),
       ],
     );
-    final trial = const bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS') &&
-        Platform.environment['CONEST_VALIDATION_NATIVE'] == '1';
+    final reuse = VaultStore.rowChecksEnabled &&
+        VaultStore.nativeRowValidationAvailable;
     await store.save(snapshot);
     await store.save(changed);
     expect(store.reusedBackupBytes, 0);
     final exact = await file.readAsBytes();
     await store.save(snapshot);
-    if (trial) {
+    if (reuse) {
       expect(store.reusedBackupBytes, greaterThan(150000));
       expect(store.reusedBackupBytes, lessThan(utf8.encode(jsonEncode(changed.toJson())).length));
-    } else if (!VaultEnvelope.isNative ||
-        !const bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS')) {
+    } else {
       expect(store.reusedBackupBytes, 0);
     }
     expect(await backup.readAsBytes(), orderedEquals(exact));
@@ -615,6 +614,72 @@ void main() {
     expect(restored.conversations.single.messages.last.body, messages.last.body);
     await store.save(snapshot);
     expect(store.reusedBackupBytes, 0);
+  });
+
+  test('backup validation restarts after a failed write or profile switch', () async {
+    final root = await createTempRoot('conest_backup_reset_');
+    final first = File(p.join(root.path, 'first'));
+    final second = File(p.join(root.path, 'second'));
+    var file = first;
+    final store = VaultStore(
+      vaultFileProvider: () async => file,
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    final body = 'unchanged' * 8192;
+    final snapshot = VaultSnapshot.empty().copyWith(
+      conversations: [
+        ConversationRecord(
+          id: 'room',
+          kind: ConversationKind.direct,
+          peerDeviceId: 'other',
+          messages: [
+            ChatMessage(
+              id: 'row',
+              conversationId: 'room',
+              senderDeviceId: 'other',
+              recipientDeviceId: 'me',
+              body: body,
+              outbound: false,
+              state: DeliveryState.delivered,
+              createdAt: DateTime.utc(2026, 12, 27),
+            ),
+          ],
+        ),
+      ],
+    );
+    final reuse = VaultStore.rowChecksEnabled &&
+        VaultStore.nativeRowValidationAvailable;
+    Future<void> checkRotation() async {
+      await store.save(snapshot);
+      expect(store.reusedBackupBytes, 0);
+      await store.save(snapshot);
+      expect(store.reusedBackupBytes, reuse ? greaterThan(body.length) : 0);
+    }
+
+    await store.save(snapshot);
+    await checkRotation();
+    final primary = await first.readAsBytes();
+    final blocked = await Directory('${first.path}.bak.tmp').create();
+    await expectLater(
+      store.save(VaultSnapshot.empty()),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(store.reusedBackupBytes, 0);
+    expect(await first.readAsBytes(), orderedEquals(primary));
+    await blocked.delete();
+    await checkRotation();
+
+    // Identical, fully authenticated bytes must still be checked in full
+    // the first time the writer encounters a different profile path.
+    await first.copy(second.path);
+    file = second;
+    await checkRotation();
+    await second.delete();
+    final restored = await store.load();
+    expect(store.reusedBackupBytes, 0);
+    expect(restored.conversations.single.messages.single.body, body);
   });
 
   test('large previous vaults still stream to a recoverable backup', () async {
@@ -843,37 +908,43 @@ void main() {
     },
   );
 
-  group('nightly.11 AppInstanceLock stale-PID recovery', () {
-    test('acquire steals a lock recorded by a long-dead PID', () async {
+  group('AppInstanceLock handoff', () {
+    test('a leftover PID never prevents acquiring an unlocked file', () async {
       final dir = await createTempRoot('conest_lock_test_');
       final lockFile = File(p.join(dir.path, 'conest.lock'));
-      // PID 1 always exists on POSIX (init) but PID 999999 doesn't on a
-      // freshly booted box. On Windows tasklist similarly returns empty
-      // for a very high unallocated PID. Pick something virtually
-      // guaranteed to be dead.
-      const deadPid = 999999;
-      await lockFile.writeAsString('$deadPid\n');
+      await lockFile.writeAsString('999999\n');
       final lock = AppInstanceLock(directory: dir);
-      // Should detect the stale PID and steal the lock.
       expect(await lock.acquire(), isTrue);
       await lock.release();
-      // After release the file should be gone.
-      expect(await lockFile.exists(), isFalse);
+      expect(await lockFile.readAsString(), '$pid\n');
     });
 
-    test(
-      'release deletes the lock file so a fresh acquire is unblocked',
-      () async {
-        final dir = await createTempRoot('conest_lock_test2_');
-        final first = AppInstanceLock(directory: dir);
-        expect(await first.acquire(), isTrue);
-        await first.release();
-        expect(await File(p.join(dir.path, 'conest.lock')).exists(), isFalse);
-        // Re-acquire on the same dir works.
-        final second = AppInstanceLock(directory: dir);
-        expect(await second.acquire(), isTrue);
-        await second.release();
-      },
-    );
+    test('two starts cannot own a profile even via a directory alias', () async {
+      final dir = await createTempRoot('conest_lock_test2_');
+      final first = AppInstanceLock(directory: dir);
+      final second = AppInstanceLock(directory: Directory('${dir.path}/.'));
+      final starts = await Future.wait([first.acquire(), second.acquire()]);
+      expect(starts, unorderedEquals([true, false]));
+      final (owner, other) = starts.first ? (first, second) : (second, first);
+      expect(await owner.acquire(), isFalse);
+      await other.release();
+      expect(await other.acquire(), isFalse);
+      await owner.release();
+      expect(await File(p.join(dir.path, 'conest.lock')).exists(), isTrue);
+      expect(await other.acquire(), isTrue);
+      await other.release();
+    });
+
+    test('release during acquisition drains that start', () async {
+      final dir = await createTempRoot('conest_lock_test3_');
+      final lock = AppInstanceLock(directory: dir);
+      final start = lock.acquire();
+      final stop = lock.release();
+      expect(await start, isTrue);
+      await stop;
+      final next = AppInstanceLock(directory: dir);
+      expect(await next.acquire(), isTrue);
+      await next.release();
+    });
   });
 }

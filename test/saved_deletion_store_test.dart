@@ -727,6 +727,77 @@ void main() {
     });
   }
 
+  for (final point in ['mirror.tmp', 'mirror', 'receipt.tmp']) {
+    test('an unchanged Saved writer must respect a newer $point', () async {
+      final older = open();
+      final reviewer = open();
+      final stale = (await older.load()).copyWith(localeCode: 'de');
+      final reviewed = await reviewer.load();
+      final oldFloor = await floor.readAsBytes();
+      final oldReceipt = await receipt.readAsBytes();
+      await removeRow();
+      final newerSet = await mirror.readAsBytes();
+      final newerReceipt = await receipt.readAsBytes();
+      // The vault, floor and live receipt still describe the previous set.
+      await put(vault, oldVault);
+      await put(primary, oldSet);
+      await put(mirror, oldSet);
+      await put(floor, oldFloor);
+      await put(receipt, oldReceipt);
+      final intent = switch (point) {
+        'mirror.tmp' => File('${mirror.path}.tmp'),
+        'receipt.tmp' => File('${receipt.path}.tmp'),
+        _ => mirror,
+      };
+      final receiptOnly = point == 'receipt.tmp';
+      final evidence = receiptOnly ? newerReceipt : newerSet;
+      await put(intent, evidence);
+      final backup = File('${vault.path}.bak');
+      final before = await backup.readAsBytes();
+
+      await expectLater(older.save(stale), blocked);
+      expect(older.suppressSaved(me, 'forgotten'), isTrue);
+      await expectLater(
+        reviewer.saveContactDecision(reviewed, () => true),
+        blocked,
+      );
+      expect(reviewer.suppressSaved(me, 'forgotten'), isTrue);
+      expect(await vault.readAsBytes(), orderedEquals(oldVault));
+      expect(await backup.readAsBytes(), orderedEquals(before));
+      expect(await intent.readAsBytes(), orderedEquals(evidence));
+      if (receiptOnly) {
+        await expectLater(older.load(), blocked);
+        await put(mirror, newerSet);
+      }
+      final reopened = await older.load();
+      expect(reopened.conversations.single.messages.single.id, 'retained');
+      await older.save(reopened);
+      await checkRecovery();
+    });
+  }
+
+  for (final copy in ['primary', 'mirror']) {
+    test('an unchanged Saved writer rechecks a changed $copy', () async {
+      await removeRow();
+      final opened = await store.load();
+      await store.save(opened);
+      final before = await vault.readAsBytes();
+      final target = copy == 'primary' ? primary : mirror;
+      final broken = await target.readAsBytes();
+      broken[broken.length - 1] ^= 1;
+      await put(target, broken);
+
+      await expectLater(store.save(opened), blocked);
+      expect(await vault.readAsBytes(), orderedEquals(before));
+      expect(await target.readAsBytes(), orderedEquals(broken));
+      final recovered = await store.load();
+      expect(recovered.conversations.single.messages.single.id, 'retained');
+      expect(await primary.readAsBytes(), await mirror.readAsBytes());
+      await store.save(recovered);
+      await checkRecovery();
+    });
+  }
+
   test('a stale second writer cannot discard a newer generation', () async {
     final older = open();
     final image = await older.load();

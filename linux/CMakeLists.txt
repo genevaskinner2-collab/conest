@@ -71,7 +71,7 @@ set(CONEST_UPDATER_TARGET_DIR
 set(CONEST_UPDATER_BINARY
   "${CONEST_UPDATER_TARGET_DIR}/release/conest_updater")
 add_custom_target(conest_updater ALL
-  COMMAND "${CARGO_EXECUTABLE}" build
+  COMMAND "${CARGO_EXECUTABLE}" build --locked
           --manifest-path "${CONEST_UPDATER_MANIFEST}"
           --target-dir "${CONEST_UPDATER_TARGET_DIR}"
           --release
@@ -88,7 +88,7 @@ set(CONEST_NATIVE_TARGET_DIR
 set(CONEST_NATIVE_LIBRARY
   "${CONEST_NATIVE_TARGET_DIR}/release/libconest_native.so")
 add_custom_target(conest_native ALL
-  COMMAND "${CARGO_EXECUTABLE}" build
+  COMMAND "${CARGO_EXECUTABLE}" build --locked
           --manifest-path "${CONEST_NATIVE_MANIFEST}"
           --target-dir "${CONEST_NATIVE_TARGET_DIR}"
           --release

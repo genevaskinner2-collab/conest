@@ -13,7 +13,7 @@ void _registerCourierFolders() {
     WidgetTester tester, {
     bool wide = false,
     bool rtl = false,
-    bool canary = true,
+    UpdateChannel channel = UpdateChannel.canary,
     bool sources = false,
     int count = 2,
   }) async {
@@ -66,16 +66,14 @@ void _registerCourierFolders() {
           child: app.HomeScreen(
             controller: alice,
             updateService: updates,
-            buildInfo: canary
-                ? ConestBuildInfo(
-                    appName: 'Conest',
-                    packageName: 'test',
-                    version: '1',
-                    buildNumber: '1',
-                    channel: UpdateChannel.canary,
-                    isDebugBuild: true,
-                  )
-                : _createBuildInfo(),
+            buildInfo: ConestBuildInfo(
+              appName: 'Conest',
+              packageName: 'test',
+              version: '1',
+              buildNumber: '1',
+              channel: channel,
+              isDebugBuild: false,
+            ),
             themeController: theme,
             palette: app.ConestPalette(),
           ),
@@ -167,6 +165,11 @@ void _registerCourierFolders() {
             final title = find
                 .descendant(of: page, matching: find.byType(TextField))
                 .first;
+            final editor = find.descendant(
+              of: title,
+              matching: find.byType(EditableText),
+            );
+            expect(tester.widget<EditableText>(editor).focusNode.hasFocus, isTrue);
             await tester.enterText(title, 'Lunch');
             await tester.tap(member);
             await tester.pumpAndSettle();
@@ -493,17 +496,23 @@ void _registerCourierFolders() {
     },
   );
 
-  testWidgets('Courier folder keyboard navigation stays on canary', (
-    tester,
-  ) async {
-    await showHome(tester, wide: true, canary: false);
-    await tester.tap(find.text('Bob'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byType(TextField).last);
-    await cycle(tester);
-    expectActive(tester, 'All chats', wide: true);
-    await tester.pumpWidget(const SizedBox.shrink());
-  }, variant: desktop);
+  for (final channel in [UpdateChannel.stable, UpdateChannel.nightly]) {
+    testWidgets('Courier folder keyboard navigation on ${channel.name}', (
+      tester,
+    ) async {
+      await showHome(tester, wide: true, channel: channel);
+      await tester.tap(find.text('Bob'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(TextField).last);
+      await cycle(tester);
+      expectActive(
+        tester,
+        channel == UpdateChannel.nightly ? 'Team 1' : 'All chats',
+        wide: true,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: desktop);
+  }
 
   testWidgets('Courier folder shortcuts stay out of archive and drawer', (
     tester,
@@ -534,10 +543,10 @@ void _registerCourierFolders() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: desktop);
 
-  testWidgets('Courier folder short flings still work outside canary', (
+  testWidgets('Courier folder short flings still work on stable', (
     tester,
   ) async {
-    await showHome(tester, canary: false);
+    await showHome(tester, channel: UpdateChannel.stable);
     await tester.timedDrag(
       list,
       const Offset(-130, 0),

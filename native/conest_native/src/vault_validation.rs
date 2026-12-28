@@ -1,6 +1,6 @@
 //! Borrow row boundaries from an already authenticated V1 snapshot. Never
 //! use this projection to recover a vault or to write the backup itself.
-use conest_core::vault_validation::{BLOCK, Kind, MAX_BLOCKS, Proof, Validation};
+use conest_core::vault_validation::{Kind, MAX_BLOCKS, Proof, Validation};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -96,24 +96,22 @@ impl<'de> Visitor<'de> for Scan<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
         if let Part::Rows(kind) = self.part {
-            let base = self.bytes.as_ptr().addr();
-            let mut rows = Vec::new();
-            while let Some(row) = seq.next_element::<&RawValue>()? {
-                if rows.len() == MAX_BLOCKS * BLOCK || !row.get().starts_with('{') {
-                    return Err(A::Error::custom("unsupported vault row"));
-                }
-                let span = row
-                    .get()
-                    .as_ptr()
-                    .addr()
-                    .checked_sub(base)
-                    .and_then(|start| start.checked_add(row.get().len()).map(|end| start..end))
-                    .filter(|span| span.end <= self.bytes.len());
-                rows.push(span.ok_or_else(|| A::Error::custom("invalid row bounds"))?);
-            }
             let bytes = self.bytes;
+            let base = bytes.as_ptr().addr();
+            // Only Ok(None) ends the stream. A syntax error, non-object or
+            // bad range invalidates the plan, even after a complete block.
+            let rows =
+                std::iter::from_fn(|| seq.next_element::<&RawValue>().transpose()).map(|row| {
+                    let row = row.ok()?.get();
+                    if !row.starts_with('{') {
+                        return None;
+                    }
+                    let start = row.as_ptr().addr().checked_sub(base)?;
+                    let end = start.checked_add(row.len())?;
+                    (end <= bytes.len()).then_some(start..end)
+                });
             self.plan
-                .array(kind, &rows, |kind, count, span: Range<usize>| {
+                .scan_array(kind, rows, |kind, count, span: Range<usize>| {
                     let tag = match kind {
                         Kind::Contact => 1,
                         Kind::Message => 2,
@@ -125,7 +123,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
                         .finalize()
                         .into()
                 })
-                .ok_or_else(|| A::Error::custom("too many vault blocks"))
+                .ok_or_else(|| A::Error::custom("invalid or excessive vault rows"))
         } else {
             for _ in 0..MAX_CONVERSATIONS {
                 if seq
@@ -264,6 +262,21 @@ mod tests {
             r#"[[],[]]"#,
         ] {
             assert!(call(raw.as_bytes(), &[]).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn invalid_row_after_a_proven_block_cannot_be_treated_as_end_of_array() {
+        let rows = [r#"{"id":1}"#; conest_core::vault_validation::BLOCK].join(",");
+        let prefix = format!(r#"{{"contacts":[],"conversations":[{{"messages":[{rows}"#);
+        let valid = format!("{prefix}]}}]}}");
+        let (_, prior) = call(valid.as_bytes(), &[]).unwrap();
+        assert_eq!(prior.len(), 32);
+        for tail in [",null]}]}", ",[]]}]}", ",]}]}", ",{", ",{\"bad\":]}]}"] {
+            let mut work = format!("{prefix}{tail}").into_bytes();
+            let original = work.clone();
+            assert!(project(&mut work, &prior, MAX_BLOCKS).is_none(), "{tail}");
+            assert_eq!(work, original);
         }
     }
 

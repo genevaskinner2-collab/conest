@@ -32,7 +32,7 @@ extension _HistoryRecovery on MessengerController {
     if (!_ownSyncAllowsHistory(chat)) return null;
     if (chat == 'saved') return 'saved';
     if (chat.startsWith('group:')) {
-      final group = _groupById(chat.substring(6));
+      final group = _historyGroup(chat.substring(6));
       if (group == null || !isActiveInGroup(group)) return null;
       return _historyStamp([
         chat,
@@ -40,7 +40,7 @@ extension _HistoryRecovery on MessengerController {
         group.membershipVersion,
       ]);
     }
-    final contact = _contactByDeviceId(chat);
+    final contact = _indexedContactByDeviceId(chat);
     if (contact == null ||
         !MessengerController._historyContactEligible(contact)) {
       return null;
@@ -145,7 +145,6 @@ extension _HistoryRecovery on MessengerController {
         _historyInactive) {
       return;
     }
-    final shown = _historyChats.toSet();
     for (final record in _snapshot.historyRecovery.take(maxAccountDevices)) {
       final peer = record['peer'];
       final active = record['active'];
@@ -195,7 +194,7 @@ extension _HistoryRecovery on MessengerController {
         final taken = entry['taken'];
         final raw = entry['cursor'];
         if (chat is! String ||
-            !shown.contains(chat) ||
+            !_canRequestHistory(chat, peer) ||
             slots.containsKey(chat) ||
             generation is! int ||
             generation < 1 ||
@@ -253,7 +252,7 @@ extension _HistoryRecovery on MessengerController {
       }
       final queue = waiting
           .whereType<String>()
-          .where((chat) => shown.contains(chat) && !slots.containsKey(chat))
+          .where((chat) => !slots.containsKey(chat) && _canRequestHistory(chat, peer))
           .toSet();
       if (slots.isEmpty && queue.isEmpty) continue;
       _historyScopes[peer] = scope;

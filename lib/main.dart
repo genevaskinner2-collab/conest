@@ -459,7 +459,7 @@ Future<void> _openLockedProfile(
   final platformBridge = PlatformBridge();
   final controller = MessengerController(
     vaultStore: vaultStore,
-    allowBeamNotes: buildInfo.canaryFeatures &&
+    allowBeamNotes: buildInfo.decemberFeatures &&
         _debugRequest == null &&
         (Platform.isAndroid || Platform.isWindows) &&
         switch (profile.mode) {
@@ -513,7 +513,7 @@ Future<void> _openLockedProfile(
     // next start must not call it a crash.
     onHandOver: () async {
       CrashCatcher.instance.markUpdating();
-      await controller.flushPendingChanges();
+      await controller.saveForUpdate();
     },
     onHandOverFailed: CrashCatcher.instance.markRunning,
   );
@@ -1685,7 +1685,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
                         ? clientOnlyHome(
                             widget.controller,
                             palette,
-                            canaryFeatures: widget.buildInfo.canaryFeatures,
+                            canaryFeatures: widget.buildInfo.decemberFeatures,
                           )!
                         : _controllerHasIdentity && _controllerNeedsMode
                         ? UserModeScreen(
@@ -2234,6 +2234,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _lanLobbySelected = false;
   ({
     String seed,
+    Object? session,
     GlobalKey<NavigatorState> key,
     ValueChanged<BuildContext> open,
   })? _provider;
@@ -2328,7 +2329,7 @@ class _HomeScreenState extends State<HomeScreen> {
       context,
       widget.controller,
       conversationId,
-      canaryFeatures: widget.buildInfo.canaryFeatures,
+      canaryFeatures: widget.buildInfo.decemberFeatures,
     )) {
       return;
     }
@@ -2580,7 +2581,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _selectProvider(NetworkChat chat) {
     final seed = '${chat.network}:${chat.id}';
-    if (_provider?.seed == seed) return;
+    if (_provider?.seed == seed && identical(_provider?.session, chat.session)) {
+      return;
+    }
     setState(() {
       _selectedContactId = null;
       _selectedGroupId = null;
@@ -2589,6 +2592,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _detailsPaneOpen = false;
       _provider = (
         seed: seed,
+        session: chat.session,
         key: GlobalKey<NavigatorState>(),
         open: chat.open,
       );
@@ -2715,7 +2719,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await _openDestination<void>(
       form: true,
       builder: (context) => GroupDetailsDialog(
-        canaryFeatures: widget.buildInfo.canaryFeatures,
+        canaryFeatures: widget.buildInfo.decemberFeatures,
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
         palette: widget.palette,
@@ -3776,7 +3780,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           .toDouble();
                       if (!isWide && selectedContact != null) {
                         return _ChatPanel(
-                          canaryFeatures: widget.buildInfo.canaryFeatures,
+                          canaryFeatures: widget.buildInfo.decemberFeatures,
                           telegramLayout:
                               widget.themeController.shell ==
                               ConestShell.courier,
@@ -3853,11 +3857,13 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: switch (widget.themeController.shell) {
                           ConestShell.courier => _CourierHome(
                             key: _courierKey,
-                            selectedProvider: provider?.seed,
+                            selectedProvider: provider == null
+                                ? null
+                                : (seed: provider.seed, session: provider.session),
                             onProviderSelected: _selectProvider,
                             controller: widget.controller,
                             palette: palette,
-                            canaryFeatures: widget.buildInfo.canaryFeatures,
+                            canaryFeatures: widget.buildInfo.decemberFeatures,
                             wide: isWide,
                             selectedContactId: _selectedContactId,
                             selectedGroupId: _selectedGroupId,
@@ -4015,7 +4021,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                         ))
                                       : _EmptyChatState(palette: palette))
                                   : _ChatPanel(
-                                      canaryFeatures: widget.buildInfo.canaryFeatures,
+                                      canaryFeatures: widget.buildInfo.decemberFeatures,
                                       telegramLayout:
                                           widget.themeController.shell ==
                                           ConestShell.courier,
@@ -4082,7 +4088,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           Expanded(child: home),
                         ],
                       );
-                      if (resizableSidebar && widget.buildInfo.canaryFeatures) {
+                      if (resizableSidebar && widget.buildInfo.decemberFeatures) {
                         return CourierFolderShortcuts(
                           onStep: (direction) {
                             if (visibleCall == null) {
@@ -4752,7 +4758,7 @@ class _CourierHome extends StatefulWidget {
   final ConestPalette palette;
   final bool canaryFeatures;
   final bool wide;
-  final String? selectedProvider;
+  final ({String seed, Object? session})? selectedProvider;
   final ValueChanged<NetworkChat> onProviderSelected;
   final String? selectedContactId;
   final String? selectedGroupId;
@@ -5784,7 +5790,8 @@ class _CourierHomeState extends State<_CourierHome> {
             preview: null,
             at: chat.at,
             unread: chat.unread,
-            selected: widget.selectedProvider == '${source.id}:${chat.id}',
+            selected: widget.selectedProvider?.seed == '${source.id}:${chat.id}' &&
+                identical(widget.selectedProvider?.session, chat.session),
             isGroup: chat.isGroup,
             network: (label: source.label, chat: chat),
             group: null,
@@ -8032,8 +8039,10 @@ class CreateGroupDialog extends StatefulWidget {
 class _CreateGroupDialogState extends State<CreateGroupDialog> {
   final _titleController = TextEditingController();
   final _search = TextEditingController();
-  // Sort once for this picker. Creation resolves IDs against current contacts.
-  late final _choices = _contactChoices(widget.controller);
+  // Keep the rows shown when roles were assigned for the controller to check.
+  late final _choices = _contactChoices(widget.controller)
+      .where((choice) => choice.$2.canInviteToGroup)
+      .toList(growable: false);
   late var _matches = _choices;
   final Set<String> _selectedDeviceIds = <String>{};
   final Map<String, GroupMemberRole> _selectedRoles =
@@ -8053,9 +8062,10 @@ class _CreateGroupDialogState extends State<CreateGroupDialog> {
     }
     setState(() => _creating = true);
     try {
-      final members = widget.controller.contacts
-          .where((contact) => _selectedDeviceIds.contains(contact.deviceId))
-          .toList(growable: false);
+      final members = [
+        for (final (_, contact) in _choices)
+          if (_selectedDeviceIds.contains(contact.deviceId)) contact,
+      ];
       final group = await widget.controller.createGroup(
         title: _titleController.text,
         members: members,
@@ -8182,6 +8192,7 @@ class _CreateGroupDialogState extends State<CreateGroupDialog> {
                 children: [
                   TextField(
                     controller: _titleController,
+                    autofocus: true,
                     textInputAction: TextInputAction.next,
                     decoration: InputDecoration(labelText: l.groupTitle),
                     onChanged: (_) => setState(() {}),
@@ -8722,7 +8733,7 @@ class _GroupDetailsDialogState extends State<GroupDetailsDialog> {
         !currentGroup.isDissolved &&
         currentGroup.memberAccounts.isNotEmpty;
     final addable = widget.controller.contacts
-        .where((contact) => !activeIds.contains(contact.deviceId))
+        .where((contact) => contact.canInviteToGroup && !activeIds.contains(contact.deviceId))
         .toList(growable: false);
     final myId = widget.controller.identity?.deviceId;
     String mapLabel(String id) {
@@ -10116,6 +10127,24 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
       album.forEach(_selection.add);
     }
   });
+
+  // The list owns the touch gesture. Expose a separate assistive action
+  // for each row without competing with a drag across multiple rows.
+  Widget _mobileRangeTarget(int index, ChatMessage message, Widget bubble) {
+    final album = bubble is _AlbumBubble ? bubble : null;
+    return MessageRangeTarget(
+      index: index,
+      length: album?.members.length ?? 1,
+      child: Semantics(
+        container: true,
+        selected: album?.selected ?? _selection.ids.contains(message.id),
+        onLongPress: album == null
+            ? () => _toggleMessageSelection(message)
+            : () => _toggleAlbumSelection(album.members),
+        child: bubble,
+      ),
+    );
+  }
 
   void _clearMessageSelection() {
     if (_selectionMode) setState(_resetSelection);
@@ -11958,11 +11987,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                               );
                         final messageBubble = _desktopPointer
                             ? bubbleContent
-                            : MessageRangeTarget(
-                                index: chronoIndex,
-                                length: bubbleContent is _AlbumBubble ? bubbleContent.members.length : 1,
-                                child: bubbleContent,
-                              );
+                            : _mobileRangeTarget(chronoIndex, message, bubbleContent);
                         final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
                                 key: ValueKey('reply-swipe-${message.id}'),
@@ -14147,11 +14172,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                               );
                         final messageBubble = _desktopPointer
                             ? bubbleContent
-                            : MessageRangeTarget(
-                                index: chronoIndex,
-                                length: bubbleContent is _AlbumBubble ? bubbleContent.members.length : 1,
-                                child: bubbleContent,
-                              );
+                            : _mobileRangeTarget(chronoIndex, message, bubbleContent);
                         final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
                                 key: ValueKey('reply-swipe-${message.id}'),
@@ -17368,7 +17389,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     // Every category is a page: a sidebar on wide windows, a list of
     // pages on phones. The simplest mode keeps one short page.
     final categorized = !simple;
-    final links = widget.updateService.buildInfo.canaryFeatures &&
+    final links = widget.updateService.buildInfo.decemberFeatures &&
             widget.controller.userMode.showsNetworkDetail
         ? _carrierLinks
         : null;
@@ -17608,7 +17629,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 if (widget
                                     .updateService
                                     .buildInfo
-                                    .canaryFeatures)
+                                    .decemberFeatures)
                                   ListenableBuilder(
                                     listenable: Listenable.merge([
                                       widget.controller,
@@ -18013,7 +18034,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         title: l10nOf(context).uiDevicesDF485C,
                         child: DevicesPanel(
                           controller: widget.controller,
-                          canaryFeatures: widget.updateService.buildInfo.canaryFeatures,
+                          canaryFeatures: widget.updateService.buildInfo.decemberFeatures,
+                          allowPrivateHolder: widget.updateService.buildInfo.canaryFeatures,
                           onScan: widget.controller.supportsScanner
                               ? () => Navigator.of(context).push<String>(
                                   MaterialPageRoute(
@@ -18064,7 +18086,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             SetupBanner(
                               controller: widget.controller,
                               inSettings: true,
-                              showSaved: widget.updateService.buildInfo.canaryFeatures,
+                              showSaved: widget.updateService.buildInfo.decemberFeatures,
                             ),
                             if (widget.controller.userMode.showsNetworkDetail)
                               ListTile(
@@ -18118,7 +18140,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                       !identical(widget.controller, settingsController) ||
                                       !identical(settingsController.identity, identity) ||
                                       !settingsController.userMode.showsNetworkDetail ||
-                                      !widget.updateService.buildInfo.canaryFeatures ||
+                                      !widget.updateService.buildInfo.decemberFeatures ||
                                       !identity.connectivity.lanEnabled || _busy) {
                                     return;
                                   }
@@ -18310,7 +18332,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             if (widget.controller.matrixCarrierAvailable)
                               MatrixAccountPanel(controller: widget.controller),
                             const SizedBox(height: 12),
-                            CableLinksPanel(controller: widget.controller),
+                            CableLinksPanel(
+                              controller: widget.controller,
+                              buildInfo: widget.updateService.buildInfo,
+                            ),
                             NostrCarrierPanel(
                               key: links?.anchor(TransportKind.nostr),
                               controller: widget.controller,
@@ -22192,16 +22217,18 @@ class _AlbumBubble extends StatelessWidget {
     );
     final toggle = onToggleMember;
     final checked = selectedIds.contains(m.id);
-    final tile = GestureDetector(
-      key: ValueKey('album-item-${m.id}'),
-      behavior: HitTestBehavior.opaque,
-      onTap: selectionMode && toggle != null ? () => toggle(m) : null,
-      onSecondaryTapUp: (details) =>
-          _showMemberMenu(context, details.globalPosition, m, row),
-      child: selectionMode
-          ? Semantics(
-              selected: checked,
-              child: Stack(
+    final tile = Semantics(
+      container: !_desktopPointer,
+      selected: selectionMode || !_desktopPointer ? checked : null,
+      onLongPress: _desktopPointer || toggle == null ? null : () => toggle(m),
+      child: GestureDetector(
+        key: ValueKey('album-item-${m.id}'),
+        behavior: HitTestBehavior.opaque,
+        onTap: selectionMode && toggle != null ? () => toggle(m) : null,
+        onSecondaryTapUp: (details) =>
+            _showMemberMenu(context, details.globalPosition, m, row),
+        child: selectionMode
+            ? Stack(
                 fit: StackFit.expand,
                 children: [
                   AbsorbPointer(child: row),
@@ -22221,9 +22248,9 @@ class _AlbumBubble extends StatelessWidget {
                     ),
                   ),
                 ],
-              ),
-            )
-          : TooltipVisibility(visible: _desktopPointer, child: row),
+              )
+            : TooltipVisibility(visible: _desktopPointer, child: row),
+      ),
     );
     return _desktopPointer
         ? tile

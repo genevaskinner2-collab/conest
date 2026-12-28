@@ -21,6 +21,7 @@ pub mod quota;
 pub mod receipts;
 pub mod route_lifecycle;
 pub mod saved_recovery;
+pub mod settings;
 pub mod signed_accounts;
 pub mod sync_policy;
 pub mod transfer;

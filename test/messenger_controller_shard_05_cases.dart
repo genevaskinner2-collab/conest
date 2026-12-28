@@ -1299,6 +1299,17 @@ void registerMessengerControllerShard05() {
     await tester.pump();
     expect(ids, hasLength(2));
 
+    // The file and its enclosing album have independent assistive actions.
+    final actions = _selectionActionsFor(find.byKey(ValueKey('album-item-${ids.first}')));
+    expect(actions, findsNWidgets(2));
+    await _toggleThroughSemantics(tester, actions.first, selected: true);
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(tester.getSemantics(actions.last), isSemantics(isSelected: false));
+    await _toggleThroughSemantics(tester, actions.last, selected: true);
+    expect(find.text('2 selected'), findsOneWidget);
+    await _toggleThroughSemantics(tester, actions.last, selected: false);
+    expect(find.text('2 selected'), findsNothing);
+
     // Holding the file itself selects it even over transfer controls.
     Offset tile(int i) => tester.getCenter(find.byKey(ValueKey('album-item-${ids[i]}')));
     final hold = await tester.startGesture(tile(0));

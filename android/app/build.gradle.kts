@@ -27,6 +27,13 @@ val conestReleaseSigningConfigured =
 
 val isolatedLab = providers.environmentVariable("CONEST_ISOLATED_LAB").orNull == "true"
 
+val conestAndroidTargets =
+    (System.getenv("CON_ANDROID_TARGETS")
+        ?: "arm64-v8a,armeabi-v7a,x86,x86_64")
+        .split(',')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
 android {
     if (isolatedLab) {
         sourceSets.getByName("debug").manifest.srcFile("src/transportLab/AndroidManifest.xml")
@@ -57,11 +64,7 @@ android {
         // Only the ABIs Conest's own native code is built for: other ABIs'
         // plugin libraries (such as ML Kit's barcode reader) only add size.
         ndk {
-            abiFilters += (System.getenv("CON_ANDROID_TARGETS")
-                ?: "arm64-v8a,armeabi-v7a,x86,x86_64")
-                .split(',')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
+            abiFilters += conestAndroidTargets
         }
     }
 
@@ -116,13 +119,6 @@ android {
     }
 }
 
-val conestAndroidTargets =
-    (System.getenv("CON_ANDROID_TARGETS")
-        ?: "arm64-v8a,armeabi-v7a,x86,x86_64")
-        .split(',')
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-
 val conestAndroidSdk =
     providers.environmentVariable("ANDROID_SDK_ROOT").orNull
         ?: providers.environmentVariable("ANDROID_HOME").orNull
@@ -138,12 +134,24 @@ val conestAndroidSdk =
                 localProperties.getProperty("sdk.dir")
             }
         }
-val conestAndroidNdkHome =
-    providers.environmentVariable("ANDROID_NDK_HOME").orNull
-        ?: providers.environmentVariable("ANDROID_NDK_ROOT").orNull
-        ?: conestAndroidSdk?.let { sdk ->
-            File(sdk, "ndk/${android.ndkVersion}").takeIf { it.isDirectory }?.absolutePath
-        }
+// CI installs Flutter's exact NDK under ANDROID_HOME. A runner may also
+// export the path to a different preinstalled NDK. Match build_lyrebird.sh.
+val conestCi = providers.environmentVariable("CI").orNull == "true" ||
+    providers.environmentVariable("GITHUB_ACTIONS").orNull == "true"
+val conestInstalledNdk = listOfNotNull(
+    providers.environmentVariable("ANDROID_HOME").orNull,
+    conestAndroidSdk,
+).firstNotNullOfOrNull { sdk ->
+    File(sdk, "ndk/${android.ndkVersion}").takeIf { sdk.isNotBlank() && it.isDirectory }?.absolutePath
+}
+val conestExplicitNdk =
+    providers.environmentVariable("ANDROID_NDK_HOME").orNull?.takeIf { it.isNotBlank() }
+        ?: providers.environmentVariable("ANDROID_NDK_ROOT").orNull?.takeIf { it.isNotBlank() }
+val conestAndroidNdkHome = if (conestCi) {
+    conestInstalledNdk ?: conestExplicitNdk
+} else {
+    conestExplicitNdk ?: conestInstalledNdk
+}
 
 val buildConestNative by tasks.registering(Exec::class) {
     val repositoryRoot = rootProject.projectDir.parentFile
@@ -154,6 +162,7 @@ val buildConestNative by tasks.registering(Exec::class) {
         // can locate the NDK independently but does not expose this variable
         // to dependency build scripts on every supported version.
         environment("ANDROID_NDK_HOME", conestAndroidNdkHome)
+        environment("ANDROID_NDK_ROOT", conestAndroidNdkHome)
     }
     commandLine(
         buildList {
@@ -166,12 +175,22 @@ val buildConestNative by tasks.registering(Exec::class) {
             add("-o")
             add(outputDirectory.get().asFile.absolutePath)
             add("build")
+            add("--locked")
             add("--manifest-path")
             add(File(repositoryRoot, "native/conest_native/Cargo.toml").absolutePath)
             add("--release")
         }
     )
+    // A core-only change must invalidate the JNI task before Gradle packages
+    // its last output. Cargo handles incremental compilation inside the task.
+    inputs.property("androidTargets", conestAndroidTargets)
+    inputs.property("androidNdk", conestAndroidNdkHome ?: android.ndkVersion.orEmpty())
+    inputs.property("nativeBuildId", providers.environmentVariable("CONEST_BUILD_ID").orElse(""))
     inputs.files(
+        File(repositoryRoot, "Cargo.toml"),
+        File(repositoryRoot, "Cargo.lock"),
+        fileTree(File(repositoryRoot, "native/conest_core/src")),
+        File(repositoryRoot, "native/conest_core/Cargo.toml"),
         fileTree(File(repositoryRoot, "native/conest_native/src")),
         File(repositoryRoot, "native/conest_native/Cargo.toml"),
     )

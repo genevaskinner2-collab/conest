@@ -2,8 +2,13 @@
 that passed. A run is named by its label (transport and order, such as
 "nostr-normal"), so the same run is compared with itself.
 
+  python3 gate.py preflight <baseline.json> <label> ...
+  python3 gate.py qualify <baseline.json> <archive.json> [--budgets] <label>=<run folder> ...
   python3 gate.py record <out.json> <label>=<run folder> ...
   python3 gate.py check <baseline.json> [--budgets] <label>=<run folder> ...
+
+Qualification requires a complete baseline before any lab operations. It
+archives and promotes only the exact reports checked, all from one build.
 
 `check` prints each regression and exits 1 when there is one; with no
 baseline yet (the file missing) it only checks that every device reported.
@@ -11,7 +16,10 @@ With --budgets (the full gate, before a stable) the app's own stutter and
 latency must also stay within fixed budgets, whatever the baseline.
 """
 import json
+import os
 import pathlib
+import re
+import tempfile
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -48,7 +56,10 @@ def _reports(folder):
 
 def metrics(folder):
     """The numbers one run is judged by."""
-    reports = _reports(folder)
+    return _metrics(_reports(folder))
+
+
+def _metrics(reports):
     out = {
         "devices": sorted(reports),
         "texts_out": 0,
@@ -181,38 +192,147 @@ def regressions(current, baseline, budgets=False):
     return why
 
 
-def _runs(args):
+def _baseline(path, labels):
+    try:
+        baseline = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise SystemExit("Missing or unreadable gate baseline.") from None
+    if not labels or len(set(labels)) != len(labels) or not isinstance(baseline, dict):
+        raise SystemExit("Invalid gate plan or baseline.")
+    for label in labels:
+        row = baseline.get(label)
+        if (not isinstance(row, dict) or
+                not set(DEVICES).issubset(row.get("devices") or []) or
+                not {"texts_out", "texts_in", "texts_confirmed", "files_complete",
+                     "files_in", "failed_steps", "missed_deadlines", "frame_trouble"} <= row.keys() or
+                (label.endswith("-burst") and not row["texts_out"])):
+            raise SystemExit(f"{label}: missing or incomplete baseline.")
+    return baseline
+
+
+def _validate_burst(label, order, reports, devices):
+    # lab.sh starts the group owner last. Its creation result ties every
+    # participant to this run even if a stale folder has the same build.
+    owner = "android" if order == "reverse" else "windows"
+    created = [(name, step.get("result")) for name, report in reports.items()
+               for step in report.get("steps", []) if step.get("step") == "group" and step.get("ok")]
+    if len(created) != 1 or created[0][0] != owner or not created[0][1]:
+        raise SystemExit(f"{label}: missing or incorrect group owner.")
+    for name, report in reports.items():
+        others = devices - {report["deviceId"]}
+        chats = report.get("chats", [])
+        direct = [chat.get("deviceId") for chat in chats if not chat.get("group")]
+        groups = [chat.get("groupId") for chat in chats if chat.get("group")]
+        if len(direct) != len(others) or set(direct) != others or groups != [created[0][1]]:
+            raise SystemExit(f"{label}: missing peers or mismatched group on {name}.")
+        for chat in chats:
+            numbers = [int(match[1]) for msg in chat.get("messages", [])
+                       if msg.get("outbound") and
+                       (match := re.match(r"lab burst ([0-9]+) from ", msg.get("body") or ""))]
+            if sorted(numbers) != list(range(1, 21)):
+                raise SystemExit(f"{label}: incomplete or duplicate burst on {name}.")
+        # A route may cap direct files. Preserve its explicit skipped step,
+        # distinct from a missing attempt or evidence of received bytes.
+        steps = [s.get("step") or "" for s in report.get("steps", [])]
+        for mib in (1, 10, 50):
+            for prefix, total in (("burst file ", len(others)), ("burst group file ", 1)):
+                attempts = [s for s in steps if s.startswith(prefix) and s.endswith(f" {mib << 20}")]
+                if len(attempts) != total or len(set(attempts)) != total:
+                    raise SystemExit(f"{label}: missing or repeated {mib} MiB file step on {name}.")
+
+
+def _validate_reports(label, reports, build):
+    route, order, kind = label.split("-")
+    if route == "all":
+        route = ""
+    if not set(DEVICES).issubset(reports):
+        raise SystemExit(f"{label}: missing device report.")
+    devices = set()
+    for name, report in reports.items():
+        identity = report.get("deviceId")
+        if not identity or identity in devices:
+            raise SystemExit(f"{label}: missing or repeated device identity.")
+        devices.add(identity)
+        build = build or report.get("build")
+        if not build or report.get("build") != build:
+            raise SystemExit(f"{label}: missing or different build on {name}.")
+        if (report.get("kind") != kind or report.get("deadlineReached") or
+                (report.get("onlyTransport") or "") != route):
+            raise SystemExit(f"{label}: incomplete or mismatched run on {name}.")
+        if kind == "burst":
+            outgoing = [msg for chat in report.get("chats", [])
+                        for msg in chat.get("messages", []) if msg.get("outbound")]
+            if not any(msg.get("file") for msg in outgoing):
+                raise SystemExit(f"{label}: no outgoing file on {name}.")
+    if kind == "burst":
+        _validate_burst(label, order, reports, devices)
+    return build
+
+
+def _promote(path, archive, runs):
+    # The archived report must exist before the last passing baseline changes.
+    payload = json.dumps(runs, indent=1, sort_keys=True)
+    with archive.open("x") as stream:
+        stream.write(payload)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = pathlib.Path(tmp) / path.name
+        with pending.open("w") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(path)
+
+
+def _runs(args, *, qualifying=False):
     runs = {}
+    build = os.getenv("CONEST_GATE_BUILD") if qualifying else None
     for arg in args:
         label, _, folder = arg.partition("=")
         if not folder:
             raise SystemExit(f"not label=folder: {arg}")
-        runs[label] = metrics(folder)
+        reports = _reports(folder)
+        if qualifying:
+            build = _validate_reports(label, reports, build)
+        runs[label] = _metrics(reports)
+        if qualifying:
+            runs[label]["build"] = build
         if label.endswith("-calls"):
-            runs[label]["call_problems"] = call_evidence.problems(_reports(folder))
+            runs[label]["call_problems"] = call_evidence.problems(reports)
     return runs
 
 
 def main(argv):
-    if len(argv) < 3 or argv[0] not in ("record", "check"):
+    if len(argv) < 3 or argv[0] not in ("record", "check", "preflight", "qualify"):
         raise SystemExit(__doc__)
     path = pathlib.Path(argv[1])
     rest = argv[2:]
+    if argv[0] == "preflight":
+        _baseline(path, rest)
+        return 0
+    qualifying = argv[0] == "qualify"
+    if qualifying:
+        archive = pathlib.Path(rest.pop(0))
     budgets = "--budgets" in rest
-    runs = _runs([arg for arg in rest if arg != "--budgets"])
+    args = [arg for arg in rest if arg != "--budgets"]
+    if qualifying:
+        baseline = _baseline(path, [arg.partition("=")[0] for arg in args])
+    runs = _runs(args, qualifying=qualifying)
     if argv[0] == "record":
         if any(run.get("call_problems") for run in runs.values()):
             print("Incomplete call evidence. Baseline unchanged.")
             return 1
         path.write_text(json.dumps(runs, indent=1, sort_keys=True))
         return 0
-    baseline = json.loads(path.read_text()) if path.exists() else {}
+    if not qualifying:
+        baseline = json.loads(path.read_text()) if path.exists() else {}
     failed = False
     for label, current in runs.items():
         why = regressions(current, baseline.get(label), budgets=budgets)
         status = "REGRESSION" if why else "ok"
         print(f"{label}: {status}" + ("" if not why else ": " + "; ".join(why)))
         failed |= bool(why)
+    if not failed and qualifying:
+        _promote(path, archive, runs)
     return 1 if failed else 0
 
 

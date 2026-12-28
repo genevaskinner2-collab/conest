@@ -7,11 +7,32 @@ import 'package:conest/src/local_relay_node.dart';
 import 'package:conest/src/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Future<int> _freePort() async {
-  final probe = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
-  final port = probe.port;
-  await probe.close();
-  return port;
+// TCP and UDP have separate ephemeral port allocators. Hold both until
+// the fixture is ready. Never retry a failure from the node under test.
+Future<RawDatagramSocket> _holdRelayPort() async {
+  for (var attempt = 0; ; attempt++) {
+    final tcp = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+    try {
+      return await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        tcp.port,
+        reuseAddress: false,
+      );
+    } on SocketException catch (error) {
+      if (attempt >= 7 ||
+          !const {48, 98, 10048}.contains(error.osError?.errorCode)) {
+        rethrow;
+      }
+    } finally {
+      await tcp.close();
+    }
+  }
+}
+
+Future<void> _releaseRelayPort(RawDatagramSocket socket) async {
+  final closed = socket.drain<void>();
+  socket.close();
+  await closed;
 }
 
 RelayEnvelope _envelope(String id, int payloadBytes) => RelayEnvelope(
@@ -154,7 +175,9 @@ void main() {
   test('overlapping starts bind the port once', () async {
     final node = LocalRelayNode();
     addTearDown(node.stop);
-    final port = await _freePort();
+    final reservation = await _holdRelayPort();
+    final port = reservation.port;
+    await _releaseRelayPort(reservation);
     // A poll and Check Paths starting the node together used to bind twice
     // and fail with "shared flag" on the second bind.
     await Future.wait([node.start(port), node.start(port), node.start(port)]);
@@ -167,18 +190,22 @@ void main() {
   test('a port held elsewhere fails cleanly and can be retried', () async {
     final node = LocalRelayNode();
     addTearDown(node.stop);
-    final port = await _freePort();
-    final blocker = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      port,
-      reuseAddress: false,
-    );
-    // TCP binds, UDP does not: nothing may stay half bound.
-    await expectLater(node.start(port), throwsA(isA<SocketException>()));
-    expect(node.isRunning, isFalse);
-    blocker.close();
+    final blocker = await _holdRelayPort();
+    final port = blocker.port;
+    try {
+      // TCP binds, UDP does not: nothing may stay half bound.
+      await expectLater(node.start(port), throwsA(isA<SocketException>()));
+      expect(node.isRunning, isFalse);
+      expect(node.port, isNull);
+      final tcp = await ServerSocket.bind(InternetAddress.anyIPv4, port);
+      await tcp.close();
+    } finally {
+      await _releaseRelayPort(blocker);
+    }
     await node.start(port);
     expect(node.isRunning, isTrue);
+    expect(node.port, port);
+    expect(node.udpSocketForTesting?.port, port);
   });
 
   test('a UDP fetch answers with what fits in one datagram, and the rest '

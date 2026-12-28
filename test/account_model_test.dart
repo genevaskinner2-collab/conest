@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:conest/src/account/account_contacts.dart';
 import 'package:conest/src/account/account_model.dart';
+import 'package:conest/src/contact_core.dart' show ContactRosterAction;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -437,6 +438,50 @@ void main() {
       )).toJson(),
     };
 
+    test('a concurrent newer list cannot erase a verified removal', () async {
+      final s = await setUp();
+      final pin = s.account.publicKeyBase64;
+      final delayed = await verifyAccountDevices(
+        accountId: 'acc-1',
+        anchorDeviceId: 'dev-1',
+        anchorSigningKeyBase64: s.anchor.publicKey,
+        knownAccountKeyBase64: pin,
+        knownVersion: 5,
+        knownRevoked: const [],
+        fromAnchor: true,
+        payload: await statement(
+          s.account,
+          null,
+          [s.anchorCert],
+          version: 6,
+          revoked: {'dev-2': now},
+        ),
+      );
+      expect(delayed!.revocationsOnly, isFalse);
+      expect(
+        delayed.recheck(pinnedKey: pin, version: 5, revoked: const []),
+        ContactRosterAction.update,
+      );
+      for (final version in [6, 7, 5000]) {
+        expect(
+          delayed.recheck(pinnedKey: pin, version: version, revoked: const []),
+          ContactRosterAction.revokeOnly,
+        );
+        expect(
+          delayed.recheck(
+            pinnedKey: pin,
+            version: version,
+            revoked: const ['dev-2'],
+          ),
+          ContactRosterAction.ignore,
+        );
+      }
+      expect(
+        delayed.recheck(pinnedKey: _key(7), version: 5, revoked: const []),
+        ContactRosterAction.ignore,
+      );
+    });
+
     test('a new account key is learned from the pinned device key', () async {
       final s = await setUp();
       final update = await verifyAccountDevices(
@@ -649,6 +694,14 @@ void main() {
       );
       expect(far?.revocationsOnly, isTrue);
       expect(far?.list.revoked.keys, ['dev-stolen']);
+      expect(
+        far!.recheck(
+          pinnedKey: s.account.publicKeyBase64,
+          version: 4999,
+          revoked: const [],
+        ),
+        ContactRosterAction.revokeOnly,
+      );
       // The owner revokes it with a lower version: still applied, as a
       // revocation only.
       final revocation = await check(

@@ -1,18 +1,38 @@
 //! Three bits per row, low-order row first. The remaining arguments are
 //! bit masks. At most one bounded leaf call for a 20-row page.
-use conest_core::contacts::{Action, Local, Page};
+use conest_core::contacts::{Action, Local, plan_page};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_contact_page_v1(count: i64, states: i64, removed: i64, room: i64) -> i64 {
-    if !(0..=20).contains(&count) || states >> (count * 3) != 0 || removed >> count != 0 {
+    conest_contact_page_v2(count, states, removed, room, 4096, 0)
+}
+
+/// Additional capacity for proposal evidence and a mask of rows whose
+/// evidence slots are already occupied by the same device IDs.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_page_v2(
+    count: i64,
+    states: i64,
+    removed: i64,
+    room: i64,
+    evidence: i64,
+    recorded: i64,
+) -> i64 {
+    if !(0..=20).contains(&count) || states >> (count * 3) != 0 {
         return -1;
     }
-    let Some(mut page) = u16::try_from(room).ok().and_then(Page::new) else {
+    let (Ok(removed), Ok(room), Ok(evidence), Ok(recorded)) = (
+        u32::try_from(removed),
+        u16::try_from(room),
+        u16::try_from(evidence),
+        u32::try_from(recorded),
+    ) else {
         return -1;
     };
-    let mut result = 0;
-    for i in 0..count {
-        let local = match (states >> (i * 3)) & 7 {
+    let mut rows = [Local::Protected; 20];
+    let input = &mut rows[..count as usize];
+    for (i, row) in input.iter_mut().enumerate() {
+        *row = match (states >> (i * 3)) & 7 {
             0 => Local::Protected,
             1 => Local::Vacant,
             2 => Local::SameSource,
@@ -20,7 +40,13 @@ pub extern "C" fn conest_contact_page_v1(count: i64, states: i64, removed: i64, 
             4 => Local::CurrentPreferred,
             _ => return -1,
         };
-        let code = match page.next_action(local, removed & (1 << i) != 0) {
+    }
+    let Some(actions) = plan_page(input, removed, room, evidence, recorded) else {
+        return -1;
+    };
+    let mut result = 0;
+    for (i, action) in actions[..input.len()].iter().enumerate() {
+        let code = match action {
             Action::Keep => 0,
             Action::Propose => 1,
             Action::Revise => 2,
@@ -82,6 +108,23 @@ mod tests {
             page(3, 1 | (2 << 3) | (4 << 6), 7, 0),
             4 | (3 << 3) | (3 << 6)
         );
+    }
+
+    #[test]
+    fn evidence_slots_are_checked_before_narrowing() {
+        use super::conest_contact_page_v2 as admit;
+        assert_eq!(admit(2, 9, 2, 2, 1, 0), 4 << 3);
+        assert_eq!(admit(2, 9, 2, 2, 1, 2), 1 | (4 << 3));
+        assert_eq!(admit(2, 9, 2, 2, 0, 1), 1);
+        assert_eq!(admit(2, 9, 2, 2, 0, 4), -1);
+        for invalid in [-1, 4097, 65536, 1 << 32, i64::MAX] {
+            assert_eq!(admit(2, 9, 2, 2, invalid, 0), -1);
+            assert_eq!(admit(2, 9, 2, 2, 1, invalid), -1);
+            assert_eq!(admit(2, 9, invalid, 2, 1, 0), -1);
+        }
+        let states = ((1_i64 << 60) - 1) / 7;
+        assert_eq!(admit(20, states, 1 << 19, 20, 1, 0), 4 << 57);
+        assert_eq!(admit(20, states, 0, 20, 20, 0), page(20, states, 0, 20));
     }
 
     #[test]
@@ -270,5 +313,46 @@ mod capacity_tests {
         assert_eq!(space(256, 64, 1, 1), 1);
         assert_eq!(space(256, 0, 1, 0), 2);
         assert_eq!(space(256, 0, 0, 0), 3);
+    }
+}
+
+/// Flags record the existing account pin, new revocations and an earlier
+/// restriction to revocations, respectively. No key material crosses FFI.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_roster_v1(current: i64, offered: i64, flags: i64) -> i64 {
+    use conest_core::contacts::{RosterAction::*, roster_action};
+    let (Ok(current), Ok(offered)) = (u32::try_from(current), u32::try_from(offered)) else {
+        return -1;
+    };
+    if flags & !7 != 0 {
+        return -1;
+    }
+    match roster_action(
+        current,
+        offered,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+    ) {
+        Some(Ignore) => 0,
+        Some(Update) => 1,
+        Some(RevokeOnly) => 2,
+        None => -1,
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::conest_contact_roster_v1 as action;
+
+    #[test]
+    fn roster_version_and_flags_never_wrap() {
+        assert_eq!(action(-1, 1, 0), -1);
+        assert_eq!(action(0, 1 << 32, 0), -1);
+        assert_eq!(action(0, 1, 8), -1);
+        assert_eq!(action(1, 1, 1), 0);
+        assert_eq!(action(1, 2, 1), 1);
+        assert_eq!(action(1, 2, 7), 2);
+        assert_eq!(action(2, 1, 3), 2);
     }
 }

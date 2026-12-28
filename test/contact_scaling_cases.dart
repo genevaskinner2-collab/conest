@@ -168,6 +168,29 @@ class _AutomaticDownloadsController extends Fake implements MessengerController 
   }
 }
 
+Finder _selectionActionsFor(Finder content) => find.ancestor(
+  of: content,
+  matching: find.byWidgetPredicate(
+    (widget) => widget is Semantics &&
+        widget.properties.onLongPress != null &&
+        widget.properties.selected != null,
+  ),
+);
+
+Future<void> _toggleThroughSemantics(
+  WidgetTester tester,
+  Finder target, {
+  required bool selected,
+}) async {
+  final id = tester.getSemantics(target).id;
+  tester.semantics.longPress(find.semantics.byPredicate((node) => node.id == id));
+  await tester.pump();
+  expect(
+    tester.getSemantics(target),
+    isSemantics(hasLongPressAction: true, isSelected: selected),
+  );
+}
+
 void _registerContactScaling() {
   test('reading a backlog avoids repeated timeline searches', () async {
     final now = DateTime.utc(2026, 1, 1);
@@ -1235,6 +1258,12 @@ void _registerContactScaling() {
       await tester.pump();
       await tester.tap(find.text(group ? 'Team test' : 'Bob').first);
       await tester.pumpAndSettle();
+      final middle = _selectionActionsFor(find.text('Middle').last);
+      expect(middle, findsOneWidget);
+      await _toggleThroughSemantics(tester, middle, selected: true);
+      expect(find.text('1 selected'), findsOneWidget);
+      await _toggleThroughSemantics(tester, middle, selected: false);
+      expect(find.byKey(const ValueKey('selection-forward')), findsNothing);
       Offset at(String text) => tester.getCenter(find.text(text).last);
       final hold = await tester.startGesture(at('Last'));
       await tester.pump(const Duration(milliseconds: 600));

@@ -29,6 +29,7 @@ class NetworkChat {
     required String preview,
     bool Function()? previewVisible,
     required this.open,
+    this.session,
     this.at,
     this.unread = 0,
     this.isGroup = false,
@@ -40,8 +41,11 @@ class NetworkChat {
   /// The [NetworkChatSource.id] it comes from.
   final String network;
 
-  /// Unique within its network.
+  /// Unique within the account on this network.
   final String id;
+
+  /// A new session can reuse chat IDs, even when returning to the same user.
+  final Object? session;
   final String title;
   final String _preview;
   final bool Function()? _previewVisible;
@@ -391,6 +395,7 @@ class TelegramChatSource extends NetworkChatSource {
         NetworkChat(
           network: id,
           id: '${chat.id}',
+          session: login ?? client,
           title: telegramChatTitle(context, chat),
           preview: telegramPreview(context, chat.lastMessage),
           previewVisible: _previewCheck(client, login, chat, chat.lastMessage),
@@ -408,6 +413,7 @@ class TelegramChatSource extends NetworkChatSource {
             chat.id,
             client: client,
             actor: actor,
+            expectedLogin: login,
             canaryFeatures: canaryFeatures,
           ),
         ),

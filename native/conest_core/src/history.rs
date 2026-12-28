@@ -416,3 +416,84 @@ mod pull_tests {
         assert!(pull_window(&[], MAX_PULL_TIMEOUT_US + 1).is_none());
     }
 }
+
+/// Positions count local contact and group records, including rows filtered
+/// out by the caller. Only eligible chats consume the wire allowance. The
+/// next position is the first record the caller did not examine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DigestWindow {
+    pub start: u32,
+    pub slots: usize,
+    pub saved: bool,
+}
+
+/// Repeated status events within a cache lifetime must not walk through a
+/// whole address book. A restored cursor has no live cache. When the list
+/// shrinks under either cursor, start over without skipping the first row.
+pub fn digest_window(
+    rows: u32,
+    current: u32,
+    resume: u32,
+    age_ms: Option<u64>,
+    messages: bool,
+    saved: bool,
+) -> DigestWindow {
+    let candidate = match age_ms {
+        Some(0..20_000) => current,
+        _ => resume,
+    };
+    let start = if messages && candidate < rows {
+        candidate
+    } else {
+        0
+    };
+    let slots = if messages {
+        CHATS - usize::from(saved)
+    } else {
+        0
+    };
+    DigestWindow {
+        start,
+        slots,
+        saved,
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn short_bursts_share_a_window_but_restart_uses_the_next_position() {
+        let window = |age| digest_window(1_000, 255, 510, age, true, true);
+        assert_eq!(window(Some(0)).start, 255);
+        assert_eq!(window(Some(19_999)).start, 255);
+        assert_eq!(window(Some(20_000)).start, 510);
+        assert_eq!(window(None).start, 510);
+        assert_eq!(window(None).slots, 255);
+        assert!(window(None).saved);
+        for rows in [0, 1, 254, 255] {
+            for age in [None, Some(0)] {
+                assert_eq!(digest_window(rows, 255, 510, age, true, false).start, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn opt_out_never_grants_a_slot_and_saved_is_independent() {
+        for saved in [true, false] {
+            let off = digest_window(1000, 0, 250, None, false, saved);
+            assert_eq!(
+                off,
+                DigestWindow {
+                    start: 0,
+                    slots: 0,
+                    saved
+                }
+            );
+            let on = digest_window(1000, 0, 250, None, true, saved);
+            assert_eq!(on.slots + usize::from(on.saved), CHATS);
+            assert_eq!(on.start, 250);
+        }
+    }
+}

@@ -48,7 +48,7 @@ extension _HistoryCorrelation on MessengerController {
       final chat = item['chat'];
       final slot = _historyAskedAt[peer]?[chat];
       if (chat is! String ||
-          !_ownSyncAllowsHistory(chat) ||
+          !_ownSyncAllowsHistory(chat, peer: peer) ||
           _historyScopes[peer] != _historyScope(peer)) {
         return false;
       }

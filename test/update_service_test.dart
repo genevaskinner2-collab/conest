@@ -246,11 +246,18 @@ Future<String> _serveReleases(
   Future<void>? listGate,
   // Downloads of the app files are answered only once this completes.
   Future<void>? downloadGate,
+  List<int>? downloadBytes,
 }) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   addTearDown(server.close);
   final baseUrl = 'http://${server.address.host}:${server.port}';
   final files = <String, _ManifestFiles>{};
+  final app = _ManifestAssetFixture(
+    sha256Hex: downloadBytes == null
+        ? 'e' * 64
+        : sha256.convert(downloadBytes).toString(),
+    sizeBytes: downloadBytes?.length ?? 10,
+  );
   for (final (tag, _) in releases) {
     files[tag] =
         overrides?[tag] ??
@@ -258,14 +265,8 @@ Future<String> _serveReleases(
           tagName: tag,
           androidVersionCode: androidCodes[tag],
           assets: {
-            'conest-linux-x64-$tag.zip': _ManifestAssetFixture(
-              sha256Hex: 'e' * 64,
-              sizeBytes: 10,
-            ),
-            'conest-android-arm64-$tag.apk': _ManifestAssetFixture(
-              sha256Hex: 'e' * 64,
-              sizeBytes: 10,
-            ),
+            'conest-linux-x64-$tag.zip': app,
+            'conest-android-arm64-$tag.apk': app,
           },
         );
   }
@@ -296,13 +297,13 @@ Future<String> _serveReleases(
                       name: 'conest-linux-x64-$tag.zip',
                       baseUrl: baseUrl,
                       path: '/$tag.zip',
-                      size: 10,
+                      size: app.sizeBytes,
                     ),
                     _assetJson(
                       name: 'conest-android-arm64-$tag.apk',
                       baseUrl: baseUrl,
                       path: '/$tag.apk',
-                      size: 10,
+                      size: app.sizeBytes,
                     ),
                     ..._trustAssetsFor(
                       tag,
@@ -338,7 +339,7 @@ Future<String> _serveReleases(
         );
     } else if (path.endsWith('.apk') || path.endsWith('.zip')) {
       await downloadGate;
-      request.response.add(List<int>.filled(10, 1));
+      request.response.add(downloadBytes ?? List<int>.filled(10, 1));
     } else if (path.endsWith('-manifest.json')) {
       request.response.add(
         files[path.substring(1, path.length - 14)]!.manifestBytes,
@@ -1028,6 +1029,7 @@ void main() {
       tempDirectoryProvider: () async => tempDir,
       desktopUpdaterLauncher: (executable, arguments) async {
         expect(exited, isFalse);
+        expect(handedOver, isTrue);
         launchedExecutable = executable;
         launchedArguments = arguments;
         await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -1041,8 +1043,8 @@ void main() {
         exitCode = code;
       },
       onHandOver: () async {
-        expect(launcherFinished, isTrue);
-        // The app's save is waited for before it ends.
+        expect(launchedExecutable, isNull);
+        // The previous app must finish its save before the helper exists.
         await Future<void>.delayed(const Duration(milliseconds: 20));
         handedOver = true;
       },
@@ -1063,6 +1065,7 @@ void main() {
     final stagingDir = arguments[arguments.indexOf('--staging-dir') + 1];
     final bundleDir = arguments[arguments.indexOf('--bundle-dir') + 1];
     final appBinary = arguments[arguments.indexOf('--app-binary') + 1];
+    expect(arguments[arguments.indexOf('--data-root') + 1], supportDir.path);
     expect(
       await File(p.join(stagingDir, 'data', 'version.txt')).readAsString(),
       'v0.1.1',
@@ -1070,6 +1073,148 @@ void main() {
     expect(bundleDir, File(Platform.resolvedExecutable).parent.path);
     expect(appBinary, p.basename(Platform.resolvedExecutable));
   });
+
+  for (final platform in [
+    UpdateTargetPlatform.android,
+    UpdateTargetPlatform.linux,
+  ]) {
+    group('${platform.label} update handover', () {
+      late _FakePlatformBridge bridge;
+      late UpdateService service;
+      late Future<void> Function() save;
+      var saves = 0;
+      var restored = 0;
+      var launches = 0;
+      var exits = 0;
+      var failLaunch = false;
+
+      Future<void> prepare({
+        Duration timeout = const Duration(seconds: 3),
+      }) async {
+        final signer = await _ManifestSigner.create();
+        final url = await _serveReleases(
+          signer,
+          [('v0.1.1', false)],
+          downloadBytes: platform == UpdateTargetPlatform.android
+              ? utf8.encode('apk')
+              : _zipBytes({'conest_updater': utf8.encode('helper')}),
+        );
+        final root = await Directory.systemTemp.createTemp('conest-handover-');
+        addTearDown(() => root.delete(recursive: true));
+        bridge = _FakePlatformBridge();
+        saves = restored = launches = exits = 0;
+        failLaunch = false;
+        service = UpdateService(
+          buildInfo: ConestBuildInfo(
+            appName: 'Conest',
+            packageName: 'dev.conest.conest',
+            version: '0.1.0',
+            buildNumber: '1',
+            channel: UpdateChannel.stable,
+            isDebugBuild: false,
+          ),
+          targetPlatform: platform,
+          apiBaseUri: Uri.parse(url),
+          releaseManifestPublicKeyBase64: signer.publicKeyBase64,
+          applicationSupportDirectoryProvider: () async => root,
+          tempDirectoryProvider: () async => root,
+          platformBridge: bridge,
+          desktopUpdaterLauncher: (_, _) async {
+            launches++;
+            if (failLaunch) throw StateError('Launcher failed');
+          },
+          onHandOver: () {
+            saves++;
+            return save();
+          },
+          handOverTimeout: timeout,
+          onHandOverFailed: () => restored++,
+          exitCallback: (_) => exits++,
+        );
+        addTearDown(service.dispose);
+        expect(await service.checkForUpdate(), isTrue);
+      }
+
+      void expectRunning() {
+        expect(service.isDownloading, isFalse);
+        expect(service.downloadProgress, isNull);
+        expect(bridge.installedApkPath, isNull);
+        expect((saves, restored, launches, exits), (1, 1, 0, 0));
+      }
+
+      Future<void> retry() async {
+        save = () async {};
+        await service.downloadAndApplyAvailableUpdate();
+        expect(service.lastError, isNull);
+        expect((saves, restored), (2, 1));
+        if (platform == UpdateTargetPlatform.android) {
+          expect(bridge.installedApkPath, isNotNull);
+          expect((launches, exits), (0, 0));
+        } else {
+          expect((launches, exits), (1, 1));
+        }
+      }
+
+      test('a failed save stops launch and permits a fresh retry', () async {
+        await prepare();
+        save = () async => throw const FileSystemException('private path');
+        await service.downloadAndApplyAvailableUpdate();
+        expectRunning();
+        expect(service.lastError, contains('save'));
+        expect(service.lastError, isNot(contains('private path')));
+        await retry();
+      });
+
+      test('a timeout cannot launch later or overlap a retry', () async {
+        await prepare(timeout: const Duration(milliseconds: 20));
+        final pending = Completer<void>();
+        save = () => pending.future;
+        await service.downloadAndApplyAvailableUpdate();
+        expectRunning();
+        expect(service.lastError, contains('too long'));
+        await service.downloadAndApplyAvailableUpdate();
+        expectRunning();
+        pending.complete();
+        await Future<void>.delayed(Duration.zero);
+        expectRunning();
+        await retry();
+      });
+
+      test(
+        'refreshing the signed offer during a save cancels launch',
+        () async {
+          await prepare();
+          final previous = service.currentVerifiedRelease;
+          save = () async {
+            await service.checkForUpdate();
+          };
+          await service.downloadAndApplyAvailableUpdate();
+          expectRunning();
+          expect(service.currentVerifiedRelease, isNot(same(previous)));
+          expect(service.statusMessage, contains('available'));
+          await retry();
+        },
+      );
+
+      test('disposal during a save cancels launch', () async {
+        await prepare();
+        save = () async => service.dispose();
+        await service.downloadAndApplyAvailableUpdate();
+        expectRunning();
+      });
+
+      if (platform == UpdateTargetPlatform.linux) {
+        test('a failed helper launch restores the running marker', () async {
+          await prepare();
+          save = () async {};
+          failLaunch = true;
+          await service.downloadAndApplyAvailableUpdate();
+          expect(service.lastError, contains('Launcher failed'));
+          expect((saves, restored, launches, exits), (1, 1, 1, 0));
+        });
+      }
+    });
+  }
 
   test('signed release manifest failures block update selection', () async {
     Future<String?> runCase({

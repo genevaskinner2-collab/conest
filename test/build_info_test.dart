@@ -34,6 +34,10 @@ void main() {
     expect(build(UpdateChannel.nightly).canaryFeatures, isFalse);
     expect(build(UpdateChannel.stable).canaryFeatures, isFalse);
     expect(build(UpdateChannel.canary).debugProtocolId, isNull);
+    expect(build(UpdateChannel.nightly).decemberFeatures, isTrue);
+    expect(build(UpdateChannel.canary).decemberFeatures, isTrue);
+    expect(build(UpdateChannel.debug).decemberFeatures, isTrue);
+    expect(build(UpdateChannel.stable).decemberFeatures, isFalse);
   });
 
   test('only debug builds expose an exact battle-test protocol id', () {

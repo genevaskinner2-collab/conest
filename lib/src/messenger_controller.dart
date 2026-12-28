@@ -190,6 +190,7 @@ import 'transfer/file_providers/provider_session.dart';
 import 'transfer/file_providers/provider_submission.dart';
 import 'transfer/gateway_election.dart';
 import 'sync/hybrid_clock.dart';
+import 'sync/settings_core.dart';
 import 'transfer/own_device_serve_gate.dart';
 import 'transfer/own_device_sync_policy.dart';
 import 'transfer/relay_blobs.dart';
@@ -560,6 +561,11 @@ class DebugFileTestResult {
       ? null
       : (bytesVerified / (1024 * 1024)) / (elapsed.inMilliseconds / 1000);
 }
+
+typedef _VaultDecision = ({
+  bool Function() current,
+  VaultSnapshot Function(VaultSnapshot source) apply,
+});
 
 typedef _DebugFileRoute = ({
   bool irohOnly,
@@ -5972,6 +5978,7 @@ class MessengerController extends ChangeNotifier {
       if ((initialized || !requireUnlock) && !_disposed &&
           identical(approvalGeneration, _contactApprovalGeneration)) {
         _contactApprovalOwner = initialized && identity != null ? Object() : null;
+        if (initialized) _openedVaultGeneration = approvalGeneration;
         _ready = true;
         if (initialized && freshHistory) _restoreHistoryRecovery();
         if (initialized) {
@@ -7374,6 +7381,35 @@ class MessengerController extends ChangeNotifier {
     log: (line) => appendDebugLog(line),
   )..addListener(notifyListeners);
   DiscordService? _discordService;
+
+  // Client-only profiles can open a vault without creating a Conest identity.
+  Object? _openedVaultGeneration;
+
+  /// Allow local removal of a dormant personal account without exposing its
+  /// data to the panel, starting a client or touching the bot carrier.
+  Future<void> Function()? get removeDormantDiscordAccount {
+    final owner = _contactApprovalGeneration;
+    final account = _snapshot.carrierAccounts['discordClient'];
+    bool current() =>
+        !_disposed &&
+        _contactApprovalResets == 0 &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(owner, _openedVaultGeneration) &&
+        identical(account, _snapshot.carrierAccounts['discordClient']);
+    if (account == null || !current() || discord.supported) return null;
+    return () async {
+      if (!current()) return;
+      await _publishVaultDecision(
+        current: current,
+        apply: (source) => source.copyWith(
+          carrierAccounts: {...source.carrierAccounts}..remove('discordClient'),
+        ),
+      );
+      if (!_disposed && identical(owner, _contactApprovalGeneration)) {
+        notifyListeners();
+      }
+    };
+  }
 
   Future<void> _writeDiscordAccount(Map<String, Object?>? account) async {
     final accounts = {..._snapshot.carrierAccounts};
@@ -14426,9 +14462,11 @@ class MessengerController extends ChangeNotifier {
     final conversations = _snapshot.conversations
         .where((conversation) => conversation.peerDeviceId != deviceId)
         .toList();
+    final removedAt = _now().toUtc();
     _snapshot = _snapshot.copyWith(
       contacts: contacts,
       conversations: conversations,
+      contactProposals: _retireContactDrafts(_snapshot, leaving),
       // Removing an account also retires its companion devices' inboxes.
       parkedUnreadable: [
         for (final entry in _snapshot.parkedUnreadable)
@@ -14440,12 +14478,18 @@ class MessengerController extends ChangeNotifier {
       ],
       contactRemovalTombstones: <String, ContactRemovalTombstone>{
         ..._snapshot.contactRemovalTombstones,
+        // Another sibling can know a linked device as the primary contact.
+        // Keep a local refusal for every device actually removed. Only the
+        // main contact can issue a removal notice or a repair withdrawal.
+        for (final id in leaving)
+          if (id != deviceId && !_snapshot.contactRemovalTombstones.containsKey(id))
+            id: ContactRemovalTombstone(deviceId: id, removedAt: removedAt),
         if (removed != null)
           removed.deviceId: ContactRemovalTombstone(
             deviceId: removed.deviceId,
             pairingRequestId: removed.pairingRequestId,
             repairFingerprint: _removalFingerprint(removed),
-            removedAt: _now().toUtc(),
+            removedAt: removedAt,
             // Kept to tell the peer again if this notice is lost.
             contact: notifyPeer ? removed : null,
           ),
@@ -14586,7 +14630,6 @@ class MessengerController extends ChangeNotifier {
     // What went wrong before belongs to the old identity: gone with it.
     _errorHistory?.discard();
     _errorHistory = null;
-    _parkedOwnSync.clear();
     _clearOwnServing();
     _retireInboxAndSyncBatches();
     _encryptingSent.clear();
@@ -14857,6 +14900,7 @@ class MessengerController extends ChangeNotifier {
     _digestCache = null;
     _retireInboxAndSyncBatches();
     final publishedGeneration = _contactApprovalGeneration = Object();
+    _openedVaultGeneration = publishedGeneration;
     _contactApprovalOwner = Object();
     _relayOwner = Object();
     _snapshot = _snapshot.copyWith(identity: withPower, userModeChosen: false);
@@ -15577,24 +15621,24 @@ class MessengerController extends ChangeNotifier {
   // has been saved. Even an unrelated background save must see either the
   // old draft on failure or the committed decision on success.
   ContactIdentityReview? _reviewingContact;
-  Completer<void>? _publishingContact;
+  Completer<void>? _publishingDecision;
 
-  Future<void> _publishContactChange({
+  Future<void> _publishVaultDecision({
     required bool Function() current,
     required VaultSnapshot Function(VaultSnapshot source) apply,
   }) async {
-    while (_publishingContact != null) {
-      await _publishingContact!.future;
+    while (_publishingDecision != null) {
+      await _publishingDecision!.future;
     }
     if (!current()) throw StateError('The contact changed. Review it again.');
-    final published = _publishingContact = Completer<void>();
+    final published = _publishingDecision = Completer<void>();
     try {
       await _saveSnapshotSilently(
         notify: false,
-        stageContact: (current: current, apply: apply),
+        stageDecision: (current: current, apply: apply),
       );
     } finally {
-      _publishingContact = null;
+      _publishingDecision = null;
       published.complete();
     }
   }
@@ -15630,6 +15674,7 @@ class MessengerController extends ChangeNotifier {
             reachabilityRecords: source.reachabilityRecords
                 .where((r) => r.deviceId != id).toList(growable: false),
             heldUnverifiedEnvelopes: held,
+            contactProposals: _retireContactDrafts(source, [id]),
             // A repeated repair page cannot recreate a locally rejected draft.
             contactRemovalTombstones: {
               ...source.contactRemovalTombstones,
@@ -15662,10 +15707,11 @@ class MessengerController extends ChangeNotifier {
                 existing,
           ],
           heldUnverifiedEnvelopes: approved,
+          contactProposals: _retireContactDrafts(source, [id]),
         );
       }
 
-      await _publishContactChange(
+      await _publishVaultDecision(
         current: () => _currentContactReview(review),
         apply: apply,
       );
@@ -18922,6 +18968,88 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
+  // Resolve only the identities the owner reviewed. A refreshed alias or
+  // route is harmless, but a replaced key or a new pairing needs a new choice.
+  List<String> _reviewedGroupMembers(
+    List<ContactRecord> displayed, {
+    GroupRecord? group,
+  }) {
+    final wanted = {
+      for (final row in displayed) ...[
+        row.deviceId,
+        ?row.accountAnchorDeviceId,
+      ],
+    };
+    final live = <String, ContactRecord>{};
+    for (final row in _snapshot.contacts) {
+      if (!wanted.contains(row.deviceId)) continue;
+      if (live.containsKey(row.deviceId)) {
+        throw ArgumentError('A group contact is ambiguous.');
+      }
+      live[row.deviceId] = row;
+    }
+    bool eligible(ContactRecord row) {
+      final anchorId = row.accountAnchorDeviceId;
+      if (anchorId == null) return row.canInviteToGroup;
+      // Linked devices stay out of the picker. An explicit device is
+      // eligible only while its verified roster and primary contact agree.
+      final anchor = live[anchorId];
+      return !row.ownDevice &&
+          row.canSendOutbound &&
+          !row.accountKeysDiffer &&
+          row.publicKeyBase64.isNotEmpty &&
+          row.signingPublicKeyBase64?.isNotEmpty == true &&
+          anchor != null &&
+          anchor.canShareOnLink &&
+          anchor.accountId == row.accountId &&
+          anchor.accountKeyBase64?.isNotEmpty == true &&
+          anchor.accountKeyBase64 == row.accountKeyBase64 &&
+          anchor.accountDeviceListVersion > 0 &&
+          !anchor.accountRevokedDeviceIds.contains(anchorId) &&
+          !anchor.accountRevokedDeviceIds.contains(row.deviceId);
+    }
+
+    bool matches(ContactRecord row) {
+      final id = row.deviceId;
+      final current = live[id];
+      if (current != null) {
+        return current.accountAnchorDeviceId == row.accountAnchorDeviceId &&
+            eligible(current) &&
+            eligible(row) &&
+            current.accountId == row.accountId &&
+            current.accountKeyBase64 == row.accountKeyBase64 &&
+            current.trustedAt == row.trustedAt &&
+            current.revivedAt == row.revivedAt &&
+            _sameKeys(current, row);
+      }
+      // An admin may know a former member only through this group. Keep
+      // the group's profile, never import a supplied contact or its routes.
+      if (group == null ||
+          !group.removedDeviceIds.contains(id) ||
+          !row.canShareOnLink ||
+          row.publicKeyBase64.isEmpty ||
+          _snapshot.contactRemovalTombstones.containsKey(id) ||
+          _isRevokedGroupMember(group, id)) {
+        return false;
+      }
+      final profile = group.signedView.memberProfileFor(id);
+      return profile != null &&
+          profile.accountId == row.accountId &&
+          profile.publicKeyBase64 == row.publicKeyBase64 &&
+          profile.signingPublicKeyBase64 == row.signingPublicKeyBase64;
+    }
+
+    final ids = <String>{};
+    for (final row in displayed) {
+      if (group?.suppressedDeviceIds.contains(row.deviceId) == true ||
+          !matches(row)) {
+        throw ArgumentError('A group contact changed. Choose members again.');
+      }
+      ids.add(row.deviceId);
+    }
+    return ids.toList(growable: false);
+  }
+
   Future<GroupRecord> createGroup({
     required String title,
     required List<ContactRecord> members,
@@ -18933,9 +19061,15 @@ class MessengerController extends ChangeNotifier {
     if (trimmedTitle.isEmpty) {
       throw ArgumentError('Group title cannot be empty.');
     }
-    final uniqueMembers = _dedupeContacts(members)
-        .where((contact) => contact.deviceId != me.deviceId)
-        .toList(growable: false);
+    final uniqueMembers = _reviewedGroupMembers([
+      for (final member in members)
+        if (member.deviceId != me.deviceId) member,
+    ]);
+    final selected = uniqueMembers.toSet();
+    if (!selected.containsAll(adminDeviceIds) ||
+        !selected.containsAll(moderatorDeviceIds)) {
+      throw ArgumentError('Only selected contacts can receive group roles.');
+    }
     if (uniqueMembers.isEmpty) {
       throw ArgumentError('Choose at least one trusted contact.');
     }
@@ -18949,19 +19083,13 @@ class MessengerController extends ChangeNotifier {
       ownerDeviceId: me.deviceId,
       adminDeviceIds: adminDeviceIds,
       moderatorDeviceIds: moderatorDeviceIds,
-      memberDeviceIds: [
-        me.deviceId,
-        ...uniqueMembers.map((contact) => contact.deviceId),
-      ],
+      memberDeviceIds: [me.deviceId, ...uniqueMembers],
       removedDeviceIds: const <String>[],
       membershipVersion: 1,
       createdAt: now,
       updatedAt: now,
     );
-    final profiledGroup = _refreshGroupMemberProfiles(
-      group,
-      contacts: uniqueMembers,
-    );
+    final profiledGroup = _refreshGroupMemberProfiles(group);
     _upsertGroup(profiledGroup);
     _ensureGroupConversation(profiledGroup);
     await _persist('Created group ${profiledGroup.title}.');
@@ -18981,17 +19109,17 @@ class MessengerController extends ChangeNotifier {
   }) async {
     final me = _requireIdentity();
     final group = _requireGroup(groupId);
-    if (!group.canAddMembers(me.deviceId)) {
+    if (group.localRemovedAt != null || !group.canAddMembers(me.deviceId)) {
       throw ArgumentError('Only the group owner or an admin can add members.');
     }
-    final newMemberIds = _dedupeContacts(members)
-        .map((contact) => contact.deviceId)
-        .where(
-          (deviceId) =>
-              deviceId != me.deviceId &&
-              !group.activeMemberDeviceIds.contains(deviceId),
-        )
-        .toList(growable: false);
+    final activeIds = group.activeMemberDeviceIds.toSet();
+    final selected = [
+      for (final member in members)
+        if (member.deviceId != me.deviceId &&
+            !activeIds.contains(member.deviceId))
+          member,
+    ];
+    final newMemberIds = _reviewedGroupMembers(selected, group: group);
     if (newMemberIds.isEmpty) {
       return;
     }
@@ -19011,9 +19139,19 @@ class MessengerController extends ChangeNotifier {
         membershipVersion: group.membershipVersion + 1,
         updatedAt: _now(),
       ),
-      contacts: members,
     );
-    await _commitGroupChange(updated);
+    await _commitGroupChange(
+      updated,
+      validateDecision: (_) {
+        final live = _requireGroup(groupId);
+        if (live.membershipVersion != group.membershipVersion ||
+            live.localRemovedAt != null ||
+            !live.canAddMembers(me.deviceId)) {
+          throw StateError('The group changed meanwhile. Try again.');
+        }
+        _reviewedGroupMembers(selected, group: live);
+      },
+    );
     await _persist('Updated group ${updated.title}.');
     await _sendGroupMembershipUpdate(
       updated,
@@ -33146,7 +33284,8 @@ class MessengerController extends ChangeNotifier {
     // Decode at most once per attempt, even on a many-frame carrier.
     final event = _queuedSyncEvent(
       entry,
-      onSingle: (single) => historyCurrent ??= _historyMetadataGuard(single),
+      onSingle: (single) =>
+          historyCurrent ??= _historyMetadataGuard(single, contact.deviceId),
     );
     final type = event?['type'];
     if (!_syncContentAllowed(event, peer: contact.deviceId)) {
@@ -33559,7 +33698,8 @@ class MessengerController extends ChangeNotifier {
           if (_liveSyncHeld) continue;
           syncEvent = _queuedSyncEvent(
             entry,
-            onSingle: (single) => historyCurrent = _historyMetadataGuard(single),
+            onSingle: (single) => historyCurrent =
+                _historyMetadataGuard(single, entry.targetDeviceId),
           );
           if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(entry.targetDeviceId);
@@ -43434,8 +43574,8 @@ class MessengerController extends ChangeNotifier {
       'accountDeviceList': me.accountDeviceList,
       'settings': _sharedSettingsOf(me.connectivity),
       'contacts': [
-        for (final contact in _snapshot.contacts)
-          if (!contact.isArchived && !contact.ownDevice) contact.toJson(),
+        for (final contact in _linkableContacts.take(maxLinkContacts))
+          contact.toJson()..remove('transportIdentityVerifiedAt'),
       ],
       // Shown there through this device (step 1 of groups on own devices).
       'groups': [
@@ -43532,7 +43672,18 @@ class MessengerController extends ChangeNotifier {
           deviceId: upgrade.deviceId,
           pinnedDeviceSigningKeyBase64: founder.signingKeyBase64,
         );
-    final contacts = importLinkContacts(grant['contacts'], before.deviceId);
+    final raw = grant['contacts'];
+    final rows = raw is List
+        ? raw.take(maxLinkContacts).toList(growable: false)
+        : const [];
+    final input = (before.deviceId, before.publicKeyBase64, rows);
+    final contacts = rows.length > 32
+        ? await compute(
+            _linkContactsForDevice,
+            input,
+            debugLabel: 'link-contacts',
+          )
+        : await _linkContactsForDevice(input);
     final displayName = grant['displayName'];
     final bio = grant['bio'];
     final replacing = choice.mode == LinkMode.replace;
@@ -43691,16 +43842,33 @@ class MessengerController extends ChangeNotifier {
     (sum, c) => sum + c.messages.where((m) => m.attachment != null).length,
   );
 
+  // A pair's safety number belongs to this device and its contact. The
+  // signed grant was prepared by a different device with a different key.
+  static Future<List<ContactRecord>> _linkContactsForDevice(
+    (String, String, List<dynamic>) input,
+  ) async {
+    final (deviceId, publicKey, rows) = input;
+    final local = base64Decode(publicKey);
+    final contacts = <ContactRecord>[];
+    for (final contact in importLinkContacts(rows, deviceId)) {
+      final Uint8List peer;
+      try {
+        peer = base64Decode(contact.publicKeyBase64);
+      } on FormatException {
+        continue;
+      }
+      if (peer.length != 32) continue;
+      final number = await CryptoService.safetyNumberForKeys([local, peer]);
+      contacts.add(contact.copyWith(safetyNumber: number));
+    }
+    return contacts;
+  }
+
   /// The contacts a link tells about: accepted ones only. Pending, declined
   /// and cancelled requests, replaced and removed contacts, and the hidden
   /// device records never leave this device.
-  Iterable<ContactRecord> get _linkableContacts => _snapshot.contacts.where(
-    (c) =>
-        !c.isHiddenDevice &&
-        !c.isArchived &&
-        !c.pendingVerification &&
-        c.pairingState == ContactPairingState.accepted,
-  );
+  Iterable<ContactRecord> get _linkableContacts =>
+      _snapshot.contacts.where((c) => c.canShareOnLink);
 
   /// What this device holds, as counts only: this goes out with the offer,
   /// before the codes were compared, so it names nothing.
@@ -44119,15 +44287,12 @@ class MessengerController extends ChangeNotifier {
       final id = c.deviceId;
       final known = mine[id];
       final action = ContactCore.link(
-        granted: c.canSendOutbound && !c.isHiddenDevice && !c.accountKeysDiffer,
+        granted: c.canShareOnLink,
         removed: _snapshot.contactRemovalTombstones.containsKey(id) ||
             _snapshot.contactProposals[id]?.startsWith('-') == true,
         known: known != null,
         protected: pending.contains(id) ||
-            (known != null &&
-                (!known.canSendOutbound ||
-                    known.isHiddenDevice ||
-                    known.accountKeysDiffer)),
+            (known != null && !known.canShareOnLink),
         sameIdentity: known != null &&
             known.accountId == c.accountId &&
             _sameKeys(known, c) &&
@@ -44419,7 +44584,8 @@ class MessengerController extends ChangeNotifier {
 
   /// Sync from own devices that were unconfirmed, kept for when the user
   /// confirms them (in memory, a few per device).
-  final Map<String, List<RelayEnvelope>> _parkedOwnSync = {};
+  final _parkedOwnSync =
+      <String, ({_HistoryLink link, List<RelayEnvelope> entries})>{};
   static const int _maxParkedOwnSync = 128;
 
   /// Own devices the user was told have gone quiet.
@@ -44427,25 +44593,68 @@ class MessengerController extends ChangeNotifier {
 
   /// The user says unconfirmed [deviceId] is still theirs: syncing resumes,
   /// and what it sent while unconfirmed is taken.
-  Future<void> confirmOwnDevice(String deviceId) async {
+  Future<void> confirmOwnDevice(String deviceId, {DeviceCert? displayed}) async {
+    final owner = _contactApprovalOwner;
+    final me = identity;
     final device = _contactByDeviceId(deviceId);
-    if (device == null || !device.ownDevice) return;
-    _replaceContactRecord(device.copyWith(inTouchAt: _now().toUtc()));
+    final cert = accountDevices?.deviceFor(deviceId);
+    if (owner == null ||
+        me == null ||
+        device == null ||
+        !device.ownDevice ||
+        !device.canSendOutbound ||
+        cert == null ||
+        device.accountId != me.accountId ||
+        cert.accountId != me.accountId ||
+        device.publicKeyBase64 != cert.encryptionKeyBase64 ||
+        device.signingPublicKeyBase64 != cert.signingKeyBase64 ||
+        (displayed != null && !_HistoryLink(displayed).matches(cert))) {
+      return;
+    }
+    final epoch = _captureHistoryPeer(cert);
+    if (epoch == null) return;
+    final returning = isOwnDeviceUnconfirmed(device);
+    final confirmed = device.copyWith(inTouchAt: _now().toUtc());
+    bool current() =>
+        identical(owner, _contactApprovalOwner) &&
+        _historyPeerCurrent(deviceId, epoch) &&
+        epoch.matches(accountDevices?.deviceFor(deviceId));
+    // As with a contact approval, no retry or parked event may see
+    // permission while the encrypted write is pending or after a failure.
+    await _publishVaultDecision(
+      current: () => current() && identical(_contactByDeviceId(deviceId), device),
+      apply: (source) => source.copyWith(
+        contacts: [
+          for (final row in source.contacts)
+            identical(row, device) ? confirmed : row,
+        ],
+      ),
+    );
+    bool active() => current() && _historyDispatchCurrent(me, confirmed, cert);
+    if (!active()) return;
     _unconfirmedNoticed.remove(deviceId);
-    await _saveSnapshotSilently(notify: true);
-    // What was queued for it while unconfirmed goes now.
+    notifyListeners();
+    if (!active()) return;
+    if (_anyInboundWithoutFileRoute) _resumeInboundWithoutFileRoute(deviceId);
     if (_contactTrial || _historyIdTrial) {
       final live = _contactByDeviceId(deviceId);
       if (live != null) _advertiseOwnCapabilities(live);
     }
-    unawaited(_retryPendingAckDeliveries(force: true));
-    for (final envelope in _parkedOwnSync.remove(deviceId) ?? const []) {
-      try {
-        await _handleAccountSync(envelope);
-      } catch (error) {
-        appendDebugLog('A kept sync message could not be read: $error');
+    if (!active()) return;
+    final parked = _parkedOwnSync.remove(deviceId);
+    if (parked != null && parked.link.matches(cert)) {
+      for (final envelope in parked.entries) {
+        if (!active()) return;
+        try {
+          await _handleAccountSync(envelope);
+        } catch (error) {
+          appendDebugLog('A kept sync message could not be read: $error');
+        }
       }
     }
+    if (!active()) return;
+    if (returning) _offerExpiredSettings(deviceId, confirmed.inTouchAt!);
+    unawaited(_retryPendingAckDeliveries(force: true));
   }
 
   /// Tells the user once when one of their devices has gone quiet, or a
@@ -44495,6 +44704,9 @@ class MessengerController extends ChangeNotifier {
     final list = accountDevices;
     _historyPeerEpochs.removeWhere(
       (peer, epoch) => !epoch.matches(list?.deviceFor(peer)),
+    );
+    _parkedOwnSync.removeWhere(
+      (peer, batch) => !batch.link.matches(list?.deviceFor(peer)),
     );
     if (me == null || list == null) return;
     _ownReach.removeWhere((peer, _) =>
@@ -45133,9 +45345,9 @@ class MessengerController extends ChangeNotifier {
   static Map<String, Object> _sharedSettingsOf(
     GlobalConnectivityPreferences prefs,
   ) => {
-    'autoDownloadPreset': prefs.autoDownloadPreset.name,
-    'storageReserveEnabled': prefs.storageReserveEnabled,
-    'irohTransferLimitEnabled': prefs.irohTransferLimitEnabled,
+    SettingsCore.downloads: prefs.autoDownloadPreset.name,
+    SettingsCore.reserve: prefs.storageReserveEnabled,
+    SettingsCore.limit: prefs.irohTransferLimitEnabled,
   };
 
   // Unsent settings from before an opt-out stay withdrawn after re-enabling.
@@ -45193,8 +45405,7 @@ class MessengerController extends ChangeNotifier {
   // The same first-record lookup as _historyMessages for one digest pass.
   // Only retain keys in the capped chat window. An earlier ineligible record
   // still vetoes a later eligible duplicate selected by _historyChats.
-  Iterable<(String, ConversationRecord)> _digestHistories() sync* {
-    final chats = _historyChats;
+  Iterable<(String, ConversationRecord)> _digestHistories(List<String> chats) sync* {
     if (chats.isEmpty) return;
     final direct = <String>{};
     final groups = <String>{};
@@ -45260,22 +45471,67 @@ class MessengerController extends ChangeNotifier {
 
   /// The chats' ids in short, for the other devices to compare: recent
   /// messages only, the same window on every device.
-  Map<String, ChatDigest> _chatDigests() {
+  Map<String, ChatDigest> _chatDigests({String? peer, List<String>? compare}) {
+    final at = _now();
     final me = identity;
     if (_historyInactive || me == null) return const {};
-    final at = _now();
-    final prefs = me.connectivity.ownDeviceSync;
-    final messages = prefs.allows(SyncCategory.messages);
-    final saved = prefs.allows(SyncCategory.saved);
-    final cached = _digestCache;
-    if (cached != null &&
-        cached.$3 == messages && cached.$4 == saved &&
-        at.difference(cached.$1).abs() < const Duration(seconds: 20)) {
-      return cached.$2;
+    final scope = peer == null ? null : _historyScope(peer);
+    if (peer != null && scope == null) return const {};
+    final turn = _digestTurns[scope];
+    final age = turn == null ? null : at.difference(turn.at);
+    final plan = _digestPlan(scope, turn?.start ?? 0, age);
+    final start = compare == null ? plan.start : -1;
+    var cached = _digestCache;
+    if (cached == null ||
+        cached.saved != plan.saved ||
+        cached.slots != plan.slots ||
+        !identical(cached.contacts.target, _snapshot.contacts) ||
+        !identical(cached.groups.target, _snapshot.groups) ||
+        at.difference(cached.at).abs() >= const Duration(seconds: 20) ||
+        (compare == null
+            ? cached.start != start
+            : !compare.every(cached.covered.contains))) {
+      final window = compare == null ? _selectHistoryWindow(plan) : null;
+      final chats = compare ?? window!.chats;
+      cached = _digestCache = (
+        at: at,
+        start: start,
+        next: window?.next ?? 0,
+        slots: plan.slots,
+        saved: plan.saved,
+        contacts: WeakReference(_snapshot.contacts),
+        groups: WeakReference(_snapshot.groups),
+        covered: chats.toSet(),
+        rows: _summarizeChats(chats, at.toUtc().subtract(const Duration(days: 7))),
+      );
     }
-    final since = _now().toUtc().subtract(const Duration(days: 7));
+    if (scope != null && compare == null) {
+      // Advance even when this window had no recent traffic. The hint is
+      // included in the next normal vault save, never a separate write.
+      if (age == null || age.abs() >= const Duration(seconds: 20)) {
+        _digestTurns.remove(scope);
+        if (_digestTurns.length >= maxAccountDevices) {
+          _digestTurns.remove(_digestTurns.keys.first);
+        }
+        _digestTurns[scope] = (at: at, start: start);
+        final positions = _snapshot.historyDigestOffsets;
+        if ((positions[scope] ?? 0) != cached.next) {
+          final updated = Map.of(positions)..remove(scope);
+          if (cached.next != 0) {
+            if (updated.length >= maxAccountDevices) updated.remove(updated.keys.first);
+            updated[scope] = cached.next;
+          }
+          _snapshot = _snapshot.copyWith(historyDigestOffsets: updated);
+          _historyModified = true;
+        }
+      }
+    }
+    return cached.rows;
+  }
+
+  Map<String, ChatDigest> _summarizeChats(List<String> chats, DateTime since) {
     final digests = <String, ChatDigest>{};
-    for (final (chat, record) in _digestHistories()) {
+    for (final (chat, record) in _digestHistories(chats)) {
       // What history carries, no more (polls and group files it does not).
       var ids = <ChatMessage>[];
       for (final message in record.messages) {
@@ -45306,24 +45562,38 @@ class MessengerController extends ChangeNotifier {
       if (ids.length > 200) ids.sort(_historyOrder);
       digests[chat] = ChatDigest.of(ids.take(200).map((m) => m.id));
     }
-    _digestCache = (at, digests, messages, saved);
     return digests;
   }
 
-  /// The last digests and when they were made (not recomputed within 20 s).
-  (DateTime, Map<String, ChatDigest>, bool, bool)? _digestCache;
+  // At most one bounded set of summaries, shared across peers with the
+  // same selection. A received summary never advances our outbound cursor.
+  ({
+    DateTime at,
+    int start,
+    int next,
+    int slots,
+    bool saved,
+    WeakReference<List<ContactRecord>> contacts,
+    WeakReference<List<GroupRecord>> groups,
+    Set<String> covered,
+    Map<String, ChatDigest> rows,
+  })? _digestCache;
+  final _digestTurns = <String, ({DateTime at, int start})>{};
 
   /// Tells [deviceId] what this device holds (digests), and which contacts
   /// it hears (reach), when syncing is allowed.
   void _sendSyncStatusTo(String deviceId) {
     if (!_historySyncPermission.allowed) return;
-    final digests = _chatDigests();
-    if (digests.isNotEmpty) {
+    final digests = _chatDigests(peer: deviceId);
+    final offered = {
+      for (final entry in digests.entries)
+        if (_allowDelegatedHistory(entry.key, peer: deviceId))
+          entry.key: entry.value.toJson(),
+    };
+    if (offered.isNotEmpty) {
       _syncToOwnDevices({
         'type': 'digest',
-        'chats': {
-          for (final entry in digests.entries) entry.key: entry.value.toJson(),
-        },
+        'chats': offered,
       }, only: deviceId);
     }
     _sendReach(only: deviceId);
@@ -45340,19 +45610,20 @@ class MessengerController extends ChangeNotifier {
   void _takeDigests(ContactRecord sender, Object? theirs) {
     if (theirs is! Map || theirs.length > _maxHistoryChats) return;
     if (!_historySyncPermission.allowed) return;
-    final mine = _chatDigests();
     final parsed = <String, ChatDigest>{};
     for (final entry in theirs.entries) {
+      final chat = entry.key;
       final digest = ChatDigest.fromJson(entry.value);
-      if (entry.key is String && digest != null) {
-        parsed[entry.key as String] = digest;
+      if (chat is String && digest != null && digest.count > 0 &&
+          _canRequestHistory(chat, sender.deviceId)) {
+        parsed[chat] = digest;
       }
     }
-    final shown = _historyChats.toSet();
-    final ask = [
-      for (final chat in chatsToAsk(mine, parsed))
-        if (shown.contains(chat)) chat,
-    ];
+    if (parsed.isEmpty) return;
+    // The other device can have a different order and a different offset.
+    // Compare exactly the authorized names it sent, including empty chats.
+    final mine = _chatDigests(compare: parsed.keys.toList(growable: false));
+    final ask = chatsToAsk(mine, parsed);
     if (ask.isEmpty) return;
     final asked = _historyAsked.putIfAbsent(sender.deviceId, () => {});
     final queue = _historyQueue.putIfAbsent(sender.deviceId, () => <String>{});
@@ -45595,6 +45866,8 @@ class MessengerController extends ChangeNotifier {
   // of the same identity keep the batch for the remaining linked devices.
   void _retireInboxAndSyncBatches() {
     _directInboxOwner = Object();
+    _parkedOwnSync.clear();
+    _unconfirmedNoticed.clear();
     _fastSyncUntil = null;
     _pendingHistoryLimits = null;
     _lastSavedRequest = null;
@@ -46574,6 +46847,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     _historyPeerEpochs.clear();
+    _digestTurns.clear();
     for (final timer in _historyTimers.values) {
       timer.cancel();
     }
@@ -46587,23 +46861,68 @@ class MessengerController extends ChangeNotifier {
     _historyTaken.clear();
   }
 
-  /// The chats this device shows, by the names history pages use.
-  List<String> get _historyChats {
-    final me = identity;
-    if (me == null) return const [];
-    final chats = [if (_ownSyncAllowsHistory('saved')) 'saved'];
-    if (!_syncMessagesAllowed) return chats;
-    for (final contact in _snapshot.contacts) {
-      if (!_historyContactEligible(contact)) continue;
-      chats.add(contact.deviceId);
-      if (chats.length == _maxHistoryChats) return chats;
+  // Initial link requests retain their original ordering and size. Later
+  // status summaries traverse the rest of the same catalog in bounded turns.
+  List<String> get _historyChats => identity == null
+      ? const []
+      : _selectHistoryWindow(_digestPlan(null, 0, null)).chats;
+
+  HistoryDigestWindow _digestPlan(String? scope, int current, Duration? age) =>
+      HistoryDigestWindow.plan(
+        rows: _snapshot.contacts.length + _snapshot.groups.length,
+        current: current,
+        resume: _snapshot.historyDigestOffsets[scope] ?? 0,
+        age: age,
+        messages: _syncMessagesAllowed,
+        saved: _ownSyncAllowsHistory('saved'),
+      );
+
+  ({List<String> chats, int next}) _selectHistoryWindow(HistoryDigestWindow plan) {
+    final contacts = _snapshot.contacts;
+    final groups = _snapshot.groups;
+    final total = contacts.length + groups.length;
+    final chats = [if (plan.saved) 'saved'];
+    var i = plan.start;
+    var slots = plan.slots;
+    while (slots > 0 && i < total) {
+      final index = i++;
+      if (index < contacts.length) {
+        final contact = contacts[index];
+        if (!_historyContactEligible(contact)) continue;
+        chats.add(contact.deviceId);
+      } else {
+        final group = groups[index - contacts.length];
+        if (!isActiveInGroup(group) || _hasGroupAccount(group)) continue;
+        chats.add('group:${group.groupId}');
+      }
+      slots--;
     }
-    for (final group in _snapshot.groups) {
-      if (!isActiveInGroup(group) || _hasGroupAccount(group)) continue;
-      chats.add('group:${group.groupId}');
-      if (chats.length == _maxHistoryChats) break;
+    return (chats: chats, next: i == total ? 0 : i);
+  }
+
+  // A digest or recovered queue can name 256 groups. Index the first
+  // position once per list, never a membership or revocation decision.
+  final _historyGroupPositions = Expando<Map<String, int>>();
+
+  GroupRecord? _historyGroup(String id) {
+    final groups = _snapshot.groups;
+    final positions = _historyGroupPositions[groups] ??= {
+      for (var i = groups.length - 1; i >= 0; i--) groups[i].groupId: i,
+    };
+    final index = positions[id];
+    if (index == null || index >= groups.length) return null;
+    final group = groups[index];
+    return group.groupId == id ? group : null;
+  }
+
+  bool _canRequestHistory(String chat, String peer) {
+    if (chat.isEmpty || chat.length > 170 ||
+        !_ownSyncAllowsHistory(chat, peer: peer)) {
+      return false;
     }
-    return chats;
+    if (chat == 'saved' || chat.startsWith('group:')) return true;
+    final contact = _indexedContactByDeviceId(chat);
+    return contact != null && _historyContactEligible(contact);
   }
 
   /// The messages of [chat] (a history name) held here, if this device may
@@ -46620,7 +46939,7 @@ class MessengerController extends ChangeNotifier {
       if (group == null || !isActiveInGroup(group)) return null;
       return _groupConversation(group.groupId);
     }
-    final contact = _contactByDeviceId(chat);
+    final contact = _indexedContactByDeviceId(chat);
     if (contact == null || !_historyContactEligible(contact)) return null;
     return _conversationFor(chat);
   }
@@ -46913,10 +47232,15 @@ class MessengerController extends ChangeNotifier {
     // Long out of touch: nothing from it until the user confirms it; what
     // it sent meanwhile waits (a few), so confirming loses nothing.
     if (isOwnDeviceUnconfirmed(sender)) {
-      final parked = _parkedOwnSync.putIfAbsent(sender.deviceId, () => []);
-      if (parked.length < _maxParkedOwnSync &&
-          !parked.any((e) => e.messageId == envelope.messageId)) {
-        parked.add(envelope);
+      final prior = _parkedOwnSync[sender.deviceId];
+      if (prior == null || !prior.link.matches(cert)) {
+        _parkedOwnSync[sender.deviceId] = (
+          link: _HistoryLink(cert),
+          entries: [envelope],
+        );
+      } else if (prior.entries.length < _maxParkedOwnSync &&
+          !prior.entries.any((e) => e.messageId == envelope.messageId)) {
+        prior.entries.add(envelope);
       }
       return;
     }
@@ -47283,7 +47607,13 @@ class MessengerController extends ChangeNotifier {
     final anchor = sender.isLinkedDevice
         ? _contactByDeviceId(sender.accountAnchorDeviceId!)
         : sender;
-    if (anchor == null || anchor.isLinkedDevice || anchor.isArchived) return;
+    if (anchor == null ||
+        anchor.isHiddenDevice ||
+        anchor.pendingVerification ||
+        anchor.isArchived) {
+      return;
+    }
+    final generation = _contactApprovalGeneration;
     final update = await verifyAccountDevices(
       accountId: anchor.accountId,
       anchorDeviceId: anchor.deviceId,
@@ -47294,10 +47624,43 @@ class MessengerController extends ChangeNotifier {
       fromAnchor: sender.deviceId == anchor.deviceId,
       payload: statement,
     );
-    if (update == null) return;
-    // The contact may have changed while this was being checked.
+    if (update == null ||
+        _historyInactive ||
+        !identical(generation, _contactApprovalGeneration)) {
+      return;
+    }
+    // A pairing or profile replacement retires the verification in flight.
+    // Route and label edits alone do not invalidate a signed revocation.
+    bool stillBound(ContactRecord prior, ContactRecord? live) =>
+        live != null &&
+        !live.ownDevice &&
+        !live.pendingVerification &&
+        !live.isArchived &&
+        live.accountId == prior.accountId &&
+        live.accountAnchorDeviceId == prior.accountAnchorDeviceId &&
+        live.pairingRequestId == prior.pairingRequestId &&
+        live.revivedAt == prior.revivedAt &&
+        live.trustedAt == prior.trustedAt &&
+        (live.accountKeyBase64 == prior.accountKeyBase64 ||
+            (prior.accountKeyBase64 == null &&
+                live.accountKeyBase64 == update.accountKeyBase64)) &&
+        _sameKeys(prior, live);
+
     final current = _contactByDeviceId(anchor.deviceId);
-    if (current == null) return;
+    if (current == null ||
+        !stillBound(anchor, current) ||
+        current.accountRevokedDeviceIds.contains(current.deviceId) ||
+        (sender.isLinkedDevice &&
+            (current.accountRevokedDeviceIds.contains(senderDeviceId) ||
+                !stillBound(sender, _contactByDeviceId(senderDeviceId))))) {
+      return;
+    }
+    final decision = update.recheck(
+      pinnedKey: current.accountKeyBase64,
+      version: current.accountDeviceListVersion,
+      revoked: current.accountRevokedDeviceIds,
+    );
+    if (decision == ContactRosterAction.ignore) return;
     final list = update.list;
     // Revocations only add up, to a bound: once full, a statement that
     // would add more is refused (nothing already revoked is ever dropped).
@@ -47306,7 +47669,7 @@ class MessengerController extends ChangeNotifier {
       appendDebugLog('Refused an account list: too many revoked devices.');
       return;
     }
-    if (update.revocationsOnly) {
+    if (decision == ContactRosterAction.revokeOnly) {
       // Only the new revocations count: their devices go for good.
       final revoked = merged;
       _snapshot = _snapshot.copyWith(
@@ -47322,7 +47685,6 @@ class MessengerController extends ChangeNotifier {
       await _saveSnapshotSilently(notify: true);
       return;
     }
-    if (current.accountDeviceListVersion >= list.version) return;
     final me = identity;
     // Revocations only ever add up: a device revoked here stays revoked
     // whatever a later list says.
@@ -48058,10 +48420,7 @@ class MessengerController extends ChangeNotifier {
     ),
   );
 
-  GroupRecord _refreshGroupMemberProfiles(
-    GroupRecord group, {
-    Iterable<ContactRecord> contacts = const <ContactRecord>[],
-  }) {
+  GroupRecord _refreshGroupMemberProfiles(GroupRecord group) {
     final knownIds = <String>{
       ...group.memberDeviceIds,
       ...group.removedDeviceIds,
@@ -48075,7 +48434,7 @@ class MessengerController extends ChangeNotifier {
     if (me != null && knownIds.contains(me.deviceId)) {
       profilesByDeviceId[me.deviceId] = _groupProfileForIdentity(me);
     }
-    for (final contact in [..._snapshot.contacts, ...contacts]) {
+    for (final contact in _snapshot.contacts) {
       if (knownIds.contains(contact.deviceId)) {
         profilesByDeviceId[contact.deviceId] =
             _retainMissingGroupTransportIdentity(
@@ -49440,6 +49799,35 @@ class MessengerController extends ChangeNotifier {
     await Future.wait([..._activeSnapshotWrites, ?_linkPreviews?.flush()]);
   }
 
+  /// A failed debounced write already consumed its timer. Every installer
+  /// attempt therefore needs a fresh durable snapshot, including retries.
+  Future<void> saveForUpdate() async {
+    final owner = _contactApprovalGeneration;
+    void requireCurrentVault() {
+      if (_historyInactive ||
+          !identical(owner, _openedVaultGeneration) ||
+          !identical(owner, _contactApprovalGeneration)) {
+        throw StateError('The open profile changed during the update.');
+      }
+    }
+
+    requireCurrentVault();
+    _syncQuota?.trim();
+    await _saveSnapshotSilently(notify: false);
+    requireCurrentVault();
+    // An edit during the first commit can have started its own debounce.
+    await flushPendingChanges();
+    requireCurrentVault();
+    if (_pendingSaveCompleter != null ||
+        _activeSnapshotWrites.isNotEmpty ||
+        _publishingDecision != null ||
+        (_syncQuota?.dirty ?? false) ||
+        (_historyService?.dirty ?? false) ||
+        _historyModified) {
+      throw StateError('The profile is still saving changes.');
+    }
+  }
+
   void savePendingChangesForLifecycle() {
     unawaited(
       flushPendingChanges().catchError((Object error) {
@@ -49464,10 +49852,10 @@ class MessengerController extends ChangeNotifier {
 
   Future<void> _writeCurrentSnapshot({
     _HistoryWrite? historyWrite,
-    _ContactChange? stageContact,
+    _VaultDecision? stageDecision,
   }) async {
-    final barrier = _publishingContact;
-    if (stageContact == null && barrier != null) {
+    final barrier = _publishingDecision;
+    if (stageDecision == null && barrier != null) {
       final owner = _contactApprovalGeneration;
       final queued = barrier.future.then((_) {
         if (!identical(owner, _contactApprovalGeneration)) {
@@ -49496,23 +49884,23 @@ class MessengerController extends ChangeNotifier {
     }
     historyWrite?.observe(_snapshot);
     final base = _snapshot;
-    final candidate = stageContact == null ? base : stageContact.apply(base);
+    final candidate = stageDecision == null ? base : stageDecision.apply(base);
     final rows = candidate.contacts;
-    final write = stageContact == null
+    final write = stageDecision == null
         ? _vaultStore.save(candidate)
-        : _vaultStore.saveContactDecision(candidate, stageContact.current);
+        : _vaultStore.saveContactDecision(candidate, stageDecision.current);
     _activeSnapshotWrites.add(write);
     try {
       await write;
-      if (stageContact != null) {
+      if (stageDecision != null) {
         // Rebase over unrelated edits that arrived during the vault write.
         // Never install a decision in a different profile or revised row.
-        if (!stageContact.current()) {
+        if (!stageDecision.current()) {
           throw StateError('The contact changed. Review it again.');
         }
         _snapshot = identical(base, _snapshot)
             ? candidate
-            : stageContact.apply(_snapshot);
+            : stageDecision.apply(_snapshot);
       }
       ledger?.saved(quota);
       if (debits != null) service?.saved(revision);
@@ -49529,9 +49917,9 @@ class MessengerController extends ChangeNotifier {
     bool notify = true,
     bool debounce = false,
     _HistoryWrite? historyWrite,
-    _ContactChange? stageContact,
+    _VaultDecision? stageDecision,
   }) async {
-    assert(!debounce || stageContact == null);
+    assert(!debounce || stageDecision == null);
     _prunePendingRouteUpdateProbes();
     _pruneRelayHealthScores();
     if (debounce) {
@@ -49583,7 +49971,7 @@ class MessengerController extends ChangeNotifier {
     try {
       await _writeCurrentSnapshot(
         historyWrite: historyWrite,
-        stageContact: stageContact,
+        stageDecision: stageDecision,
       );
       _vaultSaveCount++;
       _lastVaultSaveAt = _now();

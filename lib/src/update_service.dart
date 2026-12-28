@@ -392,9 +392,11 @@ class UpdateService extends ChangeNotifier {
     void Function(int code)? exitCallback,
     Future<void> Function()? onHandOver,
     void Function()? onHandOverFailed,
+    Duration handOverTimeout = const Duration(seconds: 3),
     bool automaticStartupChecksEnabled = true,
   }) : _onHandOver = onHandOver,
        _onHandOverFailed = onHandOverFailed,
+       _handOverTimeout = handOverTimeout,
        _platformBridge = platformBridge ?? PlatformBridge(),
        _httpClientFactory = httpClientFactory ?? HttpClient.new,
        _applicationSupportDirectoryProvider =
@@ -430,19 +432,49 @@ class UpdateService extends ChangeNotifier {
   final void Function(int code) _exitCallback;
 
   /// Called just before the app hands itself to an installer or updater
-  /// (which then ends it): the app saves what is pending and notes that
-  /// the end is no crash. Waited for a few seconds at most.
+  /// (which then ends it). A failed save must leave the app running.
   final Future<void> Function()? _onHandOver;
 
-  /// The installer did not open after [_onHandOver]: the app runs on, and
-  /// a later end is a crash again.
+  /// Restore the running marker if a handover stopped before launch.
   final void Function()? _onHandOverFailed;
+  final Duration _handOverTimeout;
+  bool _savingForUpdate = false;
 
-  Future<void> _handOver() async {
+  bool _isCurrentOffer(UpdateAvailability offer) =>
+      identical(_availableUpdate, offer) &&
+      offer.epoch == _epoch &&
+      currentVerifiedRelease != null;
+
+  Future<bool> _handOver(
+    UpdateAvailability offer,
+    Future<void> Function() launch,
+  ) async {
+    if (!_isCurrentOffer(offer)) return false;
+    var launched = false;
     try {
-      await _onHandOver?.call().timeout(const Duration(seconds: 3));
-    } catch (_) {
-      // Saving is best effort: the update goes ahead.
+      final save = _onHandOver;
+      if (save != null) {
+        _savingForUpdate = true;
+        try {
+          // A timeout does not cancel the save. Keep retries out of this
+          // profile until it settles, and never launch on a late completion.
+          await Future<void>.sync(save)
+              .whenComplete(() => _savingForUpdate = false)
+              .timeout(_handOverTimeout);
+        } on TimeoutException {
+          throw StateError('Saving took too long. Try updating again later.');
+        } catch (_) {
+          throw StateError('Could not save your changes. Try updating again.');
+        }
+      }
+      // Rechecking releases or closing the profile can invalidate the offer
+      // during the save. Start the installer without another async gap.
+      if (!_isCurrentOffer(offer)) return false;
+      await launch();
+      launched = true;
+      return true;
+    } finally {
+      if (!launched) _onHandOverFailed?.call();
     }
   }
 
@@ -824,7 +856,10 @@ class UpdateService extends ChangeNotifier {
 
   Future<void> downloadAndApplyAvailableUpdate() async {
     final available = _availableUpdate;
-    if (_disposed || available == null || _downloading) {
+    if (available == null ||
+        currentVerifiedRelease == null ||
+        _downloading ||
+        _savingForUpdate) {
       return;
     }
     // An offer made before a switch of the channel, or for a line the
@@ -861,29 +896,31 @@ class UpdateService extends ChangeNotifier {
         expectedSha256Hex: available.sha256Hex,
         expectedSizeBytes: available.asset.sizeBytes,
       );
+      if (!_isCurrentOffer(available)) return;
       if (_targetPlatform == UpdateTargetPlatform.android) {
-        await _handOver();
-        try {
-          await _platformBridge.installDownloadedApk(archiveFile.path);
-        } catch (_) {
-          _onHandOverFailed?.call();
-          rethrow;
+        final launched = await _handOver(
+          available,
+          () => _platformBridge.installDownloadedApk(archiveFile.path),
+        );
+        if (launched) {
+          _statusMessage =
+              'Installer opened for ${available.release.tagName}. Confirm the Android install to finish updating.';
         }
-        _statusMessage =
-            'Installer opened for ${available.release.tagName}. Confirm the Android install to finish updating.';
         return;
       }
       await _prepareAndApplyDesktopUpdate(
         archiveFile: archiveFile,
-        releaseTag: available.release.tagName,
+        supportDir: supportDir,
+        available: available,
       );
     } catch (error) {
+      if (!_isCurrentOffer(available)) return;
       _lastError = error.toString();
       _statusMessage = 'Update failed: $error';
     } finally {
       _downloading = false;
       _downloadProgress = null;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -1332,7 +1369,7 @@ class UpdateService extends ChangeNotifier {
             }
             sink.add(chunk);
             _downloadProgress = received / expectedSizeBytes;
-            notifyListeners();
+            if (!_disposed) notifyListeners();
           }
         })().timeout(_assetTimeout);
       } finally {
@@ -1352,7 +1389,7 @@ class UpdateService extends ChangeNotifier {
       if (await destination.exists()) await destination.delete();
       await partial.rename(destination.path);
       _downloadProgress = 1;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     } catch (_) {
       try {
         if (await partial.exists()) await partial.delete();
@@ -1372,9 +1409,10 @@ class UpdateService extends ChangeNotifier {
 
   Future<void> _prepareAndApplyDesktopUpdate({
     required File archiveFile,
-    required String releaseTag,
+    required Directory supportDir,
+    required UpdateAvailability available,
   }) async {
-    final supportDir = await _applicationSupportDirectoryProvider();
+    final releaseTag = available.release.tagName;
     final stagingRoot = Directory(
       p.join(supportDir.path, 'updates', releaseTag, 'staging'),
     );
@@ -1429,25 +1467,23 @@ class UpdateService extends ChangeNotifier {
     if (_targetPlatform == UpdateTargetPlatform.linux) {
       await Process.run('chmod', ['755', launchedHelper.path]);
     }
+    if (!_isCurrentOffer(available)) return;
     _statusMessage = 'Restarting to apply $releaseTag...';
     notifyListeners();
-    // nightly.11: pass the application-support directory so the updater
-    // can wait for the previous instance's conest.lock to be releasable
-    // before launching the new binary (Windows file-lock teardown races
-    // were the user-reported "Conest is already running" with no window).
-    final appSupportDir = await _applicationSupportDirectoryProvider();
-    await _desktopUpdaterLauncher(launchedHelper.path, [
-      '--staging-dir',
-      sourceRoot.path,
-      '--bundle-dir',
-      bundleDir.path,
-      '--app-binary',
-      p.basename(appExecutable.path),
-      '--data-root',
-      appSupportDir.path,
-    ]);
-    await _handOver();
-    _exitCallback(0);
+    final launched = await _handOver(
+      available,
+      () => _desktopUpdaterLauncher(launchedHelper.path, [
+        '--staging-dir',
+        sourceRoot.path,
+        '--bundle-dir',
+        bundleDir.path,
+        '--app-binary',
+        p.basename(appExecutable.path),
+        '--data-root',
+        supportDir.path,
+      ]),
+    );
+    if (launched) _exitCallback(0);
   }
 
   Future<void> _extractArchive(Archive archive, Directory outputDir) async {

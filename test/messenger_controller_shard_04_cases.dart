@@ -694,6 +694,16 @@ void registerMessengerControllerShard04() {
               .contains(ApplicationCapability.groupVoiceCallsV1) ==
           true,
     );
+    final linked = bob.contactByDeviceId(phoneId)!;
+    expect(linked.canInviteToGroup, isFalse);
+    await expectLater(
+      bob.createGroup(
+        title: 'Wrong account',
+        members: [linked.copyWith(accountAnchorDeviceId: carol.identity!.deviceId)],
+      ),
+      throwsArgumentError,
+    );
+    expect(bob.groups, isEmpty);
     final group = await bob.createGroup(
       title: 'Account call',
       members: [
@@ -1452,13 +1462,29 @@ void registerMessengerControllerShard04() {
             () => carol.pendingGroupMembershipDeliveries.isEmpty,
             reason: "Carol's membership deliveries finished",
           );
+          final former = alice.contacts.singleWhere(
+            (c) => c.deviceId == bob.identity!.deviceId,
+          );
+          expect(carol.contactByDeviceId(former.deviceId), isNull);
+          final before = carol.groups.single.membershipVersion;
+          for (final mismatch in [
+            former.copyWith(publicKeyBase64: 'different'),
+            former.copyWith(signingPublicKeyBase64: 'different'),
+            former.copyWith(pendingVerification: true),
+          ]) {
+            await expectLater(
+              carol.addGroupMembers(groupId: group.groupId, members: [mismatch]),
+              throwsArgumentError,
+            );
+          }
+          expect(carol.groups.single.membershipVersion, before);
           await carol.addGroupMembers(
             groupId: group.groupId,
-            members: [
-              alice.contacts.singleWhere(
-                (c) => c.deviceId == bob.identity!.deviceId,
-              ),
-            ],
+            members: [former.copyWith(displayName: 'Unreviewed replacement')],
+          );
+          expect(
+            carol.groups.single.memberProfileFor(former.deviceId)!.displayName,
+            isNot('Unreviewed replacement'),
           );
           await _waitForIroh(
             () => bob.groups.single.hasActiveMember(bob.identity!.deviceId),
@@ -4825,6 +4851,81 @@ void registerMessengerControllerShard04() {
       );
     },
   );
+
+  test('group roles stay bound to the displayed contact after reload', () async {
+    final vault = _MemoryVaultStore();
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    final bob = await _createController(relayClient: relay, displayName: 'Bob');
+    final carol = await _createController(relayClient: relay, displayName: 'Carol');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final first = alice.contacts.firstWhere((c) => c.deviceId == bob.identity!.deviceId);
+    final shown = alice.contacts.firstWhere((c) => c.deviceId == carol.identity!.deviceId);
+    final pending = shown.copyWith(
+      publicKeyBase64: '',
+      unverifiedPublicKeyBase64: shown.publicKeyBase64,
+      pendingVerification: true,
+    );
+    final saved = await vault.load();
+    await vault.save(saved.copyWith(contacts: [first, pending]));
+    await alice.initialize(requireUnlock: true);
+    Future<GroupRecord> create(ContactRecord contact) => alice.createGroup(
+      title: 'Reviewed',
+      members: [first, contact],
+      adminDeviceIds: [contact.deviceId],
+    );
+    await expectLater(create(pending), throwsArgumentError);
+    await expectLater(create(shown), throwsArgumentError);
+    await expectLater(
+      alice.createGroup(
+        title: 'No unselected role',
+        members: [first],
+        moderatorDeviceIds: [shown.deviceId],
+      ),
+      throwsArgumentError,
+    );
+    expect(alice.groups, isEmpty);
+    expect((await vault.load()).groups, isEmpty);
+    final group = await alice.createGroup(title: 'Keep', members: [first]);
+    Future<void> add(ContactRecord contact) => alice.addGroupMembers(
+      groupId: group.groupId,
+      members: [contact],
+    );
+    await expectLater(add(pending), throwsArgumentError);
+    final committed = await vault.load();
+    await vault.save(committed.copyWith(contacts: [first, shown]));
+    await alice.initialize(requireUnlock: true);
+    for (final stale in [
+      shown.copyWith(publicKeyBase64: first.publicKeyBase64),
+      shown.copyWith(signingPublicKeyBase64: first.signingPublicKeyBase64),
+      shown.copyWith(pairingState: ContactPairingState.declined),
+      shown.copyWith(accountKeysDiffer: true),
+      shown.copyWith(ownDevice: true),
+    ]) {
+      await expectLater(add(stale), throwsArgumentError);
+    }
+    expect(alice.groups.single.membershipVersion, group.membershipVersion);
+    expect(alice.groups.single.activeMemberDeviceIds, isNot(contains(shown.deviceId)));
+    await add(shown.copyWith(alias: 'Outdated nickname'));
+    expect(alice.groups.single.activeMemberDeviceIds, contains(shown.deviceId));
+    expect(alice.groups.single.membershipVersion, group.membershipVersion + 1);
+    await alice.removeGroupMember(
+      groupId: group.groupId,
+      memberDeviceId: shown.deviceId,
+    );
+    await alice.removeContact(shown.deviceId, notifyPeer: false);
+    await expectLater(create(shown), throwsArgumentError);
+    await expectLater(add(shown), throwsArgumentError);
+    expect(alice.groups, hasLength(1));
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('pending membership deliveries survive a vault round-trip', () async {
     final relayClient = _FakeRelayClient();

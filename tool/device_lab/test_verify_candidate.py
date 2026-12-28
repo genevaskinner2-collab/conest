@@ -1,0 +1,232 @@
+"""Small offline fixtures for python3 -m unittest tool/device_lab/test_verify_candidate.py."""
+import hashlib
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).parent))
+import verify_candidate as vc  # noqa: E402
+
+
+HEAD = 'a' * 40
+TAG = 'debug-17-' + HEAD
+RUN = dict(id=221, run_number=17, head_sha=HEAD, head_branch='fixture',
+           repository=dict(full_name=vc.REPOSITORY), head_repository=dict(full_name=vc.REPOSITORY),
+           path='.github/workflows/debug.yml', event='workflow_dispatch',
+           status='completed', conclusion='success')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def elf(machine, executable, names):
+    # Minimal ELF64 with a dynamic symbol table, string table and code section.
+    data = bytearray(512)
+    data[:7] = b'\x7fELF\x02\x01\x01'
+    struct.pack_into('<HHIQQQ', data, 16, 3, machine, 1, int(executable), 64, 192)
+    struct.pack_into('<HHHHH', data, 52, 64, 56, 2, 64, 4)
+    struct.pack_into('<II', data, 64, 1, 5)
+    struct.pack_into('<II', data, 120, 2, 4)
+    strings = bytearray(b'\0')
+    for name in sorted(names):
+        data += struct.pack('<IBBHQQ', len(strings), 0x12, 0, 3, 448, 1)
+        strings += name.encode() + b'\0'
+    struct.pack_into('<IIQQQQIIQQ', data, 256, 0, 11, 0, 0, 512, len(data) - 512, 2, 0, 8, 24)
+    struct.pack_into('<IIQQQQIIQQ', data, 320, 0, 3, 0, 0, len(data), len(strings), 0, 0, 1, 0)
+    struct.pack_into('<IIQQQQIIQQ', data, 384, 0, 1, 6, 448, 448, 1, 0, 0, 1, 0)
+    return bytes(data + strings)
+
+
+def pe(executable, names):
+    # PE32+ with one code section and one section for named exports.
+    data = bytearray(8192)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 60, 128)
+    struct.pack_into('<4sHHIIIHHH', data, 128, b'PE\0\0', 0x8664, 2, 0, 0, 0,
+                     240, 2 if executable else 0x2002, 0x20b)
+    struct.pack_into('<III', data, 260, 16, 1024, 7168)
+    struct.pack_into('<IIII12xI', data, 400, 512, 512, 512, 512, 0x60000020)
+    struct.pack_into('<IIII12xI', data, 440, 7168, 1024, 7168, 1024, 0x40000040)
+    struct.pack_into('<IIIII', data, 1044, len(names), len(names), 1100, 1500, 1900)
+    start = 2200
+    for i, name in enumerate(sorted(names)):
+        struct.pack_into('<I', data, 1100 + i * 4, 512)
+        struct.pack_into('<I', data, 1500 + i * 4, start)
+        struct.pack_into('<H', data, 1900 + i * 2, i)
+        data[start:start + len(name)] = name.encode()
+        start += len(name) + 1
+    return bytes(data)
+
+
+def component(platform, role):
+    if role == 'data':
+        return b'fixture'
+    if role == 'manifest':
+        return b'\x03\0\x08\0' + 'dev.conest.conest.debug\0'.encode('utf-16le')
+    if role == 'dex':
+        return b'dex\n035\0'
+    if platform == 'android' and role == 'app':
+        return b'\x90\xab\xcd\xef' + TAG.encode()
+    names = vc.CORE if role == 'native' else vc.TDLIB if role == 'tdlib' else set()
+    executable = role in ('runner', 'bridge', 'updater')
+    if platform == 'windows' and role != 'app':
+        image = pe(executable, names)
+    else:
+        image = elf(183 if platform == 'android' else 62, executable, names)
+    if role == 'app':
+        image += TAG.encode()
+    if role == 'bridge':
+        arch = 'arm64' if platform == 'android' else 'amd64'
+        image += f'build\tGOOS={platform}\nbuild\tGOARCH={arch}\n'.encode()
+    return image
+
+
+def package(platform, **overrides):
+    prefix = '' if platform == 'android' else f'conest-debug-{vc.PLATFORMS[platform]}/'
+    out = BytesIO()
+    with zipfile.ZipFile(out, 'w') as archive:
+        for path, role in vc.REQUIRED[platform].items():
+            data = overrides.get(role, component(platform, role))
+            if data is None:
+                continue
+            name = prefix + path
+            info = zipfile.ZipInfo(name.replace('/', '\\') if platform == 'windows' else name)
+            info.external_attr = (0o100644 if overrides.get('noexec') else 0o100755) << 16
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+        if 'extra' in overrides:
+            archive.writestr(prefix + overrides['extra'], b'other')
+    return out.getvalue()
+
+
+class VerifyCandidateTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / 'run.json').write_text(json.dumps(RUN))
+        self.records = []
+        self.inner = {}
+        for i, (platform, target) in enumerate(vc.PLATFORMS.items(), 1):
+            name = f'conest-debug-{target}-17'
+            payload = name + ('.apk' if platform == 'android' else '.zip')
+            raw = self.root / (name + ('-github.zip' if platform == 'linux' else '.github.zip'))
+            self.inner[platform] = package(platform)
+            with zipfile.ZipFile(raw, 'w') as archive:
+                archive.writestr(payload, self.inner[platform])
+            self.records.append(dict(
+                id=i, name=name, digest='sha256:' + sha(raw.read_bytes()),
+                size_in_bytes=raw.stat().st_size, expired=False,
+                workflow_run=dict(id=221, head_sha=HEAD, head_branch='fixture')))
+
+    def metadata(self):
+        data = json.dumps(dict(total_count=3, artifacts=self.records)).encode()
+        (self.root / 'artifacts.json').write_bytes(data)
+        return sha(data)
+
+    def test_exact_kit_reports_components_payloads_and_provenance(self):
+        digest = self.metadata()
+        result = vc.verify(self.root, TAG, digest)
+        self.assertEqual(result['protocolId'], TAG + '@' + HEAD)
+        self.assertEqual(result['artifactsSha256'], digest)
+        self.assertEqual(set(result['packages']), {'android', 'linux', 'windows'})
+        for platform, item in result['packages'].items():
+            self.assertEqual(item['sha256'], sha(self.inner[platform]))
+            self.assertEqual(item['bytes'], len(self.inner[platform]))
+            for path, role in vc.REQUIRED[platform].items():
+                data = component(platform, role)
+                self.assertEqual(item['components'][path], dict(bytes=len(data), sha256=sha(data)))
+        self.assertNotIn(str(self.root), json.dumps(result))
+
+    def test_metadata_digest_build_head_and_run_required(self):
+        digest = self.metadata()
+        with self.assertRaisesRegex(ValueError, 'metadata digest'):
+            vc.verify(self.root, TAG, '0' * 64)
+        with self.assertRaisesRegex(ValueError, 'build ID'):
+            vc.verify(self.root, TAG[:-1] + 'b', digest)
+        for key, value in [('head_sha', 'b' * 40), ('id', 333)]:
+            with self.subTest(key=key):
+                self.records[0]['workflow_run'][key] = value
+                with self.assertRaisesRegex(ValueError, 'run mismatch'):
+                    vc.verify(self.root, TAG, self.metadata())
+                self.records[0]['workflow_run'][key] = RUN[key]
+        (self.root / 'run.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'metadata'):
+            vc.verify(self.root, TAG, digest)
+
+    def test_refuses_missing_wrong_or_isolated_artifacts(self):
+        for key, value in [('digest', 'sha256:' + '0' * 64), ('size_in_bytes', 1),
+                           ('name', 'lab-' + self.records[0]['name']), ('expired', True)]:
+            with self.subTest(key=key):
+                old = self.records[0][key]
+                self.records[0][key] = value
+                with self.assertRaises(ValueError):
+                    vc.verify(self.root, TAG, self.metadata())
+                self.records[0][key] = old
+        self.records.pop()
+        with self.assertRaises(ValueError):
+            vc.verify(self.root, TAG, self.metadata())
+
+    def test_incomplete_or_failed_ci_run_cannot_supply_a_kit(self):
+        digest = self.metadata()
+        for key in ('head_sha', 'run_number', 'repository', 'id'):
+            run = RUN.copy()
+            del run[key]
+            (self.root / 'run.json').write_text(json.dumps(run))
+            with self.assertRaises(ValueError):
+                vc.verify(self.root, TAG, digest)
+        (self.root / 'run.json').write_text(json.dumps(dict(RUN, conclusion='failure')))
+        with self.assertRaises(ValueError):
+            vc.verify(self.root, TAG, digest)
+
+    def test_native_architecture_and_export_tables_are_required(self):
+        for platform in vc.PLATFORMS:
+            wrong = bytearray(component(platform, 'native'))
+            index = 132 if platform == 'windows' else 18
+            struct.pack_into('<H', wrong, index, 0x14c)
+            # Keep the symbol name in the file but make it undefined or forwarded.
+            undefined = bytearray(component(platform, 'native'))
+            if platform == 'windows':
+                struct.pack_into('<I', undefined, 1100, 1200)
+            else:
+                struct.pack_into('<H', undefined, 512 + 6, 0)
+            for image in [wrong, undefined, b'truncated']:
+                with self.subTest(platform=platform, size=len(image)):
+                    with self.assertRaises(ValueError):
+                        vc.inspect_package(BytesIO(package(platform, native=image)), platform, TAG)
+
+    def test_required_runtimes_identity_and_paths(self):
+        for platform, changes in [
+                ('android', dict(bridge=None)), ('android', dict(extra='lib/x86/libflutter.so')),
+                ('android', dict(manifest=b'\x03\0\x08\0dev.conest.conest.debug.transportlab\0')),
+                ('linux', dict(tdlib=elf(62, False, {'td_receive'}))),
+                ('linux', dict(noexec=True)), ('linux', dict(extra='../escape')),
+                ('windows', dict(extra='CONEST_NATIVE.dll')), ('windows', dict(updater=None)),
+                ('windows', dict(bridge=pe(True, set()))), ('windows', dict(engine=None))]:
+            with self.subTest(platform=platform, roles=tuple(changes)):
+                with self.assertRaises(ValueError):
+                    vc.inspect_package(BytesIO(package(platform, **changes)), platform, TAG)
+        for platform in vc.PLATFORMS:
+            with self.assertRaisesRegex(ValueError, 'Flutter build ID'):
+                vc.inspect_package(BytesIO(self.inner[platform]), platform, TAG[:-1] + 'b')
+
+    def test_required_symbols_follow_production_adapters(self):
+        root = Path(__file__).resolve().parents[2]
+        native = {s for f in (root / 'native/conest_native/src').rglob('*.rs')
+                  for s in re.findall(r'extern "C" fn (conest_\w+)\(', f.read_text())}
+        adapters = {s for f in (root / 'lib/src').rglob('*.dart')
+                    for s in re.findall(r"'(conest_\w+_v\d+)'", f.read_text())}
+        self.assertFalse(vc.CORE - native)
+        self.assertTrue(adapters)
+        self.assertEqual({s for s in vc.CORE if re.search(r'_v\d+$', s)},
+                         adapters | {'conest_build_identity_v1'})
+
+
+if __name__ == '__main__':
+    unittest.main()

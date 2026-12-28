@@ -50,6 +50,10 @@ class ConestBuildInfo {
   bool get canaryFeatures =>
       channel == UpdateChannel.canary || channel == UpdateChannel.debug;
 
+  /// Controls shipped on the December 27 canary are part of nightly too.
+  /// Following a different update channel never changes installed features.
+  bool get decemberFeatures => channel == UpdateChannel.nightly || canaryFeatures;
+
   String get displayVersion {
     final tag = buildTag?.trim();
     if (tag != null && tag.isNotEmpty) {

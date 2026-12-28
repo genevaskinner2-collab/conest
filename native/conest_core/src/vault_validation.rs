@@ -27,7 +27,7 @@ impl Validation {
         }
         Some(Self {
             prior: known.as_chunks::<32>().0.iter().copied().collect(),
-            next: Vec::new(),
+            next: Vec::with_capacity(known.len() / 32),
             omit: Vec::new(),
         })
     }
@@ -39,23 +39,41 @@ impl Validation {
         &mut self,
         kind: Kind,
         rows: &[Range<usize>],
-        mut prove: impl FnMut(Kind, usize, Range<usize>) -> Proof,
+        prove: impl FnMut(Kind, usize, Range<usize>) -> Proof,
     ) -> Option<()> {
         if rows.len().div_ceil(BLOCK) > MAX_BLOCKS - self.next.len() {
             return None;
         }
+        self.scan_array(kind, rows.iter().cloned().map(Some), prove)
+    }
+
+    /// Consume each row boundary as the parser reaches it. An invalid row
+    /// is an explicit `None` item, distinct from a clean end of the array.
+    /// On any error the entire validation plan must be discarded.
+    pub fn scan_array(
+        &mut self,
+        kind: Kind,
+        rows: impl Iterator<Item = Option<Range<usize>>>,
+        mut prove: impl FnMut(Kind, usize, Range<usize>) -> Proof,
+    ) -> Option<()> {
+        let mut rows = rows.fuse();
         let mut start = None;
         let mut kept_end = None;
         let mut last = 0;
-        for chunk in rows.chunks(BLOCK) {
-            for row in chunk {
-                if row.start <= last || row.start >= row.end {
+        loop {
+            let mut first = None;
+            let mut count = 0;
+            for row in rows.by_ref().take(BLOCK) {
+                let row = row?;
+                if self.next.len() == MAX_BLOCKS || row.start <= last || row.start >= row.end {
                     return None;
                 }
+                first.get_or_insert(row.start);
                 last = row.end;
+                count += 1;
             }
-            let first = chunk[0].start;
-            let proof = prove(kind, chunk.len(), first..last);
+            let Some(first) = first else { break };
+            let proof = prove(kind, count, first..last);
             self.next.push(proof);
             if self.prior.contains(&proof) {
                 start.get_or_insert(first);
@@ -132,6 +150,25 @@ mod tests {
             assert_eq!(next.len(), 5);
             assert_eq!(bytes[..n], build(mask));
         }
+    }
+
+    #[test]
+    fn streaming_rows_stop_at_the_first_invalid_or_excess_row() {
+        for invalid in [0, BLOCK - 1, BLOCK, BLOCK + 1] {
+            let mut plan = Validation::new(&[]).unwrap();
+            let rows = (0..).map(|i| {
+                assert!(i <= invalid);
+                (i != invalid).then_some(1 + i * 2..2 + i * 2)
+            });
+            assert!(plan.scan_array(Kind::Message, rows, proof).is_none());
+        }
+        let mut plan = Validation::new(&[]).unwrap();
+        plan.next.resize(MAX_BLOCKS - 1, [0; 32]);
+        let rows = (0..).map(|i| {
+            assert!(i <= BLOCK);
+            Some(1 + i * 2..2 + i * 2)
+        });
+        assert!(plan.scan_array(Kind::Contact, rows, proof).is_none());
     }
 
     #[test]

@@ -10,42 +10,6 @@ GlobalConnectivityPreferences _withSharedDownloadPreset(
   automaticDownloads: local.automaticDownloads,
 );
 
-/// A restored profile can carry per-setting stamps without a complete
-/// legacy bundle timestamp. A new bundle must sort after every known edit.
-HybridClock _nextSettingsClock({
-  required GlobalConnectivityPreferences before,
-  required Iterable<String> sharedKeys,
-  required String deviceId,
-  required int now,
-}) {
-  final previous = before.settingsChangedAt?.millisecondsSinceEpoch;
-  var lastSeen = HybridClock.fromPeer(
-    milliseconds: previous,
-    deviceId: deviceId,
-    nowMilliseconds: now,
-  );
-  for (final key in sharedKeys) {
-    final clock = HybridClock.parse(before.settingsClocks[key]);
-    if (clock == null ||
-        (lastSeen != null && clock.milliseconds <= lastSeen.milliseconds)) {
-      continue;
-    }
-    // A clock correction can put a previously accepted edit outside the
-    // peer skew limit. Only trust it there when the saved bundle agrees.
-    // Ignore an unadvanceable outlier, as with legacy vault recovery.
-    if (clock.milliseconds > now + HybridClock.maxAhead.inMilliseconds &&
-        (clock.milliseconds != previous || !clock.canAdvance)) {
-      continue;
-    }
-    lastSeen = clock;
-  }
-  return HybridClock.next(
-    nowMilliseconds: now,
-    deviceId: deviceId,
-    lastSeen: lastSeen,
-  );
-}
-
 /// The legacy event has one timestamp for the three shared settings.
 /// Its author is the authenticated device, never a field from the payload.
 extension OwnDeviceSettingsController on MessengerController {
@@ -86,6 +50,50 @@ extension OwnDeviceSettingsController on MessengerController {
           identity?.connectivity.sharesOwnDeviceSettings != true) &&
       _isQueuedSettingsBundle(entry);
 
+  // A sibling can return after its pending envelope expires. Only an
+  // explicit reconfirmation can trigger a fresh offer. A parked edit may
+  // already have replaced part of the old bundle. Never impersonate the
+  // author of that edit, or turn the confirmation time into an edit.
+  void _offerExpiredSettings(String peer, DateTime confirmedAt) {
+    final me = identity;
+    if (me == null || !me.connectivity.sharesOwnDeviceSettings) return;
+    Map<String, dynamic>? bundle;
+    for (final entry in _snapshot.pendingAckDeliveries) {
+      if (entry.targetDeviceId != peer || !_isQueuedSettingsBundle(entry)) {
+        continue;
+      }
+      final payload = entry.payload!;
+      if (bundle != null ||
+          confirmedAt.difference(payload.createdAt) <=
+              MessengerController._syncEventLifetime) {
+        return;
+      }
+      MessengerController._queuedSyncEvent(
+        entry,
+        onSingle: (single) => bundle = single,
+      );
+      if (bundle == null) return;
+    }
+    final at = bundle?['at'];
+    final old = bundle?['values'];
+    if (at is! String || at.length > 64 || old is! Map) return;
+    final stamp = DateTime.tryParse(at)?.toUtc();
+    if (stamp == null || stamp.microsecond != 0 || stamp.isAfter(confirmedAt)) {
+      return;
+    }
+    final prefs = me.connectivity;
+    final author = HybridClock(stamp.millisecondsSinceEpoch, me.deviceId).encode();
+    final live = MessengerController._sharedSettingsOf(prefs);
+    live.removeWhere((key, value) =>
+        prefs.settingsClocks[key] != author || old[key] != value);
+    if (live.isEmpty) return;
+    _syncToOwnDevices({
+      'type': 'settings',
+      'at': at,
+      'values': live,
+    }, only: peer);
+  }
+
   GlobalConnectivityPreferences _stampSharedSettings(
     GlobalConnectivityPreferences before,
     GlobalConnectivityPreferences after,
@@ -99,13 +107,13 @@ extension OwnDeviceSettingsController on MessengerController {
         !identical(before, me.connectivity)) {
       throw StateError('Settings changed. Please retry the update.');
     }
-    final keys = MessengerController._sharedSettingsOf(after).keys;
-    final revision = _nextSettingsClock(
-      before: before,
-      sharedKeys: keys,
-      deviceId: me.deviceId,
+    final revision = SettingsCore.next(
       now: now,
+      deviceId: me.deviceId,
+      last: before.settingsChangedAt,
+      clocks: before.settingsClocks,
     );
+    final encoded = revision.encode();
     // A legacy peer receives the entire bundle, even for a single toggle.
     return after.copyWith(
       settingsChangedAt: DateTime.fromMillisecondsSinceEpoch(
@@ -114,7 +122,7 @@ extension OwnDeviceSettingsController on MessengerController {
       ),
       settingsClocks: {
         ...before.settingsClocks,
-        for (final key in keys) key: revision.encode(),
+        for (final key in SettingsCore.keys) key: encoded,
       },
     );
   }
@@ -145,61 +153,65 @@ extension OwnDeviceSettingsController on MessengerController {
     }
     final when = DateTime.tryParse(at)?.toUtc();
     if (when == null) return;
-    final remote = HybridClock.fromPeer(
-      milliseconds: when.millisecondsSinceEpoch,
-      deviceId: sender.deviceId,
-      nowMilliseconds: _now().millisecondsSinceEpoch,
-    );
-    if (remote == null) return;
-
     final before = me.connectivity;
     final last = before.settingsChangedAt;
+    final wins = SettingsCore.winningMask(
+      offered: when,
+      writer: sender.deviceId,
+      now: _now().millisecondsSinceEpoch,
+      last: last,
+      clocks: before.settingsClocks,
+    );
+    if (wins == 0) return;
+    final encoded = HybridClock(
+      when.millisecondsSinceEpoch,
+      sender.deviceId,
+    ).encode();
     final clocks = {...before.settingsClocks};
     var next = before;
     var accepted = false;
-    for (final key in MessengerController._sharedSettingsOf(before).keys) {
-      if (!values.containsKey(key)) continue;
-      final local = HybridClock.parse(clocks[key]);
-      if (local != null) {
-        if (!remote.isAfter(local)) continue;
-      } else if (last != null && !when.isAfter(last)) {
-        // Old vaults have a bundle timestamp but no attributable writer.
-        continue;
-      }
+    for (var i = 0; i < SettingsCore.keys.length; i++) {
+      if (wins & (1 << i) == 0) continue;
+      final key = SettingsCore.keys[i];
       final value = values[key];
       switch (key) {
-        case 'autoDownloadPreset':
+        case SettingsCore.downloads:
           final preset = AutoDownloadPreset.values
               .where((p) => p.name == value)
               .firstOrNull;
           if (preset == null) continue;
           next = _withSharedDownloadPreset(next, preset);
-        case 'storageReserveEnabled':
+        case SettingsCore.reserve:
           if (value is! bool) continue;
           next = next.copyWith(storageReserveEnabled: value);
-        case 'irohTransferLimitEnabled':
+        case SettingsCore.limit:
           if (value is! bool) continue;
           next = next.copyWith(irohTransferLimitEnabled: value);
         default:
           continue;
       }
-      clocks[key] = remote.encode();
+      clocks[key] = encoded;
       accepted = true;
     }
     if (!accepted || !currentLink() || !identical(identity, me)) return;
     final limitLifted =
         before.irohTransferLimitEnabled && !next.irohTransferLimitEnabled;
-    final changed = !mapEquals(
-      MessengerController._sharedSettingsOf(before),
-      MessengerController._sharedSettingsOf(next),
-    );
-    await _updateGlobalConnectivity(
-      next.copyWith(
-        settingsChangedAt: last == null || when.isAfter(last) ? when : last,
-        settingsClocks: clocks,
+    final downloadsChanged = before.autoDownloadPreset != next.autoDownloadPreset;
+    final changed = downloadsChanged ||
+        before.storageReserveEnabled != next.storageReserveEnabled ||
+        before.irohTransferLimitEnabled != next.irohTransferLimitEnabled;
+    // The three shared values cannot change listener or transport policy.
+    // Even an identical value with a newer author needs a durable clock.
+    _snapshot = _snapshot.copyWith(
+      identity: me.copyWith(
+        connectivity: next.copyWith(
+          settingsChangedAt: last == null || when.isAfter(last) ? when : last,
+          settingsClocks: clocks,
+        ),
       ),
-      fromOwnDevice: true,
     );
+    if (downloadsChanged) _refreshAutomaticDownloads();
+    await _saveSnapshotSilently(notify: changed);
     if (!currentLink()) return;
     if (limitLifted &&
         identity?.connectivity.irohTransferLimitEnabled == false) {

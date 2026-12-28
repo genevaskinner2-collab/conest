@@ -6,11 +6,6 @@ const _contactTrial = bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL');
 const _contactPull = 'contact_pull_v1';
 const _contactPage = 'contact_page_v1';
 
-typedef _ContactChange = ({
-  bool Function() current,
-  VaultSnapshot Function(VaultSnapshot source) apply,
-});
-
 /// The displayed identity and its authority are one decision. A dialog that
 /// outlives a reload, a roster change or a revised draft cannot authorize it.
 final class ContactIdentityReview {
@@ -294,6 +289,22 @@ extension OwnContactRepair on MessengerController {
     }
   }
 
+  // A local decision retires the draft's editing authority in the same
+  // encrypted write. Retain withdrawals, including after a restart.
+  Map<String, String>? _retireContactDrafts(
+    VaultSnapshot source,
+    Iterable<String> ids,
+  ) {
+    Map<String, String>? next;
+    for (final id in ids) {
+      final proof = source.contactProposals[id];
+      if (proof != null && !proof.startsWith('-')) {
+        (next ??= Map.of(source.contactProposals)).remove(id);
+      }
+    }
+    return next;
+  }
+
   String? _removalFingerprint(ContactRecord c) {
     if (!_contactTrial ||
         identity?.connectivity.ownDeviceSync.allows(SyncCategory.contacts) !=
@@ -356,10 +367,6 @@ extension OwnContactRepair on MessengerController {
         ? ProposalState.incomingPreferred
         : ProposalState.currentPreferred;
   }
-
-  int _availableContacts(bool mutations) =>
-      min(_slots, _snapshot.contacts.length) +
-      (mutations ? min(_slots, _snapshot.contactRemovalTombstones.length) : 0);
 
   String? _knownPage(Map<String, dynamic> state, int offset) {
     final pages = state['pages'];
@@ -595,9 +602,13 @@ extension OwnContactRepair on MessengerController {
     }
   }
 
-  List<Map<String, Object?>> _projectContacts(int offset, bool mutations) {
+  ({List<Map<String, Object?>> items, bool end}) _projectContacts(
+    int offset,
+    bool mutations,
+  ) {
     final contacts = _snapshot.contacts;
-    final end = min(4096, min(contacts.length, offset + _count));
+    final count = min(_slots, contacts.length);
+    final end = min(count, offset + _count);
     final rows = <Map<String, Object?>>[];
     for (var i = offset; i < end; i++) {
       final c = contacts[i];
@@ -621,24 +632,28 @@ extension OwnContactRepair on MessengerController {
         'signing': c.signingPublicKeyBase64,
       });
     }
-    final count = min(_slots, contacts.length);
-    if (mutations && offset + _count > count) {
-      final start = max(0, offset - count);
-      final limit = min(_slots, offset + _count - count);
-      if (start >= limit) return rows;
-      for (final removed
-          in _snapshot.contactRemovalTombstones.values
-              .skip(start)
-              .take(limit - start)) {
-        final mark = removed.repairFingerprint;
-        if (mark != null &&
-            _hash.hasMatch(mark) &&
-            _id.hasMatch(removed.deviceId)) {
-          rows.add({'id': removed.deviceId, 'withdraw': mark});
+    // Keep contact positions stable. In the withdrawal section only
+    // shareable records occupy slots. Look ahead one eligible record so
+    // local-only removals cannot force another five-hour turn.
+    if (offset + _count < count) return (items: rows, end: false);
+    if (mutations) {
+      var index = count;
+      final removals = _snapshot.contactRemovalTombstones;
+      for (final entry in removals.entries.take(_slots)) {
+        final mark = entry.value.repairFingerprint;
+        if (mark == null ||
+            entry.key != entry.value.deviceId ||
+            !_hash.hasMatch(mark) ||
+            !_id.hasMatch(entry.key)) {
+          continue;
+        }
+        if (index >= offset + _count) return (items: rows, end: false);
+        if (index++ >= offset) {
+          rows.add({'id': entry.key, 'withdraw': mark});
         }
       }
     }
-    return rows;
+    return (items: rows, end: true);
   }
 
   // Also runs on retry and immediately before handing off an old envelope.
@@ -670,8 +685,7 @@ extension OwnContactRepair on MessengerController {
           state['offset'] == offset;
     }
     if (state['response'] != event['ticket']) return false;
-    final items = _projectContacts(offset, binding != null);
-    final end = offset + _count >= _availableContacts(binding != null);
+    final (:items, :end) = _projectContacts(offset, binding != null);
     return end == event['end'] &&
         (binding == null ||
             event['stamp'] == _historyStamp([binding, offset, end, items])) &&
@@ -716,8 +730,7 @@ extension OwnContactRepair on MessengerController {
       final next = {...state, 'response': ticket, 'sentAt': ms};
       if (!await _reserveContactTurn(peer, state, next) || !current()) return;
       if (binding != null && binding != _mutationBinding(peer)) return;
-      final items = _projectContacts(offset, binding != null);
-      final end = offset + _count >= _availableContacts(binding != null);
+      final (:items, :end) = _projectContacts(offset, binding != null);
       final stamp = binding == null
           ? null
           : _historyStamp([binding, offset, end, items]);
@@ -769,7 +782,7 @@ extension OwnContactRepair on MessengerController {
     } else if (same || stamp != null) {
       return;
     }
-    if (held.length > _slots) return;
+    if (held.length > _slots || drafts.length > _slots) return;
     final ids = <String>{};
     final requests = _snapshot.pendingContactRequests;
     final pending = requests.isEmpty
@@ -779,6 +792,7 @@ extension OwnContactRepair on MessengerController {
     final classifications = <ProposalState>[];
     final prior = <ContactRecord?>[];
     var withdrawn = 0;
+    var recorded = 0;
     for (final item in rows) {
       if (item is! Map) return;
       final id = item['id'];
@@ -789,6 +803,9 @@ extension OwnContactRepair on MessengerController {
         return;
       }
       final local = _indexedContactByDeviceId(id);
+      if (binding != null && drafts.containsKey(id)) {
+        recorded |= 1 << classifications.length;
+      }
       prior.add(local);
       // A pending invitation has its own local accept/reject flow. Do not
       // let a repair draft take its place or retire it with a withdrawal.
@@ -842,6 +859,8 @@ extension OwnContactRepair on MessengerController {
       classifications,
       withdrawn,
       _slots - held.length,
+      evidenceRoom: binding == null ? _slots : _slots - drafts.length,
+      recorded: recorded,
     );
     final changes = <String, ContactRecord?>{};
     final observed = <String, ContactRecord?>{};
@@ -956,7 +975,7 @@ extension OwnContactRepair on MessengerController {
     if (!authorized()) return;
     // The cursor, draft evidence, withdrawals and visible rows are one
     // vault commit. No interim contact is exposed to a review or a save.
-    await _publishContactChange(
+    await _publishVaultDecision(
       current: authorized,
       apply: (source) {
         final states = _repairStates(source, peer, next);

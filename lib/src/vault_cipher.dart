@@ -8,16 +8,25 @@ import 'native_attachment_crypto.dart';
 /// The vault V1 wire format is independent of the selected implementation.
 /// Run on a worker isolate. No key, nonce or payload is retained by the adapter.
 class VaultCipher {
-  VaultCipher._(this._native);
+  VaultCipher._(this._native, [Uint8List? aad]) : _aad = aad ?? _vault;
 
   static final platform = VaultCipher._(NativeAttachmentCrypto.tryCreate());
   static final portable = VaultCipher._(null);
-  static final _aad = utf8.encode('conest.vault.v1');
+  static final _vault = utf8.encode('conest.vault.v1');
   static const _nonceBytes = 12;
   static const _tagBytes = 16;
-  static final _offset = _aad.length + _nonceBytes;
+  final Uint8List _aad;
+  int get _offset => _aad.length + _nonceBytes;
 
   final NativeAttachmentCrypto? _native;
+
+  /// Same frame implementation, with the V2 set's original role binding.
+  /// Floors, receipts and the vault use independent authenticated domains.
+  VaultCipher forSavedSet({required String owner, required int profile}) =>
+      VaultCipher._(
+        _native,
+        utf8.encode('conest.saved.local.v2/$owner/$profile/set'),
+      );
 
   // Reuse the bounded ChaCha20-Poly1305 primitive with this vault's AAD.
   // Larger snapshots use the original unchunked algorithm. A native error

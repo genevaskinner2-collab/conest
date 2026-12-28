@@ -15,7 +15,13 @@ typedef _ProjectNative =
 typedef _ProjectRows = int Function(int, ffi.Pointer<ffi.Uint8>, int, int, int);
 
 abstract final class _BackupRows {
-  static const enabled = bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS');
+  static const enabled = bool.fromEnvironment(
+    'CONEST_VAULT_ROW_CHECKS',
+    defaultValue: true,
+  );
+  // This optimization takes a second plaintext buffer on the commit worker.
+  // Keep the existing full reader for larger vaults and small snapshots.
+  static const _maxScratchInput = 4 * 1024 * 1024;
   static const _limit = 16384;
   static const _width = 32;
   static final _ProjectRows? _project = _load();
@@ -46,7 +52,7 @@ abstract final class _BackupRows {
   static _CheckedRows validate(List<int> clear, Uint8List? prior) {
     if (enabled &&
         clear.length >= 64 * 1024 &&
-        clear.length <= VaultEnvelope.maxClear) {
+        clear.length <= _maxScratchInput) {
       final project = _project;
       if (project != null) {
         final known = prior?.length ?? 0;

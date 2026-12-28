@@ -28,64 +28,55 @@ String cableLinkKindLabel(BuildContext context, CableLinkView link) {
 }
 
 /// Settings → Connectivity: one entry that opens the cable and USB page.
-/// Behind the canary flag until it is promoted.
-class CableLinksPanel extends StatefulWidget {
-  const CableLinksPanel({super.key, required this.controller});
+/// Available with the December cable controls.
+class CableLinksPanel extends StatelessWidget {
+  const CableLinksPanel({
+    super.key,
+    required this.controller,
+    required this.buildInfo,
+  });
 
   final MessengerController controller;
-
-  @override
-  State<CableLinksPanel> createState() => _CableLinksPanelState();
-}
-
-class _CableLinksPanelState extends State<CableLinksPanel> {
-  late final Future<ConestBuildInfo> _info = ConestBuildInfo.load();
+  final ConestBuildInfo buildInfo;
 
   @override
   Widget build(BuildContext context) {
-    final cable = widget.controller.cableLinks;
-    if (cable == null) return const SizedBox.shrink();
-    return FutureBuilder<ConestBuildInfo>(
-      future: _info,
-      builder: (context, snapshot) {
-        if (snapshot.data?.canaryFeatures != true) {
-          return const SizedBox.shrink();
-        }
-        final l10n = l10nOf(context);
-        return ListenableBuilder(
-          listenable: Listenable.merge([widget.controller, cable.revision]),
-          builder: (context, _) {
-            final enabled =
-                widget.controller.identity?.connectivity.cableLinksEnabled ??
-                true;
-            final names = [for (final link in cable.views) link.name];
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Card(
-                child: ListTile(
-                  key: const ValueKey('cable-links-entry'),
-                  leading: const Icon(Icons.usb),
-                  title: Text(l10n.cableLinksTitle),
-                  subtitle: Text(
-                    !enabled
-                        ? l10n.cableLinksOff
-                        : names.isEmpty
-                        ? l10n.cableLinksNone
-                        : names.join(', '),
-                  ),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => Scaffold(
-                        appBar: AppBar(title: Text(l10n.cableLinksTitle)),
-                        body: CableLinksPage(controller: widget.controller),
-                      ),
-                    ),
+    final cable = controller.cableLinks;
+    if (!buildInfo.decemberFeatures || cable == null) {
+      return const SizedBox.shrink();
+    }
+    final l10n = l10nOf(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([controller, cable.revision]),
+      builder: (context, _) {
+        final enabled =
+            controller.identity?.connectivity.cableLinksEnabled ?? true;
+        final names = [for (final link in cable.views) link.name];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Card(
+            child: ListTile(
+              key: const ValueKey('cable-links-entry'),
+              leading: const Icon(Icons.usb),
+              title: Text(l10n.cableLinksTitle),
+              subtitle: Text(
+                !enabled
+                    ? l10n.cableLinksOff
+                    : names.isEmpty
+                    ? l10n.cableLinksNone
+                    : names.join(', '),
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => Scaffold(
+                    appBar: AppBar(title: Text(l10n.cableLinksTitle)),
+                    body: CableLinksPage(controller: controller),
                   ),
                 ),
               ),
-            );
-          },
+            ),
+          ),
         );
       },
     );

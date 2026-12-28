@@ -25,9 +25,11 @@ class DevicesPanel extends StatelessWidget {
     required this.controller,
     this.onScan,
     this.canaryFeatures = false,
+    this.allowPrivateHolder = false,
   });
 
   final bool canaryFeatures;
+  final bool allowPrivateHolder;
 
   final MessengerController controller;
 
@@ -187,8 +189,25 @@ class DevicesPanel extends StatelessWidget {
                     children: [
                       TextButton(
                         key: ValueKey('confirm-device-${device.deviceId}'),
-                        onPressed: () =>
-                            controller.confirmOwnDevice(device.deviceId),
+                        onPressed: () async {
+                          if (!_active(context) || selection?.sameOwner != true) {
+                            return;
+                          }
+                          try {
+                            await controller.confirmOwnDevice(
+                              device.deviceId,
+                              displayed: device,
+                            );
+                          } catch (_) {
+                            if (context.mounted &&
+                                _active(context) &&
+                                selection?.sameOwner == true) {
+                              controller.setStatus(
+                                'Could not confirm this device. Try again.',
+                              );
+                            }
+                          }
+                        },
                         child: Text(l10nOf(context).uiStillMine38C8AE),
                       ),
                       IconButton(
@@ -209,7 +228,7 @@ class DevicesPanel extends StatelessWidget {
                         : null,
                   ),
           ),
-          if (canaryFeatures && device.deviceId != me?.deviceId)
+          if (allowPrivateHolder && device.deviceId != me?.deviceId)
             PrivateHolderButton(
               key: ValueKey((
                 controller.nostrSettingsOwner,

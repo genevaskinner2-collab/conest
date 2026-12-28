@@ -50,6 +50,12 @@ class _SavedIndex {
       .convert(utf8.encode(jsonEncode(ids.take(count).toList())))
       .toString();
 
+  List<Object> get body => [2, owner, lineage, generation, ids.toList()];
+
+  // At most one bounded V2 encoding for the committed index. A successful
+  // open must still authenticate the current file before using these bytes.
+  late final Uint8List encoded = utf8.encode(jsonEncode(body));
+
   late final String marker = jsonEncode([
     2,
     owner,
@@ -230,22 +236,31 @@ class _SavedFiles {
   File get mirror => File('${file.path}.saved/$owner.copy');
   File get floor => File('${file.path}.saved-bound/$owner');
   static const _prefix = [67, 83, 68, 2];
-  List<int> aad(bool bound, bool recovery) => recovery
+  late final _setCipher = VaultCipher.platform.forSavedSet(
+    owner: owner,
+    profile: profile,
+  );
+  List<int> _boundAad(bool recovery) => recovery
       ? utf8.encode('conest.saved.receipt.v2/$owner/$profile')
-      : utf8.encode(
-          'conest.saved.local.v2/$owner/$profile/${bound ? 'floor' : 'set'}',
-        );
+      : utf8.encode('conest.saved.local.v2/$owner/$profile/floor');
 
   Future<List<int>> seal(
     Object body, {
     bool bound = false,
     bool recovery = false,
   }) async {
-    final box = await Chacha20.poly1305Aead().encrypt(
-      utf8.encode(jsonEncode(body)),
-      secretKey: key,
-      aad: aad(bound, recovery),
-    );
+    final bytes = utf8.encode(jsonEncode(body));
+    final box = bound
+        ? await Chacha20.poly1305Aead().encrypt(
+            bytes,
+            secretKey: key,
+            aad: _boundAad(recovery),
+          )
+        : await _setCipher.encrypt(
+            bytes,
+            key: await key.extractBytes(),
+            nonce: _secureRandomBytes(12),
+          );
     return [..._prefix, ...box.concatenation()];
   }
 
@@ -255,10 +270,29 @@ class _SavedFiles {
     required bool allowV1,
     bool recovery = false,
   }) async {
-    if (await source.length() > (bound ? 512 : _SavedIndex.maxBytes + 512)) {
-      throw SavedRecoveryRequired();
-    }
+    final (clear, old) = await _decrypt(
+      await _readBytes(source, bound: bound),
+      bound: bound,
+      allowV1: allowV1,
+      recovery: recovery,
+    );
+    return (jsonDecode(utf8.decode(clear)), old);
+  }
+
+  Future<Uint8List> _readBytes(File source, {required bool bound}) async {
+    final limit = bound ? 512 : _SavedIndex.maxBytes + 512;
+    if (await source.length() > limit) throw SavedRecoveryRequired();
     final bytes = await source.readAsBytes();
+    if (bytes.length > limit) throw SavedRecoveryRequired();
+    return bytes;
+  }
+
+  Future<(List<int>, bool)> _decrypt(
+    Uint8List bytes, {
+    required bool bound,
+    required bool allowV1,
+    bool recovery = false,
+  }) async {
     final v2 = bytes.length > 4 && listEquals(bytes.sublist(0, 4), _prefix);
     if (!v2 &&
         bytes.length >= 4 &&
@@ -271,14 +305,16 @@ class _SavedFiles {
       nonceLength: 12,
       macLength: 16,
     );
-    final clear = await Chacha20.poly1305Aead().decrypt(
-      box,
-      secretKey: key,
-      aad: v2
-          ? aad(bound, recovery)
-          : utf8.encode('conest.saved.local.v1/$owner'),
-    );
-    return (jsonDecode(utf8.decode(clear)), !v2);
+    final clear = v2 && !bound
+        ? await _setCipher.decrypt(box, key: await key.extractBytes())
+        : await Chacha20.poly1305Aead().decrypt(
+            box,
+            secretKey: key,
+            aad: v2
+                ? _boundAad(recovery)
+                : utf8.encode('conest.saved.local.v1/$owner'),
+          );
+    return (clear, !v2);
   }
 
   // This small receipt belongs to the profile, separately from the vault
@@ -398,12 +434,19 @@ class _SavedFiles {
 
   // Include a completely flushed intent even if rename never ran.
   // Never publish an older floor after a partial replacement.
-  Future<(_SavedIndex?, bool)> resolve(String? marker) async {
+  Future<(_SavedIndex?, bool)> resolve(
+    String? marker, {
+    _SavedIndex? committed,
+  }) async {
     final slots = List.filled(10, SavedEvidence.missing);
     final sets = <int, _SavedIndex>{};
     final markers = <int, String>{9: ?marker};
     _SavedIndex? legacy;
     _SavedIndex? newest;
+    // The writer seals once for both roles. Reuse authentication only for
+    // byte-identical V2 sets under this key, profile and set AAD, within
+    // this resolution. Every path still contributes independent evidence.
+    (Uint8List, _SavedIndex)? verified;
     var slot = -1;
     for (final target in [primary, mirror, floor]) {
       for (final suffix in ['', '.tmp', '.replace-old']) {
@@ -412,16 +455,30 @@ class _SavedFiles {
         if (!await source.exists()) continue;
         final bound = target.path == floor.path;
         try {
-          final (value, old) = await read(
-            source,
+          final bytes = await _readBytes(source, bound: bound);
+          if (!bound && verified != null && listEquals(bytes, verified.$1)) {
+            sets[slot] = verified.$2;
+            continue;
+          }
+          final (clear, old) = await _decrypt(
+            bytes,
             bound: bound,
             allowV1: target.path == primary.path,
           );
           if (bound) {
+            final value = jsonDecode(utf8.decode(clear));
             if (value is! String) throw SavedRecoveryRequired();
             markers[slot] = value;
           } else {
-            final parsed = _SavedIndex.decode(owner, value, legacy: old);
+            final parsed = !old &&
+                    committed != null &&
+                    listEquals(clear, committed.encoded)
+                ? committed
+                : _SavedIndex.decode(
+                    owner,
+                    jsonDecode(utf8.decode(clear)),
+                    legacy: old,
+                  );
             if (old) {
               if (legacy != null && !parsed.ids.containsAll(legacy.ids)) {
                 throw SavedRecoveryRequired();
@@ -430,6 +487,7 @@ class _SavedFiles {
               slots[slot] = SavedEvidence.legacy;
               continue;
             }
+            verified = (bytes, parsed);
             sets[slot] = parsed;
             if (newest == null || parsed.generation > newest.generation) {
               newest = parsed;
@@ -489,13 +547,7 @@ class _SavedFiles {
   }
 
   Future<void> persist(_SavedIndex index) async {
-    final sealed = await seal([
-      2,
-      owner,
-      index.lineage,
-      index.generation,
-      index.ids.toList(),
-    ]);
+    final sealed = await seal(index.body);
     // A prepared set is a one-way suppression intent. Even if the main
     // save fails, recovery never drops a deletion that reached this point.
     await put(_primaryFirst ? primary : mirror, sealed);
@@ -794,15 +846,18 @@ extension SavedDeletionStore on VaultStore {
     final files = await _savedFiles(me, index.owner);
     final joined = _joiningSavedFrom;
     if (identical(index, _storedSavedIndex) && joined == null) {
-      // An older live session must not overwrite a newer recorded floor.
+      // A flushed replica can lead the floor. Even an unrelated edit
+      // would publish stale plaintext to readers without a deletion index.
+      // Only a new load may repair evidence and refilter the snapshot.
       try {
-        final (bound, _) = await files.read(
-          files.floor,
-          bound: true,
-          allowV1: false,
-        );
-        if (bound != index.marker) throw SavedRecoveryRequired();
+        final (disk, repair) = await files.resolve(null, committed: index);
+        if (repair ||
+            disk?.marker != index.marker ||
+            !await files.verifyReceipt(index, me, requireLocal: true)) {
+          throw SavedRecoveryRequired();
+        }
       } catch (_) {
+        _savedLocked = true;
         throw SavedRecoveryRequired();
       }
       return;

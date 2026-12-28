@@ -879,14 +879,28 @@ void registerMessengerControllerShard02() {
     test('someone who removed you cannot pull you into a new group', () async {
       await _pairControllers(alice, bob);
       final oldBob = contactOf(alice, bob)!;
+      // Hold an authentic invitation until the removal has been delivered.
+      // Even if this client refuses a new invite, an older one can arrive.
+      RelayEnvelope? delayed;
+      dropAliceToBob = (envelope) {
+        if (envelope.kind != 'group_membership') return false;
+        delayed ??= envelope;
+        return true;
+      };
+      await alice.createGroup(title: 'Delayed', members: [oldBob]);
+      await until(() => delayed != null);
+      expect(delayed, isNotNull);
+      expect(bob.groups, isEmpty);
       await alice.removeContact(id(bob));
       await until(() => contactOf(bob, alice)?.remoteRemovedAt != null);
       expect(contactOf(bob, alice)!.remoteRemovedAt, isNotNull);
-      await alice.createGroup(title: 'Surprise', members: [oldBob]);
-      await until(
-        () => relay.storedEnvelopes.any((e) => e.kind == 'group_membership'),
+      await expectLater(
+        alice.createGroup(title: 'Surprise', members: [oldBob]),
+        throwsArgumentError,
       );
-      await bob.pollNow();
+      relay.deliverDirectly(id(bob), delayed!);
+      await until(() => !(relay._queues[id(bob)]?.contains(delayed) ?? false));
+      expect(relay._queues[id(bob)] ?? [], isNot(contains(delayed)));
       expect(bob.groups, isEmpty);
     });
 

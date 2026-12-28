@@ -937,7 +937,7 @@ void registerMessengerControllerShard11() {
       await tester.pump(const Duration(seconds: 1));
     });
 
-    testWidgets('contact tier editor is canary only and saves the draft', (
+    testWidgets('contact tier editor stays available on nightly and saves the draft', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(1200, 900);
@@ -1007,6 +1007,14 @@ void registerMessengerControllerShard11() {
       await open(UpdateChannel.stable);
       expect(find.byKey(const ValueKey('contact-tier-editor')), findsNothing);
       expect(find.byKey(const ValueKey('effective-policy-iroh')), findsNothing);
+      await tester.tap(find.text('Cancel').last);
+      await tester.pump(const Duration(milliseconds: 300));
+      await open(UpdateChannel.nightly);
+      expect(find.byKey(const ValueKey('contact-tier-editor')), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('effective-policy-iroh'))).data,
+        'Policy after saving: Preferred',
+      );
       await tester.tap(find.text('Cancel').last);
       await tester.pump(const Duration(milliseconds: 300));
       await open(UpdateChannel.canary);
@@ -1156,44 +1164,29 @@ void registerMessengerControllerShard11() {
       expect(find.text('Local network (LAN)'), findsOneWidget);
     });
 
-    Future<MessengerController> settingsFor(
+    Future<void> openSettings(
       WidgetTester tester,
-      UserMode mode, {
+      MessengerController alice, {
       required Size size,
-      PlatformBridge? platformBridge,
-      bool canary = false,
-      bool autoDispose = true,
-      bool lanOff = false,
+      required UpdateChannel channel,
     }) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
-      final alice = (await tester.runAsync(
-        () => _createController(
-          relayClient: _FakeRelayClient(),
-          displayName: 'Alice',
-          platformBridge: platformBridge,
+      final updates = UpdateService(
+        buildInfo: ConestBuildInfo(
+          appName: 'Conest',
+          packageName: 'dev.conest.conest',
+          version: '0.1.0',
+          buildNumber: '1',
+          channel: channel,
+          isDebugBuild: channel == UpdateChannel.debug,
         ),
-      ))!;
-      if (autoDispose) addTearDown(alice.dispose);
-      await tester.runAsync(() => alice.setUserMode(mode));
-      if (lanOff) {
-        await tester.runAsync(() => alice.updateGlobalConnectivity(
-          alice.identity!.connectivity.copyWith(lanEnabled: false, transportPolicies: {
-            ...alice.identity!.connectivity.transportPolicies,
-            TransportKind.lan: TransportPolicy.preferred,
-          }),
-        ));
-      }
-      final updates = canary
-          ? UpdateService(
-              buildInfo: ConestBuildInfo(appName: 'Conest', packageName: 'test', version: '1', buildNumber: '1', channel: UpdateChannel.canary, isDebugBuild: true),
-              targetPlatform: UpdateTargetPlatform.unsupported,
-              applicationSupportDirectoryProvider: () async => Directory.systemTemp,
-              tempDirectoryProvider: () async => Directory.systemTemp,
-              exitCallback: (_) {},
-            )
-          : _createUpdateService();
+        targetPlatform: UpdateTargetPlatform.unsupported,
+        applicationSupportDirectoryProvider: () async => Directory.systemTemp,
+        tempDirectoryProvider: () async => Directory.systemTemp,
+        exitCallback: (_) {},
+      );
       final theme = app.ConestThemeController.memory();
       addTearDown(updates.dispose);
       addTearDown(theme.dispose);
@@ -1211,6 +1204,37 @@ void registerMessengerControllerShard11() {
         ),
       );
       await tester.pump();
+    }
+
+    Future<MessengerController> settingsFor(
+      WidgetTester tester,
+      UserMode mode, {
+      required Size size,
+      PlatformBridge? platformBridge,
+      CableLinkEnvironment? cableLinkEnvironment,
+      UpdateChannel channel = UpdateChannel.nightly,
+      bool autoDispose = true,
+      bool lanOff = false,
+    }) async {
+      final alice = (await tester.runAsync(
+        () => _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          platformBridge: platformBridge,
+          cableLinkEnvironment: cableLinkEnvironment,
+        ),
+      ))!;
+      if (autoDispose) addTearDown(alice.dispose);
+      await tester.runAsync(() => alice.setUserMode(mode));
+      if (lanOff) {
+        await tester.runAsync(() => alice.updateGlobalConnectivity(
+          alice.identity!.connectivity.copyWith(lanEnabled: false, transportPolicies: {
+            ...alice.identity!.connectivity.transportPolicies,
+            TransportKind.lan: TransportPolicy.preferred,
+          }),
+        ));
+      }
+      await openSettings(tester, alice, size: size, channel: channel);
       return alice;
     }
 
@@ -1271,19 +1295,178 @@ void registerMessengerControllerShard11() {
       );
     });
 
-    testWidgets('advanced settings show the transport policies', (
+    const releaseChannels = [
+      UpdateChannel.stable,
+      UpdateChannel.nightly,
+      UpdateChannel.canary,
+    ];
+    for (final channel in releaseChannels) {
+      testWidgets('advanced settings show the transport policies on ${channel.name}', (
+        tester,
+      ) async {
+        final alice = await settingsFor(
+          tester,
+          UserMode.advanced,
+          size: const Size(1200, 900),
+          channel: channel,
+          autoDispose: false,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings-category-Connectivity')),
+        );
+        await tester.pump();
+        await tester.ensureVisible(find.text('Transport policy'));
+        expect(find.text('Transport policy'), findsOneWidget);
+        final shortcuts =
+            channel == UpdateChannel.stable ? findsNothing : findsOneWidget;
+        expect(find.byKey(const ValueKey('carrier-settings-links')), shortcuts);
+        expect(find.byKey(const ValueKey('lan-policy-near-switch')), shortcuts);
+        expect(
+          find.byType(DropdownButton<TransportPolicy>),
+          findsNWidgets(alice.configurableTransports.length),
+        );
+        if (channel != UpdateChannel.stable) {
+          final lan = find.descendant(
+            of: find.byKey(const ValueKey('lan-policy-near-switch')),
+            matching: find.byType(DropdownButton<TransportPolicy>),
+          );
+          await tester.ensureVisible(lan);
+          await tester.pumpAndSettle();
+          await tester.tap(lan);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Preferred').last);
+          await tester.pumpAndSettle();
+          expect(
+            alice.identity!.connectivity.policyFor(TransportKind.lan),
+            TransportPolicy.preferred,
+          );
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        alice.dispose();
+      });
+
+      testWidgets('Settings with a live cable on ${channel.name}', (tester) async {
+        final host = StrictBeaconNetwork().addHost('169.254.10.1');
+        final interfaces = StrictInterfaceSource([
+          RawInterface(name: 'usb0', index: 7, addresses: ['169.254.10.1']),
+        ]);
+        final alice = await settingsFor(
+          tester,
+          UserMode.normal,
+          size: const Size(1200, 900),
+          channel: channel,
+          autoDispose: false,
+          cableLinkEnvironment: CableLinkEnvironment(
+            interfaceSource: interfaces.call,
+            pingSockets: (local) async => host.bind(local),
+          ),
+        );
+        try {
+          final cable = alice.cableLinks!;
+          await tester.runAsync(cable.onLinksChanged);
+          expect(cable.views.single.name, 'usb0');
+          await tester.tap(
+            find.byKey(const ValueKey('settings-category-Connectivity')),
+          );
+          await tester.pumpAndSettle();
+          final entry = find.byKey(const ValueKey('cable-links-entry'));
+          if (channel == UpdateChannel.stable) {
+            expect(entry, findsNothing);
+            return;
+          }
+          expect(find.descendant(of: entry, matching: find.text('usb0')), findsOneWidget);
+          await tester.ensureVisible(entry);
+          await tester.pumpAndSettle();
+          await tester.tap(entry);
+          await tester.pumpAndSettle();
+          final link = find.byKey(const ValueKey('cable-link-usb0'));
+          final toggle = find.byKey(const ValueKey('cable-links-enabled'));
+          expect(link, findsOneWidget);
+          expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+          await tester.tap(toggle);
+          await tester.pumpAndSettle();
+          expect(alice.identity!.connectivity.cableLinksEnabled, isFalse);
+          expect(alice.identity!.connectivity.lanEnabled, isTrue);
+          expect(link, findsNothing);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          alice.dispose();
+        }
+      });
+    }
+
+    testWidgets('Settings with a linked device across release channels', (
       tester,
     ) async {
-      final alice = await settingsFor(tester, UserMode.advanced, size: const Size(1200, 900));
-      await tester.tap(
-        find.byKey(const ValueKey('settings-category-Connectivity')),
-      );
-      await tester.pump();
-      await tester.ensureVisible(find.text('Transport policy'));
-      expect(find.text('Transport policy'), findsOneWidget);
-      expect(find.byKey(const ValueKey('carrier-settings-links')), findsNothing);
-      expect(find.byKey(const ValueKey('lan-policy-near-switch')), findsNothing);
-      expect(find.byType(DropdownButton<TransportPolicy>), findsNWidgets(alice.configurableTransports.length));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      // Reuse a single real link. Only the build channel changes between views.
+      final (alice, phone) = (await tester.runAsync(() async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        Future<MessengerController> device(String name) => _createController(
+          relayClient: relay,
+          displayName: name,
+          transportRegistryFactory: network.registry,
+        );
+        final alice = await device('Alice');
+        addTearDown(alice.dispose);
+        final phone = await device('Phone');
+        addTearDown(phone.dispose);
+        await alice.startLinkFromQrCode(await phone.startLinkAsNewDevice());
+        await _waitForIroh(
+          () => phone.linkCode != null && alice.linkCode != null,
+        );
+        await phone.confirmLinkCode();
+        await alice.confirmLinkCode();
+        await _waitForIroh(() => phone.linkState == LinkState.linked);
+        return (alice, phone);
+      }))!;
+      for (final channel in releaseChannels) {
+        expect(alice.linkedHistoryEditor!.current, isTrue);
+        await openSettings(
+          tester,
+          alice,
+          size: const Size(1200, 900),
+          channel: channel,
+        );
+        await tester.tap(find.byKey(const ValueKey('settings-category-Devices')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('sync-speed')), findsOneWidget);
+        expect(find.byKey(const ValueKey('share-settings')), findsOneWidget);
+        expect(
+          find.byKey(ValueKey('private-holder-${phone.identity!.deviceId}')),
+          channel == UpdateChannel.canary ? findsOneWidget : findsNothing,
+          reason: channel.name,
+        );
+        final status = find.byKey(const ValueKey('check-sync-status'));
+        final history = find.byKey(const ValueKey('linked-history'));
+        if (channel == UpdateChannel.stable) {
+          expect(status, findsNothing);
+          expect(history, findsNothing);
+        } else {
+          await tester.ensureVisible(status);
+          await tester.pumpAndSettle();
+          await tester.tap(status);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Queued updates'), findsOneWidget);
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(history);
+          await tester.pumpAndSettle();
+          await tester.tap(history);
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('linked-history-days')), findsOneWidget);
+          final save = find.byKey(const ValueKey('linked-history-save'));
+          expect(tester.widget<FilledButton>(save).onPressed, isNull);
+          await tester.tap(find.byKey(const ValueKey('linked-history-saved')));
+          await tester.pumpAndSettle();
+          expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(alice.linkedHistoryEditor!.savedAll, isTrue);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
     });
 
     testWidgets('canary Settings offers setup with no active run', (
@@ -1293,7 +1476,7 @@ void registerMessengerControllerShard11() {
         tester,
         UserMode.normal,
         size: const Size(1200, 900),
-        canary: true,
+        channel: UpdateChannel.canary,
       );
       await tester.tap(
         find.byKey(const ValueKey('settings-category-Connectivity')),
@@ -1308,7 +1491,7 @@ void registerMessengerControllerShard11() {
 
     testWidgets('canary LAN policy sits beside switch and rejects stale callback', (tester) async {
       final alice = await settingsFor(tester, UserMode.advanced,
-          size: const Size(1200, 900), canary: true, autoDispose: false);
+          size: const Size(1200, 900), channel: UpdateChannel.canary, autoDispose: false);
       await tester.tap(find.byKey(const ValueKey('settings-category-Connectivity')));
       await tester.pump();
       final selector = find.byKey(const ValueKey('lan-policy-near-switch'));
@@ -1330,7 +1513,7 @@ void registerMessengerControllerShard11() {
 
     testWidgets('disabled LAN keeps its stored policy visible', (tester) async {
       final alice = await settingsFor(tester, UserMode.advanced,
-          size: const Size(1200, 900), canary: true, lanOff: true);
+          size: const Size(1200, 900), channel: UpdateChannel.canary, lanOff: true);
       await tester.tap(find.byKey(const ValueKey('settings-category-Connectivity')));
       await tester.pump();
       final selector = find.byKey(const ValueKey('lan-policy-near-switch'));

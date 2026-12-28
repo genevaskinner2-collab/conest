@@ -21,6 +21,7 @@ import 'transfer/file_providers/provider.dart' show ProviderDescriptor;
 import 'transfer/file_providers/provider_coordinator.dart'
     show ProviderCoordinator, ProviderClaimAction;
 import 'native_library.dart';
+import 'vault_cipher.dart';
 import 'vault_envelope.dart';
 import 'sync/saved_recovery.dart';
 
@@ -88,28 +89,39 @@ class AppInstanceLock {
   final VaultStore? _vaultStore;
   Future<void>? _releasing;
   RandomAccessFile? _lockFile;
-  File? _lockFilePath;
+  Future<bool>? _acquiring;
+  String? _heldDirectory;
+
+  // POSIX byte-range locks belong to the process. Even opening and closing
+  // a second handle can release this process's first lock.
+  static final _heldDirectories = <String>{};
 
   Future<bool> acquire() async {
     if (_releasing != null) await _releasing;
+    if (_lockFile != null || _acquiring != null) return false;
+    final acquiring = _acquiring = _acquire();
+    try {
+      return await acquiring;
+    } finally {
+      _acquiring = null;
+    }
+  }
+
+  Future<bool> _acquire() async {
     final directory = _directory ?? await getApplicationSupportDirectory();
     await directory.create(recursive: true);
-    final file = File('${directory.path}/conest.lock');
-    _lockFilePath = file;
-    // First try.
-    if (await _tryAcquire(file)) return true;
-    // nightly.11: contended. On Windows the user's "restart and update"
-    // flow could leave a stale lock if the old Conest exited before the
-    // OS released its lock handle. Steal the lock when the recorded PID
-    // is dead; otherwise honour the existing instance.
-    final stalePid = await _readRecordedPid(file);
-    if (stalePid != null && !_isProcessAlive(stalePid)) {
-      try {
-        await file.delete();
-      } catch (_) {}
-      return _tryAcquire(file);
+    final path = await directory.resolveSymbolicLinks();
+    final key = Platform.isWindows ? path.toLowerCase() : path;
+    if (!_heldDirectories.add(key)) return false;
+    try {
+      // The OS releases locks on process exit. Never unlink the path on
+      // contention: the owner could be writing its PID or finishing a save.
+      if (!await _tryAcquire(File('$path/conest.lock'))) return false;
+      _heldDirectory = key;
+      return true;
+    } finally {
+      if (_heldDirectory == null) _heldDirectories.remove(key);
     }
-    return false;
   }
 
   Future<bool> _tryAcquire(File file) async {
@@ -178,46 +190,6 @@ class AppInstanceLock {
 
   static const showRequestName = 'conest.show';
 
-  Future<int?> _readRecordedPid(File file) async {
-    try {
-      final raw = await file.readAsString();
-      return int.tryParse(raw.trim().split('\n').first.trim());
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// nightly.11: cross-platform "is this PID currently alive?". On
-  /// POSIX, sending SIGCONT is a cheap probe — alive PIDs accept it as a
-  /// no-op; dead PIDs throw ESRCH. On Windows we shell out to `tasklist`
-  /// which is the boring-but-reliable approach (no FFI required).
-  bool _isProcessAlive(int candidatePid) {
-    if (candidatePid <= 0) return false;
-    if (Platform.isWindows) {
-      try {
-        final result = Process.runSync('tasklist', [
-          '/FI',
-          'PID eq $candidatePid',
-          '/NH',
-          '/FO',
-          'CSV',
-        ], runInShell: false);
-        if (result.exitCode != 0) return false;
-        return (result.stdout as String).contains('"$candidatePid"');
-      } catch (_) {
-        // tasklist unavailable — assume alive to be safe (we just won't
-        // steal the lock, the user can clear it manually).
-        return true;
-      }
-    }
-    try {
-      Process.killPid(candidatePid, ProcessSignal.sigcont);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   Future<void> release() {
     return _releasing ??= _release().whenComplete(() {
       _releasing = null;
@@ -225,6 +197,7 @@ class AppInstanceLock {
   }
 
   Future<void> _release() async {
+    if (_acquiring != null) await _acquiring;
     final lockFile = _lockFile;
     if (lockFile == null) {
       return;
@@ -239,16 +212,10 @@ class AppInstanceLock {
     try {
       await lockFile.close();
     } catch (_) {}
-    // nightly.11: explicitly delete the lock file so the next process
-    // (especially the post-update relaunch on Windows) doesn't race the
-    // OS for the lock-handle teardown. Best-effort — if delete fails the
-    // stale-PID check in acquire() will rescue.
-    final path = _lockFilePath;
-    if (path != null) {
-      try {
-        await path.delete();
-      } catch (_) {}
-    }
+    // A waiting updater may already hold this inode. Recreating the name
+    // would let a second app bypass the updater's lock.
+    _heldDirectories.remove(_heldDirectory);
+    _heldDirectory = null;
   }
 }
 
@@ -364,6 +331,8 @@ class PassphraseVaultKeyProvider implements VaultKeyProvider {
 }
 
 class VaultStore {
+  static const rowChecksEnabled = _BackupRows.enabled;
+
   VaultStore({
     this.enableSavedDeletionTrial = false,
     this.requiredSavedReceipt,

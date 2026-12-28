@@ -269,18 +269,32 @@ void registerForwardBrokerCases() {
         final raw = contact.toJson();
         final routing = Map<String, dynamic>.from(raw['routing'] as Map)
           ..['privateHolder'] = const PrivateHolderSettings.off().toJson();
-        final imported = {...raw, 'routing': routing};
+        final imported = {
+          ...raw,
+          'routing': routing,
+          'transportIdentityVerifiedAt': '2026-10-10T00:00:00Z',
+        };
         final self = f.holder.identity!.deviceId;
         final contacts = importLinkContacts([
           null,
           {'deviceId': 'malformed'},
           {...raw, 'deviceId': self},
           {...raw, 'ownDevice': true},
+          {...raw, 'accountAnchorDeviceId': 'other'},
+          {...raw, 'pendingVerification': true},
+          {...raw, 'accountKeysDiffer': true},
+          {...raw, 'replacedByDeviceId': 'other'},
+          {...raw, 'pairingState': 'declined'},
+          {...raw, 'pairingState': 'unrecognized'},
           imported,
         ], self);
         expect(contacts.single.deviceId, contact.deviceId);
         expect(contacts.single.routing.privateHolder.isLegacy, isTrue);
         expect(contacts.single.ownDevice, isFalse);
+        expect(contacts.single.transportIdentityVerifiedAt, isNull);
+        expect(imported, contains('transportIdentityVerifiedAt'));
+        final legacy = Map.of(raw)..remove('pairingState');
+        expect(importLinkContacts([legacy], self).single.canShareOnLink, isTrue);
         expect(routing, contains('privateHolder'));
         expect(
           importLinkContacts([...List.filled(4096, null), raw], self),

@@ -646,11 +646,17 @@ void registerMessengerControllerShard09() {
         final (alice, bob, phone) = await make3(['Alice', 'Bob', 'Phone']);
         await _pairControllers(alice, bob);
         await _pairControllers(phone, bob);
-        final known = phone.contacts.single.copyWith(alias: 'Bobby');
+        final checked = DateTime.utc(2026, 11, 12);
+        final known = phone.contacts.single.copyWith(
+          alias: 'Bobby',
+          transportIdentityVerifiedAt: checked,
+        );
         final same = alice.contacts.single;
         final merged = phone.mergeLinkedContactsForTesting([same], [known]);
         expect(merged.first.alias, 'Bobby');
         expect(merged.single.pairingRequestId, known.pairingRequestId);
+        expect(merged.single.safetyNumber, known.safetyNumber);
+        expect(merged.single.transportIdentityVerifiedAt, checked);
         for (final state in ContactPairingState.values) {
           if (state == ContactPairingState.accepted) continue;
           final local = known.copyWith(pairingState: state);
@@ -1007,6 +1013,7 @@ void registerMessengerControllerShard09() {
         return phone.linkState == LinkState.linked;
       });
       expect(phone.identity!.accountId, isNot(phoneAccount));
+      expect(phone.contactByDeviceId(carolId), isNull);
       expect(
         () => phone.completeLink(const LinkChoice()),
         throwsStateError,

@@ -5,8 +5,8 @@ import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
 
-/// Only the offline preview has a client panel. Production bot setup
-/// remains in the separate carrier panel.
+/// Personal accounts from older builds can be forgotten locally. Only an
+/// offline preview offers sign-in. Bot setup has its own carrier panel.
 class DiscordClientPanel extends StatefulWidget {
   const DiscordClientPanel({super.key, required this.controller});
 
@@ -25,6 +25,18 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(DiscordClientPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_changed);
+      widget.controller.addListener(_changed);
+      _token.clear();
+      _busy = false;
+      _error = null;
+    }
   }
 
   @override
@@ -87,7 +99,47 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
     final service = widget.controller.discord;
-    if (!service.supported) return const SizedBox.shrink();
+    if (!service.supported) {
+      final owner = widget.controller;
+      final remove = owner.removeDormantDiscordAccount;
+      if (remove == null) return const SizedBox.shrink();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Discord · ${l10n.discordAccountTokenField}',
+              style: theme.textTheme.titleSmall),
+          Text(l10n.uiDisabledF4F447),
+          OutlinedButton(
+            key: const ValueKey('discord-remove'),
+            onPressed: _busy
+                ? null
+                : () async {
+                    if (!mounted || _busy || !identical(owner, widget.controller)) {
+                      return;
+                    }
+                    setState(() {
+                      _busy = true;
+                      _error = null;
+                    });
+                    try {
+                      await remove();
+                    } catch (_) {
+                      if (mounted && identical(owner, widget.controller)) {
+                        _error = l10n.uiSaveFailedValue534182(l10n.uiRetry9F5CD8);
+                      }
+                    } finally {
+                      if (mounted && identical(owner, widget.controller)) {
+                        setState(() => _busy = false);
+                      }
+                    }
+                  },
+            child: Text(l10n.uiRemoveLocalCopy80FA01),
+          ),
+          if (_error != null)
+            Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+        ],
+      );
+    }
     final client = service.client;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

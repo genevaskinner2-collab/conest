@@ -134,21 +134,32 @@ final class PrivateHolderSettings {
   }
 }
 
+const maxLinkContacts = 4096;
+
 /// The contacts in a link grant do not confer sibling membership or
 /// transfer the old installation's private holder choices. The separately
 /// verified account statement reconstructs own devices.
 List<ContactRecord> importLinkContacts(Object? raw, String localId) {
   final contacts = <ContactRecord>[];
   if (raw is! List) return contacts;
-  for (final item in raw.take(4096)) {
+  for (final item in raw.take(maxLinkContacts)) {
     if (item is! Map<String, dynamic> ||
         item['deviceId'] == localId ||
-        item['ownDevice'] == true) {
+        item['ownDevice'] == true ||
+        (item.containsKey('pairingState') &&
+            item['pairingState'] != ContactPairingState.accepted.name)) {
       continue;
     }
     try {
-      final contact = ContactRecord.fromJson(item);
-      if (contact.ownDevice || contact.deviceId == localId) continue;
+      // A transport check by the granting device is not local evidence.
+      // Keep local checks on a merge and require a new exchange otherwise.
+      final contact = ContactRecord.fromJson(
+        item.containsKey('transportIdentityVerifiedAt')
+            ? (Map<String, dynamic>.of(item)
+                ..remove('transportIdentityVerifiedAt'))
+            : item,
+      );
+      if (!contact.canShareOnLink || contact.deviceId == localId) continue;
       contacts.add(
         contact.routing.privateHolder.isLegacy
             ? contact

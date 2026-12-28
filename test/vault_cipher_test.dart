@@ -52,6 +52,40 @@ void main() {
     });
   }
 
+  test('Saved V2 sets keep their original bytes and profile binding', () async {
+    final owner = 'a' * 64;
+    const profile = 1767600012345678;
+    final data = Uint8List(80 * 1024);
+    for (var i = 0; i < data.length; i++) {
+      data[i] = (i * 19 + (i >> 7)) & 255;
+    }
+    final nonce = Uint8List(12)..last = 27;
+    final previous = await Chacha20.poly1305Aead().encrypt(
+      data,
+      secretKey: SecretKey(key),
+      nonce: nonce,
+      aad: utf8.encode('conest.saved.local.v2/$owner/$profile/set'),
+    );
+    for (final backend in [native, portable]) {
+      final sets = backend.forSavedSet(owner: owner, profile: profile);
+      expect(sets.accelerates(data.length), backend.accelerates(data.length));
+      final sealed = await sets.encrypt(data, key: key, nonce: nonce);
+      expect(sealed.cipherText, previous.cipherText);
+      expect(sealed.mac.bytes, previous.mac.bytes);
+      expect(await sets.decrypt(previous, key: key), data);
+      for (final other in [
+        backend,
+        backend.forSavedSet(owner: 'b' * 64, profile: profile),
+        backend.forSavedSet(owner: owner, profile: profile + 1),
+      ]) {
+        await expectLater(
+          other.decrypt(previous, key: key),
+          throwsA(isA<SecretBoxAuthenticationError>()),
+        );
+      }
+    }
+  });
+
   test('V1 rejects changed tag, nonce, key and associated data', () async {
     final nonce = Uint8List(12);
     final box = await portable.encrypt([1, 2, 3], key: key, nonce: nonce);

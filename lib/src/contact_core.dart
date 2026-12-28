@@ -1,5 +1,6 @@
 import 'dart:ffi';
 
+import 'account/account_model.dart' show maxDeviceListVersion;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
 enum ProposalState {
@@ -23,6 +24,26 @@ enum InboxBinding { legacy, draft, approved, mismatch }
 enum HeldAction { discard, hold, seal, replay }
 
 enum InboxSpace { append, replaceSender, replacePending, defer }
+
+enum ContactRosterAction { ignore, update, revokeOnly }
+
+_ThreeInts? _loadRoster() {
+  const name = 'conest_contact_roster_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (select(5, 5, 1) != 0 ||
+      select(5, 21, 1) != 1 ||
+      select(5, 22, 3) != 2 ||
+      select(5, 6, 7) != 2 ||
+      select(5, 6, 8) != -1) {
+    throw StateError('Contact roster ABI mismatch');
+  }
+  return select;
+}
 
 _Page? _loadInboxSpace() {
   const name = 'conest_contact_inbox_space_v1';
@@ -81,8 +102,8 @@ typedef SiblingProtocols = ({
   bool retireRepair,
   bool retireHistory,
 });
-typedef _ProtocolsNative = Int64 Function(Int64, Int64, Int64);
-typedef _Protocols = int Function(int, int, int);
+typedef _ThreeIntsNative = Int64 Function(Int64, Int64, Int64);
+typedef _ThreeInts = int Function(int, int, int);
 
 // All contact commands must come from the same library. Older images
 // may implement a subset.
@@ -99,11 +120,11 @@ DynamicLibrary? _loadContacts() {
 
 final _contacts = _loadContacts();
 
-_Protocols? _loadProtocols() {
+_ThreeInts? _loadProtocols() {
   const name = 'conest_sibling_protocols_v1';
   final library = _contacts;
   if (library == null || !library.providesSymbol(name)) return null;
-  final select = library.lookupFunction<_ProtocolsNative, _Protocols>(
+  final select = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
     name,
     isLeaf: true,
   );
@@ -149,8 +170,63 @@ _Page? _load() {
   return page;
 }
 
+_Cursor? _loadAdmission() {
+  const name = 'conest_contact_page_v2';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_CursorNative, _Cursor>(
+    name,
+    isLeaf: true,
+  );
+  if (select(2, 9, 2, 2, 1, 0) != 32 ||
+      select(2, 9, 2, 2, 1, 2) != 33 ||
+      select(2, 9, 2, 2, 0, 1) != 1 ||
+      select(2, 9, 2, 2, 1, 4) != -1) {
+    throw StateError('Contact admission ABI mismatch');
+  }
+  return select;
+}
+
 /// No strings, handles or secret material cross the boundary.
 class ContactCore {
+  static const maxVersionStep = 16;
+  static final _ThreeInts? _roster = _loadRoster();
+  static bool get nativeRoster => _roster != null;
+
+  static ContactRosterAction roster({
+    required int current,
+    required int offered,
+    required bool pinned,
+    required bool newRevocation,
+    bool restricted = false,
+  }) {
+    final select = _roster;
+    if (select != null) {
+      final flags =
+          (pinned ? 1 : 0) | (newRevocation ? 2 : 0) | (restricted ? 4 : 0);
+      final result = select(current, offered, flags);
+      if (result == -1) return ContactRosterAction.ignore;
+      if (result < 0 || result >= ContactRosterAction.values.length) {
+        throw StateError('Invalid contact roster decision');
+      }
+      return ContactRosterAction.values[result];
+    }
+    if (current < 0 ||
+        current > maxDeviceListVersion ||
+        offered < 1 ||
+        offered > maxDeviceListVersion) {
+      return ContactRosterAction.ignore;
+    }
+    if (!restricted &&
+        offered > current &&
+        (current == 0 || offered - current <= maxVersionStep)) {
+      return ContactRosterAction.update;
+    }
+    return pinned && newRevocation
+        ? ContactRosterAction.revokeOnly
+        : ContactRosterAction.ignore;
+  }
+
   static final _Page? _space = _loadInboxSpace();
   static bool get nativeInboxSpace => _space != null;
 
@@ -249,7 +325,7 @@ class ContactCore {
     return replace ? LinkContactAction.replace : LinkContactAction.merge;
   }
 
-  static final _Protocols? _protocols = _loadProtocols();
+  static final _ThreeInts? _protocols = _loadProtocols();
   static bool get nativeProtocols => _protocols != null;
 
   // Private to the ABI. Never use application enum ordinals here.
@@ -356,29 +432,58 @@ class ContactCore {
     return offset;
   }
 
+  static final _Cursor? _admit = _loadAdmission();
+  static bool get nativeAdmission => _admit != null;
+
   static List<ProposalAction> decide(
     List<ProposalState> states,
     int removed,
-    int room,
-  ) {
+    int room, {
+    int evidenceRoom = 4096,
+    int recorded = 0,
+  }) {
     final n = states.length;
-    if (n > 20 || removed >> n != 0 || room < 0 || room > 4096) {
+    if (n > 20 ||
+        (removed | recorded) >> n != 0 ||
+        room < 0 ||
+        room > 4096 ||
+        evidenceRoom < 0 ||
+        evidenceRoom > 4096) {
       throw ArgumentError('Invalid contact page');
     }
+    final admit = _admit;
     final page = _native;
-    if (page == null) {
-      // Compatibility with builds predating this optional entry point.
+    if (admit == null && (page == null || evidenceRoom < n)) {
+      // Older libraries lack the second capacity limit. Reserve space
+      // for fresh withdrawals before walking additions in wire order.
+      var reserve = 0;
+      if (evidenceRoom < n) {
+        final fresh = removed & ~recorded;
+        for (var i = 0; i < n; i++) {
+          if (fresh & (1 << i) != 0 && states[i] == ProposalState.vacant) {
+            reserve++;
+          }
+        }
+      }
       return List.generate(n, (i) {
         final state = states[i];
         if (state == ProposalState.protected) return ProposalAction.keep;
-        if ((removed & (1 << i)) != 0) {
-          return state == ProposalState.vacant
-              ? ProposalAction.remember
-              : ProposalAction.withdraw;
-        }
+        final bit = 1 << i;
+        final withdrawal = removed & bit != 0;
         if (state == ProposalState.vacant) {
-          return room-- > 0 ? ProposalAction.propose : ProposalAction.keep;
+          if (!withdrawal && room == 0) return ProposalAction.keep;
+          if (recorded & bit == 0) {
+            if (evidenceRoom <= (withdrawal ? 0 : reserve)) {
+              return ProposalAction.keep;
+            }
+            evidenceRoom--;
+            if (withdrawal && reserve > 0) reserve--;
+          }
+          if (withdrawal) return ProposalAction.remember;
+          room--;
+          return ProposalAction.propose;
         }
+        if (withdrawal) return ProposalAction.withdraw;
         return state == ProposalState.currentPreferred
             ? ProposalAction.keep
             : ProposalAction.revise;
@@ -388,7 +493,9 @@ class ContactCore {
     for (var i = 0; i < n; i++) {
       packed |= states[i].index << (3 * i);
     }
-    final result = page(n, packed, removed, room);
+    final result = admit == null
+        ? page!(n, packed, removed, room)
+        : admit(n, packed, removed, room, evidenceRoom, recorded);
     if (result < 0 || result >> (3 * n) != 0) {
       throw StateError('Contact page rejected');
     }

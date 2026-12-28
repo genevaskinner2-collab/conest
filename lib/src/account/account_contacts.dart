@@ -2,6 +2,7 @@
 /// is checked before this device believes it (M29).
 library;
 
+import '../contact_core.dart';
 import 'account_model.dart';
 
 /// A statement that passed every check: the account key to keep and the
@@ -20,12 +21,44 @@ class AccountDevicesUpdate {
   /// nothing else. A revocation must get through even when a stolen device
   /// published lists with higher versions first.
   final bool revocationsOnly;
+
+  /// Another verified statement may have committed during authentication.
+  /// Compare against the live pin and version before publishing any rows.
+  ContactRosterAction recheck({
+    required String? pinnedKey,
+    required int version,
+    required List<String> revoked,
+  }) {
+    if (pinnedKey != null && pinnedKey != accountKeyBase64) {
+      return ContactRosterAction.ignore;
+    }
+    return _rosterAction(list, pinnedKey, version, revoked, revocationsOnly);
+  }
+}
+
+ContactRosterAction _rosterAction(
+  AccountDeviceList list,
+  String? pinnedKey,
+  int current,
+  List<String> revoked,
+  bool restricted,
+) {
+  final prior = list.revoked.isEmpty || revoked.isEmpty
+      ? const <String>{}
+      : revoked.toSet();
+  return ContactCore.roster(
+    current: current,
+    offered: list.version,
+    pinned: pinnedKey != null,
+    newRevocation: list.revoked.keys.any((id) => !prior.contains(id)),
+    restricted: restricted,
+  );
 }
 
 /// How far one statement may move the version ahead of what this device
 /// knows: a stolen device cannot jump so far that the owner's lists can
 /// never catch up.
-const int maxDeviceListVersionStep = 16;
+const int maxDeviceListVersionStep = ContactCore.maxVersionStep;
 
 /// Checks [payload] ({"upgrade": …, "devices": …}), which came inside an
 /// authenticated exchange from one of a contact's devices, against what
@@ -64,17 +97,14 @@ Future<AccountDevicesUpdate?> verifyAccountDevices({
   // A list too far ahead (a stolen device may have published many
   // versions to the owner's other devices alone) still brings its
   // revocations: only those are applied.
-  final revocationsOnly =
-      list.version <= knownVersion ||
-      (knownVersion > 0 &&
-          list.version > knownVersion + maxDeviceListVersionStep);
-  if (revocationsOnly) {
-    // Only worth anything if it revokes something not yet revoked here.
-    if (knownAccountKeyBase64 == null ||
-        list.revoked.keys.every(knownRevoked.contains)) {
-      return null;
-    }
-  }
+  final decision = _rosterAction(
+    list,
+    knownAccountKeyBase64,
+    knownVersion,
+    knownRevoked,
+    false,
+  );
+  if (decision == ContactRosterAction.ignore) return null;
   var accountKey = knownAccountKeyBase64;
   if (accountKey == null) {
     final upgrade = AccountUpgrade.fromJson(payload['upgrade']);
@@ -100,6 +130,6 @@ Future<AccountDevicesUpdate?> verifyAccountDevices({
   return AccountDevicesUpdate(
     accountKeyBase64: accountKey,
     list: list,
-    revocationsOnly: revocationsOnly,
+    revocationsOnly: decision == ContactRosterAction.revokeOnly,
   );
 }

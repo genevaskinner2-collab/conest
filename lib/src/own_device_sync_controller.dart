@@ -848,13 +848,17 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
-  // A metadata envelope is indivisible. Hold it only when every recognized
-  // category is off. Group and legacy requests keep their existing behavior.
+  // A metadata envelope is indivisible. Direct and Saved controls wait
+  // when both categories are off. Group summaries additionally require
+  // current authority. Group and legacy requests keep their prior behavior.
   // This is a refusal check only: ID shape never grants access.
   static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
   static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
 
-  bool Function()? _historyMetadataGuard(Map<String, dynamic> event) {
+  bool Function()? _historyMetadataGuard(
+    Map<String, dynamic> event,
+    String peer,
+  ) {
     final type = event['type'];
     if (type != 'digest' && type != 'history_req') return null;
     final owner = identity?.deviceId;
@@ -862,6 +866,7 @@ extension OwnDeviceSyncController on MessengerController {
     final chats = event['chats'];
     var hasSaved = false;
     var hasDirect = false;
+    List<String>? groups;
     bool admit(Object? id) {
       if (id is! String || id.length > 170) return false;
       final saved = id == 'saved' || id == owner;
@@ -882,14 +887,24 @@ extension OwnDeviceSyncController on MessengerController {
           chats.length > MessengerController._maxHistoryChats) {
         return null;
       }
-      for (final entry in chats.entries) {
-        final digest = ChatDigest.fromJson(entry.value);
-        if (digest == null ||
-            digest.count < 1 ||
-            digest.count > 200 ||
-            !_digestHash.hasMatch(digest.hash) ||
-            !admit(entry.key)) {
-          return null;
+      // A digest is superseded as a whole. A mixed envelope must not
+      // advertise a former group just because it also contains Saved.
+      // Capture names once, then recheck authority at each handoff.
+      for (final id in chats.keys) {
+        if (id is String && id.startsWith('group:')) {
+          (groups ??= []).add(id);
+        }
+      }
+      if (groups == null) {
+        for (final entry in chats.entries) {
+          final digest = ChatDigest.fromJson(entry.value);
+          if (digest == null ||
+              digest.count < 1 ||
+              digest.count > 200 ||
+              !_digestHash.hasMatch(digest.hash) ||
+              !admit(entry.key)) {
+            return null;
+          }
         }
       }
     } else {
@@ -925,6 +940,9 @@ extension OwnDeviceSyncController on MessengerController {
           current == null ||
           current.deviceId != owner) {
         return false;
+      }
+      if (groups != null) {
+        return groups.every((chat) => _ownSyncAllowsHistory(chat, peer: peer));
       }
       final prefs = current.connectivity.ownDeviceSync;
       return (hasDirect && prefs.allows(SyncCategory.messages)) ||

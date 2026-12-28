@@ -1,15 +1,14 @@
-## Conest 0.4.3 nightly (December 18)
+## Conest nightly
 
-- Choose how often Conest checks for messages on battery power in Settings → Connectivity.
-- Download a file from several sources at once.
-- Late messages now show both the send time and the arrival time.
-- A read receipt no longer marks earlier undelivered messages as read.
-- Delivery confirmations retry when a direct connection returns.
-- A busy Nostr relay no longer holds up other working routes.
-- Fixed an Android startup failure.
-- Matrix no longer shows old file details after a message is edited or removed.
-- Withdrawn XMPP messages stay cleared when you reopen a chat.
-- Reactions no longer reappear on withdrawn XMPP messages.
-- Linked devices now agree when you edit the same setting on both at once.
-- Turning off settings sharing clears queued changes for your other devices.
-- Fixed a retry that could send a file caption twice and mark the file as delivered too early.
+- Search chats from the toolbar and find messages by caption or file name.
+- Edit a message without losing the draft you were writing.
+- Select messages and individual album items with a screen reader.
+- Browse photos across albums and double-tap to zoom.
+- Choose which chats to forward to in a full-screen picker on phones.
+- Open cable and USB tethering controls from Settings → Connectivity.
+- Change a contact’s preferred routes from the chat.
+- Request earlier messages from a linked device.
+- Invitations now stay available while you confirm a contact on another device.
+- Conest checks for incomplete downloads again after a restart.
+- Desktop updates preserve portable profiles stored beside the app.
+- If Conest can’t save your changes, it keeps the app open so you can retry the update.

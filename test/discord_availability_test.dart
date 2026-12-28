@@ -30,7 +30,10 @@ class _Vault extends VaultStore {
       );
   VaultSnapshot stored = VaultSnapshot.empty().copyWith(
     appMode: AppMode.discordOnly,
-    carrierAccounts: {'discordClient': _legacyAccount},
+    carrierAccounts: {
+      'discordClient': _legacyAccount,
+      'discord': {'enabled': false, 'label': 'preserve bot settings'},
+    },
   );
 
   @override
@@ -38,6 +41,19 @@ class _Vault extends VaultStore {
 
   @override
   Future<void> save(VaultSnapshot snapshot) async => stored = snapshot;
+
+  bool failRemoval = false;
+  int attempts = 0;
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    attempts++;
+    if (failRemoval || !current()) throw StateError('Save unavailable');
+    await save(snapshot);
+  }
 }
 
 class _NoRelay extends Fake implements RelayClient {}
@@ -86,6 +102,7 @@ void main() {
       expect(controller.appMode, AppMode.discordOnly);
       expect(controller.conestActive, isFalse);
       expect(controller.discord.client, isNull);
+      final bot = vault.stored.carrierAccounts['discord'];
       await tester.pumpWidget(
         host(clientOnlyHome(controller, ConestPalette())!),
       );
@@ -94,6 +111,9 @@ void main() {
       expect(keyed('discord-token-field'), findsNothing);
       expect(keyed('discord-enable'), findsNothing);
       expect(keyed('app-mode-conest'), findsOneWidget);
+      final remove = keyed('discord-remove');
+      expect(remove, findsOneWidget);
+      final stale = tester.widget<OutlinedButton>(remove).onPressed!;
       await tester.tap(keyed('app-mode-conest'));
       await tester.pumpAndSettle();
       expect(controller.conestActive, isTrue);
@@ -128,6 +148,34 @@ void main() {
       expect(botField.obscureText, isTrue);
       expect(botField.controller!.text, isEmpty);
       expect(find.text('dormant-offline-fixture'), findsNothing);
+      expect(networkCalls, 0);
+      final previous = tester.widget<OutlinedButton>(remove).onPressed!;
+      await tester.runAsync(() => controller.initialize(requireUnlock: true));
+      await tester.pumpAndSettle();
+      stale();
+      previous();
+      await tester.pumpAndSettle();
+      expect(vault.attempts, 0);
+      expect(vault.stored.carrierAccounts['discordClient'], _legacyAccount);
+
+      vault.failRemoval = true;
+      await tester.ensureVisible(remove);
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(vault.attempts, 1);
+      expect(vault.stored.carrierAccounts['discordClient'], _legacyAccount);
+      expect(remove, findsOneWidget);
+      expect(find.text('dormant-offline-fixture'), findsNothing);
+
+      vault.failRemoval = false;
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(vault.attempts, 2);
+      expect(vault.stored.carrierAccounts.containsKey('discordClient'), isFalse);
+      expect(vault.stored.carrierAccounts['discord'], bot);
+      expect(remove, findsNothing);
+      expect(keyed('discord-enable'), findsNothing);
+      expect(keyed('discord-carrier-switch'), findsOneWidget);
       expect(networkCalls, 0);
       await tester.pumpWidget(const SizedBox.shrink());
     },

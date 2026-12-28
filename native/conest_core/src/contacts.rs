@@ -37,26 +37,46 @@ pub fn reconcile(local: Local, removal: bool, capacity: bool) -> Action {
     }
 }
 
-/// Reserve space once per page. Never depend on withdrawals in the same
-/// page to make room for an addition.
-pub struct Page {
-    remaining: u16,
-}
-
-impl Page {
-    pub fn new(available: u16) -> Option<Self> {
-        (available <= 4096).then_some(Self {
-            remaining: available,
-        })
+/// Admit withdrawals before additions, irrespective of wire order. A
+/// withdrawal may replace a draft in its existing evidence slot, but it
+/// never funds an addition in the same commit. A vacant row kept for lack
+/// of space needs a retry, so its page cannot receive a durable receipt.
+pub fn plan_page(
+    rows: &[Local],
+    removed: u32,
+    mut room: u16,
+    mut evidence: u16,
+    recorded: u32,
+) -> Option<[Action; PAGE as usize]> {
+    if rows.len() > PAGE as usize
+        || room > CONTACTS
+        || evidence > CONTACTS
+        || (removed | recorded) >> rows.len() != 0
+    {
+        return None;
     }
-
-    pub fn next_action(&mut self, local: Local, removal: bool) -> Action {
-        let action = reconcile(local, removal, self.remaining > 0);
-        if action == Action::Propose {
-            self.remaining -= 1;
+    let mut actions = [Action::Keep; PAGE as usize];
+    for withdrawal in [true, false] {
+        for (i, &local) in rows.iter().enumerate() {
+            let bit = 1 << i;
+            if (removed & bit != 0) != withdrawal {
+                continue;
+            }
+            let needs_slot = local == Local::Vacant && recorded & bit == 0;
+            if needs_slot && evidence == 0 {
+                continue;
+            }
+            let action = reconcile(local, withdrawal, room > 0);
+            if action == Action::Propose {
+                room -= 1;
+            }
+            if needs_slot && action != Action::Keep {
+                evidence -= 1;
+            }
+            actions[i] = action;
         }
-        action
     }
+    Some(actions)
 }
 
 /// One turn on an authenticated peer's durable contact cursor. Requests
@@ -115,6 +135,35 @@ mod tests {
     use super::*;
     use Action::*;
     use Local::*;
+
+    #[test]
+    fn withdrawals_take_the_last_slot_in_either_order() {
+        let rows = [Vacant, SameSource, Vacant, Vacant, IncomingPreferred];
+        for (mask, expected) in [
+            (0b10100, [Keep, Revise, Remember, Keep, Withdraw]),
+            (0b10001, [Remember, Revise, Keep, Keep, Withdraw]),
+            (0b11101, [Remember, Revise, Keep, Keep, Withdraw]),
+        ] {
+            let plan = plan_page(&rows, mask, 3, 1, 0).unwrap();
+            assert_eq!(plan[..5], expected);
+        }
+        let reuse = plan_page(&rows, 0b11100, 1, 1, 0b01001).unwrap();
+        assert_eq!(reuse[..5], [Propose, Revise, Remember, Remember, Withdraw]);
+        let full = plan_page(&rows, 0b11100, 0, 0, 0b01001).unwrap();
+        assert_eq!(full[..5], [Keep, Revise, Keep, Remember, Withdraw]);
+    }
+
+    #[test]
+    fn page_does_not_spend_a_slot_on_a_blocked_row() {
+        let rows = [Protected, Vacant, Vacant, SameSource, Vacant];
+        let plan = plan_page(&rows, 1, 4, 2, 0).unwrap();
+        assert_eq!(plan[..5], [Keep, Propose, Propose, Revise, Keep]);
+        assert!(plan_page(&rows, 0, 4097, 0, 0).is_none());
+        assert!(plan_page(&rows, 0, 0, 4097, 0).is_none());
+        assert!(plan_page(&rows, 0, 0, 0, 32).is_none());
+        assert!(plan_page(&rows, 32, 0, 0, 0).is_none());
+        assert!(plan_page(&[Vacant; 21], 0, 0, 0, 0).is_none());
+    }
 
     #[test]
     fn protected_local_state_is_terminal() {
@@ -506,5 +555,65 @@ mod capacity_tests {
         ] {
             assert_eq!(inbox_space(total, sender, pending, own), None);
         }
+    }
+}
+
+/// Issued lists stay immutable while their signatures are checked. The
+/// contact may already have advanced by the time the check completes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RosterAction {
+    Ignore,
+    Update,
+    RevokeOnly,
+}
+
+/// Classify before verification and again against the current contact.
+/// A newer competing list may supersede membership, never a new signed
+/// revocation. A statement admitted only for revocations stays restricted.
+pub fn roster_action(
+    current: u32,
+    offered: u32,
+    pinned: bool,
+    new_revocation: bool,
+    restricted: bool,
+) -> Option<RosterAction> {
+    const MAX: u32 = 1 << 30;
+    if current > MAX || !(1..=MAX).contains(&offered) {
+        return None;
+    }
+    let fresh = offered > current && (current == 0 || offered - current <= 16);
+    Some(if fresh && !restricted {
+        RosterAction::Update
+    } else if pinned && new_revocation {
+        RosterAction::RevokeOnly
+    } else {
+        RosterAction::Ignore
+    })
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::{RosterAction::*, roster_action as classify};
+
+    #[test]
+    fn concurrent_advance_preserves_only_unseen_revocations() {
+        assert_eq!(classify(5, 6, true, true, false), Some(Update));
+        for current in [6, 7, 1 << 30] {
+            assert_eq!(classify(current, 6, true, true, false), Some(RevokeOnly));
+            assert_eq!(classify(current, 6, true, false, false), Some(Ignore));
+            assert_eq!(classify(current, 6, false, true, false), Some(Ignore));
+        }
+    }
+
+    #[test]
+    fn restricted_statements_cannot_gain_membership_authority() {
+        assert_eq!(classify(0, 500, false, false, false), Some(Update));
+        assert_eq!(classify(5, 21, true, false, false), Some(Update));
+        assert_eq!(classify(5, 22, true, true, false), Some(RevokeOnly));
+        assert_eq!(classify(6, 22, true, true, true), Some(RevokeOnly));
+        assert_eq!(classify(6, 22, true, false, true), Some(Ignore));
+        assert_eq!(classify(0, 0, true, true, false), None);
+        assert_eq!(classify(0, u32::MAX, false, false, false), None);
+        assert_eq!(classify(u32::MAX, 1, true, true, false), None);
     }
 }

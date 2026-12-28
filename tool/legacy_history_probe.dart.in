@@ -29,6 +29,7 @@ Future<Json> _exchange(
   Directory root,
   String target,
   Json incoming,
+  DateTime? resumedAt,
   Future<Json> Function(String, Json) ask,
 ) async {
   final disk = VaultStore(
@@ -39,6 +40,7 @@ Future<Json> _exchange(
   );
   final app = MessengerController(
     vaultStore: disk,
+    nowProvider: resumedAt == null ? null : () => resumedAt,
     relayClient: _OfflineRelay(),
     localRelayNode: _NoListener(),
     transportRegistryFactory: (_) async => TransportRegistry(const []),
@@ -84,7 +86,7 @@ Future<Json> _exchange(
         recipientDeviceId: target,
         contact: peer,
         plaintext: jsonEncode({'events': [event]}),
-        createdAt: me.createdAt,
+        createdAt: resumedAt ?? me.createdAt,
       );
       return sealed.toJson();
     }
@@ -96,6 +98,13 @@ Future<Json> _exchange(
     await app.processEnvelopesForTesting([
       RelayEnvelope.fromJson(incoming),
     ], failOnProcessingError: true);
+    if (resumedAt != null) {
+      // The public controller parks the request until confirmation.
+      expect(app.unconfirmedOwnDevices.single.deviceId, target);
+      expect(app.queuedSyncForTesting('history_page', target), 0);
+      await app.confirmOwnDevice(target);
+      expect(app.unconfirmedOwnDevices, isEmpty);
+    }
     final reply = await outgoing('history_page', 'saved');
     app.askHistoryForTesting(target);
     final mirror = app.groups.single;

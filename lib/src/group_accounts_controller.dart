@@ -1062,7 +1062,7 @@ extension GroupAccountsController on MessengerController {
   /// to an older request or a queued page after a membership change.
   bool _allowDelegatedHistory(String chat, {String? peer}) {
     if (!chat.startsWith('group:')) return true;
-    final group = _groupById(chat.substring(6));
+    final group = _historyGroup(chat.substring(6));
     if (group == null ||
         group.localRemovedAt != null ||
         _hasGroupAccount(group) ||

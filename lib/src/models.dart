@@ -2353,6 +2353,19 @@ class ContactRecord {
   bool get canSendOutbound =>
       canComposeOutbound && pairingState == ContactPairingState.accepted;
 
+  /// Eligibility for the contact picker. An offline invitation may queue
+  /// a membership update before pairing finishes. Explicit linked devices
+  /// are checked separately against the primary contact's roster.
+  bool get canInviteToGroup =>
+      canComposeOutbound &&
+      !isHiddenDevice &&
+      !accountKeysDiffer &&
+      publicKeyBase64.isNotEmpty;
+
+  /// A link can share accepted primary contacts with no unresolved conflict.
+  bool get canShareOnLink =>
+      !isHiddenDevice && canSendOutbound && !accountKeysDiffer;
+
   /// The contact's address on carrier [kind], if it has sent one.
   String? carrierAddress(TransportKind kind) => kind == TransportKind.matrix
       ? matrixAddress
@@ -2363,6 +2376,7 @@ class ContactRecord {
       signingPublicKeyBase64?.isNotEmpty == true;
 
   ContactRecord copyWith({
+    String? safetyNumber,
     String? alias,
     String? displayName,
     String? bio,
@@ -2422,7 +2436,7 @@ class ContactRecord {
       relayCapable: relayCapable ?? this.relayCapable,
       publicKeyBase64: publicKeyBase64 ?? this.publicKeyBase64,
       routeHints: prunePeerEndpointsByKind(routeHints ?? this.routeHints),
-      safetyNumber: safetyNumber,
+      safetyNumber: safetyNumber ?? this.safetyNumber,
       trustedAt: trustedAt,
       pendingVerification: pendingVerification ?? this.pendingVerification,
       replacesDeviceId: clearReplacesDeviceId
@@ -5811,6 +5825,7 @@ class VaultSnapshot {
     this.seenMessageDigests = const <String, String>{},
     this.savedDeletionMarker,
     this.historyRecovery = const [],
+    this.historyDigestOffsets = const {},
     this.contactRepair = const {},
     this.contactProposals = const {},
     this.syncQuota,
@@ -5914,6 +5929,10 @@ class VaultSnapshot {
 
   /// Optional v1 active pulls for this encrypted local profile.
   final List<Map<String, dynamic>> historyRecovery;
+
+  /// Next local summary positions, keyed by the authenticated link scope.
+  /// Optional hints only. A missing entry starts at the first chat.
+  final Map<String, int> historyDigestOffsets;
   final Map<String, Map<String, dynamic>> contactRepair;
 
   /// Encrypted local-only evidence for untouched sibling proposals and
@@ -6098,6 +6117,7 @@ class VaultSnapshot {
     List<PendingForward>? pendingForwards,
     Map<String, String>? seenMessageDigests,
     List<Map<String, dynamic>>? historyRecovery,
+    Map<String, int>? historyDigestOffsets,
     Map<String, Map<String, dynamic>>? contactRepair,
     Map<String, String>? contactProposals,
     Object? syncQuota,
@@ -6171,6 +6191,9 @@ class VaultSnapshot {
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
       savedDeletionMarker: clearIdentity ? null : savedDeletionMarker,
       historyRecovery: historyRecovery ?? this.historyRecovery,
+      historyDigestOffsets: newOwner
+          ? const {}
+          : historyDigestOffsets ?? this.historyDigestOffsets,
       contactRepair: contactRepair ?? this.contactRepair,
       syncQuota: newOwner ? null : syncQuota ?? this.syncQuota,
       historyService: newOwner ? null : historyService ?? this.historyService,
@@ -6279,6 +6302,7 @@ class VaultSnapshot {
         'seenMessageDigests': seenMessageDigests,
       if (savedDeletionMarker != null) 'savedDeletionV2': savedDeletionMarker,
       if (historyRecovery.isNotEmpty) 'historyRecoveryV1': historyRecovery,
+      if (historyDigestOffsets.isNotEmpty) 'historyDigestOffsetsV1': historyDigestOffsets,
       if (contactRepair.isNotEmpty) 'contactRepairV1': contactRepair,
       if (contactProposals.isNotEmpty) 'contactProposalsV1': contactProposals,
       if (syncQuota != null) 'syncQuotaV1': syncQuota,
@@ -6526,6 +6550,12 @@ class VaultSnapshot {
       savedDeletionMarker: json.containsKey('savedDeletionV2')
           ? (json['savedDeletionV2'] is String ? json['savedDeletionV2'] as String : '')
           : null,
+      historyDigestOffsets: {
+        if (json['historyDigestOffsetsV1'] case final Map<String, dynamic> offsets)
+          for (final MapEntry(:key, :value) in offsets.entries.take(16))
+            if (key.length == 64 && value is int && value > 0 && value <= 0xffffffff)
+              key: value,
+      },
       historyRecovery: [
         if (json['historyRecoveryV1'] case final List records)
           ...records.take(16).whereType<Map<String, dynamic>>(),
