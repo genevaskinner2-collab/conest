@@ -712,6 +712,8 @@ void registerMessengerControllerShard09() {
       return (alice, bob, phone, carol);
     }
 
+    _registerLinkReplay(link, withData);
+
     testWidgets('the link dialog first shows counts, then the choices, and '
         'hands the whole choice over', (tester) async {
       final (alice, bob, phone) = (await tester.runAsync(() async {
