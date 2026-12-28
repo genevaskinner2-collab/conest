@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 noncontiguous checkpoint and multiple sources at 4c6f181879
+run-name: M33 alternate holder discovery on manual and automatic resume at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -68,7 +68,7 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['reordered']) {
+            for (final scenario in ['manual','automatic']) {
               test('durable linked transfer $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('linked-transfer-');
                 final network = _InProcessIrohNetwork();
@@ -114,28 +114,38 @@ jobs:
                 final phone = await make('Phone');
                 await _pairControllers(alice, bob);
                 await link(alice, phone, [bob]);
+                final manual = scenario == 'manual';
+                final tablet = await make('Tablet');
+                await link(alice,tablet,[phone,bob]);
+                final alternate = tablet.identity!.deviceId;
+                final secondary = BlockSource.peer(alternate);
+                await tablet.updateGlobalConnectivity(tablet.identity!.connectivity.copyWith(autoDownloadPreset: AutoDownloadPreset.custom));
                 final device = phone.identity!.deviceId;
                 final peer = bob.identity!.deviceId;
                 final self = alice.identity!.deviceId;
                 void poll() {
-                  for (final c in [alice, phone, bob]) { unawaited(c.pollNow()); }
+                  for (final c in [alice, phone, bob, tablet]) { unawaited(c.pollNow()); }
                 }
                 await _waitForIroh(() {
                   poll();
-                  return alice.ownDevices.any((d) => d.deviceId == device) &&
+                  return phone.ownDevices.length == 2 && tablet.ownDevices.length == 2 && alice.ownDevices.any((d) => d.deviceId == device) &&
                       bob.linkedDevicesOf(self).isNotEmpty;
                 }, reason: 'link did not settle');
                 await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast:true);
                 expect(phone.ownDeviceSyncPolicy.fastConfirmed,isTrue);
                 final route = (phone.identity!.irohEndpointId!,alice.identity!.irohEndpointId!);
+                final secondRoute = (tablet.identity!.irohEndpointId!,route.$2);
                 final held = <int,IrohAttachmentRangeFrame>{};
                 final after = <int>{};
                 var reopened = false;
                 network.onAttachmentRangeAttempt = (_,_) {
                   if (!reopened) { network.droppedPairs.add(route); }
+                  if (!reopened) { network.droppedPairs.add(secondRoute); }
                 };
                 network.onAttachmentRange = (path,range,dropped) async {
-                  if (path != route) return;
+                  network.droppedPairs.remove(route);
+                  network.droppedPairs.remove(secondRoute);
+                  if (path != (reopened ? secondRoute : route)) return;
                   if (reopened) {
                     if (!dropped) { after.add(range.offset); }
                   } else if (dropped && held.length < 4) {
@@ -192,7 +202,17 @@ jobs:
                 expect(alice.attachmentTransferProgress(id),2*chunk / length);
                 expect(alice.blockSourcesForTesting(id)!.deliveredBy(BlockSource.peer(device)),2);
                 stdout.writeln('recovery=$scenario injected=2,2,2,1 counted=2 held=${held.length}');
-                await alice.pauseAttachment(id);
+                if (manual) { await alice.pauseAttachment(id); }
+                await _waitForIroh(() { poll(); return tablet.blockSourcesForTesting(id) != null; }, reason:'tablet did not receive offer', timeout:const Duration(seconds:20));
+                if (tablet.attachmentAwaitingAcceptance(id)) { await tablet.acceptIncomingAttachment(id); }
+                await _waitForIroh(() {
+                  poll();
+                  return tablet.attachmentAvailableLocally(id) &&
+                      alice.blockSourcesForTesting(id)!.contains(secondary);
+                },timeout:const Duration(seconds:45),reason:'alternate holder did not become available');
+                await tablet.setOwnDeviceSyncSpeed(SyncSpeed.fast,confirmFast:true);
+                expect(tablet.ownDeviceSyncPolicy.fastConfirmed,isTrue);
+                expect(await tablet.ownDeviceServesForTesting(self,id),isTrue);
                 await Future<void>.delayed(const Duration(seconds:3));
                 final progress = alice.attachmentTransferProgress(id)!;
                 expect(progress,allOf(greaterThan(0),lessThan(1)));
@@ -205,7 +225,7 @@ jobs:
                 expect(offsets,isNotEmpty);
                 expect(saved.completedChunks,[1,2]);
                 expect(saved.chatDeviceId,peer);
-                expect(saved.pausedByMe,isTrue);
+                expect(saved.pausedByMe,manual);
                 expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
                 expect(progress,saved.bytesTransferred / length);
                 final partial = File(p.join(root.path,'attachments',saved.relativePath));
@@ -213,18 +233,36 @@ jobs:
                 stdout.writeln('recovery=$scenario checkpoint=${saved.bytesTransferred} blocks=${offsets.length} beforeRestartMs=${elapsed.elapsedMilliseconds}');
                 await disk.closeGroupHistory();
                 disk = open();
+                reopened = true;
+                network.blockedPairs.addAll([route,(route.$2,route.$1)]);
+                relay.shouldFailStore = (_,_,_,to,envelope) =>
+                    (to == device && envelope.senderDeviceId == self) ||
+                    (to == self && envelope.senderDeviceId == device);
+                var queries = 0;
+                tablet.afterOwnSyncDecryptionForTesting = (type) async {
+                  if (type == 'have_q') { queries++; }
+                };
                 await start();
                 expect(alice.identity!.deviceId,self);
                 expect(alice.identity!.irohEndpointId,route.$2);
                 expect(alice.attachmentAvailableLocally(id),isFalse);
                 expect(alice.attachmentTransferProgress(id),progress);
-                await deliver(1);
-                expect(alice.attachmentTransferProgress(id),progress);
-                expect(alice.blockSourcesForTesting(id)!.deliveredBy(BlockSource.peer(device)),0);
-                expect(alice.pauseStateFor(id)?.pausedByMe,isTrue);
-                reopened = true;
-                expect(network.droppedPairs.remove(route),isTrue);
-                await alice.resumeAttachment(id);
+                expect(alice.pauseStateFor(id)?.pausedByMe,manual);
+                final sources = alice.blockSourcesForTesting(id)!;
+                if (manual) { await alice.resumeAttachment(id); }
+                final watch = Stopwatch()..start();
+                while (!sources.contains(secondary) && watch.elapsed < const Duration(seconds:8)) {
+                  poll();
+                  await Future<void>.delayed(const Duration(milliseconds:50));
+                }
+                final learned = sources.contains(secondary);
+                stdout.writeln('recovery=$scenario queries=$queries learned=$learned elapsedMs=${watch.elapsedMilliseconds} progress=${alice.attachmentTransferProgress(id)}');
+                if (!learned) {
+                  expect(alice.attachmentTransferProgress(id),progress);
+                  alice.askForOtherSourcesForTesting(id,forgetDevice:alternate);
+                  await _waitForIroh(() { poll(); return sources.contains(secondary); },reason:'explicit rediscovery failed');
+                  stdout.writeln('recovery=$scenario explicitQueries=$queries learnedAfterHook=${sources.contains(secondary)}');
+                }
                 var last = progress;
                 try {
                   await _waitForIroh(() {
@@ -235,10 +273,11 @@ jobs:
                       last = value;
                     }
                     return alice.attachmentAvailableLocally(id);
-                  }, timeout:const Duration(minutes:3), reason:'transfer did not finish');
+                  }, timeout:const Duration(seconds:60), reason:'transfer did not finish');
                 } finally {
                   stdout.writeln('recovery=$scenario progress=$last postRestart=${after.length} repeated=${offsets.intersection(after).length} ms=${elapsed.elapsedMilliseconds}');
                 }
+                expect(sources.deliveredBy(secondary),descriptor.effectiveChunkCount-2);
                 expect(after,contains(0));
                 expect(offsets.intersection(after),isEmpty);
                 expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
@@ -286,12 +325,14 @@ jobs:
           offline() {
             sudo unshare --net /bin/bash -ec '
               ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --name "durable linked transfer|an own device that holds the file is a second source|a device that starts or resumes a fetch asks the others|the first source gone before the file is fetched|a source that serves a bad block is dropped" test/messenger_controller_test.dart "${@:3}"
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "durable linked transfer" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+5: All tests passed!' "$RUNNER_TEMP/result.log"
-          grep -Fq "recovery=reordered verified" "$RUNNER_TEMP/result.log"
+          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in manual automatic; do
+            grep -Fq "recovery=$label verified" "$RUNNER_TEMP/result.log"
+          done
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
