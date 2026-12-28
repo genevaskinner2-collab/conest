@@ -102,6 +102,38 @@ Future<void> _show(
 }
 
 void main() {
+  for (final replace in [false, true]) {
+    testWidgets('busy sync refreshes rooms with replacement=$replace', (
+      tester,
+    ) async {
+      final native = _Native()..rooms = [];
+      final client = await _client(native);
+      int reads() => native.ops.where((op) => op == 'rooms').length;
+      final first = native.hold('rooms');
+      for (var i = 0; i < 10; i++) {
+        native.emit({'type': 'sync'});
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(reads(), 2);
+      if (replace) {
+        await client.signOut(force: true);
+        await _login(client);
+      }
+      first.complete({
+        'rooms': [
+          {'roomId': '!a:x', 'name': 'First', 'invited': true},
+        ],
+      });
+      await tester.pump();
+      expect(client.room('!a:x') != null, !replace);
+      native.rooms = [_invited];
+      await tester.pump(const Duration(seconds: 1));
+      expect(reads(), 3);
+      expect(client.room(_roomId) != null, !replace);
+    });
+  }
+
   final field = find.byType(TextField);
   final send = find.byIcon(Icons.send);
   final attach = find.byIcon(Icons.attach_file);
