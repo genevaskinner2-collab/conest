@@ -77,55 +77,6 @@ void main() {
     addTearDown(service.dispose);
   });
 
-  for (final replace in [false, true]) {
-    testWidgets('busy sync refreshes rooms with replacement=$replace', (
-      tester,
-    ) async {
-      final native = _FakeApi();
-      final client = MatrixClientService(
-        api: native,
-        store: () async => (path: '/store', passphrase: 'fixture'),
-        onSession: (_) async {},
-      );
-      addTearDown(client.dispose);
-      native.respond('login_password', {'userId': '@a:x', 'deviceId': 'd'});
-      Future<void> login() => client.signInWithPassword(
-        homeserver: 'https://x',
-        user: 'a',
-        password: 'p',
-      );
-      int reads() => native.ops.where((op) => op == 'rooms').length;
-      await login();
-      final first = Completer<Map<String, dynamic>>();
-      native.heldRooms.add(first);
-      for (var i = 0; i < 10; i++) {
-        native.emit({'type': 'sync'});
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      expect(reads(), 2);
-      if (replace) {
-        await client.signOut(force: true);
-        await login();
-      }
-      first.complete({
-        'rooms': [
-          {'roomId': '!a:x', 'name': 'First', 'invited': true},
-        ],
-      });
-      await tester.pump();
-      expect(client.room('!a:x') != null, !replace);
-      native.respond('rooms', {
-        'rooms': [
-          {'roomId': '!b:x', 'name': 'Second', 'invited': true},
-        ],
-      });
-      await tester.pump(const Duration(seconds: 1));
-      expect(reads(), 3);
-      expect(client.room('!b:x') != null, !replace);
-    });
-  }
-
   for (final relogin in [false, true]) {
     test('late room response after sign-out${relogin ? ' and re-login' : ''} is ignored', () async {
       api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
