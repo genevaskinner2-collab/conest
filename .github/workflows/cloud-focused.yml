@@ -34,7 +34,7 @@ jobs:
       - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b5d22f2f202fec0a2b29c4cda663872250e86bf7"
+          test "$(git rev-parse HEAD)" = "7cc4bbec9b47effe9f11c5b95ac4d55b9f92d428"
           test "$(git rev-parse HEAD^)" = "4c6693dc2a13b4c3e15698e5752a65d0356a4287"
           test "$(git rev-parse HEAD^^)" = "b5d22f2f202fec0a2b29c4cda663872250e86bf7"
           test "$(git rev-parse HEAD~4)" = "0db67fded9dfaa26859f7315b4018370c54a89b3"
