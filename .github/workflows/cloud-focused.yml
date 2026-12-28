@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 history boundaries after relinking at 4c6f181879
+run-name: M33 local deletion through history refresh at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Check message history across reapproval, link and encrypted reopen
+      - name: Check deletion through linked history and encrypted restart
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -68,8 +68,8 @@ jobs:
           trap 'cp "$saved" "$shard"; rm -f "$saved" "$probe"' EXIT
           cat > "$probe" <<'DART'
           void probe() {
-            for (final scenario in ['continuous', 'source', 'receiver', 'both', 'replace']) {
-              test('pairing history boundary $scenario', () async {
+            for (final scenario in ['saved', 'direct']) {
+              test('local deletion across history requests $scenario', () async {
                 final root = await Directory.systemTemp.createTemp('link-history-');
                 addTearDown(() async {
                   for (var attempt = 0; await root.exists(); attempt++) {
@@ -86,94 +86,104 @@ jobs:
                   vaultFileProvider: () async => File('${root.path}/data'),
                   keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
                 );
-                final (alice, bob, phone, _) = await withData(phoneVault: open(), phoneRoot: root);
-                var closed = false;
-                addTearDown(() { if (!closed) { phone.dispose(); } });
-                final bobId = bob.identity!.deviceId;
-                final phoneId = phone.identity!.deviceId;
-                ContactRecord contact(MessengerController c) => c.contactByDeviceId(bobId)!;
-                Future<DateTime> renew(MessengerController c) async {
-                  final old = contact(c).pairingRequestId!;
-                  await bob.removeContact(c.identity!.deviceId);
-                  await _waitForIroh(() {
-                    unawaited(c.pollNow());
-                    return contact(c).remoteRemovedAt != null;
-                  });
-                  expect(contact(c).canSendOutbound, isFalse);
-                  await _pairControllers(c, bob);
-                  expect(contact(c).retiredPairingRequestIds, contains(old));
-                  expect(contact(c).canSendOutbound, isTrue);
-                  return contact(c).revivedAt!;
+                final network = _InProcessIrohNetwork();
+                final relay = _FakeRelayClient();
+                Future<MessengerController> start(String name, {bool restart = false}) async {
+                  final c = await _createController(
+                    relayClient: relay, displayName: name,
+                    createIdentity: !restart,
+                    transportRegistryFactory: network.registry,
+                    vaultStore: name == 'Phone' ? open() : null,
+                    attachmentRootProvider: name == 'Phone' ? () async => root : null,
+                  );
+                  return c;
                 }
-                Future<ChatMessage> marker(String body) async {
-                  await alice.sendMessage(contact: contact(alice), body: body);
-                  return alice.messagesFor(bobId).singleWhere((m) => m.body == body);
-                }
-                if (scenario == 'both') { await renew(alice); }
-                final early = await marker('before');
-                if (scenario == 'source') { await renew(alice); }
-                final replace = scenario == 'replace';
-                final renewed = scenario == 'receiver' || scenario == 'both' || replace;
-                if (renewed) { await renew(phone); }
-                final late = await marker('after');
-                final source = contact(alice).revivedAt;
-                final receiver = contact(phone).revivedAt;
-                final cutoff = renewed ? receiver : source;
-                if (scenario != 'continuous') {
-                  expect(early.createdAt.isBefore(cutoff!), isTrue);
-                  expect(late.createdAt.isAfter(cutoff), isTrue);
-                }
-                if (scenario == 'both') { expect(source!.isBefore(early.createdAt), isTrue); }
-                expect(alice.messagesFor(bobId).any((m) => m.id == early.id), isTrue);
-                int copies(MessengerController c, String id) => c.messagesFor(bobId).where((m) => m.id == id).length;
-                expect(copies(phone, early.id), 0);
-                expect(copies(phone, late.id), 0);
-                await phone.flushPendingChanges();
-                final before = await open().load();
-                expect(before.contacts.singleWhere((c) => c.deviceId == bobId).revivedAt, receiver);
-                await link(alice, phone, [bob], choice: replace
-                  ? const LinkChoice(mode: LinkMode.replace, confirmReplace: true)
-                  : const LinkChoice());
-                await _waitForIroh(() {
-                  unawaited(phone.pollNow());
-                  unawaited(alice.pollNow());
-                  return copies(phone, late.id) > 0;
-                }, reason: 'post-pairing history missing');
-                await phone.flushPendingChanges();
-                final imported = copies(phone, early.id);
-                expect(copies(phone, late.id), 1);
-                expect(imported, lessThanOrEqualTo(1));
-                final merged = contact(phone).revivedAt;
-                phone.dispose();
-                closed = true;
-                final again = await _createController(
-                  relayClient: _FakeRelayClient(), displayName: 'Phone',
-                  vaultStore: open(), createIdentity: false, attachmentRootProvider: () async => root,
-                );
+                final alice = await start('Alice');
+                addTearDown(alice.dispose);
+                final bob = await start('Bob');
+                addTearDown(bob.dispose);
+                var phone = await start('Phone');
+                var alive = true;
                 addTearDown(() async {
-                  try {
-                    await again.flushPendingChanges();
-                  } finally {
-                    again.dispose();
+                  if (alive) {
+                    try { await phone.flushPendingChanges(); } finally { phone.dispose(); }
                   }
                 });
-                expect(again.identity!.deviceId, phoneId);
-                expect(again.identity!.accountId, alice.identity!.accountId);
-                expect(contact(again).revivedAt, merged);
-                expect(copies(again, late.id), 1);
-                expect(copies(again, early.id), imported);
-                final previous = again.messagesFor(bobId).where((m) => m.body == 'old chat').length;
-                expect(previous, replace ? 0 : 1);
-                if (replace) {
-                  final archive = again.linkArchives.single;
-                  expect(archive.contacts.singleWhere((c) => c.deviceId == bobId).revivedAt, receiver);
-                  expect(archive.conversations.expand((c) => c.messages).where((m) => m.body == 'old chat'), hasLength(1));
+                final saved = scenario == 'saved';
+                final phoneId = phone.identity!.deviceId;
+                final sourceId = alice.identity!.deviceId;
+                final bobId = bob.identity!.deviceId;
+                final target = saved ? phoneId : bobId;
+                final origin = saved ? sourceId : bobId;
+                final sender = saved ? alice : bob;
+                if (!saved) { await _pairControllers(alice, bob); }
+                final recipient = saved ? alice.savedMessagesContact! : bob.contactByDeviceId(sourceId)!;
+                for (final body in ['remove', 'keep']) {
+                  await sender.sendMessage(contact: recipient, body: body);
                 }
-                stdout.writeln('boundary=$scenario receiverCutoff=${receiver != null} retainedReceiver=${receiver != null && merged == receiver} usesSource=${merged == source} importedEarly=$imported importedLate=1 localChat=$previous archives=${again.linkArchives.length}');
-                if (scenario == 'continuous') { expect(imported, 1); }
-                if (scenario == 'source') { expect(imported, 0); }
-                if (const bool.fromEnvironment('CHECK_CUTOFF') && renewed && !replace) {
-                  expect(imported, 0, reason: 'earlier history crossed receiver cutoff $scenario');
+                await _waitForIroh(() {
+                  unawaited(alice.pollNow());
+                  return alice.messagesFor(origin).length == 2;
+                }, reason: 'source did not receive both rows');
+                final removed = alice.messagesFor(origin).singleWhere((m) => m.body == 'remove');
+                final sibling = alice.messagesFor(origin).singleWhere((m) => m.body == 'keep');
+                expect(removed.outbound, saved);
+                int copies(ChatMessage row) => phone.messagesFor(target).where((m) => m.id == row.id && !m.deleted && m.body == row.body).length;
+                Future<void> settle(int previous) async {
+                  await _waitForIroh(() {
+                    unawaited(alice.pollNow());
+                    unawaited(phone.pollNow());
+                    final peers = phone.ownSyncStatus().peers;
+                    return alice.historyPagesServedForTesting(phoneId) > previous &&
+                        peers.length == 1 && peers.single.asked == 0 && peers.single.deferred == 0;
+                  }, reason: 'history request did not complete', timeout: const Duration(seconds: 10));
+                  await phone.flushPendingChanges();
+                  expect(copies(sibling), 1);
+                }
+                Future<void> request() async {
+                  final previous = alice.historyPagesServedForTesting(phoneId);
+                  final asks = phone.historyAsksForTesting;
+                  phone.askHistoryForTesting(sourceId);
+                  expect(phone.historyAsksForTesting, greaterThan(asks));
+                  await settle(previous);
+                }
+                Future<void> restart() async {
+                  await phone.flushPendingChanges();
+                  phone.dispose();
+                  alive = false;
+                  phone = await start('Phone', restart: true);
+                  alive = true;
+                  expect(phone.identity!.deviceId, phoneId);
+                  expect(phone.identity!.accountId, alice.identity!.accountId);
+                  expect(copies(sibling), 1);
+                }
+                await link(alice, phone, [bob]);
+                await settle(0);
+                expect(copies(removed), 1);
+                await phone.deleteMessage(
+                  contact: saved ? phone.savedMessagesContact! : phone.contactByDeviceId(bobId)!,
+                  messageId: removed.id,
+                );
+                expect(copies(removed), 0);
+                await request();
+                expect(copies(removed), 0, reason: 'deleted row returned in current session');
+                expect(alice.messagesFor(origin).where((m) => m.id == removed.id && !m.deleted), hasLength(1));
+                final disk = await open().load();
+                final rows = disk.conversations.where((c) => c.peerDeviceId == target).expand((c) => c.messages);
+                expect(rows.where((m) => m.id == removed.id), isEmpty);
+                expect(rows.where((m) => m.id == sibling.id), hasLength(1));
+                await restart();
+                expect(copies(removed), 0, reason: 'deleted row present before explicit request');
+                await request();
+                final after = copies(removed);
+                expect(after, lessThanOrEqualTo(1));
+                await request();
+                expect(copies(removed), after);
+                await restart();
+                expect(copies(removed), after);
+                stdout.writeln('deletion=$scenario currentSession=0 disk=0 firstReopen=0 afterRequest=$after secondReopen=${copies(removed)} sibling=${copies(sibling)} pages=${alice.historyPagesServedForTesting(phoneId)}');
+                if (const bool.fromEnvironment('REQUIRE_ABSENT')) {
+                  expect(after, 0, reason: 'deleted row reimported after restart $scenario');
                 }
               });
             }
@@ -199,28 +209,28 @@ jobs:
           offline() {
             sudo unshare --net /bin/bash -ec '
               ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "pairing history boundary" test/messenger_controller_test.dart "${@:3}"
+              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --plain-name "local deletion across history requests" test/messenger_controller_test.dart "${@:3}"
             ' offline "$(id -un)" "$(command -v flutter)" "$@"
           }
           offline | tee "$RUNNER_TEMP/result.log"
-          grep -Fq '+5: All tests passed!' "$RUNNER_TEMP/result.log"
-          for label in continuous source receiver both replace; do
-            grep -Fq "boundary=$label " "$RUNNER_TEMP/result.log"
+          grep -Fq '+2: All tests passed!' "$RUNNER_TEMP/result.log"
+          for label in saved direct; do
+            grep -Fq "deletion=$label " "$RUNNER_TEMP/result.log"
           done
-          if offline --dart-define=CHECK_CUTOFF=true > "$RUNNER_TEMP/strict.log" 2>&1; then
+          if offline --dart-define=REQUIRE_ABSENT=true > "$RUNNER_TEMP/strict.log" 2>&1; then
             echo "Both preservation conditions held"
           else
-            grep -E 'boundary=|earlier history crossed|Some tests failed' "$RUNNER_TEMP/strict.log"
+            grep -E 'deletion=|deleted row reimported|Some tests failed' "$RUNNER_TEMP/strict.log"
             python3 - "$RUNNER_TEMP/strict.log" <<'PY'
           import sys
           from pathlib import Path
           log = Path(sys.argv[1]).read_text()
           failures = [line for line in log.splitlines() if '[E]' in line]
-          reasons = ['earlier history crossed receiver cutoff ' + label for label in ('receiver', 'both')]
+          reasons = ['deleted row reimported after restart ' + label for label in ('saved', 'direct')]
           assert 'Some tests failed' in log
           assert 0 < len(failures) == sum(r in log for r in reasons)
           assert 'Exception:' not in log and 'Error:' not in log
-          assert all(any('boundary ' + tag + ' [E]' in f for tag in ('receiver', 'both')) for f in failures)
+          assert all(any('requests ' + tag + ' [E]' in f for tag in ('saved', 'direct')) for f in failures)
           PY
           fi
       - name: Check tracked files and lockfiles
