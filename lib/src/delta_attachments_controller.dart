@@ -193,16 +193,4 @@ extension DeltaAttachmentsController on MessengerController {
       _recordAttachmentCacheReference(a.id);
     }
   }
-
-  void _addDeltaCacheKeys(Map<String, Set<String>> keys) {
-    for (final a in _deltaAttachments) {
-      keys.putIfAbsent(attachmentStorageKey(a.id), () => <String>{}).add(a.id);
-      keys
-          .putIfAbsent(
-            attachmentStorageKey('sha256:${a.fileHashBase64}'),
-            () => <String>{},
-          )
-          .add(a.id);
-    }
-  }
 }

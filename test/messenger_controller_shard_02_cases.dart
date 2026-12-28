@@ -1225,16 +1225,46 @@ void registerMessengerControllerShard02() {
       );
       await _pairControllers(alice, bob);
       relay.storedEnvelopes.clear();
+      // Even if a LAN mailbox still accepts traffic at an old address,
+      // it must not carry the direct diagnostic's control messages.
+      final stores = <String>[];
+      final relayPermissions = <bool>[];
+      network.onAttachmentRangeAttempt = (_, allowed) =>
+          relayPermissions.add(allowed);
+      network.envelopes.clear();
+      relay.shouldFailStore = (host, port, protocol, _, envelope) {
+        if (envelope.kind != 'pairing_announcement') {
+          stores.add('$host:$port ${protocol.name} ${envelope.kind}');
+        }
+        return false;
+      };
       for (final sender in [alice, bob]) {
+        final rangeStart = network.attachmentRanges;
+        final controlStart = network.envelopes.length;
         final result = await sender
             .runDebugFileBattleTest(contact: sender.contacts.single, sizeMiB: 5)
             .timeout(const Duration(seconds: 30));
         expect(result.success, isTrue, reason: result.detail);
         expect(result.bytesVerified, 5 * 1024 * 1024);
+        expect(network.attachmentRanges, greaterThan(rangeStart));
+        final feedback = network.envelopes
+            .skip(controlStart)
+            .where((e) => e.recipientDeviceId == sender.identity!.deviceId)
+            .map((e) => e.kind);
+        await _waitForIroh(() => feedback.contains('attachment_complete'));
+        expect(feedback, containsAll([
+          'attachment_progress',
+          'attachment_complete',
+          'debug_file_test_result',
+        ]));
       }
+      expect(relayPermissions, isNotEmpty);
+      expect(relayPermissions, everyElement(isFalse));
+      expect(stores, isEmpty);
       expect(
         relay.storedEnvelopes.where((e) => e.kind != 'pairing_announcement'),
         isEmpty,
+        reason: 'Unexpected stores on a direct transfer: $stores',
       );
     },
   );

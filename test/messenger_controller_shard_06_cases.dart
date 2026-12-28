@@ -1212,6 +1212,89 @@ void registerMessengerControllerShard06() {
     },
   );
 
+  for (final change in [
+    'rename',
+    'rotate',
+    'reset',
+    'replacement',
+    'newer interface',
+  ]) {
+    test('a waiting LAN lookup preserves a later $change', () async {
+      final vault = _MemoryVaultStore();
+      final entered = Completer<void>();
+      final result = Completer<List<String>>();
+      var hold = false;
+      var addresses = const ['192.168.10.3'];
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'First',
+        vaultStore: vault,
+        lanAddressProvider: () async {
+          if (!hold) return addresses;
+          hold = false;
+          entered.complete();
+          return result.future;
+        },
+      );
+      addTearDown(controller.dispose);
+      addTearDown(() {
+        if (!result.isCompleted) result.complete(const []);
+      });
+      final before = controller.identity!.pairingNonce;
+      hold = true;
+      final pending = controller.buildInvite();
+      await entered.future.timeout(const Duration(seconds: 3));
+      const stale = ['192.168.20.4'];
+      switch (change) {
+        case 'rename':
+          // Subsequent polls see the same interface as the delayed read.
+          addresses = stale;
+          await controller.updateDisplayName('Second');
+        case 'rotate':
+          await controller.rotatePairingCodeNow();
+          expect(controller.identity!.pairingNonce, isNot(before));
+        case 'reset':
+          await controller.resetIdentity();
+        case 'replacement':
+          await controller.resetIdentity();
+          await controller.createIdentity(displayName: 'Second');
+        case 'newer interface':
+          addresses = const ['192.168.30.5'];
+          await controller.refreshPairingAdvertisement();
+          expect(controller.identity!.lanAddresses, addresses);
+      }
+      final latest = controller.identity?.deviceId;
+      result.complete(stale);
+      if (change == 'replacement') {
+        await expectLater(pending, throwsStateError);
+        expect(controller.identity!.deviceId, latest);
+        expect(controller.identity!.displayName, 'Second');
+        await controller.flushPendingChanges();
+        expect((await vault.load()).identity!.deviceId, latest);
+        return;
+      }
+      if (change == 'reset') {
+        await expectLater(pending, throwsStateError);
+        expect(controller.identity, isNull);
+        expect((await vault.load()).identity, isNull);
+        return;
+      }
+      final invite = await pending;
+      final expected = change == 'rename' ? 'Second' : 'First';
+      expect(controller.identity!.displayName, expected);
+      expect(invite.displayName, expected);
+      expect(controller.identity!.lanAddresses, addresses);
+      if (change == 'rotate') {
+        expect(invite.pairingNonce, isNot(before));
+        expect(controller.identity!.pairingNonce, invite.pairingNonce);
+      }
+      await controller.flushPendingChanges();
+      final saved = (await vault.load()).identity!;
+      expect(saved.displayName, expected);
+      expect(saved.pairingNonce, controller.identity!.pairingNonce);
+    });
+  }
+
   test(
     'pairing session activates for invite actions and expires after two minutes',
     () async {
@@ -4457,6 +4540,41 @@ void registerMessengerControllerShard06() {
     },
     timeout: const Timeout(Duration(seconds: 60)),
   );
+
+  for (final rollback in [false, true]) {
+    test('pairing defers LAN probes until ${rollback ? 'clock rollback' : '30s'}',
+        () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      var now = DateTime.now().toUtc();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: const ['192.168.40.2'],
+        transportRegistryFactory: network.registry,
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: const ['10.50.0.7'],
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(bob.dispose);
+      bool checked() =>
+          relay.inspectHealthAttempts.any((host) => host.startsWith('10.50.0.7:'));
+      await _pairControllers(alice, bob);
+      expect(checked(), isFalse);
+      now = now.add(const Duration(seconds: 29));
+      await alice.sendMessage(contact: alice.contacts.single, body: 'early');
+      expect(checked(), isFalse);
+
+      now = now.add(Duration(seconds: rollback ? -30 : 1));
+      await alice.sendMessage(contact: alice.contacts.single, body: 'due');
+      await _waitForIroh(checked, reason: 'LAN probe stayed suppressed');
+    });
+  }
 
   test(
     'a LAN path found while Iroh works carries the next message',

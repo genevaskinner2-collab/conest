@@ -1,7 +1,7 @@
 import 'dart:ffi';
 import 'dart:math';
 
-import '../matrix_native.dart' show conestNativeLibraryCandidates;
+import '../native_library.dart' show conestNativeLibraryCandidates;
 
 enum QuotaRate { held, metered, steady, fast, file }
 
@@ -10,8 +10,45 @@ enum QuotaFlow { receivedHistory, sentHistory, receivedFile, sentFile }
 typedef _Native = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Admit = int Function(int, int, int, int, int);
 
-_Admit? _load() {
+typedef _NativePlan =
+    Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
+typedef _Plan = int Function(int, int, int, int, int, int, int);
+
+const _rollover = 1 << 32;
+const _limits = [0, 8 << 20, 32 << 20, 256 << 20, 1024 << 20];
+
+class _Backend {
+  const _Backend(this.admit, this.permit, this.version);
+  final _Plan admit;
+  final _Admit permit;
+  final int version;
+
+  // Older binaries decide byte coverage only. Keep the day and handoff
+  // checks identical even when their scalar entry point is absent.
+  factory _Backend.legacy(_Admit? step) {
+    final decide = step ?? SyncQuota._compat;
+    return _Backend(
+      (rate, spent, covered, shared, bytes, day, today) {
+        if (today <= day) return decide(rate, spent, covered, shared, bytes);
+        final next = decide(rate, 0, 0, 0, bytes);
+        return next < 0 ? next : _rollover | next;
+      },
+      (booked, current, day, today, shared) =>
+          booked == current &&
+              today <= day &&
+              shared > 0 &&
+              shared <= _limits[current]
+          ? 1
+          : 0,
+      step == null ? 0 : 1,
+    );
+  }
+}
+
+_Backend _load() {
   const name = 'conest_sync_quota_v1';
+  const plan = 'conest_sync_quota_v2';
+  const permit = 'conest_sync_quota_permit_v1';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
     try {
@@ -19,14 +56,35 @@ _Admit? _load() {
     } on ArgumentError {
       continue;
     }
-    if (!library.providesSymbol(name)) return null;
+    final v2 = library.providesSymbol(plan);
+    if (v2 != library.providesSymbol(permit)) {
+      throw StateError('Incomplete sync quota ABI');
+    }
+    if (v2) {
+      final admit = library.lookupFunction<_NativePlan, _Plan>(
+        plan,
+        isLeaf: true,
+      );
+      final check = library.lookupFunction<_Native, _Admit>(
+        permit,
+        isLeaf: true,
+      );
+      if (admit(1, 0, 0, 0, 1, -1, 0) != (_rollover | 65536) ||
+          admit(0, 0, 0, 0, 1, 0, 0) != -1 ||
+          check(1, 1, 0, 0, 1) != 1 ||
+          check(1, 1, 0, 0, (8 << 20) + 1) != 0) {
+        throw StateError('Sync quota ABI mismatch');
+      }
+      return _Backend(admit, check, 2);
+    }
+    if (!library.providesSymbol(name)) break;
     final step = library.lookupFunction<_Native, _Admit>(name, isLeaf: true);
     if (step(1, 0, 0, 0, 1) != 65536 || step(0, 0, 0, 0, 1) != -1) {
       throw StateError('Sync quota ABI mismatch');
     }
-    return step;
+    return _Backend.legacy(step);
   }
-  return null;
+  return _Backend.legacy(null);
 }
 
 class _Cell {
@@ -58,11 +116,19 @@ class QuotaTicket {
   final QuotaFlow _flow;
   final QuotaRate _rate;
   final int _required;
-  bool permits(QuotaRate rate, DateTime now) =>
-      durable &&
-      rate == _rate &&
-      now.millisecondsSinceEpoch >= 0 &&
-      now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay <= _day;
+  bool permits(QuotaRate rate, DateTime now) {
+    final stamp = now.millisecondsSinceEpoch;
+    if (!durable || stamp < 0) return false;
+    return SyncQuota._backend.permit(
+          _rate.index,
+          rate.index,
+          _day,
+          stamp ~/ Duration.millisecondsPerDay,
+          _owner._total[_flow.index],
+        ) ==
+        1;
+  }
+
   bool _settled = false;
 
   bool get current => !_settled && _owner._day == _day && !_owner._closed;
@@ -114,6 +180,7 @@ class SyncQuota {
     if (saved == null) return;
     if (saved is! List ||
         saved.length != 4 ||
+        saved[0] is! int ||
         saved[0] != 1 ||
         saved[1] != owner ||
         saved[2] is! int ||
@@ -129,6 +196,7 @@ class SyncQuota {
       if (row is! List ||
           row.length != 5 ||
           row[0] is! String ||
+          (row[0] as String).length != 64 ||
           !_hash.hasMatch(row[0]) ||
           _rows.containsKey(row[0])) {
         _closed = true;
@@ -150,8 +218,9 @@ class SyncQuota {
     }
   }
 
-  static final _native = _load();
-  static bool get isNative => _native != null;
+  static final _backend = _load();
+  static bool get isNative => _backend.version != 0;
+  static int get nativeVersion => _backend.version;
   static const _mib = 1024 * 1024;
   static final _hash = RegExp(r'^[a-f0-9]{64}$');
   final String owner;
@@ -207,6 +276,18 @@ class SyncQuota {
     }
   }
 
+  // Prefer empty rows. Under pressure an unused paid grant can also
+  // be retired. Restored coverage, committed traffic and in-flight work
+  // all count as spent, so none of them can be evicted.
+  String? _unusedPeer() {
+    String? unused;
+    for (final row in _rows.entries) {
+      if (row.value.every((cell) => cell.covered == 0)) return row.key;
+      if (row.value.every((cell) => cell.spent == 0)) unused ??= row.key;
+    }
+    return unused;
+  }
+
   QuotaTicket? reserve(
     String peer,
     QuotaFlow flow,
@@ -220,38 +301,84 @@ class SyncQuota {
         rate == QuotaRate.held ||
         bytes <= 0 ||
         bytes > 1024 * _mib ||
-        !_hash.hasMatch(peer) ||
+        peer.length != 64 ||
         (column >= 2) != (rate == QuotaRate.file)) {
       return null;
     }
     final stamp = now.millisecondsSinceEpoch;
     if (stamp < 0) return null;
     final day = stamp ~/ Duration.millisecondsPerDay;
-    if (day > _day) {
-      _rows.clear();
-      _total.fillRange(0, 4, 0);
-      _day = day;
-      _changed();
-    }
-    // A correction back across midnight cannot refill a day already used.
-    final previous = _rows[peer];
-    if (previous == null && _rows.length >= 32) return null;
-    final cells = previous ?? List.generate(4, (_) => _Cell(0));
-    final cell = cells[column];
-    final answer = (_native ?? _compat)(
+    final old = _rows[peer];
+    // Restored and admitted rows already have validated peer keys.
+    if (old == null && !_hash.hasMatch(peer)) return null;
+    final prior = old?[column];
+    var result = _backend.admit(
       rate.index,
-      cell.spent,
-      cell.covered,
+      prior?.spent ?? 0,
+      prior?.covered ?? 0,
       _total[column],
       bytes,
+      _day,
+      day,
     );
-    if (answer == -1) return null;
-    if (answer < cell.spent + bytes ||
-        answer < cell.covered ||
+    // A grant can be partly used or exceed a newly reduced allowance.
+    // Ask the same policy about a clean flush before refusing. Spent
+    // includes pending tickets and the entire restored high-water mark.
+    // Only trim after both the byte and peer checks have succeeded.
+    var reclaim = false;
+    if (result == -1 && day <= _day && _total[column] != 0) {
+      var shared = 0;
+      for (final cells in _rows.values) {
+        shared += cells[column].spent;
+      }
+      if (shared == _total[column]) return null;
+      final spent = prior?.spent ?? 0;
+      result = _backend.admit(
+        rate.index,
+        spent,
+        spent,
+        shared,
+        bytes,
+        _day,
+        day,
+      );
+      reclaim = true;
+    }
+    if (result == -1) return null;
+    final rollover = result >= _rollover;
+    final answer = rollover ? result - _rollover : result;
+    final previous = rollover ? null : old;
+    final cells = previous ?? List.generate(4, (_) => _Cell(0));
+    final cell = cells[column];
+    if (rollover != (day > _day) ||
+        answer < cell.spent + bytes ||
+        (!reclaim && answer < cell.covered) ||
         answer > 1024 * _mib) {
       throw StateError('Invalid quota decision');
     }
-    _rows[peer] = cells;
+    // Never change a ledger on refusal, including a failed request that
+    // observed a later date just before a clock correction.
+    if (rollover) {
+      _rows.clear();
+      _total.fillRange(0, 4, 0);
+      _day = day;
+    } else if (previous == null && _rows.length >= 32) {
+      final empty = _unusedPeer();
+      if (empty == null) return null;
+      final retired = _rows.remove(empty)!;
+      for (var i = 0; i < retired.length; i++) {
+        _total[i] -= retired[i].covered;
+      }
+    }
+    if (reclaim) {
+      for (final row in _rows.values) {
+        final other = row[column];
+        // A paid prefix for this peer remains usable. Moving any of
+        // those bytes to another peer requires a new durable write.
+        _shrink(other, column, other == prior ? answer : other.spent);
+      }
+    }
+    if (previous == null) _rows[peer] = cells;
     cell.spent += bytes;
     final next = batch ? answer : max(cell.spent, cell.covered);
     if (next != cell.covered) {
@@ -264,7 +391,7 @@ class SyncQuota {
 
   // Older libraries have no scalar quota entry point.
   static int _compat(int rate, int spent, int covered, int shared, int bytes) {
-    final cap = const [0, 8, 32, 256, 1024][rate] * _mib;
+    final cap = _limits[rate];
     final ceiling = cap - shared + covered;
     final need = spent + bytes;
     if (shared > cap || need > ceiling) return -1;

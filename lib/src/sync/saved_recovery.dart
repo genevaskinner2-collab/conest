@@ -1,0 +1,98 @@
+import 'dart:ffi';
+
+import '../native_library.dart';
+
+/// The vault owner verifies authentication, owner, lineage and every
+/// cumulative prefix before classifying a slot. No file data crosses FFI.
+enum SavedEvidence { missing, damaged, legacy, older, current }
+
+enum SavedRecovery { lock, absent, migrate, intact, mirrorFirst, primaryFirst }
+
+typedef _Resolve = int Function(int);
+
+abstract final class SavedReplicaPlan {
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+
+  static _Resolve? _bind() {
+    const symbol = 'conest_saved_recovery_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library.lookupFunction<Int32 Function(Uint32), _Resolve>(
+        symbol,
+        isLeaf: true,
+      );
+      if (call(0) != 1 ||
+          call(4 | 4 << 3) != 0 ||
+          call(3 | 4 << 12) != 5 ||
+          call(1 << 30) != -1) {
+        throw StateError('Saved recovery ABI mismatch');
+      }
+      return call;
+    }
+    return null;
+  }
+
+  /// Each of primary, mirror, floor contributes live / temporary / rollback
+  /// evidence, followed by the marker from the authenticated vault.
+  static SavedRecovery resolve(List<SavedEvidence> slots) {
+    if (slots.length != 10) return SavedRecovery.lock;
+    final native = _native;
+    if (native == null) return _compatible(slots);
+    var packed = 0;
+    for (var i = 9; i >= 0; i--) {
+      packed = (packed << 3) | slots[i].index;
+    }
+    final result = native(packed);
+    if (result < 0 || result >= SavedRecovery.values.length) {
+      return SavedRecovery.lock;
+    }
+    return SavedRecovery.values[result];
+  }
+
+  // Older native libraries and installations without a native image.
+  static SavedRecovery _compatible(List<SavedEvidence> slots) {
+    const absent = SavedEvidence.missing;
+    const latest = SavedEvidence.current;
+    const legacy = SavedEvidence.legacy;
+    const damaged = SavedEvidence.damaged;
+    if (slots.indexOf(legacy, 3) >= 0 || slots[9] == damaged) {
+      return SavedRecovery.lock;
+    }
+    final first = slots.indexOf(latest);
+    if (first < 0 || first >= 6) {
+      if (first >= 6 ||
+          slots.contains(damaged) ||
+          slots.contains(SavedEvidence.older)) {
+        return SavedRecovery.lock;
+      }
+      return slots.contains(legacy)
+          ? SavedRecovery.migrate
+          : SavedRecovery.absent;
+    }
+    final mirror = slots.indexOf(latest, 3);
+    if (slots.indexOf(latest, 6) < 0 && !(first < 3 && mirror >= 0)) {
+      final other = first < 3 ? 3 : 0;
+      if (slots.contains(damaged) ||
+          !slots
+              .getRange(other, other + 3)
+              .any((e) => e == SavedEvidence.older || e == legacy)) {
+        return SavedRecovery.lock;
+      }
+    }
+    for (var i = 0; i < 9; i++) {
+      if (slots[i] != (i % 3 == 0 ? latest : absent)) {
+        return slots[4] == latest || slots[5] == latest
+            ? SavedRecovery.primaryFirst
+            : SavedRecovery.mirrorFirst;
+      }
+    }
+    return SavedRecovery.intact;
+  }
+}

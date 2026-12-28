@@ -125,6 +125,38 @@ void main() {
     expect(pacer.reserve(1 << 30, null), Duration.zero);
   });
 
+  test('clock correction leaves only unpaid time and a new profile starts idle', () {
+    var now = DateTime.utc(2026, 9, 20, 15);
+    final pacer = SyncPacer(now: () => now);
+    const rate = 256 << 10;
+    expect(pacer.reserve(rate, rate), Duration.zero);
+    now = now.subtract(const Duration(hours: 8));
+    expect(pacer.reserve(rate, rate), const Duration(seconds: 1));
+    expect(pacer.reserve(100, null), Duration.zero);
+    now = now.add(const Duration(milliseconds: 1500));
+    expect(pacer.reserve(1, rate), const Duration(milliseconds: 500));
+    pacer.clear();
+    expect(pacer.reserve(1, rate), Duration.zero);
+  });
+
+  test('an overfull or invalid request cannot consume the next turn', () {
+    var now = DateTime.utc(2026);
+    final pacer = SyncPacer(
+      now: () => now,
+      maxWait: const Duration(microseconds: 1),
+    );
+    const rate = 4000000;
+    expect(pacer.reserve(1, rate), Duration.zero);
+    expect(pacer.reserve(0, rate), isNull);
+    expect(pacer.reserve(1, 0), isNull);
+    expect(pacer.reserve(-1, null), isNull);
+    expect(pacer.reserve(1, rate), const Duration(microseconds: 1));
+    now = now.subtract(const Duration(hours: 1));
+    expect(pacer.reserve(1, rate), isNull);
+    now = now.add(const Duration(microseconds: 1));
+    expect(pacer.reserve(1, rate), const Duration(microseconds: 1));
+  });
+
   test('digests agree on the same ids in any order, and differ otherwise', () {
     final a = ChatDigest.of(['m1', 'm2', 'm3']);
     expect(ChatDigest.of(['m3', 'm1', 'm2', 'm1']), a);

@@ -265,3 +265,99 @@ mod protocol_tests {
         }
     }
 }
+
+/// A link grant has account authority. Pairing decisions belong to the
+/// individual installation. Only a matching live pair can replace a chat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkAction {
+    KeepLocal,
+    Import,
+    Conflict,
+    Merge,
+    Replace,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinkContact {
+    pub granted: bool,
+    pub removed: bool,
+    pub known: bool,
+    pub protected: bool,
+    pub same_identity: bool,
+    pub replace: bool,
+}
+
+impl LinkContact {
+    pub fn resolve(self) -> LinkAction {
+        use LinkAction::*;
+        if !self.granted || self.removed || self.protected {
+            KeepLocal
+        } else if !self.known {
+            Import
+        } else if !self.same_identity {
+            Conflict
+        } else if self.replace {
+            Replace
+        } else {
+            Merge
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{LinkAction::*, LinkContact};
+
+    #[test]
+    fn replacement_never_undoes_a_device_decision() {
+        for replace in [false, true] {
+            let pair = LinkContact {
+                granted: true,
+                removed: false,
+                known: true,
+                protected: false,
+                same_identity: true,
+                replace,
+            };
+            assert_eq!(pair.resolve(), if replace { Replace } else { Merge });
+            assert_eq!(
+                LinkContact {
+                    same_identity: false,
+                    ..pair
+                }
+                .resolve(),
+                Conflict
+            );
+            for known in [true, false] {
+                let local = LinkContact { known, ..pair };
+                assert_eq!(
+                    LinkContact {
+                        removed: true,
+                        ..local
+                    }
+                    .resolve(),
+                    KeepLocal
+                );
+                assert_eq!(
+                    LinkContact {
+                        protected: true,
+                        ..local
+                    }
+                    .resolve(),
+                    KeepLocal
+                );
+                assert_eq!(
+                    LinkContact {
+                        granted: false,
+                        ..local
+                    }
+                    .resolve(),
+                    KeepLocal
+                );
+                if !known {
+                    assert_eq!(local.resolve(), Import);
+                }
+            }
+        }
+    }
+}

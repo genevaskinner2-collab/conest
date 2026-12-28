@@ -650,6 +650,14 @@ void registerMessengerControllerShard09() {
         final same = alice.contacts.single;
         final merged = phone.mergeLinkedContactsForTesting([same], [known]);
         expect(merged.first.alias, 'Bobby');
+        expect(merged.single.pairingRequestId, known.pairingRequestId);
+        for (final state in ContactPairingState.values) {
+          if (state == ContactPairingState.accepted) continue;
+          final local = known.copyWith(pairingState: state);
+          final held = phone.mergeLinkedContactsForTesting([same], [local]);
+          expect(identical(held.single, local), isTrue);
+          expect(held.single.canSendOutbound, isFalse);
+        }
         final other = same.copyWith(publicKeyBase64: 'AAAA');
         final mismatched = phone.mergeLinkedContactsForTesting(
           [other],
@@ -711,6 +719,8 @@ void registerMessengerControllerShard09() {
       );
       return (alice, bob, phone, carol);
     }
+
+    _registerLinkReplay(link, withData);
 
     testWidgets('the link dialog first shows counts, then the choices, and '
         'hands the whole choice over', (tester) async {
@@ -1056,6 +1066,8 @@ void registerMessengerControllerShard09() {
         AutoDownloadPreset.low,
       );
     });
+
+    _registerTransferIntegrity(link);
 
     test('paused link replacement retires the archived digest', () async {
       final (alice, bob, phone, _) = await withData();

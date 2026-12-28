@@ -147,13 +147,23 @@ class _SavedIndex {
     return _SavedIndex(owner, lineage, generation, checked.ids, checked.bytes);
   }
 
-  bool covers(_SavedIndex older) =>
-      owner == older.owner &&
-      lineage == older.lineage &&
-      generation >= older.generation &&
-      (generation != older.generation || marker == older.marker) &&
-      ids.length >= older.ids.length &&
-      digest(older.ids.length) == older.digest(older.ids.length);
+  bool covers(_SavedIndex older) {
+    if (identical(this, older)) return true;
+    if (owner != older.owner ||
+        lineage != older.lineage ||
+        generation < older.generation ||
+        ids.length < older.ids.length ||
+        (generation == older.generation && ids.length != older.ids.length)) {
+      return false;
+    }
+    // Both authenticated bodies are available. Compare the ordered prefix
+    // directly. Only a marker without its body needs a digest.
+    final current = ids.iterator;
+    for (final id in older.ids) {
+      if (!current.moveNext() || current.current != id) return false;
+    }
+    return true;
+  }
 
   // The original device adds an account signing key on its first upgrade.
   // Never transfer an index between two already-signed accounts.
@@ -376,19 +386,18 @@ class _SavedFiles {
   // Include a completely flushed intent even if rename never ran.
   // Never publish an older floor after a partial replacement.
   Future<(_SavedIndex?, bool)> resolve(String? marker) async {
-    final sets = <_SavedIndex>[];
-    final mirrorIntents = <_SavedIndex>[];
-    final markers = <String>[?marker];
-    var modern = 0;
-    var broken = false;
-    var pending = false;
+    final slots = List.filled(10, SavedEvidence.missing);
+    final sets = <int, _SavedIndex>{};
+    final markers = <int, String>{9: ?marker};
     _SavedIndex? legacy;
+    _SavedIndex? newest;
+    var slot = -1;
     for (final target in [primary, mirror, floor]) {
       for (final suffix in ['', '.tmp', '.replace-old']) {
+        slot++;
         final source = File('${target.path}$suffix');
         if (!await source.exists()) continue;
         final bound = target.path == floor.path;
-        if (suffix.isNotEmpty) pending = true;
         try {
           final (value, old) = await read(
             source,
@@ -397,7 +406,7 @@ class _SavedFiles {
           );
           if (bound) {
             if (value is! String) throw SavedRecoveryRequired();
-            markers.add(value);
+            markers[slot] = value;
           } else {
             final parsed = _SavedIndex.decode(owner, value, legacy: old);
             if (old) {
@@ -405,54 +414,59 @@ class _SavedFiles {
                 throw SavedRecoveryRequired();
               }
               legacy = parsed;
+              slots[slot] = SavedEvidence.legacy;
               continue;
             }
-            sets.add(parsed);
-            if (target.path == mirror.path && suffix.isNotEmpty) {
-              mirrorIntents.add(parsed);
+            sets[slot] = parsed;
+            if (newest == null || parsed.generation > newest.generation) {
+              newest = parsed;
             }
           }
-          if (suffix.isEmpty) modern++;
         } on FileSystemException {
           rethrow;
         } on SavedRecoveryRequired {
           rethrow;
         } catch (_) {
-          broken = true;
+          slots[slot] = SavedEvidence.damaged;
         }
       }
     }
-    if (sets.isEmpty) {
-      if (broken || markers.isNotEmpty) throw SavedRecoveryRequired();
-      return (legacy, legacy != null);
+    if (newest == null) {
+      if (markers.isNotEmpty) throw SavedRecoveryRequired();
+    } else {
+      if (legacy != null && !newest.ids.containsAll(legacy.ids)) {
+        throw SavedRecoveryRequired();
+      }
+      for (final entry in sets.entries) {
+        if (!newest.covers(entry.value)) throw SavedRecoveryRequired();
+        slots[entry.key] = entry.value.generation == newest.generation
+            ? SavedEvidence.current
+            : SavedEvidence.older;
+      }
+      for (final entry in markers.entries) {
+        newest.requireMarker(entry.value);
+        slots[entry.key] = entry.value == newest.marker
+            ? SavedEvidence.current
+            : SavedEvidence.older;
+      }
     }
-    final newest = sets.reduce((a, b) => a.generation > b.generation ? a : b);
-    _primaryFirst = mirrorIntents.contains(newest);
-    if (!sets.every(newest.covers) ||
-        (legacy != null && !newest.ids.containsAll(legacy.ids))) {
-      throw SavedRecoveryRequired();
+    final plan = SavedReplicaPlan.resolve(slots);
+    _primaryFirst = plan == SavedRecovery.primaryFirst;
+    switch (plan) {
+      case SavedRecovery.lock:
+        throw SavedRecoveryRequired();
+      case SavedRecovery.absent:
+        if (newest != null || legacy != null) throw SavedRecoveryRequired();
+        return (null, false);
+      case SavedRecovery.migrate:
+        if (newest != null || legacy == null) throw SavedRecoveryRequired();
+        return (legacy, true);
+      case SavedRecovery.intact:
+      case SavedRecovery.primaryFirst:
+      case SavedRecovery.mirrorFirst:
+        if (newest == null) throw SavedRecoveryRequired();
+        return (newest, plan != SavedRecovery.intact);
     }
-    for (final expected in markers) {
-      newest.requireMarker(expected);
-    }
-    // With only one intact replica, require an independent matching floor.
-    // Two matching authenticated replicas can repair a missing floor.
-    final exact = markers.contains(newest.marker);
-    final copies = sets.where((v) => v.marker == newest.marker).length;
-    if (!exact &&
-        copies < 2 &&
-        (broken || (sets.length == 1 && legacy == null))) {
-      throw SavedRecoveryRequired();
-    }
-    return (
-      newest,
-      broken ||
-          pending ||
-          modern != 3 ||
-          !exact ||
-          sets.any((v) => v.generation != newest.generation) ||
-          markers.skip(marker == null ? 0 : 1).any((m) => m != newest.marker),
-    );
   }
 
   Future<void> put(File target, List<int> sealed) async {

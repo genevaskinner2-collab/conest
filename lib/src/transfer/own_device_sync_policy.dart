@@ -277,23 +277,49 @@ class OwnDeviceSyncPolicy {
       (!now.metered || onMains);
 }
 
-/// Paces sending to a rate: how long to wait before [bytes] more may go.
+/// Spaces history pages across all sibling devices. Elapsed time drains
+/// the queue independently of the UTC clock used for daily quotas.
 class SyncPacer {
-  SyncPacer({this.now = DateTime.now});
+  SyncPacer({
+    DateTime Function()? now,
+    this.maxWait = const Duration(minutes: 3),
+  }) : _read = now == null ? _monotonic() : (() => now().microsecondsSinceEpoch);
 
-  final DateTime Function() now;
-  DateTime? _freeAt;
+  static int Function() _monotonic() {
+    final clock = Stopwatch()..start();
+    return () => clock.elapsedMicroseconds;
+  }
 
-  /// Reserves [bytes] at [bytesPerSecond] (null: no cap) and returns the
-  /// wait before sending them.
-  Duration reserve(int bytes, int? bytesPerSecond) {
-    if (bytesPerSecond == null || bytesPerSecond <= 0) return Duration.zero;
-    final t = now();
-    final start = _freeAt != null && _freeAt!.isAfter(t) ? _freeAt! : t;
-    _freeAt = start.add(
-      Duration(microseconds: (bytes * 1e6 / bytesPerSecond).round()),
+  final Duration maxWait;
+  final int Function() _read;
+  int? _last;
+  int _remaining = 0;
+
+  void clear() {
+    _last = null;
+    _remaining = 0;
+  }
+
+  /// Refusals leave prior reservations intact. When a supplied clock
+  /// moves backwards, keep only the work outstanding at the last reading.
+  Duration? reserve(int bytes, int? bytesPerSecond) {
+    if (bytes <= 0) return null;
+    if (bytesPerSecond == null) return Duration.zero;
+    final now = _read();
+    final last = _last;
+    final elapsed = last == null || now < last ? 0 : now - last;
+    final busy = elapsed < 0 || elapsed >= _remaining ? 0 : _remaining - elapsed;
+    final next = SyncPolicyCore.pacedMicros(
+      busy,
+      bytes,
+      bytesPerSecond,
+      maxWait.inMicroseconds,
     );
-    return start.difference(t);
+    // Rebase even a refusal so a full queue can drain after a backstep.
+    _last = now;
+    _remaining = next ?? busy;
+    if (next == null) return null;
+    return Duration(microseconds: busy);
   }
 }
 

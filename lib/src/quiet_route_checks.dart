@@ -94,3 +94,56 @@ final class QuietRouteChecks {
     _checkedAt.clear();
   }
 }
+
+/// A network change supersedes queued contact work. Old requests keep their
+/// slots until they unwind, so repeated interface events cannot multiply the
+/// number of live sends. No timer or future is allocated per waiting peer.
+final class RouteRefresh<T> {
+  Object? _owner;
+  void Function()? _resume;
+  int _busy = 0;
+
+  void cancel() {
+    _owner = null;
+    _resume = null;
+  }
+
+  void replace(
+    Iterable<T> contacts, {
+    required int parallelism,
+    required bool Function() allowed,
+    required Future<void> Function(T peer, bool Function() current) check,
+  }) {
+    cancel();
+    if (parallelism <= 0 || !allowed()) return;
+    final limit = parallelism.clamp(1, 8);
+    final owner = _owner = Object();
+    final pending = contacts.iterator;
+    bool current() => identical(owner, _owner) && allowed();
+
+    Future<void> run(T peer) async {
+      try {
+        await Future<void>.sync(() => check(peer, current));
+      } finally {
+        _busy--;
+        _resume?.call();
+      }
+    }
+
+    void fill() {
+      while (_busy < limit && current()) {
+        if (!pending.moveNext()) {
+          // The last requests still need a valid handoff check.
+          _resume = null;
+          return;
+        }
+        _busy++;
+        unawaited(run(pending.current));
+      }
+      if (identical(owner, _owner) && !allowed()) cancel();
+    }
+
+    _resume = fill;
+    fill();
+  }
+}

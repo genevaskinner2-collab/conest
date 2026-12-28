@@ -178,6 +178,7 @@ import 'tor_carrier.dart';
 import 'transport.dart';
 import 'transfer/attachment_checkpoints.dart';
 import 'transfer/block_sources.dart';
+import 'transfer/cache_inventory.dart';
 import 'transfer/file_providers/email_cleanup.dart';
 import 'transfer/file_providers/email_object_io.dart'
     show AccountSmtp, MailSubmission, ObjectImap;
@@ -918,7 +919,10 @@ class MessengerController extends ChangeNotifier {
     }
     final wasActive = conestActive;
     _snapshot = _snapshot.copyWith(appMode: mode);
-    if (wasActive != conestActive) _listenerIntent = Object();
+    if (wasActive != conestActive) {
+      _listenerIntent = Object();
+      _retireLanRefresh();
+    }
     if (!conestActive) {
       _retireRetainedProviders();
       _automaticChatmail = null;
@@ -1195,7 +1199,7 @@ class MessengerController extends ChangeNotifier {
   Timer Function(Duration, void Function())? ownServeTimerForTesting;
   @visibleForTesting
   Future<void> Function(String, int)? ownBlockWrittenForTesting;
-  final Map<String, ({Timer timer, String deviceId})> _ownServeTimers = {};
+  final Map<String, ({Timer timer, _OwnServeTurn turn})> _ownServeTimers = {};
   final Set<String> _servingAttachmentBlocks = <String>{};
   // A reissued lease can return while its previous write is still being
   // rejected. Only concurrent deliveries for the same turn are duplicates.
@@ -1342,6 +1346,7 @@ class MessengerController extends ChangeNotifier {
   void _invalidateProfileScope() {
     _retireRetainedProviders();
     _quietChecks.reset();
+    _retireLanRefresh();
     if (_contactApprovalOwner == null) {
       _stopLongPoll();
       _relayFetchedAt.clear();
@@ -5785,6 +5790,8 @@ class MessengerController extends ChangeNotifier {
     final freshHistory = identity == null;
     _retireLink();
     final approvalGeneration = _contactApprovalGeneration = Object();
+    bool current() => !_disposed &&
+        identical(approvalGeneration, _contactApprovalGeneration);
     _contactApprovalOwner = null;
     _invalidateProfileScope();
     _pausedSavedIntents = null;
@@ -5798,7 +5805,7 @@ class MessengerController extends ChangeNotifier {
     var initialized = false;
     try {
       final restored = await _vaultStore.load();
-      if (_disposed || !identical(approvalGeneration, _contactApprovalGeneration)) return;
+      if (!current()) return;
       _digestCache = null;
       final prior = identity;
       final next = restored.identity;
@@ -5823,7 +5830,7 @@ class MessengerController extends ChangeNotifier {
           : _closingProfileRegistry;
       if (carriers != null || registry != null) {
         await Future.wait<void>([?carriers, ?registry]);
-        if (_disposed || !identical(approvalGeneration, _contactApprovalGeneration)) {
+        if (!current()) {
           return;
         }
       }
@@ -5834,14 +5841,17 @@ class MessengerController extends ChangeNotifier {
       _networkHistory = NetworkHistory.fromJson(_snapshot.networkHistory);
       _loadReportedLinks();
       await _openErrorHistory();
+      if (!current()) return;
       _clampFutureReadMarks();
       // Devices linked before own-device records existed get them now, at
       // their signed dates: that list came only from this device or its
       // link.
       _reconcileOwnDevices(vouchAll: true);
       await _rebuildDeviceListViews();
+      if (!current()) return;
       _rearmOwnerWriters();
       await _openRatchetSessions();
+      if (!current()) return;
       _createMatrixTransport();
       unawaited(_restoreMatrixClient());
       _startXmppChats();
@@ -5856,9 +5866,13 @@ class MessengerController extends ChangeNotifier {
       } catch (_) {
         // No data folder to clean (tests without a platform): nothing to do.
       }
+      if (!current()) return;
       await _recoverScheduledMessageTransitions();
+      if (!current()) return;
       await _retireBundledRelayRoutes();
+      if (!current()) return;
       final transportIdentityMigrated = await _ensureTransportIdentity();
+      if (!current()) return;
       final protocolQueueMigrated = _markLegacyQueuedControlsIncompatible();
       final storedIdentity = _snapshot.identity;
       final backgroundRuntimeUnavailable =
@@ -5903,6 +5917,7 @@ class MessengerController extends ChangeNotifier {
       } else if (protocolQueueMigrated || transportIdentityMigrated) {
         await _saveSnapshotSilently(notify: false);
       }
+      if (!current()) return;
       _rebuildSeenEnvelopeIdSet();
       _pruneRemovalTombstones();
       unawaited(_advertiseCapabilitiesIfChanged());
@@ -5910,6 +5925,7 @@ class MessengerController extends ChangeNotifier {
       if (normalized) {
         await _saveSnapshotSilently(notify: false);
       }
+      if (!current()) return;
       // nightly.9 scrubber: users who ran nightly.8 had attachment_progress
       // and attachment_pause_control envelopes leak into chat history as
       // JSON-shaped text bodies (the outer gate at L5614 was missing those
@@ -5924,9 +5940,13 @@ class MessengerController extends ChangeNotifier {
             ? 'Attachment crypto: compatible Dart fallback'
             : 'Attachment crypto: native Rust XChaCha/SHA acceleration',
       );
-      await _discardInterruptedDebugFileTests();
-      await _restoreTransferSessionsAndCleanAttachments();
+      if (!current()) return;
+      await _discardInterruptedDebugFileTests(current);
+      if (!current()) return;
+      await _restoreTransferSessionsAndCleanAttachments(current);
+      if (!current()) return;
       await _ingestSignedDefaultRelaysIfNeeded();
+      if (!current()) return;
       if (_snapshot.identity != null && conestActive) {
         if (deferNetwork) {
           unawaited(_startAfterUnlock(approvalGeneration));
@@ -11231,6 +11251,7 @@ class MessengerController extends ChangeNotifier {
     Directory root,
     Directory cacheDir,
     Iterable<String> Function() referencedCacheKeys,
+    bool Function() current,
   ) async {
     final legacyProvider = _legacyAttachmentRootProvider;
     if (legacyProvider == null) return;
@@ -11238,17 +11259,33 @@ class MessengerController extends ChangeNotifier {
       final legacy = await legacyProvider();
       if (p.equals(p.normalize(legacy.path), p.normalize(root.path))) return;
       final legacyCache = Directory(p.join(legacy.path, 'cache'));
-      if (!await legacyCache.exists()) return;
+      if (!await legacyCache.exists() || !current()) return;
       var copied = 0;
       for (final key in referencedCacheKeys()) {
+        if (!current()) return;
         final target = File(p.join(cacheDir.path, key));
         if (await target.exists()) continue;
         final source = File(p.join(legacyCache.path, key));
-        if (!await source.exists()) continue;
-        final temporary = File('${target.path}.tmp');
-        await source.copy(temporary.path);
-        await temporary.rename(target.path);
-        copied++;
+        if (!await source.exists() || !current()) continue;
+        final temporary = File(p.join(cacheDir.path, '${_randomId('copy')}.tmp'));
+        var installed = false;
+        try {
+          await source.copy(temporary.path);
+          if (!current()) return;
+          if (await target.exists()) continue;
+          if (!current()) return;
+          await temporary.rename(target.path);
+          installed = true;
+          copied++;
+        } finally {
+          if (!installed) {
+            try {
+              await temporary.delete();
+            } on FileSystemException {
+              // An overlapping sweep may already have removed this staging file.
+            }
+          }
+        }
       }
       if (copied > 0) {
         appendDebugLog(
@@ -11261,8 +11298,11 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  Future<void> _restoreTransferSessionsAndCleanAttachments() async {
+  Future<void> _restoreTransferSessionsAndCleanAttachments(
+    bool Function() current,
+  ) async {
     final root = await _attachmentRoot();
+    if (!current()) return;
     final cacheDir = Directory(p.join(root.path, 'cache'));
     final spoolDir = Directory(p.join(root.path, 'spool'));
     final scheduledDir = Directory(p.join(root.path, 'scheduled'));
@@ -11273,6 +11313,7 @@ class MessengerController extends ChangeNotifier {
       scheduledDir.create(recursive: true),
       partialDir.create(recursive: true),
     ]);
+    if (!current()) return;
 
     // Attachment v2 is a deliberate hard cut-over. Completed history and
     // cache files remain readable, but a v1 partial cannot be made safe under
@@ -11304,10 +11345,11 @@ class MessengerController extends ChangeNotifier {
           if (isContainedPath(root.path, ownedPath)) {
             try {
               final file = File(ownedPath);
-              if (await file.exists()) await file.delete();
+              if (await file.exists() && current()) await file.delete();
             } catch (_) {}
           }
         }
+        if (!current()) return;
         appendDebugLog(
           'Canceled legacy attachment ${session.id} during protocol-v2 migration; resend required.',
         );
@@ -11319,6 +11361,7 @@ class MessengerController extends ChangeNotifier {
             .toList(growable: false),
       );
       await _saveSnapshotSilently(notify: false);
+      if (!current()) return;
     }
 
     // Both the pre-v2 id-based name and the v2 content-addressed name are
@@ -11330,17 +11373,17 @@ class MessengerController extends ChangeNotifier {
       () => attachmentStorageKey('sha256:$hash'),
     );
 
-    Map<String, Set<String>> indexCache() {
-      final keys = <String, Set<String>>{};
-      void include(ChatMessage message) {
-        final file = message.attachment;
-        if (file == null) return;
-        keys.putIfAbsent(attachmentStorageKey(file.id), () => <String>{})
-            .add(file.id);
+    Map<String, Map<String, int>> indexCache() {
+      final keys = <String, Map<String, int>>{};
+      void add(AttachmentDescriptor file) {
+        (keys[attachmentStorageKey(file.id)] ??= {})[file.id] = file.sizeBytes;
         if (file.fileHashBase64.isNotEmpty) {
-          keys.putIfAbsent(cacheName(file.fileHashBase64), () => <String>{})
-              .add(file.id);
+          (keys[cacheName(file.fileHashBase64)] ??= {})[file.id] = file.sizeBytes;
         }
+      }
+
+      void include(ChatMessage message) {
+        if (message.attachment case final file?) add(file);
       }
 
       for (final conversation in _snapshot.conversations) {
@@ -11348,12 +11391,13 @@ class MessengerController extends ChangeNotifier {
       }
       // The chats a device gave up when it joined an account stay readable.
       _archivedMessages.forEach(include);
-      _addDeltaCacheKeys(keys);
+      _deltaAttachments.forEach(add);
       return keys;
     }
 
     // Empty caches need neither filename hashing nor a history-wide index.
     late final cacheAttachmentIds = indexCache();
+    final verifiedSizes = <String, int>{};
     final referencedInternalPaths = <String>{
       for (final session in _snapshot.transferSessions)
         if (session.relativePath.isNotEmpty)
@@ -11367,15 +11411,46 @@ class MessengerController extends ChangeNotifier {
     };
 
     await _copyFromLegacyAttachmentRoot(
-      root, cacheDir, () => cacheAttachmentIds.keys,
+      root, cacheDir, () => cacheAttachmentIds.keys, current,
     );
+    if (!current()) return;
     // File times are the real clock's, whatever this controller is told.
     final graceStart = DateTime.now().subtract(_unreferencedAttachmentGrace);
     Future<void> cleanDirectory(
       Directory directory, {
       required bool cache,
     }) async {
+      // A shared cache name proves neither completion nor the length
+      // expected by each referencing message. Stat once per stored file.
+      final pending = <Future<void>>[];
+      final keys = <(String, int)>[];
+      final ids = <String>[];
+      Future<void> checkBatch() async {
+        final valid = await CacheInventory.check(directory.path, keys);
+        if (!current()) return;
+        for (var i = 0; i < valid.length; i++) {
+          if (valid[i] == 1) {
+            _locallyAvailableAttachments.add(ids[i]);
+            verifiedSizes[keys[i].$1] = keys[i].$2;
+          }
+        }
+        keys.clear();
+        ids.clear();
+      }
+
+      Future<void> check(File file, Map<String, int> references) async {
+        final info = await file.stat();
+        if (!current() || info.type != FileSystemEntityType.file) return;
+        for (final entry in references.entries) {
+          if (info.size == entry.value) {
+            _locallyAvailableAttachments.add(entry.key);
+            verifiedSizes[p.basename(file.path)] = info.size;
+          }
+        }
+      }
+
       await for (final entity in directory.list(followLinks: false)) {
+        if (!current()) return;
         if (entity is! File) continue;
         final normalized = p.normalize(entity.path);
         final basename = p.basename(entity.path);
@@ -11391,28 +11466,46 @@ class MessengerController extends ChangeNotifier {
                 .lastModified()
                 .then((at) => at.isAfter(graceStart))
                 .catchError((Object _) => false);
+        if (!current()) return;
         if (recent) continue;
         if (!keep || basename.endsWith('.tmp')) {
           try {
             await entity.delete();
           } catch (_) {}
+        } else if (cache && CacheInventory.isNative) {
+          for (final entry in cacheAttachmentIds[basename]!.entries) {
+            keys.add((basename, entry.value));
+            ids.add(entry.key);
+            if (keys.length == CacheInventory.limit) {
+              await checkBatch();
+              if (!current()) return;
+            }
+          }
         } else if (cache) {
-          final attachmentIds = cacheAttachmentIds[basename];
-          if (attachmentIds != null) {
-            _locallyAvailableAttachments.addAll(attachmentIds);
+          pending.add(check(entity, cacheAttachmentIds[basename]!));
+          if (pending.length == 8) {
+            await Future.wait(pending);
+            pending.clear();
           }
         }
       }
+      if (pending.isNotEmpty) await Future.wait(pending);
+      if (keys.isNotEmpty && current()) await checkBatch();
     }
 
     await cleanDirectory(cacheDir, cache: true);
+    if (!current()) return;
     await cleanDirectory(spoolDir, cache: false);
+    if (!current()) return;
     await cleanDirectory(scheduledDir, cache: false);
+    if (!current()) return;
     await cleanDirectory(partialDir, cache: false);
+    if (!current()) return;
     // Pre-hardening caches stored attacker-controlled ids directly under the
     // root. They are never trusted as paths after v2; remove regular files
     // left there while preserving the managed subdirectories above.
     await for (final entity in root.list(followLinks: false)) {
+      if (!current()) return;
       if (entity is File) {
         try {
           await entity.delete();
@@ -11423,6 +11516,7 @@ class MessengerController extends ChangeNotifier {
     final retainedSessions = <TransferSession>[];
     var restoredSessionsChanged = false;
     for (final session in _snapshot.transferSessions) {
+      if (!current()) return;
       if (session.state == TransferState.canceled) {
         retainedSessions.add(session);
         continue;
@@ -11460,14 +11554,12 @@ class MessengerController extends ChangeNotifier {
             : p.join(root.path, session.relativePath);
         var promoted = false;
         if (sourcePath == null || !await File(sourcePath).exists()) {
+          if (!current()) return;
           sourcePath = null;
           if (session.sourceKind == TransferSourceKind.privateSpool &&
               _locallyAvailableAttachments.remove(session.id)) {
-            final owner = _contactApprovalGeneration;
             sourcePath = await _verifiedPromotedSpool(root, session, contact);
-            if (_disposed || !identical(owner, _contactApprovalGeneration)) {
-              return;
-            }
+            if (!current()) return;
             promoted = sourcePath != null;
           }
         }
@@ -11488,6 +11580,7 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         final stat = await File(sourcePath).stat();
+        if (!current()) return;
         if (stat.size != session.attachment.sizeBytes ||
             (session.sourceKind == TransferSourceKind.originalPath &&
                 session.sourceModifiedAt != null &&
@@ -11559,9 +11652,10 @@ class MessengerController extends ChangeNotifier {
                 '${p.normalize(partialDir.path)}${p.separator}';
             if (normalizedPartial.startsWith(normalizedPartialRoot)) {
               try {
-                if (await partial.exists()) await partial.delete();
+                if (await partial.exists() && current()) await partial.delete();
               } catch (_) {}
             }
+            if (!current()) return;
             partialPath = null;
             restoredSession = session.copyWith(
               state: TransferState.pending,
@@ -11578,6 +11672,7 @@ class MessengerController extends ChangeNotifier {
             );
           }
         }
+        if (!current()) return;
         final restoredAwaitingAcceptance = partialPath == null;
         final inboundState = _InboundAttachmentState(
           messageId: session.messageId,
@@ -11614,16 +11709,18 @@ class MessengerController extends ChangeNotifier {
         }
       }
     }
+    if (!current()) return;
     if (restoredSessionsChanged ||
         retainedSessions.length != _snapshot.transferSessions.length) {
       _snapshot = _snapshot.copyWith(transferSessions: retainedSessions);
       await _saveSnapshotSilently(notify: false);
+      if (!current()) return;
     }
     // One history walk supplies both the retained IDs and the hashes for
     // missing records. The first live message takes precedence over archives.
     if (_snapshot.attachmentCacheReferences.isEmpty &&
         _locallyAvailableAttachments.isEmpty) {
-      await _evictManagedCacheIfNeeded(root, cacheName);
+      await _evictManagedCacheIfNeeded(root, cacheName, current, verifiedSizes);
       return;
     }
     final hashes = <String, String>{};
@@ -11656,8 +11753,8 @@ class MessengerController extends ChangeNotifier {
     if (cacheReferencesChanged) {
       _snapshot = _snapshot.copyWith(attachmentCacheReferences: retained);
     }
-    await _evictManagedCacheIfNeeded(root, cacheName);
-    if (cacheReferencesChanged) {
+    await _evictManagedCacheIfNeeded(root, cacheName, current, verifiedSizes);
+    if (cacheReferencesChanged && current()) {
       await _saveSnapshotSilently(notify: false);
     }
   }
@@ -11667,7 +11764,7 @@ class MessengerController extends ChangeNotifier {
   /// the generated payload as an ordinary user attachment would leave a
   /// permanent bubble with no runner waiting for its result. Remove only the
   /// diagnostic MIME type and its app-owned files before normal restoration.
-  Future<void> _discardInterruptedDebugFileTests() async {
+  Future<void> _discardInterruptedDebugFileTests(bool Function() current) async {
     if (_debugBuildId == null) return;
     const diagnosticMime = 'application/x-conest-transfer-test';
     final diagnosticIds = <String>{
@@ -11681,6 +11778,7 @@ class MessengerController extends ChangeNotifier {
     if (diagnosticIds.isEmpty) return;
     for (final attachmentId in diagnosticIds) {
       await _deleteAttachmentArtifacts(attachmentId);
+      if (!current()) return;
     }
     final conversations = _snapshot.conversations
         .map(
@@ -12127,15 +12225,21 @@ class MessengerController extends ChangeNotifier {
     if (!hasIdentity) {
       return;
     }
+    final check = _pairingGuard();
     activatePairingSession();
     await _refreshLanAddresses(persist: false);
+    check();
     await _ensureLocalRelayRunning();
+    check();
     await _ensurePairingBeaconRunning();
+    check();
     await _sendPairingRouteBeacon();
+    check();
     await _announcePairingAvailabilityIfNeeded();
   }
 
   Future<ContactInvite> rotatePairingCodeNow() async {
+    final check = _pairingGuard();
     final me = _requireIdentity();
     activatePairingSession();
     _snapshot = _snapshot.copyWith(
@@ -12147,12 +12251,20 @@ class MessengerController extends ChangeNotifier {
     _lastPairingAnnouncementMailboxId = null;
     _lastPairingAnnouncementAt = null;
     await _refreshLanAddresses(persist: false);
+    check();
     await _ensureLocalRelayRunning();
+    check();
     await _ensurePairingBeaconRunning();
+    check();
     await _sendPairingRouteBeacon();
+    check();
     await _announcePairingAvailabilityIfNeeded(force: true);
+    check();
     await _persist('Pairing code rotated and advertised.');
-    return _sharedInvite(_requireIdentity());
+    check();
+    final invite = await _sharedInvite(_requireIdentity());
+    check();
+    return invite;
   }
 
   String buildDebugSnapshotText({DebugRunReport? report}) {
@@ -14331,6 +14443,7 @@ class MessengerController extends ChangeNotifier {
     _reachability.remove(deviceId);
     _cable?.forgetDevice(deviceId);
     _quietChecks.forget(deviceId);
+    _lanProbedAt.remove(deviceId);
     if (_reportedLinks.forget(deviceId)) _networkHistoryChanged = true;
     for (final attachmentId in attachmentIds) {
       _outboundRetryTimers.remove(attachmentId)?.cancel();
@@ -14759,13 +14872,35 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
+  void Function() _pairingGuard() {
+    final owner = _contactApprovalGeneration;
+    final start = _requireIdentity();
+    return () {
+      final live = identity;
+      if (_disposed || !identical(owner, _contactApprovalGeneration) ||
+          live == null || live.accountId != start.accountId ||
+          live.deviceId != start.deviceId ||
+          live.publicKeyBase64 != start.publicKeyBase64 ||
+          live.signingPublicKeyBase64 != start.signingPublicKeyBase64) {
+        throw StateError('Pairing profile changed.');
+      }
+    };
+  }
+
   Future<ContactInvite> buildInvite() async {
+    final check = _pairingGuard();
     activatePairingSession();
     await _refreshLanAddresses();
+    check();
     await _ensurePairingBeaconRunning();
+    check();
     await _sendPairingRouteBeacon();
+    check();
     await _announcePairingAvailabilityIfNeeded(force: true);
-    return _sharedInvite(_requireIdentity());
+    check();
+    final invite = await _sharedInvite(_requireIdentity());
+    check();
+    return invite;
   }
 
   /// Prepares an explicitly untrusted public optical transfer. It is signed
@@ -18305,27 +18440,51 @@ class MessengerController extends ChangeNotifier {
   /// Copy-path UI affordance can hand it off to the OS clipboard.
   /// Returns null if the bytes haven't been persisted yet (transfer
   /// still in flight or the disk write failed).
-  Future<String?> attachmentCachePathFor(String attachmentId) async {
+  Future<String?> attachmentCachePathFor(String attachmentId) =>
+      _availableAttachmentPath(attachmentId, recordAccess: true);
+
+  Future<String?> _availableAttachmentPath(
+    String attachmentId, {
+    required bool recordAccess,
+  }) async {
     if (_inboundAttachments.containsKey(attachmentId)) return null;
     try {
+      final owner = _contactApprovalGeneration;
       final file = await _attachmentCacheFile(attachmentId);
-      if (!await file.exists()) {
+      final expected = attachmentDescriptorFor(attachmentId)?.sizeBytes;
+      Future<bool> matches(File candidate) async {
+        final info = await candidate.stat();
+        return info.type == FileSystemEntityType.file &&
+            (expected == null || info.size == expected);
+      }
+
+      bool current() => !_disposed &&
+          identical(owner, _contactApprovalGeneration) &&
+          !_inboundAttachments.containsKey(attachmentId);
+      if (!await matches(file)) {
+        if (!current()) return null;
         final outbound = _outboundAttachments[attachmentId];
-        if (outbound != null && await File(outbound.sourcePath).exists()) {
-          return outbound.sourcePath;
+        if (outbound != null && await matches(File(outbound.sourcePath))) {
+          return current() && identical(_outboundAttachments[attachmentId], outbound)
+              ? outbound.sourcePath : null;
         }
         final session = _transferSessionById(attachmentId);
         final originalPath =
             session?.sourceKind == TransferSourceKind.originalPath
             ? session?.sourcePath
             : null;
-        if (originalPath != null && await File(originalPath).exists()) {
-          return originalPath;
+        if (originalPath != null && await matches(File(originalPath))) {
+          return current() && identical(_transferSessionById(attachmentId), session)
+              ? originalPath : null;
         }
+        if (current()) _locallyAvailableAttachments.remove(attachmentId);
         return null;
       }
-      _recordAttachmentCacheReference(attachmentId);
-      unawaited(_saveSnapshotSilently(notify: false, debounce: true));
+      if (!current()) return null;
+      if (recordAccess) {
+        _recordAttachmentCacheReference(attachmentId);
+        unawaited(_saveSnapshotSilently(notify: false, debounce: true));
+      }
       return file.path;
     } catch (_) {
       return null;
@@ -18494,6 +18653,8 @@ class MessengerController extends ChangeNotifier {
   Future<void> _evictManagedCacheIfNeeded(
     Directory root,
     String Function(String hash) cacheName,
+    bool Function() current,
+    Map<String, int> verifiedSizes,
   ) async {
     final cache = Directory(p.join(root.path, 'cache'));
     final groupsCache = Directory(p.join(root.path, 'groups'));
@@ -18535,11 +18696,17 @@ class MessengerController extends ChangeNotifier {
     if (await cache.exists()) {
       await for (final entity in cache.list(followLinks: false)) {
         if (entity is! File) continue;
-        final stat = await entity.stat();
-        total += stat.size;
-        if (archivedKeys.contains(p.basename(entity.path))) continue;
-        final matching = references[p.basename(entity.path)] ??
-            const <AttachmentCacheReference>[];
+        if (!current()) return;
+        final name = p.basename(entity.path);
+        final known = verifiedSizes[name];
+        final matching = references[name] ?? const <AttachmentCacheReference>[];
+        // Reuse a length observed by this sweep only. Entries without an
+        // access record still need their file time for the age policy.
+        final stat = known == null || matching.isEmpty ? await entity.stat() : null;
+        if (!current()) return;
+        final size = stat?.size ?? known!;
+        total += size;
+        if (archivedKeys.contains(name)) continue;
         final ids = matching.map((entry) => entry.attachmentId).toSet();
         final protected = matching.any(
           (entry) => entry.keepOffline || entry.explicitlySaved,
@@ -18553,7 +18720,7 @@ class MessengerController extends ChangeNotifier {
         );
         if (protected || active) continue;
         final lastAccess = matching.isEmpty
-            ? stat.modified.toUtc()
+            ? stat!.modified.toUtc()
             : matching
                   .map((entry) => entry.lastAccessedAt)
                   .reduce((left, right) => left.isAfter(right) ? left : right);
@@ -18561,7 +18728,7 @@ class MessengerController extends ChangeNotifier {
           file: entity,
           groupDirectory: null,
           groupEventId: null,
-          size: stat.size,
+          size: size,
           lastAccess: lastAccess,
           ids: ids,
         ));
@@ -18573,11 +18740,13 @@ class MessengerController extends ChangeNotifier {
     // provider cache advertising stale pieces.
     if (await groupsCache.exists()) {
       await for (final eventEntity in groupsCache.list(followLinks: false)) {
+        if (!current()) return;
         if (eventEntity is! Directory) continue;
         final eventId = p.basename(eventEntity.path);
         await for (final manifestEntity in eventEntity.list(
           followLinks: false,
         )) {
+          if (!current()) return;
           if (manifestEntity is! Directory) continue;
           var size = 0;
           var hasCompleteFile = false;
@@ -18585,6 +18754,7 @@ class MessengerController extends ChangeNotifier {
             recursive: true,
             followLinks: false,
           )) {
+            if (!current()) return;
             if (child is! File) continue;
             size += (await child.stat()).size;
             if (p.basename(child.path) == 'complete') {
@@ -18622,12 +18792,14 @@ class MessengerController extends ChangeNotifier {
     candidates.sort(
       (left, right) => left.lastAccess.compareTo(right.lastAccess),
     );
+    if (!current()) return;
     final capacity = await _storageCapacityProvider(root.path);
     final reserve = capacity == null
         ? 0
         : (capacity.totalBytes * _storageReserveFraction).ceil();
     var projectedFree = capacity?.freeBytes ?? (1 << 62);
     for (final candidate in candidates) {
+      if (!current()) return;
       final expired =
           now.difference(candidate.lastAccess) > _managedCacheMaximumAge;
       final overLimit = total > _managedCacheLimitBytes;
@@ -18639,13 +18811,15 @@ class MessengerController extends ChangeNotifier {
           final session = eventId == null ? null : _groupFileSessions[eventId];
           if (session != null) {
             await session.evict();
+            if (!current()) return;
             if (eventId != null) _groupFileReservations.remove(eventId);
-          } else if (await groupDirectory.exists()) {
+          } else if (await groupDirectory.exists() && current()) {
             await groupDirectory.delete(recursive: true);
           }
         } else if (candidate.file case final file?) {
-          if (await file.exists()) await file.delete();
+          if (await file.exists() && current()) await file.delete();
         }
+        if (!current()) return;
         total -= candidate.size;
         projectedFree += candidate.size;
         for (final id in candidate.ids) {
@@ -18676,12 +18850,12 @@ class MessengerController extends ChangeNotifier {
     _locallyAvailableAttachments.remove(attachmentId);
     final owner = _contactApprovalGeneration;
     try {
-      if (inbound != null || outbound != null) {
-        await Future.wait([
-          if (inbound != null) inbound.closeFile(),
-          if (outbound != null) outbound.closeFile(),
-        ]);
-      }
+      final retiring = [
+        if (inbound != null) inbound.closeFile(),
+        if (outbound != null) outbound.closeFile(),
+      ];
+      _clearOwnServing(attachmentId: attachmentId, retiring: retiring);
+      if (retiring.isNotEmpty) await Future.wait(retiring);
       if (!identical(owner, _contactApprovalGeneration)) return;
       final root = await _attachmentRoot();
       if (!identical(owner, _contactApprovalGeneration)) return;
@@ -20389,6 +20563,7 @@ class MessengerController extends ChangeNotifier {
     // stale "available" sends the first messages to dead addresses, and a
     // stale failure keeps a working LAN untried while Iroh works.
     _routeHealthTracker.forgetLanRoutes();
+    _retireLanRefresh();
     _resetBlockRoutes();
     if (_networkCostClass != NetworkCostClass.offline) {
       _requestVisibleGroupCatchUp();
@@ -20427,24 +20602,26 @@ class MessengerController extends ChangeNotifier {
         );
       }
     }
-    unawaited(_refreshAndAdvertiseLanDirectRoutes());
-    // Addresses often arrive after the change event (DHCP on Android):
-    // look again shortly; a change found then is advertised too.
-    for (final timer in _lanRecheckTimers) {
-      timer.cancel();
+    if (_networkCostClass != NetworkCostClass.offline) {
+      unawaited(_refreshAndAdvertiseLanDirectRoutes());
+      // Android can report Wi-Fi before DHCP supplies its address.
+      final current = _lanLifetime();
+      for (final delay in const [Duration(seconds: 3), Duration(seconds: 10)]) {
+        _lanRecheckTimers.add(Timer(delay, () {
+          if (!current() || !conestActive) return;
+          unawaited(_refreshLanAddresses(persist: false));
+          _lanRechecks.replace(
+            _snapshot.contacts.where((peer) =>
+                peer.canSendOutbound && peer.lanRouteHints.isNotEmpty),
+            // Each peer may already have eight parallel endpoint checks.
+            parallelism: _lanRefreshWidth > 4 ? 2 : 1,
+            allowed: () => current() && _quietChecks.allowed(),
+            check: (contact, valid) =>
+                _probeLanRoutesFor(contact, force: true, stillCurrent: valid),
+          );
+        }));
+      }
     }
-    _lanRecheckTimers
-      ..clear()
-      ..addAll([
-        for (final delay in const [Duration(seconds: 3), Duration(seconds: 10)])
-          Timer(delay, () {
-            if (_disposed || !conestActive) return;
-            unawaited(_refreshLanAddresses(persist: false));
-            for (final contact in _snapshot.contacts) {
-              unawaited(_probeLanRoutesFor(contact, force: true));
-            }
-          }),
-      ]);
     // Cancel inbound retry timers so the next re-request fires immediately
     // through the (possibly different) route instead of waiting out the
     // original interval against a stale interface.
@@ -20467,23 +20644,82 @@ class MessengerController extends ChangeNotifier {
     unawaited(pollNow());
   }
 
+  // Profile and network changes revoke even a read which has not
+  // returned its first address. Newer reads on the same interface also win.
+  Object _lanGeneration = Object();
+  Object? _identityLanRead;
+  Object? _channelLanRead;
+  final _lanAdvertisements = RouteRefresh<ContactRecord>();
+  final _lanRechecks = RouteRefresh<ContactRecord>();
+
+  void _retireLanRefresh() {
+    _lanGeneration = Object();
+    _identityLanRead = _channelLanRead = null;
+    _lanAdvertisements.cancel();
+    _lanRechecks.cancel();
+    _lanProbedAt.clear();
+    _localLanAddressesCache = const [];
+    _lanAdvertiseTimer?.cancel();
+    for (final timer in _lanRecheckTimers) {
+      timer.cancel();
+    }
+    _lanRecheckTimers.clear();
+  }
+
+  bool Function() _lanLifetime() {
+    final owner = _contactApprovalGeneration;
+    final network = _lanGeneration;
+    return () => !_disposed &&
+        identical(owner, _contactApprovalGeneration) &&
+        identical(network, _lanGeneration);
+  }
+
+  // Reuse the power plan already selected for this interface.
+  int get _lanRefreshWidth =>
+      (8 ~/ _backgroundEnergyFactor).clamp(1, 8);
+
+  ContactRecord? _matchingLanPeer(ContactRecord peer) {
+    final live = _indexedContactByDeviceId(peer.deviceId);
+    if (live == null ||
+        !live.canComposeOutbound ||
+        live.accountId != peer.accountId ||
+        live.pairingRequestId != peer.pairingRequestId ||
+        live.ownDevice != peer.ownDevice ||
+        !_sameKeys(live, peer)) {
+      return null;
+    }
+    return live;
+  }
+
+  bool _lanPeerCurrent(ContactRecord peer) =>
+      _matchingLanPeer(peer)?.canSendOutbound ?? false;
+
   Future<void> _refreshAndAdvertiseLanDirectRoutes() async {
-    // Fresh addresses first: the update carries this device's LAN routes,
-    // and right after a network change they still name the old network.
+    final live = _lanLifetime();
+    bool current() => live() && conestActive && hasIdentity &&
+        _networkCostClass != NetworkCostClass.offline;
+    if (!current()) return;
     await _refreshLanAddresses(persist: false, advertise: false);
+    if (!current()) return;
     await _ensureLocalRelayRunning();
+    if (!current()) return;
     await _refreshLocalLanDirectAddressCache();
-    // In parallel: one unreachable contact must not delay the rest.
-    await Future.wait([
-      for (final contact in _snapshot.contacts.where(
-        (entry) => entry.canSendOutbound,
-      ))
-        _sendRouteUpdate(
-          contact,
+    if (!current()) return;
+    _lanAdvertisements.replace(
+      _snapshot.contacts.where((peer) => peer.canSendOutbound),
+      parallelism: _lanRefreshWidth,
+      allowed: current,
+      check: (peer, valid) async {
+        bool authorized() => valid() && _lanPeerCurrent(peer);
+        if (!authorized()) return;
+        await _sendRouteUpdate(
+          _indexedContactByDeviceId(peer.deviceId)!,
           requestReply: true,
           reason: 'connectivity_change',
-        ).catchError((Object _) => false),
-    ]);
+          stillCurrent: authorized,
+        ).catchError((Object _) => false);
+      },
+    );
   }
 
   /// nightly.11: cancel an outbound transfer by attachmentId. Walks the
@@ -23517,6 +23753,7 @@ class MessengerController extends ChangeNotifier {
     if (me == null || socket == null || !_localRelayNode.isRunning) {
       return;
     }
+    final current = _lanLifetime();
     final payloads = await _beaconPayloads({
       'app': 'conest',
       'kind': 'pairing_route',
@@ -23525,6 +23762,7 @@ class MessengerController extends ChangeNotifier {
       'relayPort': me.localRelayPort,
       'protocols': ['tcp', 'udp'],
     });
+    if (!current() || !identical(socket, _pairingBeaconSocket)) return;
     if (targetAddress != null) {
       try {
         for (final bytes in payloads) {
@@ -23556,7 +23794,9 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<bool> _sendPairingDiscoveryPing() async {
+    final current = _lanLifetime();
     await _ensurePairingBeaconRunning();
+    if (!current()) return false;
     final me = _snapshot.identity;
     final socket = _pairingBeaconSocket;
     if (me == null || socket == null) {
@@ -23568,6 +23808,7 @@ class MessengerController extends ChangeNotifier {
       'version': 1,
       'deviceId': me.deviceId,
     });
+    if (!current() || !identical(socket, _pairingBeaconSocket)) return false;
     var sent = false;
     for (final target in _pairingBroadcastTargets(me)) {
       try {
@@ -23637,19 +23878,22 @@ class MessengerController extends ChangeNotifier {
     bool persist = true,
     bool advertise = true,
   }) async {
-    final me = _snapshot.identity;
-    if (me == null) {
-      return;
-    }
+    if (_snapshot.identity == null || _disposed) return;
+    final live = _lanLifetime();
+    final read = _identityLanRead = Object();
+    bool current() => live() && identical(read, _identityLanRead);
     late final List<String> lanAddresses;
     try {
       lanAddresses = await _lanAddressProvider();
     } catch (error) {
-      if (persist) {
+      if (persist && current()) {
         _setTransientStatus('LAN discovery unavailable: $error');
       }
       return;
     }
+    // A rename, code rotation or settings change can finish during DHCP.
+    final me = _snapshot.identity;
+    if (!current() || me == null) return;
     final changed = !_sameAddresses(lanAddresses, me.lanAddresses);
     if (!changed) {
       return;
@@ -23660,7 +23904,7 @@ class MessengerController extends ChangeNotifier {
     if (advertise && conestActive && lanAddresses.isNotEmpty) {
       _lanAdvertiseTimer?.cancel();
       _lanAdvertiseTimer = Timer(const Duration(seconds: 2), () {
-        if (_disposed || !conestActive) return;
+        if (!live() || !conestActive) return;
         unawaited(_refreshAndAdvertiseLanDirectRoutes());
       });
     }
@@ -26352,11 +26596,8 @@ class MessengerController extends ChangeNotifier {
     }
     final state = found;
     if (state.servesOwnDevice) {
-      if (!_mayContinueOwnFile(requester, authorizedList) ||
-          !_automaticOwnFile(state.chatId, state.descriptor)) {
-        return;
-      }
-      if (_messageById(state.chatId, state.messageId) == null) {
+      if (!_mayContinueOwnFile(requester, authorizedList)) return;
+      if (!_ownFileCurrent(state.chatId, state.messageId, state.descriptor)) {
         _dropOwnDeviceServing(requester.deviceId, attachmentId);
         return;
       }
@@ -26395,8 +26636,10 @@ class MessengerController extends ChangeNotifier {
     void beforeBlockHandoff() {
       if (!stillActive() ||
           (state.servesOwnDevice &&
-              (turn?.reserved != true || turn?.quota == null ||
-               !_quotaCurrent(turn!.quota!, true)))) {
+              (turn?.reserved != true ||
+                  turn?.quota == null ||
+                  !_quotaCurrent(turn!.quota!, true) ||
+                  !_ownFileCurrent(state.chatId, state.messageId, state.descriptor)))) {
         throw const TransportSendCancelled('File block no longer active.');
       }
       turn?.handedOff = true;
@@ -26454,6 +26697,7 @@ class MessengerController extends ChangeNotifier {
         final size = state.descriptor.chunkSize;
         final bytes = min(size, state.descriptor.sizeBytes - index * size);
         final wait = turn.admit(
+          state,
           bytes,
           ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions),
         );
@@ -26462,6 +26706,9 @@ class MessengerController extends ChangeNotifier {
           _deferOwnBlock(key, requester, payload, turn, wait);
           return;
         }
+      } else if (!turn.matches(state)) {
+        // A replacement row must obtain its own turn and byte allowance.
+        return;
       }
       // A paced turn has no byte grant until its timer actually fires.
       final grant = turn.quota = _reserveQuota(requester, QuotaFlow.sentFile, turn._bytes);
@@ -27469,7 +27716,23 @@ class MessengerController extends ChangeNotifier {
           );
         }
         // Diagnostic files are transient and never resumed as downloads.
-        if (state.debugTest != null) {
+        final test = state.debugTest;
+        if (test != null && test.irohOnly) {
+          // The general outbox can retry on any transport after a restart.
+          // Keep this diagnostic on its negotiated path. The independently
+          // retried and hash-checked test result retires the sender's file.
+          _afterProcessing(
+            'Iroh test completion',
+            () => _deliverFileFeedback(
+              sender,
+              _encryptQueuedPayload(
+                sender,
+                _fileCompletionPayload(sender, attachmentId),
+              ),
+              test,
+            ),
+          );
+        } else if (test != null) {
           _afterProcessing(
             'Attachment complete notice',
             () => _enqueueAndDeliverEnvelope(
@@ -28761,6 +29024,9 @@ class MessengerController extends ChangeNotifier {
     // Resume with a full request window instead of one chunk at a time.
     state.resetBlockRequests();
     _startInboundRequestWindow(state, peer);
+    if (state.accepted && !state.awaitingAcceptance && state.partialPath != null) {
+      _lookForOtherSources(state);
+    }
   }
 
   /// Pauses an in-flight attachment from this side. The peer is notified so
@@ -29043,12 +29309,38 @@ class MessengerController extends ChangeNotifier {
         receivedBytes: receivedBytes,
         totalBytes: state.descriptor.sizeBytes,
         verifying: state.finalizing,
+        debugTest: state.debugTest,
       ),
+    );
+  }
+
+  // A diagnostic's receiver must use the same path for progress,
+  // completion and verification as it used for the block requests.
+  Future<void> _deliverFileFeedback(
+    ContactRecord peer,
+    Future<RelayEnvelope> encrypted,
+    DebugAttachmentTestSpec? test, {
+    int? fileSizeBytes,
+  }) async {
+    final check = _receiptGuard(peer, _crypto.conversationIdFor(peer.deviceId));
+    final envelope = await encrypted;
+    check();
+    final irohOnly = test?.irohOnly == true;
+    await _deliverToContact(
+      contact: peer,
+      recipientDeviceId: peer.deviceId,
+      envelope: envelope,
+      fileSizeBytes: fileSizeBytes,
+      allowRelayedPaths: !irohOnly || test!.allowIrohRelay,
+      allowLegacyRoutes: !irohOnly,
+      allowedUnifiedKinds: irohOnly ? const {TransportKind.iroh} : null,
+      beforeHandoff: check,
     );
   }
 
   Future<void> _sendAttachmentProgress(
     ContactRecord peer, {
+    DebugAttachmentTestSpec? debugTest,
     required String attachmentId,
     required int received,
     required int total,
@@ -29059,7 +29351,7 @@ class MessengerController extends ChangeNotifier {
     if (!hasIdentity) return;
     final me = _requireIdentity();
     try {
-      final envelope = await _crypto.encryptPayloadEnvelope(
+      final envelope = _crypto.encryptPayloadEnvelope(
         kind: 'attachment_progress',
         messageId: _randomId('aprog'),
         conversationId: _crypto.conversationIdFor(peer.deviceId),
@@ -29076,10 +29368,10 @@ class MessengerController extends ChangeNotifier {
           'verifying': verifying,
         }),
       );
-      await _deliverToContact(
-        contact: peer,
-        recipientDeviceId: peer.deviceId,
-        envelope: envelope,
+      await _deliverFileFeedback(
+        peer,
+        envelope,
+        debugTest,
         fileSizeBytes: totalBytes,
       );
     } catch (_) {
@@ -31755,7 +32047,7 @@ class MessengerController extends ChangeNotifier {
     final buildId = _debugBuildId;
     if (spec == null || buildId == null || spec.buildId != buildId) return;
     final me = _requireIdentity();
-    final result = await _crypto.encryptPayloadEnvelope(
+    final result = _crypto.encryptPayloadEnvelope(
       kind: 'debug_file_test_result',
       messageId: _randomId('filetestresult'),
       conversationId: _crypto.conversationIdFor(contact.deviceId),
@@ -31776,14 +32068,7 @@ class MessengerController extends ChangeNotifier {
         'detail': ?detail,
       }),
     );
-    await _deliverToContact(
-      contact: contact,
-      recipientDeviceId: contact.deviceId,
-      envelope: result,
-      allowRelayedPaths: !spec.irohOnly || spec.allowIrohRelay,
-      allowLegacyRoutes: !spec.irohOnly,
-      allowedUnifiedKinds: spec.irohOnly ? {TransportKind.iroh} : null,
-    );
+    await _deliverFileFeedback(contact, result, spec);
   }
 
   Future<void> _finishRejectedDebugFileTest({
@@ -37042,7 +37327,9 @@ class MessengerController extends ChangeNotifier {
           envelope,
           background: background,
           textSend: textSend,
-          beforeHandoff: textSend == null ? null : beforeHandoff,
+          // A receipt still depends on the original group membership
+          // when a carrier retries it on another route.
+          beforeHandoff: beforeHandoff,
         );
         if (forwarded != null) return forwarded;
       }
@@ -37544,17 +37831,34 @@ class MessengerController extends ChangeNotifier {
   Future<void> _probeLanRoutesFor(
     ContactRecord contact, {
     bool force = false,
+    bool Function()? stillCurrent,
   }) async {
-    if (!conestActive || _disposed) return;
+    final live = _lanLifetime();
+    ContactRecord? currentPeer() {
+      if (!live() ||
+          !conestActive ||
+          _networkCostClass == NetworkCostClass.offline ||
+          !(stillCurrent?.call() ?? true)) {
+        return null;
+      }
+      final peer = _matchingLanPeer(contact);
+      return peer != null && _effectiveTransports(peer).lan ? peer : null;
+    }
+
+    bool valid() => currentPeer()?.canSendOutbound ?? false;
+    final current = currentPeer();
+    if (current == null) return;
     final now = _now();
     final last = _lanProbedAt[contact.deviceId];
     if (!force &&
         last != null &&
+        !now.isBefore(last) &&
         now.difference(last) < const Duration(seconds: 30)) {
       return;
     }
+    // A pairing exchange starts the cooldown too. Wait for approval
+    // before contacting any advertised LAN address.
     _lanProbedAt[contact.deviceId] = now;
-    final current = _contactByDeviceId(contact.deviceId) ?? contact;
     if (!current.canSendOutbound) return;
     final routes = dedupePeerEndpoints(
       current.lanRouteHints,
@@ -37574,11 +37878,18 @@ class MessengerController extends ChangeNotifier {
       ),
     );
     final working = checks.where((check) => check.available).toList();
-    if (working.isEmpty || _disposed) return;
+    if (working.isEmpty || !valid()) return;
+    final hints = _indexedContactByDeviceId(contact.deviceId)!.lanRouteHints;
+    if (!working.every(
+      (check) => hints.any((hint) => hint.routeKey == check.route.routeKey),
+    )) {
+      return;
+    }
     await _rememberLanRoutesForContact(
       deviceId: current.deviceId,
       routes: working.map((check) => check.route),
     );
+    if (!valid()) return;
     appendDebugLog(
       'LAN path to ${current.alias} works: '
       '${working.map((check) => check.route.label).join(', ')}',
@@ -39576,12 +39887,18 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _refreshLocalLanDirectAddressCache() async {
+    final live = _lanLifetime();
+    final read = _channelLanRead = Object();
+    bool current() => live() && identical(read, _channelLanRead);
     try {
-      _localLanAddressesCache = (await _lanAddressProvider())
+      final addresses = await _lanAddressProvider();
+      if (!current()) return;
+      _localLanAddressesCache = addresses
           .where(isValidLanDirectHost)
           .take(4)
           .toList(growable: false);
     } catch (error) {
+      if (!current()) return;
       appendDebugLog('LAN-direct address discovery failed: $error');
       _localLanAddressesCache = const <String>[];
     }
@@ -40581,7 +40898,10 @@ class MessengerController extends ChangeNotifier {
     if (!force && !_isPairingSessionActive()) {
       return;
     }
+    final live = _lanLifetime();
+    bool current() => live() && identical(me, identity);
     final invite = await _inviteForIdentity(me);
+    if (!current()) return;
     final payload = invite.encodePayload();
     final mailboxIds = pairingCodephrasesForPayload(
       payload,
@@ -40603,9 +40923,11 @@ class MessengerController extends ChangeNotifier {
       try {
         expectedRelayKey = await _requireOperationalRelayPin(route);
       } catch (error) {
+        if (!current()) break;
         _routeHealthTracker.recordFailure(route, error: error.toString());
         continue;
       }
+      if (!current()) break;
       for (final mailboxId in mailboxIds) {
         _storeCallCount++;
         final announcement = RelayEnvelope(
@@ -40633,6 +40955,7 @@ class MessengerController extends ChangeNotifier {
                     : const Duration(seconds: 2),
               )
               .then((stored) {
+                if (!current()) return;
                 if (stored) {
                   _routeHealthTracker.recordSuccess(route, fetch: false);
                 } else {
@@ -40643,6 +40966,7 @@ class MessengerController extends ChangeNotifier {
                 }
               })
               .catchError((error) {
+                if (!current()) return;
                 _routeHealthTracker.recordFailure(
                   route,
                   error: error.toString(),
@@ -40653,6 +40977,7 @@ class MessengerController extends ChangeNotifier {
       }
     }
     await Future.wait(stores);
+    if (!current()) return;
     _lastPairingAnnouncementMailboxId = mailboxKey;
     _lastPairingAnnouncementAt = now;
   }
@@ -43163,18 +43488,12 @@ class MessengerController extends ChangeNotifier {
         return;
       }
     }
-    final granted = _dedupeContacts(contacts);
-    // Contacts both devices know with the same keys: the account's records
-    // replace this device's. Others (other keys, or only here) stay.
-    final replacedIds = <String>{
-      if (replacing)
-        for (final c in granted)
-          if (_contactByDeviceId(c.deviceId) case final known?
-              when !known.ownDevice &&
-                  !known.isHiddenDevice &&
-                  _sameKeys(known, c))
-            c.deviceId,
-    };
+    final merged = _mergeLinkedContacts(
+      contacts,
+      _snapshot.contacts,
+      accountWinsAll: replacing,
+    );
+    final replacedIds = merged.replaced;
     var snapshot = _snapshot;
     if (replacing) {
       final archive = _archiveForReplace(replacedIds, grant['groups']);
@@ -43191,12 +43510,7 @@ class MessengerController extends ChangeNotifier {
         );
       }
     }
-    final keysDiffer = {
-      for (final c in granted)
-        if (_contactByDeviceId(c.deviceId) case final known?
-            when !known.ownDevice && !_sameKeys(known, c))
-          c.deviceId,
-    };
+    final keysDiffer = merged.conflicts;
     final linkedSnapshot = snapshot.copyWith(
       identity: me.copyWith(
         accountId: accountId as String,
@@ -43212,15 +43526,7 @@ class MessengerController extends ChangeNotifier {
             : null,
         accountDeviceList: list.toJson(),
       ),
-      // The account's contacts replace what this new device had, except the
-      // details only this device chose.
-      contacts: _dedupeContacts(
-        _mergeLinkedContacts(
-          granted,
-          snapshot.contacts,
-          accountWinsAll: replacing,
-        ),
-      ),
+      contacts: merged.contacts,
     );
     _vaultStore.bindSavedLink(me, linkedSnapshot);
     _digestCache = null;
@@ -43713,41 +44019,81 @@ class MessengerController extends ChangeNotifier {
   List<ContactRecord> mergeLinkedContactsForTesting(
     List<ContactRecord> granted,
     List<ContactRecord> own,
-  ) => _mergeLinkedContacts(granted, own);
+  ) => _mergeLinkedContacts(granted, own).contacts;
 
-  /// The account's [granted] contacts, each with this device's own alias
-  /// and routing choices where it knew the contact already (the same keys),
-  /// then the contacts only this device has. A contact this device knows
-  /// under other keys keeps this device's own record, marked
-  /// [ContactRecord.accountKeysDiffer]: the account's keys are never taken
-  /// silently. With [accountWinsAll] the account's record wins, names too
-  /// (for the same keys).
-  List<ContactRecord> _mergeLinkedContacts(
+  /// Use the same decision for replacing a chat and importing its contact.
+  /// A link cannot grant local pairing approval or retire a local refusal.
+  ({List<ContactRecord> contacts, Set<String> replaced, Set<String> conflicts})
+  _mergeLinkedContacts(
     List<ContactRecord> granted,
     List<ContactRecord> own, {
     bool accountWinsAll = false,
   }) {
-    final mine = {for (final c in own) c.deviceId: c};
-    ContactRecord one(ContactRecord c) {
-      final known = mine[c.deviceId];
-      if (known == null || known.ownDevice) return c;
-      if (!_sameKeys(known, c)) return known.copyWith(accountKeysDiffer: true);
-      if (accountWinsAll) return c;
-      return c.copyWith(
-        alias: known.alias,
-        routing: known.routing,
-        accountDeviceListVersion: max(
-          known.accountDeviceListVersion,
-          c.accountDeviceListVersion,
-        ),
-        accountRevokedDeviceIds: {
-          ...known.accountRevokedDeviceIds,
-          ...c.accountRevokedDeviceIds,
-        }.toList(),
-      );
+    final mine = <String, ContactRecord>{};
+    for (final c in own) {
+      mine.putIfAbsent(c.deviceId, () => c);
     }
-
-    return [for (final c in granted) one(c), ...own];
+    final pending = {
+      for (final request in _snapshot.pendingContactRequests)
+        request.senderDeviceId,
+    };
+    final conflicts = <String>{};
+    final replaced = <String>{};
+    final contacts = <ContactRecord>[];
+    for (final c in _dedupeContacts(granted)) {
+      final id = c.deviceId;
+      final known = mine[id];
+      final action = ContactCore.link(
+        granted: c.canSendOutbound && !c.isHiddenDevice && !c.accountKeysDiffer,
+        removed: _snapshot.contactRemovalTombstones.containsKey(id) ||
+            _snapshot.contactProposals[id]?.startsWith('-') == true,
+        known: known != null,
+        protected: pending.contains(id) ||
+            (known != null &&
+                (!known.canSendOutbound ||
+                    known.isHiddenDevice ||
+                    known.accountKeysDiffer)),
+        sameIdentity: known != null &&
+            known.accountId == c.accountId &&
+            _sameKeys(known, c) &&
+            (known.accountKeyBase64 == null ||
+                c.accountKeyBase64 == null ||
+                c.accountKeyBase64 == known.accountKeyBase64),
+        replace: accountWinsAll,
+      );
+      switch (action) {
+        case LinkContactAction.keepLocal:
+          continue;
+        case LinkContactAction.importNew:
+          contacts.add(c);
+        case LinkContactAction.conflict:
+          conflicts.add(id);
+          contacts.add(known!.copyWith(accountKeysDiffer: true));
+        case LinkContactAction.merge:
+        case LinkContactAction.replace:
+          final replace = action == LinkContactAction.replace;
+          if (replace) replaced.add(id);
+          // Keep this installation's pairing, revival time, safety number,
+          // transport checks and retired request IDs, even on replacement.
+          contacts.add(known!.copyWith(
+            alias: replace ? c.alias : known.alias,
+            routing: replace ? c.routing : known.routing,
+            displayName: c.displayName,
+            bio: c.bio,
+            accountDeviceListVersion: max(
+              known.accountDeviceListVersion,
+              c.accountDeviceListVersion,
+            ),
+            accountRevokedDeviceIds: {
+              ...known.accountRevokedDeviceIds,
+              ...c.accountRevokedDeviceIds,
+            }.toList(),
+          ));
+      }
+      mine.remove(id);
+    }
+    contacts.addAll(mine.values);
+    return (contacts: contacts, replaced: replaced, conflicts: conflicts);
   }
 
   /// The chat a contact's messages belong to: their main record's, for
@@ -45184,6 +45530,7 @@ class MessengerController extends ChangeNotifier {
     _seenToTell = <String>{};
     timer?.cancel();
     _retireHistoryRequests();
+    _syncPacer.clear();
   }
 
   void _noteSeenForOwnDevices(String chatId, String messageId) {
@@ -45389,30 +45736,31 @@ class MessengerController extends ChangeNotifier {
     final key = _ownServingKey(requester.deviceId, attachmentId);
     final held = _ownServing[key];
     if (held != null) {
-      if (!_automaticOwnFile(held.chatId, held.descriptor)) return null;
-      // Seen to be right a few seconds ago: no new look per block.
+      if (!_ownFileCurrent(held.chatId, held.messageId, held.descriptor)) {
+        _dropOwnDeviceServing(requester.deviceId, attachmentId);
+        return null;
+      }
+      // Only the disk check is cached. Message and policy are always live.
       final checked = _ownServingCheckedAt[key];
       final now = _now();
       if (checked != null &&
-          now.difference(checked).abs() < _ownServingRecheck) {
+          !now.isBefore(checked) &&
+          now.difference(checked) < _ownServingRecheck) {
         return held;
       }
       // Still the same file in the same place, in a message still here?
       // (Checked while it stays in place, so blocks in flight stay valid.)
-      final kept = messageForAttachment(attachmentId);
-      final path = kept == null || kept.deleted
-          ? null
-          : await attachmentCachePathFor(attachmentId);
-      if (!_mayContinueOwnFile(requester, authorizedList)) return null;
-      if (path != null && path == held.sourcePath) {
+      final path = await attachmentCachePathFor(attachmentId);
+      if (!_mayContinueOwnFile(requester, authorizedList) ||
+          !identical(_ownServing[key], held)) {
+        return null;
+      }
+      if (path == held.sourcePath &&
+          _ownFileCurrent(held.chatId, held.messageId, held.descriptor)) {
         _ownServingCheckedAt[key] = now;
-        return identical(_ownServing[key], held) ? held : _ownServing[key];
+        return held;
       }
-      if (identical(_ownServing[key], held)) {
-        _ownServing.remove(key);
-        _ownServingCheckedAt.remove(key);
-      }
-      unawaited(held.closeFile());
+      _dropOwnDeviceServing(requester.deviceId, attachmentId);
     }
     final message = messageForAttachment(attachmentId);
     final descriptor = message?.attachment;
@@ -45432,7 +45780,7 @@ class MessengerController extends ChangeNotifier {
       return null;
     }
     if (!_mayContinueOwnFile(requester, authorizedList) ||
-        !_automaticOwnFile(chat, descriptor, messageTime: message.createdAt)) {
+        !_ownFileCurrent(chat, message.id, descriptor)) {
       return null;
     }
     // Asked meanwhile by the same device: keep the one that got in first.
@@ -45609,11 +45957,19 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// An own device asks whether this one holds [id].
-  void _answerFileQuery(ContactRecord sender, Object? id) {
+  Future<void> _answerFileQuery(
+    ContactRecord sender,
+    Object? id,
+    bool Function() currentLink,
+  ) async {
     if (id is! String || id.isEmpty || id.length > 160) return;
-    if (!_locallyAvailableAttachments.contains(id) ||
-        !_fileSyncPermission.allowed ||
-        !_ownFileAdvertisementAllowed(id)) {
+    bool eligible() => _locallyAvailableAttachments.contains(id) &&
+        _fileSyncPermission.allowed &&
+        _ownFileAdvertisementAllowed(id) &&
+        currentLink();
+    if (!eligible() ||
+        await _availableAttachmentPath(id, recordAccess: false) == null ||
+        !eligible()) {
       return;
     }
     _syncToOwnDevices({'type': 'have', 'id': id}, only: sender.deviceId);
@@ -46305,6 +46661,10 @@ class MessengerController extends ChangeNotifier {
         page.reservation.bytes,
         permission.bytesPerSecond,
       );
+      if (wait == null) {
+        capacityWait.add(item);
+        continue;
+      }
       if (!offer.take()) return;
       if (wait <= Duration.zero) {
         _syncToOwnDevices(page.event, only: sender.deviceId);
@@ -46555,7 +46915,7 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (event['type'] == 'have_q') {
-        if (currentLink()) _answerFileQuery(sender, event['id']);
+        if (currentLink()) await _answerFileQuery(sender, event['id'], currentLink);
         continue;
       }
       try {
@@ -48858,6 +49218,7 @@ class MessengerController extends ChangeNotifier {
     }
     _clearOutboundAttempt(peerDeviceId, messageId);
     _locallyDeletedMessageIds.add(messageId);
+    _excludePendingHistory(peerDeviceId, messageId);
     _markSeen(messageId);
     final conversations = List<ConversationRecord>.from(
       _snapshot.conversations,
@@ -49690,10 +50051,6 @@ class MessengerController extends ChangeNotifier {
     _routeReceiptTimers.clear();
     _retireLink();
     _linkExpiry = null;
-    _lanAdvertiseTimer?.cancel();
-    for (final timer in _lanRecheckTimers) {
-      timer.cancel();
-    }
     for (final timer in _contactFlushTimers.values) {
       timer.cancel();
     }

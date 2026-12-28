@@ -21,7 +21,20 @@ void main() {
 
   test('native and compatibility quota boundaries', () {
     final mode = Platform.environment['CONEST_QUOTA_NATIVE'];
-    if (mode != null) expect(SyncQuota.isNative, mode == '1');
+    if (mode != null) {
+      final version = switch (mode) {
+        '0' => 0,
+        'v1' => 1,
+        '1' => 2,
+        _ => throw StateError('Unknown quota test mode'),
+      };
+      expect(SyncQuota.isNative, version != 0);
+      expect(SyncQuota.nativeVersion, version);
+    }
+    for (final invalid in ['z' * 64, 'A' * 64, a.substring(1), '$a\n']) {
+      expect(quota.reserve(invalid, incoming, QuotaRate.fast, 1, now), isNull);
+    }
+    expect(quota.snapshot, isNull);
     expect(quota.reserve(a, incoming, QuotaRate.held, 1, now), isNull);
     expect(quota.reserve(a, files, QuotaRate.fast, 1, now), isNull);
     expect(quota.reserve(a, outgoing, QuotaRate.file, 1, now), isNull);
@@ -206,10 +219,216 @@ void main() {
     },
   );
 
+  test(
+    'refused rollover preserves the shared budget and a pending grant',
+    () async {
+      const rate = QuotaRate.metered;
+      final tomorrow = now.add(const Duration(minutes: 1));
+      expect(quota.reserve(a, outgoing, rate, 8 * mib + 1, tomorrow), isNull);
+      expect(quota.snapshot, isNull);
+      expect(quota.dirty, isFalse);
+      final grant = quota.reserve(a, outgoing, rate, 8 * mib, now)!;
+      expect(await grant.ensure(() async {}), isTrue);
+      final original = quota.snapshot;
+      quota.saved(original);
+      expect(quota.reserve(b, incoming, rate, 8 * mib + 1, tomorrow), isNull);
+      expect(grant.permits(rate, tomorrow), isFalse);
+      expect(grant.permits(rate, now), isTrue);
+      expect(quota.reserve(b, outgoing, rate, 1, now), isNull);
+      expect(quota.snapshot, same(original));
+      expect(quota.dirty, isFalse);
+      final reopened = SyncQuota('owner', jsonDecode(jsonEncode(original)));
+      expect(reopened.reserve(a, outgoing, rate, 1, now), isNull);
+      expect(quota.reserve(b, outgoing, rate, 1, tomorrow), isNotNull);
+      expect(grant.current, isFalse);
+      expect(grant.permits(rate, now), isFalse);
+    },
+  );
+
+  test(
+    'a waiting grant rechecks shared usage even after the rate returns',
+    () async {
+      const rate = QuotaRate.metered;
+      final grant = quota.reserve(a, outgoing, rate, 1, now)!;
+      final saving = Completer<void>();
+      final waiting = grant.ensure(() => saving.future);
+      final other = quota.reserve(b, outgoing, QuotaRate.fast, 8 * mib, now)!;
+      saving.complete();
+      expect(await waiting, isTrue);
+      expect(grant.durable, isTrue);
+      expect(grant.permits(rate, now), isFalse);
+      expect(grant.permits(QuotaRate.fast, now), isFalse);
+      other.refund();
+      expect(grant.permits(rate, now), isTrue);
+      quota.reserve(b, incoming, QuotaRate.fast, 9 * mib, now)!.commit();
+      expect(grant.permits(rate, now), isTrue);
+      quota.reserve(b, outgoing, QuotaRate.fast, 9 * mib, now)!.commit();
+      expect(grant.permits(rate, now), isFalse);
+    },
+  );
+
+  test(
+    'only entirely unused peer slots can be reclaimed after refunds',
+    () async {
+      String key(int i) => i.toRadixString(16).padLeft(64, '0');
+      final first = quota.reserve(key(0), files, QuotaRate.file, 1, now)!;
+      final paid = quota.reserve(key(1), outgoing, QuotaRate.steady, 1, now)!;
+      expect(await paid.ensure(() async {}), isTrue);
+      paid.refund();
+      for (var i = 2; i < 32; i++) {
+        quota.reserve(key(i), incoming, QuotaRate.steady, 1, now)!.refund();
+      }
+      final original = quota.snapshot;
+      quota.saved(original);
+      expect(
+        quota.reserve(a, outgoing, QuotaRate.metered, 8 * mib + 1, now),
+        isNull,
+      );
+      expect(quota.snapshot, same(original));
+      final next = quota.reserve(a, incoming, QuotaRate.steady, 1, now)!;
+      expect(quota.dirty, isTrue);
+      final rows = (quota.snapshot![3] as List).cast<List>();
+      expect(rows, hasLength(32));
+      expect(rows.map((row) => row.first), containsAll([key(0), key(1), a]));
+      expect(rows.map((row) => row.first), isNot(contains(key(2))));
+      expect(first.current, isTrue);
+      expect(next.durable, isFalse);
+      final restarted = SyncQuota(
+        'owner',
+        jsonDecode(jsonEncode(quota.snapshot)),
+      );
+      expect(restarted.locked, isFalse);
+      expect(
+        restarted.reserve(b, files, QuotaRate.file, 1024 * mib, now),
+        isNull,
+      );
+      expect(
+        restarted.reserve(b, incoming, QuotaRate.steady, 1, now),
+        isNotNull,
+      );
+    },
+  );
+
+  test(
+    'reclaiming a cancelled prepayment requires a fresh durable grant',
+    () async {
+      const rate = QuotaRate.metered;
+      const cap = 8 * mib;
+      final grant = quota.reserve(a, outgoing, rate, cap, now)!;
+      expect(await grant.ensure(() async {}), isTrue);
+      grant.refund();
+      final sealed = quota.snapshot;
+      quota.saved(sealed);
+      expect(quota.reserve(b, outgoing, rate, cap + 1, now), isNull);
+      expect(quota.snapshot, same(sealed));
+      expect(quota.dirty, isFalse);
+      final crash = SyncQuota('owner', jsonDecode(jsonEncode(sealed)));
+      expect(crash.reserve(b, outgoing, rate, 1, now), isNull);
+      final replacement = quota.reserve(b, outgoing, rate, cap, now)!;
+      expect(used(outgoing), 0);
+      expect(replacement.permits(rate, now), isFalse);
+      quota.saved(sealed);
+      expect(quota.dirty, isTrue);
+      expect(
+        await replacement.ensure(() async => throw StateError('write')),
+        isFalse,
+      );
+      expect(replacement.permits(rate, now), isFalse);
+      expect(await replacement.ensure(() async {}), isTrue);
+      expect(replacement.permits(rate, now), isTrue);
+      replacement.commit();
+      expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+    },
+  );
+
+  test(
+    'a paid refund can free a slot without releasing other traffic',
+    () async {
+      for (var i = 0; i < 32; i++) {
+        final key = i.toRadixString(16).padLeft(64, '0');
+        final grant = quota.reserve(key, outgoing, QuotaRate.steady, 1, now)!;
+        expect(await grant.ensure(() async {}), isTrue);
+        grant.refund();
+        if (i != 31) {
+          quota.reserve(key, files, QuotaRate.file, 1, now)!.commit();
+        }
+      }
+      final crash = SyncQuota('owner', quota.snapshot);
+      expect(crash.reserve(a, incoming, QuotaRate.fast, 1, now), isNull);
+      final admitted = quota.reserve(a, incoming, QuotaRate.fast, 1, now)!;
+      final rows = (quota.snapshot![3] as List).cast<List>();
+      expect(rows, hasLength(32));
+      expect(rows.where((row) => row[files.index + 1] != 0), hasLength(31));
+      expect(
+        rows.map((row) => row.first),
+        isNot(contains('1f'.padLeft(64, '0'))),
+      );
+      expect(quota.reserve(b, incoming, QuotaRate.fast, 1, now), isNull);
+      expect(admitted.durable, isFalse);
+      expect(
+        quota.reserve(a, outgoing, QuotaRate.steady, 32 * mib, now),
+        isNotNull,
+      );
+    },
+  );
+
+  for (final (flow, rate, cap) in [
+    (outgoing, QuotaRate.metered, 8 * mib),
+    (files, QuotaRate.file, 1024 * mib),
+  ]) {
+    test('only unused bytes can move between peers for ${flow.name}', () async {
+      final first = quota.reserve(a, flow, rate, 1, now)!;
+      expect(await first.ensure(() async {}), isTrue);
+      final original = quota.snapshot;
+      quota.saved(original);
+      expect(quota.reserve(b, flow, rate, cap, now), isNull);
+      expect(quota.snapshot, same(original));
+      expect(quota.dirty, isFalse);
+      final reopened = SyncQuota('owner', jsonDecode(jsonEncode(original)));
+      expect(reopened.reserve(b, flow, rate, cap - 1, now), isNull);
+      final rest = quota.reserve(b, flow, rate, cap - 1, now)!;
+      expect(used(flow), 1);
+      expect(first.permits(rate, now), isTrue);
+      expect(rest.permits(rate, now), isFalse);
+      expect(
+        await rest.ensure(() async => throw StateError('write')),
+        isFalse,
+      );
+      expect(rest.permits(rate, now), isFalse);
+      expect(await rest.ensure(() async {}), isTrue);
+      expect(rest.permits(rate, now), isTrue);
+      expect(quota.reserve(a, flow, rate, 1, now), isNull);
+      final full = SyncQuota('owner', jsonDecode(jsonEncode(quota.snapshot)));
+      expect(full.reserve(a, flow, rate, 1, now), isNull);
+      first.refund();
+      expect(quota.reserve(a, flow, rate, 1, now), isNotNull);
+      expect(quota.reserve(b, flow, rate, 1, now), isNull);
+    });
+  }
+
+  test('a refund under fast mode can cover the same metered peer', () async {
+    const rate = QuotaRate.metered;
+    const cap = 8 * mib;
+    final original = quota.reserve(a, outgoing, QuotaRate.fast, cap + 1, now)!;
+    expect(await original.ensure(() async {}), isTrue);
+    expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+    original.refund();
+    final sealed = quota.snapshot;
+    expect(quota.reserve(a, outgoing, rate, cap + 1, now), isNull);
+    expect(quota.snapshot, same(sealed));
+    final next = quota.reserve(a, outgoing, rate, cap, now)!;
+    expect(next.permits(rate, now), isTrue);
+    expect(used(outgoing), cap);
+    expect(quota.reserve(b, outgoing, rate, 1, now), isNull);
+    final crash = SyncQuota('owner', sealed);
+    expect(crash.reserve(a, outgoing, rate, 1, now), isNull);
+  });
+
   test('malformed, foreign and overfull ledgers cannot reset allowances', () {
     final row = [a, 1, 2, 3, 4];
     for (final record in [
       false,
+      [1.0, 'owner', 0, []],
       [2, 'owner', 0, []],
       [
         1,

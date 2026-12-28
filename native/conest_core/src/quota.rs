@@ -22,6 +22,13 @@ impl Traffic {
         }
     }
 
+    /// A once-valid grant can wait behind a write or an occupied route.
+    /// Other traffic can spend at a higher rate during that wait. Check
+    /// the account again even if its rate has since returned to this one.
+    pub fn permits(self, current: Self, day: u32, today: u32, shared: u64) -> bool {
+        self == current && today <= day && shared != 0 && shared <= current.limit()
+    }
+
     fn quantum(self) -> u64 {
         match self {
             Self::File => 8 * MIB,
@@ -30,7 +37,13 @@ impl Traffic {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Admission {
+    pub covered: u64,
+    pub rollover: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub spent: u64,
     pub covered: u64,
@@ -38,6 +51,23 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// A rejected request must not advance the clock or forget a debit.
+    /// Only publish a rollover together with a successful reservation.
+    pub fn admit(
+        self,
+        traffic: Traffic,
+        bytes: u64,
+        day: Option<u32>,
+        today: u32,
+    ) -> Option<Admission> {
+        let rollover = day.is_none_or(|prior| today > prior);
+        let usage = if rollover { Self::default() } else { self };
+        Some(Admission {
+            covered: usage.reserve(traffic, bytes)?,
+            rollover,
+        })
+    }
+
     /// An existing grant cannot be spent under a stricter policy once
     /// the device or the shared account is over its current allowance.
     /// No implicit refund on a policy change or peer replacement.
@@ -67,6 +97,49 @@ impl Usage {
 mod tests {
     use super::*;
     use Traffic::*;
+
+    #[test]
+    fn only_a_paid_request_can_change_the_day() {
+        let spent = Usage {
+            spent: 8 * MIB,
+            covered: 8 * MIB,
+            shared: 8 * MIB,
+        };
+        assert_eq!(spent.admit(MeteredHistory, 8 * MIB + 1, Some(7), 8), None);
+        assert_eq!(spent.admit(MeteredHistory, 1, Some(7), 7), None);
+        assert_eq!(spent.admit(MeteredHistory, 1, Some(7), 6), None);
+        let renewed = Admission {
+            covered: 65536,
+            rollover: true,
+        };
+        assert_eq!(spent.admit(MeteredHistory, 1, Some(7), 8), Some(renewed));
+        assert_eq!(
+            Usage::default().admit(MeteredHistory, 1, None, 0),
+            Some(renewed)
+        );
+        assert_eq!(
+            spent.admit(SteadyHistory, 1, Some(7), 6),
+            Some(Admission {
+                covered: 8 * MIB + 65536,
+                rollover: false
+            })
+        );
+    }
+
+    #[test]
+    fn handoff_observes_intervening_use_and_clock_correction() {
+        let classes = [Held, MeteredHistory, SteadyHistory, FastHistory, File];
+        for class in classes {
+            for now in classes {
+                let allowed = class == now && class != Held;
+                assert_eq!(class.permits(now, 77, 77, now.limit()), allowed);
+                assert_eq!(class.permits(now, 77, 76, 1), allowed);
+                assert!(!class.permits(now, 77, 78, 1));
+                assert!(!class.permits(now, 77, 77, now.limit() + 1));
+                assert!(!class.permits(now, 77, 77, 0));
+            }
+        }
+    }
 
     #[test]
     fn small_work_reuses_credit_but_never_bypasses_a_hold() {

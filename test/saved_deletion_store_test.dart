@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:conest/src/models.dart';
 import 'package:conest/src/storage.dart';
+import 'package:conest/src/sync/saved_recovery.dart';
 import 'package:crypto/crypto.dart' as hashes;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +56,19 @@ void main() {
     store.stageSavedDeletion(me, [id]);
     await store.save(original.copyWith(localeCode: 'en'));
   }
+
+  test('Saved replica decision uses the requested backend', () {
+    final expected = Platform.environment['CONEST_SAVED_RECOVERY_NATIVE'];
+    if (expected != null) expect(SavedReplicaPlan.isNative, expected == '1');
+    expect(SavedReplicaPlan.resolve(const []), SavedRecovery.lock);
+    final slots = List.filled(10, SavedEvidence.missing);
+    expect(SavedReplicaPlan.resolve(slots), SavedRecovery.absent);
+    slots[0] = SavedEvidence.current;
+    slots[2] = SavedEvidence.current;
+    expect(SavedReplicaPlan.resolve(slots), SavedRecovery.lock);
+    slots[4] = SavedEvidence.current;
+    expect(SavedReplicaPlan.resolve(slots), SavedRecovery.primaryFirst);
+  });
 
   final blocked = throwsA(isA<SavedRecoveryRequired>());
   Future<void> checkRecovery({bool deleted = true}) async {
@@ -270,6 +284,40 @@ void main() {
         await checkRecovery(deleted: point != 'mirror');
       },
     );
+  }
+
+  for (final suffix in ['.tmp', '.replace-old']) {
+    for (final keepPrimary in [true, false]) {
+      test('one Saved replica and its $suffix cannot prove a restore '
+          '(primary=$keepPrimary)', () async {
+        await removeRow();
+        final latest = await primary.readAsBytes();
+        await legacySave(original);
+        final remaining = keepPrimary ? primary : mirror;
+        final missing = keepPrimary ? mirror : primary;
+        final sibling = File('${remaining.path}$suffix');
+        await put(remaining, oldSet);
+        await put(sibling, oldSet);
+        await missing.delete();
+        await floor.delete();
+        await receipt.delete();
+        final locked = open();
+        final before = await vault.readAsBytes();
+        await expectLater(locked.load(), blocked);
+        await expectLater(locked.save(original), blocked);
+        expect(await vault.readAsBytes(), orderedEquals(before));
+        expect(await sibling.readAsBytes(), orderedEquals(oldSet));
+        expect(await missing.exists(), isFalse);
+        expect(await floor.exists(), isFalse);
+        expect(await receipt.exists(), isFalse);
+
+        // A cumulative newer set on the other replica can finish repair.
+        await put(missing, latest);
+        final image = await locked.load();
+        expect(image.conversations.single.messages.single.id, 'retained');
+        await checkRecovery();
+      });
+    }
   }
 
   test('flushed intent survives interruption before any rename', () async {
@@ -610,6 +658,33 @@ void main() {
     final latest = await open().load();
     expect(latest.identity!.accountId, linked.accountId);
   });
+
+  for (final extend in [false, true]) {
+    test('Saved rejects a reordered prefix (extended=$extend)', () async {
+      final originalFloor = await floor.readAsBytes();
+      final originalReceipt = await receipt.readAsBytes();
+      store.stageSavedDeletion(me, ['first', 'second']);
+      await store.save(original);
+      final divergent = await mirror.readAsBytes();
+
+      await put(primary, oldSet);
+      await put(mirror, oldSet);
+      await put(floor, originalFloor);
+      await put(receipt, originalReceipt);
+      await put(vault, oldVault);
+      final other = open();
+      final before = await other.load();
+      other.stageSavedDeletion(me, ['second', 'first']);
+      await other.save(before);
+      if (extend) {
+        other.stageSavedDeletion(me, ['third']);
+        await other.save(before);
+      }
+      await put(mirror, divergent);
+      await expectLater(open().load(), blocked);
+      expect(await mirror.readAsBytes(), orderedEquals(divergent));
+    });
+  }
 
   test('a stale second writer cannot discard a newer generation', () async {
     final older = open();

@@ -1691,6 +1691,45 @@ void registerMessengerControllerShard13() {
       expect(await File(sharedPath).exists(), isTrue, reason: 'copied, kept');
     });
 
+    test('a superseded startup cannot evict files after a capacity wait', () async {
+      final root = _tempDirRemovedAfterTest('conest_sweep_owner_');
+      const room = StorageCapacity(freeBytes: 800000, totalBytes: 1000000);
+      const full = StorageCapacity(freeBytes: 0, totalBytes: 1000000);
+      final entered = Completer<void>();
+      final release = Completer<StorageCapacity>();
+      var hold = false;
+      final controller = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        createIdentity: false,
+        vaultStore: _MemoryVaultStore(),
+        attachmentRootProvider: () async => root,
+        storageCapacityProvider: (_) async {
+          if (hold) {
+            hold = false;
+            entered.complete();
+            return release.future;
+          }
+          return room;
+        },
+      );
+      addTearDown(controller.dispose);
+      final recent = File(p.join(root.path, 'cache', 'a' * 64));
+      await recent.writeAsBytes([1, 2, 3]);
+      hold = true;
+      final older = controller.initialize(requireUnlock: true);
+      try {
+        await entered.future.timeout(const Duration(seconds: 3));
+        await controller.initialize(requireUnlock: true);
+        await recent.writeAsBytes([4, 5, 6]);
+      } finally {
+        if (!release.isCompleted) release.complete(full);
+        await older;
+      }
+      expect(await recent.exists(), isTrue);
+      expect(await recent.readAsBytes(), [4, 5, 6]);
+    });
+
     test('startup protects shared content and restores missing cache records', () async {
       final root = _tempDirRemovedAfterTest('conest_shared_content_');
       final vault = _MemoryVaultStore();
@@ -1706,6 +1745,7 @@ void registerMessengerControllerShard13() {
       final old = DateTime.utc(2019);
       final hashes = {
         'alias': 'shared',
+        'wrong-size': 'shared',
         'keep': 'shared',
         'saved': 'saved',
         'expired': 'expired',
@@ -1732,7 +1772,7 @@ void registerMessengerControllerShard13() {
               id: entry.key,
               fileName: '${entry.key}.bin',
               mimeType: 'application/octet-stream',
-              sizeBytes: entry.value.length,
+              sizeBytes: entry.value.length + (entry.key == 'wrong-size' ? 1 : 0),
               chunkSize: 64,
               chunkHashes: const [],
               encryptionKeyBase64: '',
@@ -1770,6 +1810,9 @@ void registerMessengerControllerShard13() {
         expect(restored.attachmentAvailableLocally(id), isTrue, reason: id);
         expect(await target(hashes[id]!).readAsString(), hashes[id]);
       }
+      expect(restored.attachmentAvailableLocally('wrong-size'), isFalse);
+      expect(await restored.attachmentCachePathFor('wrong-size'), isNull);
+      expect(await target('shared').readAsString(), 'shared');
       expect(restored.cacheReferenceFor('missing')?.fileHashBase64, 'missing');
       expect(restored.cacheReferenceFor('keep')?.keepOffline, isTrue);
       expect(restored.cacheReferenceFor('saved')?.explicitlySaved, isTrue);

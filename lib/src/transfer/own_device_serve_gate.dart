@@ -1,3 +1,4 @@
+import '../sync/policy_core.dart';
 import 'own_device_sync_policy.dart';
 
 /// Whether something noted at [at] still counts at [now] for [lifetime]. A
@@ -26,12 +27,13 @@ class OwnDeviceServeGate {
   final DateTime Function() _now;
   final int maxDevices;
   final Duration maxWait;
-  final Map<String, DateTime> _freeAt = {};
+  final Map<String, _ServeSlot> _freeAt = {};
+  int _admissions = 0;
   DateTime? _lastNow;
 
   int get length => _freeAt.length;
 
-  DateTime? busyUntil(String deviceId) => _freeAt[deviceId];
+  DateTime? busyUntil(String deviceId) => _freeAt[deviceId]?.end;
 
   DateTime _readClock() {
     final now = _now();
@@ -41,11 +43,10 @@ class OwnDeviceServeGate {
     return now;
   }
 
-  static Duration? _cost(int bytes, int rate) {
-    // Keep microseconds exactly representable even on web targets.
-    final micros = bytes * 1e6 / rate;
-    if (micros > 9007199254740991) return null;
-    return Duration(microseconds: micros.ceil());
+  int _busy(DateTime? end, DateTime now) {
+    if (end == null) return 0;
+    final remaining = end.microsecondsSinceEpoch - now.microsecondsSinceEpoch;
+    return remaining > 0 ? remaining : 0;
   }
 
   /// Returns the delay before sending one block, or null to refuse it.
@@ -55,17 +56,33 @@ class OwnDeviceServeGate {
     if (rate == null) return Duration.zero;
     if (rate <= 0) return null;
     final now = _readClock();
-    final busyUntil = _freeAt[deviceId];
-    final start = busyUntil != null && busyUntil.isAfter(now) ? busyUntil : now;
-    final wait = start.difference(now);
-    if (wait > maxWait) return null;
-    final cost = _cost(bytes, rate);
-    if (cost == null) return null;
-    final end = start.add(cost);
-    _freeAt.remove(deviceId);
-    _freeAt[deviceId] = end;
-    if (_freeAt.length > maxDevices) _freeAt.remove(_freeAt.keys.first);
-    return wait;
+    final prior = _freeAt[deviceId];
+    final busy = _busy(prior?.end, now);
+    final next = SyncPolicyCore.pacedMicros(
+      busy,
+      bytes,
+      rate,
+      maxWait.inMicroseconds,
+    );
+    if (next == null || now.microsecondsSinceEpoch > 8640000000000000000 - next) {
+      return null;
+    }
+    final end = now.add(Duration(microseconds: next));
+    // Update the existing slot in place. Only search for the oldest
+    // admission when adding a new device to a full table.
+    if (prior != null) {
+      prior.end = end;
+      prior.order = ++_admissions;
+    } else {
+      if (_freeAt.length >= maxDevices) {
+        final oldest = _freeAt.entries.reduce(
+          (a, b) => a.value.order < b.value.order ? a : b,
+        );
+        _freeAt.remove(oldest.key);
+      }
+      _freeAt[deviceId] = _ServeSlot(end, ++_admissions);
+    }
+    return Duration(microseconds: busy);
   }
 
   /// Return the exact [busyUntil] object captured on admission. Only the
@@ -79,12 +96,18 @@ class OwnDeviceServeGate {
     final rate = permission.bytesPerSecond;
     if (!permission.allowed || bytes <= 0 || rate == null || rate <= 0) return;
     final now = _readClock();
-    final busyUntil = _freeAt[deviceId];
-    if (busyUntil == null || !identical(busyUntil, reservedUntil)) return;
-    final cost = _cost(bytes, rate);
-    if (cost == null) return;
-    final back = busyUntil.subtract(cost);
-    _freeAt[deviceId] = back.isBefore(now) ? now : back;
+    final slot = _freeAt[deviceId];
+    if (slot == null || !identical(slot.end, reservedUntil)) return;
+    final next = SyncPolicyCore.pacedMicros(
+      _busy(slot.end, now),
+      bytes,
+      rate,
+      maxWait.inMicroseconds,
+      refund: true,
+    );
+    if (next != null) {
+      slot.end = now.add(Duration(microseconds: next));
+    }
   }
 
   void forget(String deviceId) => _freeAt.remove(deviceId);
@@ -92,5 +115,12 @@ class OwnDeviceServeGate {
   void clear() {
     _freeAt.clear();
     _lastNow = null;
+    _admissions = 0;
   }
+}
+
+final class _ServeSlot {
+  _ServeSlot(this.end, this.order);
+  DateTime end;
+  int order;
 }

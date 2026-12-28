@@ -133,3 +133,48 @@ mod protocol_tests {
         assert_eq!(select(0, 2, 1), 0);
     }
 }
+
+/// Grant, local removal, known identity, protected decision, matching
+/// account and keys, explicit replacement. No contact data leaves Dart.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_link_v1(flags: u32) -> i32 {
+    use conest_core::contacts::{LinkAction, LinkContact};
+    if flags >= 64 {
+        return -1;
+    }
+    let input = LinkContact {
+        granted: flags & 1 != 0,
+        removed: flags & 2 != 0,
+        known: flags & 4 != 0,
+        protected: flags & 8 != 0,
+        same_identity: flags & 16 != 0,
+        replace: flags & 32 != 0,
+    };
+    match input.resolve() {
+        LinkAction::KeepLocal => 0,
+        LinkAction::Import => 1,
+        LinkAction::Conflict => 2,
+        LinkAction::Merge => 3,
+        LinkAction::Replace => 4,
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    #[test]
+    fn preserves_local_refusal_before_any_replacement() {
+        let plan = super::conest_contact_link_v1;
+        for (flags, code) in [
+            (1, 1),
+            (3, 0),
+            (5, 2),
+            (21, 3),
+            (53, 4),
+            (55, 0),
+            (61, 0),
+            (64, -1),
+        ] {
+            assert_eq!(plan(flags), code);
+        }
+    }
+}

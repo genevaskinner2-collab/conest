@@ -1,6 +1,6 @@
 import 'dart:ffi';
 
-import 'matrix_native.dart' show conestNativeLibraryCandidates;
+import 'native_library.dart' show conestNativeLibraryCandidates;
 
 enum ProposalState {
   protected,
@@ -13,6 +13,25 @@ enum ProposalState {
 enum ProposalAction { keep, propose, revise, withdraw, remember }
 
 enum ContactTurn { pull, serve, accept, retry }
+
+enum LinkContactAction { keepLocal, importNew, conflict, merge, replace }
+
+typedef _Link = int Function(int);
+
+_Link? _loadLink() {
+  const name = 'conest_contact_link_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<Int32 Function(Uint32), _Link>(
+    name,
+    isLeaf: true,
+  );
+  if (select(53) != 4 || select(55) != 0 || select(61) != 0 ||
+      select(5) != 2 || select(64) != -1) {
+    throw StateError('Contact link ABI mismatch');
+  }
+  return select;
+}
 
 typedef _CursorNative =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64);
@@ -93,6 +112,38 @@ _Page? _load() {
 
 /// No strings, handles or secret material cross the boundary.
 class ContactCore {
+  static final _Link? _link = _loadLink();
+  static bool get nativeLink => _link != null;
+
+  static LinkContactAction link({
+    required bool granted,
+    required bool removed,
+    required bool known,
+    required bool protected,
+    required bool sameIdentity,
+    required bool replace,
+  }) {
+    final select = _link;
+    if (select != null) {
+      final result = select(
+        (granted ? 1 : 0) |
+            (removed ? 2 : 0) |
+            (known ? 4 : 0) |
+            (protected ? 8 : 0) |
+            (sameIdentity ? 16 : 0) |
+            (replace ? 32 : 0),
+      );
+      if (result < 0 || result >= LinkContactAction.values.length) {
+        throw StateError('Invalid contact link decision');
+      }
+      return LinkContactAction.values[result];
+    }
+    if (!granted || removed || protected) return LinkContactAction.keepLocal;
+    if (!known) return LinkContactAction.importNew;
+    if (!sameIdentity) return LinkContactAction.conflict;
+    return replace ? LinkContactAction.replace : LinkContactAction.merge;
+  }
+
   static final _Protocols? _protocols = _loadProtocols();
   static bool get nativeProtocols => _protocols != null;
 

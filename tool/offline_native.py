@@ -15,6 +15,7 @@ BACKENDS = {
     'test/ratchet_test.dart': 'CONEST_REQUIRE_NATIVE_RATCHET',
     'test/vault_cipher_test.dart': 'CONEST_VAULT_ACCELERATION',
     'test/storage_test.dart': 'CONEST_VALIDATION_NATIVE',
+    'test/saved_deletion_store_test.dart': 'CONEST_SAVED_RECOVERY_NATIVE',
     'test/vault_envelope_test.dart': 'CONEST_ENVELOPE_NATIVE',
     'test/group_owner_projection_test.dart': 'CONEST_OWNER_PROJECTION_NATIVE',
     'test/block_schedule_test.dart': 'CONEST_BLOCK_SCHEDULE_NATIVE',
@@ -26,6 +27,7 @@ BACKENDS = {
     'test/route_lifecycle_test.dart': 'CONEST_ROUTE_LIFECYCLE_NATIVE',
     'test/group_file_recovery_test.dart': 'CONEST_GROUP_NATIVE',
     'test/group_schedule_core_test.dart': 'CONEST_SCHEDULE_NATIVE',
+    'test/cache_inventory_test.dart': 'CONEST_CACHE_INVENTORY_NATIVE',
     'test/contact_core_test.dart': 'CONEST_CONTACT_NATIVE',
     'test/sync_quota_test.dart': 'CONEST_QUOTA_NATIVE',
     'test/sync_policy_core_test.dart': 'CONEST_SYNC_POLICY_NATIVE',
@@ -133,6 +135,10 @@ def phase_environment(phase, paths):
     if phase != 'native':
         return {}
     flags = {flag: '1' for path, flag in BACKENDS.items() if path in paths}
+    if 'CONEST_CONTACT_NATIVE' in flags:
+        flags['CONEST_CONTACT_LINK_NATIVE'] = '1'
+    if 'CONEST_SYNC_POLICY_NATIVE' in flags:
+        flags['CONEST_SYNC_PACING_NATIVE'] = '1'
     if 'CONEST_REQUIRE_ATTACHMENT_BLOCK_V2' in flags:
         flags['CONEST_REQUIRE_ATTACHMENT_OWNED_OUTPUT'] = '1'
     return flags

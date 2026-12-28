@@ -5153,6 +5153,8 @@ void registerMessengerControllerShard10() {
             if (!timer.isActive) return;
             timer.cancel();
             fire();
+            // A stale callback must not spend the same charged slot again.
+            fire();
           });
           return timer;
         };
@@ -5242,6 +5244,8 @@ void registerMessengerControllerShard10() {
             return;
           }
           await _waitForIroh(() => pages().length > before, reason: 'current page missing');
+          await queueBarrier(alice, id);
+          expect(pages(), hasLength(before + 1));
           final page = pages().last;
           expect(utf8.encode(jsonEncode(page)).length, lessThanOrEqualTo(reserved));
           expect(page['more'], isFalse);
@@ -7454,6 +7458,12 @@ void registerMessengerControllerShard10() {
                         c.copyWith(publicKeyBase64: me.publicKeyBase64, alias: 'wrong key')
                       else if ([book[2],book[5],book[6]].any((v) => v.deviceId == c.deviceId))
                         c.copyWith(alias: label)
+                      else if (c.deviceId == book[8].deviceId)
+                        c.copyWith(alias: 'legacy\nlabel')
+                      else if (c.deviceId == book[9].deviceId)
+                        c.copyWith(signingPublicKeyBase64: '!' * 44)
+                      else if (c.deviceId == book[10].deviceId)
+                        c.copyWith(displayName: '')
                       else c,
                     if (!snapshot.contacts.any((c) => c.deviceId == concurrent.deviceId)) concurrent,
                   ]));
@@ -7464,6 +7474,15 @@ void registerMessengerControllerShard10() {
                 await updateSource('sibling edit');
                 final page = await exchange(0);
                 expect(page['same'], isNull);
+                // One locally stored row the peer cannot decode must not
+                // keep valid edits or the next withdrawal page from arriving.
+                for (final n in [8, 9, 10]) {
+                  expect(
+                    (page['items'] as List).any((e) => e['id'] == book[n].deviceId),
+                    isFalse,
+                  );
+                  expect(receiver.contactByDeviceId(book[n].deviceId)!.alias, book[n].alias);
+                }
                 final last = await exchange(20);
                 expect((last['items'] as List).where((e) => e['withdraw'] != null), hasLength(1));
                 ContactRecord byId(int i) => receiver.contacts.singleWhere((c) => c.deviceId == book[i].deviceId);
@@ -8113,7 +8132,9 @@ void registerMessengerControllerShard10() {
           var observed = false;
           disk.after = (snapshot) async {
             if (!snapshot.conversations.expand((c) => c.messages)
-                .any((m) => m.id == 'during-$change')) return;
+                .any((m) => m.id == 'during-$change')) {
+              return;
+            }
             disk.after = null;
             observed = true;
             if (change == 'key') {
@@ -10127,7 +10148,7 @@ void registerMessengerControllerShard10() {
             }
             // ignore: avoid_print
             print(
-              'M33_FILE bytes=${size} durable=$durable paid=$charges arrivals=$arrivals '
+              'M33_FILE bytes=$size durable=$durable paid=$charges arrivals=$arrivals '
               'resumed_ranges=${resumedOffsets.length} elapsed_ms=${watch.elapsedMilliseconds} '
               'mode=$mode charged=$charged policy_ms=${(elapsed() - start).inMilliseconds}',
             );
@@ -10466,6 +10487,55 @@ void registerMessengerControllerShard10() {
           expect(alice.ownServeTimerCountForTesting, 0);
         },
       );
+
+      test('deleting a served message retires queued blocks and cached handles', () async {
+        final (alice, bob, phone, network, _, advance) = await linkedPair();
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: await fileBytes(),
+          fileName: 'retired.bin',
+        );
+        final id = await waitForFile(
+          alice, bob.identity!.deviceId, 'retired.bin', alice, phone, bob,
+        );
+        final requester = alice.identity!.deviceId;
+        final row = phone.messageForAttachment(id)!;
+        final peer = phone.contacts.single;
+        advance(const Duration(seconds: 10));
+        final fired = <void Function()>[];
+        phone.ownServeTimerForTesting = (wait, fire) {
+          fired.add(fire);
+          return Timer(const Duration(days: 1), fire);
+        };
+        var attempts = 0;
+        network.onAttachmentRange = (path, range, _) async {
+          if (path.$1 == phone.identity!.irohEndpointId &&
+              path.$2 == alice.identity!.irohEndpointId &&
+              range.attachmentId == id) {
+            attempts++;
+          }
+        };
+        Future<void> ask() => phone.serveOwnBlockForTesting(requester, {
+          'attachmentId': id,
+          'index': 0,
+          'senderIrohBinaryVersion': 1,
+        });
+        await ask();
+        expect(attempts, 1);
+        final first = phone.ownServeBusyUntilForTesting(requester)!;
+        await ask();
+        expect(fired, hasLength(1));
+        expect(phone.ownServeTimerCountForTesting, 1);
+        expect(phone.ownServingHeldForTesting(requester, id), isTrue);
+        await phone.deleteMessage(contact: peer, messageId: row.id);
+        expect(phone.ownServeTimerCountForTesting, 0);
+        expect(phone.ownServingHeldForTesting(requester, id), isFalse);
+        expect(phone.ownServeBusyUntilForTesting(requester), first);
+        fired.single();
+        await ask();
+        expect(await phone.ownDeviceServesForTesting(requester, id), isFalse);
+        expect(attempts, 1);
+      });
 
       test(
         'one deferred block spends one turn and revocation cancels it',

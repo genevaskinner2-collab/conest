@@ -1609,6 +1609,106 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    for (final remove in [false, true]) {
+      test(
+        'M29 forwarded group read rechecks membership after a failed store '
+        'remove=$remove',
+        () async {
+          final relay = _FakeRelayClient();
+          Future<MessengerController> create(String name, String host) async {
+            final c = await _createController(
+              relayClient: relay,
+              displayName: name,
+              internetRelayHost: '$host.example',
+              lanAddresses: ['192.168.10.${host.length}'],
+            );
+            addTearDown(c.dispose);
+            return c;
+          }
+
+          final owner = await create('Alice', 'owner');
+          final holder = await create('Bob', 'holder');
+          final author = await create('Carol', 'writer1');
+          final ownerId = owner.identity!.deviceId;
+          final holderId = holder.identity!.deviceId;
+          final authorId = author.identity!.deviceId;
+          await _pairControllers(owner, holder);
+          await _pairControllers(owner, author);
+          await _pairControllers(holder, author);
+          final self = holder.contacts.singleWhere((c) => c.deviceId == ownerId);
+          await holder.updateContactRoutingPreferences(
+            ownerId,
+            self.routing.copyWith(carryForContact: true),
+          );
+          bool consent() => owner.contacts
+              .singleWhere((c) => c.deviceId == holderId)
+              .featureCapabilities
+              .contains(ApplicationCapability.forwardForContactsV1);
+          await settle([owner, holder], until: consent);
+          expect(consent(), isTrue);
+          final group = await owner.createGroup(
+            title: 'Private read',
+            members: owner.contacts,
+          );
+          final id = group.groupId;
+          await settle(
+            [owner, holder, author],
+            until: () => author.groups.isNotEmpty && holder.groups.isNotEmpty,
+          );
+          const body = 'to be acknowledged';
+          await author.sendGroupMessage(groupId: id, body: body);
+          await settle(
+            [owner, holder, author],
+            until: () => owner.messagesForGroup(id).any((m) => m.body == body),
+          );
+          final message = owner.messagesForGroup(id).singleWhere(
+            (m) => m.body == body,
+          );
+          await owner.settleReceiptsForTesting();
+          final first = Completer<void>();
+          final release = Completer<void>();
+          void resume() {
+            if (!release.isCompleted) release.complete();
+          }
+          addTearDown(resume);
+          var forwards = 0;
+          bool forwarding(RelayEnvelope e) =>
+              e.senderDeviceId == ownerId &&
+              e.recipientDeviceId == holderId &&
+              e.kind == 'forward_request' &&
+              e.messageId.startsWith('fwd-read-');
+          relay.storeGateFor = (e) {
+            if (!forwarding(e)) return null;
+            forwards++;
+            if (first.isCompleted) return null;
+            first.complete();
+            return release.future;
+          };
+          relay.shouldFailStore = (_, _, _, _, e) =>
+              (e.kind == 'ack' &&
+                  e.senderDeviceId == ownerId &&
+                  e.recipientDeviceId == authorId &&
+                  e.acknowledgedMessageId == message.id) ||
+              (forwarding(e) && forwards == 1);
+          final reading = owner.markGroupReadThroughMessage(id, message);
+          await first.future.timeout(const Duration(seconds: 8));
+          if (remove) {
+            await owner.removeGroupMember(
+              groupId: id,
+              memberDeviceId: authorId,
+            );
+          }
+          expect(owner.groups.single.hasActiveMember(authorId), !remove);
+          expect(consent(), isTrue);
+          resume();
+          await reading;
+          await owner.settleReceiptsForTesting();
+          expect(forwards, remove ? equals(1) : greaterThan(1));
+          expect(relay.storedEnvelopes.any(forwarding), !remove);
+        },
+      );
+    }
+
     test(
       'M29 revocation during decryption invalidates a signed read receipt',
       timeout: const Timeout(Duration(minutes: 3)),

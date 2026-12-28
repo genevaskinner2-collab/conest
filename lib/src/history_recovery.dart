@@ -54,6 +54,19 @@ extension _HistoryRecovery on MessengerController {
     ]);
   }
 
+  // A newly opened vault can resume a sent request without another
+  // round trip. Save its local exclusions in the same commit as the edit.
+  void _excludePendingHistory(String deviceId, String id) {
+    if (id.isEmpty || id.length > 160) return;
+    final chat = deviceId == identity?.deviceId ? 'saved' : deviceId;
+    for (final slots in _historyAskedAt.values) {
+      final ask = slots[chat];
+      if (ask == null) continue;
+      ask.exclude(id);
+      _historyModified = true;
+    }
+  }
+
   void _captureHistoryRecovery() {
     if (!_historyModified ||
         _historyInactive ||
@@ -82,12 +95,15 @@ extension _HistoryRecovery on MessengerController {
           // The checkpoint is part of the very same commit as the rows.
           // If this snapshot becomes readable, the terminal page is durable.
           if (next != null && next.cursor == null) continue;
-          if (ask.binding == null || ask.binding != _historyBinding(chat)) {
+          if (!ask.restoreAllowed ||
+              ask.binding == null ||
+              ask.binding != _historyBinding(chat)) {
             continue;
           }
           requests.add({
             'chat': chat,
             'subject': ask.binding,
+            if (ask.excluded case final ids?) 'excluded': ids.toList(growable: false),
             if (next == null && !ask.resume) 'rid': ?ask.requestId,
             'generation': ask.generation,
             'attempt': next == null ? ask.tries : 1,
@@ -198,6 +214,18 @@ extension _HistoryRecovery on MessengerController {
             (entry['issue'] == true && tries != 1)) {
           continue;
         }
+        Set<String>? excluded;
+        if (entry.containsKey('excluded')) {
+          final ids = entry['excluded'];
+          if (ids is! List ||
+              ids.isEmpty ||
+              ids.length > _HistoryAsk.maxExclusions ||
+              !ids.every((id) => id is String && id.isNotEmpty && id.length <= 160)) {
+            continue;
+          }
+          excluded = ids.cast<String>().toSet();
+          if (excluded.length != ids.length) continue;
+        }
         final binding = _historyBinding(chat);
         final cursor = raw is Map ? _olderHistoryCursor(raw, null) : null;
         if (raw != null && cursor == null) continue;
@@ -219,7 +247,9 @@ extension _HistoryRecovery on MessengerController {
           _historyCore.nextGeneration(),
           binding,
           request as String?,
-        )..resume = entry['issue'] == true;
+        )
+          ..excluded = excluded
+          ..resume = entry['issue'] == true;
       }
       final queue = waiting
           .whereType<String>()

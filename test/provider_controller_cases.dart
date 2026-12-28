@@ -328,6 +328,25 @@ class _TrialOutbox implements AccountSmtp, ProviderAccess {
       .messagesFor(recipientId)
       .singleWhere((message) => message.attachment?.id == transfer.id);
 
+  // A delivery state can change before the same poll has persisted it.
+  // Finish every poll before the fixture can remove its vault and key.
+  Future<void> waitForDelivery(String reason, {bool pollPeer = false}) async {
+    final elapsed = Stopwatch()..start();
+    do {
+      await Future.wait([
+        transfer.sender.pollNow(),
+        if (pollPeer) transfer.receiver.pollNow(),
+      ]);
+      if (row.state == DeliveryState.delivered ||
+          row.state == DeliveryState.read) {
+        await transfer.sender.flushPendingChanges();
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    } while (elapsed.elapsed < const Duration(seconds: 5));
+    fail(reason);
+  }
+
   Future<MailSubmission> send({String? id}) =>
       transfer.sender.submitRetainedEmail(
         messageId: id ?? row.id,
@@ -385,11 +404,9 @@ void registerProviderControllerCases() {
           ));
           expect(f.stage(), isNotNull);
           await f.receiver.acceptIncomingAttachment(f.id);
-          await _waitForIroh(() {
-            unawaited(sender.pollNow());
-            return smtp.row.state == DeliveryState.delivered ||
-                smtp.row.state == DeliveryState.read;
-          }, reason: 'Missing authenticated file completion after $result');
+          await smtp.waitForDelivery(
+            'Missing authenticated file completion after $result',
+          );
           expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
           expect(await smtp.status(), (
             submission: evidence,

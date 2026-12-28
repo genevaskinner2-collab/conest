@@ -91,6 +91,22 @@ class _HistoryAsk {
   final String? requestId;
   int? dirty;
 
+  // Deletions made while this pull was outstanding travel with the
+  // request, including retries. They never enter a request sent to a peer.
+  static const maxExclusions = 64;
+  Set<String>? excluded;
+  bool restoreAllowed = true;
+
+  void exclude(String id) {
+    final ids = excluded ??= <String>{};
+    if (ids.length >= maxExclusions && !ids.contains(id)) {
+      // Do not recover a request if its guard would have to be truncated.
+      restoreAllowed = false;
+      return;
+    }
+    ids.add(id);
+  }
+
   // A prepared page already occupies this request while the vault write
   // is pending. A second event dispatched before that page cannot answer
   // the continuation, even though its request has yet to be issued.
@@ -322,7 +338,11 @@ extension _HistoryContinuation on MessengerController {
     if (tries > 1 && prior?.dirty != null && identical(prior!.cursor, cursor)) {
       turn.dirty = _historyCore.nextGeneration();
     }
-    turn.index = prior?.index;
+    if (prior != null && prior.binding == binding) {
+      turn.index = prior.index;
+      turn.excluded = prior.excluded;
+      turn.restoreAllowed = prior.restoreAllowed;
+    }
     turns[chat] = turn;
     historyAsksForTesting++;
     _armHistoryTimer(deviceId);
@@ -552,6 +572,7 @@ extension _HistoryContinuation on MessengerController {
         return false;
       }
       if (known.contains(message.id) ||
+          (slot?.excluded ?? deferred?.excluded)?.contains(message.id) == true ||
           !_historyMessageFits(chat, message, participants)) {
         continue;
       }

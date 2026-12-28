@@ -1,10 +1,89 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:conest/src/quiet_route_checks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final first = DateTime.utc(2026, 9);
+
+  test('a reconnect replaces queued peers while older sends drain', () async {
+    final refresh = RouteRefresh<int>();
+    final waiting = <int, Completer<void>>{};
+    final seen = <int>[];
+    final sent = <int>[];
+    var allowed = true;
+    void start(int first, int count, int width) {
+      refresh.replace(
+        Iterable.generate(count, (i) => i + first),
+        parallelism: width,
+        allowed: () => allowed,
+        check: (peer, current) async {
+          seen.add(peer);
+          final gate = waiting[peer] = Completer<void>();
+          await gate.future;
+          if (current()) sent.add(peer);
+        },
+      );
+    }
+
+    Future<void> finish(int peer) async {
+      waiting.remove(peer)!.complete();
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    start(0, 1000, 2);
+    expect(seen, [0, 1]);
+    for (var i = 1; i <= 100; i++) {
+      start(i * 1000, 1000, 2);
+    }
+    expect(seen, [0, 1]);
+    await finish(1);
+    expect(seen.last, 100000);
+    await finish(100000);
+    expect(seen.last, 100001);
+    start(42, 2, 1);
+    await finish(0);
+    expect(seen.last, 100001);
+    await finish(100001);
+    expect(seen.last, 42);
+    await finish(42);
+    await finish(43);
+    expect(sent, [100000, 42, 43]);
+    expect(waiting, isEmpty);
+    start(100, 2, 1);
+    allowed = false;
+    await finish(100);
+    allowed = true;
+    expect(seen.last, 100);
+    start(200, 1, 8);
+    refresh.cancel();
+    await finish(200);
+    expect(sent, [100000, 42, 43]);
+  });
+
+  test('unbounded caller input cannot flood a route refresh', () async {
+    final refresh = RouteRefresh<int>();
+    var running = 0;
+    var peak = 0;
+    var completed = 0;
+    final done = Completer<void>();
+    refresh.replace(
+      Iterable.generate(1000),
+      parallelism: 1000,
+      allowed: () => true,
+      check: (peer, current) async {
+        running++;
+        peak = max(peak, running);
+        await Future<void>.value();
+        running--;
+        if (current() && ++completed == 1000) done.complete();
+      },
+    );
+    await done.future.timeout(const Duration(seconds: 2));
+    expect(peak, 8);
+    expect(completed, 1000);
+  });
 
   testWidgets('one trailing scan wins and offline retires a queued scan', (
     tester,

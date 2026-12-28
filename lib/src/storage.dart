@@ -22,6 +22,7 @@ import 'transfer/file_providers/provider_coordinator.dart'
     show ProviderCoordinator, ProviderClaimAction;
 import 'native_library.dart';
 import 'vault_envelope.dart';
+import 'sync/saved_recovery.dart';
 
 part 'saved_deletion_store.dart';
 part 'vault_validation.dart';

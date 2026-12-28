@@ -120,6 +120,19 @@ void main() {
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
     });
 
+    test('no reservation can run past the last timestamp', () {
+      const end = 8640000000000000000;
+      final now = DateTime.fromMicrosecondsSinceEpoch(end - 1000000, isUtc: true);
+      final gate = OwnDeviceServeGate(now: () => now);
+      expect(gate.admit('one', block, allowed), Duration.zero);
+      final first = gate.busyUntil('one');
+      expect(first!.microsecondsSinceEpoch, end);
+      expect(gate.admit('one', 1, allowed), isNull);
+      expect(gate.busyUntil('one'), same(first));
+      gate.refund('one', block, allowed, reservedUntil: first);
+      expect(gate.busyUntil('one'), now);
+    });
+
     test('a clock set back does not leave hours of debt', () {
       var now = DateTime.utc(2026, 1, 1, 12);
       final gate = OwnDeviceServeGate(now: () => now);

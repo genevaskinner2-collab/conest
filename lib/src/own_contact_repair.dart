@@ -394,6 +394,23 @@ extension OwnContactRepair on MessengerController {
     }, only: peer);
   }
 
+  // A legacy contact may contain fields the wire format does not admit.
+  // Never send a page that would make the receiver reject every other row.
+  static bool _repairText(Object? value, int limit) =>
+      value is String &&
+      value.isNotEmpty &&
+      value.length <= limit &&
+      !_control.hasMatch(value);
+
+  static bool _repairKey(Object? value) {
+    if (value is! String || value.length != 44) return false;
+    try {
+      return base64Decode(value).length == 32;
+    } on FormatException {
+      return false;
+    }
+  }
+
   List<Map<String, Object?>> _projectContacts(int offset, bool mutations) {
     final contacts = _snapshot.contacts;
     final end = min(4096, min(contacts.length, offset + _count));
@@ -404,11 +421,11 @@ extension OwnContactRepair on MessengerController {
           !c.canSendOutbound ||
           c.accountKeysDiffer ||
           !_id.hasMatch(c.deviceId) ||
-          c.accountId.length > 160 ||
-          c.alias.length > 128 ||
-          c.displayName.length > 128 ||
-          c.publicKeyBase64.length != 44 ||
-          c.signingPublicKeyBase64?.length != 44) {
+          !_repairText(c.accountId, 160) ||
+          !_repairText(c.alias, 128) ||
+          !_repairText(c.displayName, 128) ||
+          !_repairKey(c.publicKeyBase64) ||
+          !_repairKey(c.signingPublicKeyBase64)) {
         continue;
       }
       rows.add({
@@ -572,11 +589,6 @@ extension OwnContactRepair on MessengerController {
     final classifications = <ProposalState>[];
     final prior = <ContactRecord?>[];
     var withdrawn = 0;
-    bool text(Object? v, int limit) =>
-        v is String &&
-        v.isNotEmpty &&
-        v.length <= limit &&
-        !_control.hasMatch(v);
     for (final item in rows) {
       if (item is! Map) return;
       final id = item['id'];
@@ -604,21 +616,11 @@ extension OwnContactRepair on MessengerController {
       final key = item['key'];
       final signing = item['signing'];
       if (item.length != 6 ||
-          !text(account, 160) ||
-          !text(item['name'], 128) ||
-          !text(item['alias'], 128) ||
-          key is! String ||
-          key.length != 44 ||
-          signing is! String ||
-          signing.length != 44) {
-        return;
-      }
-      try {
-        if (base64Decode(key).length != 32 ||
-            base64Decode(signing).length != 32) {
-          return;
-        }
-      } on FormatException {
+          !_repairText(account, 160) ||
+          !_repairText(item['name'], 128) ||
+          !_repairText(item['alias'], 128) ||
+          !_repairKey(key) ||
+          !_repairKey(signing)) {
         return;
       }
       classifications.add(

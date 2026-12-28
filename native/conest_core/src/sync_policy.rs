@@ -87,10 +87,80 @@ impl Scope {
     }
 }
 
+/// Microseconds of queued work before and after a capped sync operation.
+/// Time is relative to the observation. No wall clock crosses the boundary.
+/// A refund requires the caller to own the most recent reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pace {
+    Reserve { max_wait: u64 },
+    Refund,
+}
+
+impl Pace {
+    pub fn remaining(self, busy: u64, bytes: u64, rate: u64) -> Option<u64> {
+        const EXACT: u64 = (1 << 53) - 1;
+        if bytes == 0 || rate == 0 || busy > EXACT {
+            return None;
+        }
+        let cost = (u128::from(bytes) * 1_000_000).div_ceil(u128::from(rate));
+        if cost > u128::from(EXACT) {
+            return None;
+        }
+        let cost = cost as u64;
+        match self {
+            Self::Reserve { max_wait } if busy <= max_wait && cost <= EXACT - busy => {
+                Some(busy + cost)
+            }
+            Self::Reserve { .. } => None,
+            Self::Refund => Some(busy.saturating_sub(cost)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Decision::*;
+
+    #[test]
+    fn pacing_checks_wait_before_admission_and_rounds_up() {
+        let pace = Pace::Reserve { max_wait: 3_000 };
+        assert_eq!(pace.remaining(3_000, 1, 4_000_000), Some(3_001));
+        assert_eq!(pace.remaining(3_001, 1, 4_000_000), None);
+        assert_eq!(pace.remaining(0, 0, 1), None);
+        assert_eq!(pace.remaining(0, 1, 0), None);
+        assert_eq!(pace.remaining(0, u64::MAX, 1), None);
+        assert_eq!(pace.remaining(0, u64::MAX, u64::MAX), Some(1_000_000));
+        assert_eq!(Pace::Refund.remaining(11, 3, 262_144), Some(0));
+        assert_eq!(Pace::Refund.remaining(14, 3, 262_144), Some(2));
+        let high = Pace::Reserve { max_wait: u64::MAX };
+        assert_eq!(high.remaining((1 << 53) - 1, 1, 4_000_000), None);
+        assert_eq!(Pace::Refund.remaining(1 << 53, 1, 1), None);
+    }
+
+    #[test]
+    fn one_hundred_mb_requires_twenty_four_steady_turns() {
+        let pace = Pace::Reserve {
+            max_wait: 180_000_000,
+        };
+        let mut bytes = 100_000_000_u64;
+        let mut scheduled = 0;
+        let mut busy = 0;
+        let mut turns = 0;
+        while bytes > 0 {
+            let block = bytes.min(4 << 20);
+            let next = pace.remaining(busy, block, 256 << 10).unwrap();
+            assert_eq!(Pace::Refund.remaining(next, block, 256 << 10), Some(busy));
+            scheduled += busy;
+            busy = next - busy;
+            bytes -= block;
+            turns += 1;
+        }
+        assert_eq!(
+            (turns, scheduled, scheduled + busy),
+            (24, 368_000_000, 381_469_727)
+        );
+    }
 
     #[test]
     fn resources_never_bypass_a_hold_or_grant_unconfirmed_fast() {

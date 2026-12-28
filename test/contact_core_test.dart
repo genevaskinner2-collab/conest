@@ -3,6 +3,29 @@ import 'package:conest/src/contact_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a grant cannot replace a removal or an unapproved pair', () {
+    final expected = Platform.environment['CONEST_CONTACT_LINK_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeLink, expected == '1');
+    for (var flags = 0; flags < 64; flags++) {
+      final result = ContactCore.link(
+        granted: flags & 1 != 0,
+        removed: flags & 2 != 0,
+        known: flags & 4 != 0,
+        protected: flags & 8 != 0,
+        sameIdentity: flags & 16 != 0,
+        replace: flags & 32 != 0,
+      );
+      final expected = switch (flags) {
+        1 || 17 || 33 || 49 => LinkContactAction.importNew,
+        5 || 37 => LinkContactAction.conflict,
+        21 => LinkContactAction.merge,
+        53 => LinkContactAction.replace,
+        _ => LinkContactAction.keepLocal,
+      };
+      expect(result, expected, reason: 'link evidence $flags');
+    }
+  });
+
   test('sibling protocols resolve stale, equal and current exchanges', () {
     final expected =
         Platform.environment['CONEST_PROTOCOLS_NATIVE'] ??

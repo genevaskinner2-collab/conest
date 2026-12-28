@@ -9,6 +9,29 @@ void main() {
   test('the selected sync planner is actually loaded', () {
     final expected = Platform.environment['CONEST_SYNC_POLICY_NATIVE'];
     if (expected != null) expect(SyncPolicyCore.isNative, expected == '1');
+    final pacing = Platform.environment['CONEST_SYNC_PACING_NATIVE'];
+    if (pacing != null) expect(SyncPolicyCore.hasNativePacing, pacing == '1');
+  });
+
+  test('file and history timing preserve exact integer boundaries', () {
+    const exact = (1 << 53) - 1;
+    const largest = 0x7fffffffffffffff;
+    final step = SyncPolicyCore.pacedMicros;
+    expect(step(0, largest, largest, 0), 1000000);
+    expect(step(0, largest, 1, 0), isNull);
+    expect(step(exact, 1, 4000000, exact), isNull);
+    expect(step(exact - 1, 1, 4000000, exact), exact);
+    expect(step(0, 1, 1, -1), isNull);
+    for (final rate in [1, 117, 256 << 10, 4000000]) {
+      for (final bytes in [1, 32, 262143, 4 << 20, 100000000]) {
+        final cost = (bytes * 1000000 + rate - 1) ~/ rate;
+        expect(step(11, bytes, rate, 10), isNull);
+        final next = step(11, bytes, rate, 11);
+        expect(next, 11 + cost);
+        expect(step(next!, bytes, rate, 11, refund: true), 11);
+        expect(step(0, bytes, rate, 0, refund: true), 0);
+      }
+    }
   });
 
   test(

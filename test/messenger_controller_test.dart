@@ -207,6 +207,7 @@ part 'g9_nostr_timeout_cases.dart';
 
 part 'delta_controller_content_tests.dart';
 part 'l10n_controller_cases.dart';
+part 'm33_link_replay_cases.dart';
 part 'contact_scaling_cases.dart';
 part 'courier_folder_cases.dart';
 part 'large_history_benchmark_cases.dart';
@@ -231,6 +232,7 @@ part 'messenger_controller_shard_07_cases.dart';
 part 'messenger_controller_shard_08_cases.dart';
 part 'messenger_controller_shard_09_cases.dart';
 part 'messenger_controller_shard_10_cases.dart';
+part 'm33_transfer_integrity_cases.dart';
 part 'attachment_checkpoint_controller_cases.dart';
 part 'attachment_hedge_controller_cases.dart';
 part 'messenger_controller_shard_11_cases.dart';

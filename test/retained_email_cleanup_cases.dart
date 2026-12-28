@@ -429,11 +429,9 @@ void registerRetainedEmailCleanupCases() {
         expect(await stage(signed), isNotNull);
         final sources = transfer.receiver.blockSourcesForTesting(transfer.id)!;
         await transfer.receiver.acceptIncomingAttachment(transfer.id);
-        await _waitForIroh(() {
-          unawaited(transfer.sender.pollNow());
-          return smtp.row.state == DeliveryState.delivered ||
-              smtp.row.state == DeliveryState.read;
-        }, reason: 'Missing file completion for the scheduled mail handoff');
+        await smtp.waitForDelivery(
+          'Missing file completion for the scheduled mail handoff',
+        );
         expect(inbox.reads, 1);
         expect(inbox.decodes, 1);
         expect(sources.deliveredBy(const BlockSource.retained('email')), 1);
@@ -516,12 +514,10 @@ void registerRetainedEmailCleanupCases() {
         ));
         transfer.relay.shouldFailStore = null;
         await transfer.receiver.acceptIncomingAttachment(transfer.id);
-        await _waitForIroh(() {
-          unawaited(sender.pollNow());
-          unawaited(transfer.receiver.pollNow());
-          return smtp.row.state == DeliveryState.delivered ||
-              smtp.row.state == DeliveryState.read;
-        }, reason: 'Cancelling the extra copy must leave peer download usable');
+        await smtp.waitForDelivery(
+          'Cancelling the extra copy must leave peer download usable',
+          pollPeer: true,
+        );
         expect(
           transfer.receiver.attachmentBytesFor(transfer.id),
           transfer.bytes,
@@ -574,11 +570,9 @@ void registerRetainedEmailCleanupCases() {
       final transfer = smtp.transfer;
       expect(transfer.stage(), isNotNull);
       await transfer.receiver.acceptIncomingAttachment(transfer.id);
-      await _waitForIroh(() {
-        unawaited(transfer.sender.pollNow());
-        return smtp.row.state == DeliveryState.delivered ||
-            smtp.row.state == DeliveryState.read;
-      }, reason: 'Missing file completion for owned-copy cleanup');
+      await smtp.waitForDelivery(
+        'Missing file completion for owned-copy cleanup',
+      );
       expect(transfer.receiver.attachmentBytesFor(transfer.id), transfer.bytes);
     }
 
@@ -615,11 +609,9 @@ void registerRetainedEmailCleanupCases() {
         expect(inbox.stage(offer), isNotNull);
         final sources = transfer.receiver.blockSourcesForTesting(transfer.id)!;
         await transfer.receiver.acceptIncomingAttachment(transfer.id);
-        await _waitForIroh(() {
-          unawaited(transfer.sender.pollNow());
-          return smtp.row.state == DeliveryState.delivered ||
-              smtp.row.state == DeliveryState.read;
-        }, reason: 'Missing file completion for the signed email object');
+        await smtp.waitForDelivery(
+          'Missing file completion for the signed email object',
+        );
         expect(inbox.reads, 1);
         expect(inbox.decodes, 1);
         expect(sources.deliveredBy(const BlockSource.retained('email')), 1);

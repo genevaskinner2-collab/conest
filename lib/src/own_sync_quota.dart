@@ -62,10 +62,10 @@ extension _OwnSyncQuota on MessengerController {
       owner.encryption,
       owner.signing,
     ]);
+    final now = _now();
     final rate = _quotaRate(
       flow == QuotaFlow.sentFile || flow == QuotaFlow.receivedFile,
     );
-    final now = _now();
     if (!identical(ledger, _syncQuota) ||
         owner != _historyOwner(device, account: identity?.accountId)) {
       return null;
@@ -75,8 +75,11 @@ extension _OwnSyncQuota on MessengerController {
 
   Future<void> _saveQuota() => _saveSnapshotSilently(notify: false);
 
-  bool _quotaCurrent(QuotaTicket ticket, bool file) =>
-      !_historyInactive && ticket.permits(_quotaRate(file), _now());
+  bool _quotaCurrent(QuotaTicket ticket, bool file) {
+    if (_historyInactive) return false;
+    final now = _now();
+    return !_historyInactive && ticket.permits(_quotaRate(file), now);
+  }
 
   // A received history page is accounted for in the same encrypted
   // transaction that persists its contents and continuation.

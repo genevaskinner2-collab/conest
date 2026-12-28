@@ -34,6 +34,14 @@ extension _OwnFileScope on MessengerController {
     }
   }
 
+  bool _ownFileCurrent(String chat, String id, AttachmentDescriptor file) {
+    final message = _messageById(chat, id);
+    return message != null &&
+        !message.deleted &&
+        identical(message.attachment, file) &&
+        _automaticOwnFile(chat, file, messageTime: message.createdAt);
+  }
+
   bool _ownTransferAllowed(_InboundAttachmentState state) =>
       _fileSyncPermission.allowed &&
       _ownSyncAllowsChat(state.chatId) &&
@@ -41,6 +49,7 @@ extension _OwnFileScope on MessengerController {
           _automaticOwnFile(state.chatId, state.descriptor));
 
   bool _ownFileAdvertisementAllowed(String id) {
+    if (!_locallyAvailableAttachments.contains(id)) return false;
     final message = messageForAttachment(id);
     final file = message?.attachment;
     if (message == null || file == null || message.deleted) return false;

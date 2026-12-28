@@ -5,7 +5,9 @@ import '../native_library.dart';
 
 typedef _Resources = int Function(int);
 typedef _Scope = int Function(int, int);
-typedef _NativePlan = ({_Resources resources, _Scope scope});
+typedef _Pace = int Function(int, int, int, int);
+typedef _PaceNative = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _NativePlan = ({_Resources resources, _Scope scope, _Pace? pace});
 
 _NativePlan? _bind() {
   const resources = 'conest_sync_resources_v1';
@@ -36,7 +38,17 @@ _NativePlan? _bind() {
         intersect(1, 0) != -1) {
       throw StateError('Sync policy ABI mismatch');
     }
-    return (resources: plan, scope: intersect);
+    const timing = 'conest_sync_pace_v1';
+    final pace = library.providesSymbol(timing)
+        ? library.lookupFunction<_PaceNative, _Pace>(timing, isLeaf: true)
+        : null;
+    if (pace != null &&
+        (pace(7, 1, 262144, 7) != 11 ||
+            pace(11, 1, 262144, 7) != -1 ||
+            pace(11, 1, 262144, -1) != 7)) {
+      throw StateError('Sync pacing ABI mismatch');
+    }
+    return (resources: plan, scope: intersect, pace: pace);
   }
   return null;
 }
@@ -47,6 +59,48 @@ abstract final class SyncPolicyCore {
   static final _native = _bind();
   static bool get isNative => _native != null;
   static final _plans = Uint16List(512);
+
+  static bool get hasNativePacing => _native?.pace != null;
+
+  /// Remaining work after a reservation or its most recent refund. The
+  /// caller owns the clock, timer and reservation identity.
+  static int? pacedMicros(
+    int busy,
+    int bytes,
+    int rate,
+    int maxWait, {
+    bool refund = false,
+  }) {
+    const exact = (1 << 53) - 1;
+    if (busy < 0 || bytes <= 0 || rate <= 0 || maxWait < 0) return null;
+    final step = _native?.pace;
+    if (step != null) {
+      final result = step(busy, bytes, rate, refund ? -1 : maxWait);
+      if (result == -1) return null;
+      if (result < 0 ||
+          result > exact ||
+          (refund ? result > busy : result <= busy || busy > maxWait)) {
+        throw StateError('Invalid sync pacing decision');
+      }
+      return result;
+    }
+
+    // Older builds lack the pacing entry point. Use integer arithmetic
+    // even for a fractional microsecond or an unusually large input.
+    if (busy > exact || (!refund && busy > maxWait)) return null;
+    const us = Duration.microsecondsPerSecond;
+    final int cost;
+    if (bytes <= exact ~/ us) {
+      cost = 1 + (bytes * us - 1) ~/ rate;
+    } else {
+      final scaled = BigInt.from(bytes) * BigInt.from(us);
+      final rounded = BigInt.one + (scaled - BigInt.one) ~/ BigInt.from(rate);
+      if (rounded > BigInt.from(exact)) return null;
+      cost = rounded.toInt();
+    }
+    if (refund) return busy <= cost ? 0 : busy - cost;
+    return cost > exact - busy ? null : busy + cost;
+  }
 
   static int? resources(int flags) {
     final native = _native;

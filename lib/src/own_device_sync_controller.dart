@@ -394,6 +394,7 @@ extension OwnDeviceSyncController on MessengerController {
     final profile = _contactApprovalOwner;
     final single = requests.length == 1 && requests.values.single['cursor'] == null
         ? requests.keys.single : null;
+    final excluded = single == null ? null : at[single]?.excluded;
     final contact = single == null || single == 'saved' || single.startsWith('group:')
         ? null : _contactByDeviceId(single);
     late final Timer timer;
@@ -427,7 +428,9 @@ extension OwnDeviceSyncController on MessengerController {
             // deferred request. A late terminal for the old id cannot win.
             final rid = due.single['rid'] == null ? null : _randomId('req');
             if (rid != null) due.single['rid'] = rid;
-            reply = _DeferredReply(single, owner, profile, contact, asked, start, rid);
+            reply = _DeferredReply(
+              single, owner, profile, contact, asked, start, rid, excluded,
+            );
             _deferredReplies[peer] = reply;
           }
         }
@@ -1122,7 +1125,7 @@ extension OwnDeviceSyncController on MessengerController {
     final accountKey = me.accountKeyPublicBase64;
     late final Timer timer;
     timer = (historyPageTimerForTesting ?? Timer.new)(wait, () {
-      _historyPageTimers.remove(timer);
+      if (_historyPageTimers.remove(timer) != sender.deviceId) return;
       final current = identity;
       final contact = _contactByDeviceId(sender.deviceId);
       final devices = accountDevices;
@@ -1187,7 +1190,7 @@ extension OwnDeviceSyncController on MessengerController {
     final deviceId = requester.deviceId;
     if (_ownServeTimers.length >= 64 ||
         _ownServeTimers.containsKey(key) ||
-        _ownServeTimers.values.where((e) => e.deviceId == deviceId).length >=
+        _ownServeTimers.values.where((e) => e.turn.deviceId == deviceId).length >=
             8) {
       return;
     }
@@ -1199,7 +1202,9 @@ extension OwnDeviceSyncController on MessengerController {
       if (payload['maxIrohBytes'] case final int limit) 'maxIrohBytes': limit,
     };
     turn.deferred = true;
-    final timer = (ownServeTimerForTesting ?? Timer.new)(wait, () {
+    late final Timer timer;
+    timer = (ownServeTimerForTesting ?? Timer.new)(wait, () {
+      if (!identical(_ownServeTimers[key]?.timer, timer)) return;
       _ownServeTimers.remove(key);
       turn.deferred = false;
       final current = _contactByDeviceId(deviceId);
@@ -1220,22 +1225,38 @@ extension OwnDeviceSyncController on MessengerController {
         }),
       );
     });
-    _ownServeTimers[key] = (timer: timer, deviceId: deviceId);
+    _ownServeTimers[key] = (timer: timer, turn: turn);
   }
 
   /// Invalidate cached handles and pending turns at the same time.
-  void _clearOwnServing({String? deviceId}) {
+  void _clearOwnServing({
+    String? deviceId,
+    String? attachmentId,
+    List<Future<void>>? retiring,
+  }) {
     _ownServeTimers.removeWhere((_, entry) {
-      if (deviceId != null && entry.deviceId != deviceId) return false;
+      final turn = entry.turn;
+      if (deviceId != null && turn.deviceId != deviceId) return false;
+      if (attachmentId != null && turn._file.id != attachmentId) return false;
       entry.timer.cancel();
+      turn.deferred = false;
+      turn.finish();
       return true;
     });
     _ownServing.removeWhere((key, state) {
       if (deviceId != null && state.peerDeviceId != deviceId) return false;
+      if (attachmentId != null && state.descriptor.id != attachmentId) return false;
       _ownServingCheckedAt.remove(key);
-      unawaited(state.closeFile());
+      final closed = state.closeFile();
+      if (retiring == null) {
+        unawaited(closed);
+      } else {
+        retiring.add(closed);
+      }
       return true;
     });
+    // Removing one file must leave other files' reservations intact.
+    if (attachmentId != null) return;
     if (deviceId == null) {
       _ownServeGate.clear();
     } else {
@@ -1498,9 +1519,25 @@ class _OwnServeTurn {
 
   bool get reserved => _permission != null;
 
-  Duration? admit(int bytes, SyncPermission permission) {
+  late final AttachmentDescriptor _file;
+  late final String _chat;
+  late final String _message;
+
+  bool matches(_OutboundAttachmentState state) =>
+      identical(_file, state.descriptor) &&
+      _chat == state.chatId &&
+      _message == state.messageId;
+
+  Duration? admit(
+    _OutboundAttachmentState state,
+    int bytes,
+    SyncPermission permission,
+  ) {
     final delay = gate.admit(deviceId, bytes, permission);
     if (delay != null) {
+      _file = state.descriptor;
+      _chat = state.chatId;
+      _message = state.messageId;
       _bytes = bytes;
       _reservedUntil = gate.busyUntil(deviceId);
       _permission = permission;
@@ -1648,7 +1685,9 @@ class _DirectHistoryParticipants {
 }
 
 class _DeferredReply {
-  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks, this.start, this.requestId);
+  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks,
+      this.start, this.requestId, this.excluded);
+  final Set<String>? excluded;
   final String? requestId;
   final String chat;
   final _HistoryOwner owner;
