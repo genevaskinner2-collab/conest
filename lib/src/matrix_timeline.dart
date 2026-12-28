@@ -371,8 +371,11 @@ class MatrixTimeline {
         : null;
     final info = content['info'];
     if (info is Map<String, dynamic>) {
-      item.mimeType = info['mimetype'] as String?;
-      item.sizeBytes = (info['size'] as num?)?.toInt();
+      final mime = info['mimetype'];
+      final size = info['size'];
+      final validSize = size is num && size.isFinite && size >= 0;
+      item.mimeType = mime is String ? mime : null;
+      item.sizeBytes = validSize ? size.toInt() : null;
     } else {
       // Edits reuse the item, so discard metadata from the previous file.
       item.mimeType = null;
