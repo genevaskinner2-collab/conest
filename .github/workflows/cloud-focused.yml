@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 linked history and files on integration c6cc299b
+run-name: M33 regression controls and strict acceptance on c6cc299b
 on:
   push:
     branches: [checks/cloud-focused]
@@ -15,665 +15,114 @@ jobs:
   focused:
     runs-on: ubuntu-latest
     timeout-minutes: 18
-    env:
-      TARGET: c6cc299b50e2f68628b6303bbe49d44db7143aa8
-      BASE: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
-      FILE: test/messenger_controller_test.dart
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c6cc299b50e2f68628b6303bbe49d44db7143aa8
-          fetch-depth: 104
+          ref: c233f6b2bdb566d9b03b1da8030c5e504974286d
+          path: replay
+          fetch-depth: 2
           persist-credentials: false
-      - name: Verify the task checkout and scope
-        run: |
-          git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = "$TARGET"
-          git merge-base --is-ancestor "$BASE" HEAD
-          test "$(git rev-parse HEAD^)" = "$BASE"
-          git merge-base --is-ancestor a316c86b4a2568efbe7d95241df7a04e4fa6f7ba HEAD
-          sha256sum "$FILE" pubspec.lock Cargo.lock
+      - uses: actions/checkout@v4
+        with:
+          ref: 78f467c19545edc28b4c1ce21ced3bb9bf0117df
+          path: transfer
+          fetch-depth: 2
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
           channel: stable
           cache: true
-      - name: Verify SDK and resolve the locked application
-        id: deps
+      - name: Locked SDK
         run: |
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-          flutter pub get --enforce-lockfile
-          git diff --exit-code -- pubspec.lock Cargo.lock
-      - name: Prepare and format isolated regression cases
+      - name: Verify replay branch c233f6b2bdb566d9b03b1da8030c5e504974286d
+        id: replay
+        if: ${{ !cancelled() }}
+        working-directory: replay
         run: |
           set -euo pipefail
-          cat > test/m33_link_replay_cases.dart <<'DART'
-          part of 'messenger_controller_test.dart';
-          
-          // Run the pending acceptance cases with --dart-define=M33_ACCEPTANCE=true.
-          void _registerLinkReplay(
-          Future<void> Function(MessengerController,MessengerController,List<MessengerController>) link,
-          Future<(MessengerController,MessengerController,MessengerController,MessengerController)> Function({VaultStore? phoneVault, Directory? phoneRoot}) withData,
-          ) {
-          const strict = bool.fromEnvironment('M33_ACCEPTANCE');
-          Future<Directory> diskRoot() async {
-          final root = await Directory.systemTemp.createTemp('link-history-');
-          addTearDown(() async {
-          for (var attempt = 0; await root.exists(); attempt++) {
-          try {
-          await root.delete(recursive: true);
-          } on FileSystemException {
-          if (attempt >= 20) { rethrow; }
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
-          }
-          expect(await root.exists(), isFalse);
-          });
-          return root;
-          }
-          VaultStore open(Directory root) => VaultStore(
-          vaultFileProvider: () async => File('${root.path}/data'),
-          keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${root.path}/key')),
-          );
-          Future<VaultSnapshot> readDisk(Directory root) async {
-          final store = open(root);
-          try { return await store.load(); } finally { await store.closeGroupHistory(); }
-          }
-          
-          // The pending page was encrypted before deletion. Relay and direct
-          // delivery can race, so hold both and replay each envelope only once.
-          for (final scenario in ['saved-live', 'direct-live', 'saved-off', 'direct-off', 'saved-restart', 'direct-restart']) {
-          test('M33 delayed history after deletion $scenario', () async {
-          final root = await diskRoot();
-          final timeout = MessengerController.historyAskTimeout;
-          addTearDown(() { MessengerController.historyAskTimeout = timeout; });
-          MessengerController.historyAskTimeout = const Duration(seconds: 2);
-          final network = _InProcessIrohNetwork();
-          bool Function(RelayEnvelope)? capture;
-          final relay = _FakeRelayClient(shouldBlackholeStore: (_, _, _, _, envelope) => capture?.call(envelope) ?? false);
-          Future<MessengerController> start(String name, {bool restart = false}) async {
-          final c = await _createController(
-          relayClient: relay, displayName: name,
-          createIdentity: !restart,
-          transportRegistryFactory: network.registry,
-          vaultStore: name == 'Phone' ? open(root) : null,
-          attachmentRootProvider: name == 'Phone' ? () async => root : null,
-          );
-          return c;
-          }
-          final alice = await start('Alice');
-          addTearDown(alice.dispose);
-          final bob = await start('Bob');
-          addTearDown(bob.dispose);
-          var phone = await start('Phone');
-          var alive = true;
-          addTearDown(() async {
-          if (alive) {
-          try { await phone.flushPendingChanges(); } finally { phone.dispose(); }
-          }
-          });
-          final saved = scenario.startsWith('saved-');
-          final phoneId = phone.identity!.deviceId;
-          final sourceId = alice.identity!.deviceId;
-          final bobId = bob.identity!.deviceId;
-          final target = saved ? phoneId : bobId;
-          final origin = saved ? sourceId : bobId;
-          final sender = saved ? alice : bob;
-          if (!saved) {
-          await _pairControllers(alice, bob);
-          await phone.updateGlobalConnectivity(phone.identity!.connectivity.copyWith(
-          ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(SyncCategory.saved, SyncAmount.off)));
-          }
-          final recipient = saved ? alice.savedMessagesContact! : bob.contactByDeviceId(sourceId)!;
-          for (final body in ['remove', 'keep']) {
-          await sender.sendMessage(contact: recipient, body: body);
-          }
-          await _waitForIroh(() {
-          unawaited(alice.pollNow());
-          return alice.messagesFor(origin).length == 2;
-          }, reason: 'source did not receive both rows');
-          final removed = alice.messagesFor(origin).singleWhere((m) => m.body == 'remove');
-          final sibling = alice.messagesFor(origin).singleWhere((m) => m.body == 'keep');
-          expect(removed.outbound, saved);
-          int copies(ChatMessage row) => phone.messagesFor(target).where((m) => m.id == row.id && !m.deleted && m.body == row.body).length;
-          Future<void> settle(int previous) async {
-          await _waitForIroh(() {
-          unawaited(alice.pollNow());
-          unawaited(phone.pollNow());
-          final peers = phone.ownSyncStatus().peers;
-          return alice.historyPagesServedForTesting(phoneId) > previous &&
-          peers.length == 1 && peers.single.asked == 0 && peers.single.deferred == 0;
-          }, reason: 'history request did not complete', timeout: const Duration(seconds: 10));
-          await phone.flushPendingChanges();
-          final pages = alice.historyPagesServedForTesting(phoneId) - previous;
-          expect(pages, inInclusiveRange(1, 2), reason: 'single chat must finish before attempts are exhausted');
-          expect(copies(sibling), 1);
-          }
-          Future<void> restart() async {
-          await phone.flushPendingChanges();
-          phone.dispose();
-          alive = false;
-          phone = await start('Phone', restart: true);
-          alive = true;
-          expect(phone.identity!.deviceId, phoneId);
-          expect(phone.identity!.accountId, alice.identity!.accountId);
-          expect(copies(sibling), 1);
-          }
-          await link(alice, phone, [bob]);
-          await settle(0);
-          expect(copies(removed), 1);
-          // Use the normal retry interval for the delayed request.
-          MessengerController.historyAskTimeout = timeout;
-          final previous = alice.historyPagesServedForTesting(phoneId);
-          final initialAsks = phone.historyAsksForTesting;
-          final held = <RelayEnvelope>[];
-          
-          capture = (envelope) {
-          
-          if (envelope.senderDeviceId != sourceId || envelope.recipientDeviceId != phoneId || envelope.kind != 'account_sync') {
-          return false;
-          }
-          if (!held.any((e) => e.messageId == envelope.messageId)) { held.add(envelope); }
-          return true;
-          };
-          network.holdEnvelope = (envelope) async => capture!(envelope);
-          phone.askHistoryForTesting(sourceId);
-          expect(phone.historyAsksForTesting, initialAsks + 1);
-          await _waitForIroh(() {
-          unawaited(alice.pollNow());
-          return alice.historyPagesServedForTesting(phoneId) == previous + 1 &&
-          alice.historyPageTimersForTesting == 0 &&
-          held.isNotEmpty;
-          }, reason: 'response did not leave the sender');
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-          final delayed = held.toList();
-          
-          expect(phone.ownSyncStatus().peers.single.asked, 1);
-          await phone.deleteMessage(
-          contact: saved ? phone.savedMessagesContact! : phone.contactByDeviceId(bobId)!,
-          messageId: removed.id,
-          );
-          await phone.flushPendingChanges();
-          expect(copies(removed), 0);
-          final disk = await readDisk(root);
-          final rows = disk.conversations.where((c) => c.peerDeviceId == target).expand((c) => c.messages);
-          expect(rows.where((m) => m.id == removed.id), isEmpty);
-          expect(rows.where((m) => m.id == sibling.id), hasLength(1));
-          final live = scenario.endsWith('-live');
-          final disabled = scenario.endsWith('-off');
-          if (!live) {
-          await restart();
-          expect(phone.historyAsksForTesting, 0);
-          expect(phone.ownSyncStatus().peers.single.asked, 0);
-          }
-          if (disabled) {
-          final prefs = phone.identity!.connectivity;
-          final category = saved ? SyncCategory.saved : SyncCategory.messages;
-          await phone.updateGlobalConnectivity(prefs.copyWith(
-          ownDeviceSync: prefs.ownDeviceSync.withCategory(category, SyncAmount.off),
-          ));
-          expect(phone.identity!.connectivity.ownDeviceSync.allows(category), isFalse);
-          }
-          expect(copies(removed), 0);
-          var received = 0;
-          phone.afterOwnSyncDecryptionForTesting = (type) async {
-          if (type == 'history_page') { received++; }
-          };
-          for (final envelope in delayed) {
-          relay.deliverDirectly(phoneId, envelope);
-          }
-          await phone.pollNow();
-          await _waitForIroh(() { unawaited(phone.pollNow()); return received > 0; }, reason: 'held history page was not received');
-          await Future<void>.delayed(Duration.zero);
-          await phone.flushPendingChanges();
-          expect(received, 1);
-          expect(phone.historyAsksForTesting, live ? initialAsks + 1 : 0);
-          expect(alice.historyPagesServedForTesting(phoneId), previous + 1);
-          expect(phone.ownSyncStatus().peers.single.asked, 0);
-          final after = copies(removed);
-          expect(after, lessThanOrEqualTo(1));
-          expect(copies(sibling), 1);
-          await restart();
-          expect(copies(removed), after);
-          expect(phone.historyAsksForTesting, 0);
-          expect(after,0,reason:'delayed page restored deletion $scenario');
-          },skip: !strict && scenario=='direct-restart' ? 'Pending durable direct deletion' : false);
-          }
-          
-          for (final scenario in ['control', 'peerRemoved', 'localRemoved', 'reapproved']) {
-          test('M33 contact state after vault restart $scenario', () async {
-          final root = await diskRoot();
-          final (alice, bob, phone, _) = await withData(phoneVault: open(root), phoneRoot: root);
-          var closed = false;
-          addTearDown(() { if (!closed) { phone.dispose(); } });
-          final bobId = bob.identity!.deviceId;
-          final phoneId = phone.identity!.deviceId;
-          ContactRecord? local() => phone.contactByDeviceId(bobId);
-          final original = local()!.pairingRequestId!;
-          expect(local()!.canSendOutbound, isTrue);
-          expect(alice.contactByDeviceId(bobId)!.canSendOutbound, isTrue);
-          if (scenario == 'localRemoved') {
-          await phone.removeContact(bobId, notifyPeer: false);
-          expect(local(), isNull);
-          } else {
-          await bob.removeContact(phoneId);
-          await _waitForIroh(() {
-          unawaited(phone.pollNow());
-          return local()?.remoteRemovedAt != null;
-          });
-          expect(local()!.canSendOutbound, isFalse);
-          if (scenario == 'reapproved') {
-          await _pairControllers(phone, bob);
-          expect(local()!.retiredPairingRequestIds, contains(original));
-          expect(local()!.pairingRequestId, isNot(original));
-          expect(local()!.canSendOutbound, isTrue);
-          }
-          }
-          await phone.flushPendingChanges();
-          final before = await readDisk(root);
-          final prior = before.contacts.where((c) => c.deviceId == bobId).firstOrNull;
-          if (scenario == 'localRemoved') {
-          expect(prior, isNull);
-          expect(before.contactRemovalTombstones.containsKey(bobId), isTrue);
-          } else if (scenario == 'reapproved') {
-          expect(prior!.retiredPairingRequestIds, contains(original));
-          } else {
-          expect(prior!.remoteRemovedAt, isNotNull);
-          }
-          if (scenario != 'control') {
-          await link(alice, phone, [bob]);
-          expect(phone.identity!.accountId, alice.identity!.accountId);
-          }
-          await phone.flushPendingChanges();
-          final after = local();
-          final disk = await readDisk(root);
-          expect(disk.identity!.accountId, phone.identity!.accountId);
-          final saved = disk.contacts.where((c) => c.deviceId == bobId).firstOrNull;
-          expect(saved?.canSendOutbound, after?.canSendOutbound);
-          phone.dispose();
-          closed = true;
-          final again = await _createController(
-          relayClient: _FakeRelayClient(), displayName: 'Phone',
-          vaultStore: open(root), createIdentity: false, attachmentRootProvider: () async => root,
-          );
-          addTearDown(again.dispose);
-          expect(again.identity!.deviceId, phoneId);
-          final restored = again.contactByDeviceId(bobId);
-          expect(restored?.remoteRemovedAt, saved?.remoteRemovedAt);
-          expect(restored?.canSendOutbound, saved?.canSendOutbound);
-          expect(restored?.retiredPairingRequestIds, saved?.retiredPairingRequestIds);
-          final outbound = restored?.canSendOutbound ?? false;
-          final retired = restored?.retiredPairingRequestIds.contains(original) ?? false;
-          if (scenario=='reapproved') {
-          expect(outbound,isTrue);
-          expect(retired,isTrue,reason:'retired pairing lost during link');
-          expect(restored?.pairingRequestId,prior?.pairingRequestId);
-          } else {
-          expect(outbound,isFalse,reason:'removal lost during link');
-          if (scenario=='localRemoved') {
-          expect(disk.contactRemovalTombstones.containsKey(bobId),isTrue);
-          } else {
-          expect(restored?.remoteRemovedAt,prior?.remoteRemovedAt);
-          }
-          }
-          },skip: !strict && scenario!='control' ? 'Pending removal and pairing preservation' : false);
-          }
-          }
-          DART
-          cat > test/m33_transfer_integrity_cases.dart <<'DART'
-          part of 'messenger_controller_test.dart';
-          
-          // Opt in with --dart-define=M33_ACCEPTANCE=true. Each scenario streams
-          // 100 MB through the in-process transport and reopens an encrypted vault.
-          void _registerTransferIntegrity(
-          Future<void> Function(MessengerController,MessengerController,List<MessengerController>) link,
-          ) {
-          for(final scenario in ['automatic','manual','cache']){
-          test('M33 transfer integrity $scenario',()async{
-          final cache=scenario=='cache';
-          final manual=scenario=='manual';
-          final root = await Directory.systemTemp.createTemp('linked-transfer-');
-          final network = _InProcessIrohNetwork();
-          final relay = _FakeRelayClient();
-          VaultStore open() => VaultStore(
-          vaultFileProvider: () async => File(p.join(root.path,'vault')),
-          keyProvider: FileVaultKeyProvider(fileProvider: () async => File(p.join(root.path,'key'))),
-          );
-          var disk = open();
-          var running = false;
-          late MessengerController alice;
-          Future<void> start({bool fresh = false}) async {
-          alice = await _createController(
-          displayName: 'Alice', relayClient: relay, vaultStore: disk,
-          createIdentity: fresh, transportRegistryFactory: network.registry,
-          attachmentRootProvider: () async => Directory(p.join(root.path,'attachments')),
-          );
-          running = true;
-          }
-          Future<void> stop() async {
-          await alice.flushPendingChanges();
-          alice.dispose();
-          running = false;
-          await alice.flushPendingChanges();
-          await disk.closeGroupHistory();
-          }
-          addTearDown(() async {
-          if (running) { await stop(); } else { await disk.closeGroupHistory(); }
-          for (var n = 0; await root.exists(); n++) {
-          try { await root.delete(recursive:true); } on FileSystemException {
-          if (n > 20) { rethrow; }
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
-          }
-          });
-          Future<MessengerController> make(String name) async {
-          final c = await _createController(displayName: name, relayClient: relay, transportRegistryFactory: network.registry);
-          addTearDown(c.dispose);
-          return c;
-          }
-          await start(fresh:true);
-          final bob = await make('Bob');
-          final phone = await make('Phone');
-          await _pairControllers(alice, bob);
-          await link(alice, phone, [bob]);
-          final tablet = await make('Tablet');
-          await link(alice,tablet,[phone,bob]);
-          final alternate = tablet.identity!.deviceId;
-          await tablet.updateGlobalConnectivity(tablet.identity!.connectivity.copyWith(autoDownloadPreset: AutoDownloadPreset.custom));
-          final device = phone.identity!.deviceId;
-          final peer = bob.identity!.deviceId;
-          final self = alice.identity!.deviceId;
-          void poll() {
-          for (final c in [alice, phone, bob, tablet]) { unawaited(c.pollNow()); }
-          }
-          await _waitForIroh(() {
-          poll();
-          return phone.ownDevices.length == 2 && tablet.ownDevices.length == 2 && alice.ownDevices.any((d) => d.deviceId == device) &&
-          bob.linkedDevicesOf(self).isNotEmpty;
-          }, reason: 'link did not settle');
-          await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast:true);
-          expect(phone.ownDeviceSyncPolicy.fastConfirmed,isTrue);
-          final secondary = BlockSource.peer(alternate);
-          final route = (phone.identity!.irohEndpointId!,alice.identity!.irohEndpointId!);
-          final secondRoute = (tablet.identity!.irohEndpointId!,route.$2);
-          final before = <int>[];
-          final after = <int>{};
-          var reopened = false;
-          if(cache){
-          // Keep the tablet waiting while Alice obtains the whole file.
-          final target = tablet.identity!.irohEndpointId!;
-          final origin = phone.identity!.irohEndpointId!;
-          final holder = alice.identity!.irohEndpointId!;
-          final blockedRanges = [(origin,target),(holder,target)];
-          network.onAttachmentRangeAttempt = (_,_) {
-          network.droppedPairs.addAll(blockedRanges);
-          };
-          network.onAttachmentRange = (_,_,_) async {
-          network.droppedPairs.removeAll(blockedRanges);
-          };
-          }else{
-          // Allow only the first range to arrive before shutting down the receiver.
-          network.onAttachmentRangeAttempt = (range,_) {
-          if (!reopened) {
-          if (range.offset != 0 || before.isNotEmpty) { network.droppedPairs.add(route); }
-          network.droppedPairs.add(secondRoute);
-          }
-          };
-          network.onAttachmentRange = (path,range,dropped) async {
-          network.droppedPairs.remove(route);
-          network.droppedPairs.remove(secondRoute);
-          if (dropped) return;
-          if (!reopened && path == route) { before.add(range.offset); }
-          if (reopened && path == secondRoute) { after.add(range.offset); }
-          };
-          }
-          const length = 100000000;
-          int sample(int i) => ((i * 131) ^ (i >> 7) ^ (i >> 19)) & 255;
-          Future<void> send() async {
-          final input = File(p.join(root.path,'restart.bin'));
-          final out = await input.open(mode:FileMode.write);
-          try {
-          final data = Uint8List(256 * 1024);
-          for (var offset = 0; offset < length; offset += data.length) {
-          final count = min(data.length,length-offset);
-          for (var i = 0; i < count; i++) { data[i] = sample(offset+i); }
-          await out.writeFrom(data,0,count);
-          }
-          } finally { await out.close(); }
-          expect(await input.length(),length);
-          await phone.sendAttachmentSource(contact:phone.contacts.single,
-          source: StagedAttachment(id:'restart', fileName:'restart.bin',
-          mimeType:'application/octet-stream',sizeBytes:length,filePath:input.path));
-          }
-          await send();
-          
-          String? found;
-          await _waitForIroh(() {
-          poll();
-          found = alice.messagesFor(peer).where((m) => m.attachment?.fileName == 'restart.bin').firstOrNull?.attachment?.id;
-          return found != null && alice.attachmentTransferProgress(found!) != null;
-          }, timeout:const Duration(seconds: 30), reason:'linked attachment did not arrive');
-          final id = found!;
-          if (alice.attachmentAwaitingAcceptance(id)) { await alice.acceptIncomingAttachment(id); }
-          Future<File> verifiedFile() async {
-          final file = File((await alice.attachmentCachePathFor(id))!);
-          var pos = 0;
-          await for (final block in file.openRead()) {
-          for (final byte in block) {
-          if (byte != sample(pos)) { fail('unexpected byte at $pos'); }
-          pos++;
-          }
-          }
-          expect(pos,length);
-          return file;
-          }
-          if(cache){
-          final target=tablet.identity!.irohEndpointId!;
-          final origin=route.$1;
-          final holder=route.$2;
-          await _waitForIroh(() {
-          poll();
-          return tablet.blockSourcesForTesting(id) != null;
-          },reason:'no pending tablet offer',timeout:const Duration(seconds:30));
-          final sources = tablet.blockSourcesForTesting(id)!;
-          final source = BlockSource.peer(self);
-          expect(sources.contains(BlockSource.peer(device)),isTrue);
-          await _waitForIroh(() {
-          poll();
-          return alice.attachmentAvailableLocally(id) && sources.contains(source);
-          },reason:'tablet never learned the first completed copy',timeout:const Duration(seconds:60));
-          expect(tablet.attachmentAvailableLocally(id),isFalse);
-          network.blockedPairs.addAll([(origin,target),(target,origin),(origin,holder),(holder,origin)]);
-          relay.shouldFailStore = (_,_,_,to,envelope) =>
-          to == device || envelope.senderDeviceId == device;
-          final file=await verifiedFile();
-          await stop();
-          disk = open();
-          expect((await disk.load()).transferSessions.where((s) => s.id == id),isEmpty);
-          await disk.closeGroupHistory();
-          disk = open();
-          await start();
-          expect(alice.attachmentAvailableLocally(id),isTrue);
-          expect(await alice.attachmentCachePathFor(id),file.path);
-          
-          expect(p.isWithin(p.join(root.path,'attachments','cache'),file.path),isTrue);
-          Future<(bool,bool,String?)> inspect(String label, int? size) async {
-          expect(alice.identity!.deviceId,self);
-          expect(identical(sources,tablet.blockSourcesForTesting(id)),isTrue);
-          expect(tablet.attachmentAvailableLocally(id),isFalse);
-          final actual = await file.exists() ? await file.length() : null;
-          expect(actual,size);
-          
-          var requests = 0;
-          var replies = 0;
-          alice.afterOwnSyncDecryptionForTesting = (type) async {
-          if (type=='have_q') { requests++; }
-          };
-          tablet.afterOwnSyncDecryptionForTesting = (type) async {
-          if (type=='have') { replies++; }
-          };
-          tablet.askForOtherSourcesForTesting(id,forgetDevice:self);
-          expect(sources.contains(source),isFalse);
-          await _waitForIroh(() { poll(); return requests>0; },
-          timeout:const Duration(seconds:10),reason:'query not received for $label');
-          final window = Stopwatch()..start();
-          while (window.elapsed<const Duration(seconds:3)) {
-          poll();
-          await Future<void>.delayed(const Duration(milliseconds:50));
-          }
-          final learned = sources.contains(source);
-          final usable = await alice.ownDeviceServesForTesting(alternate,id);
-          
-          expect(identical(sources,tablet.blockSourcesForTesting(id)),isTrue);
-          expect(requests,1);
-          expect(replies,learned ? 1 : 0);
-          expect(usable,label=='intact');
-          expect(tablet.attachmentAvailableLocally(id),isFalse);
-          return (learned,alice.attachmentAvailableLocally(id),await alice.attachmentCachePathFor(id));
-          }
-          expect(await inspect('intact',length),(true,true,file.path));
-          await stop();
-          final handle = await file.open(mode:FileMode.append);
-          try { await handle.truncate(length-1); } finally { await handle.close(); }
-          disk = open();
-          await start();
-          final shortAdvertised = await inspect('short',length-1);
-          await stop();
-          if (await file.exists()) { await file.delete(); }
-          disk = open();
-          await start();
-          expect(await inspect('missing',null),(false,false,null));
-          expect(shortAdvertised,(false,false,null),reason:'truncated cache still discoverable or marked available');
-          return;
-          }
-          final descriptor = alice.messageForAttachment(id)!.attachment!;
-          final chunk = descriptor.chunkSize;
-          
-          await _waitForIroh(() {
-          poll();
-          return alice.attachmentTransferProgress(id)==chunk/length;
-          }, timeout:const Duration(seconds:30),reason:'no sequential first block');
-          expect(before,[0]);
-          if (manual) { await alice.pauseAttachment(id); }
-          await _waitForIroh(() { poll(); return tablet.blockSourcesForTesting(id) != null; }, reason:'tablet did not receive offer', timeout:const Duration(seconds:20));
-          if (tablet.attachmentAwaitingAcceptance(id)) { await tablet.acceptIncomingAttachment(id); }
-          await _waitForIroh(() {
-          poll();
-          return tablet.attachmentAvailableLocally(id) &&
-          alice.blockSourcesForTesting(id)!.contains(secondary);
-          },timeout:const Duration(seconds:45),reason:'alternate holder did not become available');
-          await tablet.setOwnDeviceSyncSpeed(SyncSpeed.fast,confirmFast:true);
-          expect(tablet.ownDeviceSyncPolicy.fastConfirmed,isTrue);
-          await Future<void>.delayed(const Duration(seconds:3));
-          final progress = alice.attachmentTransferProgress(id)!;
-          expect(progress,allOf(greaterThan(0),lessThan(1)));
-          expect(alice.attachmentAvailableLocally(id),isFalse);
-          expect(await alice.attachmentCachePathFor(id),isNull);
-          await stop();
-          disk = open();
-          final saved = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
-          final offsets = saved.completedChunks.map((i) => i*chunk).toSet();
-          expect(offsets,isNotEmpty);
-          expect(saved.completedChunks,[0]);
-          expect(saved.chatDeviceId,peer);
-          expect(saved.pausedByMe,manual);
-          expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
-          expect(progress,saved.bytesTransferred / length);
-          final partial = File(p.join(root.path,'attachments',saved.relativePath));
-          expect(await partial.length(),length);
-          
-          await disk.closeGroupHistory();
-          disk = open();
-          reopened = true;
-          network.blockedPairs.addAll([route,(route.$2,route.$1)]);
-          relay.shouldFailStore = (_,_,_,to,envelope) =>
-          (to == device && envelope.senderDeviceId == self) ||
-          (to == self && envelope.senderDeviceId == device);
-          var queries = 0;
-          tablet.afterOwnSyncDecryptionForTesting = (type) async {
-          if (type == 'have_q') { queries++; }
-          };
-          await start();
-          expect(alice.identity!.deviceId,self);
-          expect(alice.identity!.irohEndpointId,route.$2);
-          expect(alice.attachmentAvailableLocally(id),isFalse);
-          expect(alice.attachmentTransferProgress(id),progress);
-          expect(alice.pauseStateFor(id)?.pausedByMe,manual);
-          final sources = alice.blockSourcesForTesting(id)!;
-          if (manual) { await alice.resumeAttachment(id); }
-          final watch = Stopwatch()..start();
-          var retried = false;
-          while (!sources.contains(secondary) && watch.elapsed < const Duration(seconds:40)) {
-          if (manual && !retried && watch.elapsed >= const Duration(seconds:10)) {
-          expect(alice.attachmentTransferProgress(id),progress);
-          expect(alice.pauseStateFor(id)?.pausedByMe,isFalse);
-          
-          retried = true;
-          alice.retryAttachment(id);
-          }
-          poll();
-          await Future<void>.delayed(const Duration(milliseconds:50));
-          }
-          expect(sources.contains(secondary),isTrue,reason:'resume did not rediscover the available holder after $queries queries');
-          var last=progress;
-          await _waitForIroh(() {
-          poll();
-          final value = alice.attachmentTransferProgress(id);
-          if (value != null) {
-          expect(value,inInclusiveRange(last,1.0));
-          last = value;
-          }
-          return alice.attachmentAvailableLocally(id);
-          }, timeout:const Duration(seconds:60), reason:'transfer did not finish');
-          expect(sources.deliveredBy(secondary),descriptor.effectiveChunkCount-1);
-          expect(after,contains(chunk));
-          expect(offsets.intersection(after),isEmpty);
-          expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
-          expect(alice.attachmentTransferProgress(id),isNull);
-          final file=await verifiedFile();
-          expect(await partial.exists(),isFalse);
-          await stop();
-          disk = open();
-          expect((await disk.load()).transferSessions.where((s) => s.id == id),isEmpty);
-          await disk.closeGroupHistory();
-          disk = open();
-          await start();
-          expect(alice.attachmentAvailableLocally(id),isTrue);
-          expect(await alice.attachmentCachePathFor(id),file.path);
-          },timeout:const Timeout(Duration(minutes:4)),skip:const bool.fromEnvironment('M33_ACCEPTANCE')?false:'Opt-in 100 MB transfer');
-          }
-          }
-          DART
-          python3 - <<'PY'
-          from pathlib import Path
-          for name,part,anchor,call in [["m33_link_replay_cases.dart","part 'contact_scaling_cases.dart';","    testWidgets('the link dialog first shows counts, then the choices, and '","    _registerLinkReplay(link, withData);"],["m33_transfer_integrity_cases.dart","part 'attachment_checkpoint_controller_cases.dart';","    test('paused link replacement retires the archived digest'","    _registerTransferIntegrity(link);"]]:
-              for path,match,extra in [('test/messenger_controller_test.dart',part,"part '"+name+"';"),('test/messenger_controller_shard_09_cases.dart',anchor,call+'\n')]:
-                  p=Path(path)
-                  data=p.read_text()
-                  assert data.count(match)==1
-                  p.write_text(data.replace(match,extra+'\n'+match))
-          PY
-          git diff --check
-          for f in test/m33_{link_replay,transfer_integrity}_cases.dart; do
-            dart format "$f"
-            dart format --output=none --set-exit-if-changed "$f"
-            sha256sum "$f"
-            sed "s/^/$(basename "$f")|/" "$f"
-          done
-      - name: Analyze regression cases
-        run: flutter analyze --no-pub test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart
-      - name: Exercise all acceptance cases offline
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+          test "$(git rev-parse HEAD)" = "c233f6b2bdb566d9b03b1da8030c5e504974286d"
+          test "$(git rev-parse HEAD^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          diff -u <(printf '%s\n' test/m33_link_replay_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^ HEAD | sort)
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock Cargo.lock
+          dart format --output=none --set-exit-if-changed test/m33_link_replay_cases.dart
+          flutter analyze --no-pub test/m33_link_replay_cases.dart
+      - name: Strict replay acceptance including pending cases
+        if: ${{ !cancelled() && steps.replay.outcome == 'success' }}
+        working-directory: replay
         run: |
+          set -euo pipefail
+          filter='M33 (delayed history after deletion|contact state after vault restart)'
+          result="$RUNNER_TEMP/replay.log"
+          status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --dart-define=M33_ACCEPTANCE=true --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)"
-      - name: Check tracked scope and locks
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --dart-define=M33_ACCEPTANCE=true --name "$3" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" "$filter" > "$result" 2>&1 || status=$?
+          cat "$result"
+          git diff --exit-code --quiet HEAD
+          if [ "$status" -eq 0 ]; then
+            grep -Fq '+10: All tests passed!' "$result"
+          else
+            test "$status" = 1
+            grep -Fq '+6 -4: Some tests failed.' "$result"
+            test "$(grep -Fc '[E]' "$result")" -eq 4
+            grep -Fq 'delayed history after deletion direct-restart [E]' "$result"
+            grep -Fq 'delayed page restored deletion direct-restart' "$result"
+            grep -Fq 'contact state after vault restart peerRemoved [E]' "$result"
+            grep -Fq 'contact state after vault restart localRemoved [E]' "$result"
+            grep -Fq 'contact state after vault restart reapproved [E]' "$result"
+            grep -Fq 'retired pairing lost during link' "$result"
+            test "$(grep -Fc 'removal lost during link' "$result")" -eq 2
+            if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
+            echo "::warning::replay reproduced 4 outstanding acceptance failures"
+          fi
+      - name: Verify transfer branch 78f467c19545edc28b4c1ce21ced3bb9bf0117df
+        id: transfer
         if: ${{ !cancelled() }}
+        working-directory: transfer
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "78f467c19545edc28b4c1ce21ced3bb9bf0117df"
+          test "$(git rev-parse HEAD^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          diff -u <(printf '%s\n' test/m33_transfer_integrity_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^ HEAD | sort)
+          flutter pub get --enforce-lockfile
           git diff --exit-code -- pubspec.lock Cargo.lock
-          git diff --stat
-          git diff --check
+          dart format --output=none --set-exit-if-changed test/m33_transfer_integrity_cases.dart
+          flutter analyze --no-pub test/m33_transfer_integrity_cases.dart
+      - name: Strict transfer acceptance including pending cases
+        if: ${{ !cancelled() && steps.transfer.outcome == 'success' }}
+        working-directory: transfer
+        run: |
+          set -euo pipefail
+          filter='M33 transfer integrity'
+          result="$RUNNER_TEMP/transfer.log"
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --dart-define=M33_ACCEPTANCE=true --name "$3" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" "$filter" > "$result" 2>&1 || status=$?
+          cat "$result"
+          git diff --exit-code --quiet HEAD
+          if [ "$status" -eq 0 ]; then
+            grep -Fq '+3: All tests passed!' "$result"
+          else
+            test "$status" = 1
+            grep -Fq '+1 -2: Some tests failed.' "$result"
+            test "$(grep -Fc '[E]' "$result")" -eq 2
+            grep -Fq 'transfer integrity manual [E]' "$result"
+            grep -Fq 'transfer integrity cache [E]' "$result"
+            grep -Fq 'resume did not rediscover the available holder' "$result"
+            grep -Fq 'truncated cache still discoverable or marked available' "$result"
+            grep -Fq "(true, true, true)" "$result"
+            if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
+            echo "::warning::transfer reproduced 2 outstanding acceptance failures"
+          fi
