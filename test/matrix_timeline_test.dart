@@ -267,7 +267,8 @@ void main() {
           'info': {'mimetype': 7, 'size': 42},
         },
       );
-      final timeline = MatrixTimeline()..appendAll([file, message('b', 'next')]);
+      final timeline = MatrixTimeline()
+        ..appendAll([file, message('b', 'next')]);
       final item = timeline.items.first;
       expect(item.media, {'url': 'mxc://x/notes'});
       expect(item.mimeType, isNull);
