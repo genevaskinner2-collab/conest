@@ -138,6 +138,7 @@ def phase_environment(phase, paths):
     if 'CONEST_CONTACT_NATIVE' in flags:
         flags['CONEST_CONTACT_LINK_NATIVE'] = '1'
         flags['CONEST_CONTACT_HELD_NATIVE'] = '1'
+        flags['CONEST_CONTACT_SPACE_NATIVE'] = '1'
     if 'CONEST_SYNC_POLICY_NATIVE' in flags:
         flags['CONEST_SYNC_PACING_NATIVE'] = '1'
     if 'CONEST_REQUIRE_ATTACHMENT_BLOCK_V2' in flags:

@@ -2416,6 +2416,177 @@ void registerMessengerControllerShard06() {
     }
   });
 
+  Future<void> checkInboxPressure({required bool full}) async {
+    final vault = _ContactDecisionStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    final id = envelope.senderDeviceId;
+    final draft = vault._snapshot.contacts.single;
+    await app.processEnvelopesForTesting([envelope]);
+    await app.confirmContactReplacement(id);
+    final saved = vault.atCommit;
+    await app.settleContactInboxForTesting();
+    final approved = saved.heldUnverifiedEnvelopes.single;
+    final newcomer = ContactRecord.fromJson({
+      ...draft.toJson(),
+      'deviceId': 'dev-pending-other',
+      'accountId': 'acc-pending-other',
+    });
+    final pending = RelayEnvelope.fromJson({
+      ...envelope.toJson(),
+      'senderDeviceId': newcomer.deviceId,
+      'senderAccountId': newcomer.accountId,
+      'messageId': 'another-pending-message',
+    });
+    final disk = _MemoryVaultStore()
+      .._snapshot = saved.copyWith(
+        contacts: [...saved.contacts, newcomer],
+        heldUnverifiedEnvelopes: [
+          approved,
+          for (var n = 0; n < 255; n++)
+            HeldEnvelope(
+              senderDeviceId: 'draft-${n ~/ 64}',
+              conversationId: 'draft',
+              envelopeJson: 'draft-$n',
+              receivedAt: approved.receivedAt,
+              peerKey: full ? 'approved:awaiting-replay' : '',
+            ),
+        ],
+      );
+    final relay = _FakeRelayClient();
+    final recovered = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      vaultStore: disk,
+      createIdentity: false,
+    );
+    addTearDown(recovered.dispose);
+    final target = pending.recipientDeviceId;
+    var leased = false;
+    VaultSnapshot? during;
+    recovered.beforeDirectPublicationForTesting = () async {
+      if (full) {
+        // Finish the startup poll before adding the leased row. An explicit
+        // refresh during a poll only joins that earlier request.
+        await recovered.pollNow();
+        relay.strictLeases = true;
+        relay._queues[target] = [pending];
+        await recovered.pollNow();
+        leased = relay._rows[target]?.single.envelope == pending;
+      } else {
+        await recovered.processEnvelopesForTesting(
+          [pending],
+          settleReceipts: false,
+          failOnProcessingError: true,
+        );
+      }
+      during = disk._snapshot;
+    };
+    await recovered.settleContactInboxForTesting();
+    // A restart from the nested commit must still be able to replay the
+    // approved message, even if the current process never publishes it.
+    final held = during!.heldUnverifiedEnvelopes;
+    expect(held, hasLength(256));
+    if (full) {
+      expect(relay.leasedBatches.expand((b) => b), contains(same(pending)));
+      expect(leased, isTrue);
+      expect(held.where((entry) => entry.senderDeviceId == newcomer.deviceId), isEmpty);
+      relay.leaseLength = Duration.zero;
+      await recovered.pollNow();
+      expect(relay._rows[target], isEmpty);
+      expect(disk._snapshot.heldUnverifiedEnvelopes.single.senderDeviceId, newcomer.deviceId);
+    } else {
+      expect(held.last.senderDeviceId, newcomer.deviceId);
+    }
+    expect(held.first.peerKey, approved.peerKey);
+    expect(held.first.envelopeJson, approved.envelopeJson);
+    expect(recovered.messagesFor(id).single.body, 'held for review');
+    expect(recovered.messagesFor(newcomer.deviceId), isEmpty);
+  }
+
+  test('contact quarantine preserves an approved copy under pressure during replay',
+      () => checkInboxPressure(full: false));
+  test('contact quarantine retains a lease until approved entries finish replay',
+      () => checkInboxPressure(full: true));
+
+  for (final interrupt in [false, true]) {
+    test('contact quarantine resumes after overlapping delivery '
+        '(interrupt=$interrupt)', () async {
+      final vault = _ContactDecisionStore();
+      final (:app, :envelope) = await pendingInbox(vault);
+      final sender = envelope.senderDeviceId;
+      await app.processEnvelopesForTesting([envelope]);
+      await app.confirmContactReplacement(sender);
+      // A transport starts reading the same id before the approval task's
+      // first turn. Finish that turn while the transport is still busy.
+      var raced = false;
+      app.beforeDirectPublicationForTesting = () async {
+        app.beforeDirectPublicationForTesting = null;
+        await app.settleContactInboxForTesting();
+        raced = app.heldUnverifiedEnvelopes.length == 1;
+        if (interrupt) throw StateError('Interrupted before publication');
+      };
+      final delivery = app.processEnvelopesForTesting(
+        [envelope],
+        ingressKind: PeerRouteKind.lan,
+        failOnProcessingError: true,
+      );
+      if (interrupt) {
+        await expectLater(delivery, throwsStateError);
+      } else {
+        expect(await delivery, 1);
+      }
+      expect(raced, isTrue);
+      await app.settleContactInboxForTesting();
+      expect(app.messagesFor(sender).single.body, 'held for review');
+      expect(app.heldUnverifiedEnvelopes, isEmpty);
+      expect(vault._snapshot.heldUnverifiedEnvelopes, isEmpty);
+    });
+
+    test('relay keeps a lease during overlapping direct delivery '
+        '(interrupt=$interrupt)', () async {
+      final vault = _MemoryVaultStore();
+      final relay = _FakeRelayClient();
+      final (:app, :envelope) = await pendingInbox(vault, inbox: relay);
+      final sender = envelope.senderDeviceId;
+      final target = envelope.recipientDeviceId;
+      await app.confirmContactReplacement(sender);
+      await app.pollNow();
+      relay.strictLeases = true;
+      var retained = false;
+      app.beforeDirectPublicationForTesting = () async {
+        app.beforeDirectPublicationForTesting = null;
+        relay._queues[target] = [envelope];
+        await app.pollNow();
+        retained = relay._rows[target]?.any((r) =>
+            r.envelope == envelope && r.leaseId != null) ?? false;
+        if (interrupt) throw StateError('Interrupted before publication');
+      };
+      final delivery = app.processEnvelopesForTesting(
+        [envelope],
+        ingressKind: PeerRouteKind.lan,
+        route: MessageRoute.lanDirect,
+        failOnProcessingError: true,
+      );
+      if (interrupt) {
+        await expectLater(delivery, throwsStateError);
+        expect(app.messagesFor(sender), isEmpty);
+      } else {
+        expect(await delivery, 1);
+      }
+      expect(relay.leasedBatches.expand((b) => b), contains(same(envelope)));
+      expect(retained, isTrue);
+      relay.leaseLength = Duration.zero;
+      await app.pollNow();
+      expect(relay._rows[target], isEmpty);
+      expect(app.messagesFor(sender).single.body, 'held for review');
+      expect(
+        vault._snapshot.conversations.singleWhere((c) => c.peerDeviceId == sender)
+            .messages.single.body,
+        'held for review',
+      );
+    });
+  }
+
   test('contact quarantine cannot recreate a chat removed during delivery', () async {
     final vault = _MemoryVaultStore();
     final (:app, :envelope) = await pendingInbox(vault);

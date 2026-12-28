@@ -1,8 +1,76 @@
 import 'dart:io';
 import 'package:conest/src/contact_core.dart';
+import 'package:conest/src/contact_inbox.dart';
+import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('contact inbox capacity is checked by the selected backend', () {
+    final expected = Platform.environment['CONEST_CONTACT_SPACE_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeInboxSpace, expected == '1');
+    for (final total in [0, 63, 64, 255, 256, 257]) {
+      for (final sender in [0, 1, 63, 64, 65]) {
+        for (final pending in [0, 1, 63, 192, 193, 256]) {
+          for (final own in [0, 1, 63, 64]) {
+            final valid = total <= 256 && sender <= 64 &&
+                sender <= total && own <= sender && own <= pending &&
+                pending - own <= total - sender;
+            final expected = !valid
+                ? InboxSpace.defer
+                : sender == 64
+                ? own > 0 ? InboxSpace.replaceSender : InboxSpace.defer
+                : total == 256
+                ? pending > 0 ? InboxSpace.replacePending : InboxSpace.defer
+                : InboxSpace.append;
+            expect(ContactCore.inboxSpace(total, sender, pending, own), expected,
+                reason: 'rows=$total sender=$sender pending=$pending own=$own');
+          }
+        }
+      }
+    }
+  });
+
+  test('approved inbox entries survive a burst before replay', () {
+    final now = DateTime.utc(2026, 12, 28);
+    HeldEnvelope entry(int n, {bool approved = false, int age = 0}) => HeldEnvelope(
+      senderDeviceId: 'sender-${n ~/ 64}',
+      conversationId: 'conversation',
+      envelopeJson: 'row-$n',
+      receivedAt: now.subtract(Duration(days: age)),
+      peerKey: approved ? 'approved:proof' : 'pending:draft',
+    );
+    final held = List.generate(256, (i) => entry(i, approved: true));
+    expect(admitPendingEnvelope(held, entry(300)), isNull);
+    expect(admitPendingEnvelope(held, entry(0)), same(held));
+    held[1] = entry(1);
+    held[69] = entry(69);
+    final fresh = entry(300);
+    final after = admitPendingEnvelope(held, fresh)!;
+    expect(after.length, 256);
+    expect(after.last, same(fresh));
+    expect(after.first, same(held.first));
+    expect(after, isNot(contains(held[1])));
+    expect(after, contains(held[69]));
+    expect(admitPendingEnvelope(after, fresh), same(after));
+    final next = entry(65);
+    final replacement = HeldEnvelope(
+      senderDeviceId: next.senderDeviceId,
+      conversationId: next.conversationId,
+      envelopeJson: 'replacement',
+      receivedAt: now,
+      peerKey: next.peerKey,
+    );
+    final own = admitPendingEnvelope(held, replacement)!;
+    expect(own.length, 256);
+    expect(own, contains(held[1]));
+    expect(own, isNot(contains(held[69])));
+    expect(own.last, same(replacement));
+    held[69] = entry(69, approved: true);
+    expect(admitPendingEnvelope(held, replacement), isNull);
+    held[69] = entry(69, approved: true, age: 7);
+    expect(admitPendingEnvelope(held, replacement)!.last, same(replacement));
+  });
+
   test('only an explicitly approved local inbox binding can replay', () {
     final expected = Platform.environment['CONEST_CONTACT_HELD_NATIVE'];
     if (expected != null) expect(ContactCore.nativeHeld, expected == '1');

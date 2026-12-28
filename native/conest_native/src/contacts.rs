@@ -227,3 +227,48 @@ mod held_tests {
         }
     }
 }
+
+/// Counts describe the remaining inbox after expired records are removed.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_inbox_space_v1(
+    total: i64,
+    sender: i64,
+    pending: i64,
+    own: i64,
+) -> i64 {
+    use conest_core::contacts::{InboxSpace::*, inbox_space};
+    if [total, sender, pending, own]
+        .iter()
+        .any(|n| !(0..=256).contains(n))
+    {
+        return -1;
+    }
+    match inbox_space(
+        total as usize,
+        sender as usize,
+        pending as usize,
+        own as usize,
+    ) {
+        Some(Append) => 0,
+        Some(ReplaceSender) => 1,
+        Some(ReplacePending) => 2,
+        Some(Defer) => 3,
+        None => -1,
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::conest_contact_inbox_space_v1 as space;
+
+    #[test]
+    fn bounded_inbox_counts() {
+        assert_eq!(space(-1, 0, 0, 0), -1);
+        assert_eq!(space(1 << 32, 0, 0, 0), -1);
+        assert_eq!(space(256, 64, 193, 0), -1);
+        assert_eq!(space(255, 63, 1, 0), 0);
+        assert_eq!(space(256, 64, 1, 1), 1);
+        assert_eq!(space(256, 0, 1, 0), 2);
+        assert_eq!(space(256, 0, 0, 0), 3);
+    }
+}

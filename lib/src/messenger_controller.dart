@@ -18,6 +18,7 @@ import 'receipt_core.dart';
 import 'history_index.dart';
 import 'history_order.dart';
 import 'contact_core.dart';
+import 'contact_inbox.dart';
 import 'sync/quota.dart';
 import 'sync/history_service.dart';
 import 'nostr/route_diagnostics.dart';
@@ -1138,6 +1139,7 @@ class MessengerController extends ChangeNotifier {
   Object? _drainingContactInbox;
   Future<void>? _contactInboxTask;
   bool _contactInboxChanged = false;
+  final _waitingContactInbox = <String>{};
   Object _contactApprovalGeneration = Object();
   int _contactApprovalResets = 0;
   GroupCallService? _groupCallService;
@@ -5798,6 +5800,7 @@ class MessengerController extends ChangeNotifier {
     bool current() => !_disposed &&
         identical(approvalGeneration, _contactApprovalGeneration);
     _contactApprovalOwner = null;
+    _waitingContactInbox.clear();
     _invalidateProfileScope();
     _pausedSavedIntents = null;
     _chatPreviews = Expando<_ChatPreview>();
@@ -14521,6 +14524,7 @@ class MessengerController extends ChangeNotifier {
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
     _contactApprovalOwner = null;
+    _waitingContactInbox.clear();
     // Retire handles before the first await. Workers already reading a
     // private spool must drain before the cache tree can be removed.
     final retiring = <Future<void>>[?_retireCarrierBindings()];
@@ -14762,6 +14766,7 @@ class MessengerController extends ChangeNotifier {
     _retireLink();
     final approvalGeneration = _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _waitingContactInbox.clear();
     if (identity != null) _limiters.close();
     _invalidateProfileScope();
     _pausedSavedIntents = null;
@@ -22085,12 +22090,13 @@ class MessengerController extends ChangeNotifier {
           if (route.kind == PeerRouteKind.relay) {
             relaySuccess = true;
           }
-          final routeProcessed = await _processEnvelopes(
+          final outcome = await _processEnvelopeBatch(
             envelopes,
             failOnProcessingError: true,
             callerSavesBeforeAck: true,
             route: _routeForPolled(route),
           );
+          final routeProcessed = outcome.processed;
           processed += routeProcessed;
           // The lease is the relay's durability boundary. Persist message,
           // range-journal and dedupe mutations before deleting its rows. Pure
@@ -22100,7 +22106,7 @@ class MessengerController extends ChangeNotifier {
             displayableProcessed += routeProcessed;
             await _saveSnapshotSilently(notify: false);
           }
-          if (batch.leaseId case final leaseId?) {
+          if (batch.leaseId case final leaseId? when !outcome.contended) {
             await _relayClient.acknowledgeLease(
               host: route.host,
               port: route.port,
@@ -22394,7 +22400,7 @@ class MessengerController extends ChangeNotifier {
       final envelopes = batch.envelopes;
       if (envelopes.isNotEmpty) {
         try {
-          await _processEnvelopes(
+          final outcome = await _processEnvelopeBatch(
             envelopes,
             failOnProcessingError: true,
             callerSavesBeforeAck: true,
@@ -22406,7 +22412,7 @@ class MessengerController extends ChangeNotifier {
             await _saveSnapshotSilently(notify: false);
           }
           if (!slot.active) return;
-          if (batch.leaseId case final leaseId?) {
+          if (batch.leaseId case final leaseId? when !outcome.contended) {
             await _relayClient.acknowledgeLease(
               host: route.host,
               port: route.port,
@@ -22485,7 +22491,7 @@ class MessengerController extends ChangeNotifier {
         final envelopes = batch.envelopes;
         if (envelopes.isNotEmpty) {
           try {
-            await _processEnvelopes(
+            final outcome = await _processEnvelopeBatch(
               envelopes,
               failOnProcessingError: true,
               callerSavesBeforeAck: true,
@@ -22496,7 +22502,7 @@ class MessengerController extends ChangeNotifier {
               await _saveSnapshotSilently(notify: false);
             }
             if (!slot.active) return;
-            if (batch.leaseId case final leaseId?) {
+            if (batch.leaseId case final leaseId? when !outcome.contended) {
               await _relayClient.acknowledgeLease(
                 host: route.host,
                 port: route.port,
@@ -24056,6 +24062,21 @@ class MessengerController extends ChangeNotifier {
     List<RelayEnvelope> envelopes, {
     PeerRouteKind ingressKind = PeerRouteKind.relay,
     bool failOnProcessingError = false,
+    MessageRoute? route,
+  }) async {
+    final outcome = await _processEnvelopeBatch(
+      envelopes,
+      ingressKind: ingressKind,
+      failOnProcessingError: failOnProcessingError,
+      route: route,
+    );
+    return outcome.processed;
+  }
+
+  Future<_EnvelopeProcessingOutcome> _processEnvelopeBatch(
+    List<RelayEnvelope> envelopes, {
+    PeerRouteKind ingressKind = PeerRouteKind.relay,
+    required bool failOnProcessingError,
     bool callerSavesBeforeAck = false,
     MessageRoute? route,
   }) async {
@@ -24098,7 +24119,7 @@ class MessengerController extends ChangeNotifier {
         !(callerSavesBeforeAck && _needsEnvelopeDurability(envelopes))) {
       if (_disposed) {
         if (failOnProcessingError) throw StateError('Inbox closed before save.');
-        return outcome.processed;
+        return outcome;
       }
       // What this batch parked is on disk before its lease is acknowledged;
       // if the save fails the lease is kept (the batch fails) and the relay
@@ -24118,7 +24139,7 @@ class MessengerController extends ChangeNotifier {
         '${outcome.failed} relay envelope(s) failed during processing.',
       );
     }
-    return outcome.processed;
+    return outcome;
   }
 
   /// How long the app took to handle each batch of incoming messages, in
@@ -24204,6 +24225,7 @@ class MessengerController extends ChangeNotifier {
     var processed = 0;
     var failed = 0;
     var parked = 0;
+    var contended = false;
     final orderedEnvelopes = _orderForProcessing(envelopes);
     // Which kind of envelope takes the time (the gate's report).
     final slices = envelopeKindTimings.slices();
@@ -24253,18 +24275,20 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (!_inFlightEnvelopeIds.add(envelope.messageId)) {
-        // An overlapping _processEnvelopes run (the same envelope arriving
-        // via a second transport) is already dispatching this id; its side
-        // effects cover this copy too. The route this copy came by is
-        // answered once that run is done.
+        // The first transport may still fail before it publishes anything.
+        // Save the rest of this batch normally, but leave the lease for
+        // redelivery. Waiting here can deadlock a nested dispatch.
+        if (!_isHighFrequencyTransferEnvelope(envelope)) contended = true;
         final route = _ingressRoute;
         if (route != null &&
             !(ingressPeer != null &&
                 _droppedByIngressMode(ingressPeer, ingressKind)) &&
             (envelope.kind == 'direct_message' ||
-                envelope.kind == 'group_message')) {
+                envelope.kind == 'group_message') &&
+            (_overlappingCopies.length < 256 ||
+                _overlappingCopies.containsKey(envelope.messageId))) {
           final waiting = _overlappingCopies[envelope.messageId] ??= [];
-          if (waiting.length < 8 && _overlappingCopies.length <= 256) {
+          if (waiting.length < 8) {
             waiting.add((envelope: envelope, route: route));
           }
         }
@@ -24718,6 +24742,10 @@ class MessengerController extends ChangeNotifier {
         }
       } finally {
         _inFlightEnvelopeIds.remove(envelope.messageId);
+        if (_waitingContactInbox.isNotEmpty &&
+            _waitingContactInbox.remove(envelope.messageId)) {
+          _resumeContactInbox();
+        }
         final copies = _overlappingCopies.remove(envelope.messageId);
         if (refusedDirect) {
           failed++;
@@ -24741,6 +24769,7 @@ class MessengerController extends ChangeNotifier {
       processed: processed,
       failed: failed,
       parked: parked,
+      contended: contended,
     );
   }
 
@@ -33041,57 +33070,23 @@ class MessengerController extends ChangeNotifier {
     final senderDeviceId = sender.deviceId;
     final encoded = jsonEncode(envelope.toJson());
     if (utf8.encode(encoded).length > 384 * 1024) return false;
-    final now = _now().toUtc();
-    final cutoff = now.subtract(const Duration(days: 7));
-    final stamp = _inboxStamp(sender);
-    final binding = 'pending:$stamp';
-    // A redelivery never extends retention or changes the original ingress.
-    // Retry the save even if the previous failed write left it in memory.
-    for (final entry in _snapshot.heldUnverifiedEnvelopes) {
-      if (entry.senderDeviceId == senderDeviceId &&
-          entry.peerKey == binding &&
-          entry.envelopeJson == encoded &&
-          entry.receivedAt.isAfter(cutoff)) {
-        return true;
-      }
-    }
-    final existing =
-        _snapshot.heldUnverifiedEnvelopes
-            .where(
-              (entry) =>
-                  entry.receivedAt.isAfter(cutoff) &&
-                  !(entry.senderDeviceId == senderDeviceId &&
-                      entry.envelopeJson == encoded),
-            )
-            .toList(growable: true)
-          ..add(
-            HeldEnvelope(
-              senderDeviceId: senderDeviceId,
-              conversationId: envelope.conversationId,
-              envelopeJson: encoded,
-              receivedAt: now,
-              peerKey: binding,
-              lanIngress: lanIngress,
-            ),
-          );
-    final senderEntries = existing
-        .where((entry) => entry.senderDeviceId == senderDeviceId)
-        .toList(growable: false);
-    if (senderEntries.length > 64) {
-      final evict = senderEntries
-          .take(senderEntries.length - 64)
-          .map((entry) => entry.envelopeJson)
-          .toSet();
-      existing.removeWhere(
-        (entry) =>
-            entry.senderDeviceId == senderDeviceId &&
-            evict.contains(entry.envelopeJson),
-      );
-    }
-    if (existing.length > 256) {
-      existing.removeRange(0, existing.length - 256);
-    }
-    _snapshot = _snapshot.copyWith(heldUnverifiedEnvelopes: existing);
+    final existing = _snapshot.heldUnverifiedEnvelopes;
+    final updated = admitPendingEnvelope(
+      existing,
+      HeldEnvelope(
+        senderDeviceId: senderDeviceId,
+        conversationId: envelope.conversationId,
+        envelopeJson: encoded,
+        receivedAt: _now().toUtc(),
+        peerKey: 'pending:${_inboxStamp(sender)}',
+        lanIngress: lanIngress,
+      ),
+    );
+    // A strict relay lease must be retained if approval replay is still
+    // using every available slot. A redelivery retries a failed write.
+    if (updated == null) throw StateError('The contact inbox is full.');
+    if (identical(updated, existing)) return true;
+    _snapshot = _snapshot.copyWith(heldUnverifiedEnvelopes: updated);
     notifyListeners();
     return true;
   }
@@ -50100,6 +50095,7 @@ class MessengerController extends ChangeNotifier {
     _digestCache = null;
     _contactApprovalGeneration = Object();
     _contactApprovalOwner = null;
+    _waitingContactInbox.clear();
     _invalidateProfileScope();
     _profileScope?.dispose();
     _profileScope = null;
@@ -50295,8 +50291,11 @@ class _EnvelopeProcessingOutcome {
     this.processed = 0,
     this.failed = 0,
     this.parked = 0,
+    this.contended = false,
   });
 
+  /// A durable envelope is still being processed on another route.
+  final bool contended;
   final int processed;
   final int failed;
 

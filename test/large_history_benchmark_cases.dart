@@ -11,8 +11,8 @@ class _WidgetHistoryVault extends _MemoryVaultStore {
 }
 
 // Synthetic in-memory records only. M61_STARTUP adds an unprimed launch
-// and first navigation. Optional M61_CACHE_FILES creates empty placeholders
-// inside the temporary test folder, never any user attachment bytes.
+// and first navigation. M61_CACHE_FILES creates sparse synthetic files in
+// the temporary test folder, including one truncated entry for counts > 1.
 // Run with --dart-define=M61_ENABLE=true --name "M61 synthetic history" and optionally
 // --dart-define=M61_CONTACTS=1000 --dart-define=M61_MESSAGES=100000.
 // The 10000 / 1000000 scenario is opt-in and may require substantial RAM.
@@ -20,6 +20,7 @@ void _registerLargeHistoryBenchmark() {
   const contactsCount = int.fromEnvironment('M61_CONTACTS', defaultValue: 100);
   const startup = bool.fromEnvironment('M61_STARTUP');
   const files = int.fromEnvironment('M61_CACHE_FILES');
+  const attachmentBytes = 1 << 20;
   const decoded = bool.fromEnvironment('M61_DECODED', defaultValue: true);
   const messagesCount = int.fromEnvironment(
     'M61_MESSAGES',
@@ -105,7 +106,7 @@ void _registerLargeHistoryBenchmark() {
                   fileName: 'file$i.bin',
                   fileHashBase64: startup ? 'synthetic-$i' : '',
                   mimeType: 'application/octet-stream',
-                  sizeBytes: 1048576,
+                  sizeBytes: attachmentBytes,
                   chunkSize: 65536,
                   chunkHashes: const [],
                   encryptionKeyBase64: '',
@@ -169,7 +170,13 @@ void _registerLargeHistoryBenchmark() {
           final folder = await Directory(p.join(cacheRoot.path, 'cache')).create(recursive: true);
           for (final record in cache.reversed.take(files)) {
             final key = attachmentStorageKey('sha256:${record.fileHashBase64}');
-            await File(p.join(folder.path, key)).create();
+            final file = await File(p.join(folder.path, key)).open(mode: FileMode.write);
+            try {
+              final truncated = files > 1 && identical(record, cache[cache.length - files]);
+              await file.truncate(truncated ? attachmentBytes - 1 : attachmentBytes);
+            } finally {
+              await file.close();
+            }
           }
         }
         launch.start();
@@ -231,8 +238,13 @@ void _registerLargeHistoryBenchmark() {
         if (decoded) expect(summaries(), scanned);
         checkpoint('open');
         expect(find.byKey(ValueKey('reply-swipe-m${messagesCount - 1}')), findsOneWidget);
-        if (files > 0) {
-          expect(controller.attachmentAvailableLocally('file${((messagesCount - 1) ~/ 20) * 20}'), isTrue);
+        for (var i = 0; i < files; i++) {
+          final id = 'file${((messagesCount - 1) ~/ 20 - i) * 20}';
+          expect(
+            controller.attachmentAvailableLocally(id),
+            files == 1 || i != files - 1,
+            reason: 'cache availability for $id',
+          );
         }
         debugPrint('M61 fresh contacts=$contactsCount groups=$groups messages=$messagesCount cache_files=$files restored_us=${launch.elapsedMicroseconds} list_us=${draw.elapsedMicroseconds} navigation_us=${open.elapsedMicroseconds}');
         await tester.pump();

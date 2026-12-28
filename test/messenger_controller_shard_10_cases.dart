@@ -7113,6 +7113,29 @@ void registerMessengerControllerShard10() {
           );
           addTearDown(carol.dispose);
           await _pairControllers(phone, carol);
+          // One row in the same page has a real invitation awaiting a local
+          // decision. Its sibling proposal must leave that decision usable.
+          final dana = await _createController(
+            relayClient: relay,
+            displayName: 'Dana',
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(dana.dispose);
+          final danaId = dana.identity!.deviceId;
+          await _pairControllers(phone, dana);
+          final invitation = PendingContactRequest(
+            id: 'local-invitation',
+            senderAccountId: dana.identity!.accountId,
+            senderDeviceId: danaId,
+            invitePayload: (await dana.buildInvite()).encodePayload(),
+            receivedAt: DateTime.now().toUtc(),
+          );
+          await alice.flushPendingChanges();
+          await vault.save((await vault.load()).copyWith(
+            pendingContactRequests: [invitation],
+          ));
+          await alice.initialize();
+          expect(alice.contactByDeviceId(danaId), isNull);
           final id = carol.identity!.deviceId;
           ContactRecord? proposal() =>
               alice.contacts.where((c) => c.deviceId == id).firstOrNull;
@@ -7136,7 +7159,15 @@ void registerMessengerControllerShard10() {
           expect(row.unverifiedPublicKeyBase64, carol.identity!.publicKeyBase64);
           expect(row.signingPublicKeyBase64, carol.identity!.signingPublicKeyBase64);
           await alice.flushPendingChanges();
-          expect((await vault.load()).contactProposals[id], startsWith(phoneId));
+          final snapshot = await vault.load();
+          expect(snapshot.contactProposals[id], startsWith(phoneId));
+          expect(alice.contactByDeviceId(danaId), isNull);
+          expect(snapshot.contactProposals.containsKey(danaId), isFalse);
+          expect(snapshot.contactRepair[phoneId]!['pages'], isNot(contains('0')));
+          expect(alice.pendingContactRequests, contains(same(invitation)));
+          await alice.approvePendingContactRequest(invitation.id, alias: 'Local choice');
+          expect(alice.contactByDeviceId(danaId)!.alias, 'Local choice');
+          expect(alice.contactByDeviceId(danaId)!.canSendOutbound, isTrue);
           checkVisibility();
           // Block both routes after a successful exchange. A queued ticket
           // cannot return on the next opt-in or reset the debit on restart.

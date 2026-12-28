@@ -437,3 +437,74 @@ mod quarantine_tests {
         }
     }
 }
+
+/// A pending contact may displace only a pending copy. In particular a
+/// burst from one sender cannot retire an approved copy from another sender
+/// during the interval between a durable decision and replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboxSpace {
+    Append,
+    ReplaceSender,
+    ReplacePending,
+    Defer,
+}
+
+pub fn inbox_space(
+    total: usize,
+    sender: usize,
+    pending: usize,
+    sender_pending: usize,
+) -> Option<InboxSpace> {
+    use InboxSpace::*;
+    if total > 256
+        || sender > 64
+        || sender > total
+        || pending > total
+        || sender_pending > sender.min(pending)
+        || pending - sender_pending > total - sender
+    {
+        return None;
+    }
+    Some(if sender == 64 {
+        if sender_pending > 0 {
+            ReplaceSender
+        } else {
+            Defer
+        }
+    } else if total == 256 {
+        if pending > 0 { ReplacePending } else { Defer }
+    } else {
+        Append
+    })
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{InboxSpace::*, inbox_space};
+
+    #[test]
+    fn only_pending_rows_may_be_replaced() {
+        assert_eq!(inbox_space(255, 63, 0, 0), Some(Append));
+        assert_eq!(inbox_space(256, 63, 0, 0), Some(Defer));
+        assert_eq!(inbox_space(256, 63, 1, 0), Some(ReplacePending));
+        assert_eq!(inbox_space(256, 64, 1, 0), Some(Defer));
+        assert_eq!(inbox_space(256, 64, 1, 1), Some(ReplaceSender));
+        assert_eq!(inbox_space(64, 64, 64, 64), Some(ReplaceSender));
+        assert_eq!(inbox_space(64, 64, 0, 0), Some(Defer));
+    }
+
+    #[test]
+    fn inconsistent_counters_never_authorize_an_eviction() {
+        for (total, sender, pending, own) in [
+            (257, 0, 0, 0),
+            (65, 65, 0, 0),
+            (1, 2, 1, 0),
+            (1, 1, 2, 1),
+            (1, 1, 1, 2),
+            (1, 1, 1, 0),
+            (0, 0, 0, usize::MAX),
+        ] {
+            assert_eq!(inbox_space(total, sender, pending, own), None);
+        }
+    }
+}

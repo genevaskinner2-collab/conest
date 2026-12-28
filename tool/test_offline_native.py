@@ -38,11 +38,13 @@ class ProvenanceTests(unittest.TestCase):
                          {**dict.fromkeys(native.BACKENDS.values(), '1'),
                           'CONEST_CONTACT_LINK_NATIVE': '1',
                           'CONEST_CONTACT_HELD_NATIVE': '1',
+                          'CONEST_CONTACT_SPACE_NATIVE': '1',
                           'CONEST_SYNC_PACING_NATIVE': '1',
                           'CONEST_REQUIRE_ATTACHMENT_OWNED_OUTPUT': '1'})
         self.assertEqual(native.phase_environment('native', ['test/contact_core_test.dart']),
                          {'CONEST_CONTACT_NATIVE': '1', 'CONEST_CONTACT_LINK_NATIVE': '1',
-                          'CONEST_CONTACT_HELD_NATIVE': '1'})
+                          'CONEST_CONTACT_HELD_NATIVE': '1',
+                          'CONEST_CONTACT_SPACE_NATIVE': '1'})
         self.assertIn('test/attachment_block_protocol_test.dart', full['native'])
         for phase in ('legacy', 'fallback', 'ordinary'):
             self.assertEqual(native.phase_environment(phase, paths), {})

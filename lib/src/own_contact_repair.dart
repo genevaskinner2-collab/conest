@@ -250,7 +250,12 @@ extension OwnContactRepair on MessengerController {
             continue;
           }
           if (!current()) return;
-          if (_inFlightEnvelopeIds.contains(envelope.messageId)) continue;
+          if (_inFlightEnvelopeIds.contains(envelope.messageId)) {
+            // The dispatch that owns this id wakes replay when it finishes.
+            // Recheck the approved binding then, even on a failed delivery.
+            _waitingContactInbox.add(envelope.messageId);
+            continue;
+          }
           try {
             // The approved copy stays in every intervening save. A crash
             // after delivery re-enters normal authenticated deduplication.
@@ -766,6 +771,11 @@ extension OwnContactRepair on MessengerController {
     }
     if (held.length > _slots) return;
     final ids = <String>{};
+    final requests = _snapshot.pendingContactRequests;
+    final pending = requests.isEmpty
+        ? const <String>{}
+        : {for (final request in requests) request.senderDeviceId};
+    var retryPage = false;
     final classifications = <ProposalState>[];
     final prior = <ContactRecord?>[];
     var withdrawn = 0;
@@ -780,6 +790,10 @@ extension OwnContactRepair on MessengerController {
       }
       final local = _indexedContactByDeviceId(id);
       prior.add(local);
+      // A pending invitation has its own local accept/reject flow. Do not
+      // let a repair draft take its place or retire it with a withdrawal.
+      final invited = pending.contains(id);
+      if (invited) retryPage = true;
       final mark = item['withdraw'];
       if (mark != null) {
         if (binding == null ||
@@ -789,7 +803,9 @@ extension OwnContactRepair on MessengerController {
           return;
         }
         withdrawn |= 1 << classifications.length;
-        classifications.add(_classify(peer, binding, id, mark, local));
+        classifications.add(
+          invited ? ProposalState.protected : _classify(peer, binding, id, mark, local),
+        );
         continue;
       }
       final account = item['account'];
@@ -804,7 +820,7 @@ extension OwnContactRepair on MessengerController {
         return;
       }
       classifications.add(
-        account == me.accountId
+        invited || account == me.accountId
             ? ProposalState.protected
             : _classify(
                 peer,
@@ -827,14 +843,13 @@ extension OwnContactRepair on MessengerController {
       withdrawn,
       _slots - held.length,
     );
-    var saturated = false;
     final changes = <String, ContactRecord?>{};
     final observed = <String, ContactRecord?>{};
     Map<String, String>? evidence;
     for (var i = 0; i < decisions.length; i++) {
       final decision = decisions[i];
       if (decision == ProposalAction.keep) {
-        if (classifications[i] == ProposalState.vacant) saturated = true;
+        if (classifications[i] == ProposalState.vacant) retryPage = true;
         continue;
       }
       final item = rows[i] as Map;
@@ -905,9 +920,9 @@ extension OwnContactRepair on MessengerController {
                   e.value is String &&
                   _hash.hasMatch(e.value as String))
                 e.key as String: e.value as String,
-          // A full contact book did not apply the entire page. Leave it
-          // eligible for another pass after space is made available.
-          if (!saturated) '$offset': stamp,
+          // Revisit deferred rows when space opens up or an invitation
+          // expires. A receipt would suppress that page indefinitely.
+          if (!retryPage) '$offset': stamp,
         },
       'receivedAt': ms,
       'offset':
@@ -923,6 +938,10 @@ extension OwnContactRepair on MessengerController {
           _historyScope(peer) != scope ||
           (binding != null && _mutationBinding(peer) != binding) ||
           !identical(drafts, _snapshot.contactProposals) ||
+          (!identical(requests, _snapshot.pendingContactRequests) &&
+              _snapshot.pendingContactRequests.any(
+                (r) => changes.containsKey(r.senderDeviceId),
+              )) ||
           !identical(removals, _snapshot.contactRemovalTombstones) ||
           !identical(state, _snapshot.contactRepair[peer]) ||
           _snapshot.contacts.length + adding.length > _slots) {

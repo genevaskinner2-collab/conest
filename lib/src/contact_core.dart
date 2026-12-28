@@ -22,6 +22,23 @@ enum InboxBinding { legacy, draft, approved, mismatch }
 
 enum HeldAction { discard, hold, seal, replay }
 
+enum InboxSpace { append, replaceSender, replacePending, defer }
+
+_Page? _loadInboxSpace() {
+  const name = 'conest_contact_inbox_space_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_Native, _Page>(name, isLeaf: true);
+  if (select(255, 63, 1, 0) != 0 ||
+      select(256, 64, 1, 1) != 1 ||
+      select(256, 0, 1, 0) != 2 ||
+      select(256, 0, 0, 0) != 3 ||
+      select(256, 64, 193, 0) != -1) {
+    throw StateError('Contact inbox capacity ABI mismatch');
+  }
+  return select;
+}
+
 _Page? _loadHeld() {
   const name = 'conest_contact_held_v1';
   final library = _contacts;
@@ -134,6 +151,39 @@ _Page? _load() {
 
 /// No strings, handles or secret material cross the boundary.
 class ContactCore {
+  static final _Page? _space = _loadInboxSpace();
+  static bool get nativeInboxSpace => _space != null;
+
+  static InboxSpace inboxSpace(
+    int total,
+    int sender,
+    int pending,
+    int senderPending,
+  ) {
+    final select = _space;
+    if (select != null) {
+      final result = select(total, sender, pending, senderPending);
+      if (result == -1) return InboxSpace.defer;
+      if (result < 0 || result >= InboxSpace.values.length) {
+        throw StateError('Invalid contact inbox capacity');
+      }
+      return InboxSpace.values[result];
+    }
+    if (total < 0 || total > 256 || sender < 0 || sender > 64 ||
+        sender > total || pending < 0 || pending > total ||
+        senderPending < 0 || senderPending > sender ||
+        senderPending > pending || pending - senderPending > total - sender) {
+      return InboxSpace.defer;
+    }
+    if (sender == 64) {
+      return senderPending > 0 ? InboxSpace.replaceSender : InboxSpace.defer;
+    }
+    if (total == 256) {
+      return pending > 0 ? InboxSpace.replacePending : InboxSpace.defer;
+    }
+    return InboxSpace.append;
+  }
+
   static final _Page? _held = _loadHeld();
   static bool get nativeHeld => _held != null;
 
