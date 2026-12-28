@@ -6,10 +6,14 @@
 //! queueing the command. The SDK store keeps sessions, sync position and
 //! encryption keys; Dart owns only the access token copy in its vault.
 
+mod event_queue;
+mod sync_task;
+
+use self::event_queue::EventQueue;
+use self::sync_task::SyncTask;
 use std::{
-    collections::VecDeque,
     path::Path,
-    sync::{Condvar, LazyLock, Mutex},
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
@@ -61,7 +65,7 @@ use tokio::{runtime::Runtime, sync::broadcast::error::RecvError, task::JoinHandl
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Runtime::new().expect("create Conest Matrix Tokio runtime"));
 static CLIENT: LazyLock<Mutex<Option<Client>>> = LazyLock::new(|| Mutex::new(None));
-static SYNC_TASK: LazyLock<Mutex<Option<JoinHandle<()>>>> = LazyLock::new(|| Mutex::new(None));
+static SYNC_TASK: SyncTask = SyncTask::new();
 static SESSION_TASK: LazyLock<Mutex<Option<JoinHandle<()>>>> = LazyLock::new(|| Mutex::new(None));
 /// A browser sign-in between `oauth_start` and `oauth_finish`, with the
 /// name of the store it opened.
@@ -70,11 +74,7 @@ static PENDING_OAUTH: LazyLock<Mutex<Option<(Client, CsrfToken, String)>>> =
 /// The store of the installed client, relative to the caller's store root.
 /// Empty for a session from before per-login stores (the root itself).
 static STORE_NAME: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
-static EVENTS: LazyLock<(Mutex<VecDeque<String>>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(VecDeque::new()), Condvar::new()));
-
-/// Bound on queued events: a stalled reader must not grow memory without end.
-const MAX_QUEUED_EVENTS: usize = 4096;
+static EVENTS: LazyLock<EventQueue> = LazyLock::new(EventQueue::new);
 
 /// An invocation belongs to the exact login that accepted it. A local
 /// replacement may use the same Matrix user and device. The opaque tag
@@ -186,16 +186,20 @@ impl ClientScope {
         Ok(take_pending_oauth())
     }
 
-    fn publish(self, mut event: Value) {
+    fn encode(self, mut event: Value) -> String {
         if let Some(tag) = self.tag {
             event["clientScope"] = json!(format!("{tag:024x}"));
         }
-        push_event(event);
+        event.to_string()
     }
 
-    fn emit(self, event: Value) {
-        if self.current() {
-            self.publish(event);
+    async fn emit(self, event: Value) {
+        let reservation = {
+            let Ok(_owner) = self.guard() else { return };
+            EVENTS.reserve_update()
+        };
+        if let Some(ticket) = reservation.await {
+            EVENTS.push(ticket, self.encode(event)).await;
         }
     }
 }
@@ -215,25 +219,9 @@ fn detach_client() {
     drop(take_pending_oauth());
 }
 
-fn push_event(value: Value) {
-    let (queue, ready) = &*EVENTS;
-    if let Ok(mut queue) = queue.lock() {
-        if queue.len() >= MAX_QUEUED_EVENTS {
-            queue.pop_front();
-        }
-        queue.push_back(value.to_string());
-        ready.notify_one();
-    }
-}
-
 /// Waits up to `timeout` for the next event.
 pub fn next_event(timeout: Duration) -> Option<String> {
-    let (queue, ready) = &*EVENTS;
-    let guard = queue.lock().ok()?;
-    let (mut guard, _) = ready
-        .wait_timeout_while(guard, timeout, |queue| queue.is_empty())
-        .ok()?;
-    guard.pop_front()
+    EVENTS.pop(timeout)
 }
 
 /// Queues one command. Returns at once; the outcome arrives as a `result`
@@ -246,7 +234,7 @@ pub fn call(request: Value) -> Result<()> {
     let request_id = request["requestId"].as_str().unwrap_or_default().to_owned();
     // Claim a transition before queueing work. A slow login cannot
     // attach itself after a subsequent login or profile retirement.
-    let scope = {
+    let (scope, reply) = {
         let mut current = OWNER
             .lock()
             .map_err(|_| anyhow!("Matrix owner lock poisoned"))?;
@@ -255,29 +243,38 @@ pub fn call(request: Value) -> Result<()> {
         if next != prior {
             detach_client();
             *current = next;
+            let retiring = request["retireClient"] == true;
+            EVENTS.replace_client(retiring.then(|| {
+                prior.encode(
+                    json!({"type": "result", "requestId": request_id, "ok": true, "value": {}}),
+                )
+            }));
+            if retiring {
+                return Ok(());
+            }
         }
-        if request["retireClient"] == true {
-            drop(current);
-            prior.publish(
-                json!({"type": "result", "requestId": request_id, "ok": true, "value": {}}),
-            );
-            return Ok(());
-        }
-        next
+        let reply = EVENTS
+            .reserve_reply()
+            .context("Matrix command queue is full")?;
+        (next, reply)
     };
     RUNTIME.spawn(async move {
         let outcome = run(scope, &op, &request).await;
-        let outcome = if scope.current() || matches!(op.as_str(), "logout" | "forget") {
-            outcome
-        } else {
-            Err(anyhow!("Matrix session retired"))
-        };
-        scope.publish(match outcome {
+        drop(request);
+        let wire = scope.encode(match outcome {
             Ok(value) => json!({"type": "result", "requestId": request_id, "ok": true, "value": value}),
             Err(error) => {
                 json!({"type": "result", "requestId": request_id, "ok": false, "error": format!("{error:#}")})
             }
         });
+        if matches!(op.as_str(), "logout" | "forget") {
+            EVENTS.push(reply, wire).await;
+        } else {
+            EVENTS.reply(reply, wire, || scope.encode(json!({
+                "type": "result", "requestId": request_id, "ok": false,
+                "error": "Matrix session retired"
+            }))).await;
+        }
     });
     Ok(())
 }
@@ -398,12 +395,14 @@ fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
             if client.user_id() != Some(&*event.sender) {
                 return;
             }
-            scope.emit(json!({
-                "type": "verification_request",
-                "userId": event.sender.to_string(),
-                "flowId": event.content.transaction_id.to_string(),
-                "fromDevice": event.content.from_device.to_string(),
-            }));
+            scope
+                .emit(json!({
+                    "type": "verification_request",
+                    "userId": event.sender.to_string(),
+                    "flowId": event.content.transaction_id.to_string(),
+                    "fromDevice": event.content.from_device.to_string(),
+                }))
+                .await;
         },
     );
     // Another user asks to verify us, in a direct chat (as Element does):
@@ -442,7 +441,7 @@ fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
                 "flowId": event.event_id.to_string(),
                 "fromDevice": content.from_device.to_string(),
                 "roomId": room.room_id().to_string(),
-            }));
+            })).await;
         },
     );
     // Refreshed tokens must reach the vault copy, or a restart would restore
@@ -459,11 +458,13 @@ fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
             match change {
                 SessionChange::TokensRefreshed => {
                     if let Ok(session) = session_json(&watcher) {
-                        scope.emit(json!({"type": "session", "session": session}));
+                        scope
+                            .emit(json!({"type": "session", "session": session}))
+                            .await;
                     }
                 }
                 SessionChange::UnknownToken(_) => {
-                    scope.emit(json!({"type": "session_revoked"}));
+                    scope.emit(json!({"type": "session_revoked"})).await;
                 }
             }
         }
@@ -476,7 +477,7 @@ fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
 }
 
 fn stop_sync() {
-    replace_task(&SYNC_TASK, None);
+    SYNC_TASK.stop();
 }
 
 fn replace_task(slot: &Mutex<Option<JoinHandle<()>>>, next: Option<JoinHandle<()>>) {
@@ -493,15 +494,14 @@ fn take_pending_oauth() -> Option<(Client, CsrfToken, String)> {
 
 /// Drops the installed client and deletes its store: after a sign-out, a
 /// revoked session, or when the user gives up on an unreachable server.
-async fn forget(scope: ClientScope, request: &Value) {
+async fn forget(scope: ClientScope, request: &Value) -> Result<()> {
     let pending = {
-        let Ok(_edit) = STORE_EDITS.lock() else {
-            return;
-        };
-        let Ok(mut owner) = scope.guard() else {
-            return;
-        };
+        let _edit = STORE_EDITS
+            .lock()
+            .map_err(|_| anyhow!("Matrix store closed"))?;
+        let mut owner = scope.guard()?;
         *owner = scope.next(scope.tag);
+        EVENTS.end_session();
         RETIRED.send_replace(());
         stop_sync();
         replace_task(&SESSION_TASK, None);
@@ -524,6 +524,7 @@ async fn forget(scope: ClientScope, request: &Value) {
     if let Some((client, state, _)) = pending {
         client.oauth().abort_login(&state).await;
     }
+    Ok(())
 }
 
 fn room(client: &Client, request: &Value) -> Result<matrix_sdk::Room> {
@@ -641,11 +642,9 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
             session_json(&client)
         }
         "start_sync" => {
-            // Replacing aborts the previous loop: two overlapping starts must
-            // not leave a detached loop delivering every event twice.
             let _owner = scope.guard()?;
-            let handle = RUNTIME.spawn(sync_loop(scope, client()?));
-            replace_task(&SYNC_TASK, Some(handle));
+            let client = client()?;
+            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
             Ok(json!({}))
         }
         "stop_sync" => {
@@ -972,11 +971,11 @@ async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
             // The local session goes only once the server has revoked it;
             // otherwise the caller still holds a token it can retry with.
             scope.client()?.logout().await?;
-            forget(scope, request).await;
+            forget(scope, request).await?;
             Ok(json!({}))
         }
         "forget" => {
-            forget(scope, request).await;
+            forget(scope, request).await?;
             Ok(json!({}))
         }
         other => Err(anyhow!("unknown Matrix operation {other}")),
@@ -1005,7 +1004,9 @@ async fn watch_request(scope: ClientScope, request: VerificationRequest) {
         }
         match state {
             VerificationRequestState::Ready { .. } => {
-                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "ready"}));
+                scope
+                    .emit(json!({"type": "verification", "flowId": flow_id, "state": "ready"}))
+                    .await;
             }
             VerificationRequestState::Transitioned { verification } => {
                 // Either side may start the comparison; when both do, the
@@ -1014,9 +1015,11 @@ async fn watch_request(scope: ClientScope, request: VerificationRequest) {
                 match verification {
                     Verification::SasV1(sas) => {
                         if watched_starter.replace(sas.we_started()) != Some(sas.we_started()) {
-                            scope.emit(json!({
-                                "type": "verification", "flowId": flow_id, "state": "started",
-                            }));
+                            scope
+                                .emit(json!({
+                                    "type": "verification", "flowId": flow_id, "state": "started",
+                                }))
+                                .await;
                             scope.watch(watch_sas(scope, flow_id.clone(), sas));
                         }
                     }
@@ -1025,14 +1028,18 @@ async fn watch_request(scope: ClientScope, request: VerificationRequest) {
                 }
             }
             VerificationRequestState::Done => {
-                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
+                scope
+                    .emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}))
+                    .await;
                 return;
             }
             VerificationRequestState::Cancelled(info) => {
-                scope.emit(json!({
-                    "type": "verification", "flowId": flow_id, "state": "cancelled",
-                    "reason": info.reason(),
-                }));
+                scope
+                    .emit(json!({
+                        "type": "verification", "flowId": flow_id, "state": "cancelled",
+                        "reason": info.reason(),
+                    }))
+                    .await;
                 return;
             }
             _ => {}
@@ -1048,10 +1055,12 @@ async fn watch_sas(scope: ClientScope, flow_id: String, sas: SasVerification) {
     }
     if !sas.we_started() {
         if let Err(error) = sas.accept().await {
-            scope.emit(json!({
-                "type": "verification", "flowId": flow_id, "state": "cancelled",
-                "reason": format!("{error:#}"),
-            }));
+            scope
+                .emit(json!({
+                    "type": "verification", "flowId": flow_id, "state": "cancelled",
+                    "reason": format!("{error:#}"),
+                }))
+                .await;
             return;
         }
     }
@@ -1071,14 +1080,18 @@ async fn watch_sas(scope: ClientScope, flow_id: String, sas: SasVerification) {
                             .collect()
                     })
                     .unwrap_or_default();
-                scope.emit(json!({
-                    "type": "verification", "flowId": flow_id, "state": "emojis",
-                    "userId": sas.other_user_id().to_string(),
-                    "emojis": emojis,
-                }));
+                scope
+                    .emit(json!({
+                        "type": "verification", "flowId": flow_id, "state": "emojis",
+                        "userId": sas.other_user_id().to_string(),
+                        "emojis": emojis,
+                    }))
+                    .await;
             }
             SasState::Done { .. } => {
-                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
+                scope
+                    .emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}))
+                    .await;
                 return;
             }
             SasState::Cancelled(info) => {
@@ -1087,10 +1100,12 @@ async fn watch_sas(scope: ClientScope, flow_id: String, sas: SasVerification) {
                 if superseded(scope, &sas, &flow_id).await {
                     return;
                 }
-                scope.emit(json!({
-                    "type": "verification", "flowId": flow_id, "state": "cancelled",
-                    "reason": info.reason(),
-                }));
+                scope
+                    .emit(json!({
+                        "type": "verification", "flowId": flow_id, "state": "cancelled",
+                        "reason": info.reason(),
+                    }))
+                    .await;
                 return;
             }
             _ => {}
@@ -1132,13 +1147,15 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                         .filter_map(|event| serde_json::from_str(event.raw().json().get()).ok())
                         .collect();
                     if !events.is_empty() || update.timeline.limited {
-                        scope.emit(json!({
-                            "type": "timeline",
-                            "roomId": room_id.to_string(),
-                            "events": events,
-                            "limited": update.timeline.limited,
-                            "prevBatch": update.timeline.prev_batch,
-                        }));
+                        scope
+                            .emit(json!({
+                                "type": "timeline",
+                                "roomId": room_id.to_string(),
+                                "events": events,
+                                "limited": update.timeline.limited,
+                                "prevBatch": update.timeline.prev_batch,
+                            }))
+                            .await;
                     }
                 }
                 // Custom to-device messages (the Conest carrier); the SDK
@@ -1149,7 +1166,9 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                             .as_str()
                             .is_some_and(|kind| kind.starts_with("dev.conest."))
                         {
-                            scope.emit(json!({"type": "to_device", "event": value}));
+                            scope
+                                .emit(json!({"type": "to_device", "event": value}))
+                                .await;
                         }
                     }
                 }
@@ -1161,10 +1180,12 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                     .chain(response.rooms.left.keys())
                     .map(ToString::to_string)
                     .collect();
-                scope.emit(json!({"type": "sync", "rooms": changed}));
+                scope.emit(json!({"type": "sync", "rooms": changed})).await;
             }
             Err(error) => {
-                scope.emit(json!({"type": "sync_error", "error": format!("{error:#}")}));
+                scope
+                    .emit(json!({"type": "sync_error", "error": format!("{error:#}")}))
+                    .await;
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
@@ -1284,8 +1305,15 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert!(retired.has_changed().unwrap());
         assert!(old.require().is_err());
-        old.emit(json!({"type":"session_revoked"}));
+        super::RUNTIME.block_on(old.emit(json!({"type":"session_revoked"})));
         assert!(next_event(Duration::ZERO).is_none());
+        // Even completed commands keep a slot while the reader is stalled.
+        // Admission fails before dispatch; retirement never waits for space.
+        for i in 0..256 {
+            call(json!({"op":"rooms","requestId":format!("queued-{i}"),"clientScope":second}))
+                .unwrap();
+        }
+        assert!(call(json!({"op":"rooms","requestId":"excess","clientScope":second})).is_err());
         assert!(call(json!({"op":"stop_sync", "retireClient":true, "clientScope":first})).is_err());
         call(
             json!({"op":"stop_sync", "retireClient":true, "clientScope":second, "requestId":"s3"}),
@@ -1294,6 +1322,7 @@ mod tests {
         let retired = result_for("s3");
         assert_eq!(retired["clientScope"], second);
         assert_eq!(retired["ok"], true);
+        assert!(next_event(Duration::ZERO).is_none());
         assert!(call(json!({"op":"rooms","requestId":"s4","clientScope":second})).is_err());
         assert_eq!(OWNER.lock().unwrap().tag, None);
     }

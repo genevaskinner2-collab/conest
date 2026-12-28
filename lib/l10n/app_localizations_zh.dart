@@ -6276,28 +6276,23 @@ class AppLocalizationsZh extends AppLocalizations {
   String get discordChangeBot => '更换机器人';
 
   @override
-  String get discordClientTitle => 'Discord 客户端（违反 Discord 条款）';
+  String get discordClientTitle => '实验性 Discord 客户端';
 
   @override
-  String get discordClientSubtitle =>
-      '在 Conest 中使用你自己的 Discord 账号，类似 Vencord 和 Vesktop';
+  String get discordClientSubtitle => '离线预览，仅使用示例账号。';
 
   @override
-  String get discordWarningTitle => '这可能导致你的账号被封禁';
+  String get discordWarningTitle => '连接 Discord 前请注意';
 
   @override
   String get discordWarningBody =>
-      '在其他应用中使用账号令牌违反 Discord 条款，账号可能被封禁。Conest 只在你操作时才行动：只读取你打开的内容，只发送你发出的内容。此令牌不会用于其他用途，Conest 载体也绝不使用它。';
+      'Conest 是非官方第三方客户端，未经 Discord 认可。服务可用性和兼容性可能会发生变化。使用非官方客户端可能导致账号受限或被停用。';
 
   @override
   String get discordWarningAccept => '我明白，继续';
 
   @override
-  String get discordAccountTokenField => '账号令牌';
-
-  @override
-  String get discordTokenHelp =>
-      '可在浏览器的 Discord 开发者工具（Network 标签，Authorization 请求头）中找到。切勿分享。';
+  String get discordLocalAccount => '此设备上的 Discord 账号';
 
   @override
   String discordSignedInAs(String name) {

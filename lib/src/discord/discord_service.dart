@@ -21,100 +21,147 @@ class DiscordService extends ChangeNotifier {
   final void Function(String line)? log;
 
   DiscordClient? _client;
+  DiscordClient? _opening;
+  bool _disposed = false;
+  bool _saving = false;
+  Object _selection = Object();
 
   DiscordClient? get client => _client;
+  bool get supported => network.offlineProfiles.isNotEmpty;
 
-  bool get supported => network.offlinePreview != null;
+  /// A dialog is valid for just one profile selection and account state.
+  bool Function() review(String id) {
+    final selection = _selection;
+    final account = readAccount();
+    final profile = network.offlineProfiles[id];
+    return () =>
+        !_disposed &&
+        !_saving &&
+        profile != null &&
+        profile == network.offlineProfiles[id] &&
+        identical(selection, _selection) &&
+        identical(account, readAccount());
+  }
 
-  bool get enabled =>
-      supported &&
-      readAccount()?['enabled'] == true &&
-      readAccount()?['accepted'] == true;
+  String? get _savedProfile {
+    if (!supported) return null;
+    final account = readAccount();
+    final id = account?['previewProfile'];
+    if (account?['enabled'] != true ||
+        account?['accepted'] != true ||
+        account!.containsKey('token') ||
+        id is! String ||
+        !network.offlineProfiles.containsKey(id)) {
+      return null;
+    }
+    return id;
+  }
 
-  /// Legacy acceptance never grants network access.
-  Future<void> enable(String token, {required bool acceptedRisk}) async {
-    final preview = network.offlinePreview;
-    if (preview == null) {
+  bool get enabled => _savedProfile != null;
+
+  /// Only an explicit selection from the offline directory may open.
+  /// Never reinterpret or overwrite a legacy account as a preview.
+  Future<void> enable(String id, {required bool acceptedRisk}) async {
+    if (!supported) {
       throw UnsupportedError('Discord personal-account access is unavailable.');
     }
-    if (!acceptedRisk) {
-      throw StateError(
-        'Accept that this is against Discord\'s terms and may get your '
-        'account banned.',
-      );
+    if (!acceptedRisk) throw StateError('Review the Discord risks first.');
+    if (!isDiscordId(id) || !network.offlineProfiles.containsKey(id)) {
+      throw ArgumentError('Unknown preview profile.');
     }
-    final trimmed = token.trim();
-    if (trimmed.length < 20 || trimmed.length > 200 || trimmed.contains(' ')) {
-      throw ArgumentError('That does not look like an account token.');
+    if (_disposed || _saving || (readAccount() != null && !enabled)) {
+      throw StateError('Discord account settings changed.');
     }
-    await stop();
-    final client = DiscordClient(
-      api: preview(trimmed),
-      pollInterval: network.pollInterval + const Duration(seconds: 2),
-      log: log,
-    );
-    try {
-      await client.start();
-    } catch (_) {
-      client.dispose();
-      rethrow;
-    }
-    _client = client..addListener(notifyListeners);
-    await writeAccount({'enabled': true, 'accepted': true, 'token': trimmed});
-    notifyListeners();
+    await _open(id, save: true);
   }
 
-  /// Never read an old credential to start a personal account.
   Future<void> start() async {
-    final preview = network.offlinePreview;
-    if (preview == null) return;
-    final account = readAccount();
-    final token = account?['token'];
-    if (_client != null ||
-        account?['enabled'] != true ||
-        account?['accepted'] != true ||
-        token is! String) {
-      return;
-    }
-    final client = DiscordClient(
-      api: preview(token),
-      pollInterval: network.pollInterval + const Duration(seconds: 2),
-      log: log,
-    );
+    if (_disposed || _saving || _opening != null || _client != null) return;
+    final id = _savedProfile;
+    if (id == null) return;
     try {
-      await client.start();
+      await _open(id, save: false);
     } catch (error) {
       log?.call('Discord preview failed (${error.runtimeType}).');
-      client.dispose();
-      return;
     }
-    _client = client..addListener(notifyListeners);
-    notifyListeners();
   }
 
-  /// Stops the client but keeps the token.
-  Future<void> stop() async {
+  Future<void> _open(String id, {required bool save}) async {
+    retireProfile();
+    final selection = _selection;
+    final original = readAccount();
+    final candidate = DiscordClient(
+      api: network.offlineProfiles[id]!.open(),
+      pollInterval: network.pollInterval + const Duration(seconds: 2),
+      log: log,
+    );
+    _opening = candidate;
+    bool current() => !_disposed && identical(_selection, selection);
+    try {
+      notifyListeners();
+      if (!current()) return;
+      await candidate.start(expectedProfile: id);
+      if (!current() || !identical(readAccount(), original)) return;
+      if (save) {
+        _saving = true;
+        try {
+          await writeAccount({
+            'enabled': true,
+            'accepted': true,
+            'previewProfile': id,
+          });
+        } finally {
+          _saving = false;
+        }
+      }
+      if (!current() || _savedProfile != id) return;
+      _opening = null;
+      _client = candidate..addListener(notifyListeners);
+      notifyListeners();
+    } finally {
+      if (identical(_opening, candidate)) {
+        _opening = null;
+        candidate.dispose();
+      }
+    }
+  }
+
+  /// Invalidate pending selections before loading a different vault.
+  void retireProfile() {
+    _selection = Object();
+    final opening = _opening;
     final client = _client;
-    if (client == null) return;
     _client = null;
-    client.removeListener(notifyListeners);
-    client.dispose();
-    notifyListeners();
+    _opening = null;
+    opening?.dispose();
+    client?.removeListener(notifyListeners);
+    client?.dispose();
   }
 
-  /// Stops the client and forgets the token.
+  Future<void> stop() async {
+    if (_disposed) return;
+    final changed = _client != null || _opening != null;
+    retireProfile();
+    if (changed) notifyListeners();
+  }
+
   Future<void> disable() async {
-    await stop();
-    await writeAccount(null);
-    notifyListeners();
+    if (_disposed || _saving) throw StateError('Discord settings changed.');
+    retireProfile();
+    _saving = true;
+    try {
+      notifyListeners();
+      await writeAccount(null);
+    } finally {
+      _saving = false;
+      if (!_disposed) notifyListeners();
+    }
   }
 
   @override
   void dispose() {
-    final client = _client;
-    _client = null;
-    client?.removeListener(notifyListeners);
-    client?.dispose();
+    _disposed = true;
+    retireProfile();
     super.dispose();
   }
 }

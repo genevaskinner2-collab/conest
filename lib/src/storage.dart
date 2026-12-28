@@ -37,10 +37,11 @@ List<int> _secureRandomBytes(int length) {
 /// Resolve the profile path and key on the caller. Only plain data goes to
 /// the save worker, never the provider or the controller.
 class _VaultEncryptRequest {
-  const _VaultEncryptRequest({
+  _VaultEncryptRequest({
     required this.path,
     required this.snapshotJson,
     required this.previousRows,
+    required this.append,
     required this.key,
     required this.nonce,
   });
@@ -48,14 +49,22 @@ class _VaultEncryptRequest {
   final String path;
   final Map<String, dynamic> snapshotJson;
   final Uint8List? previousRows;
+  final _AppendPlan? append;
+  // Written only on the serial commit worker and returned after publication.
+  _AppendResult? encoded;
   final List<int> key;
   final List<int> nonce;
 }
 
 /// Serialize and encrypt on the commit worker. Return bytes ready for the
 /// durable file write without a second full UTF-8 conversion on native.
-Future<Uint8List> _encodeAndEncryptVault(_VaultEncryptRequest request) async {
-  final clear = utf8.encode(jsonEncode(request.snapshotJson));
+Future<Uint8List> _encodeAndEncryptVault(
+  _VaultEncryptRequest request,
+  List<int>? previous,
+) async {
+  final clear = request.append == null
+      ? utf8.encode(jsonEncode(request.snapshotJson))
+      : _AppendRows.encode(request, previous);
   try {
     return await VaultEnvelope.encode(
       clear,
@@ -332,6 +341,8 @@ class PassphraseVaultKeyProvider implements VaultKeyProvider {
 
 class VaultStore {
   static const rowChecksEnabled = _BackupRows.enabled;
+  static const appendRowsEnabled =
+      bool.fromEnvironment('CONEST_VAULT_APPEND_ROWS') && !_parallelBackup;
 
   VaultStore({
     this.enableSavedDeletionTrial = false,
@@ -377,6 +388,11 @@ class VaultStore {
   Future<void>? _clearing;
   bool _snapshotsClosed = false;
   _CheckedRows? _lastValidated;
+  _PublishedRows? _lastEncoded;
+  @visibleForTesting
+  static bool get nativeAppendAvailable => _AppendRows.native != null;
+  @visibleForTesting
+  int get reusedEncodeBytes => _lastEncoded?.encoded.reusedBytes ?? 0;
   @visibleForTesting
   static bool get nativeRowValidationAvailable => _BackupRows._project != null;
   @visibleForTesting
@@ -538,7 +554,10 @@ class VaultStore {
 
   Future<void> _closeSnapshots() {
     _snapshotsClosed = true;
-    return _snapshotTail.whenComplete(() => _lastValidated = null);
+    return _snapshotTail.whenComplete(() {
+      _lastValidated = null;
+      _lastEncoded = null;
+    });
   }
 
   Future<VaultSnapshot> load() {
@@ -554,6 +573,7 @@ class VaultStore {
 
   Future<VaultSnapshot> _load() async {
     _lastValidated = null;
+    _lastEncoded = null;
     final file = await _vaultFile();
     final backup = File('${file.path}.bak');
     if (!await file.exists() && !await backup.exists()) {
@@ -658,12 +678,19 @@ class VaultStore {
     }
     // Check the rows actually serialized, even when a caller reuses and
     // mutates a previously checked list. No extra scan on a normal save.
-    final snapshotJson = const bool.fromEnvironment('CONEST_VAULT_WORKER_ROWS')
+    final appendOwner = appendRowsEnabled && current == null &&
+            _AppendRows.supports(snapshot)
+        ? snapshot.identity
+        : null;
+    final snapshotJson = appendOwner != null ||
+            const bool.fromEnvironment('CONEST_VAULT_WORKER_ROWS')
         ? snapshot.captureForVaultWorker(excludeSaved: index?.ids)
         : snapshot.toJson(excludeSaved: index?.ids);
     final provider = _providerProfile?.capture(snapshot, snapshotJson);
     if (index != null) snapshotJson['savedDeletionV2'] = index.marker;
     return _ordered(() async {
+      final previous = _lastEncoded;
+      _lastEncoded = null;
       _requireCurrent(current);
       // Serialization precedes the queue. An earlier open may have found
       // protected rows after this writer captured an unfiltered snapshot.
@@ -673,7 +700,12 @@ class VaultStore {
       }
       // Never publish the omission of a Saved row before its local marker.
       if (index != null) await _commitSavedIndex(index, snapshot.identity!);
-      await _saveSnapshotJson(snapshotJson, current: current);
+      final saved = await _saveSnapshotJson(
+        snapshotJson,
+        current: current,
+        appendOwner: appendOwner,
+        previous: previous,
+      );
       // A prepared set alone cannot authorize a retry if the previous
       // account advanced while replacing the primary failed.
       final source = _joiningSavedFrom;
@@ -682,6 +714,7 @@ class VaultStore {
       }
       if (provider != null) _providerProfile?.commit(provider);
       if (index != null) await _retireFounderIndex(index, snapshot.identity!);
+      _lastEncoded = saved;
     });
   }
 
@@ -691,14 +724,17 @@ class VaultStore {
     }
   }
 
-  Future<void> _saveSnapshotJson(
+  Future<_PublishedRows?> _saveSnapshotJson(
     Map<String, dynamic> snapshotJson, {
     bool Function()? current,
+    IdentityRecord? appendOwner,
+    _PublishedRows? previous,
   }) async {
     final file = await _vaultFile();
     if (_savedLocked) throw SavedRecoveryRequired();
     if (_checkedVaultPath != file.absolute.path) {
       _lastValidated = null;
+      previous = null;
       // A caller which never opened this vault cannot replace its index
       // with the absence of an optional field from an old snapshot.
       if (_savedIndex == null &&
@@ -712,20 +748,26 @@ class VaultStore {
     }
     await file.parent.create(recursive: true);
     final key = await _readOrCreateVaultKey();
+    final selected = appendOwner == null
+        ? null
+        : _AppendRows.select(appendOwner, snapshotJson, previous);
     final request = _VaultEncryptRequest(
       path: file.absolute.path,
       snapshotJson: snapshotJson,
       previousRows: _lastValidated?.proofs,
+      append: selected?.plan,
       key: key,
       nonce: _secureRandomBytes(Chacha20.poly1305Aead().nonceLength),
     );
     _lastValidated = null;
     if (current == null) {
       // Ordinary saves keep both preparation and publication on one worker.
-      _lastValidated = await compute(
+      final (validated, encoded) = await compute(
         _commitVault, request, debugLabel: 'conest-vault-save',
       );
-      return;
+      _lastValidated = validated;
+      if (encoded == null || selected == null) return null;
+      return (rows: selected.rows, encoded: encoded);
     }
     _requireCurrent(current);
     try {
@@ -734,6 +776,7 @@ class VaultStore {
       );
       await _publishVault(request.path, ready, current: current);
       _lastValidated = ready;
+      return null;
     } catch (_) {
       // The writer is still serialized. Never leave a retired decision
       // staged, even if the primary or backup replacement was interrupted.
@@ -749,32 +792,75 @@ class VaultStore {
     }
   }
 
-  static Future<void> _stageVault(_VaultEncryptRequest request) async {
-    final envelope = await _encodeAndEncryptVault(request);
+  static Future<void> _stageVault(
+    _VaultEncryptRequest request, {
+    List<int>? previous,
+  }) async {
+    final envelope = await _encodeAndEncryptVault(request, previous);
     await _writeBytesFlushed(File('${request.path}.tmp'), envelope);
   }
 
   static Future<_CheckedRows?> _stageBackup(
-    (String, List<int>, int, Uint8List?) input,
-  ) async {
+    (String, List<int>, int, Uint8List?) input, {
+    _VaultEncryptRequest? append,
+  }) async {
     final (path, key, size, prior) = input;
     final file = File(path);
     // Rotate exactly the authenticated bytes for bounded vaults. Above
     // this limit keep the streaming copy to avoid retaining two buffers.
-    final bytes = size <= _bufferLimit ? await file.readAsBytes() : null;
-    final checked = await _validPrimary(file, key, bytes, prior);
+    final Uint8List? bytes;
+    if (append != null) {
+      bytes = await _rotationBytes(file, size);
+    } else if (!buffersBackup(size)) {
+      bytes = null;
+    } else if (size <= _mib) {
+      bytes = await file.readAsBytes();
+    } else {
+      bytes = await _rotationBytes(file, size);
+    }
+    final checked = await _validPrimary(
+      file, key, bytes, prior, keepClear: append != null,
+    );
+    // Validate before encoding on the append path. Stage and flush the
+    // new primary first, even when the previous image cannot be reused.
+    if (append != null) await _stageVault(append, previous: checked?.clear);
     if (checked == null) return null;
     await _copyFlushed(file, File('$path.bak.tmp'), validated: bytes);
-    return checked;
+    return checked.rows;
   }
 
-  static const _bufferLimit = 1024 * 1024;
+  static const _mib = 1024 * 1024;
   static const _parallelBackup = bool.fromEnvironment('CONEST_VAULT_PARALLEL');
+  static const _largerRotation = bool.fromEnvironment('CONEST_VAULT_ROTATE_2M');
 
-  static Future<_CheckedRows?> _commitVault(_VaultEncryptRequest request) async {
+  // Only the serial trial retains larger encrypted inputs, and only
+  // until the backup has been written. Never expand the parallel window.
+  @visibleForTesting
+  static bool buffersBackup(int length) =>
+      length >= 0 &&
+      length <= (_largerRotation && !_parallelBackup ? 2 * _mib : _mib);
+
+  static Future<Uint8List> _rotationBytes(File file, int size) async {
+    // The primary may have grown since stat(). Bound the actual read as
+    // well as the admission check. Never authenticate a truncated prefix.
+    final handle = await file.open();
+    try {
+      final bytes = await handle.read(size);
+      if (bytes.length != size || await handle.length() != size) {
+        throw FileSystemException('Vault size changed during backup.', file.path);
+      }
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  static Future<(_CheckedRows?, _AppendResult?)> _commitVault(
+    _VaultEncryptRequest request,
+  ) async {
     final ready = await _prepareVault(request);
     await _publishVault(request.path, ready);
-    return ready;
+    return (ready, request.encoded);
   }
 
   static Future<_CheckedRows?> _prepareVault(_VaultEncryptRequest request) async {
@@ -783,11 +869,15 @@ class VaultStore {
     final previous = await file.stat();
     final rotate = previous.type == FileSystemEntityType.file;
     final input = (path, request.key, previous.size, request.previousRows);
+    if (rotate && request.append?.digest != null &&
+        previous.size > 0 && buffersBackup(previous.size)) {
+      return _stageBackup(input, append: request);
+    }
     _CheckedRows? ready;
     if (rotate &&
         _parallelBackup &&
         previous.size >= 256 * 1024 &&
-        previous.size <= 4 * _bufferLimit &&
+        previous.size <= 4 * _mib &&
         Platform.numberOfProcessors >= 4 &&
         VaultEnvelope.isNative) {
       // Only prepare independent temporary files concurrently. Neither
@@ -821,18 +911,20 @@ class VaultStore {
 
   // Only bad content can skip rotation. Propagate I/O and worker failures
   // so a failed backup or validation cannot acknowledge a new commit.
-  static Future<_CheckedRows?> _validPrimary(
+  static Future<({_CheckedRows rows, List<int>? clear})?> _validPrimary(
     File file,
     List<int> key,
     List<int>? bytes,
-    Uint8List? prior,
-  ) async {
+    Uint8List? prior, {
+    required bool keepClear,
+  }) async {
     try {
       final clear = await VaultEnvelope.decode(
         bytes ?? await file.readAsBytes(),
         key: key,
       );
-      return _BackupRows.validate(clear, prior);
+      final rows = _BackupRows.validate(clear, prior);
+      return (rows: rows, clear: keepClear ? clear : null);
     } on SecretBoxAuthenticationError {
       return null;
     } on FormatException {
@@ -867,6 +959,7 @@ class VaultStore {
 
   Future<void> _clear() async {
     _lastValidated = null;
+    _lastEncoded = null;
     _providerProfile?.invalidate();
     await closeGroupHistory();
     // Session writes already under way finish first; any later one is

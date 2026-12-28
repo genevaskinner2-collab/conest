@@ -114,6 +114,9 @@ extension _HistoryRecovery on MessengerController {
           });
         }
       }
+      // A paused restore may contain only waiting chats. Preserve their
+      // original deadline if another save captures this journal meanwhile.
+      sent = _recoveringHistory[peer] ?? sent;
       if (sent == null ||
           (requests.isEmpty && (queue == null || queue.isEmpty))) {
         continue;
@@ -129,6 +132,9 @@ extension _HistoryRecovery on MessengerController {
     _historyModified = false;
     _snapshot = _snapshot.copyWith(historyRecovery: records);
   }
+
+  Duration? _recoveryAge(int now, int sent) =>
+      sent < 0 || sent > now ? null : Duration(microseconds: now - sent);
 
   // Parse only the closed v1 shape. Don't revive a deferred permission.
   void _restoreHistoryRecovery() {
@@ -168,12 +174,7 @@ extension _HistoryRecovery on MessengerController {
           !identical(profile, _contactApprovalOwner)) {
         continue;
       }
-      Duration? age(int micros) {
-        if (micros < 0 || micros > now.microsecondsSinceEpoch) return null;
-        return Duration(microseconds: now.microsecondsSinceEpoch - micros);
-      }
-
-      final elapsed = age(at);
+      final elapsed = _recoveryAge(now.microsecondsSinceEpoch, at);
       if (elapsed == null ||
           _historyCore.recover(1, 1, elapsed, true, permitted) ==
               HistoryAction.cancel) {
@@ -228,7 +229,7 @@ extension _HistoryRecovery on MessengerController {
         final binding = _historyBinding(chat);
         final cursor = raw is Map ? _olderHistoryCursor(raw, null) : null;
         if (raw != null && cursor == null) continue;
-        final since = age(stamp);
+        final since = _recoveryAge(now.microsecondsSinceEpoch, stamp);
         if (since == null) continue;
         final decision = _historyCore.recover(
           generation,
@@ -259,24 +260,63 @@ extension _HistoryRecovery on MessengerController {
       _historyAsked[peer] = slots.keys.toSet();
       _historyAskedAt[peer] = slots;
       _historyQueue[peer] = queue;
-      _recoveringHistory.add(peer);
+      _recoveringHistory[peer] = at;
     }
-    _resumeHistoryRecovery();
+    _resumeHistoryRecovery(justChecked: permitted);
   }
 
-  void _resumeHistoryRecovery() {
+  void _resumeHistoryRecovery({bool justChecked = false}) {
+    final profile = _contactApprovalOwner;
     if (_recoveringHistory.isEmpty ||
         _historyInactive ||
-        _contactApprovalOwner == null ||
+        profile == null ||
         !_historySyncPermission.allowed) {
       return;
     }
-    for (final peer in _recoveringHistory.toList()) {
-      if (!_recoveringHistory.remove(peer)) continue;
-      if (_historyOwner(peer, account: identity?.accountId) == null ||
-          _historyScope(peer) != _historyScopes[peer]) {
+    for (final peer in _recoveringHistory.keys.toList()) {
+      final issued = _recoveringHistory[peer];
+      final slots = _historyAskedAt[peer];
+      if (issued == null || slots == null) continue;
+      final owner = _historyOwner(peer, account: identity?.accountId);
+      final now = justChecked ? null : _now().microsecondsSinceEpoch;
+      // The clock or touch check may have cancelled this restore and
+      // installed a fresh run for the same peer.
+      if (_historyInactive ||
+          !identical(profile, _contactApprovalOwner) ||
+          !identical(slots, _historyAskedAt[peer]) ||
+          _recoveringHistory[peer] != issued) {
+        continue;
+      }
+      bool expired(int sent, int generation, int tries) {
+        if (now == null) return false;
+        final age = _recoveryAge(now, sent);
+        return age == null ||
+            _historyCore.recover(generation, tries, age, true, true) ==
+                HistoryAction.cancel;
+      }
+
+      _recoveringHistory.remove(peer);
+      if (owner == null ||
+          _historyScope(peer) != _historyScopes[peer] ||
+          expired(issued, 1, 1)) {
         _retireHistoryRequests(peer: peer);
         continue;
+      }
+      if (now != null) {
+        // A younger slot may keep the peer checkpoint valid. Recheck
+        // each sent request before the retry planner clamps its age.
+        slots.removeWhere((chat, slot) {
+          if (!expired(
+            slot.sentAt.microsecondsSinceEpoch,
+            slot.generation,
+            slot.tries,
+          )) {
+            return false;
+          }
+          _historyAsked[peer]?.remove(chat);
+          _historyModified = true;
+          return true;
+        });
       }
       // A sent request can still be in the encrypted outbox. Preserve its
       // attempt count and timeout instead of duplicating it on every launch.

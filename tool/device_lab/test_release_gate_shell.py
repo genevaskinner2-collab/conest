@@ -99,7 +99,7 @@ done
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_gate(self, **extra_env):
+    def run_gate(self, mode="quick", **extra_env):
         env = os.environ.copy()
         env.update(
             GATE_DIR=str(self.root / "gate-state"),
@@ -108,13 +108,43 @@ done
             **extra_env,
         )
         return subprocess.run(
-            ["bash", str(self.tools / "release_gate.sh"), "quick"],
+            ["bash", str(self.tools / "release_gate.sh"), mode],
             cwd=self.root,
             env=env,
             text=True,
             capture_output=True,
             check=False,
         )
+
+    def test_quick_and_full_plans_keep_answerers_until_calls_finish(self):
+        # Capture the shell's plan and dispatch separately from the tests of
+        # the real comparator below. No elapsed time or device is needed.
+        (self.tools / "gate.py").write_text(
+            "import json, pathlib, sys\n"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[3:]))\n")
+        (self.tools / "lab.sh").write_text(
+            '#!/usr/bin/env bash\n'
+            'echo "${ONLY:-all}-$ORDER-$RUN $LINGER $WAIT $FRESH" >> dispatch\n')
+        for mode, count, ordinary in (("quick", 8, 180), ("full", 30, 180), ("quick", 8, 700)):
+            with self.subTest(mode=mode, linger=ordinary):
+                dispatch = self.root / "dispatch"
+                dispatch.write_text("")
+                result = self.run_gate(mode, LINGER=str(ordinary), WAIT="20")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                labels = json.loads((self.root / "preflight").read_text())
+                qualify = json.loads((self.root / "qualify").read_text())[1:]
+                self.assertEqual(len(set(labels)), count)
+                self.assertEqual("--budgets" in qualify, mode == "full")
+                self.assertEqual([arg.partition("=")[0] for arg in qualify if "=" in arg], labels)
+                calls = ["all-normal-calls"] + (["all-reverse-calls"] if mode == "full" else [])
+                self.assertEqual([label for label in labels if label.endswith("-calls")], calls)
+                expected = []
+                for label in labels:
+                    seconds = max(600, ordinary) if label in calls else ordinary
+                    if label.startswith("deltaChat-"):
+                        seconds = 600
+                    expected.append(f"{label} {seconds} 20 1")
+                self.assertEqual(dispatch.read_text().splitlines(), expected)
 
     def test_missing_comparator_stops_before_touching_devices(self):
         prior = json.loads(self.original)

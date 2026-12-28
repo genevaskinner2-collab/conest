@@ -1,0 +1,129 @@
+part of 'messenger_controller_test.dart';
+
+void registerHistoryRecoveryResumeCases(
+  Future<
+    (
+      MessengerController,
+      MessengerController,
+      MessengerController,
+      _InProcessIrohNetwork,
+      _FakeRelayClient,
+      void Function(Duration),
+    )
+  >
+  Function({VaultStore? aliceVault, DateTime Function()? syncClock})
+  linkedPair,
+  Future<void> Function(MessengerController, MessengerController) idleHistory,
+) {
+  const day = Duration(days: 1);
+  const tick = Duration(microseconds: 1);
+  for (final (scenario, delay, expected, issued) in [
+    ('in flight', tick, 2, 0),
+    ('before expiry', day - tick, 2, 2),
+    ('at expiry', day, 0, 0),
+    ('clock rolled back', -tick, 0, 0),
+    ('mixed ages', const Duration(hours: 23), 1, 1),
+    ('queue only', day - tick, 1, 1),
+    ('queue expired', day, 0, 0),
+    ('opt out', const Duration(hours: 1), 0, 0),
+    ('cancelled', const Duration(hours: 1), 0, 0),
+  ]) {
+    test('M33 paused history recovery rechecks $scenario', () async {
+      final original = _MemoryVaultStore();
+      final start = DateTime.now().toUtc();
+      final (alice, _, phone, _, _, _) = await linkedPair(
+        aliceVault: original,
+        syncClock: () => start,
+      );
+      await idleHistory(alice, phone);
+      final peer = phone.identity!.deviceId;
+      await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      alice.askHistoryForTesting(peer);
+      await alice.flushPendingChanges();
+      final image = await original.load();
+      final record = image.historyRecovery.single;
+      final active = (record['active'] as List).cast<Map>();
+      expect(active, hasLength(2));
+      expect(record['at'], start.microsecondsSinceEpoch);
+      final queueOnly = scenario.startsWith('queue');
+      final checkpoint = {
+        ...record,
+        if (queueOnly) ...{
+          'active': const [],
+          'waiting': const ['saved'],
+        },
+        if (scenario == 'mixed ages')
+          'active': [
+            for (final slot in active)
+              if (slot['chat'] == 'saved')
+                slot
+              else
+                {
+                  ...slot,
+                  'at': start
+                      .subtract(const Duration(hours: 1))
+                      .microsecondsSinceEpoch,
+                },
+          ],
+      };
+      // The transport already accepted these controls. Only the durable
+      // request state can cause a retry on the restored controller.
+      final copy = image.copyWith(
+        historyRecovery: [checkpoint],
+        pendingAckDeliveries: const [],
+      );
+      final vault = _MemoryVaultStore();
+      await vault.save(
+        VaultSnapshot.fromJson(jsonDecode(jsonEncode(copy.toJson()))),
+      );
+      var now = start;
+      final restored = await _createController(
+        relayClient: _FakeRelayClient()
+          ..shouldFailStore = (_, _, _, _, _) => true,
+        displayName: 'restored',
+        createIdentity: false,
+        vaultStore: vault,
+        nowProvider: () => now,
+        transportRegistryFactory: _InProcessIrohNetwork().registry,
+      );
+      addTearDown(() async {
+        restored.dispose();
+        await restored.flushPendingChanges();
+      });
+      final before = restored.ownSyncStatus();
+      expect(before.history.allowed, isFalse);
+      expect(before.historyFor(0).active, queueOnly ? 0 : 2);
+      expect(before.historyFor(0).waiting, queueOnly ? 1 : 0);
+      expect(restored.historyAsksForTesting, 0);
+
+      if (scenario == 'cancelled') restored.forgetHistoryAsksForTesting();
+      if (scenario == 'opt out') {
+        final settings = restored.identity!.connectivity;
+        await restored.updateGlobalConnectivity(
+          settings.copyWith(
+            ownDeviceSync: settings.ownDeviceSync.withCategory(
+              SyncCategory.saved,
+              SyncAmount.off,
+            ),
+          ),
+        );
+      }
+      now = start.add(delay);
+      await restored.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+      await restored.flushPendingChanges();
+      final after = restored.ownSyncStatus();
+      expect(after.history.allowed, isTrue);
+      expect(after.historyFor(0).waiting, 0);
+      expect(after.historyFor(0).active, expected);
+      expect(restored.historyAsksForTesting, issued);
+      final saved = (await vault.load()).historyRecovery;
+      if (expected == 0) {
+        expect(saved, isEmpty);
+      } else {
+        final remaining = (saved.single['active'] as List).cast<Map>();
+        expect(remaining, hasLength(expected));
+        if (expected == 1) expect(remaining.single['chat'], 'saved');
+      }
+    });
+  }
+}

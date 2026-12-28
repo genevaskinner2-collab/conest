@@ -24,6 +24,7 @@ class _HistoryDisk extends VaultStore {
   final durations = <int>[];
   final captureUs = <int>[];
   final reused = <int>[];
+  final encoded = <int>[];
   Future<void> Function(VaultSnapshot)? before;
   Future<void> Function(VaultSnapshot)? after;
 
@@ -49,6 +50,7 @@ class _HistoryDisk extends VaultStore {
     await pending;
     durations.add(timer.elapsedMicroseconds);
     reused.add(reusedBackupBytes);
+    encoded.add(reusedEncodeBytes);
     await after?.call(snapshot);
   }
 }
@@ -6199,6 +6201,8 @@ void registerMessengerControllerShard10() {
                 phone.ownSyncStatus().peers.single.queued == 0;
           }, reason: 'initial history incomplete');
 
+      registerHistoryRecoveryResumeCases(linkedPair, idleHistory);
+
       test('M29 concurrent revocations retain settings and all signed removals', () async {
         final vault = _MemoryVaultStore();
         final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
@@ -6535,6 +6539,7 @@ void registerMessengerControllerShard10() {
           disk.durations.clear();
           disk.captureUs.clear();
           disk.reused.clear();
+          disk.encoded.clear();
           const compare = bool.fromEnvironment('CONEST_VERIFY_PAGE_JSON');
           late VaultSnapshot last;
           if (compare) disk.before = (snapshot) async { last = snapshot; };
@@ -6601,6 +6606,10 @@ void registerMessengerControllerShard10() {
             'capture_us': disk.captureUs,
             'row_checks': VaultStore.rowChecksEnabled,
             'reused_bytes': disk.reused,
+            'rotate_2m': VaultStore.buffersBackup(2 * 1024 * 1024),
+            'append': VaultStore.appendRowsEnabled,
+            'append_native': VaultStore.nativeAppendAvailable,
+            'encoded_reuse': disk.encoded,
             'vault_bytes': await File('${root.path}/vault').length(),
             'rows': messages.length, 'pages': envelopes.length,
             'native': core.$1, 'commands': core.$2 - start.$2,
@@ -7725,6 +7734,7 @@ void registerMessengerControllerShard10() {
               final elapsed = Stopwatch()..start();
               var round = 0;
               var dropped = false;
+              var expiredAtPublish = false;
               Object? ticket(MessengerController controller, String type, String device) {
                 final events = controller.queuedSyncEventsForTesting(type, device);
                 expect(events.length, lessThanOrEqualTo(1));
@@ -7779,7 +7789,36 @@ void registerMessengerControllerShard10() {
                   nextWindow();
                   continue;
                 }
+                if (total == 25 && !expiredAtPublish) {
+                  // The request is live when the page arrives. It expires
+                  // while waiting for the actual vault write to begin.
+                  left.before = (s) async {
+                    if (!s.contacts.any((c) => c.alias.startsWith('proposal-'))) return;
+                    left.before = null;
+                    expiredAtPublish = true;
+                    nextWindow();
+                  };
+                  await expectLater(
+                    receiver.processEnvelopesForTesting(
+                      [page], failOnProcessingError: true,
+                    ),
+                    throwsStateError,
+                  );
+                  expect(expiredAtPublish, isTrue);
+                  expect(receiver.contacts.where((c) => c.alias.startsWith('proposal-')), isEmpty);
+                  final unchanged = await left.load();
+                  expect(unchanged.contactRepair[to]!['ticket'], ask['ticket']);
+                  expect(unchanged.contactRepair[to]!['offset'], 0);
+                  expect(unchanged.contacts.where((c) => c.alias.startsWith('proposal-')), isEmpty);
+                  continue;
+                }
                 if (round == 0) {
+                  expect(receiver.contactRetryAllowedForTesting(to, ask), isTrue);
+                  expect(receiver.contactRetryAllowedForTesting(other, ask), isFalse);
+                  expect(phone.contactRetryAllowedForTesting(from, answer), isTrue);
+                  expect(phone.contactRetryAllowedForTesting(other, answer), isFalse);
+                  expect(phone.contactRetryAllowedForTesting(from, {...answer}..remove('ticket')), isFalse);
+                  expect(phone.contactRetryAllowedForTesting(from, {...answer, 'same': true}), isFalse);
                   bool? exposed;
                   left.before = (s) async {
                     if (!s.contacts.any((c) => c.alias.startsWith('proposal-'))) return;
@@ -7793,6 +7832,16 @@ void registerMessengerControllerShard10() {
                   expect(exposed, isFalse, reason: 'unsaved drafts were visible');
                   expect((await left.load()).contactRepair[to]!['offset'], 0);
                   expect(receiver.contacts.where((c) => c.alias.startsWith('proposal-')), isEmpty);
+                  if (total == 25) {
+                    // Once the primary is committed a later clock change
+                    // must not strand the controller behind its own vault.
+                    left.after = (s) async {
+                      if (!s.contacts.any((c) => c.alias.startsWith('proposal-'))) return;
+                      left.after = null;
+                      // Simulate a clock spike immediately after commit.
+                      advance(const Duration(hours: 5, minutes: 1));
+                    };
+                  }
                 }
                 await receiver.processEnvelopesForTesting([
                   page,
@@ -7802,6 +7851,12 @@ void registerMessengerControllerShard10() {
                 ], failOnProcessingError: true);
                 await receiver.flushPendingChanges();
                 final after = await left.load();
+                if (total == 25 && round == 0) {
+                  expect(left.after, isNull);
+                  // Restore the linked clock before the same-window restart.
+                  advance(-const Duration(hours: 5, minutes: 1));
+                  expect(receiver.contacts.where((c) => c.alias.startsWith('proposal-')), hasLength(18));
+                }
                 expect(after.contactRepair[to]!['ticket'], isNull, reason: 'uncommitted page $round');
                 expect(
                   after.contacts

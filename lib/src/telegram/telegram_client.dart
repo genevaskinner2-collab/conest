@@ -27,11 +27,48 @@ enum TgAuth {
   closed,
 }
 
-/// Ephemeral identity of a successful getMe for the pending relay batch.
-/// Never persisted or sent to another device.
+/// Ephemeral identity of one successful getMe. A same-account reconnect
+/// can retain pending relay copies without reviving controls from the old UI.
 final class TelegramBridgeLogin {
-  TelegramBridgeLogin._(this._actor);
+  TelegramBridgeLogin._(this._actor, TelegramBridgeLogin? previous)
+    : _batch = previous != null && previous._actor == _actor
+          ? previous._batch
+          : Object();
+
   final int _actor;
+  final Object _batch;
+
+  bool sharesPendingBatch(TelegramBridgeLogin? other) =>
+      identical(_batch, other?._batch);
+}
+
+/// One version of a local composer. Its identity distinguishes a later edit
+/// even if the user types the original text again while a send is pending.
+final class TelegramDraft {
+  TelegramDraft._(this.text, TgMessage? reply)
+    : _reply = reply == null
+          ? null
+          : (
+              id: reply.id,
+              sender: reply.senderId,
+              outgoing: reply.outgoing,
+              edited: reply.editedAt,
+              content: WeakReference(reply.content),
+            );
+
+  final String text;
+  // Do not retain deleted messages or their files to remember a reply.
+  final ({
+    int id,
+    int sender,
+    bool outgoing,
+    DateTime? edited,
+    WeakReference<TgContent> content,
+  })? _reply;
+  int? _pendingId;
+  bool _submitting = false;
+  bool get submitting => _submitting;
+  Map<int, bool>? _earlyResults;
 }
 
 /// A Telegram client over TDLib, the way other third-party clients are
@@ -89,6 +126,8 @@ class TelegramClient extends ChangeNotifier {
   TelegramBridgeLogin? _resumingLogin;
   TelegramBridgeLogin? _login;
   bool _loggingOut = false;
+  bool _retired = false;
+  Future<void>? _signingOut;
 
   TelegramBridgeLogin? get bridgeLogin =>
       !_closed &&
@@ -98,7 +137,12 @@ class TelegramClient extends ChangeNotifier {
       ? _login
       : null;
 
-  int selfUserId = 0;
+  int _selfUserId = 0;
+  int get selfUserId => _selfUserId;
+  set selfUserId(int value) {
+    if (value != _selfUserId) _drafts.clear();
+    _selfUserId = value;
+  }
   // TDLib may re-enter ready without reporting closed first. While getMe
   // is outstanding, an earlier login cannot supply visible chat data.
   int _cachedActor = 0;
@@ -121,6 +165,60 @@ class TelegramClient extends ChangeNotifier {
   }
 
   final Map<int, TgChat> chats = {};
+
+  static const maxDrafts = 64;
+  final _drafts = <int, TelegramDraft>{};
+  final _draftChanges = StreamController<int>.broadcast(sync: true);
+
+  /// Notify only open composers. Typing does not refresh the chat list,
+  /// write to the vault or publish drafts to TDLib.
+  Stream<int> get draftChanges => _draftChanges.stream;
+
+  TelegramDraft? draftOf(int chatId) {
+    if (bridgeLogin == null || !chats.containsKey(chatId)) return null;
+    final draft = _drafts[chatId];
+    return draft?._pendingId == null ? draft : null;
+  }
+
+  TgMessage? draftReply(int chatId) {
+    final reply = draftOf(chatId)?._reply;
+    if (reply == null) return null;
+    final row = visibleMessage(chatId, reply.id);
+    if (row == null ||
+        row.senderId != reply.sender ||
+        row.outgoing != reply.outgoing ||
+        row.editedAt != reply.edited ||
+        !identical(row.content, reply.content.target) ||
+        row.content.kind == TgContentKind.deleted) {
+      return null;
+    }
+    return row;
+  }
+
+  TelegramDraft? saveDraft(
+    TelegramBridgeLogin login,
+    int chatId,
+    String text, {
+    TgMessage? reply,
+  }) {
+    if (!identical(login, bridgeLogin) || chats[chatId]?.canPost != true) {
+      return null;
+    }
+    if (reply != null && (reply.chatId != chatId || !hasCurrentTarget(reply))) {
+      reply = null;
+    }
+    _drafts.remove(chatId);
+    // Keep an oversized paste in its live field only. Never restore a
+    // truncated message or an older version that the user replaced.
+    if (text.length <= maxTelegramTextChars &&
+        (text.isNotEmpty || reply != null)) {
+      if (_drafts.length >= maxDrafts) _drafts.remove(_drafts.keys.first);
+      _drafts[chatId] = TelegramDraft._(text, reply);
+    }
+    _draftChanges.add(chatId);
+    return _drafts[chatId];
+  }
+
   final Map<int, List<TgMessage>> _messages = {};
   // updateFile replaces progress only. Other history writes must invalidate
   // these locations before changing row order or file associations.
@@ -335,6 +433,11 @@ class TelegramClient extends ChangeNotifier {
 
   /// Tells listeners something outside the client changed (mod settings).
   void refresh() {
+    if (bridgeLogin == null) {
+      _drafts.clear();
+    } else {
+      _drafts.removeWhere((id, _) => !chats.containsKey(id));
+    }
     _earlier?.close();
     notifyListeners();
   }
@@ -410,17 +513,40 @@ class TelegramClient extends ChangeNotifier {
     'other_user_ids': <int>[],
   });
 
-  /// Ends the session on Telegram's side and clears TDLib's database here.
-  Future<void> logOut() async {
+  /// Invalidate a retained chat or sign-in control as soon as the user
+  /// leaves this session, even while the service is waiting to close TDLib.
+  /// Unlike a TDLib-initiated reconnect, this client cannot become ready again.
+  void retireSession() {
+    if (_retired || _closed) return;
+    _retired = true;
     _loggingOut = true;
+    _startupGeneration++;
     onNotificationState?.call(null);
     _resumingLogin = null;
     _login = null;
     _ownName = null;
     _retryChats = null;
+    qrLink = null;
+    authError = null;
     _earlier?.close();
-    _historyTurns.clear();
-    _unreadAnchors.clear();
+    _clear();
+  }
+
+  /// Ends the session on Telegram's side and clears TDLib's database here.
+  /// Share one request, but permit a retry if Telegram rejects it.
+  Future<void> logOut() {
+    retireSession();
+    return _signingOut ??= _logOut().catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      _signingOut = null;
+      Error.throwWithStackTrace(error, stack);
+    });
+  }
+
+  Future<void> _logOut() async {
+    if (_closed) throw StateError('Telegram is closed.');
     await engine.send({'@type': 'logOut'});
   }
 
@@ -428,6 +554,19 @@ class TelegramClient extends ChangeNotifier {
 
   void _onUpdate(Map<String, dynamic> update) {
     if (_closed) return;
+    if (_retired) {
+      final state = update['authorization_state'];
+      if (update['@type'] == 'updateAuthorizationState' &&
+          state is Map &&
+          const {
+            'authorizationStateLoggingOut',
+            'authorizationStateClosing',
+            'authorizationStateClosed',
+          }.contains(state['@type'])) {
+        _set(TgAuth.loggedOut);
+      }
+      return;
+    }
     if (_loggingOut && update['@type'] != 'updateAuthorizationState') return;
     _earlier?._observe(update);
     switch (update['@type']) {
@@ -557,6 +696,9 @@ class TelegramClient extends ChangeNotifier {
         final message = TgMessage.parse(update['message']);
         final old = tdInt(update['old_message_id']);
         if (message != null && old != null) {
+          if (message.outgoing && message.sendState == TgSendState.sent) {
+            _finishDraft(message.chatId, old, failed: false);
+          }
           final list = _messages[message.chatId];
           _fileLocations.clear();
           list?.removeWhere((m) => m.id == old);
@@ -579,12 +721,17 @@ class TelegramClient extends ChangeNotifier {
           _relay(message);
         }
       case 'updateMessageSendFailed':
+        final chatId = tdInt(update['chat_id']) ??
+            (update['message'] is Map
+                ? tdInt((update['message'] as Map)['chat_id'])
+                : null);
+        final old = tdInt(update['old_message_id']);
+        if (chatId != null && old != null) {
+          _finishDraft(chatId, old, failed: true);
+        }
         _changeMessage(
-          tdInt(update['chat_id']) ??
-              (update['message'] is Map
-                  ? tdInt((update['message'] as Map)['chat_id'])
-                  : null),
-          tdInt(update['old_message_id']),
+          chatId,
+          old,
           (message) => message.copyWith(sendState: TgSendState.failed),
           previewIf: (message) {
             if (bridgeLogin == null ||
@@ -608,6 +755,7 @@ class TelegramClient extends ChangeNotifier {
       value is List ? value.take(256) : const [];
 
   void _onAuthState(Object? state) {
+    _drafts.clear();
     _resetListPages();
     _retryChats = null;
     _login = null;
@@ -671,6 +819,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _clear() {
+    _drafts.clear();
     _resetListPages();
     chats.clear();
     _fileLocations.clear();
@@ -730,9 +879,7 @@ class TelegramClient extends ChangeNotifier {
       }
       selfUserId = actor;
       _cachedActor = actor;
-      _login = previous?._actor == selfUserId
-          ? previous
-          : TelegramBridgeLogin._(selfUserId);
+      _login = TelegramBridgeLogin._(selfUserId, previous);
       selfName = '';
       _putUser(me, own: true);
       if (!current()) return;
@@ -883,6 +1030,10 @@ class TelegramClient extends ChangeNotifier {
       previous: chats[tdInt(json['id'])],
     );
     if (chat == null) return;
+    final previous = chats[chat.id];
+    if (previous?.kind != chat.kind || previous?.userId != chat.userId) {
+      _drafts.remove(chat.id);
+    }
     if (chats.length >= maxTelegramChats && !chats.containsKey(chat.id)) {
       // Keep the most recently active chats.
       final oldest = chats.values.toList()
@@ -891,6 +1042,7 @@ class TelegramClient extends ChangeNotifier {
         );
       final removed = oldest.first.id;
       chats.remove(removed);
+      _drafts.remove(removed);
       onNotificationState?.call(removed);
       _pendingPreview.remove(removed);
       if (_messages.remove(removed) != null) _fileLocations.clear();
@@ -1332,6 +1484,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   Future<void> closeChat(int chatId) async {
+    if (bridgeLogin == null) return;
     try {
       await engine.send({'@type': 'closeChat', 'chat_id': chatId});
     } on TdError {
@@ -1548,6 +1701,69 @@ class TelegramClient extends ChangeNotifier {
 
   // Sending.
 
+  // TDLib can deliver a final update before the sendMessage reply. Match
+  // both the local message ID and this exact draft before clearing anything.
+  void _finishDraft(int chatId, int localId, {required bool failed}) {
+    final draft = _drafts[chatId];
+    if (draft == null) return;
+    if (draft._submitting) {
+      // A completion for another message in this chat can also arrive
+      // before TDLib replies. Match by ID once the local ID is known.
+      final results = draft._earlyResults ??= <int, bool>{};
+      if (results.length == 64 && !results.containsKey(localId)) {
+        results.remove(results.keys.first);
+      }
+      results[localId] = failed;
+      return;
+    }
+    if (draft._pendingId != localId) return;
+    if (failed) {
+      draft._pendingId = null;
+      _draftChanges.add(chatId);
+    } else {
+      _drafts.remove(chatId);
+    }
+  }
+
+  Future<bool> _sendMessage(
+    int chatId,
+    TelegramDraft? draft,
+    Map<String, Object?> request,
+  ) async {
+    if (draft == null) {
+      await engine.send(request);
+      return true;
+    }
+    if (!identical(draft, draftOf(chatId)) || draft._submitting) return false;
+    draft._submitting = true;
+    try {
+      final result = await engine.send(request);
+      if (!identical(_drafts[chatId], draft)) return true;
+      final localId = tdInt(result['id']);
+      final state = result['sending_state'];
+      final type = state is Map ? state['@type'] : null;
+      final failedEarly = draft._earlyResults?[localId];
+      if (type == 'messageSendingStateFailed' ||
+          failedEarly == true) {
+        return true;
+      }
+      if (type == 'messageSendingStatePending' &&
+          localId != null &&
+          failedEarly == null) {
+        // The composer is ready for new text. A failure can recover the
+        // submitted version until a newer draft takes its place.
+        draft._pendingId = localId;
+      } else {
+        _drafts.remove(chatId);
+      }
+      _draftChanges.add(chatId);
+      return true;
+    } finally {
+      draft._submitting = false;
+      draft._earlyResults = null;
+    }
+  }
+
   TelegramBridgeLogin _requireLogin() {
     final current = bridgeLogin;
     if (current == null) throw StateError('Telegram is not signed in.');
@@ -1556,13 +1772,15 @@ class TelegramClient extends ChangeNotifier {
 
   /// Sends [text]. [silent] sends without a notification sound; [sendAt]
   /// schedules it. Mod filters and commands apply first; a message a plugin
-  /// blocks is not sent (returns false).
+  /// blocks is not sent (returns false). A superseded or duplicate composer
+  /// submission also returns false without sending.
   Future<bool> sendText(
     int chatId,
     String text, {
     int? replyTo,
     bool silent = false,
     DateTime? sendAt,
+    TelegramDraft? draft,
   }) async {
     _requireLogin();
     final peer = chats[chatId]?.userId ?? 0;
@@ -1571,7 +1789,7 @@ class TelegramClient extends ChangeNotifier {
     if (out.length > 4096) {
       throw ArgumentError('Telegram messages are at most 4096 characters.');
     }
-    await engine.send({
+    return _sendMessage(chatId, draft, {
       '@type': 'sendMessage',
       'chat_id': chatId,
       if (replyTo != null)
@@ -1585,7 +1803,6 @@ class TelegramClient extends ChangeNotifier {
         'text': {'@type': 'formattedText', 'text': out},
       },
     });
-    return true;
   }
 
   Map<String, Object?> _sendOptions(bool silent, DateTime? sendAt) => {
@@ -1604,9 +1821,10 @@ class TelegramClient extends ChangeNotifier {
     String caption = '',
     int? replyTo,
     bool silent = false,
+    TelegramDraft? draft,
   }) async {
     _requireLogin();
-    await engine.send({
+    await _sendMessage(chatId, draft, {
       '@type': 'sendMessage',
       'chat_id': chatId,
       if (replyTo != null)
@@ -1787,6 +2005,8 @@ class TelegramClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _drafts.clear();
+    unawaited(_draftChanges.close());
     _resetListPages();
     _fileLocations.clear();
     _closed = true;

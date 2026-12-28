@@ -6567,29 +6567,23 @@ class AppLocalizationsId extends AppLocalizations {
   String get discordChangeBot => 'Ganti bot';
 
   @override
-  String get discordClientTitle =>
-      'Klien Discord (melanggar ketentuan Discord)';
+  String get discordClientTitle => 'Klien Discord eksperimental';
 
   @override
-  String get discordClientSubtitle =>
-      'Pakai akun Discord Anda di Conest, seperti Vencord dan Vesktop';
+  String get discordClientSubtitle => 'Pratinjau luring khusus akun contoh.';
 
   @override
-  String get discordWarningTitle => 'Akun Anda bisa diblokir';
+  String get discordWarningTitle => 'Sebelum terhubung ke Discord';
 
   @override
   String get discordWarningBody =>
-      'Memakai token akun di aplikasi lain melanggar ketentuan Discord dan akun bisa diblokir. Conest hanya bertindak saat Anda bertindak: membaca yang Anda buka dan hanya mengirim yang Anda kirim. Token ini tidak dipakai untuk hal lain dan pembawa Conest tidak pernah memakainya.';
+      'Conest adalah klien pihak ketiga tidak resmi yang tidak didukung oleh Discord. Ketersediaan dan kompatibilitas layanan dapat berubah. Penggunaan klien tidak resmi dapat mengakibatkan pembatasan atau penangguhan akun.';
 
   @override
   String get discordWarningAccept => 'Saya mengerti, lanjutkan';
 
   @override
-  String get discordAccountTokenField => 'Token akun';
-
-  @override
-  String get discordTokenHelp =>
-      'Cari di alat pengembang Discord di peramban (tab Network, header Authorization). Jangan bagikan.';
+  String get discordLocalAccount => 'Akun Discord di perangkat ini';
 
   @override
   String discordSignedInAs(String name) {

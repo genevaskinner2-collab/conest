@@ -825,6 +825,7 @@ Future<String> _runDebugRequest(
   String? callOpen;
   final joining = <String>{};
   final joinedAt = <String, DateTime>{};
+  final joinedGroupAt = <String, DateTime>{};
   final leaving = <String>{};
   void watchCalls() {
     if (running != 'calls') return;
@@ -858,6 +859,7 @@ Future<String> _runDebugRequest(
       ).any((group) => group.groupId == room.groupId);
       if (room.joined) {
         final since = joinedAt.putIfAbsent(room.callId, DateTime.now);
+        if (lab) joinedGroupAt[room.groupId] = since;
         // Alone in it (the one who started it left): leave, and write down
         // what the call's audio did.
         if (room.participants.length <= 1 &&
@@ -1305,12 +1307,14 @@ Future<String> _runDebugRequest(
     String doneBody,
     List<Map<String, Object?>> contacts,
     List<Map<String, Object?>> timings,
-    TransportKind? only,
-  ) async {
+    TransportKind? only, {
+    required DateTime phaseStarted,
+  }) async {
     // Contacts tests temporarily remove their peers. Keep those peers in
     // this phase's done exchange so approval survives until they return
     // or the existing linger limit expires.
-    final contactsToFinish = what == 'contacts'
+    // Calls must also keep waiting for a peer who disappears mid-call.
+    final contactsToFinish = what == 'contacts' || what == 'calls'
         ? {for (final contact in _contacts(controller)) contact.deviceId}
         : null;
     await Future<void>.delayed(request.wait);
@@ -1430,6 +1434,29 @@ Future<String> _runDebugRequest(
     progress?.mark(IsolatedMilestone.lingerStarted);
     final linger = Stopwatch()..start();
     bool allDone() {
+      if (what == 'calls') {
+        final title = request.expectGroup;
+        final group = title == null
+            ? null
+            : _labGroups(controller).where((g) => g.title == title).firstOrNull;
+        if (title != null && group == null) return false;
+        final room = group == null
+            ? null
+            : controller.groupCallService?.roomFor(group.groupId);
+        return debugCallPeersDone(
+          initialPeers: contactsToFinish!,
+          currentPeers: _contacts(controller).map((c) => c.deviceId),
+          expected: request.expectContacts,
+          messagesFor: controller.messagesFor,
+          doneBody: doneBody,
+          phaseStarted: phaseStarted,
+          owner: group?.ownerDeviceId,
+          joinedAt: joinedGroupAt[group?.groupId],
+          ownerPresent:
+              room?.joined == true &&
+              room!.participants.any((p) => p.deviceId == group?.ownerDeviceId),
+        );
+      }
       bool done(String peer) => controller
           .messagesFor(peer)
           .any((m) => !m.outbound && m.body == doneBody);
@@ -1699,6 +1726,7 @@ Future<String> _runDebugRequest(
         phaseContacts,
         phaseTimings,
         only,
+        phaseStarted: from.at,
       );
       running = 'serve';
       observe();
@@ -1734,6 +1762,7 @@ Future<String> _runDebugRequest(
       contacts,
       timings,
       request.onlyTransport,
+      phaseStarted: startedAt,
     );
   }
   deadlineTimer?.cancel();
@@ -2464,6 +2493,48 @@ List<Map<String, Object?>> _carrierReport(MessengerController controller) => [
 
 /// Sent to every contact when this device's tests are over.
 const String _doneBody = 'lab-done';
+
+/// The caller signals completion only after leaving the group. The other
+/// answerers send their markers before the calls start. Use local receipt
+/// times for both, since a remote timestamp cannot identify this run.
+@visibleForTesting
+bool debugCallPeersDone({
+  required Set<String> initialPeers,
+  required Iterable<String> currentPeers,
+  required int expected,
+  required List<ChatMessage> Function(String) messagesFor,
+  required String doneBody,
+  required DateTime phaseStarted,
+  required String? owner,
+  required DateTime? joinedAt,
+  required bool ownerPresent,
+}) {
+  final peers = currentPeers.toSet();
+  if (peers.isEmpty ||
+      peers.length < expected ||
+      !peers.containsAll(initialPeers) ||
+      ownerPresent) {
+    return false;
+  }
+  if (owner != null &&
+      (!peers.contains(owner) ||
+          joinedAt == null ||
+          joinedAt.isBefore(phaseStarted))) {
+    return false;
+  }
+  return peers.every((peer) {
+    final since = peer == owner ? joinedAt! : phaseStarted;
+    return messagesFor(peer).any(
+      (m) =>
+          !m.outbound &&
+          !m.deleted &&
+          !m.untrusted &&
+          m.senderDeviceId == peer &&
+          m.body == doneBody &&
+          m.receivedAt?.isBefore(since) == false,
+    );
+  });
+}
 
 /// Structured route timing for lab reports. Old traces have no local receipt time.
 @visibleForTesting

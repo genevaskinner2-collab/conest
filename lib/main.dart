@@ -17,7 +17,6 @@ import 'src/ui/transport_tier_editor.dart';
 import 'src/ui/localized_labels.dart';
 import 'src/ui/localized_ui_text.dart';
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -71,7 +70,6 @@ import 'src/desktop_autostart.dart';
 import 'src/desktop_tray.dart';
 import 'src/ui/internet_transports.dart';
 import 'src/network_errors.dart';
-import 'src/matrix_service.dart';
 import 'src/messenger_controller.dart';
 import 'src/models.dart';
 import 'src/network_monitor.dart';
@@ -128,7 +126,7 @@ import 'src/windows_firewall.dart';
 import 'src/ui/reticulum_carrier_panel.dart';
 import 'src/ui/matrix_room_screen.dart';
 import 'src/ui/network_chat_sources.dart';
-import 'src/ui/matrix_verification_dialog.dart';
+import 'src/ui/matrix_verification_requests.dart';
 import 'src/relay_client.dart';
 import 'src/storage.dart';
 import 'src/voice_message_service.dart';
@@ -1694,6 +1692,7 @@ class _ConestAppState extends State<ConestApp> with WidgetsBindingObserver {
                           )
                         : _controllerHasIdentity
                         ? HomeScreen(
+                            key: ObjectKey(widget.controller),
                             controller: widget.controller,
                             updateService: widget.updateService,
                             themeController: widget.themeController,
@@ -2129,105 +2128,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  StreamSubscription<Map<String, dynamic>>? _matrixVerificationRequests;
-
-  /// Another of the user's Matrix sessions asks to verify this one.
-  Future<void> _handleMatrixVerificationRequest(
-    Map<String, dynamic> event,
-  ) async {
-    final client = widget.controller.matrixClient;
-    final userId = event['userId'];
-    final flowId = event['flowId'];
-    if (event['type'] != 'verification_request' ||
-        client == null ||
-        userId is! String ||
-        flowId is! String ||
-        !mounted) {
-      return;
-    }
-    // One request at a time, each once: more while a dialog is open are
-    // left to time out.
-    if (_verificationDialogOpen || !_verificationFlowsSeen.add(flowId)) return;
-    if (_verificationFlowsSeen.length > 64) {
-      _verificationFlowsSeen.remove(_verificationFlowsSeen.first);
-    }
-    _verificationDialogOpen = true;
-    try {
-      await _answerMatrixVerificationRequest(client, event, userId, flowId);
-    } finally {
-      _verificationDialogOpen = false;
-    }
-  }
-
-  bool _verificationDialogOpen = false;
-  final LinkedHashSet<String> _verificationFlowsSeen = LinkedHashSet();
-
-  Future<void> _answerMatrixVerificationRequest(
-    MatrixClientService client,
-    Map<String, dynamic> event,
-    String userId,
-    String flowId,
-  ) async {
-    final own = userId == client.userId;
-    final accept = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10nOf(context).uiVerificationRequestDA06F9),
-        content: Text(
-          own
-              ? l10nOf(context).uiYourMatrixSessionValueWants580E45(
-                  (event['fromDevice'] ?? '').toString(),
-                )
-              : l10nOf(
-                  context,
-                ).uiValueWantsToVerifyYou61FD9D((userId).toString()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10nOf(context).uiIgnore98F55D),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10nOf(context).uiVerifyDDA6AC),
-          ),
-        ],
-      ),
-    );
-    if (accept != true) {
-      unawaited(
-        client.cancelVerification(userId, flowId).catchError((Object _) {}),
-      );
-      return;
-    }
-    if (!mounted) return;
-    try {
-      await client.acceptVerification(userId, flowId);
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              l10nOf(context).uiCouldNotVerifyValue3AE1C4((error).toString()),
-            ),
-          ),
-        );
-      }
-      return;
-    }
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => MatrixVerificationDialog(
-        client: client,
-        userId: userId,
-        flowId: flowId,
-        weStarted: false,
-        otherName: own ? null : userId,
-      ),
-    );
-  }
+  late final MatrixVerificationRequests _matrixVerificationRequests;
 
   String? _selectedContactId;
   String? _selectedGroupId;
@@ -2286,11 +2187,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _sidebarWidth = widget.themeController.sidebarWidth;
-    _matrixVerificationRequests = widget
-        .controller
-        .matrixClient
-        ?.verificationEvents
-        .listen(_handleMatrixVerificationRequest);
+    _matrixVerificationRequests = MatrixVerificationRequests(context)
+      ..bind(widget.controller.matrixClient);
     widget.controller.addListener(_handleControllerChanged);
     widget.controller.conversationRevision.addListener(
       _handleConversationRevision,
@@ -2477,7 +2375,9 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _handleControllerChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _matrixVerificationRequests.bind(widget.controller.matrixClient);
+    setState(() {});
   }
 
   void _handleConversationRevision() {
@@ -2510,7 +2410,7 @@ class _HomeScreenState extends State<HomeScreen> {
     unawaited(_userNoticeSubscription?.cancel());
     unawaited(_shareSubscription?.cancel());
     unawaited(_notificationOpenSubscription?.cancel());
-    unawaited(_matrixVerificationRequests?.cancel());
+    _matrixVerificationRequests.dispose();
     _terminalCallTimer?.cancel();
     widget.controller.removeListener(_handleControllerChanged);
     widget.controller.conversationRevision.removeListener(
@@ -18317,10 +18217,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 ),
                               ],
                             ),
-                            if (widget.controller.matrixAvailable) ...[
-                              const SizedBox(height: 16),
-                              AppModeSelector(controller: widget.controller),
-                            ],
+                            const SizedBox(height: 16),
+                            AppModeSelector(controller: widget.controller),
                             if (Platform.isWindows) const _WindowsFirewallTile(),
                             NetworkChatsSettings(
                               controller: widget.controller,

@@ -1295,6 +1295,37 @@ void registerMessengerControllerShard11() {
       );
     });
 
+    testWidgets('standalone settings work without a Matrix client', (
+      tester,
+    ) async {
+      final alice = await settingsFor(
+        tester,
+        UserMode.normal,
+        size: const Size(1200, 900),
+      );
+      expect(alice.matrixAvailable, isFalse);
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-Connectivity')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('app-mode-matrixOnly')), findsNothing);
+      expect(find.byKey(const ValueKey('app-mode-both')), findsNothing);
+      final xmpp = find.byKey(const ValueKey('app-mode-xmppOnly'));
+      expect(xmpp, findsOneWidget);
+      await tester.ensureVisible(xmpp);
+      await tester.pumpAndSettle();
+      await tester.tap(xmpp);
+      await tester.pumpAndSettle();
+      final cancel = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Cancel'),
+      );
+      await tester.tap(cancel);
+      await tester.pumpAndSettle();
+      expect(alice.appMode, AppMode.conest);
+      expect(alice.conestActive, isTrue);
+    });
+
     const releaseChannels = [
       UpdateChannel.stable,
       UpdateChannel.nightly,

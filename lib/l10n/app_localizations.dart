@@ -10615,25 +10615,25 @@ abstract class AppLocalizations {
   /// Settings: Discord client section title.
   ///
   /// In en, this message translates to:
-  /// **'Discord client (against Discord\'s terms)'**
+  /// **'Experimental Discord client'**
   String get discordClientTitle;
 
   /// Settings: Discord client switch subtitle.
   ///
   /// In en, this message translates to:
-  /// **'Use your own Discord account in Conest, as Vencord and Vesktop do'**
+  /// **'Offline preview with sample accounts only.'**
   String get discordClientSubtitle;
 
   /// Discord client warning dialog title.
   ///
   /// In en, this message translates to:
-  /// **'This can get your account banned'**
+  /// **'Before you connect to Discord'**
   String get discordWarningTitle;
 
   /// Discord client warning dialog text.
   ///
   /// In en, this message translates to:
-  /// **'Using your account token in another app is against Discord\'s terms, and Discord can ban the account. Conest only acts when you do: it reads what you open and sends only what you send. It does not use this token for anything else, and the Conest carrier never uses it.'**
+  /// **'Conest is an unofficial third-party client. Discord does not endorse it. Service availability and compatibility can change. Using an unofficial client may lead to account restrictions or suspension.'**
   String get discordWarningBody;
 
   /// Discord client warning: accept button.
@@ -10642,17 +10642,11 @@ abstract class AppLocalizations {
   /// **'I understand, continue'**
   String get discordWarningAccept;
 
-  /// Discord client: account token field.
+  /// Local name for saved Discord settings.
   ///
   /// In en, this message translates to:
-  /// **'Account token'**
-  String get discordAccountTokenField;
-
-  /// Discord client: how to get the token.
-  ///
-  /// In en, this message translates to:
-  /// **'Find it in Discord\'s developer tools in a browser (Network tab, the Authorization header). Never share it.'**
-  String get discordTokenHelp;
+  /// **'Discord account on this device'**
+  String get discordLocalAccount;
 
   /// Discord client: signed in.
   ///

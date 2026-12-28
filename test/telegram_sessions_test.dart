@@ -591,6 +591,48 @@ void main() {
     },
   );
 
+  for (final action in ['switch', 'pause', 'remove']) {
+    test('M30 retained controls retire immediately on $action', () async {
+      final service = make();
+      addTearDown(service.dispose);
+      final first = await ready(service);
+      final original = engines.single..release = Completer<void>();
+      final login = first.bridgeLogin!;
+      final changing = switch (action) {
+        'switch' => service.addAccount(),
+        'pause' => service.stop(),
+        _ => service.removeAccount(service.accounts.single),
+      };
+      // Retained UI callbacks can run before the queued close even starts.
+      expect(first.bridgeLogin, isNull);
+      expect(first.chats, isEmpty);
+      await expectLater(first.sendText(10, 'retired'), throwsStateError);
+      await service.setNotificationsEnabled(login, true);
+      await original.entered.future;
+      expect(engines, hasLength(1));
+      expect(
+        original.requests.map((r) => r['@type']),
+        isNot(contains('sendMessage')),
+      );
+      original.release!.complete();
+      await changing;
+      expect(original.closed, isTrue);
+      expect(service.notificationsEnabled, isFalse);
+      if (action == 'remove') {
+        expect(account, isNull);
+      } else {
+        final next = await ready(service);
+        expect(next, isNot(same(first)));
+        expect(next.bridgeLogin, isNot(same(login)));
+        await service.setNotificationsEnabled(login, true);
+        expect(service.notificationsEnabled, isFalse);
+        await service.setNotificationsEnabled(next.bridgeLogin!, true);
+        expect(service.notificationsEnabled, isTrue);
+        await expectLater(first.sendText(10, 'retired'), throwsStateError);
+      }
+    });
+  }
+
   test(
     'M30 a profile change during close cancels the queued selection',
     () async {

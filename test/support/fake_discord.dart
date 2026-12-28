@@ -67,7 +67,11 @@ class FakeDiscord {
 
   DiscordNetwork get network => DiscordNetwork(
     api: (token, auth) => _FakeApi(this, token, auth),
-    offlinePreview: preview,
+    offlineProfiles: {
+      for (final account in _byToken.values)
+        if (!account.bot)
+          account.id: (name: account.name, open: () => preview(account.token)),
+    },
     pollInterval: const Duration(milliseconds: 30),
   );
 }

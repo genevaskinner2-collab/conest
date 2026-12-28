@@ -29,7 +29,7 @@ MAX_EXPANDED = 1024**3
 # Keep these in sync with the production Dart adapters. Older libraries can
 # trigger compatibility fallbacks and invalidate native performance evidence.
 CORE = {'conest_' + name for name in """
-    build_identity_v1 vault_envelope_v1 vault_validation_v1 saved_recovery_v1
+    build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 saved_recovery_v1
     cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 block_schedule_v1
     history_digest_v1 history_order_v1 history_service_v1 history_step_v1 history_window_v1
     contact_cursor_v1 contact_held_v1 contact_inbox_space_v1 contact_link_v1
@@ -43,8 +43,23 @@ CORE = {'conest_' + name for name in """
     sealed_output_apply_v1 sealed_output_release_v1 sealed_output_reserve_v1
     sealed_output_take_v1 iroh_send_v3 iroh_start_v2 matrix_call matrix_next_event
     tor_call tor_next_event ratchet_call string_free last_error
+    voice_audio_open voice_audio_set_muted voice_audio_set_noise_suppression
+    voice_audio_set_network_congested voice_audio_is_healthy voice_audio_next_packet
+    voice_audio_push_packet voice_audio_set_participant voice_audio_push_participant_packet
+    voice_audio_participant_level voice_audio_close voice_audio_output_devices
+    voice_audio_set_output_device voice_message_recording_start
+    voice_message_recording_stop voice_message_recording_cancel
 """.split()}
+# Older libraries can omit these settings and stats. Current qualification
+# builds ship them on all targets except for desktop-only open_with.
+CORE.update('conest_voice_audio_' + name for name in """
+    stats input_devices set_input_device tune input_level set_participant_volume
+""".split())
+DESKTOP_CORE = CORE | {'conest_voice_audio_open_with'}
 TDLIB = {'td_create_client_id', 'td_send', 'td_receive', 'td_execute'}
+# The verifier can travel alone with a kit. Its test checks this pin against
+# the shared Android, Linux and Windows build input in tool/build_tdlib.sh.
+TDLIB_REVISION = '4c6377aa7386c39217878a9a56d581922ad37ca4'
 
 DESKTOP = {'data/icudtl.dat': 'data', 'data/flutter_assets/AssetManifest.bin': 'data'}
 REQUIRED = {
@@ -57,17 +72,19 @@ REQUIRED = {
         'lib/arm64-v8a/libconest_native.so': 'native',
         'lib/arm64-v8a/libflutter.so': 'engine',
         'lib/arm64-v8a/liblyrebird.so': 'bridge',
+        'lib/arm64-v8a/libtdjson.so': 'tdlib', 'assets/tdjson-NOTICES.txt': 'td_notice',
     },
     'linux': {
         **DESKTOP, 'conest': 'runner', 'conest_updater': 'updater',
         'lyrebird': 'bridge', 'lib/libapp.so': 'app',
         'lib/libflutter_linux_gtk.so': 'engine', 'lib/libtdjson.so': 'tdlib',
-        'lib/libconest_native.so': 'native',
+        'lib/libconest_native.so': 'native', 'lib/tdjson-NOTICES.txt': 'td_notice',
     },
     'windows': {
         **DESKTOP, 'conest.exe': 'runner', 'conest_updater.exe': 'updater',
         'lyrebird.exe': 'bridge', 'data/app.so': 'app',
         'flutter_windows.dll': 'engine', 'conest_native.dll': 'native',
+        'tdjson.dll': 'tdlib', 'tdjson-NOTICES.txt': 'td_notice',
     },
 }
 
@@ -181,7 +198,9 @@ def _inspect(data, platform, role, tag):
         require(data.startswith(b'dex\n'), 'missing Android bytecode')
         return
     executable = role in ('runner', 'updater', 'bridge')
-    needed = CORE if role == 'native' else TDLIB if role == 'tdlib' else set()
+    needed = TDLIB if role == 'tdlib' else set()
+    if role == 'native':
+        needed = CORE if platform == 'android' else DESKTOP_CORE
     if platform == 'android' and role == 'app':
         require(data.startswith(b'\x90\xab\xcd\xef'), 'expected Dart kernel')
     elif platform == 'windows' and role != 'app':
@@ -201,7 +220,36 @@ def _inspect(data, platform, role, tag):
             require(set(targets) == {value.encode()}, 'wrong or missing bridge target')
 
 
+def _td_notice(data, platform):
+    source = rb'TDLib https://github\.com/tdlib/td/tree/' + TDLIB_REVISION.encode() + rb'\n'
+    if platform == 'linux':
+        head = re.match(rb'libtdjson\.so SHA256 ([a-f0-9]{64})\n' + source +
+                        rb'LICENSE_1_0\.txt SHA256 ([a-f0-9]{64})\n\n\[TDLib\]\n', data)
+        require(head is not None, 'invalid TDLib provenance')
+        license_text = data[head.end():]
+        require(license_text.strip() and hashlib.sha256(license_text).hexdigest() == head[2].decode(),
+                'missing or stale TDLib license')
+        return head[1].decode()
+    if platform == 'windows':
+        head = re.match(rb'tdjson\.dll SHA256 ([a-f0-9]{64})\n' + source +
+                        rb'Dependencies https://github\.com/microsoft/vcpkg/tree/[a-f0-9]{40}\n', data)
+        require(head is not None, 'invalid TDLib provenance')
+        parts = (rb'TDLib', rb'OpenSSL', rb'zlib')
+    else:
+        parts = (b'TDLib ' + TDLIB_REVISION.encode(), rb'OpenSSL [0-9.]+', rb'Android NDK [0-9.]+', rb'LLVM')
+        require(data.startswith(b'\n[' + parts[0] + b']\n'), 'invalid TDLib provenance')
+    start = None
+    for part in parts:
+        marker = re.compile(rb'\n\[' + part + rb'\]\n').search(data, start or 0)
+        require(marker and (start is None or data[start:marker.start()].strip()),
+                'incomplete TDLib notices')
+        start = marker.end()
+    require(data[start:].strip(), 'empty TDLib notice')
+    return head[1].decode() if platform == 'windows' else None
+
+
 def inspect_package(stream, platform, tag):
+    td_digest = None
     root = '' if platform == 'android' else f'conest-debug-{PLATFORMS[platform]}/'
     required = REQUIRED[platform]
     seen, report = set(), {}
@@ -245,11 +293,17 @@ def inspect_package(stream, platform, tag):
                     chunk = memoryview(data)[start:start + 1024**2]
                     require(source.readinto(chunk) == len(chunk), 'truncated component')
                     del chunk
-                _inspect(data, platform, role, tag)
+                if role == 'td_notice':
+                    td_digest = _td_notice(data, platform)
+                else:
+                    _inspect(data, platform, role, tag)
                 report[name] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
                 del data
     missing = required.keys() - report.keys()
     require(not missing, 'missing components ' + ', '.join(sorted(missing)))
+    if platform in ('linux', 'windows'):
+        library = 'lib/libtdjson.so' if platform == 'linux' else 'tdjson.dll'
+        require(td_digest == report[library]['sha256'], 'stale TDLib notices')
     return dict(expanded=expanded, components=report)
 
 

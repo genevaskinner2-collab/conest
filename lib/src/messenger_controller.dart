@@ -563,6 +563,7 @@ class DebugFileTestResult {
 }
 
 typedef _VaultDecision = ({
+  bool Function() beforePublish,
   bool Function() current,
   VaultSnapshot Function(VaultSnapshot source) apply,
 });
@@ -5803,6 +5804,7 @@ class MessengerController extends ChangeNotifier {
     final freshHistory = identity == null;
     _retireLink();
     final approvalGeneration = _contactApprovalGeneration = Object();
+    _discordService?.retireProfile();
     bool current() => !_disposed &&
         identical(approvalGeneration, _contactApprovalGeneration);
     _contactApprovalOwner = null;
@@ -7412,14 +7414,30 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> _writeDiscordAccount(Map<String, Object?>? account) async {
-    final accounts = {..._snapshot.carrierAccounts};
-    if (account == null) {
-      accounts.remove('discordClient');
-    } else {
-      accounts['discordClient'] = account;
+    final owner = _contactApprovalGeneration;
+    final previous = _snapshot.carrierAccounts['discordClient'];
+    bool open() =>
+        !_disposed &&
+        _contactApprovalResets == 0 &&
+        identical(owner, _openedVaultGeneration) &&
+        identical(owner, _contactApprovalGeneration);
+    await _publishVaultDecision(
+      current: () => open() &&
+          (account == null || _discordClientAllowed) &&
+          identical(previous, _snapshot.carrierAccounts['discordClient']),
+      apply: (source) {
+        final accounts = {...source.carrierAccounts};
+        if (account == null) {
+          accounts.remove('discordClient');
+        } else {
+          accounts['discordClient'] = account;
+        }
+        return source.copyWith(carrierAccounts: accounts);
+      },
+    );
+    if (!open() || !identical(account, _snapshot.carrierAccounts['discordClient'])) {
+      throw StateError('The Discord account changed.');
     }
-    _snapshot = _snapshot.copyWith(carrierAccounts: accounts);
-    await _persist('Discord client ${account == null ? 'removed' : 'on'}.');
   }
 
   /// Whether the Discord client may connect: alone in Discord-only mode, or
@@ -7432,11 +7450,11 @@ class MessengerController extends ChangeNotifier {
 
   /// Starts or stops the Discord client to match the mode and Online.
   void _syncDiscordClient() {
-    if (!discord.enabled) return;
-    if (_discordClientAllowed) {
-      unawaited(discord.start());
-    } else if (discord.client != null) {
+    if (!discord.supported) return;
+    if (!_discordClientAllowed) {
       unawaited(discord.stop());
+    } else if (discord.enabled) {
+      unawaited(discord.start());
     }
   }
 
@@ -7481,6 +7499,7 @@ class MessengerController extends ChangeNotifier {
     },
     readAccount: () => _snapshot.carrierAccounts['telegramClient'],
     writeAccount: _writeTelegramAccount,
+    writeRemoval: _writeTelegramAccount,
     readMods: () => _snapshot.networkChats['telegramMods'],
     writeMods: _writeTelegramMods,
     readBridge: () => _snapshot.networkChats['telegramBridgeSettings'],
@@ -7498,15 +7517,67 @@ class MessengerController extends ChangeNotifier {
   )..addListener(notifyListeners);
   TelegramService? _telegramService;
 
-  Future<void> _writeTelegramAccount(Map<String, Object?>? account) async {
-    final accounts = {..._snapshot.carrierAccounts};
-    if (account == null) {
-      accounts.remove('telegramClient');
-    } else {
-      accounts['telegramClient'] = account;
+  Future<void> _writeTelegramAccount(
+    Map<String, Object?>? account, [
+    Map<String, Object?>? mods,
+    Map<String, Object?>? bridge,
+  ]) async {
+    final owner = _contactApprovalGeneration;
+    final previous = _snapshot.carrierAccounts['telegramClient'];
+    final previousMods = _snapshot.networkChats['telegramMods'];
+    final previousBridge = _snapshot.networkChats['telegramBridgeSettings'];
+    bool open() =>
+        !_disposed &&
+        _contactApprovalResets == 0 &&
+        identical(owner, _openedVaultGeneration) &&
+        identical(owner, _contactApprovalGeneration);
+    bool current() =>
+        open() &&
+        identical(previous, _snapshot.carrierAccounts['telegramClient']) &&
+        (mods == null ||
+            identical(previousMods, _snapshot.networkChats['telegramMods'])) &&
+        (bridge == null ||
+            identical(
+              previousBridge,
+              _snapshot.networkChats['telegramBridgeSettings'],
+            ));
+
+    // TDLib must never open a database using a key that has not reached
+    // the vault. Rebase the committed slot over any unrelated changes.
+    try {
+      await _publishVaultDecision(
+        current: current,
+        apply: (source) {
+          final accounts = {...source.carrierAccounts};
+          if (account == null) {
+            accounts.remove('telegramClient');
+          } else {
+            accounts['telegramClient'] = account;
+          }
+          return source.copyWith(
+            carrierAccounts: accounts,
+            networkChats: mods == null
+                ? null
+                : {
+                    ...source.networkChats,
+                    'telegramMods': mods,
+                    'telegramBridgeSettings': ?bridge,
+                  },
+          );
+        },
+      );
+    } catch (_) {
+      if (!current()) {
+        throw StateError('Telegram account changed. Please retry.');
+      }
+      rethrow;
     }
-    _snapshot = _snapshot.copyWith(carrierAccounts: accounts);
-    await _persist('Telegram client ${account == null ? 'removed' : 'on'}.');
+    if (!open() ||
+        !identical(account, _snapshot.carrierAccounts['telegramClient'])) {
+      throw StateError('Telegram account changed. Please retry.');
+    }
+    _statusMessage = 'Telegram client ${account == null ? 'removed' : 'on'}.';
+    notifyListeners();
   }
 
   void _writeTelegramBridgeSettings(Map<String, Object?> settings) {
@@ -14567,6 +14638,7 @@ class MessengerController extends ChangeNotifier {
     _retireLink();
     _contactApprovalGeneration = Object();
     _contactApprovalResets++;
+    _discordService?.retireProfile();
     _contactApprovalOwner = null;
     _waitingContactInbox.clear();
     // Retire handles before the first await. Workers already reading a
@@ -14808,6 +14880,7 @@ class MessengerController extends ChangeNotifier {
     }
     _retireLink();
     final approvalGeneration = _contactApprovalGeneration = Object();
+    _discordService?.retireProfile();
     _contactApprovalOwner = null;
     _waitingContactInbox.clear();
     if (identity != null) _limiters.close();
@@ -14918,6 +14991,13 @@ class MessengerController extends ChangeNotifier {
     await _persist(
       'Device created. Share a QR invite or the current codephrase to add this contact.',
     );
+    if (!_disposed &&
+        _contactApprovalResets == 0 &&
+        identical(publishedGeneration, _contactApprovalGeneration)) {
+      // The vault still owns its accepted preview, but the prior client
+      // and its pending callbacks were retired before identity creation.
+      _syncDiscordClient();
+    }
     await _startConestRuntime();
     await _pollLocalInboxOnly();
     await pollNow();
@@ -15625,17 +15705,25 @@ class MessengerController extends ChangeNotifier {
 
   Future<void> _publishVaultDecision({
     required bool Function() current,
+    bool Function()? withinWindow,
     required VaultSnapshot Function(VaultSnapshot source) apply,
   }) async {
     while (_publishingDecision != null) {
       await _publishingDecision!.future;
     }
-    if (!current()) throw StateError('The contact changed. Review it again.');
+    // Expiration can veto a write up to its atomic publication. After
+    // publication a later clock tick must not leave the UI behind the disk.
+    bool beforePublish() => current() && (withinWindow?.call() ?? true);
+    if (!beforePublish()) throw StateError('The contact changed. Review it again.');
     final published = _publishingDecision = Completer<void>();
     try {
       await _saveSnapshotSilently(
         notify: false,
-        stageDecision: (current: current, apply: apply),
+        stageDecision: (
+          beforePublish: beforePublish,
+          current: current,
+          apply: apply,
+        ),
       );
     } finally {
       _publishingDecision = null;
@@ -42314,6 +42402,18 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
+  /// A carrier-only account can be replaced without changing its user ID.
+  /// A dialog for the old vault must never remove the replacement.
+  bool Function() matrixAccountGuard() {
+    final generation = _contactApprovalGeneration;
+    final owner = _matrixTransport;
+    final session = _snapshot.matrixSession;
+    return () =>
+        identical(generation, _contactApprovalGeneration) &&
+        _matrixBindingCurrent(owner) &&
+        identical(session, _snapshot.matrixSession);
+  }
+
   Stream<MatrixCarrierStatus> get matrixStatusChanges =>
       _matrixTransport?.statusChanges ?? const Stream.empty();
 
@@ -46778,7 +46878,8 @@ class MessengerController extends ChangeNotifier {
   final Map<String, Set<String>> _historyAsked = {};
   final _historyCore = HistoryCore();
   final _historyScopes = <String, String>{};
-  final _recoveringHistory = <String>{};
+  // Original peer checkpoint in microseconds while a restore is held.
+  final _recoveringHistory = <String, int>{};
   bool _historyModified = false;
   @visibleForTesting
   (bool, int, int, int) get historyCoreForTesting => (
@@ -49888,7 +49989,7 @@ class MessengerController extends ChangeNotifier {
     final rows = candidate.contacts;
     final write = stageDecision == null
         ? _vaultStore.save(candidate)
-        : _vaultStore.saveContactDecision(candidate, stageDecision.current);
+        : _vaultStore.saveContactDecision(candidate, stageDecision.beforePublish);
     _activeSnapshotWrites.add(write);
     try {
       await write;

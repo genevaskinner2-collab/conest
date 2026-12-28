@@ -211,6 +211,7 @@ part 'm33_link_replay_cases.dart';
 part 'contact_scaling_cases.dart';
 part 'courier_folder_cases.dart';
 part 'large_history_benchmark_cases.dart';
+part 'history_recovery_resume_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
 part 'provider_controller_cases.dart';

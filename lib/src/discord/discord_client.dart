@@ -172,13 +172,17 @@ class DiscordClient extends ChangeNotifier {
   List<DcMessage> messagesOf(String channelId) =>
       _messages[channelId] ?? const [];
 
-  /// Signs in with the token the API was made with, and loads the account's
-  /// servers and direct messages.
-  Future<void> start() async {
+  /// Check the selected profile before requesting its conversations.
+  Future<void> start({String? expectedProfile}) async {
+    if (_closed) return;
     try {
       final me = await api.call('GET', '/users/@me');
-      if (me is! Map || me['id'] is! String || me['bot'] == true) {
-        throw StateError('That is not a user account token.');
+      if (_closed) return;
+      if (me is! Map ||
+          me['id'] is! String ||
+          me['bot'] == true ||
+          (expectedProfile != null && me['id'] != expectedProfile)) {
+        throw StateError('The selected Discord profile changed.');
       }
       selfId = me['id'] as String;
       selfName = _text(me['global_name'] ?? me['username'], 64);
@@ -187,9 +191,10 @@ class DiscordClient extends ChangeNotifier {
       notifyListeners();
       await refreshLists();
     } on DiscordException catch (e) {
+      if (_closed) return;
       signedIn = false;
       error = e.unauthorized
-          ? 'Discord does not accept that token.'
+          ? 'The Discord profile is unavailable.'
           : e.toString();
       notifyListeners();
       rethrow;
@@ -482,7 +487,15 @@ class DiscordClient extends ChangeNotifier {
   }
 
   void closeClient() {
+    if (_closed) return;
     _closed = true;
+    signedIn = false;
+    selfId = '';
+    selfName = '';
+    error = null;
+    guilds = const [];
+    dms = const [];
+    _messages.clear();
     _completeGuildIds = _completeDmIds = null;
     _guildChannels.clear();
     _polling.clear();

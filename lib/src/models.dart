@@ -3521,6 +3521,10 @@ class ChatMessage {
     final rawReactions = json['reactions'] as Map<String, dynamic>? ?? const {};
     final received = json['receivedAt'] as String?;
     final readAt = json['recipientReadAt'];
+    // Imported history often has the same creation and receipt text.
+    // Keep creation parsing at its original validation point.
+    late final createdText = json['createdAt'] as String;
+    late final created = DateTime.parse(createdText);
     return ChatMessage(
       id: json['id'] as String,
       conversationId: json['conversationId'] as String,
@@ -3529,7 +3533,7 @@ class ChatMessage {
       body: json['body'] as String,
       outbound: json['outbound'] as bool,
       state: DeliveryState.values.byName(json['state'] as String),
-      createdAt: DateTime.parse(json['createdAt'] as String),
+      createdAt: created,
       senderDisplayName: json['senderDisplayName'] as String?,
       untrusted: json['untrusted'] as bool? ?? false,
       deleted: json['deleted'] as bool? ?? false,
@@ -3544,6 +3548,8 @@ class ChatMessage {
           : null,
       receivedAt: received == null || received.isEmpty
           ? null
+          : received == createdText
+          ? created
           : DateTime.tryParse(received),
       replyToMessageId: json['replyToMessageId'] as String?,
       replySnippet: json['replySnippet'] as String?,
@@ -4291,14 +4297,18 @@ class ConversationRecord {
   Map<String, dynamic> toJson({Set<String>? excludeIds}) =>
       _capture(excludeIds, false);
 
+  // A DateTime subclass may change its ISO text even while isUtc is true.
+  static bool _stableUtc(DateTime? time) =>
+      time == null || (time.runtimeType == DateTime && time.isUtc);
+
   // The vault worker's JSON encoder invokes the very same toJson method.
   // Never defer user-supplied subclasses, local-time formatting or nested
   // objects that can own mutable data. Always detach the list itself now.
   static Object _captureMessage(ChatMessage row) {
     if (row.runtimeType != ChatMessage ||
-        !row.createdAt.isUtc ||
-        row.editedAt?.isUtc == false ||
-        row.receivedAt?.isUtc == false ||
+        !_stableUtc(row.createdAt) ||
+        !_stableUtc(row.editedAt) ||
+        !_stableUtc(row.receivedAt) ||
         row.attachment != null ||
         row.groupFile != null ||
         row.poll != null ||

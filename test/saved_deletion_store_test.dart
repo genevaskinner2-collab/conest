@@ -592,6 +592,104 @@ void main() {
     accountDeviceList: {'verified': true},
   );
 
+  IdentityRecord upgradedFounder() => me.copyWith(
+    accountKeyPublicBase64: 'signed',
+    accountUpgrade: {'proof': 'upgrade'},
+  );
+
+  Future<Map<String, List<int>>> recoveryFiles() async => {
+    await for (final entity in root.list(recursive: true))
+      if (entity is File) entity.path: await entity.readAsBytes(),
+  };
+
+  test('a founder upgrade respects an intent ahead of the receipt', () async {
+    final stale = open();
+    final pending = (await stale.load()).copyWith(identity: upgradedFounder());
+    final oldFloor = await floor.readAsBytes();
+    final oldReceipt = await receipt.readAsBytes();
+    await removeRow();
+    final latest = await mirror.readAsBytes();
+    await put(vault, oldVault);
+    await put(primary, oldSet);
+    await put(mirror, oldSet);
+    await put(floor, oldFloor);
+    await put(receipt, oldReceipt);
+    await put(File('${mirror.path}.tmp'), latest);
+    final before = await recoveryFiles();
+    await expectLater(stale.save(pending), blocked);
+    expect(await recoveryFiles(), before);
+    await checkRecovery();
+  });
+
+  test('retrying a founder upgrade rechecks the previous account', () async {
+    final stale = open();
+    final pending = (await stale.load()).copyWith(identity: upgradedFounder());
+    final barrier = await Directory('${vault.path}.tmp').create();
+    await expectLater(stale.save(pending), throwsA(isA<FileSystemException>()));
+    await barrier.delete();
+    final oldReceipt = await receipt.readAsBytes();
+    await removeRow();
+    await put(receipt, oldReceipt);
+    final before = await recoveryFiles();
+    await expectLater(stale.save(pending), blocked);
+    expect(await recoveryFiles(), before);
+    await checkRecovery();
+  });
+
+  for (final firstLink in [false, true]) {
+    test('retirement checks prior replicas before repair link=$firstLink', () async {
+      final originalFiles = await recoveryFiles();
+      await removeRow();
+      final newerSet = await primary.readAsBytes();
+      final newerFloor = await floor.readAsBytes();
+      for (final entry in originalFiles.entries) {
+        await put(File(entry.key), entry.value);
+      }
+      final upgrading = open();
+      final meNext = firstLink ? linkedPhone() : upgradedFounder();
+      final image = (await upgrading.load()).copyWith(identity: meNext);
+      if (firstLink) upgrading.bindSavedLink(me, image);
+      // The signed image exists but its receipt and retirement are pending.
+      final barrier = await Directory('${receipt.path}.tmp').create();
+      await expectLater(upgrading.save(image), throwsA(isA<FileSystemException>()));
+      await barrier.delete();
+      for (final target in [primary, mirror, floor]) {
+        for (final suffix in ['', '.tmp', '.replace-old']) {
+          final path = File('${target.path}$suffix');
+          final saved = await path.exists() ? await path.readAsBytes() : null;
+          await put(path, target == floor ? newerFloor : newerSet);
+          final before = await recoveryFiles();
+          final reader = open();
+          await expectLater(reader.load(), blocked);
+          await expectLater(reader.save(image), blocked);
+          expect(await recoveryFiles(), before);
+          if (saved == null) {
+            await path.delete();
+          } else {
+            await put(path, saved);
+          }
+        }
+      }
+      final fresh = open();
+      final restored = await fresh.load();
+      expect(restored.identity!.accountId, meNext.accountId);
+      expect(restored.conversations.single.messages, hasLength(2));
+      await fresh.save(restored);
+      expect((await open().load()).identity!.accountId, meNext.accountId);
+    });
+  }
+
+  test('a partial retirement accepts a verified cumulative successor', () async {
+    await removeRow();
+    final upgrade = (await store.load()).copyWith(identity: upgradedFounder());
+    final stop = await Directory('${primary.path}.tmp').create();
+    await expectLater(store.save(upgrade), throwsA(isA<FileSystemException>()));
+    await stop.delete();
+    final restored = await open().load();
+    expect(restored.conversations.single.messages.single.id, 'retained');
+    expect((await open().load()).conversations.single.messages.single.id, 'retained');
+  });
+
   for (final stopAt in ['none', 'primary', 'receipt', 'retirement']) {
     test('first Saved link resumes on the correct side of $stopAt', () async {
       final linked = linkedPhone();

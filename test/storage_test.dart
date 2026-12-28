@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -506,6 +507,180 @@ void main() {
     }
   });
 
+  group('vault append encoder', () {
+    late File file;
+    late FileVaultKeyProvider keys;
+    late VaultStore store;
+    late IdentityRecord me;
+    late List<ChatMessage> rows;
+
+    VaultStore open({bool protected = false}) => VaultStore(
+      vaultFileProvider: () async => file,
+      keyProvider: keys,
+      enableSavedDeletionTrial: protected,
+    );
+
+    ChatMessage row(int i) => ChatMessage(
+      id: 'm$i',
+      conversationId: 'self',
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: me.deviceId,
+      body: 'ع☕🌍\n\u0000 },] "messages":[{}] \\ $i',
+      outbound: true,
+      state: DeliveryState.delivered,
+      createdAt: me.createdAt.add(Duration(seconds: i)),
+    );
+
+    VaultSnapshot image({IdentityRecord? owner}) =>
+        VaultSnapshot.empty().copyWith(
+          identity: owner ?? me,
+          conversations: [
+            ConversationRecord(
+              id: 'other',
+              kind: ConversationKind.direct,
+              peerDeviceId: 'other',
+              messages: [row(10000)],
+            ),
+            ConversationRecord(
+              id: 'self',
+              kind: ConversationKind.direct,
+              peerDeviceId: me.deviceId,
+              messages: rows,
+              draft: 'new draft ${rows.length}',
+            ),
+          ],
+        );
+
+    Future<String> read() async => utf8.decode(
+      await VaultEnvelope.decode(
+        await file.readAsBytes(),
+        key: await keys.readOrCreateKey(),
+      ),
+    );
+
+    void checkReuse(bool expected) {
+      final eligible = VaultStore.appendRowsEnabled &&
+          VaultStore.nativeAppendAvailable;
+      expect(store.reusedEncodeBytes, expected && eligible ? greaterThan(60000) : 0);
+    }
+
+    Future<void> check({bool reuse = false, IdentityRecord? owner}) async {
+      final snapshot = image(owner: owner);
+      final expected = jsonEncode(snapshot.toJson());
+      await store.save(snapshot);
+      expect(await read(), expected);
+      checkReuse(reuse);
+    }
+
+    setUp(() async {
+      final root = await createTempRoot('conest_append_');
+      file = File(p.join(root.path, 'vault'));
+      keys = FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      );
+      me = IdentityRecord.fromJson({
+        'accountId': 'account',
+        'deviceId': 'device',
+        'displayName': 'Laptop',
+        'createdAt': '2026-01-02T03:04:05Z',
+        'publicKeyBase64': 'key',
+        'privateKeyBase64': '',
+        'safetyNumber': '',
+      });
+      rows = List.generate(200, row);
+      store = open();
+    });
+
+    test('matches the selected library', () {
+      final mode = Platform.environment['CONEST_APPEND_NATIVE'];
+      if (mode != null) expect(VaultStore.nativeAppendAvailable, mode == '1');
+    });
+
+    test('keeps Unicode and legacy bytes exact across queued mutations', () async {
+      rows[2] = ChatMessage.fromJson(row(2).toJson()..remove('editedAt'));
+      rows[3] = row(3).copyWith(reactions: {'a': {'🕯️', '☕'}});
+      rows.removeLast();
+      await check();
+      rows.add(row(199));
+      await check();
+      rows.add(row(200));
+      final next = image().copyWith(localeCode: 'ru');
+      final exact = jsonEncode(next.toJson());
+      final writing = store.save(next);
+      rows[0] = rows[0].copyWith(body: 'edited in the same list');
+      rows.add(row(201));
+      await writing;
+      expect(await read(), exact);
+      checkReuse(true);
+      await check();
+      rows.add(row(202));
+      await check(reuse: true);
+      rows[5] = rows[5].copyWith(recipientReadAt: {'d': me.createdAt});
+      rows.add(row(203));
+      await check();
+      rows.add(row(204));
+      await check();
+    });
+
+    test('rejects a replaced authenticated primary and resets on failure', () async {
+      await check();
+      final original = rows[1];
+      rows[1] = row(1).copyWith(body: 'different authenticated image');
+      final replaced = await VaultEnvelope.encode(
+        utf8.encode(jsonEncode(image().toJson())),
+        key: await keys.readOrCreateKey(),
+        nonce: List.generate(12, (i) => i),
+      );
+      rows[1] = original;
+      await file.writeAsBytes(replaced, flush: true);
+      rows.add(row(200));
+      await check();
+      final backup = File('${file.path}.bak');
+      expect(await backup.readAsBytes(), orderedEquals(replaced));
+      final held = await file.readAsBytes();
+      rows.add(row(201));
+      final block = await Directory('${file.path}.bak.tmp').create();
+      await expectLater(store.save(image()), throwsA(isA<FileSystemException>()));
+      checkReuse(false);
+      expect(await file.readAsBytes(), orderedEquals(held));
+      expect(await backup.readAsBytes(), orderedEquals(replaced));
+      await block.delete();
+      await check();
+      rows.add(row(202));
+      await check(reuse: true);
+      final prior = await backup.readAsBytes();
+      await file.writeAsString('interrupted', flush: true);
+      final restored = await store.load();
+      checkReuse(false);
+      expect(restored.conversations.last.messages, hasLength(202));
+      expect(await file.readAsBytes(), orderedEquals(prior));
+      rows.add(row(203));
+      await check();
+      rows.add(row(204));
+      final other = IdentityRecord.fromJson({...me.toJson(), 'deviceId': 'other'});
+      await check(owner: other);
+    });
+
+    test('applies Saved omissions before comparing the prefix', () async {
+      store = open(protected: true);
+      await store.load();
+      rows.add(row(200));
+      await store.save(image());
+      store.stageSavedDeletion(me, ['m1']);
+      for (final i in [201, 202]) {
+        rows.add(row(i));
+        final snapshot = image();
+        await store.save(snapshot);
+        final reopened = await open().load();
+        final expected = snapshot.toJson(excludeSaved: {'m1'})
+          ..['savedDeletionV2'] = reopened.savedDeletionMarker!;
+        expect(await read(), jsonEncode(expected));
+        expect(reopened.conversations.last.messages.any((r) => r.id == 'm1'), isFalse);
+        checkReuse(i == 202);
+      }
+    });
+  });
+
   test('backup validation never projects the stored copy or a restore', () async {
     final root = await createTempRoot('conest_backup_rows_');
     final file = File(p.join(root.path, 'vault'));
@@ -682,6 +857,59 @@ void main() {
     expect(restored.conversations.single.messages.single.body, body);
   });
 
+  test('backup buffering stops at the selected encrypted byte limit', () {
+    const mib = 1024 * 1024;
+    const extended = bool.fromEnvironment('CONEST_VAULT_ROTATE_2M') &&
+        !bool.fromEnvironment('CONEST_VAULT_PARALLEL');
+    expect(VaultStore.buffersBackup(-1), isFalse);
+    expect(VaultStore.buffersBackup(mib - 1), isTrue);
+    expect(VaultStore.buffersBackup(mib), isTrue);
+    expect(VaultStore.buffersBackup(mib + 1), extended);
+    expect(VaultStore.buffersBackup(2 * mib), extended);
+    expect(VaultStore.buffersBackup(2 * mib + 1), isFalse);
+    expect(VaultStore.buffersBackup(4 * mib), isFalse);
+  });
+
+  test('serial backup trial preserves exact bytes across retry and tamper', () async {
+    final root = await createTempRoot('conest_backup_trial_');
+    final file = File(p.join(root.path, 'vault'));
+    final backup = File('${file.path}.bak');
+    VaultStore open() => VaultStore(
+      vaultFileProvider: () async => file,
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File(p.join(root.path, 'key')),
+      ),
+    );
+    final store = open();
+    final initial = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['first']);
+    await store.save(initial);
+    final oldest = await file.readAsBytes();
+    final history = 'history' * (140 * 1024);
+    await store.save(initial.copyWith(networkHistory: [history]));
+    final prior = await file.readAsBytes();
+    expect(prior.length, inInclusiveRange(1024 * 1024 + 1, 2 * 1024 * 1024));
+
+    final blocked = await Directory('${backup.path}.tmp').create();
+    await expectLater(store.save(initial), throwsA(isA<FileSystemException>()));
+    expect(listEquals(await file.readAsBytes(), prior), isTrue);
+    expect(listEquals(await backup.readAsBytes(), oldest), isTrue);
+    await blocked.delete();
+    await store.save(initial);
+    expect(listEquals(await backup.readAsBytes(), prior), isTrue);
+
+    // The middle of this envelope is ciphertext. Keep the Base64 valid
+    // so the authentication check, rather than JSON parsing, rejects it.
+    final damaged = prior.sublist(0);
+    final middle = damaged.length ~/ 2;
+    damaged[middle] = damaged[middle] == 65 ? 66 : 65;
+    await file.writeAsBytes(damaged, flush: true);
+    await store.save(initial);
+    expect(listEquals(await backup.readAsBytes(), prior), isTrue);
+    await file.writeAsString('interrupted', flush: true);
+    expect((await open().load()).networkHistory.single, history);
+    expect(listEquals(await file.readAsBytes(), prior), isTrue);
+  });
+
   test('large previous vaults still stream to a recoverable backup', () async {
     final root = await createTempRoot('conest_large_commit_');
     final file = File(p.join(root.path, 'vault'));
@@ -691,10 +919,10 @@ void main() {
         fileProvider: () async => File(p.join(root.path, 'key')),
       ),
     );
-    final history = 'history' * (120 * 1024);
+    final history = 'history' * (240 * 1024);
     await store.save(VaultSnapshot.empty().copyWith(networkHistory: [history]));
     final bytes = await file.length();
-    expect(bytes, greaterThan(1024 * 1024));
+    expect(bytes, greaterThan(2 * 1024 * 1024));
     await store.save(VaultSnapshot.empty());
     expect(await File('${file.path}.bak').length(), bytes);
     await file.delete();

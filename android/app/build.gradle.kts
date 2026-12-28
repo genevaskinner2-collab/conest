@@ -26,6 +26,8 @@ val conestReleaseSigningConfigured =
         conestReleaseKeyPassword != null
 
 val isolatedLab = providers.environmentVariable("CONEST_ISOLATED_LAB").orNull == "true"
+val packageDebugTdlib = !isolatedLab &&
+    providers.environmentVariable("CONEST_ANDROID_TDLIB").orNull == "true"
 
 val conestAndroidTargets =
     (System.getenv("CON_ANDROID_TARGETS")
@@ -110,11 +112,18 @@ android {
     sourceSets.getByName("main").jniLibs.srcDir(
         layout.buildDirectory.dir("lyrebirdJniLibs")
     )
+    // Only the standard Debug workflow opts into its freshly staged TDLib.
+    if (packageDebugTdlib) {
+        sourceSets.getByName("debug").jniLibs.srcDir(layout.buildDirectory.dir("tdlib/jniLibs"))
+        sourceSets.getByName("debug").assets.srcDir(layout.buildDirectory.dir("tdlib/assets"))
+    }
     // Extract native libraries on install: Android only runs programs from
     // the native library directory, and lyrebird is one.
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // The helper already stripped and hashed the exact library we ship.
+            if (packageDebugTdlib) keepDebugSymbols += "**/libtdjson.so"
         }
     }
 }

@@ -143,7 +143,7 @@ void main() {
     // The fake refuses the mismatch like Discord does.
     await expectLater(c.start(), throwsA(isA<DiscordException>()));
     expect(c.signedIn, isFalse);
-    expect(c.error, contains('token'));
+    expect(c.error, contains('unavailable'));
   });
 
   test('messages load newest page, then older ones', () async {
@@ -391,12 +391,12 @@ void main() {
     }
 
     test(
-      'needs the warning accepted, a user token, and keeps it saved',
+      'requires consent and remembers just the selected offline profile',
       () async {
         Map<String, Object?>? saved;
         final s = await service(() => saved, (a) async => saved = a);
         await expectLater(
-          s.enable(me.token, acceptedRisk: false),
+          s.enable(me.id, acceptedRisk: false),
           throwsStateError,
         );
         expect(saved, isNull);
@@ -405,10 +405,14 @@ void main() {
           s.enable('short', acceptedRisk: true),
           throwsArgumentError,
         );
-        await s.enable(me.token, acceptedRisk: true);
+        await s.enable(me.id, acceptedRisk: true);
         expect(s.enabled, isTrue);
         expect(s.client!.signedIn, isTrue);
-        expect(saved!['accepted'], isTrue);
+        expect(saved, {
+          'enabled': true,
+          'accepted': true,
+          'previewProfile': me.id,
+        });
         // A restart starts it again without asking.
         final again = await service(() => saved, (a) async => saved = a);
         expect(again.client, isNull);
@@ -420,6 +424,91 @@ void main() {
       },
     );
 
+    test(
+      'a legacy acceptance cannot authorize a preview or be overwritten',
+      () async {
+        final saved = <String, Object?>{
+          'enabled': true,
+          'accepted': true,
+          'token': me.token,
+        };
+        final s = await service(
+          () => saved,
+          (_) async => fail('legacy changed'),
+        );
+        await s.start();
+        await expectLater(
+          s.enable(me.id, acceptedRisk: true),
+          throwsStateError,
+        );
+        expect(s.enabled, isFalse);
+        expect(hub.calls, isEmpty);
+      },
+    );
+
+    test(
+      'stale preview responses cannot publish across account changes',
+      () async {
+        final blocked = Completer<void>();
+        final entered = Completer<void>();
+        Map<String, Object?>? saved;
+        final s = await service(() => saved, (a) async => saved = a);
+        hub.hold = (_, path) async {
+          if (path == '/users/@me' && !entered.isCompleted) {
+            entered.complete();
+            await blocked.future;
+          }
+        };
+        final old = s.enable(me.id, acceptedRisk: true);
+        await entered.future;
+        await s.enable(friend.id, acceptedRisk: true);
+        final current = s.client!;
+        final requests = hub.calls.length;
+        blocked.complete();
+        await old;
+        expect(s.client, same(current));
+        expect(current.selfId, friend.id);
+        expect(saved!['previewProfile'], friend.id);
+        expect(hub.calls, hasLength(requests));
+        await s.disable();
+        expect(current.signedIn, isFalse);
+        expect(current.selfId, isEmpty);
+        expect(saved, isNull);
+      },
+    );
+
+    test('a rejected save never exposes the candidate', () async {
+      final s = await service(
+        () => null,
+        (_) async => throw StateError('disk'),
+      );
+      await expectLater(s.enable(me.id, acceptedRisk: true), throwsStateError);
+      expect(s.client, isNull);
+      expect(s.enabled, isFalse);
+    });
+
+    test(
+      'a mismatched directory entry cannot load a different inbox',
+      () async {
+        final s = DiscordService(
+          network: DiscordNetwork(
+            offlineProfiles: {
+              me.id: (name: me.name, open: () => hub.preview(friend.token)),
+            },
+          ),
+          readAccount: () => null,
+          writeAccount: (_) async => fail('wrong profile saved'),
+        );
+        addTearDown(s.dispose);
+        await expectLater(
+          s.enable(me.id, acceptedRisk: true),
+          throwsStateError,
+        );
+        expect(s.client, isNull);
+        expect(hub.calls, hasLength(1));
+      },
+    );
+
     test('a saved token without the acceptance is not used', () async {
       final saved = <String, Object?>{'enabled': true, 'token': me.token};
       final s = await service(() => saved, (a) async {});
@@ -428,12 +517,12 @@ void main() {
       expect(hub.calls, isEmpty);
     });
 
-    test('a rejected token is not saved', () async {
+    test('a rejected profile is not saved', () async {
       Map<String, Object?>? saved;
       final s = await service(() => saved, (a) async => saved = a);
       me.revoked = true;
       await expectLater(
-        s.enable(me.token, acceptedRisk: true),
+        s.enable(me.id, acceptedRisk: true),
         throwsA(isA<DiscordException>()),
       );
       expect(saved, isNull);

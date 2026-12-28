@@ -68,13 +68,30 @@ def pe(executable, names):
 def component(platform, role):
     if role == 'data':
         return b'fixture'
+    if role == 'td_notice':
+        if platform == 'linux':
+            digest = sha(component(platform, 'tdlib'))
+            license_text = b'fixture TDLib license\n'
+            return (f'libtdjson.so SHA256 {digest}\n'
+                    f'TDLib https://github.com/tdlib/td/tree/{vc.TDLIB_REVISION}\n'
+                    f'LICENSE_1_0.txt SHA256 {sha(license_text)}\n\n[TDLib]\n').encode() + license_text
+        if platform == 'windows':
+            digest = sha(component(platform, 'tdlib'))
+            return (f'tdjson.dll SHA256 {digest}\n'
+                    f'TDLib https://github.com/tdlib/td/tree/{vc.TDLIB_REVISION}\n'
+                    f'Dependencies https://github.com/microsoft/vcpkg/tree/{HEAD}\n'
+                    '\n[TDLib]\ntd\n[OpenSSL]\nssl\n[zlib]\nzlib\n').encode()
+        return (f'\n[TDLib {vc.TDLIB_REVISION}]\ntd\n[OpenSSL 3.5.10]\nssl\n'
+                '[Android NDK 28.2.13676358]\nndk\n[LLVM]\nllvm\n').encode()
     if role == 'manifest':
         return b'\x03\0\x08\0' + 'dev.conest.conest.debug\0'.encode('utf-16le')
     if role == 'dex':
         return b'dex\n035\0'
     if platform == 'android' and role == 'app':
         return b'\x90\xab\xcd\xef' + TAG.encode()
-    names = vc.CORE if role == 'native' else vc.TDLIB if role == 'tdlib' else set()
+    names = vc.TDLIB if role == 'tdlib' else set()
+    if role == 'native':
+        names = vc.CORE if platform == 'android' else vc.DESKTOP_CORE
     executable = role in ('runner', 'bridge', 'updater')
     if platform == 'windows' and role != 'app':
         image = pe(executable, names)
@@ -185,6 +202,34 @@ class VerifyCandidateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vc.verify(self.root, TAG, digest)
 
+    def test_external_client_runtime_and_notices_must_ship_together(self):
+        for platform in vc.PLATFORMS:
+            wrong_arch = 'android' if platform == 'linux' else 'linux'
+            for changes in (dict(tdlib=None), dict(td_notice=None),
+                            dict(td_notice=component(platform, 'td_notice').rsplit(b'[', 1)[0]),
+                            dict(tdlib=component(wrong_arch, 'tdlib'))):
+                with self.subTest(platform=platform, changes=list(changes)):
+                    with self.assertRaises(ValueError):
+                        vc.inspect_package(BytesIO(package(platform, **changes)), platform, TAG)
+        for platform in ('linux', 'windows'):
+            changed = component(platform, 'tdlib') + b'new build'
+            with self.assertRaisesRegex(ValueError, 'stale TDLib notices'):
+                vc.inspect_package(BytesIO(package(platform, tdlib=changed)), platform, TAG)
+
+    def test_tdlib_revision_matches_shared_source_and_license_digest(self):
+        helper = Path(__file__).resolve().parents[1] / 'build_tdlib.sh'
+        pins = re.findall(r'^COMMIT=([a-f0-9]{40})$', helper.read_text(), re.M)
+        self.assertEqual(pins, [vc.TDLIB_REVISION])
+        for platform in vc.PLATFORMS:
+            notice = component(platform, 'td_notice')
+            stale = notice.replace(vc.TDLIB_REVISION.encode(), b'0' * 40)
+            with self.assertRaisesRegex(ValueError, 'invalid TDLib provenance'):
+                vc.inspect_package(BytesIO(package(platform, td_notice=stale)), platform, TAG)
+        notice = component('linux', 'td_notice')
+        for stale in (notice.rstrip(), notice + b'changed', notice.split(b'[TDLib]\n')[0] + b'[TDLib]\n'):
+            with self.assertRaisesRegex(ValueError, 'stale TDLib license'):
+                vc.inspect_package(BytesIO(package('linux', td_notice=stale)), 'linux', TAG)
+
     def test_native_architecture_and_export_tables_are_required(self):
         for platform in vc.PLATFORMS:
             wrong = bytearray(component(platform, 'native'))
@@ -200,6 +245,28 @@ class VerifyCandidateTest(unittest.TestCase):
                 with self.subTest(platform=platform, size=len(image)):
                     with self.assertRaises(ValueError):
                         vc.inspect_package(BytesIO(package(platform, native=image)), platform, TAG)
+
+    def test_voice_bindings_are_required_for_their_target(self):
+        root = Path(__file__).resolve().parents[2]
+        dart = (root / 'lib/src/voice_audio_ffi.dart').read_text(encoding='utf-8')
+        voice = set(re.findall(r"'(conest_voice_\w+)'", dart))
+        desktop_only = 'conest_voice_audio_open_with'
+        self.assertIn(desktop_only, voice)
+        # Android's recording entry points are stubs, but the Dart constructor
+        # still looks up all three before enabling voice calls.
+        self.assertIn('conest_voice_message_recording_start', voice)
+        for platform in vc.PLATFORMS:
+            image = component(platform, 'native')
+            expected = voice - {desktop_only} if platform == 'android' else voice
+            self.assertEqual(desktop_only.encode() in image, platform != 'android')
+            vc._inspect(image, platform, 'native', TAG)
+            for name in sorted(expected):
+                with self.subTest(platform=platform, missing=name):
+                    symbol = name.encode() + b'\0'
+                    self.assertIn(symbol, image)
+                    broken = image.replace(symbol, b'X' + symbol[1:])
+                    with self.assertRaisesRegex(ValueError, 'missing exports ' + name):
+                        vc._inspect(broken, platform, 'native', TAG)
 
     def test_required_runtimes_identity_and_paths(self):
         for platform, changes in [
@@ -222,7 +289,7 @@ class VerifyCandidateTest(unittest.TestCase):
                   for s in re.findall(r'extern "C" fn (conest_\w+)\(', f.read_text())}
         adapters = {s for f in (root / 'lib/src').rglob('*.dart')
                     for s in re.findall(r"'(conest_\w+_v\d+)'", f.read_text())}
-        self.assertFalse(vc.CORE - native)
+        self.assertFalse(vc.DESKTOP_CORE - native)
         self.assertTrue(adapters)
         self.assertEqual({s for s in vc.CORE if re.search(r'_v\d+$', s)},
                          adapters | {'conest_build_identity_v1'})

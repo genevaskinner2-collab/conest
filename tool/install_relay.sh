@@ -144,14 +144,58 @@ ask_value() {
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
-fetch() { # url file
-  if need curl; then
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
-  elif need wget; then
-    wget -q --https-only -O "$2" "$1"
-  else
-    die "curl or wget is needed"
-  fi
+fetch() { # public stage label, HTTPS URL, destination
+  # Redirects can include temporary signed URLs. Never echo the URL, raw
+  # tool diagnostics, headers or body. Keep only the final response status.
+  for fetch_attempt in 1 2 3; do
+    fetch_exit=0
+    rm -f "$WORK/download"
+    : >"$WORK/headers"
+    if need curl; then
+      fetch_tool=curl
+      curl -q -fsL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 15 --max-time 180 --max-redirs 8 \
+        -D "$WORK/headers" -o "$WORK/download" -- "$2" 2>/dev/null || fetch_exit=$?
+    elif need wget; then
+      fetch_tool=wget
+      wget --no-config --execute=netrc=off --https-only --timeout=30 \
+        --tries=1 --max-redirect=8 -S -O "$WORK/download" -- "$2" \
+        >/dev/null 2>"$WORK/headers" || fetch_exit=$?
+    else
+      die "curl or wget is needed"
+    fi
+    # GNU wget indents the response headers. Each redirect starts another
+    # block. Unknown or long Retry-After values defer to a later manual run.
+    awk '
+      BEGIN { status="000" }
+      { sub(/\r$/, "") }
+      $1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[1-5][0-9][0-9]$/ {
+        status=$2; more=delay=limited=0
+      }
+      tolower($1)=="link:" && /rel="next"/ { more=1 }
+      tolower($1)=="retry-after:" { delay=(NF==2 && $2~/^[0-9]$/ ? $2 : 10) }
+      tolower($1)=="x-ratelimit-remaining:" && $2=="0" { limited=1 }
+      END { print status, more+0, delay+0, limited+0 }
+    ' "$WORK/headers" >"$WORK/status"
+    read -r fetch_status fetch_more fetch_delay fetch_limited <"$WORK/status"
+    if [ "$fetch_exit" -eq 0 ] && [ "$fetch_status" = 200 ] && [ -s "$WORK/download" ]; then
+      mv "$WORK/download" "$3"
+      return
+    fi
+    fetch_error="$1 failed (HTTP $fetch_status, $fetch_tool exit $fetch_exit, attempt $fetch_attempt)"
+    [ "$fetch_limited" -eq 0 ] || die "$fetch_error: rate limit exhausted"
+    case "$fetch_status:$fetch_tool:$fetch_exit" in
+    408:* | 500:* | 502:* | 503:* | 504:*) ;;
+    000:curl:6 | 000:curl:7 | 000:curl:28 | 000:curl:52 | 000:wget:4) ;;
+    200:curl:18 | 200:curl:28 | 200:curl:56 | 200:wget:4) ;;
+    *) die "$fetch_error" ;;
+    esac
+    [ "$fetch_attempt" -lt 3 ] || die "$fetch_error"
+    [ "$fetch_delay" -lt 10 ] || die "$fetch_error: retry deferred by server"
+    if [ "$fetch_delay" -lt "$fetch_attempt" ]; then fetch_delay=$fetch_attempt; fi
+    printf '%s, retrying in %ss\n' "$fetch_error" "$fetch_delay" >&2
+    sleep "$fetch_delay"
+  done
 }
 
 as_root() {
@@ -243,20 +287,27 @@ if [ -n "$TAG" ]; then
 elif [ "$CHANNEL" = stable ]; then
   BASE="https://github.com/$REPO/releases/latest/download"
 else
-  fetch "https://api.github.com/repos/$REPO/releases?per_page=20" "$WORK/releases.json"
-  # The newest pre-release that carries a manifest.
-  BASE=$(tr ',' '\n' <"$WORK/releases.json" |
-    sed -n 's#.*"browser_download_url": *"\(https://github.com/'"$REPO"'/releases/download/[^"]*-nightly[^"]*\)/RELEASE-MANIFEST.json".*#\1#p' |
-    head -n 1)
-  [ -n "$BASE" ] || die "no nightly release found"
+  # Canaries may fill an entire page. Only use the Link header as a hint,
+  # never as a URL. Stop at the first nightly or the end of the listing.
+  for page in 1 2 3 4 5; do
+    fetch "nightly release index page $page" \
+      "https://api.github.com/repos/$REPO/releases?per_page=20&page=$page" "$WORK/releases.json"
+    BASE=$(tr ',' '\n' <"$WORK/releases.json" |
+      sed -n 's#.*"browser_download_url": *"\(https://github\.com/'"$REPO"'/releases/download/[-A-Za-z0-9._+]*-nightly[-A-Za-z0-9._+]*\)/RELEASE-MANIFEST\.json".*#\1#p' |
+      head -n 1)
+    [ -z "$BASE" ] || break
+    [ "$fetch_more" -eq 1 ] || break
+    [ "$fetch_limited" -eq 0 ] || die "nightly release index page $page: rate limit exhausted"
+  done
+  [ -n "$BASE" ] || die "no nightly release found through release index page $page"
 fi
-fetch "$BASE/RELEASE-MANIFEST.json" "$WORK/RELEASE-MANIFEST.json"
-fetch "$BASE/RELEASE-MANIFEST.ed25519.sig" "$WORK/RELEASE-MANIFEST.ed25519.sig"
+fetch "release manifest" "$BASE/RELEASE-MANIFEST.json" "$WORK/RELEASE-MANIFEST.json"
+fetch "manifest signature" "$BASE/RELEASE-MANIFEST.ed25519.sig" "$WORK/RELEASE-MANIFEST.ed25519.sig"
 
-# The manifest's Ed25519 signature: openssl 3 when present; otherwise the
+# The manifest's Ed25519 signature: OpenSSL 3 or 4 when present; otherwise the
 # supervisor checks it (below) before anything runs.
 SIGNATURE_CHECKED=0
-if need openssl && openssl version 2>/dev/null | grep -q '^OpenSSL 3'; then
+if need openssl && openssl version 2>/dev/null | grep -q '^OpenSSL [34]\.'; then
   # A raw Ed25519 key wrapped as SubjectPublicKeyInfo (fixed 12-byte prefix).
   {
     printf '\060\052\060\005\006\003\053\145\160\003\041\000'
@@ -285,10 +336,10 @@ asset_hash() {
     head -n 1
 }
 
-download_asset() { # name target
+download_asset() { # name target stage
   expected=$(asset_hash "$1")
   [ -n "$expected" ] || die "$1 is not in this release (no $ARCH build?)"
-  fetch "$BASE/$1" "$WORK/$1"
+  fetch "$3" "$BASE/$1" "$WORK/$1"
   actual=$(sha256sum "$WORK/$1" | cut -d' ' -f1)
   [ "$actual" = "$expected" ] || die "$1 does not match the release manifest"
   cp "$WORK/$1" "$2"
@@ -297,10 +348,10 @@ download_asset() { # name target
 
 RELAY_ASSET="conest_relay-linux-$ARCH-$TAG_NAME"
 SUPERVISOR_ASSET="conest_relay_supervisor-linux-$ARCH-$TAG_NAME"
-download_asset "$RELAY_ASSET" "$WORK/conest_relay"
-download_asset "$SUPERVISOR_ASSET" "$WORK/conest_relay_supervisor"
+download_asset "$RELAY_ASSET" "$WORK/conest_relay" "relay payload"
+download_asset "$SUPERVISOR_ASSET" "$WORK/conest_relay_supervisor" "supervisor payload"
 if [ "$SIGNATURE_CHECKED" -eq 0 ]; then
-  # Without openssl 3 the hashes above are only as good as the manifest:
+  # Without local verification the hashes above are only as good as the manifest:
   # the supervisor verifies its signature with the embedded key.
   "$WORK/conest_relay_supervisor" verify-manifest \
     --manifest "$WORK/RELEASE-MANIFEST.json" \

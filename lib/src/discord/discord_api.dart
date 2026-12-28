@@ -165,14 +165,15 @@ class HttpDiscordApi implements DiscordApi {
 class DiscordNetwork {
   const DiscordNetwork({
     this.api = _http,
-    this.offlinePreview,
+    this.offlineProfiles = const {},
     this.pollInterval = const Duration(seconds: 4),
   });
 
   final DiscordApi Function(String token, DiscordAuth auth) api;
 
   /// Optional in-memory chat data. Packaged clients have no provider.
-  final DiscordOfflineApi Function(String profile)? offlinePreview;
+  final Map<String, ({String name, DiscordOfflineApi Function() open})>
+  offlineProfiles;
 
   /// How often the carrier asks the channel for news.
   final Duration pollInterval;

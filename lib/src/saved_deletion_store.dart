@@ -724,6 +724,9 @@ extension SavedDeletionStore on VaultStore {
           requireLocal: false,
           retained: requiredSavedReceipt,
         );
+        _retiredFor = null;
+        final predecessor = await _checkedFounder(loaded, me, files);
+        if (predecessor == null) _retiredFor = loaded.owner;
         if (repair) await files.persist(loaded);
         if (!current) await files.publishReceipt(loaded);
         await _retireFounderIndex(loaded, me);
@@ -788,51 +791,72 @@ extension SavedDeletionStore on VaultStore {
     return index;
   }
 
-  // Once a signed account is durable, seal its new scope into the old
-  // floor. A pre-upgrade backup must not bypass later signed deletions.
-  // Loading the signed vault completes a crash-interrupted retirement.
+  // A new signed account can be ahead of its own vault, but behind an
+  // interrupted write by its unsigned predecessor. Check all surviving
+  // evidence before repairing either account. A first link may inherit
+  // only the exact empty sequence recorded by the signed join hint.
+  Future<_SavedFiles?> _checkedFounder(
+    _SavedIndex index,
+    IdentityRecord me,
+    _SavedFiles signed,
+  ) async {
+    if (me.accountKeyPublicBase64 == null) return null;
+    final joined = await signed.priorJoin(index);
+    if (joined == null && me.accountUpgrade == null) return null;
+    final owner = joined?.owner ?? _SavedIndex.scope(me, beforeUpgrade: true);
+    final old = _SavedFiles(signed.file, owner, signed.profile, signed.key);
+    final covered = joined ?? _SavedIndex(
+      owner, index.lineage, index.generation, index.ids, index.bytes,
+    );
+    var present = false;
+    var retired = 0;
+    for (final target in [old.primary, old.mirror, old.floor]) {
+      final bound = target.path == old.floor.path;
+      for (final suffix in ['', '.tmp', '.replace-old']) {
+        final file = File('${target.path}$suffix');
+        if (!await file.exists()) continue;
+        present = true;
+        final (raw, legacy) = await old.read(
+          file, bound: bound, allowV1: target.path == old.primary.path,
+        );
+        // Retirement writes a signed marker into each old slot. A crash
+        // can leave any prefix retired alongside ordinary founder rows.
+        if (bound) {
+          if (raw is! String || raw.length > 256) throw SavedRecoveryRequired();
+          final fields = jsonDecode(raw);
+          if (fields is List && fields.length == 6 && fields[1] == index.owner) {
+            index.requireMarker(raw);
+            if (suffix.isEmpty) retired++;
+          } else {
+            covered.requireMarker(raw);
+          }
+        } else if (!legacy && raw is List && raw.length == 3 &&
+            raw[0] == 2 && raw[1] == 'retired') {
+          index.requireMarker(raw[2]);
+          if (suffix.isEmpty) retired++;
+        } else {
+          final recorded = _SavedIndex.decode(owner, raw, legacy: legacy);
+          if (legacy
+              ? !covered.ids.containsAll(recorded.ids)
+              : !covered.covers(recorded)) {
+            throw SavedRecoveryRequired();
+          }
+        }
+      }
+    }
+    return present && retired < 3 ? old : null;
+  }
+
+  // Only after the signed vault is durable may retirement replace old
+  // evidence. Recheck following any queued vault write or interrupted save.
   Future<void> _retireFounderIndex(_SavedIndex index, IdentityRecord me) async {
     if (me.accountKeyPublicBase64 == null || _retiredFor == index.owner) return;
     final signed = await _savedFiles(me, index.owner);
-    final joined = await signed.priorJoin(index);
-    if (joined == null && me.accountUpgrade == null) {
-      _retiredFor = index.owner;
-      return;
-    }
-    final old = await _savedFiles(
-      me,
-      joined?.owner ?? _SavedIndex.scope(me, beforeUpgrade: true),
-    );
-    if (await old.floor.exists() ||
-        await old.primary.exists() ||
-        await old.mirror.exists()) {
-      if (await old.floor.exists()) {
-        final (marker, _) = await old.read(
-          old.floor,
-          bound: true,
-          allowV1: false,
-        );
-        if (marker is! String) throw SavedRecoveryRequired();
-        final fields = jsonDecode(marker);
-        if (fields is! List ||
-            fields.length != 6 ||
-            fields[2] != index.lineage) {
-          throw SavedRecoveryRequired();
-        }
-        if (fields[1] == index.owner) {
-          index.requireMarker(marker);
-          _retiredFor = index.owner;
-          return;
-        }
-        if (fields[1] != old.owner) throw SavedRecoveryRequired();
-        joined?.requireMarker(marker);
-      }
+    final old = await _checkedFounder(index, me, signed);
+    if (old != null) {
       if (!await signed.verifyReceipt(index, me, requireLocal: false)) {
         await signed.publishReceipt(index);
       }
-      // All ids are already durable in the signed set. Leave an explicit
-      // retirement record in both previous slots, even if the old floor
-      // is lost when restoring a backup.
       final retired = await old.seal([2, 'retired', index.marker]);
       await old.put(old.mirror, retired);
       await old.put(old.primary, retired);
@@ -845,6 +869,26 @@ extension SavedDeletionStore on VaultStore {
     if (_savedLocked) throw SavedRecoveryRequired();
     final files = await _savedFiles(me, index.owner);
     final joined = _joiningSavedFrom;
+    if (joined == null &&
+        me.accountKeyPublicBase64 != null &&
+        _retiredFor != index.owner) {
+      try {
+        final previous = _storedSavedIndex;
+        if (previous != null && previous.upgradesTo(me)) {
+          final source = await _savedFiles(me, previous.owner);
+          final (prior, _) = await source.resolve(previous.marker);
+          if (prior == null || !index.covers(prior.forProfile(me))) {
+            throw SavedRecoveryRequired();
+          }
+        }
+        // A retry can already have a durable signed set and an unsigned
+        // vault. The previous account may have advanced in the meantime.
+        await _checkedFounder(index, me, files);
+      } catch (_) {
+        _savedLocked = true;
+        throw SavedRecoveryRequired();
+      }
+    }
     if (identical(index, _storedSavedIndex) && joined == null) {
       // A flushed replica can lead the floor. Even an unrelated edit
       // would publish stale plaintext to readers without a deletion index.

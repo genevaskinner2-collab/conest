@@ -11,6 +11,7 @@ class _FakeApi implements MatrixNativeApi {
   final failures = <String, List<Object>>{};
   final gates = <String, Completer<void>>{};
   final heldRooms = <Completer<Map<String, dynamic>>>[];
+  final heldPages = <Completer<Map<String, dynamic>>>[];
   final _events = StreamController<Map<String, dynamic>>.broadcast();
 
   void respond(String op, Map<String, dynamic> value) =>
@@ -30,6 +31,9 @@ class _FakeApi implements MatrixNativeApi {
     requests.add((op, parameters));
     if (op == 'rooms' && heldRooms.isNotEmpty) {
       return heldRooms.removeAt(0).future;
+    }
+    if (op == 'messages' && heldPages.isNotEmpty) {
+      return heldPages.removeAt(0).future;
     }
     await gates[op]?.future;
     final failure = failures[op];
@@ -398,6 +402,96 @@ void main() {
       'eight',
       'nine',
     ]);
+  });
+
+  Future<void> startRoom() async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd'});
+    api.respond('rooms', {
+      'rooms': [{'roomId': '!r:x', 'name': 'Room'}],
+    });
+    await service.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'a',
+      password: 'p',
+    );
+  }
+
+  test('Matrix delayed recovery cannot discard a replacement timeline', () async {
+    await startRoom();
+    final gate = api.gates['recover'] = Completer<void>();
+    final recovering = service.recover('fixture');
+    await service.signOut(force: true);
+    await startRoom();
+    final live = service.timeline('!r:x');
+    live.appendAll([_message(r'$2', 'new login', 2)]);
+    gate.complete();
+    await recovering;
+    expect(service.loadedTimeline('!r:x'), same(live));
+    expect(service.lastVisible('!r:x')!.body, 'new login');
+  });
+
+  test('Matrix late preview cannot replace the open room cursor', () async {
+    final preview = Completer<Map<String, dynamic>>();
+    api.heldPages.add(preview);
+    await startRoom();
+    expect(api.last('messages')['limit'], 10);
+    final full = Completer<Map<String, dynamic>>();
+    api.heldPages.add(full);
+    final first = service.loadOlder('!r:x');
+    final repeated = service.loadOlder('!r:x');
+    full.complete({
+      'events': [_message(r'$2', 'two', 2), _message(r'$1', 'one', 1)],
+      'end': 'oldest',
+    });
+    await Future.wait([first, repeated]);
+    preview.complete({'events': [_message(r'$2', 'two', 2)], 'end': 'newer'});
+    await Future<void>.delayed(Duration.zero);
+    await service.loadOlder('!r:x');
+    expect(api.last('messages')['from'], 'oldest');
+    expect(api.ops.where((op) => op == 'messages'), hasLength(3));
+    expect(service.timeline('!r:x').items.map((e) => e.body), ['one', 'two']);
+  });
+
+  for (final invite in [false, true]) {
+    test('Matrix rejoin discards old history and exhaustion, invite=$invite', () async {
+      api.respond('messages', {'events': [_message(r'$1', 'former', 1)]});
+      await startRoom();
+      await Future<void>.delayed(Duration.zero);
+      expect(service.hasOlder('!r:x'), isFalse);
+      final previous = service.timeline('!r:x');
+      api.responses['rooms'] = [{
+        'rooms': [if (invite) {'roomId': '!r:x', 'invited': true}],
+      }];
+      await service.refreshRooms();
+      expect(service.loadedTimeline('!r:x'), isNull);
+      api.responses['messages'] = [{
+        'events': [_message(r'$2', 'current', 2)],
+        'end': 'older',
+      }];
+      api.responses['rooms'] = [{'rooms': [{'roomId': '!r:x'}]}];
+      await service.refreshRooms();
+      await Future<void>.delayed(Duration.zero);
+      expect(service.hasOlder('!r:x'), isTrue);
+      expect(service.timeline('!r:x'), isNot(same(previous)));
+      expect(service.timeline('!r:x').items.single.body, 'current');
+      expect(api.last('messages'), isNot(contains('from')));
+    });
+  }
+
+  test('Matrix new membership gets a preview after the old batch finishes', () async {
+    final late = Completer<Map<String, dynamic>>();
+    api.heldPages.add(late);
+    await startRoom();
+    api.responses['rooms'] = [{'rooms': []}];
+    await service.refreshRooms();
+    api.responses['rooms'] = [{'rooms': [{'roomId': '!r:x'}]}];
+    api.respond('messages', {'events': [_message(r'$2', 'rejoined', 2)]});
+    await service.refreshRooms();
+    late.complete({'events': [_message(r'$1', 'retired', 1)], 'end': 'stale'});
+    await Future<void>.delayed(Duration.zero);
+    expect(service.timeline('!r:x').items.single.body, 'rejoined');
+    expect(api.ops.where((op) => op == 'messages'), hasLength(2));
+    expect(api.last('messages'), isNot(contains('from')));
   });
 
   test('history paging stops at the start of the room', () async {

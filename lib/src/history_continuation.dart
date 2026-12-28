@@ -492,7 +492,7 @@ extension _HistoryContinuation on MessengerController {
     final slot = _historyAskedAt[sender.deviceId]?[chat];
     if (afterWrite != null &&
         (slot == null && deferred == null ||
-            _recoveringHistory.contains(sender.deviceId))) {
+            _recoveringHistory.containsKey(sender.deviceId))) {
       return false;
     }
     if (slot != null &&

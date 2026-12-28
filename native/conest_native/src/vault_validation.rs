@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::ops::Range;
 
+mod append;
+
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONVERSATIONS: usize = 8192;
 const INVALID: i64 = -1;

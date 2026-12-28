@@ -189,11 +189,11 @@ void _discordControllerTests() {
   });
 
   group('Discord client', () {
-    Future<void> until(bool Function() done) async {
+    Future<void> until(String step, bool Function() done) async {
       for (var i = 0; i < 300 && !done(); i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
-      expect(done(), isTrue);
+      expect(done(), isTrue, reason: step);
     }
 
     (FakeDiscord, FakeDiscordAccount) seeded() {
@@ -215,10 +215,12 @@ void _discordControllerTests() {
     Future<MessengerController> launch(
       FakeDiscord hub, {
       _MemoryVaultStore? vault,
+      bool createIdentity = true,
     }) async {
       final controller = await _createController(
         relayClient: _FakeRelayClient(),
         vaultStore: vault,
+        createIdentity: createIdentity,
         displayName: 'Alice',
         discordNetwork: hub.network,
       );
@@ -233,36 +235,51 @@ void _discordControllerTests() {
         final vault = _MemoryVaultStore();
         final alice = await launch(hub, vault: vault);
         await expectLater(
-          alice.discord.enable(user.token, acceptedRisk: false),
+          alice.discord.enable(user.id, acceptedRisk: false),
           throwsStateError,
         );
         expect(hub.calls, isEmpty);
-        await alice.discord.enable(me.token, acceptedRisk: true);
+        await alice.discord.enable(me.id, acceptedRisk: true);
         expect(alice.discord.client!.signedIn, isTrue);
         // The carrier did not start and nothing was posted by the client.
         expect(alice.discordChannel, isNull);
+        final original = alice.identity!.deviceId;
         alice.dispose();
 
-        final again = await launch(hub, vault: vault);
+        final again = await launch(hub, vault: vault, createIdentity: false);
         addTearDown(again.dispose);
-        await until(() => again.discord.client?.signedIn ?? false);
+        expect(again.identity!.deviceId, original);
+        await until('restart', () => again.discord.client?.signedIn ?? false);
+
+        // Creating another Conest identity in the same vault keeps the
+        // accepted external profile, but retires the prior session.
+        final before = again.discord.client!;
+        await again.createIdentity(displayName: 'Alice');
+        expect(again.identity!.deviceId, isNot(original));
+        expect(before.signedIn, isFalse);
+        await until(
+          'new identity',
+          () => again.discord.client?.signedIn ?? false,
+        );
+        expect(again.discord.client, isNot(same(before)));
+        expect(again.discord.client!.selfId, me.id);
         await again.updateGlobalConnectivity(
           again.identity!.connectivity.copyWith(onlineEnabled: false),
         );
-        await until(() => again.discord.client == null);
+        await until('offline', () => again.discord.client == null);
         await again.updateGlobalConnectivity(
           again.identity!.connectivity.copyWith(onlineEnabled: true),
         );
-        await until(() => again.discord.client?.signedIn ?? false);
+        await until('online', () => again.discord.client?.signedIn ?? false);
         // Discord-only mode keeps it running with Conest dormant.
         await again.setAppMode(AppMode.discordOnly);
         expect(again.conestActive, isFalse);
         await Future<void>.delayed(const Duration(milliseconds: 100));
         expect(again.discord.client?.signedIn, isTrue);
         await again.setAppMode(AppMode.xmppOnly);
-        await until(() => again.discord.client == null);
+        await until('XMPP only', () => again.discord.client == null);
         await again.setAppMode(AppMode.conest);
-        await until(() => again.discord.client?.signedIn ?? false);
+        await until('Conest', () => again.discord.client?.signedIn ?? false);
       },
     );
 
@@ -287,7 +304,7 @@ void _discordControllerTests() {
         late MessengerController alice;
         await tester.runAsync(() async {
           alice = await launch(hub);
-          await alice.discord.enable(me.token, acceptedRisk: true);
+          await alice.discord.enable(me.id, acceptedRisk: true);
         });
         addTearDown(alice.dispose);
         Widget home({bool search = true}) => MaterialApp(
@@ -373,7 +390,7 @@ void _discordControllerTests() {
             .widget<ListTile>(find.widgetWithText(ListTile, 'friend'))
             .onTap!;
         await tester.runAsync(
-          () => alice.discord.enable(me.token, acceptedRisk: true),
+          () => alice.discord.enable(me.id, acceptedRisk: true),
         );
         final after = hub.calls.length;
         staleDm();
@@ -414,7 +431,7 @@ void _discordControllerTests() {
         late MessengerController alice;
         await tester.runAsync(() async {
           alice = await launch(hub);
-          await alice.discord.enable(me.token, acceptedRisk: true);
+          await alice.discord.enable(me.id, acceptedRisk: true);
           for (final id in me.guildChannels.keys) {
             await alice.discord.client!.loadChannels(id);
           }
@@ -497,7 +514,7 @@ void _discordControllerTests() {
       late MessengerController controller;
       await tester.runAsync(() async {
         controller = await launch(hub);
-        await controller.discord.enable(me.token, acceptedRisk: true);
+        await controller.discord.enable(me.id, acceptedRisk: true);
       });
       addTearDown(controller.dispose);
       await tester.pumpWidget(
@@ -713,7 +730,7 @@ void _discordControllerTests() {
         await tester.enterText(composer, 'old draft');
         final send = tester.widget<IconButton>(sendButton).onPressed!;
         await tester.runAsync(
-          () => controller.discord.enable(me.token, acceptedRisk: true),
+          () => controller.discord.enable(me.id, acceptedRisk: true),
         );
         send();
         await tester.pumpAndSettle();
@@ -935,7 +952,7 @@ void _discordControllerTests() {
         await tester.pump();
         expect(me.sent, isEmpty);
         await tester.runAsync(
-          () => controller.discord.enable(me.token, acceptedRisk: true),
+          () => controller.discord.enable(me.id, acceptedRisk: true),
         );
         final calls = hub.calls.length;
         send();
@@ -1019,15 +1036,32 @@ void _discordControllerTests() {
         home: Scaffold(body: SingleChildScrollView(child: child)),
       );
       await tester.pumpWidget(host(DiscordClientPanel(controller: alice)));
-      await tester.enterText(
-        find.byKey(const ValueKey('discord-token-field')),
-        me.token,
-      );
-      await tester.tap(find.byKey(const ValueKey('discord-enable')));
-      await tester.pump();
-      await tester.pump();
-      expect(find.textContaining('against Discord'), findsWidgets);
+      expect(find.byKey(const ValueKey('discord-token-field')), findsNothing);
+      final connect = find.byKey(const ValueKey('discord-enable'));
+      final accept = find.byKey(const ValueKey('discord-accept-risk'));
+      await tester.tap(connect);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('unofficial third-party'), findsOneWidget);
+      expect(find.textContaining('compatibility can change'), findsOneWidget);
+      expect(find.textContaining('restrictions or suspension'), findsOneWidget);
       expect(hub.calls, isEmpty);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(accept, findsNothing);
+      expect(hub.calls, isEmpty);
+      expect(alice.discord.enabled, isFalse);
+      await tester.tap(connect);
+      await tester.pumpAndSettle();
+      await alice.discord.stop();
+      await tester.tap(accept);
+      await tester.pumpAndSettle();
+      expect(
+        hub.calls,
+        isEmpty,
+        reason: 'Consent belonged to a retired session',
+      );
+      await tester.tap(connect);
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('discord-accept-risk')));
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(

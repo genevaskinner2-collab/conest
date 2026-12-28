@@ -38,9 +38,13 @@ run_lab() { # label, then env assignments for lab.sh
   local before run
   before=$(ls device-lab-reports 2>/dev/null | tail -1)
   echo "=== $label $(date -u +%FT%TZ)"
-  local status=0
+  local status=0 linger=${LINGER:-180}
+  # Answerers start lingering while the owner still has two direct
+  # calls, two waits and a group call ahead (220 s before connection time).
+  # They finish promptly when all peers have actually signalled completion.
+  if [[ "$label" == *-calls ]] && [ "$linger" -lt 600 ]; then linger=600; fi
   env -u ANDROID_CARRIERS -u LINUX_CARRIERS -u WINDOWS_CARRIERS \
-    LINGER="${LINGER:-180}" WAIT="${WAIT:-20}" "$@" \
+    LINGER="$linger" WAIT="${WAIT:-20}" "$@" \
     "$here/lab.sh" >"gate-$label.log" 2>&1 || status=$?
   run=$(ls device-lab-reports 2>/dev/null | tail -1)
   if [ "$run" = "$before" ]; then

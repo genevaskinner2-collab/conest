@@ -6696,28 +6696,24 @@ class AppLocalizationsAr extends AppLocalizations {
   String get discordChangeBot => 'تغيير البوت';
 
   @override
-  String get discordClientTitle => 'عميل ديسكورد (مخالف لشروط ديسكورد)';
+  String get discordClientTitle => 'عميل Discord تجريبي';
 
   @override
   String get discordClientSubtitle =>
-      'استخدم حسابك في ديسكورد داخل Conest كما يفعل Vencord وVesktop';
+      'معاينة دون اتصال باستخدام حسابات تجريبية فقط.';
 
   @override
-  String get discordWarningTitle => 'قد يؤدي هذا إلى حظر حسابك';
+  String get discordWarningTitle => 'قبل الاتصال بخدمة Discord';
 
   @override
   String get discordWarningBody =>
-      'استخدام رمز حسابك في تطبيق آخر مخالف لشروط ديسكورد وقد يحظر ديسكورد الحساب. لا يتصرف Conest إلا عندما تفعل أنت: يقرأ ما تفتحه ويرسل ما ترسله فقط. لا يستخدم هذا الرمز لأي شيء آخر ولا تستخدمه ناقلة Conest أبدًا.';
+      'Conest عميل غير رسمي من جهة خارجية ولا يحظى بتأييد Discord. قد يتغير توفر الخدمة وتوافقها. قد يؤدي استخدام عميل غير رسمي إلى تقييد حسابك أو تعليقه.';
 
   @override
   String get discordWarningAccept => 'أفهم، تابع';
 
   @override
-  String get discordAccountTokenField => 'رمز الحساب';
-
-  @override
-  String get discordTokenHelp =>
-      'ستجده في أدوات المطور لديسكورد في المتصفح (تبويب Network، ترويسة Authorization). لا تشاركه أبدًا.';
+  String get discordLocalAccount => 'حساب Discord على هذا الجهاز';
 
   @override
   String discordSignedInAs(String name) {

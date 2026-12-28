@@ -6572,28 +6572,24 @@ class AppLocalizationsEn extends AppLocalizations {
   String get discordChangeBot => 'Change bot';
 
   @override
-  String get discordClientTitle => 'Discord client (against Discord\'s terms)';
+  String get discordClientTitle => 'Experimental Discord client';
 
   @override
   String get discordClientSubtitle =>
-      'Use your own Discord account in Conest, as Vencord and Vesktop do';
+      'Offline preview with sample accounts only.';
 
   @override
-  String get discordWarningTitle => 'This can get your account banned';
+  String get discordWarningTitle => 'Before you connect to Discord';
 
   @override
   String get discordWarningBody =>
-      'Using your account token in another app is against Discord\'s terms, and Discord can ban the account. Conest only acts when you do: it reads what you open and sends only what you send. It does not use this token for anything else, and the Conest carrier never uses it.';
+      'Conest is an unofficial third-party client. Discord does not endorse it. Service availability and compatibility can change. Using an unofficial client may lead to account restrictions or suspension.';
 
   @override
   String get discordWarningAccept => 'I understand, continue';
 
   @override
-  String get discordAccountTokenField => 'Account token';
-
-  @override
-  String get discordTokenHelp =>
-      'Find it in Discord\'s developer tools in a browser (Network tab, the Authorization header). Never share it.';
+  String get discordLocalAccount => 'Discord account on this device';
 
   @override
   String discordSignedInAs(String name) {

@@ -28,13 +28,18 @@ Future<void> startMatrixChat(
   MatrixClientService client,
   ConestPalette palette,
 ) async {
-  final input = TextEditingController();
+  final session = client.sessionIncarnation;
+  if (session == null) return;
+  bool current() =>
+      identical(client.sessionIncarnation, session) &&
+      allContainingRoutesCurrent(context);
+  var input = '';
   final userId = await showDialog<String>(
     context: context,
     builder: (context) => AlertDialog(
       title: Text(l10nOf(context).uiNewMatrixChatC065C8),
       content: TextField(
-        controller: input,
+        onChanged: (value) => input = value,
         autofocus: true,
         decoration: InputDecoration(
           labelText: l10nOf(context).uiMatrixUser70A560,
@@ -48,18 +53,17 @@ Future<void> startMatrixChat(
           child: Text(l10nOf(context).actionCancel),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(context, input.text),
+          onPressed: () => Navigator.pop(context, input),
           child: Text(l10nOf(context).uiStartChat18BB58),
         ),
       ],
     ),
   );
-  input.dispose();
   final target = userId?.trim() ?? '';
-  if (target.isEmpty || !context.mounted) return;
+  if (target.isEmpty || !context.mounted || !current()) return;
   try {
     final roomId = await client.createDirectMessage(target);
-    if (!context.mounted) return;
+    if (!context.mounted || !current()) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) =>
@@ -67,7 +71,7 @@ Future<void> startMatrixChat(
       ),
     );
   } catch (error) {
-    if (context.mounted) {
+    if (context.mounted && current()) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -99,7 +103,8 @@ class MatrixRoomScreen extends StatefulWidget {
   State<MatrixRoomScreen> createState() => _MatrixRoomScreenState();
 }
 
-class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBindingObserver {
+class _MatrixRoomScreenState extends State<MatrixRoomScreen>
+    with WidgetsBindingObserver {
   final _composer = TextEditingController();
   final _scroll = ScrollController();
   final _viewportKey = GlobalKey();
@@ -112,8 +117,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   int? _editingRevision;
   int? _replyRevision;
   Object? _targetRoom;
-  bool _loadingOlder = false;
+  MatrixTimeline? _loadingTimeline;
+  bool _handlingInvite = false;
+  bool _acceptingInvite = false;
   bool _sending = false;
+  String? _sendFailure;
   String? _lastRead;
   late MatrixClientService _boundClient;
   Object? _boundSession;
@@ -122,9 +130,22 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   bool _retired = false;
 
   MatrixClientService get _client => widget.client;
-  bool get _currentView => !_retired && identical(_client, _boundClient) &&
-      _boundSession != null && identical(_client.sessionIncarnation, _boundSession) &&
-      _boundRoom != null && identical(_client.roomIncarnation(widget.roomId), _boundRoom);
+  bool get _currentSession =>
+      !_retired &&
+      identical(_client, _boundClient) &&
+      _boundSession != null &&
+      identical(_client.sessionIncarnation, _boundSession);
+  bool get _currentView =>
+      _currentSession &&
+      _boundRoom != null &&
+      identical(_client.roomIncarnation(widget.roomId), _boundRoom);
+
+  bool _canAct(Object generation) =>
+      mounted &&
+      identical(generation, _viewGeneration) &&
+      _currentView &&
+      allContainingRoutesCurrent(context) &&
+      TickerMode.valuesOf(context).enabled;
 
   void _clearOldScope() {
     _viewGeneration = Object();
@@ -140,8 +161,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     _partnerState = null;
     _partnerStateFor = null;
     _partnerStateRoom = null;
-    _loadingOlder = false;
+    _loadingTimeline = null;
+    _handlingInvite = false;
+    _acceptingInvite = false;
     _sending = false;
+    _sendFailure = null;
   }
 
   /// The other person of a direct chat, and whether they are verified.
@@ -169,8 +193,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     _partnerStateRoom = room;
     try {
       final state = await client.userVerification(partner);
-      if (mounted && _currentView && identical(generation, _viewGeneration) &&
-          room != null && identical(room, client.roomIncarnation(widget.roomId)) &&
+      if (mounted &&
+          _currentView &&
+          identical(generation, _viewGeneration) &&
+          room != null &&
+          identical(room, client.roomIncarnation(widget.roomId)) &&
           _partner == partner) {
         setState(() => _partnerState = state);
       }
@@ -179,16 +206,16 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     }
   }
 
-  Future<void> _verifyPartner() async {
-    if (!_currentView) return;
-    final generation = _viewGeneration;
+  Future<void> _verifyPartner(Object generation, String partner) async {
+    if (!_canAct(generation) || _partner != partner) return;
     final client = _client;
     final room = client.roomIncarnation(widget.roomId);
-    final partner = _partner;
-    if (partner == null || room == null) return;
-    bool samePartner() => _currentView &&
-        identical(generation, _viewGeneration) &&
-        identical(room, client.roomIncarnation(widget.roomId)) && _partner == partner;
+    final session = client.sessionIncarnation;
+    if (room == null || session == null) return;
+    bool samePartner() =>
+        _canAct(generation) &&
+        identical(room, client.roomIncarnation(widget.roomId)) &&
+        _partner == partner;
     try {
       final flowId = await client.verifyUser(partner);
       if (!mounted || !samePartner()) return;
@@ -197,10 +224,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
         barrierDismissible: false,
         builder: (_) => MatrixVerificationDialog(
           client: client,
+          expectedSession: session,
+          ownerCurrent: () =>
+              mounted &&
+              identical(generation, _viewGeneration) &&
+              _currentView &&
+              identical(room, client.roomIncarnation(widget.roomId)) &&
+              _partner == partner,
           userId: partner,
           flowId: flowId,
           weStarted: true,
-          otherName: _client.room(widget.roomId)?.name ?? partner,
+          otherName: client.room(widget.roomId)?.name ?? partner,
         ),
       );
     } catch (error) {
@@ -219,7 +253,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_scheduleRead);
     unawaited(_checkPartner());
-    if (_currentView && _client.timeline(widget.roomId).items.isEmpty) {
+    if (_currentView && _client.timeline(widget.roomId).isEmpty) {
       unawaited(_loadOlder());
     }
   }
@@ -227,7 +261,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   @override
   void didUpdateWidget(covariant MatrixRoomScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.client, widget.client) || oldWidget.roomId != widget.roomId) {
+    if (!identical(oldWidget.client, widget.client) ||
+        oldWidget.roomId != widget.roomId) {
       oldWidget.client.removeListener(_changed);
       _clearOldScope();
       _boundClient = widget.client;
@@ -236,7 +271,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
       _retired = false;
       _boundClient.addListener(_changed);
       unawaited(_checkPartner());
-      if (_currentView && _client.timeline(widget.roomId).items.isEmpty) {
+      if (_currentView && _client.timeline(widget.roomId).isEmpty) {
         unawaited(_loadOlder());
       }
     }
@@ -253,12 +288,18 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   }
 
   void _changed() {
-    if (!mounted) return;
+    if (!mounted || _retired) return;
+    // Joining from this invitation starts a new membership. A missing room
+    // or a session change still permanently retires the old route.
+    if (_acceptingInvite &&
+        _currentSession &&
+        _client.room(widget.roomId)?.invited == false) {
+      _clearOldScope();
+      _boundRoom = _client.roomIncarnation(widget.roomId);
+    }
     if (!_currentView) {
-      if (!_retired) {
-        _retired = true;
-        _clearOldScope();
-      }
+      _retired = true;
+      _clearOldScope();
       setState(() {});
       return;
     }
@@ -271,10 +312,13 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
       if (partner != null) unawaited(_checkPartner());
     }
     setState(() {});
-    // Timelines are dropped after recovery or verification to decrypt again.
-    if (_client.timeline(widget.roomId).items.isEmpty &&
+    // Gaps, recovery and verification can replace a timeline while its
+    // old page is still pending. The new cursor must be usable immediately.
+    final timeline = _client.timeline(widget.roomId);
+    if (!identical(_loadingTimeline, timeline)) _loadingTimeline = null;
+    if (timeline.isEmpty &&
         _client.hasOlder(widget.roomId) &&
-        !_loadingOlder) {
+        _loadingTimeline == null) {
       unawaited(_loadOlder());
     }
     _scheduleRead();
@@ -317,9 +361,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   void _markRead() {
     if (!_currentView) return;
     final generation = _viewGeneration;
-    final items = _client.timeline(widget.roomId).items;
+    final timeline = _client.timeline(widget.roomId);
     final room = _client.room(widget.roomId);
-    if (items.isEmpty || room == null || room.invited) return;
+    if (timeline.isEmpty || room == null || room.invited) return;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
         !allContainingRoutesCurrent(context) ||
@@ -332,7 +376,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     }
     final rendered = _renderedNewest;
     if (rendered == null ||
-        !identical(rendered, items.last) ||
+        !identical(rendered, timeline.lastVisible(showMembership: true)) ||
         rendered.contentRevision != _renderedRevision) {
       return;
     }
@@ -351,61 +395,125 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
 
   Future<void> _loadOlder() async {
     final room = _client.room(widget.roomId);
-    if (_loadingOlder || !_currentView || room == null || room.invited) return;
+    if (_loadingTimeline != null ||
+        !_currentView ||
+        room == null ||
+        room.invited) {
+      return;
+    }
     final generation = _viewGeneration;
     final client = _client;
     final roomId = widget.roomId;
-    setState(() => _loadingOlder = true);
+    if (!client.hasOlder(roomId)) return;
+    final timeline = client.timeline(roomId);
+    bool pending() =>
+        mounted &&
+        identical(generation, _viewGeneration) &&
+        identical(_loadingTimeline, timeline);
+    setState(() => _loadingTimeline = timeline);
     try {
       await client.loadOlder(roomId);
     } catch (error) {
-      if (mounted && identical(generation, _viewGeneration)) {
+      if (pending() && _canAct(generation)) {
         _show('Could not load history: $error');
       }
     } finally {
-      if (mounted && identical(generation, _viewGeneration)) {
-        setState(() => _loadingOlder = false);
+      if (pending()) {
+        setState(() => _loadingTimeline = null);
+        _scheduleRead();
       }
     }
-    if (mounted && identical(generation, _viewGeneration)) _scheduleRead();
   }
 
-  Future<void> _send() async {
-    if (!_currentView) return;
-    final generation = _viewGeneration;
+  Future<void> _answerInvite(Object generation, {required bool accept}) async {
+    if (!_canAct(generation) ||
+        _handlingInvite ||
+        _client.room(widget.roomId)?.invited != true) {
+      return;
+    }
+    final client = _client;
+    final session = _boundSession;
+    final roomId = widget.roomId;
+    setState(() {
+      _handlingInvite = true;
+      _acceptingInvite = accept;
+    });
+    try {
+      if (accept) {
+        await client.join(roomId);
+      } else {
+        await client.leave(roomId);
+        // A successful leave retires this view before the future completes.
+        if (mounted &&
+            _retired &&
+            identical(_client, client) &&
+            widget.roomId == roomId &&
+            identical(client.sessionIncarnation, session) &&
+            client.room(roomId) == null &&
+            allContainingRoutesCurrent(context)) {
+          Navigator.of(context).pop();
+        }
+      }
+    } catch (error) {
+      if (mounted && identical(generation, _viewGeneration)) {
+        _acceptingInvite = false;
+        if (_canAct(generation)) {
+          _show(
+            accept ? 'Could not join: $error' : 'Could not decline: $error',
+          );
+        }
+      }
+    } finally {
+      if (mounted && identical(generation, _viewGeneration)) {
+        setState(() => _handlingInvite = false);
+      }
+    }
+  }
+
+  Future<void> _send(Object generation) async {
+    if (!_canAct(generation) ||
+        _sending ||
+        _client.room(widget.roomId)?.invited != false) {
+      return;
+    }
     finishComposerLinks(_composer);
     final body = _composer.text.trim();
-    if (body.isEmpty || _sending) return;
+    if (body.isEmpty) return;
     final editing = _editing;
     final reply = _replyTo;
     if (((editing != null || reply != null) &&
             !identical(_targetRoom, _client.roomIncarnation(widget.roomId))) ||
-        (editing != null && (!_actionsFor(editing).contains(MessageAction.edit) ||
-            editing.contentRevision != _editingRevision)) ||
-        (reply != null && (!_actionsFor(reply).contains(MessageAction.reply) ||
-            reply.contentRevision != _replyRevision))) {
+        (editing != null &&
+            (!_actionsFor(editing).contains(MessageAction.edit) ||
+                editing.contentRevision != _editingRevision)) ||
+        (reply != null &&
+            (!_actionsFor(reply).contains(MessageAction.reply) ||
+                reply.contentRevision != _replyRevision))) {
       _show(l10nOf(context).uiUnavailable2C9C1F);
       return;
     }
     final draft = _composer.value;
-    final roomIncarnation = _client.roomIncarnation(widget.roomId);
     final timeline = _client.loadedTimeline(widget.roomId);
-    final userId = _client.userId;
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _sendFailure = null;
+    });
     try {
       if (editing != null) {
         await _client.edit(widget.roomId, editing.eventId, body);
       } else {
         await _client.sendText(widget.roomId, body, replyTo: reply?.eventId);
       }
-      if (mounted && identical(generation, _viewGeneration) && identical(_composer.value, draft) &&
-          roomIncarnation != null &&
-          identical(_client.roomIncarnation(widget.roomId), roomIncarnation) &&
-          _client.room(widget.roomId) != null &&
-          !_client.room(widget.roomId)!.invited &&
-          identical(_client.loadedTimeline(widget.roomId), timeline) &&
-          _client.userId == userId && _client.signedIn &&
-          identical(_editing, editing) && identical(_replyTo, reply)) {
+      // A sync gap does not undo a successful plain send. Only replies
+      // and edits refer to specific items in the replaced timeline.
+      if (mounted &&
+          identical(generation, _viewGeneration) &&
+          _currentView &&
+          identical(_composer.value, draft) &&
+          identical(_editing, editing) &&
+          identical(_replyTo, reply) &&
+          ((editing == null && reply == null) ||
+              identical(_client.loadedTimeline(widget.roomId), timeline))) {
         _composer.clear();
         setState(() {
           _replyTo = null;
@@ -416,26 +524,33 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
         });
       }
     } catch (error) {
-      if (mounted && identical(generation, _viewGeneration)) _show('Not sent: $error');
+      if (_canAct(generation)) _sendFailure = 'Not sent: $error';
     } finally {
-      if (mounted && identical(generation, _viewGeneration)) setState(() => _sending = false);
+      if (mounted && identical(generation, _viewGeneration)) {
+        setState(() => _sending = false);
+      }
     }
   }
 
-  Set<MessageAction> _actionsFor(MatrixTimelineItem item) => matrixMessageActions(
-    _client, widget.roomId, item, canForwardToConest: forwardTextToConest != null,
-  );
+  Set<MessageAction> _actionsFor(MatrixTimelineItem item) =>
+      matrixMessageActions(
+        _client,
+        widget.roomId,
+        item,
+        canForwardToConest: forwardTextToConest != null,
+      );
 
-  Future<void> _attach() async {
-    if (_sending || !_currentView) return;
-    final generation = _viewGeneration;
+  Future<void> _attach(Object generation) async {
+    if (_sending || !_canAct(generation)) return;
     final client = _client;
     final roomId = widget.roomId;
-    bool current() => mounted && identical(generation, _viewGeneration) &&
-        _currentView && client.room(roomId)?.invited == false &&
-        allContainingRoutesCurrent(context);
-    if (!current()) return;
-    setState(() => _sending = true);
+    bool current() =>
+        _canAct(generation) && client.room(roomId)?.invited == false;
+    if (client.room(roomId)?.invited != false) return;
+    setState(() {
+      _sending = true;
+      _sendFailure = null;
+    });
     try {
       final picked = await widget.pickAttachment();
       final file = picked?.files.singleOrNull;
@@ -448,7 +563,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
         mimeType: _mimeFor(file.name),
       );
     } catch (error) {
-      if (current()) _show('File not sent: $error');
+      if (current()) _sendFailure = 'File not sent: $error';
     } finally {
       if (mounted && identical(generation, _viewGeneration)) {
         setState(() => _sending = false);
@@ -456,13 +571,35 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     }
   }
 
-  Future<void> _actions(MatrixTimelineItem item) async {
-    final generation = _viewGeneration;
+  Future<void> _addReaction(
+    Object generation,
+    MatrixTimelineItem item,
+    int revision,
+    String key,
+  ) async {
+    if (!_canAct(generation) ||
+        item.contentRevision != revision ||
+        !_actionsFor(item).contains(MessageAction.react) ||
+        item.reactions[key]?.contains(_client.userId) != false) {
+      return;
+    }
+    try {
+      await _client.react(widget.roomId, item.eventId, key);
+    } catch (error) {
+      if (_canAct(generation)) _show('$error');
+    }
+  }
+
+  Future<void> _actions(
+    Object generation,
+    MatrixTimelineItem item,
+    int revisionAtOpen,
+  ) async {
+    if (!_canAct(generation) || item.contentRevision != revisionAtOpen) return;
     final available = _actionsFor(item);
     if (available.isEmpty) return;
     final bodyAtOpen = item.body;
     final kindAtOpen = item.kind;
-    final revisionAtOpen = item.contentRevision;
     final roomAtOpen = _client.roomIncarnation(widget.roomId);
     final timelineAtOpen = _client.loadedTimeline(widget.roomId);
     final userAtOpen = _client.userId;
@@ -532,11 +669,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
       _ when choice.startsWith('react:') => MessageAction.react,
       _ => null,
     };
-    if (action == null || !_currentView || !identical(generation, _viewGeneration) || roomAtOpen == null ||
+    if (action == null ||
+        !_canAct(generation) ||
+        roomAtOpen == null ||
         !identical(roomAtOpen, _client.roomIncarnation(widget.roomId)) ||
         !identical(timelineAtOpen, _client.loadedTimeline(widget.roomId)) ||
         _client.userId != userAtOpen ||
-        item.body != bodyAtOpen || item.kind != kindAtOpen ||
+        item.body != bodyAtOpen ||
+        item.kind != kindAtOpen ||
         item.contentRevision != revisionAtOpen ||
         !_actionsFor(item).contains(action)) {
       return;
@@ -576,7 +716,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
           }
       }
     } catch (error) {
-      _show('$error');
+      if (_canAct(generation)) _show('$error');
     }
   }
 
@@ -596,8 +736,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
       );
     }
     final room = _client.room(widget.roomId);
+    final partner = _partner;
+    final generation = _viewGeneration;
+    final target = _editing ?? _replyTo;
+    final timeline = _client.timeline(widget.roomId);
     final items = _displayRows(
-      _client.timeline(widget.roomId).items,
+      timeline.items,
       showMembership: _client.showMembershipEvents,
     );
     _renderedNewest = items.isEmpty ? null : items.last.last;
@@ -622,7 +766,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
               )
             : null,
         actions: [
-          if (_partner != null)
+          if (partner != null)
             _partnerState?.verified == true
                 ? Tooltip(
                     key: const ValueKey('matrix-partner-verified'),
@@ -636,15 +780,15 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
                     key: const ValueKey('matrix-verify-partner'),
                     tooltip: l10nOf(
                       context,
-                    ).uiVerifyValue1B6B79((room?.name ?? _partner).toString()),
+                    ).uiVerifyValue1B6B79(room?.name ?? partner),
                     icon: const Icon(Icons.gpp_maybe_outlined),
-                    onPressed: _verifyPartner,
+                    onPressed: () => _verifyPartner(generation, partner),
                   ),
         ],
       ),
       body: Column(
         children: [
-          if (_partner != null && _partnerState?.verified != true)
+          if (partner != null && _partnerState?.verified != true)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: Text(
@@ -659,19 +803,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
           if (room?.invited == true)
             _InviteBanner(
               palette: palette,
-              onAccept: () => _client
-                  .join(widget.roomId)
-                  .catchError(
-                    (Object error) => _show('Could not join: $error'),
-                  ),
-              onDecline: () async {
-                try {
-                  await _client.leave(widget.roomId);
-                  if (context.mounted) Navigator.of(context).pop();
-                } catch (error) {
-                  _show('Could not decline: $error');
-                }
-              },
+              onAccept: _handlingInvite
+                  ? null
+                  : () => _answerInvite(generation, accept: true),
+              onDecline: _handlingInvite
+                  ? null
+                  : () => _answerInvite(generation, accept: false),
             ),
           Expanded(
             child: SizedBox.expand(
@@ -683,14 +820,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
                 itemCount: items.length + 1,
                 itemBuilder: (context, index) {
                   if (index == items.length) {
-                    if (!_client.hasOlder(widget.roomId)) {
+                    if (room?.invited == true ||
+                        !_client.hasOlder(widget.roomId)) {
                       return const SizedBox(height: 8);
                     }
                     return Center(
                       child: TextButton(
-                        onPressed: _loadingOlder ? null : _loadOlder,
+                        onPressed: _loadingTimeline != null
+                            ? null
+                            : () {
+                                if (_canAct(generation) &&
+                                    identical(
+                                      timeline,
+                                      _client.loadedTimeline(widget.roomId),
+                                    )) {
+                                  unawaited(_loadOlder());
+                                }
+                              },
                         child: Text(
-                          _loadingOlder
+                          _loadingTimeline != null
                               ? l10nOf(context).uiLoading33CE41
                               : l10nOf(context).uiLoadEarlierMessages4AC08D,
                         ),
@@ -706,29 +854,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
                         : summary;
                   }
                   final item = row.single;
+                  final revision = item.contentRevision;
                   final previousIndex = items.length - 2 - index;
                   final bubble = _MatrixBubble(
                     previousTime: previousIndex < 0
                         ? null
                         : items[previousIndex].last.timestamp,
-                    key: ValueKey((
-                      _viewGeneration,
-                      item,
-                      item.contentRevision,
-                    )),
+                    key: ValueKey((generation, item, revision)),
                     roomId: widget.roomId,
                     item: item,
                     mine: item.sender == _client.userId,
                     quoted: item.replyToEventId == null
                         ? null
-                        : _client.timeline(widget.roomId)[item.replyToEventId!],
+                        : timeline[item.replyToEventId!],
                     client: _client,
                     palette: palette,
-                    onLongPress: () => unawaited(_actions(item)),
+                    onLongPress: () =>
+                        unawaited(_actions(generation, item, revision)),
                     onReact: (key) => unawaited(
-                      _client
-                          .toggleReaction(widget.roomId, item.eventId, key)
-                          .catchError((Object error) => _show('$error')),
+                      _addReaction(generation, item, revision, key),
                     ),
                   );
                   return index == 0
@@ -738,7 +882,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
               ),
             ),
           ),
-          if (_replyTo != null || _editing != null)
+          if (target != null)
             Container(
               color: palette.panel2,
               padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
@@ -764,14 +908,54 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
                   ),
                   IconButton(
                     tooltip: l10nOf(context).actionCancel,
-                    onPressed: () => setState(() {
-                      if (_editing != null) _composer.clear();
-                      _replyTo = null;
-                      _editing = null;
-                      _editingRevision = null;
-                      _replyRevision = null;
-                      _targetRoom = null;
-                    }),
+                    onPressed: () {
+                      if (!_canAct(generation) ||
+                          !identical(target, _editing ?? _replyTo)) {
+                        return;
+                      }
+                      setState(() {
+                        if (_editing != null) _composer.clear();
+                        _replyTo = null;
+                        _editing = null;
+                        _editingRevision = null;
+                        _replyRevision = null;
+                        _targetRoom = null;
+                      });
+                    },
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+            ),
+          // A SnackBar covers the send and attachment buttons. Keep the
+          // failure in this room so the draft is immediately retryable.
+          if (_sendFailure case final String failure)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        failure,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: MaterialLocalizations.of(
+                      context,
+                    ).closeButtonTooltip,
+                    onPressed: () {
+                      if (_canAct(generation) && _sendFailure == failure) {
+                        setState(() => _sendFailure = null);
+                      }
+                    },
                     icon: const Icon(Icons.close),
                   ),
                 ],
@@ -780,12 +964,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
           if (room?.invited != true)
             CourierComposer(
               controller: _composer,
-              onSend: _send,
+              onSend: () => _send(generation),
               palette: palette,
               leading: [
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                  onPressed: _sending ? null : _attach,
+                  onPressed: _sending ? null : () => _attach(generation),
                   icon: const Icon(Icons.attach_file),
                 ),
               ],
@@ -908,8 +1092,8 @@ class _InviteBanner extends StatelessWidget {
   });
 
   final ConestPalette palette;
-  final Future<void> Function() onAccept;
-  final Future<void> Function() onDecline;
+  final Future<void> Function()? onAccept;
+  final Future<void> Function()? onDecline;
 
   @override
   Widget build(BuildContext context) => Container(

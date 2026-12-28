@@ -87,6 +87,26 @@ class MatrixTimeline {
   /// Oldest first.
   List<MatrixTimelineItem> get items => List.unmodifiable(_items);
 
+  bool get isEmpty => _items.isEmpty;
+
+  /// Inbox previews need just the newest displayable item, even in a room
+  /// with many older pages. Keep the mutable list inside the timeline.
+  MatrixTimelineItem? lastVisible({required bool showMembership}) {
+    for (var index = _items.length - 1; index >= 0; index--) {
+      final item = _items[index];
+      if (showMembership || item.kind != MatrixItemKind.membership) return item;
+    }
+    return null;
+  }
+
+  Iterable<String> visibleBodies({required bool showMembership}) sync* {
+    for (final item in _items) {
+      if (showMembership || item.kind != MatrixItemKind.membership) {
+        yield item.body;
+      }
+    }
+  }
+
   MatrixTimelineItem? operator [](String eventId) => _byId[eventId];
 
   /// Adds newer events (sync) in order.

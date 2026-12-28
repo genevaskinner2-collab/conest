@@ -6706,28 +6706,24 @@ class AppLocalizationsRu extends AppLocalizations {
   String get discordChangeBot => 'Сменить бота';
 
   @override
-  String get discordClientTitle => 'Клиент Discord (против правил Discord)';
+  String get discordClientTitle => 'Экспериментальный клиент Discord';
 
   @override
   String get discordClientSubtitle =>
-      'Использовать свой аккаунт Discord в Conest, как Vencord и Vesktop';
+      'Автономный просмотр с тестовыми аккаунтами.';
 
   @override
-  String get discordWarningTitle => 'Из-за этого аккаунт могут заблокировать';
+  String get discordWarningTitle => 'Перед подключением к Discord';
 
   @override
   String get discordWarningBody =>
-      'Использование токена аккаунта в другом приложении нарушает правила Discord, и аккаунт могут заблокировать. Conest действует только по вашим действиям: читает то, что вы открываете, и отправляет только то, что отправляете вы. Токен больше ни для чего не используется, а переносчик Conest его не использует никогда.';
+      'Conest — неофициальный сторонний клиент. Discord его не одобрял. Доступность сервиса и совместимость могут измениться. Использование неофициального клиента может привести к ограничениям или блокировке аккаунта.';
 
   @override
   String get discordWarningAccept => 'Понимаю, продолжить';
 
   @override
-  String get discordAccountTokenField => 'Токен аккаунта';
-
-  @override
-  String get discordTokenHelp =>
-      'Его можно найти в инструментах разработчика Discord в браузере (вкладка Network, заголовок Authorization). Никому его не показывайте.';
+  String get discordLocalAccount => 'Аккаунт Discord на этом устройстве';
 
   @override
   String discordSignedInAs(String name) {

@@ -110,10 +110,12 @@ class MatrixClientService extends ChangeNotifier {
   int _roomRequestSequence = 0;
   String? _lastError;
   final Map<String, MatrixRoom> _rooms = {};
+  List<MatrixRoom>? _orderedRooms;
   final Map<String, Object> _roomIncarnations = {};
   final Map<String, MatrixTimeline> _timelines = {};
   final Map<String, String?> _olderFrom = {};
   final Set<String> _exhausted = {};
+  final _pages = <String, ({bool preview, Future<bool> page})>{};
   Timer? _roomRefresh;
   MatrixOAuthLoopback? _browserSignIn;
   Object? _browserOwner;
@@ -151,15 +153,18 @@ class MatrixClientService extends ChangeNotifier {
     return sessionIncarnation;
   }
 
-  /// Joined rooms first by unread count, then invites.
-  List<MatrixRoom> get rooms {
-    final list = _rooms.values.toList()
+  /// Preserve the independent, growable list used by existing callers.
+  List<MatrixRoom> get rooms => orderedRooms.toList();
+
+  /// Joined rooms first by unread count, then invites. Timeline notifications
+  /// and filter edits reuse the order of the last accepted room summaries.
+  List<MatrixRoom> get orderedRooms => _orderedRooms ??= List.unmodifiable(
+    _rooms.values.toList()
       ..sort((left, right) {
         if (left.invited != right.invited) return left.invited ? 1 : -1;
         return right.unread.compareTo(left.unread);
-      });
-    return list;
-  }
+      }),
+  );
 
   MatrixRoom? room(String roomId) => _rooms[roomId];
 
@@ -424,7 +429,9 @@ class MatrixClientService extends ChangeNotifier {
     _sessionIncarnation = null;
     _roomRequestSequence++;
     _previewed.clear();
+    _pages.clear();
     _session = null;
+    _orderedRooms = null;
     _rooms.clear();
     _roomIncarnations.clear();
     _timelines.clear();
@@ -482,6 +489,17 @@ class MatrixClientService extends ChangeNotifier {
             ? (_roomIncarnations[entry.key] ?? Object())
             : Object(),
     };
+    // A room ID can be reused after leaving, or switch between invited
+    // and joined. Its cursor and local contents belong to one membership.
+    for (final entry in _roomIncarnations.entries) {
+      if (identical(incarnations[entry.key], entry.value)) continue;
+      _pages.remove(entry.key);
+      _timelines.remove(entry.key);
+      _olderFrom.remove(entry.key);
+      _exhausted.remove(entry.key);
+      _previewed.remove(entry.key);
+    }
+    _orderedRooms = null;
     _rooms..clear()..addAll(next);
     _roomIncarnations..clear()..addAll(incarnations);
     _notify();
@@ -490,19 +508,24 @@ class MatrixClientService extends ChangeNotifier {
 
   final Set<String> _previewed = {};
   bool _prefetching = false;
+  bool _previewsPending = false;
 
   /// Loads a short first page for rooms nothing has been seen in yet, a few
   /// at a time, so the chat list shows each room's latest message instead
   /// of a placeholder.
   Future<void> _prefetchPreviews() async {
-    if (_prefetching) return;
+    if (_prefetching) {
+      _previewsPending = true;
+      return;
+    }
+    _previewsPending = false;
     _prefetching = true;
     final session = sessionIncarnation;
     try {
       final pending = [
         for (final room in _rooms.values)
           if (!room.invited &&
-              timeline(room.roomId).items.isEmpty &&
+              (loadedTimeline(room.roomId)?.isEmpty ?? true) &&
               _previewed.add(room.roomId))
             (room.roomId, _roomIncarnations[room.roomId]),
       ];
@@ -513,13 +536,17 @@ class MatrixClientService extends ChangeNotifier {
           for (final entry in pending.skip(start).take(parallel))
             if (_rooms[entry.$1]?.invited == false &&
                 identical(_roomIncarnations[entry.$1], entry.$2))
-              loadOlder(entry.$1, limit: 10).catchError((Object _) => false),
+              _page(entry.$1, 10, preview: true).catchError((Object _) {
+                if (identical(_roomIncarnations[entry.$1], entry.$2)) {
+                  _previewed.remove(entry.$1);
+                }
+                return false;
+              }),
         ]);
       }
     } finally {
       _prefetching = false;
-      if (!_disposed && session != null && sessionIncarnation != null &&
-          !identical(sessionIncarnation, session)) {
+      if (!_disposed && _previewsPending && sessionIncarnation != null) {
         unawaited(_prefetchPreviews());
       }
     }
@@ -535,39 +562,60 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   /// The newest item the room screen would show, for previews.
-  MatrixTimelineItem? lastVisible(String roomId) {
-    final items = timeline(roomId).items;
-    for (var index = items.length - 1; index >= 0; index--) {
-      final item = items[index];
-      if (_showMembershipEvents || item.kind != MatrixItemKind.membership) {
-        return item;
-      }
-    }
-    return null;
-  }
+  MatrixTimelineItem? lastVisible(String roomId) =>
+      loadedTimeline(roomId)?.lastVisible(showMembership: _showMembershipEvents);
 
   /// Loads the next page of older events; returns false at the start of
   /// the room's history.
-  Future<bool> loadOlder(String roomId, {int limit = 30}) async {
-    if (_exhausted.contains(roomId)) return false;
+  Future<bool> loadOlder(String roomId, {int limit = 30}) =>
+      _page(roomId, limit, preview: false);
+
+  // The room screen may supersede a short background preview at the same
+  // cursor. Repeated foreground requests share the outstanding operation.
+  Future<bool> _page(String roomId, int limit, {required bool preview}) {
+    if (_disposed || _exhausted.contains(roomId)) return Future.value(false);
+    final active = _pages[roomId];
+    if (active != null && (preview || !active.preview)) return active.page;
+
     final before = timeline(roomId);
-    final page = await _api.request('messages', {
-      'roomId': roomId,
-      'limit': limit,
-      'from': ?_olderFrom[roomId],
-    });
-    final events = (page['events'] as List? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    // A gap in sync restarted the room meanwhile: this page belongs to the
-    // old timeline, and its token would skip history.
-    if (!identical(before, _timelines[roomId])) return true;
-    before.prependPage(events);
-    final end = page['end'] as String?;
-    _olderFrom[roomId] = end;
-    if (end == null || events.isEmpty) _exhausted.add(roomId);
-    _notify();
-    return end != null && events.isNotEmpty;
+    final session = sessionIncarnation;
+    final result = Completer<bool>();
+    _pages[roomId] = (preview: preview, page: result.future);
+    bool ownsPage() => identical(_pages[roomId]?.page, result.future);
+    bool current() =>
+        !_disposed &&
+        ownsPage() &&
+        identical(sessionIncarnation, session) &&
+        identical(before, _timelines[roomId]);
+
+    Future<bool> fetch() async {
+      try {
+        final page = await _api.request('messages', {
+          'roomId': roomId,
+          'limit': limit,
+          'from': ?_olderFrom[roomId],
+        });
+        if (!current()) return hasOlder(roomId);
+        final events = (page['events'] as List? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+        final end = page['end'] as String?;
+        before.prependPage(events);
+        _olderFrom[roomId] = end;
+        if (end == null || events.isEmpty) _exhausted.add(roomId);
+        _pages.remove(roomId);
+        _notify();
+        return end != null && events.isNotEmpty;
+      } catch (_) {
+        if (!current()) return hasOlder(roomId);
+        rethrow;
+      } finally {
+        if (ownsPage()) _pages.remove(roomId);
+      }
+    }
+
+    result.complete(fetch());
+    return result.future;
   }
 
   Future<String> sendText(String roomId, String body, {String? replyTo}) =>
@@ -709,14 +757,16 @@ class MatrixClientService extends ChangeNotifier {
   /// Unlocks secret storage with a recovery key, restoring encrypted
   /// history keys on this device.
   Future<void> recover(String recoveryKey) async {
+    final session = sessionIncarnation;
     await _api.request('recover', {'recoveryKey': recoveryKey.trim()});
-    resetTimelines();
+    if (!_disposed && identical(session, sessionIncarnation)) resetTimelines();
   }
 
   /// Drops loaded timelines so they reload: messages that could not be
   /// decrypted before recovery or verification can be now.
   void resetTimelines() {
     _previewed.clear();
+    _pages.clear();
     _timelines.clear();
     _olderFrom.clear();
     _exhausted.clear();
@@ -815,6 +865,7 @@ class MatrixClientService extends ChangeNotifier {
         if (event['limited'] == true) {
           // A gap: start over from the newest events; older history
           // reloads on demand.
+          _pages.remove(roomId);
           _timelines[roomId] = MatrixTimeline();
           _olderFrom[roomId] = event['prevBatch'] as String?;
           _exhausted.remove(roomId);

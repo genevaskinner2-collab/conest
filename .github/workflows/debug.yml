@@ -538,12 +538,27 @@ jobs:
           exit 1
       - name: Build Tor's pluggable transports
         run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
+      - name: Build Android TDLib for standard Debug
+        if: ${{ !inputs.isolated_lab }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build perl gperf pkg-config libssl-dev zlib1g-dev unzip
+          tool/build_tdlib_android.sh build/app/tdlib "$CON_ANDROID_TARGETS"
+          echo 'CONEST_ANDROID_TDLIB=true' >> "$GITHUB_ENV"
       - name: Build isolated debug APK
         env:
           CONEST_TELEGRAM_API_ID: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_ID || '' }}
           CONEST_TELEGRAM_API_HASH: ${{ !inputs.isolated_lab && secrets.CONEST_TELEGRAM_API_HASH || '' }}
         run: |
+          # Flutter 3.41.9 seeds every build type with three ABIs. Let
+          # defaultConfig's CON_ANDROID_TARGETS filter select plugin libs too.
+          # Flutter checks property presence, so omit it entirely for the lab.
+          abi_args=()
+          if [[ "$CONEST_ISOLATED_LAB" == false ]]; then
+            abi_args+=(--android-project-arg=disable-abi-filtering=true)
+          fi
           flutter build apk --debug --target-platform android-arm64 \
+            "${abi_args[@]}" \
             --dart-define=CONEST_ISOLATED_LAB=${CONEST_ISOLATED_LAB} \
             --dart-define=CONEST_BUILD_TAG=${DEBUG_TAG} \
             --dart-define=CONEST_BUILD_CHANNEL=debug \
@@ -557,6 +572,37 @@ jobs:
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-debug.apk \
             "dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+      - name: Verify standard Debug APK native ABIs
+        if: ${{ !inputs.isolated_lab }}
+        run: |
+          python3 - "dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk" "$CON_ANDROID_TARGETS" <<'PY'
+          import sys
+          import zipfile
+
+          expected = {f'lib/{abi}' for abi in sys.argv[2].split(',')}
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              actual = {entry.filename.rpartition('/')[0] for entry in apk.infolist()
+                        if entry.filename.startswith('lib/') and not entry.is_dir()}
+          if actual != expected:
+              raise SystemExit(f'APK native directories {sorted(actual)}, expected {sorted(expected)}')
+          PY
+      - name: Verify Android TDLib and notices in the APK
+        if: ${{ !inputs.isolated_lab }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="dist/conest-debug-android-arm64-${GITHUB_RUN_NUMBER}.apk"
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          mkdir -p "$check/assets"
+          cp build/app/tdlib/.tdlib "$check/.tdlib"
+          unzip -p "$apk" assets/tdjson-NOTICES.txt > "$check/assets/tdjson-NOTICES.txt"
+          IFS=, read -ra abis <<< "$CON_ANDROID_TARGETS"
+          for abi in "${abis[@]}"; do
+            mkdir -p "$check/jniLibs/$abi"
+            unzip -p "$apk" "lib/$abi/libtdjson.so" > "$check/jniLibs/$abi/libtdjson.so"
+          done
+          tool/build_tdlib_android.sh --verify-only "$check" "$CON_ANDROID_TARGETS"
       - name: Check merged lab APK
         if: ${{ inputs.isolated_lab }}
         run: |
@@ -724,10 +770,27 @@ jobs:
             "--dart-define=CONEST_TELEGRAM_API_ID=${CONEST_TELEGRAM_API_ID}" \
             "--dart-define=CONEST_TELEGRAM_API_HASH=${CONEST_TELEGRAM_API_HASH}"
           tool/build_lyrebird.sh linux-x64 build/linux/x64/profile/bundle/lyrebird
-          tool/build_tdlib.sh linux-x64 build/linux/x64/profile/bundle/lib/libtdjson.so
+      - name: Package Linux debug bundle
+        run: |
+          options=()
+          if [[ "$CONEST_ISOLATED_LAB" == false ]]; then options+=(--notices); fi
+          tool/build_tdlib.sh linux-x64 build/linux/x64/profile/bundle/lib/libtdjson.so "${options[@]}"
           mkdir -p dist-stage/conest-debug-linux-x64 dist
           cp -a build/linux/x64/profile/bundle/. dist-stage/conest-debug-linux-x64/
           (cd dist-stage && zip -r ../dist/conest-debug-linux-x64-${GITHUB_RUN_NUMBER}.zip conest-debug-linux-x64)
+      - name: Verify Linux TDLib and notices in the ZIP
+        if: ${{ !inputs.isolated_lab }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          for name in libtdjson.so tdjson-NOTICES.txt; do
+            unzip -p "dist/conest-debug-linux-x64-${GITHUB_RUN_NUMBER}.zip" \
+              "conest-debug-linux-x64/lib/$name" > "$check/$name"
+            cmp "build/linux/x64/profile/bundle/lib/$name" "$check/$name"
+          done
+          tool/build_tdlib.sh --verify-only linux-x64 "$check/libtdjson.so" --notices
       - name: Test forward-secrecy sessions against the native library
         env:
           CONEST_NATIVE_LIBRARY: ${{ github.workspace }}/build/linux/x64/profile/bundle/lib/libconest_native.so
@@ -804,10 +867,40 @@ jobs:
             --dart-define=CONEST_MATRIX=true \
             "--dart-define=CONEST_TELEGRAM_API_ID=${CONEST_TELEGRAM_API_ID}" \
             "--dart-define=CONEST_TELEGRAM_API_HASH=${CONEST_TELEGRAM_API_HASH}"
+      - name: Stage Windows debug bundle
+        shell: bash
+        run: |
           tool/build_lyrebird.sh windows-x64 build/windows/x64/runner/Profile/lyrebird.exe
           mkdir -p dist-stage/conest-debug-windows-x64 dist
           cp -a build/windows/x64/runner/Profile/. dist-stage/conest-debug-windows-x64/
+      - name: Build Windows TDLib for standard Debug
+        if: ${{ !inputs.isolated_lab }}
+        shell: pwsh
+        run: ./tool/build_tdlib_windows.ps1 -Destination dist-stage/conest-debug-windows-x64
+      - name: Archive Windows debug bundle
+        shell: bash
+        run: |
           powershell -Command "Compress-Archive -Path dist-stage/conest-debug-windows-x64 -DestinationPath dist/conest-debug-windows-x64-${GITHUB_RUN_NUMBER}.zip"
+      - name: Verify Windows TDLib and notices in the ZIP
+        if: ${{ !inputs.isolated_lab }}
+        shell: pwsh
+        run: |
+          $bundle = 'conest-debug-windows-x64'
+          $path = (Resolve-Path "dist/$bundle-$env:GITHUB_RUN_NUMBER.zip").Path
+          $check = [IO.Directory]::CreateTempSubdirectory()
+          $archive = $null
+          try {
+            $archive = [IO.Compression.ZipFile]::OpenRead($path)
+            foreach ($name in 'tdjson.dll', 'tdjson-NOTICES.txt') {
+              $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq "$bundle/$name" })
+              if ($entries.Count -ne 1) { throw "Expected one $name in the Windows ZIP" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], (Join-Path $check.FullName $name))
+            }
+            ./tool/build_tdlib_windows.ps1 -Destination $check.FullName -VerifyOnly
+          } finally {
+            if ($null -ne $archive) { $archive.Dispose() }
+            $check.Delete($true)
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.isolated_lab && 'lab-' || '' }}conest-debug-windows-x64-${{ github.run_number }}

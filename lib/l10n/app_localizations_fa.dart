@@ -6574,28 +6574,23 @@ class AppLocalizationsFa extends AppLocalizations {
   String get discordChangeBot => 'تغییر ربات';
 
   @override
-  String get discordClientTitle => 'کلاینت دیسکورد (برخلاف قوانین دیسکورد)';
+  String get discordClientTitle => 'کلاینت آزمایشی Discord';
 
   @override
-  String get discordClientSubtitle =>
-      'استفاده از حساب دیسکورد خود در Conest مانند Vencord و Vesktop';
+  String get discordClientSubtitle => 'پیش‌نمایش آفلاین فقط با حساب‌های نمونه.';
 
   @override
-  String get discordWarningTitle => 'ممکن است حساب شما مسدود شود';
+  String get discordWarningTitle => 'پیش از اتصال به Discord';
 
   @override
   String get discordWarningBody =>
-      'استفاده از توکن حساب در برنامه‌ای دیگر برخلاف قوانین دیسکورد است و ممکن است حساب مسدود شود. Conest فقط وقتی شما کاری می‌کنید عمل می‌کند: آنچه را باز می‌کنید می‌خواند و فقط آنچه می‌فرستید ارسال می‌کند. این توکن برای کار دیگری استفاده نمی‌شود و حامل Conest هرگز از آن استفاده نمی‌کند.';
+      'Conest یک کلاینت غیررسمی شخص ثالث است و Discord آن را تأیید نکرده است. دسترسی به سرویس و سازگاری آن ممکن است تغییر کند. استفاده از کلاینت غیررسمی ممکن است به محدودیت یا تعلیق حساب شما منجر شود.';
 
   @override
   String get discordWarningAccept => 'متوجه هستم، ادامه';
 
   @override
-  String get discordAccountTokenField => 'توکن حساب';
-
-  @override
-  String get discordTokenHelp =>
-      'آن را در ابزار توسعه‌دهنده دیسکورد در مرورگر پیدا کنید (زبانه Network، سرآیند Authorization). هرگز به اشتراک نگذارید.';
+  String get discordLocalAccount => 'حساب Discord در این دستگاه';
 
   @override
   String discordSignedInAs(String name) {

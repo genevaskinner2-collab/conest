@@ -26,6 +26,7 @@ class TelegramService extends ChangeNotifier {
     required this.directory,
     required this.readAccount,
     required this.writeAccount,
+    this.writeRemoval,
     required this.readMods,
     required this.writeMods,
     this.languageCode = 'en',
@@ -60,12 +61,22 @@ class TelegramService extends ChangeNotifier {
       _currentProfile(profile) &&
       !_switching &&
       _disabling == 0 &&
+      _stopping == 0 &&
       (canConnect?.call() ?? true);
 
   /// Where TDLib keeps its database and files.
   final Future<Directory> Function() directory;
   final Map<String, Object?>? Function() readAccount;
   final Future<void> Function(Map<String, Object?>? account) writeAccount;
+
+  /// The app can commit account removal and settings cleanup in one vault
+  /// write. Other embedders may store these preferences separately.
+  final Future<void> Function(
+    Map<String, Object?>? account,
+    Map<String, Object?> mods,
+    Map<String, Object?>? bridge,
+  )?
+  writeRemoval;
   final Object? Function() readMods;
   final void Function(Map<String, Object?> mods) writeMods;
   final String languageCode;
@@ -139,6 +150,7 @@ class TelegramService extends ChangeNotifier {
   String? _sessionAtStart;
   TelegramBridgeLogin? _pausedLogin;
   int _disabling = 0;
+  int _stopping = 0;
   bool _switching = false;
   Object _selection = Object();
   _Sessions? _presented;
@@ -257,8 +269,7 @@ class TelegramService extends ChangeNotifier {
           identical(profile, _owner) &&
           identical(profile, _ownerAtStart) &&
           _sameDatabase() &&
-          identical(
-            login,
+          login.sharesPendingBatch(
             _client == null ? _pausedLogin : _client!.bridgeLogin,
           ) &&
           !mods.hidden(message),
@@ -302,7 +313,10 @@ class TelegramService extends ChangeNotifier {
     );
   }
 
-  void _storeMods(_Session? active, Map<String, Object?>? value) {
+  Map<String, Object?> _updatedMods(
+    _Session? active,
+    Map<String, Object?>? value,
+  ) {
     final saved = readMods();
     final old = saved is Map<String, Object?>
         ? {...saved}
@@ -319,17 +333,19 @@ class TelegramService extends ChangeNotifier {
         others[active.id] = value;
       }
     }
-    writeMods({
+    return {
       if (primary) ...?value else ...old,
       if (others.isNotEmpty) 'localMods': others,
-    });
+    };
   }
 
   Future<void> saveMods() async {
     if (_switching || _disabling != 0) return;
     // A changed filter may hide a row with an outstanding notification.
     retireNotifications();
-    _storeMods(_Sessions.read(readAccount())?.active, mods.toJson());
+    writeMods(
+      _updatedMods(_Sessions.read(readAccount())?.active, mods.toJson()),
+    );
   }
 
   Future<void> addAccount() => _switch(null);
@@ -377,11 +393,13 @@ class TelegramService extends ChangeNotifier {
     if (choice?._id == saved.active.id) return;
     final next = choice == null ? saved.add() : saved.select(choice._id);
     _switching = true;
+    _client?.retireSession();
     retireNotifications();
     retireBridgeBatches();
     await _locked(() async {
       bool current() =>
           _currentProfile(profile) && enabled && saved.matches(readAccount());
+      var restoring = false;
       try {
         if (!current()) return;
         onRetireBridge?.call();
@@ -391,10 +409,21 @@ class TelegramService extends ChangeNotifier {
           throw StateError('Telegram is still closing. Please retry.');
         }
         _forgetSelection();
+        restoring = true;
         await writeAccount(next.toJson());
+        restoring = false;
       } finally {
         _switching = false;
         if (!_disposed) notifyListeners();
+        if (restoring && current()) {
+          // The prior engine is retired. Reopen only the still-committed
+          // selection, preserving the original write failure for the caller.
+          try {
+            await _start(profile, bridgeRetired: true);
+          } catch (error) {
+            log?.call('Telegram: resume failed (${error.runtimeType}).');
+          }
+        }
       }
       if (_currentProfile(profile) && next.matches(readAccount())) {
         await _start(profile, bridgeRetired: true);
@@ -545,14 +574,30 @@ class TelegramService extends ChangeNotifier {
 
   /// Stops the client but keeps the session (it signs in again at once on
   /// the next start).
-  Future<void> stop() => _locked(_stop);
+  Future<void> stop() {
+    // Cancel a queued open or a pending directory lookup immediately. A
+    // later start still waits for the previous database owner to finish.
+    _stopping++;
+    final client = _client;
+    final paused = client?.bridgeLogin;
+    client?.retireSession();
+    return _locked(() async {
+      try {
+        await _stop(paused: identical(client, _client) ? paused : null);
+      } finally {
+        _stopping--;
+      }
+    });
+  }
 
-  Future<void> _stop() async {
+  Future<void> _stop({TelegramBridgeLogin? paused}) async {
     final client = _client ?? _retiring;
     if (client == null) return;
     retireNotifications();
     _notices = null;
-    _pausedLogin = _disabling == 0 && !_switching ? client.bridgeLogin : null;
+    _pausedLogin = _disabling == 0 && !_switching
+        ? paused ?? client.bridgeLogin
+        : null;
     _client = null;
     _retiring = client;
     _engineAvailable = null;
@@ -581,6 +626,7 @@ class TelegramService extends ChangeNotifier {
       throw StateError('Telegram accounts could not be restored.');
     }
     _disabling++;
+    _client?.retireSession();
     retireNotifications();
     _pausedLogin = null;
     retireBridgeBatches();
@@ -644,11 +690,19 @@ class TelegramService extends ChangeNotifier {
     }
     if (!current()) return null;
     final next = saved.withoutActive();
+    final nextMods = _updatedMods(slot, null);
+    final nextBridge = slot.original ? TelegramBridgeSettings().toJson() : null;
+    final remove = writeRemoval;
+    if (remove != null) {
+      await remove(next?.toJson(), nextMods, nextBridge);
+    } else {
+      await writeAccount(next?.toJson());
+      if (!_currentProfile(profile)) return null;
+      writeMods(nextMods);
+      if (nextBridge != null) writeBridge?.call(nextBridge);
+    }
+    if (!_currentProfile(profile)) return null;
     _forgetSelection();
-    _storeMods(slot, null);
-    if (slot.original) writeBridge?.call(TelegramBridgeSettings().toJson());
-    if (!current()) return null;
-    await writeAccount(next?.toJson());
     if (!_disposed) notifyListeners();
     return next;
   }

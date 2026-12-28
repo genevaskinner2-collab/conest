@@ -1,8 +1,8 @@
-import '../app_locales.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../app_locales.dart';
 import '../conest_theme.dart';
 import '../matrix_service.dart';
 import '../messenger_controller.dart';
@@ -10,6 +10,19 @@ import '../models.dart';
 import 'app_mode_selector.dart';
 import 'matrix_account_panel.dart';
 import 'matrix_room_screen.dart';
+import 'matrix_verification_requests.dart';
+import 'route_visibility.dart';
+
+bool get _foreground {
+  final state = WidgetsBinding.instance.lifecycleState;
+  return state == null || state == AppLifecycleState.resumed;
+}
+
+bool _visible(BuildContext context) =>
+    context.mounted &&
+    _foreground &&
+    TickerMode.valuesOf(context).enabled &&
+    allContainingRoutesCurrent(context);
 
 /// The app in Matrix-only mode: the account until signed in, then the room
 /// list. Needs no Conest identity.
@@ -28,78 +41,101 @@ class MatrixHomeScreen extends StatefulWidget {
 }
 
 class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
-  final _search = TextEditingController();
-
-  MatrixClientService? get _client => widget.controller.matrixClient;
+  late final MatrixVerificationRequests _requests;
+  MessengerController get controller => widget.controller;
+  ConestPalette get palette => widget.palette;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_changed);
-    _search.addListener(_changed);
+    _requests = MatrixVerificationRequests(context)
+      ..bind(controller.matrixClient);
+    controller.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(MatrixHomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, controller)) {
+      oldWidget.controller.removeListener(_changed);
+      controller.addListener(_changed);
+    }
+    _requests.bind(controller.matrixClient);
+  }
+
+  void _changed() {
+    if (!mounted) return;
+    _requests.bind(controller.matrixClient);
+    setState(() {});
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_changed);
-    _search.dispose();
+    controller.removeListener(_changed);
+    _requests.dispose();
     super.dispose();
   }
 
-  void _changed() {
-    if (mounted) setState(() {});
-  }
-
-  void _openRoom(MatrixClientService client, String roomId) {
-    unawaited(
-      Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => MatrixRoomScreen(
-            client: client,
-            roomId: roomId,
-            palette: widget.palette,
-          ),
-        ),
-      ),
+  @override
+  Widget build(BuildContext context) {
+    final client = controller.matrixClient;
+    final session = client?.sessionIncarnation;
+    // The room filter, scroll state and context for starting a DM belong
+    // to one login. A sign-in challenge keeps the same account panel.
+    return Builder(
+      key: ValueKey((controller, client, session)),
+      builder: (context) => _home(context, client, session),
     );
   }
 
-  Future<void> _openSettings() => Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (_) => _MatrixSettingsScreen(controller: widget.controller),
-    ),
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    final client = _client;
-    final signedIn = client?.signedIn == true;
+  Widget _home(
+    BuildContext context,
+    MatrixClientService? client,
+    Object? session,
+  ) {
+    bool current() =>
+        context.mounted &&
+        identical(controller.matrixClient, client) &&
+        identical(client?.sessionIncarnation, session);
     return Scaffold(
-      backgroundColor: widget.palette.panel,
+      backgroundColor: palette.panel,
       appBar: AppBar(
         title: Text(l10nOf(context).uiMatrix58947E),
         actions: [
           IconButton(
             tooltip: l10nOf(context).tabSettings,
-            onPressed: _openSettings,
+            onPressed: () {
+              if (!current() || !_visible(context)) return;
+              unawaited(
+                Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        _MatrixSettingsScreen(controller: controller),
+                  ),
+                ),
+              );
+            },
             icon: const Icon(Icons.settings_outlined),
           ),
         ],
       ),
-      floatingActionButton: signedIn
+      floatingActionButton: session != null && client != null
           ? FloatingActionButton(
               tooltip: l10nOf(context).uiNewMatrixChatC065C8,
-              onPressed: () =>
-                  startMatrixChat(context, client!, widget.palette),
-              backgroundColor: widget.palette.primary,
-              foregroundColor: widget.palette.onPrimary,
+              onPressed: () {
+                if (current() && _visible(context)) {
+                  unawaited(startMatrixChat(context, client, palette));
+                }
+              },
+              backgroundColor: palette.primary,
+              foregroundColor: palette.onPrimary,
               child: const Icon(Icons.edit_outlined),
             )
           : null,
-      body: signedIn
-          ? _rooms(client!)
+      body: session != null && client != null
+          ? _MatrixRoomList(client: client, palette: palette, current: current)
           : client == null
-          ? _unavailable()
+          ? _unavailable(context)
           // The panel stays mounted while signing in: it holds the browser
           // sign-in's link and Cancel, and shows errors.
           : SingleChildScrollView(
@@ -120,9 +156,9 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
                           padding: EdgeInsets.only(bottom: 12),
                           child: LinearProgressIndicator(),
                         ),
-                      MatrixAccountPanel(controller: widget.controller),
+                      MatrixAccountPanel(controller: controller),
                       const SizedBox(height: 24),
-                      AppModeSelector(controller: widget.controller),
+                      AppModeSelector(controller: controller),
                     ],
                   ),
                 ),
@@ -133,7 +169,7 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
 
   /// Matrix-only mode in a build, or on a device, without the Matrix
   /// client: Conest stays off until the user picks it again.
-  Widget _unavailable() => Center(
+  Widget _unavailable(BuildContext context) => Center(
     child: Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
@@ -145,26 +181,129 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
           ),
           const SizedBox(height: 16),
           FilledButton(
-            onPressed: () => widget.controller.setAppMode(AppMode.conest),
+            onPressed: () => controller.setAppMode(AppMode.conest),
             child: Text(l10nOf(context).uiUseConest12EEF3),
           ),
         ],
       ),
     ),
   );
+}
 
-  Widget _rooms(MatrixClientService client) {
-    final query = _search.text.trim().toLowerCase();
-    final rooms = [
-      for (final room in client.rooms)
-        if (query.isEmpty || room.name.toLowerCase().contains(query)) room,
-    ];
-    return Column(
+class _MatrixRoomList extends StatefulWidget {
+  const _MatrixRoomList({
+    required this.client,
+    required this.palette,
+    required this.current,
+  });
+
+  final MatrixClientService client;
+  final ConestPalette palette;
+  final bool Function() current;
+
+  @override
+  State<_MatrixRoomList> createState() => _MatrixRoomListState();
+}
+
+class _MatrixRoomListState extends State<_MatrixRoomList>
+    with WidgetsBindingObserver {
+  List<MatrixRoom>? _ordered;
+  Widget? _body;
+  String _query = '';
+  Object _revision = Object();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(_MatrixRoomList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _ordered = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) setState(() {});
+  }
+
+  void _filter(String value) {
+    final next = value.trim().toLowerCase();
+    if (!mounted || !widget.current() || next == _query) return;
+    setState(() {
+      _query = next;
+      _revision = Object();
+    });
+  }
+
+  void _openRoom(String roomId, Object? incarnation, Object revision) {
+    if (!mounted || !identical(revision, _revision) || !_visible(context)) {
+      return;
+    }
+    final client = widget.client;
+    final palette = widget.palette;
+    bool current() =>
+        mounted &&
+        widget.current() &&
+        incarnation != null &&
+        identical(client.roomIncarnation(roomId), incarnation);
+    if (!current()) return;
+    final room = client.room(roomId);
+    if (room == null ||
+        (_query.isNotEmpty && !room.name.toLowerCase().contains(_query))) {
+      return;
+    }
+    // Login and room membership can change before the pushed route builds.
+    bool? admitted;
+    unawaited(
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => (admitted ??= current() && _visible(context))
+              ? MatrixRoomScreen(
+                  client: client,
+                  roomId: roomId,
+                  palette: palette,
+                )
+              : Scaffold(
+                  appBar: AppBar(),
+                  body: Center(child: Text(l10nOf(context).xmppChatGone)),
+                ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Reading rooms sorts the entire account. Defer it while covered and
+    // reuse the snapshot for filter edits and text selection.
+    if (!TickerMode.valuesOf(context).enabled || !_foreground) {
+      return _body ?? const SizedBox.shrink();
+    }
+    final client = widget.client;
+    final ordered = _ordered ??= client.rooms;
+    final revision = _revision;
+    final query = _query;
+    final rooms = query.isEmpty
+        ? ordered
+        : [
+            for (final room in ordered)
+              if (room.name.toLowerCase().contains(query)) room,
+          ];
+    return _body = Column(
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
           child: TextField(
-            controller: _search,
+            onChanged: _filter,
             decoration: InputDecoration(
               prefixIcon: Icon(Icons.search),
               hintText: l10nOf(context).uiSearchRoomsCCE4F9,
@@ -182,10 +321,14 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
                   ),
                 )
               : ListView.builder(
+                  key: ObjectKey(revision),
                   itemCount: rooms.length,
                   itemBuilder: (context, index) {
                     final room = rooms[index];
-                    final last = client.lastVisible(room.roomId);
+                    final incarnation = client.roomIncarnation(room.roomId);
+                    final last = room.invited
+                        ? null
+                        : client.lastVisible(room.roomId);
                     return ListTile(
                       key: ValueKey('matrix-room-${room.roomId}'),
                       leading: CircleAvatar(
@@ -218,7 +361,8 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
                       trailing: room.unread > 0
                           ? Badge(label: Text("${(room.unread)}"))
                           : null,
-                      onTap: () => _openRoom(client, room.roomId),
+                      onTap: () =>
+                          _openRoom(room.roomId, incarnation, revision),
                     );
                   },
                 ),

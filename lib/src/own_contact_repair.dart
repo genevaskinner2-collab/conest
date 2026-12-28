@@ -656,11 +656,15 @@ extension OwnContactRepair on MessengerController {
     return (items: rows, end: true);
   }
 
+  static bool _validTicket(Object? ticket) =>
+      ticket is String && ticket.length == 25 && _ticket.hasMatch(ticket);
+
   // Also runs on retry and immediately before handing off an old envelope.
   bool _currentRepair(Map<String, Object?> event) {
     final peer = event['to'];
     final offset = event['offset'];
     if (peer is! String ||
+        !_validTicket(event['ticket']) ||
         !_repairAllowed(peer) ||
         offset is! int ||
         offset < 0 ||
@@ -685,6 +689,13 @@ extension OwnContactRepair on MessengerController {
           state['offset'] == offset;
     }
     if (state['response'] != event['ticket']) return false;
+    final same = event['same'];
+    final rows = event['items'];
+    if (rows is! List ||
+        rows.length > _count ||
+        (same != null && (same != true || binding == null || rows.isNotEmpty))) {
+      return false;
+    }
     final (:items, :end) = _projectContacts(offset, binding != null);
     return end == event['end'] &&
         (binding == null ||
@@ -711,9 +722,7 @@ extension OwnContactRepair on MessengerController {
         offset < 0 ||
         offset >= (binding == null ? _slots : 2 * _slots) ||
         offset % _count != 0 ||
-        ticket is! String ||
-        ticket.length != 25 ||
-        !_ticket.hasMatch(ticket) ||
+        !_validTicket(ticket) ||
         scope == null) {
       return;
     }
@@ -977,6 +986,14 @@ extension OwnContactRepair on MessengerController {
     // vault commit. No interim contact is exposed to a review or a save.
     await _publishVaultDecision(
       current: authorized,
+      withinWindow: () => ContactCore.cursor(
+        ContactTurn.accept,
+        _now().millisecondsSinceEpoch,
+        requestAt,
+        state['receivedAt'],
+        offset,
+        binding != null,
+      ) != null,
       apply: (source) {
         final states = _repairStates(source, peer, next);
         if (states.length > maxAccountDevices) {
@@ -999,6 +1016,10 @@ extension OwnContactRepair on MessengerController {
     );
     if (changes.isNotEmpty && !_historyInactive) notifyListeners();
   }
+
+  @visibleForTesting
+  bool contactRetryAllowedForTesting(String peer, Map<String, Object?> event) =>
+      _syncContentAllowed(event, peer: peer);
 
   @visibleForTesting
   Future<void> pullContactsForTesting(String peer) => _pullContacts(peer);

@@ -1382,7 +1382,7 @@ extension OwnDeviceSyncController on MessengerController {
   bool _syncContentAllowed(Map<String, Object?>? event, {String? peer}) {
     if (event != null && !_currentHistoryIds(peer, event)) return false;
     if (event != null && (event['type'] == _contactPull || event['type'] == _contactPage)) {
-      return _currentRepair(event);
+      return peer != null && event['to'] == peer && _currentRepair(event);
     }
     final kind = event?['type'];
     if (kind == 'reach') return _syncContactsAllowed;

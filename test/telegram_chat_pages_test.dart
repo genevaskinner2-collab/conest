@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/build_info.dart';
 import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
@@ -50,20 +51,54 @@ class _PageEngine extends FakeTdEngine {
   void receive(int id, String title) {
     emit({'@type': 'updateNewChat', 'chat': addChat(id, title, unread: 2)});
   }
+
+  void seedFolders(int count) {
+    for (var i = 1; i <= count; i++) {
+      final chat = addChat(1000 + i, 'Thread $i', order: 100 + i);
+      (chat['positions'] as List).add({
+        'list': {'@type': 'chatListFolder', 'chat_folder_id': 7},
+        'order': '$i',
+      });
+    }
+  }
+}
+
+class _PageClient extends TelegramClient {
+  _PageClient(TdEngine engine)
+    : super(
+        engine: engine,
+        keys: const TelegramApiKeys(1, 'fake'),
+        databaseDirectory: '/tmp/fake/db',
+        filesDirectory: '/tmp/fake/files',
+        databaseKey: 'fixture',
+      );
+
+  int snapshots = 0;
+  int previews = 0;
+
+  @override
+  List<TgChat> chatList([String list = 'main']) {
+    snapshots++;
+    return super.chatList(list);
+  }
+
+  @override
+  bool showsPreview(
+    TelegramBridgeLogin? login,
+    TgChat chat,
+    TgMessage? message,
+  ) {
+    previews++;
+    return super.showsPreview(login, chat, message);
+  }
 }
 
 void main() {
   late _PageEngine engine;
-  late TelegramClient client;
+  late _PageClient client;
   setUp(() {
     engine = _PageEngine();
-    client = TelegramClient(
-      engine: engine,
-      keys: const TelegramApiKeys(1, 'fake'),
-      databaseDirectory: '/tmp/fake/db',
-      filesDirectory: '/tmp/fake/files',
-      databaseKey: 'fixture',
-    );
+    client = _PageClient(engine);
     addTearDown(client.dispose);
   });
 
@@ -85,10 +120,14 @@ void main() {
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
-          body: TelegramChatList(
-            client: client,
-            canaryFeatures: canary,
-            open: (_) => fail('Paging must not open a chat'),
+          // The standalone home can rebuild along with the client itself.
+          body: ListenableBuilder(
+            listenable: client,
+            builder: (_, _) => TelegramChatList(
+              client: client,
+              canaryFeatures: canary,
+              open: (_) => fail('Paging must not open a chat'),
+            ),
           ),
         ),
       ),
@@ -100,6 +139,191 @@ void main() {
 
   Finder next(String list) => find.byKey(ValueKey('telegram-next-chats-$list'));
   Finder tab(String list) => find.byKey(ValueKey('telegram-tab-$list'));
+  ScrollPosition position(WidgetTester tester) => tester
+      .state<ScrollableState>(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(Scrollable),
+        ),
+      )
+      .position;
+
+  for (final channel in [UpdateChannel.canary, UpdateChannel.nightly]) {
+    testWidgets('M30 local chat search on ${channel.label}', (tester) async {
+      final build = ConestBuildInfo(
+        appName: 'Conest',
+        packageName: 'dev.conest.conest',
+        version: '0.4.3',
+        buildNumber: '1',
+        channel: channel,
+        isDebugBuild: false,
+      );
+      engine.addChat(30, 'Second thread');
+      await show(tester, canary: build.decemberFeatures);
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Second thread'), findsOneWidget);
+      final before = engine.requests.length;
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'SECOND');
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsNothing);
+      expect(find.text('Second thread'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+      await tester.pumpAndSettle();
+      expect(find.text('Current'), findsOneWidget);
+      expect(client.chats[10]!.unread, 3);
+      expect(engine.requests, hasLength(before));
+    });
+  }
+
+  testWidgets(
+    'M30 covered chat list catches up once visible and ignores stale controls',
+    (tester) async {
+      await show(tester);
+      final chat = tester.widget<ListTile>(find.byType(ListTile)).onTap!;
+      final folder = tester.widget<ChoiceChip>(tab('folder:7')).onSelected!;
+      final load = tester.widget<TextButton>(next('main')).onPressed!;
+      final navigator = Navigator.of(
+        tester.element(find.byType(TelegramChatList)),
+      );
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute(
+            builder: (_) => const Scaffold(body: Text('Open conversation')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final before = client.snapshots;
+      for (var i = 1; i <= 5; i++) {
+        engine.receive(100 + i, 'Incoming $i');
+        await tester.pump();
+      }
+      chat();
+      load();
+      folder(true);
+      await tester.pump();
+      expect(client.snapshots, before);
+      expect(engine.pages, isEmpty);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Incoming 5'), findsOneWidget);
+      expect(tester.widget<ChoiceChip>(tab('main')).selected, isTrue);
+      expect(client.snapshots, greaterThan(before));
+      expect(
+        engine.requests.map((r) => r['@type']),
+        isNot(contains('viewMessages')),
+      );
+    },
+  );
+
+  testWidgets('M30 background page completion catches up on resume', (
+    tester,
+  ) async {
+    await show(tester);
+    await tester.tap(next('main'));
+    await tester.pump();
+    final chat = tester.widget<ListTile>(find.byType(ListTile)).onTap!;
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    final before = client.snapshots;
+    engine.receive(90, 'Delivered while away');
+    engine.pages.single.complete({'@type': 'ok'});
+    await tester.pump();
+    chat();
+    expect(client.snapshots, before);
+    expect(find.text('Delivered while away'), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Delivered while away'), findsOneWidget);
+    expect(next('main'), findsOneWidget);
+    expect(engine.pages, hasLength(1));
+  });
+
+  testWidgets(
+    'M30 deep folder offsets survive search with bounded preview work',
+    (tester) async {
+      engine.seedFolders(500);
+      await show(tester);
+      position(tester).jumpTo(24000);
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, 24000);
+      await tester.tap(tab('folder:7'));
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, 0);
+      position(tester).jumpTo(14400);
+      await tester.pumpAndSettle();
+      final search = find.byKey(const ValueKey('telegram-search'));
+      await tester.enterText(search, 'Thread');
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, 0);
+      position(tester).jumpTo(240);
+      await tester.pumpAndSettle();
+      await tester.enterText(search, 'missing');
+      await tester.pumpAndSettle();
+      final stale = tester.widget<TextButton>(next('folder:7')).onPressed!;
+      client.previews = 0;
+      await tester.tap(find.byKey(const ValueKey('telegram-clear-search')));
+      await tester.pumpAndSettle();
+      stale();
+      expect(engine.pages, isEmpty);
+      expect(position(tester).pixels, 14400);
+      expect(client.previews, lessThan(60));
+
+      client.previews = 0;
+      await tester.tap(tab('main'));
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, 24000);
+      expect(client.previews, lessThan(60));
+      // Drop and recreate the folder before the next frame.
+      for (final visible in [false, true]) {
+        engine.emit({
+          '@type': 'updateChatFolders',
+          'chat_folders': [
+            if (visible) {'@type': 'chatFolderInfo', 'id': 7, 'title': 'New'},
+          ],
+        });
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(tab('folder:7'));
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, 0);
+    },
+  );
+
+  testWidgets('M30 offsets reset for a new login and replacement client', (
+    tester,
+  ) async {
+    engine.seedFolders(60);
+    await show(tester);
+    position(tester).jumpTo(720);
+    await tester.pumpAndSettle();
+    final previous = client.bridgeLogin;
+    engine.initial = true;
+    engine.emit({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {'@type': 'authorizationStateReady'},
+    });
+    await tester.pumpAndSettle();
+    expect(client.bridgeLogin, isNot(same(previous)));
+    expect(position(tester).pixels, 0);
+    position(tester).jumpTo(1440);
+    await tester.pumpAndSettle();
+    final replacement = _PageEngine()..seedFolders(60);
+    final fresh = _PageClient(replacement);
+    addTearDown(fresh.dispose);
+    await fresh.start();
+    await tester.pumpAndSettle();
+    expect(fresh.selfUserId, client.selfUserId);
+    engine = replacement;
+    client = fresh;
+    await show(tester);
+    expect(position(tester).pixels, 0);
+  });
 
   testWidgets(
     'M30 chat 101 appears without sending the filter or marking read',
@@ -185,7 +409,7 @@ void main() {
     );
   });
 
-  testWidgets('M30 chat paging stays off outside the canary', (tester) async {
+  testWidgets('M30 disabled paging hides the next page', (tester) async {
     await show(tester, canary: false);
     expect(next('main'), findsNothing);
     expect(find.text('Current'), findsOneWidget);

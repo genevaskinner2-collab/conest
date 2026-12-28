@@ -1,14 +1,348 @@
-// The native Matrix client against a real homeserver. Runs only when both
+// The native Matrix client handoff tests run offline. The live test needs
 // CONEST_MATRIX_HOMESERVER (open registration) and a conest_native build
-// with the Matrix client are available; the debug workflow provides both.
+// with the Matrix client. The debug workflow provides both.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:conest/src/matrix_native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+typedef _Wire = Map<String, dynamic>;
+typedef _Reader = ({void Function(String) emit, void Function() exit});
+
+class _ReaderHarness {
+  final readers = <_Reader>[];
+  final commands = <_Wire>[];
+  int starts = 0;
+  int stops = 0;
+  bool failOpen = false;
+  bool hold = false;
+  bool rejectRestore = false;
+  bool exitOnResult = false;
+  Completer<void>? opening;
+
+  Iterable<String> get ops => commands.map((c) => c['op'] as String);
+
+  NativeMatrixClient create() {
+    final client = NativeMatrixClient.forTesting(
+      openReader: (emit, exit) async {
+        starts++;
+        if (failOpen) throw StateError('reader unavailable');
+        readers.add((emit: emit, exit: exit));
+        await opening?.future;
+        return () {
+          stops++;
+          exit();
+        };
+      },
+      send: (text) {
+        final command = jsonDecode(text) as _Wire;
+        if (rejectRestore && command['op'] == 'restore') {
+          throw const MatrixClientException('rejected');
+        }
+        commands.add(command);
+        if (!hold || command['retireClient'] == true) {
+          reply(readers.last, command, 'live');
+          if (exitOnResult) readers.last.exit();
+        }
+      },
+    );
+    addTearDown(client.dispose);
+    return client;
+  }
+
+  void reply(_Reader reader, _Wire command, String value) {
+    reader.emit(
+      jsonEncode({
+        'type': 'result',
+        'ok': true,
+        'clientScope': command['clientScope'],
+        'requestId': command['requestId'],
+        'value': {'source': value},
+      }),
+    );
+  }
+}
+
+Future<void> _turn() => Future<void>.delayed(Duration.zero);
+
 void main() {
+  test(
+    'Matrix reader resumes idle sync only once per confirmed command',
+    () async {
+      final bridge = _ReaderHarness()..exitOnResult = true;
+      final client = bridge.create();
+      final events = <_Wire>[];
+      final listening = client.events.listen(events.add);
+      addTearDown(listening.cancel);
+      await client.request('restore');
+      await _turn();
+      expect(bridge.starts, 2);
+      expect(bridge.ops, ['restore']);
+      final old = bridge.readers.first;
+      final current = bridge.readers.last;
+      final scope = bridge.commands.single['clientScope'];
+      String event(String id) =>
+          jsonEncode({'type': 'timeline', 'clientScope': scope, 'roomId': id});
+      old.emit(event('retired reader'));
+      old.exit();
+      current.emit(event('current reader'));
+      await _turn();
+      expect(events.map((e) => e['roomId']), ['current reader']);
+      current.exit();
+      await _turn();
+      expect(bridge.starts, 2);
+      // An explicit successful request can rearm the next recovery.
+      await client.request('rooms');
+      await _turn();
+      expect(bridge.starts, 4);
+      expect(bridge.ops, ['restore', 'rooms']);
+    },
+  );
+
+  test(
+    'Matrix reader shares recovery and drains pending commands without replay',
+    () async {
+      final bridge = _ReaderHarness();
+      final client = bridge.create();
+      await client.request('login_password');
+      bridge.hold = true;
+      final sent = client.request('send_raw');
+      await _turn();
+      final command = bridge.commands.last;
+      final old = bridge.readers.single;
+      final gate = bridge.opening = Completer<void>();
+      old.exit();
+      final rooms = client.request('rooms');
+      await _turn();
+      expect(bridge.starts, 2);
+      expect(bridge.ops, ['login_password', 'send_raw']);
+      bridge.reply(old, command, 'late');
+      gate.complete();
+      await _turn();
+      expect(bridge.ops, ['login_password', 'send_raw', 'rooms']);
+      final current = bridge.readers.last;
+      bridge.reply(current, bridge.commands.last, 'rooms');
+      bridge.reply(current, command, 'accepted');
+      expect((await sent)['source'], 'accepted');
+      expect((await rooms)['source'], 'rooms');
+      expect(bridge.starts, 2);
+    },
+  );
+
+  for (final startupFailure in [true, false]) {
+    test(
+      'Matrix reader fails pending work when recovery ${startupFailure ? 'cannot open' : 'exits again'}',
+      () async {
+        final bridge = _ReaderHarness();
+        final client = bridge.create();
+        await client.request('oauth_finish');
+        bridge.hold = true;
+        final dropped = expectLater(
+          client.request('messages'),
+          throwsA(isA<MatrixClientException>()),
+        );
+        await _turn();
+        bridge.failOpen = startupFailure;
+        bridge.readers.single.exit();
+        await _turn();
+        expect(bridge.starts, 2);
+        if (!startupFailure) bridge.readers.last.exit();
+        await dropped;
+        await _turn();
+        expect(bridge.starts, 2);
+        expect(bridge.ops, ['oauth_finish', 'messages']);
+        bridge.failOpen = bridge.hold = false;
+        expect((await client.request('rooms'))['source'], 'live');
+        expect(bridge.starts, 3);
+      },
+    );
+  }
+
+  for (final op in ['forget', 'logout', 'stop_sync', 'rooms', 'oauth_start']) {
+    test('Matrix reader stays idle after $op without an active sync', () async {
+      final bridge = _ReaderHarness();
+      final client = bridge.create();
+      if (op != 'rooms' && op != 'oauth_start') await client.request('restore');
+      bridge.exitOnResult = true;
+      await client.request(op);
+      await _turn();
+      expect(bridge.starts, 1);
+    });
+  }
+
+  test('Matrix reader retirement wins over an immediate replacement', () async {
+    final bridge = _ReaderHarness();
+    final first = bridge.create();
+    final next = bridge.create();
+    await first.request('restore');
+    bridge.readers.single.exit();
+    first.dispose();
+    await next.request('restore');
+    expect(bridge.starts, 2);
+    expect(bridge.ops, ['restore', 'stop_sync', 'restore']);
+    expect(
+      bridge.commands.last['clientScope'],
+      isNot(bridge.commands.first['clientScope']),
+    );
+  });
+
+  test(
+    'Matrix reader handoff waits for a recovering isolate to retire',
+    () async {
+      final bridge = _ReaderHarness();
+      final first = bridge.create();
+      final next = bridge.create();
+      await first.request('restore');
+      bridge.rejectRestore = true;
+      await expectLater(
+        first.request('restore'),
+        throwsA(isA<MatrixClientException>()),
+      );
+      bridge.rejectRestore = false;
+      final gate = bridge.opening = Completer<void>();
+      bridge.readers.single.exit();
+      await _turn();
+      expect(bridge.starts, 2);
+      first.dispose();
+      final login = next.request('restore');
+      await _turn();
+      expect(bridge.starts, 2);
+      gate.complete();
+      await login;
+      expect(bridge.starts, 3);
+      expect(bridge.stops, 1);
+      expect(bridge.ops, ['restore', 'stop_sync', 'restore']);
+    },
+  );
+
+  test('Matrix reader waits for demand between native events', () async {
+    final events = ReceivePort();
+    addTearDown(events.close);
+    final incoming = StreamIterator<dynamic>(events);
+    addTearDown(incoming.cancel);
+    var reads = 0;
+    final requests = startMatrixReads(events.sendPort, () => 'row-${++reads}');
+    addTearDown(requests.close);
+    expect(await incoming.moveNext(), isTrue);
+    final demand = incoming.current as SendPort;
+    expect(reads, 0);
+    for (var i = 1; i <= 3; i++) {
+      demand.send(null);
+      expect(await incoming.moveNext(), isTrue);
+      expect(incoming.current, 'row-$i');
+      await Future<void>.delayed(Duration.zero);
+      expect(reads, i);
+    }
+  });
+
+  test('rejected Matrix replacement keeps the active request', () async {
+    late void Function(String) emit;
+    final first = Completer<Map<String, dynamic>>();
+    final client = NativeMatrixClient.forTesting(
+      openReader: (receive, exit) async {
+        emit = receive;
+        return exit;
+      },
+      send: (text) {
+        final cmd = jsonDecode(text) as Map<String, dynamic>;
+        if (cmd['retireClient'] == true) {
+          emit(jsonEncode({...cmd, 'type': 'result', 'ok': true}));
+        } else if (cmd['op'] == 'restore') {
+          throw const MatrixClientException('Matrix command queue is full');
+        } else {
+          first.complete(cmd);
+        }
+      },
+    );
+    addTearDown(client.dispose);
+    final rooms = client.request('rooms');
+    final request = await first.future;
+    await expectLater(
+      client.request('restore'),
+      throwsA(isA<MatrixClientException>()),
+    );
+    emit(
+      jsonEncode({
+        'type': 'result',
+        'ok': true,
+        'requestId': request['requestId'],
+        'clientScope': request['clientScope'],
+        'value': {
+          'rooms': ['active'],
+        },
+      }),
+    );
+    expect((await rooms)['rooms'], ['active']);
+  });
+
+  for (final operation in ['logout', 'forget']) {
+    test('Matrix reader drains a pending $operation once after exit', () async {
+      final bridge = _ReaderHarness();
+      final client = bridge.create();
+      await client.request('restore');
+      bridge.hold = true;
+      final signingOut = client.request(operation);
+      await _turn();
+      final command = bridge.commands.last;
+      bridge.readers.single.exit();
+      await _turn();
+      expect(bridge.starts, 2);
+      final recovered = bridge.readers.last;
+      bridge.reply(recovered, command, 'confirmed');
+      recovered.exit();
+      await signingOut;
+      await _turn();
+      expect(bridge.ops, ['restore', operation]);
+      expect(bridge.starts, 2);
+    });
+
+    test('Matrix $operation rejects late success on the same client', () async {
+      late void Function(String) emit;
+      final commands = StreamController<Map<String, dynamic>>();
+      addTearDown(commands.close);
+      final incoming = StreamIterator<Map<String, dynamic>>(commands.stream);
+      addTearDown(incoming.cancel);
+      void succeed(Map<String, dynamic> command) {
+        emit(
+          jsonEncode({...command, 'type': 'result', 'ok': true, 'value': {}}),
+        );
+      }
+
+      final client = NativeMatrixClient.forTesting(
+        openReader: (receive, exit) async {
+          emit = receive;
+          return exit;
+        },
+        send: (text) {
+          final command = jsonDecode(text) as Map<String, dynamic>;
+          if (command['retireClient'] == true) {
+            succeed(command);
+          } else {
+            commands.add(command);
+          }
+        },
+      );
+      addTearDown(client.dispose);
+      final prior = expectLater(
+        client.request('rooms'),
+        throwsA(isA<MatrixClientException>()),
+      );
+      expect(await incoming.moveNext(), isTrue);
+      final old = incoming.current;
+      final end = client.request(operation);
+      expect(await incoming.moveNext(), isTrue);
+      expect(incoming.current['clientScope'], old['clientScope']);
+      succeed(incoming.current);
+      await end;
+      succeed(old);
+      await prior;
+    });
+  }
+
   final homeserverUrl = Platform.environment['CONEST_MATRIX_HOMESERVER'];
   final native = NativeMatrixClient.tryCreate();
   if (homeserverUrl == null || homeserverUrl.isEmpty || native == null) {

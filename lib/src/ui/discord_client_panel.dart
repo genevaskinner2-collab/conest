@@ -17,7 +17,7 @@ class DiscordClientPanel extends StatefulWidget {
 }
 
 class _DiscordClientPanelState extends State<DiscordClientPanel> {
-  final _token = TextEditingController();
+  String? _selected;
   bool _busy = false;
   String? _error;
 
@@ -33,7 +33,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
     if (!identical(oldWidget.controller, widget.controller)) {
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
-      _token.clear();
+      _selected = null;
       _busy = false;
       _error = null;
     }
@@ -42,7 +42,6 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
   @override
   void dispose() {
     widget.controller.removeListener(_changed);
-    _token.dispose();
     super.dispose();
   }
 
@@ -55,6 +54,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
         context: context,
         builder: (context) => AlertDialog(
           title: Text(l10n.discordWarningTitle),
+          scrollable: true,
           content: Text(l10n.discordWarningBody),
           actions: [
             TextButton(
@@ -71,26 +71,24 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       ) ??
       false;
 
-  Future<void> _enable() async {
-    if (!widget.controller.discord.supported) return;
-    final l10n = l10nOf(context);
-    if (_token.text.trim().isEmpty) {
-      setState(() => _error = l10n.discordTokenHelp);
-      return;
-    }
-    final accepted = await _warn(l10n);
-    if (!accepted || !mounted) return;
+  Future<void> _enable(String id) async {
+    final owner = widget.controller;
+    final service = owner.discord;
+    final current = service.review(id);
+    if (_busy || !current()) return;
+    bool sameOwner() => mounted && identical(owner, widget.controller);
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await widget.controller.discord.enable(_token.text, acceptedRisk: true);
-      _token.clear();
+      final accepted = await _warn(l10nOf(context));
+      if (!accepted || !sameOwner() || !current()) return;
+      await service.enable(id, acceptedRisk: true);
     } catch (error) {
-      if (mounted) setState(() => _error = describeActionError(error));
+      if (sameOwner()) setState(() => _error = describeActionError(error));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (sameOwner()) setState(() => _busy = false);
     }
   }
 
@@ -106,15 +104,16 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('Discord · ${l10n.discordAccountTokenField}',
-              style: theme.textTheme.titleSmall),
+          Text(l10n.discordLocalAccount, style: theme.textTheme.titleSmall),
           Text(l10n.uiDisabledF4F447),
           OutlinedButton(
             key: const ValueKey('discord-remove'),
             onPressed: _busy
                 ? null
                 : () async {
-                    if (!mounted || _busy || !identical(owner, widget.controller)) {
+                    if (!mounted ||
+                        _busy ||
+                        !identical(owner, widget.controller)) {
                       return;
                     }
                     setState(() {
@@ -125,7 +124,9 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
                       await remove();
                     } catch (_) {
                       if (mounted && identical(owner, widget.controller)) {
-                        _error = l10n.uiSaveFailedValue534182(l10n.uiRetry9F5CD8);
+                        _error = l10n.uiSaveFailedValue534182(
+                          l10n.uiRetry9F5CD8,
+                        );
                       }
                     } finally {
                       if (mounted && identical(owner, widget.controller)) {
@@ -141,6 +142,10 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       );
     }
     final client = service.client;
+    final profiles = service.network.offlineProfiles;
+    final id = profiles.containsKey(_selected)
+        ? _selected!
+        : profiles.keys.first;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -165,24 +170,28 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
             child: Text(l10n.telegramLogOut),
           ),
         ] else ...[
-          TextField(
-            key: const ValueKey('discord-token-field'),
-            controller: _token,
-            enabled: !_busy,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: InputDecoration(
-              labelText: l10n.discordAccountTokenField,
-              helperText: l10n.discordTokenHelp,
-              helperMaxLines: 3,
-              isDense: true,
-            ),
+          DropdownButton<String>(
+            key: const ValueKey('discord-preview-profile'),
+            value: id,
+            isExpanded: true,
+            items: [
+              for (final entry in profiles.entries)
+                DropdownMenuItem(
+                  value: entry.key,
+                  child: Text(
+                    entry.value.name,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+            ],
+            onChanged: _busy
+                ? null
+                : (value) => setState(() => _selected = value),
           ),
           const SizedBox(height: 8),
           FilledButton(
             key: const ValueKey('discord-enable'),
-            onPressed: _busy ? null : _enable,
+            onPressed: _busy ? null : () => _enable(id),
             child: Text(l10n.actionContinue),
           ),
         ],

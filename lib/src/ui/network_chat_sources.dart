@@ -1,8 +1,8 @@
-import '../app_locales.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../app_locales.dart';
 import '../bitchat_chats.dart';
 import '../messenger_controller.dart';
 import '../conest_theme.dart';
@@ -15,10 +15,19 @@ import 'delta_chats_screen.dart';
 import 'matrix_room_screen.dart';
 import 'nostr_chats_screen.dart';
 import 'radio_chats_screen.dart';
+import 'route_visibility.dart';
 import 'discord_chats_screen.dart';
 import 'telegram_chats_screen.dart';
 import 'xmpp_chats_screen.dart';
 import '../radio_chats.dart';
+
+bool _canOpen(BuildContext context) {
+  final state = WidgetsBinding.instance.lifecycleState;
+  return context.mounted &&
+      (state == null || state == AppLifecycleState.resumed) &&
+      TickerMode.valuesOf(context).enabled &&
+      allContainingRoutesCurrent(context);
+}
 
 /// A chat on another network, as the chat list shows it.
 class NetworkChat {
@@ -28,14 +37,20 @@ class NetworkChat {
     required this.title,
     required String preview,
     bool Function()? previewVisible,
-    required this.open,
+    required void Function(BuildContext) open,
+    bool Function()? current,
     this.session,
     this.at,
     this.unread = 0,
     this.isGroup = false,
     this.memberCount = 0,
-    this.searchText,
+    String Function()? searchText,
+    Iterable<String> Function()? messages,
   }) : _preview = preview,
+       _open = open,
+       _current = current,
+       _searchText = searchText,
+       _messages = messages,
        _previewVisible = previewVisible;
 
   /// The [NetworkChatSource.id] it comes from.
@@ -49,7 +64,10 @@ class NetworkChat {
   final String title;
   final String _preview;
   final bool Function()? _previewVisible;
-  String get preview => (_previewVisible?.call() ?? true) ? _preview : '';
+  final bool Function()? _current;
+  bool get _available => _current?.call() ?? true;
+  String get preview =>
+      _available && (_previewVisible?.call() ?? true) ? _preview : '';
   final DateTime? at;
   final int unread;
   final bool isGroup;
@@ -57,13 +75,31 @@ class NetworkChat {
 
   /// What a search also looks through (message texts), built only when
   /// searching.
-  final String Function()? searchText;
-  final void Function(BuildContext context) open;
+  final String Function()? _searchText;
+  final Iterable<String> Function()? _messages;
+  String Function()? get searchText =>
+      _searchText == null && _messages == null ? null : _readText;
+  String _readText() => _available
+      ? _messages?.call().join('\n') ?? _searchText?.call() ?? ''
+      : '';
 
-  bool matches(String query) =>
-      query.isEmpty ||
-      title.toLowerCase().contains(query) ||
-      (searchText?.call().toLowerCase().contains(query) ?? false);
+  bool matches(String query) {
+    if (!_available) return false;
+    if (query.isEmpty || title.toLowerCase().contains(query)) return true;
+    // Preserve multiline searches across messages. Ordinary queries can
+    // stop on the first hit without joining an entire room's history.
+    final messages = _messages;
+    if (messages != null && !query.contains('\n')) {
+      return messages().any((text) => text.toLowerCase().contains(query));
+    }
+    return _readText().toLowerCase().contains(query);
+  }
+
+  final void Function(BuildContext) _open;
+  void open(BuildContext context) {
+    if (_current != null && (!_available || !_canOpen(context))) return;
+    _open(context);
+  }
 }
 
 /// One network whose chats the chat list can show beside Conest's.
@@ -90,17 +126,21 @@ List<NetworkChatSource> networkChatSources(
   bool Function()? discordOwnerCurrent,
   ValueNotifier<Object>? discordView,
 }) => [
-  MatrixChatSource(controller, palette),
+  MatrixChatSource(controller, palette, ownerCurrent: discordOwnerCurrent),
   NostrChatSource(controller),
   DeltaChatSource(controller),
   XmppChatSource(controller),
-  TelegramChatSource(controller, canaryFeatures: canaryFeatures),
+  TelegramChatSource(
+    controller,
+    canaryFeatures: canaryFeatures,
+    ownerCurrent: discordOwnerCurrent,
+  ),
   DiscordChatSource(
     controller,
     ownerCurrent: discordOwnerCurrent,
     view: discordView,
   ),
-  TelegramBridgeChatSource(controller),
+  TelegramBridgeChatSource(controller, ownerCurrent: discordOwnerCurrent),
   BitchatChatSource(controller),
   RadioChatSource(
     'meshcore',
@@ -263,9 +303,10 @@ class XmppChatSource extends NetworkChatSource {
 
 /// Telegram chats relayed from another of the account's devices (M30).
 class TelegramBridgeChatSource extends NetworkChatSource {
-  const TelegramBridgeChatSource(this.controller);
+  const TelegramBridgeChatSource(this.controller, {this.ownerCurrent});
 
   final MessengerController controller;
+  final bool Function()? ownerCurrent;
 
   @override
   String get id => 'telegram-bridge';
@@ -274,39 +315,47 @@ class TelegramBridgeChatSource extends NetworkChatSource {
   String get label => 'Telegram';
 
   @override
-  bool get active => controller.telegram.client?.auth != TgAuth.ready &&
+  bool get active =>
+      controller.telegram.client?.auth != TgAuth.ready &&
       controller.telegramBridgeInbox.chats.isNotEmpty;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) => [
     if (active)
-    for (final chat in controller.telegramBridgeInbox.chats.values)
-      NetworkChat(
-        network: id,
-        id: chat.id,
-        title: chat.saved ? l10nOf(context).telegramSaved : chat.title,
-        preview: chat.messages.lastOrNull?.text ?? '',
-        at: chat.messages.lastOrNull?.at.toLocal(),
-        unread: chat.unread,
-        searchText: () => chat.messages.map((m) => m.text).join('\n'),
-        open: (context) {
-          if (!active ||
-              !identical(controller.telegramBridgeInbox.chats[chat.id], chat)) {
-            return;
-          }
-          unawaited(
-            Navigator.of(context).push<void>(
-              MaterialPageRoute(
-                builder: (_) => TelegramBridgedChatScreen(
-                  controller: controller,
-                  chatId: chat.id,
-                  expectedChat: chat,
+      for (final chat in controller.telegramBridgeInbox.chats.values)
+        () {
+          final last = chat.messages.lastOrNull;
+          return NetworkChat(
+            network: id,
+            id: chat.id,
+            session: chat,
+            current: () =>
+                (ownerCurrent?.call() ?? true) &&
+                active &&
+                identical(
+                  controller.telegramBridgeInbox.chats[chat.id],
+                  chat,
+                ) &&
+                controller.showsChatNetwork(id),
+            title: chat.saved ? l10nOf(context).telegramSaved : chat.title,
+            preview: last?.text ?? '',
+            previewVisible: () => identical(chat.messages.lastOrNull, last),
+            at: last?.at.toLocal(),
+            unread: chat.unread,
+            messages: () => chat.messages.map((m) => m.text),
+            open: (context) => unawaited(
+              Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => TelegramBridgedChatScreen(
+                    controller: controller,
+                    chatId: chat.id,
+                    expectedChat: chat,
+                  ),
                 ),
               ),
             ),
           );
-        },
-      ),
+        }(),
   ];
 }
 
@@ -335,36 +384,55 @@ class DiscordChatSource extends NetworkChatSource {
     if (client == null || !active) return const [];
     final actor = client.selfId;
     final lifetime = view?.value;
+    final channels = client.dms;
     return [
-      for (final channel in client.dms)
-        NetworkChat(
-          network: id,
-          id: channel.id,
-          title: discordChannelTitle(channel),
-          preview: client.messagesOf(channel.id).lastOrNull?.text ?? '',
-          isGroup: channel.kind == DcChannelKind.groupDm,
-          open: (context) => openDiscordChannel(
-            context,
-            controller,
-            channel,
-            view: view,
-            ownerCurrent: () =>
-                identical(view?.value, lifetime) &&
-                identical(controller.discord.client, client) &&
-                client.selfId == actor &&
-                (ownerCurrent?.call() ?? true),
-          ),
-        ),
+      for (final (index, channel) in channels.indexed)
+        () {
+          final last = client.messagesOf(channel.id).lastOrNull;
+          bool current() =>
+              identical(view?.value, lifetime) &&
+              (ownerCurrent?.call() ?? true) &&
+              identical(controller.discord.client, client) &&
+              client.signedIn &&
+              client.selfId == actor &&
+              identical(client.dms, channels) &&
+              index < channels.length &&
+              identical(channels[index], channel) &&
+              controller.showsChatNetwork(id);
+          return NetworkChat(
+            network: id,
+            id: channel.id,
+            session: client,
+            current: current,
+            title: discordChannelTitle(channel),
+            preview: last?.text ?? '',
+            previewVisible: () =>
+                identical(client.messagesOf(channel.id).lastOrNull, last),
+            isGroup: channel.kind == DcChannelKind.groupDm,
+            open: (context) => openDiscordChannel(
+              context,
+              controller,
+              channel,
+              view: view,
+              ownerCurrent: current,
+            ),
+          );
+        }(),
     ];
   }
 }
 
 /// The user's Telegram chats (M30), when the client is signed in.
 class TelegramChatSource extends NetworkChatSource {
-  const TelegramChatSource(this.controller, {this.canaryFeatures = false});
+  const TelegramChatSource(
+    this.controller, {
+    this.canaryFeatures = false,
+    this.ownerCurrent,
+  });
 
   final MessengerController controller;
   final bool canaryFeatures;
+  final bool Function()? ownerCurrent;
 
   @override
   String get id => 'telegram';
@@ -375,58 +443,61 @@ class TelegramChatSource extends NetworkChatSource {
   @override
   bool get active => controller.telegram.client?.auth == TgAuth.ready;
 
-  bool Function() _previewCheck(
-    TelegramClient client,
-    TelegramBridgeLogin? login,
-    TgChat chat,
-    TgMessage? last,
-  ) => () =>
-      identical(controller.telegram.client, client) &&
-      client.showsPreview(login, chat, last);
-
   @override
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.telegram.client;
-    if (client == null || !active) return const [];
+    final login = client?.bridgeLogin;
+    if (client == null || login == null) return const [];
     final actor = client.selfUserId;
-    final login = client.bridgeLogin;
     return [
       for (final chat in client.chatList())
-        NetworkChat(
-          network: id,
-          id: '${chat.id}',
-          session: login ?? client,
-          title: telegramChatTitle(context, chat),
-          preview: telegramPreview(context, chat.lastMessage),
-          previewVisible: _previewCheck(client, login, chat, chat.lastMessage),
-          at: chat.lastMessage?.date.toLocal(),
-          unread: chat.unread,
-          isGroup:
-              chat.kind == TgChatKind.group || chat.kind == TgChatKind.channel,
-          searchText: () => client
-              .messagesOf(chat.id)
-              .map((message) => message.content.text)
-              .join('\n'),
-          open: (context) => openTelegramChat(
-            context,
-            controller,
-            chat.id,
-            client: client,
-            actor: actor,
-            expectedLogin: login,
-            canaryFeatures: canaryFeatures,
-          ),
-        ),
+        () {
+          final last = chat.lastMessage;
+          bool current() =>
+              (ownerCurrent?.call() ?? true) &&
+              identical(controller.telegram.client, client) &&
+              identical(login, client.bridgeLogin) &&
+              identical(client.chats[chat.id], chat) &&
+              chat.orders.containsKey('main') &&
+              controller.showsChatNetwork(id);
+          return NetworkChat(
+            network: id,
+            id: '${chat.id}',
+            session: login,
+            current: current,
+            title: telegramChatTitle(context, chat),
+            preview: telegramPreview(context, last),
+            previewVisible: () => client.showsPreview(login, chat, last),
+            at: last?.date.toLocal(),
+            unread: chat.unread,
+            isGroup:
+                chat.kind == TgChatKind.group ||
+                chat.kind == TgChatKind.channel,
+            messages: () => client
+                .messagesOf(chat.id)
+                .map((message) => message.content.text),
+            open: (context) => openTelegramChat(
+              context,
+              controller,
+              chat.id,
+              client: client,
+              actor: actor,
+              expectedLogin: login,
+              canaryFeatures: canaryFeatures,
+            ),
+          );
+        }(),
     ];
   }
 }
 
 /// Matrix rooms and DMs from the full Matrix client.
 class MatrixChatSource extends NetworkChatSource {
-  const MatrixChatSource(this.controller, this.palette);
+  const MatrixChatSource(this.controller, this.palette, {this.ownerCurrent});
 
   final MessengerController controller;
   final ConestPalette palette;
+  final bool Function()? ownerCurrent;
 
   @override
   String get id => 'matrix';
@@ -437,19 +508,34 @@ class MatrixChatSource extends NetworkChatSource {
   @override
   bool get active =>
       controller.appMode != AppMode.conest &&
-      (controller.matrixClient?.signedIn ?? false);
+      controller.matrixClient?.sessionIncarnation != null;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) {
     final matrix = controller.matrixClient;
-    if (matrix == null || !active) return const [];
+    final login = matrix?.sessionIncarnation;
+    if (matrix == null || login == null || !active) return const [];
     return [
-      for (final room in matrix.rooms)
+      for (final room in matrix.orderedRooms)
         () {
-          final last = matrix.lastVisible(room.roomId);
+          final incarnation = matrix.roomIncarnation(room.roomId);
+          final last = room.invited ? null : matrix.lastVisible(room.roomId);
+          final revision = last?.contentRevision;
+          bool current() =>
+              (ownerCurrent?.call() ?? true) &&
+              identical(controller.matrixClient, matrix) &&
+              identical(matrix.sessionIncarnation, login) &&
+              incarnation != null &&
+              identical(matrix.roomIncarnation(room.roomId), incarnation) &&
+              controller.appMode != AppMode.conest &&
+              controller.showsChatNetwork(id);
           return NetworkChat(
             network: id,
             id: room.roomId,
+            // Membership survives summary updates but not leaving and
+            // rejoining a room, even with the same user and room IDs.
+            session: incarnation,
+            current: current,
             title: room.invited
                 ? l10nOf(
                     context,
@@ -462,26 +548,45 @@ class MatrixChatSource extends NetworkChatSource {
                       ? l10nOf(context).networkEncryptedMatrixChat
                       : l10nOf(context).networkMatrixChat)
                 : matrixPreview(last),
+            previewVisible: () =>
+                room.invited ||
+                (revision == last?.contentRevision &&
+                    identical(matrix.lastVisible(room.roomId), last)),
             at: last?.timestamp.toLocal(),
             unread: room.unread,
             isGroup: !room.direct,
             memberCount: room.direct ? 0 : room.members,
-            searchText: () => matrix
-                .timeline(room.roomId)
-                .items
-                .map((item) => item.body)
-                .join('\n'),
-            open: (context) => unawaited(
-              Navigator.of(context).push<void>(
-                MaterialPageRoute(
-                  builder: (_) => MatrixRoomScreen(
-                    client: matrix,
-                    roomId: room.roomId,
-                    palette: palette,
+            messages: room.invited
+                ? null
+                : () =>
+                      matrix
+                          .loadedTimeline(room.roomId)
+                          ?.visibleBodies(
+                            showMembership: matrix.showMembershipEvents,
+                          ) ??
+                      const [],
+            open: (context) {
+              bool? admitted;
+              unawaited(
+                Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (context) =>
+                        (admitted ??= current() && _canOpen(context))
+                        ? MatrixRoomScreen(
+                            client: matrix,
+                            roomId: room.roomId,
+                            palette: palette,
+                          )
+                        : Scaffold(
+                            appBar: AppBar(),
+                            body: Center(
+                              child: Text(l10nOf(context).xmppChatGone),
+                            ),
+                          ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           );
         }(),
     ];

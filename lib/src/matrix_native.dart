@@ -34,6 +34,8 @@ typedef MatrixReaderFactory =
       void Function() onExit,
     );
 
+enum _ReaderRecovery { idle, armed, attempted }
+
 /// The event queue in the library is process-wide. The current profile
 /// owns one reader, even when several commands launch together. Disposing
 /// the profile retires its session without signing out on the server.
@@ -98,7 +100,8 @@ class NativeMatrixClient implements MatrixProfileApi {
   static Future<void>? _closing;
   final void Function(String) _send;
   final MatrixReaderFactory _openReader;
-  final _pending = <String, Completer<Map<String, dynamic>>>{};
+  final _pending =
+      <String, ({String op, Completer<Map<String, dynamic>> reply})>{};
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final _random = Random.secure();
   bool _disposed = false;
@@ -108,6 +111,7 @@ class NativeMatrixClient implements MatrixProfileApi {
   String? _scope;
   bool? _tagged;
   bool _listening = true;
+  _ReaderRecovery _recovery = _ReaderRecovery.idle;
   String? _releaseId;
   Completer<void>? _released;
   static const _closed = MatrixClientException('Matrix client retired.');
@@ -154,17 +158,53 @@ class NativeMatrixClient implements MatrixProfileApi {
       if (!_matches(decoded)) return;
       _tagged ??= true;
       _pending.remove(id);
-      pending.complete(decoded);
+      // Record the result before a possible exit in the same turn. Only
+      // confirmed command traffic can rearm an automatic replacement.
+      if (decoded['ok'] == true) {
+        switch (pending.op) {
+          case 'login_password' || 'restore' || 'oauth_finish' || 'start_sync':
+            _recovery = _ReaderRecovery.armed;
+          case 'logout' || 'forget' || 'stop_sync':
+            _recovery = _ReaderRecovery.idle;
+          default:
+            if (_recovery == _ReaderRecovery.attempted) {
+              _recovery = _ReaderRecovery.armed;
+            }
+        }
+      }
+      pending.reply.complete(decoded);
     } else if (!_disposed && _listening && _matches(decoded)) {
       _events.add(decoded);
     }
   }
 
-  void _rejectPending() {
-    for (final pending in _pending.values) {
-      pending.completeError(_closed);
+  void _rejectPending({String? except}) {
+    _pending.removeWhere((id, pending) {
+      if (id == except) return false;
+      pending.reply.completeError(_closed);
+      return true;
+    });
+  }
+
+  // The native queue survives a reader exit within the same login.
+  // Drain it with one new reader without replaying accepted commands.
+  Future<void> _recoverReader(String scope) async {
+    // Let synchronous disposal win and share any explicit reader startup.
+    await Future<void>.value();
+    if (_disposed ||
+        !identical(_active, this) ||
+        _scope != scope ||
+        !_listening ||
+        _recovery != _ReaderRecovery.attempted) {
+      return;
     }
-    _pending.clear();
+    try {
+      await _ensureReader();
+    } catch (_) {
+      if (_scope == scope && _starting == null && _stop == null) {
+        _rejectPending();
+      }
+    }
   }
 
   Future<void> _start() async {
@@ -173,14 +213,33 @@ class NativeMatrixClient implements MatrixProfileApi {
     if (_disposed) throw _closed;
     final exited = _exited = Completer<void>();
     try {
-      final stop = await _openReader(_receive, () {
-        if (!exited.isCompleted) exited.complete();
-        if (!identical(_exited, exited)) return;
-        _stop = null;
-        _starting = null;
-        if (_released?.isCompleted == false) _released!.complete();
-        _rejectPending();
-      });
+      final stop = await _openReader(
+        (message) {
+          if (!exited.isCompleted && identical(_exited, exited)) {
+            _receive(message);
+          }
+        },
+        () {
+          if (exited.isCompleted) return;
+          exited.complete();
+          if (!identical(_exited, exited)) return;
+          final wasRunning = _stop != null;
+          _stop = null;
+          _starting = null;
+          if (_released?.isCompleted == false) _released!.complete();
+          final scope = _scope;
+          if (wasRunning &&
+              !_disposed &&
+              _listening &&
+              scope != null &&
+              _recovery == _ReaderRecovery.armed) {
+            _recovery = _ReaderRecovery.attempted;
+            unawaited(_recoverReader(scope));
+            return;
+          }
+          _rejectPending();
+        },
+      );
       if (exited.isCompleted) throw _closed;
       _stop = stop;
     } catch (_) {
@@ -235,14 +294,16 @@ class NativeMatrixClient implements MatrixProfileApi {
     });
     final wasListening = _listening;
     final wasTagged = _tagged;
+    final wasRecovery = _recovery;
     if (rotate) {
-      _rejectPending();
       _listening = true;
+      _recovery = _ReaderRecovery.idle;
       // Suppress untagged traffic queued before a legacy login result.
       if (_tagged == false) _tagged = null;
     }
     _scope = epoch;
-    final pending = _pending[id] = Completer<Map<String, dynamic>>();
+    final pending = Completer<Map<String, dynamic>>();
+    _pending[id] = (op: op, reply: pending);
     final Map<String, dynamic> result;
     try {
       try {
@@ -251,21 +312,30 @@ class NativeMatrixClient implements MatrixProfileApi {
         _scope = previous;
         _listening = wasListening;
         _tagged = wasTagged;
+        _recovery = wasRecovery;
         rethrow;
       }
+      // Only a replacement actually accepted by the library can retire
+      // work on the previous login. Admission failures leave it intact.
+      if (rotate) _rejectPending(except: id);
       result = await pending.future.timeout(timeout);
     } on TimeoutException {
       throw MatrixClientException('Matrix $op timed out.');
     } finally {
       _pending.remove(id);
     }
-    if (_disposed || _scope != epoch) throw _closed;
+    if (_disposed || _scope != epoch || (wasListening && !_listening)) {
+      throw _closed;
+    }
     if (result['ok'] != true) {
       throw MatrixClientException(
         result['error'] as String? ?? 'Matrix $op failed.',
       );
     }
-    if (op == 'forget' || op == 'logout') _listening = false;
+    if (op == 'forget' || op == 'logout') {
+      _listening = false;
+      _rejectPending();
+    }
     return (result['value'] as Map<String, dynamic>?) ?? const {};
   }
 
@@ -323,12 +393,20 @@ Future<void Function()> _spawnReader(
   void Function() exited,
 ) async {
   final port = ReceivePort();
+  SendPort? request;
   port.listen((message) {
     if (message == null) {
       port.close();
       exited();
+    } else if (message is SendPort) {
+      request = message;
+      message.send(null);
     } else if (message is String) {
-      receive(message);
+      try {
+        receive(message);
+      } finally {
+        request!.send(null);
+      }
     }
   });
   try {
@@ -345,6 +423,17 @@ Future<void Function()> _spawnReader(
   }
 }
 
+/// A new read starts only after the owner has processed the previous
+/// message. Otherwise a stalled UI moves the backlog into an unbounded
+/// isolate mailbox, defeating backpressure in the native client.
+@visibleForTesting
+ReceivePort startMatrixReads(SendPort destination, String Function() next) {
+  final requests = ReceivePort();
+  requests.listen((_) => destination.send(next()));
+  destination.send(requests.sendPort);
+  return requests;
+}
+
 /// Background isolate: blocks in the native queue and forwards each event.
 void _readEvents((String, SendPort) arguments) {
   final (libraryPath, port) = arguments;
@@ -355,13 +444,15 @@ void _readEvents((String, SendPort) arguments) {
   final free = library.lookupFunction<_FreeNative, _FreeDart>(
     'conest_string_free',
   );
-  while (true) {
-    final pointer = next(1000);
-    if (pointer == nullptr) continue;
-    try {
-      port.send(pointer.toDartString());
-    } finally {
-      free(pointer);
+  startMatrixReads(port, () {
+    while (true) {
+      final pointer = next(1000);
+      if (pointer == nullptr) continue;
+      try {
+        return pointer.toDartString();
+      } finally {
+        free(pointer);
+      }
     }
-  }
+  });
 }

@@ -35,6 +35,7 @@ class _Engine extends FakeTdEngine {
   Completer<void>? releaseClose;
   List<Map<String, dynamic>>? page;
   int closes = 0;
+  int logoutRequests = 0;
   final logout = Completer<void>();
   final historyStarted = Completer<void>();
   final releaseHistory = Completer<void>();
@@ -69,6 +70,7 @@ class _Engine extends FakeTdEngine {
       throw const TdError(503, 'private startup detail');
     }
     if (type == 'logOut') {
+      logoutRequests++;
       await logout.future;
       if (refuseLogout) throw const TdError(503, 'private detail');
     }
@@ -545,6 +547,34 @@ void main() {
     expect(engines[1].closes, 1);
   });
 
+  test('M30 stop cancels a pending open before reconnect', () async {
+    final lookup = Completer<void>();
+    final release = Completer<Directory>();
+    var lookups = 0;
+    make(
+      probe: () => true,
+      directory: () async {
+        if (++lookups != 1) return root;
+        lookup.complete();
+        return release.future;
+      },
+    );
+    addTearDown(service.dispose);
+    final starting = service.start();
+    await lookup.future;
+    final stale = service.start();
+    final stopping = service.stop();
+    final again = service.stop();
+    final reconnect = service.start();
+    release.complete(root);
+    await Future.wait([starting, stale, stopping, again, reconnect]);
+    await _until(service, () => service.client?.bridgeLogin != null);
+    expect(lookups, 2);
+    expect(engines, hasLength(1));
+    expect(engines.single.closes, 0);
+    expect(engines.single.setParameters!['database_encryption_key'], 'fixture');
+  });
+
   test(
     'M30 a failed close blocks deletion and a second database opener',
     () async {
@@ -840,6 +870,44 @@ void main() {
     },
   );
 
+  test('M30 late authorization cannot reopen an explicit logout', () async {
+    make();
+    addTearDown(service.dispose);
+    final client = await ready();
+    final engine = engines.single;
+    await client.openChat(10);
+    final before = engine.requests.length;
+    final logout = client.logOut();
+    final duplicate = client.logOut();
+    for (final state in [
+      'authorizationStateReady',
+      'authorizationStateWaitTdlibParameters',
+      'authorizationStateWaitOtherDeviceConfirmation',
+      'authorizationStateReady',
+    ]) {
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': state, 'link': 'retired'},
+      });
+    }
+    engine.incoming(4);
+    await Future<void>.delayed(Duration.zero);
+    expect(client.bridgeLogin, isNull);
+    expect(client.selfUserId, 0);
+    expect(client.ownNameRevision, isNull);
+    expect(client.chats, isEmpty);
+    expect(client.qrLink, isNull);
+    await expectLater(client.sendText(10, 'retired'), throwsStateError);
+    await expectLater(client.submitPhone('retired'), throwsStateError);
+    await client.closeChat(10);
+    expect(engine.requests, hasLength(before));
+    expect(engine.logoutRequests, 1);
+    engine.logout.complete();
+    await Future.wait([logout, duplicate]);
+    await _until(client, () => client.auth == TgAuth.loggedOut);
+    expect(batches, isEmpty);
+  });
+
   test('M30 only the latest confirmed visible row is read', () async {
     make();
     addTearDown(service.dispose);
@@ -929,6 +997,10 @@ void main() {
       expect(service.client, same(client));
       expect(await file.exists(), isTrue);
       engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'},
+      });
+      engine.emit({
         '@type': 'updateFile',
         'file': {
           'id': 42,
@@ -945,6 +1017,7 @@ void main() {
       );
       engine.refuseLogout = false;
       await service.disable();
+      expect(engine.logoutRequests, 2);
       expect(service.client, isNull);
       expect(account, isNull);
       expect(await file.exists(), isFalse);

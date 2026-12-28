@@ -119,25 +119,53 @@ class TelegramChatList extends StatefulWidget {
   State<TelegramChatList> createState() => _TelegramChatListState();
 }
 
-class _TelegramChatListState extends State<TelegramChatList> {
+class _TelegramChatListState extends State<TelegramChatList>
+    with WidgetsBindingObserver {
   String _list = 'main';
   Object _scope = Object();
-  late int _actor;
+  int _actor = 0;
+  TelegramBridgeLogin? _login;
+  List<TgFolder> _folders = const [];
+  final _positions = <String, PageStorageBucket>{};
+  Widget? _body;
+  bool _ticking = true;
 
-  int get _currentActor =>
-      widget.client.auth == TgAuth.ready ? widget.client.selfUserId : 0;
+  bool get _foreground {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
+  }
 
   void _select(String list) {
     _list = list;
-    _actor = _currentActor;
     _scope = Object();
+    _body = null;
+  }
+
+  void _syncClient({bool replaced = false}) {
+    final client = widget.client;
+    final actor = client.auth == TgAuth.ready ? client.selfUserId : 0;
+    if (replaced || actor != _actor || !identical(_login, client.bridgeLogin)) {
+      _actor = actor;
+      _login = client.bridgeLogin;
+      _positions.clear();
+      _select('main');
+    }
+    if (!identical(_folders, client.folders)) {
+      _folders = client.folders;
+      final keys = {for (final folder in _folders) folder.key};
+      bool removed(String key) =>
+          key.startsWith('folder:') && !keys.contains(key);
+      _positions.removeWhere((key, _) => removed(key));
+      if (removed(_list)) _select('main');
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    _actor = _currentActor;
+    _syncClient();
     widget.client.addListener(_changed);
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
@@ -146,7 +174,7 @@ class _TelegramChatListState extends State<TelegramChatList> {
     if (!identical(widget.client, oldWidget.client)) {
       oldWidget.client.removeListener(_changed);
       widget.client.addListener(_changed);
-      _select('main');
+      _syncClient(replaced: true);
     } else if (widget.canaryFeatures != oldWidget.canaryFeatures) {
       _select(_list);
     }
@@ -154,51 +182,71 @@ class _TelegramChatListState extends State<TelegramChatList> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.client.removeListener(_changed);
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) setState(() {});
+  }
+
   void _changed() {
     if (!mounted) return;
-    if (_currentActor != _actor) _select('main');
-    setState(() {});
+    _syncClient();
+    if (_body == null || (_ticking && _foreground)) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
+    _syncClient();
+    _ticking = TickerMode.valuesOf(context).enabled;
+    // The standalone home also listens to the controller. Reuse the mounted
+    // list under an opaque route, even when that parent rebuilds. The next
+    // visible frame takes a fresh snapshot without losing the search field.
+    if (!_ticking || !_foreground) return _body ?? const SizedBox.shrink();
     final l10n = l10nOf(context);
     final client = widget.client;
+    bool canAct() =>
+        mounted &&
+        identical(client, widget.client) &&
+        _foreground &&
+        TickerMode.valuesOf(context).enabled &&
+        allContainingRoutesCurrent(context);
     final retry = client.retryChats;
     final recovery = retry == null
         ? null
         : TextButton(
             key: const ValueKey('telegram-retry-list'),
             onPressed: () {
-              if (mounted &&
-                  identical(client, widget.client) &&
-                  allContainingRoutesCurrent(context)) {
-                retry();
-              }
+              if (canAct()) retry();
             },
             child: Text(l10n.telegramRetryList),
           );
-    if (_currentActor <= 0) {
+    if (_actor <= 0) {
       return Center(child: recovery ?? Text(l10n.telegramConnecting));
     }
+    final archived = client.chats.values.any(
+      (chat) => chat.orders.containsKey('archive'),
+    );
+    if (!archived) _positions.remove('archive');
     final tabs = <(String, String)>[
       ('main', l10n.telegramAllChats),
       for (final folder in client.folders) (folder.key, folder.title),
-      if (client.chats.values.any((chat) => chat.orders.containsKey('archive')))
-        ('archive', l10n.telegramArchive),
+      if (archived) ('archive', l10n.telegramArchive),
     ];
-    if (_currentActor != _actor || !tabs.any((tab) => tab.$1 == _list)) {
+    if (!tabs.any((tab) => tab.$1 == _list)) {
       _select('main');
     }
     final scope = _scope;
     final list = _list;
-    final chats = client.chatList(list);
-    final page = widget.canaryFeatures ? client.nextChatPage(list) : null;
-    return Column(
+    bool current() =>
+        identical(scope, _scope) &&
+        canAct() &&
+        _actor == client.selfUserId &&
+        identical(_login, client.bridgeLogin);
+    return _body = Column(
       children: [
         ?recovery,
         if (tabs.length > 1)
@@ -213,7 +261,7 @@ class _TelegramChatListState extends State<TelegramChatList> {
                     label: Text(title),
                     selected: key == _list,
                     onSelected: (_) {
-                      if (mounted && identical(scope, _scope) && key != _list) {
+                      if (current() && key != _list) {
                         setState(() => _select(key));
                       }
                     },
@@ -222,41 +270,24 @@ class _TelegramChatListState extends State<TelegramChatList> {
             ],
           ),
         Expanded(
-          child: _TelegramChatRows(
+          child: PageStorage(
             key: ObjectKey(scope),
-            client: client,
-            login: client.bridgeLogin,
-            chats: chats,
-            search: widget.canaryFeatures && _actor > 0,
-            nextPage: page == null
-                ? null
-                : TextButton.icon(
-                    key: ValueKey('telegram-next-chats-$list'),
-                    icon: Icon(page.retry ? Icons.refresh : Icons.expand_more),
-                    label: Text(
-                      page.retry
-                          ? l10n.telegramRetryList
-                          : MaterialLocalizations.of(context).nextPageTooltip,
-                    ),
-                    onPressed: () {
-                      if (mounted &&
-                          identical(scope, _scope) &&
-                          identical(client, widget.client) &&
-                          allContainingRoutesCurrent(context)) {
-                        page.run();
-                      }
-                    },
-                  ),
-            open: (chat) {
-              if (mounted &&
-                  identical(scope, _scope) &&
-                  _actor == _currentActor &&
-                  chat.orders.containsKey(list) &&
-                  identical(client, widget.client) &&
-                  identical(client.chats[chat.id], chat)) {
-                widget.open(chat.id);
-              }
-            },
+            bucket: _positions.putIfAbsent(list, PageStorageBucket.new),
+            child: _TelegramChatRows(
+              client: client,
+              login: client.bridgeLogin,
+              list: list,
+              chats: client.chatList(list),
+              search: widget.canaryFeatures,
+              current: current,
+              open: (chat) {
+                if (current() &&
+                    chat.orders.containsKey(list) &&
+                    identical(client.chats[chat.id], chat)) {
+                  widget.open(chat.id);
+                }
+              },
+            ),
           ),
         ),
       ],
@@ -267,22 +298,34 @@ class _TelegramChatListState extends State<TelegramChatList> {
 /// The parent sorts once per list refresh. Typing filters that snapshot only.
 class _TelegramChatRows extends StatefulWidget {
   const _TelegramChatRows({
-    super.key,
     required this.client,
     required this.login,
+    required this.list,
     required this.chats,
     required this.open,
     required this.search,
-    required this.nextPage,
+    required this.current,
   });
   final TelegramClient client;
   final TelegramBridgeLogin? login;
+  final String list;
   final List<TgChat> chats;
   final bool search;
-  final Widget? nextPage;
+  final bool Function() current;
   final void Function(TgChat chat) open;
   @override
   State<_TelegramChatRows> createState() => _TelegramChatRowsState();
+}
+
+// All chat rows have a single-line title and preview. Measure those lines
+// with the active theme and text scale so a deep restore can skip directly
+// to the viewport without building the preceding rows or their previews.
+class _ChatRowExtent extends ListTile {
+  const _ChatRowExtent()
+    : super(
+        title: const Text('\u00a0', maxLines: 1),
+        subtitle: const Text('\u00a0', maxLines: 1),
+      );
 }
 
 class _TelegramChatRowsState extends State<_TelegramChatRows> {
@@ -316,7 +359,25 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
     final shown = needle.isEmpty
         ? widget.chats
         : widget.chats.where(matches).toList(growable: false);
-    final next = widget.nextPage;
+    final page = widget.search ? widget.client.nextChatPage(widget.list) : null;
+    final next = page == null
+        ? null
+        : TextButton.icon(
+            key: ValueKey('telegram-next-chats-${widget.list}'),
+            icon: Icon(page.retry ? Icons.refresh : Icons.expand_more),
+            label: Text(
+              page.retry
+                  ? l10n.telegramRetryList
+                  : MaterialLocalizations.of(context).nextPageTooltip,
+            ),
+            onPressed: () {
+              if (mounted &&
+                  identical(revision, _revision) &&
+                  widget.current()) {
+                page.run();
+              }
+            },
+          );
     final list = shown.isEmpty
         ? Center(
             child: Text(
@@ -324,7 +385,12 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
             ),
           )
         : ListView.builder(
-            key: ObjectKey(revision),
+            // Save just the unfiltered offset. Queries neither overwrite
+            // that position nor allocate persistent storage for each edit.
+            key: needle.isEmpty
+                ? const PageStorageKey('telegram-chat-offset')
+                : ObjectKey(revision),
+            prototypeItem: const _ChatRowExtent(),
             itemCount: shown.length + (next == null ? 0 : 1),
             itemBuilder: (context, index) {
               if (index == shown.length) return Center(child: next);
@@ -450,6 +516,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
   final _text = TextEditingController();
   TgMessage? _replyTo;
   TgMessage? _editing;
+  TelegramDraft? _draft;
+  StreamSubscription<int>? _draftChanges;
+  bool _syncingDraft = false;
   bool _busy = false;
   final _scroll = ScrollController();
   final _viewportKey = GlobalKey();
@@ -459,6 +528,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
   late final _service = widget.controller.telegram;
   late final TelegramClient? _opened;
   late final int? _actor;
+  late final TelegramBridgeLogin? _login;
+  late final (TgChatKind, int)? _peer;
   bool _retired = false;
   bool _ready = false;
   bool _openedInTd = false;
@@ -488,12 +559,59 @@ class _TelegramChatScreenState extends State<_ChatSession>
             client != null &&
             identical(client, _service.client) &&
             client.auth == TgAuth.ready &&
+            identical(client.bridgeLogin, _login) &&
             client.selfUserId == _actor
         ? client
         : null;
   }
 
   bool _current() => mounted && _client != null;
+
+  void _restoreDraft() {
+    final client = _client;
+    if (client == null) return;
+    _syncingDraft = true;
+    try {
+      _draft = client.draftOf(widget.chatId);
+      _replyTo = client.draftReply(widget.chatId);
+      final text = _draft?.text ?? '';
+      if (_text.text != text) {
+        _text.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      }
+    } finally {
+      _syncingDraft = false;
+    }
+  }
+
+  void _saveDraft({bool targetChanged = false}) {
+    if (_syncingDraft || _editing != null || !_current()) return;
+    final text = _text.text;
+    if (!targetChanged && text == (_draft?.text ?? '')) return;
+    _syncingDraft = true;
+    try {
+      _draft = _client!.saveDraft(
+        _login!,
+        widget.chatId,
+        text,
+        reply: _replyTo,
+      );
+    } finally {
+      _syncingDraft = false;
+    }
+  }
+
+  void _draftChanged(int chatId) {
+    if (!_current() ||
+        chatId != widget.chatId ||
+        _syncingDraft ||
+        _editing != null) {
+      return;
+    }
+    setState(_restoreDraft);
+  }
 
   @override
   void initState() {
@@ -502,11 +620,18 @@ class _TelegramChatScreenState extends State<_ChatSession>
     _opened =
         client != null &&
             client.auth == TgAuth.ready &&
+            client.bridgeLogin != null &&
             client.selfUserId > 0 &&
             client.chats.containsKey(widget.chatId)
         ? client
         : null;
     _actor = _opened?.selfUserId;
+    _login = _opened?.bridgeLogin;
+    final chat = _opened?.chats[widget.chatId];
+    _peer = chat == null ? null : (chat.kind, chat.userId);
+    _restoreDraft();
+    _text.addListener(_saveDraft);
+    _draftChanges = _opened?.draftChanges.listen(_draftChanged);
     _service.addListener(_changed);
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_scheduleVisible);
@@ -575,6 +700,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   @override
   void dispose() {
+    unawaited(_draftChanges?.cancel());
     _earlier?.close();
     WidgetsBinding.instance.removeObserver(this);
     _service.removeListener(_changed);
@@ -590,10 +716,16 @@ class _TelegramChatScreenState extends State<_ChatSession>
   void _changed() {
     if (!mounted || _retired) return;
     final client = _client;
-    if (client == null || !client.chats.containsKey(widget.chatId)) {
+    final chat = client?.chats[widget.chatId];
+    if (chat == null || _peer != (chat.kind, chat.userId)) {
       // A replacement snapshot can update an existing chat. Once absent,
       // however, a later snapshot cannot inherit this route or its draft.
       _retired = true;
+      unawaited(_draftChanges?.cancel());
+      _draft = null;
+      _replyTo = null;
+      _editing = null;
+      _text.clear();
       _earlier?.close();
       if (client != null) unawaited(client.closeChat(widget.chatId));
     }
@@ -647,7 +779,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
 
   void _markVisible() {
     final client = _client;
-    final reached = _userReached != null && identical(_userReached, _renderedNewest);
+    final reached =
+        _userReached != null && identical(_userReached, _renderedNewest);
     _userReached = null;
     if (client == null || !_visible || !_scroll.hasClients) return;
     final visibleAtAnchor =
@@ -732,13 +865,17 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }
 
   Future<void> _send({bool silent = false, DateTime? sendAt}) async {
-    if (!_current() || _busy) return;
+    if (!_current() || _busy || !_visible) return;
     final client = _client!;
     final draft = _text.value;
     final text = draft.text.trim();
     if (text.isEmpty || client.chats[widget.chatId]?.canPost != true) return;
     final editing = _editing;
     final reply = _replyTo;
+    final saved = identical(client.draftOf(widget.chatId), _draft)
+        ? _draft
+        : null;
+    if (editing == null && saved?.submitting == true) return;
     final target = editing ?? reply;
     if (target != null && !client.hasCurrentTarget(target)) {
       _toast(StateError(l10nOf(context).telegramStaleTarget));
@@ -751,6 +888,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         final accepted = await client.sendText(
           widget.chatId,
           text,
+          draft: saved,
           replyTo: reply?.id,
           silent: silent,
           sendAt: sendAt,
@@ -761,6 +899,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
           }
           return;
         }
+        // The client also clears a matching draft if this route closed or
+        // was reopened before the send completed.
+        if (saved != null) return;
       }
       if (!_current() ||
           !identical(_text.value, draft) ||
@@ -768,10 +909,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
           !identical(reply, _replyTo)) {
         return;
       }
-      _text.clear();
       setState(() {
-        _replyTo = null;
         _editing = null;
+        _restoreDraft();
       });
     });
   }
@@ -849,6 +989,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         chat == null ||
         !chat.canPost ||
         _busy ||
+        _draft?.submitting == true ||
         _editing != null ||
         !_visible) {
       return;
@@ -887,15 +1028,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
           _toast(StateError(l10nOf(context).uiNotSentBE2B9D));
           return;
         }
+        final saved = identical(client.draftOf(id), _draft) ? _draft : null;
         await client.sendFile(
           id,
           path,
+          draft: saved,
           caption: caption.trim(),
           replyTo: reply?.id,
         );
-        if (!sameDraft()) return;
-        _text.clear();
-        setState(() => _replyTo = null);
+        if (saved == null && sameDraft()) setState(_restoreDraft);
       });
     } finally {
       _text.removeListener(trackCaption);
@@ -1003,8 +1144,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
     switch (action) {
       case 'reply':
         setState(() {
+          if (_editing != null) {
+            _editing = null;
+            _restoreDraft();
+          }
           _replyTo = message;
-          _editing = null;
+          _saveDraft(targetChanged: true);
         });
       case 'copy':
         await Clipboard.setData(ClipboardData(text: text));
@@ -1064,7 +1209,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
               _EarlierMessages(history: history, stillCurrent: current),
         ),
       );
-      if (latest == true && current() && history.current && _scroll.hasClients) {
+      if (latest == true &&
+          current() &&
+          history.current &&
+          _scroll.hasClients) {
         // Programmatic movement cannot stand in for the user's scroll.
         _userReached = null;
         _scrollingHistory = false;
@@ -1258,14 +1406,14 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (client == null || chat == null) {
       return _chatGone(context);
     }
-    final messages = client.messagesOf(widget.chatId).reversed.toList();
+    final messages = client.messagesOf(widget.chatId);
     if (!_anchorPositioned &&
         _initialUnreadAnchor != null &&
         (!_visible ||
             client.firstUnreadAnchor(widget.chatId) != _initialUnreadAnchor)) {
       _initialUnreadAnchor = null;
     }
-    _renderedNewest = messages.firstOrNull;
+    _renderedNewest = messages.lastOrNull;
     if (allContainingRoutesCurrent(context)) {
       _scheduleVisible();
     } else {
@@ -1273,9 +1421,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
       // Scope focus is a wakeup only, never evidence of visibility.
       FocusScope.of(context);
     }
-    final anchorIndex = _initialUnreadAnchor == null
+    // Keep the client's oldest-first snapshot. Both history layouts use
+    // newest-first indices, so translate only the rows built for the viewport.
+    final unread = _initialUnreadAnchor == null
         ? -1
         : messages.indexWhere((message) => message.id == _initialUnreadAnchor);
+    final anchorIndex = unread < 0 ? -1 : messages.length - 1 - unread;
     if (anchorIndex < 0 && _initialUnreadAnchor != null) {
       _initialUnreadAnchor = null;
       _userReached = null;
@@ -1310,22 +1461,29 @@ class _TelegramChatScreenState extends State<_ChatSession>
         return TextButton(
           key: const ValueKey('telegram-load-older'),
           onPressed: () {
-            if (!mounted) return;
-            if (widget.canaryFeatures &&
-                (!identical(client, _client) ||
-                    !identical(chat, client.chats[id]) ||
-                    _busy ||
-                    !_visible ||
-                    client.historyComplete(id) ||
-                    client.historyWindowFull(id))) {
+            bool current() =>
+                mounted &&
+                identical(client, _client) &&
+                identical(chat, client.chats[id]) &&
+                _visible;
+            if (!current() ||
+                _busy ||
+                client.historyComplete(id) ||
+                (widget.canaryFeatures && client.historyWindowFull(id))) {
               return;
             }
-            unawaited(_run(() => client.loadOlder(id, stillCurrent: _current)));
+            unawaited(
+              _run(
+                () => client.loadOlder(id, stillCurrent: current),
+                stillCurrent: current,
+              ),
+            );
           },
           child: Text(l10n.telegramLoadOlder),
         );
       }
-      final message = messages[index];
+      final at = messages.length - 1 - index;
+      final message = messages[at];
       final mine = message.outgoing;
       final replyId = message.replyToId;
       final quoted = replyId == null
@@ -1374,9 +1532,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ? client.nameOf(message.senderId)
             : null,
         time: message.date,
-        previousTime: index + 1 < messages.length
-            ? messages[index + 1].date
-            : null,
+        previousTime: at > 0 ? messages[at - 1].date : null,
         onMenu: message.content.kind == TgContentKind.deleted
             ? null
             : () => _menu(message),
@@ -1575,9 +1731,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 trailing: IconButton(
                   icon: const Icon(Icons.close),
                   onPressed: () => setState(() {
-                    _replyTo = null;
-                    _editing = null;
-                    _text.clear();
+                    if (_editing != null) {
+                      _editing = null;
+                      _restoreDraft();
+                    } else {
+                      _replyTo = null;
+                      _saveDraft(targetChanged: true);
+                    }
                   }),
                 ),
               ),
