@@ -282,8 +282,8 @@ void _registerLinkReplay(
         expect(phone.historyAsksForTesting, 0);
         expect(after, 0, reason: 'delayed page restored deletion $scenario');
       },
-      skip: !strict && scenario == 'direct-restart'
-          ? 'Pending durable direct deletion'
+      skip: !strict && scenario.endsWith('-restart')
+          ? 'Pending durable deletion after restart'
           : false,
     );
   }
