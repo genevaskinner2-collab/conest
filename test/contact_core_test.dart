@@ -3,6 +3,29 @@ import 'package:conest/src/contact_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only an explicitly approved local inbox binding can replay', () {
+    final expected = Platform.environment['CONEST_CONTACT_HELD_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeHeld, expected == '1');
+    const week = 604800000;
+    const table = [
+      [0, 0, 0, 0],
+      [1, 1, 0, 0],
+      [2, 2, 0, 0],
+      [0, 0, 3, 0],
+    ];
+    for (final review in InboxReview.values) {
+      for (final binding in InboxBinding.values) {
+        final action = HeldAction.values[table[review.index][binding.index]];
+        for (final now in [1, week]) {
+          expect(ContactCore.held(review, binding, 1, now), action);
+        }
+        for (final (at, now) in [(0, week), (100, 99), (-1, 0), (0, -1)]) {
+          expect(ContactCore.held(review, binding, at, now), HeldAction.discard);
+        }
+      }
+    }
+  });
+
   test('a grant cannot replace a removal or an unapproved pair', () {
     final expected = Platform.environment['CONEST_CONTACT_LINK_NATIVE'];
     if (expected != null) expect(ContactCore.nativeLink, expected == '1');

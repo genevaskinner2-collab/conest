@@ -15,6 +15,7 @@ void main() {
   late File mirror;
   late File floor;
   late File receipt;
+  late File retained;
   late FileVaultKeyProvider keys;
   late VaultStore store;
   late VaultSnapshot original;
@@ -26,7 +27,7 @@ void main() {
     vaultFileProvider: () async => vault,
     keyProvider: keys,
     enableSavedDeletionTrial: trial,
-    requiredSavedReceipt: restore ? receipt : null,
+    requiredSavedReceipt: restore ? retained : null,
   );
 
   Future<void> put(File file, List<int> bytes) async {
@@ -133,6 +134,7 @@ void main() {
     mirror = File('${primary.path}.copy');
     floor = File('${vault.path}.saved-bound/$scope');
     receipt = File('${vault.path}.saved-recovery');
+    retained = File('${root.path}/retained');
     oldSet = await primary.readAsBytes();
   });
   tearDown(() async => root.delete(recursive: true));
@@ -411,6 +413,7 @@ void main() {
       final loaded = await store.load();
       expect(loaded.conversations.single.messages.single.id, 'retained');
       expect(await backup.readAsBytes(), previous);
+      await receipt.copy(retained.path);
       final fresh = open(restore: true);
       final latest = await fresh.load();
       expect(latest.conversations.single.messages.single.id, 'retained');
@@ -419,6 +422,43 @@ void main() {
       await checkRecovery();
     });
   }
+
+  for (final review in [false, true]) {
+    test('a save queued behind protected open cannot restore an unfiltered row (review=$review)', () async {
+      await removeRow();
+      final before = await vault.readAsBytes();
+      final backup = File('${vault.path}.bak');
+      final prior = await backup.readAsBytes();
+      final reader = open();
+      final restoring = reader.load();
+      final stale = review
+          ? reader.saveContactDecision(original, () => true)
+          : reader.save(original);
+      final rejected = expectLater(stale, blocked);
+      final opened = await restoring;
+      expect(opened.conversations.single.messages.single.id, 'retained');
+      await rejected;
+      expect(await vault.readAsBytes(), orderedEquals(before));
+      expect(await backup.readAsBytes(), orderedEquals(prior));
+      await reader.save(opened.copyWith(localeCode: 'de'));
+      expect((await open().load()).localeCode, 'de');
+      await checkRecovery();
+    });
+  }
+
+  test('a save queued behind an ordinary open still commits', () async {
+    final path = File('${root.path}/ordinary');
+    final reader = VaultStore(vaultFileProvider: () async => path, keyProvider: keys);
+    await reader.save(original);
+    final opening = reader.load();
+    final pending = reader.save(original.copyWith(localeCode: 'de'));
+    expect((await opening).localeCode, original.localeCode);
+    await pending;
+    final updated = await reader.load();
+    expect(updated.localeCode, 'de');
+    expect(updated.conversations.single.messages.length, 2);
+    expect(updated.savedDeletionMarker, isNull);
+  });
 
   test('live Saved recovery remembers a committed generation after disk rollback', () async {
     final oldFloor = await floor.readAsBytes();
@@ -588,6 +628,7 @@ void main() {
       expect(await receipt.readAsBytes(), isNot(orderedEquals(previous)));
       fresh.stageSavedDeletion(linked, ['forgotten']);
       await fresh.save(reopened);
+      await receipt.copy(retained.path);
       final again = open(restore: true);
       final restored = await again.load();
       expect(restored.conversations.single.messages.single.id, 'retained');
@@ -821,44 +862,96 @@ void main() {
     'floor',
     'other lineage',
   ]) {
-    test('protected restore rejects invalid receipt ($problem)', () async {
-      await removeRow();
-      final current = await receipt.readAsBytes();
-      await legacySave(original);
-      final unchanged = await vault.readAsBytes();
-      switch (problem) {
-        case 'missing':
-          await receipt.delete();
-        case 'damaged':
-          await put(receipt, [...current]..last ^= 1);
-        case 'floor':
-          await put(receipt, await floor.readAsBytes());
-        case 'set':
-          await put(receipt, await primary.readAsBytes());
-        case 'other lineage':
-          final other = VaultStore(
-            vaultFileProvider: () async => File('${root.path}/other'),
-            keyProvider: keys,
-            enableSavedDeletionTrial: true,
-          );
-          await other.load();
-          await other.save(original);
-          await put(
-            receipt,
-            await File('${root.path}/other.saved-recovery').readAsBytes(),
-          );
-      }
-      final locked = open(restore: true);
-      await expectLater(locked.load(), blocked);
-      await expectLater(locked.save(original), blocked);
-      expect(locked.suppressSaved(me, 'anything'), isTrue);
-      expect(await vault.readAsBytes(), orderedEquals(unchanged));
-      await put(receipt, current);
-      final restored = await locked.load();
-      expect(restored.conversations.single.messages.single.id, 'retained');
-      expect(locked.suppressSaved(me, 'forgotten'), isTrue);
-    });
+    for (final external in [false, true]) {
+      test('protected restore verifies both receipts ($problem, external=$external)', () async {
+        await removeRow();
+        await receipt.copy(retained.path);
+        final target = external ? retained : receipt;
+        final current = await receipt.readAsBytes();
+        await legacySave(original);
+        final unchanged = await vault.readAsBytes();
+        switch (problem) {
+          case 'missing':
+            await target.delete();
+          case 'damaged':
+            await put(target, [...current]..last ^= 1);
+          case 'floor':
+            await put(target, await floor.readAsBytes());
+          case 'set':
+            await put(target, await primary.readAsBytes());
+          case 'other lineage':
+            final other = VaultStore(
+              vaultFileProvider: () async => File('${root.path}/other'),
+              keyProvider: keys,
+              enableSavedDeletionTrial: true,
+            );
+            await other.load();
+            await other.save(original);
+            await put(
+              target,
+              await File('${root.path}/other.saved-recovery').readAsBytes(),
+            );
+        }
+        final locked = open(restore: true);
+        if (!external && problem == 'missing') {
+          // A separately verified copy can restore a missing local receipt.
+          final image = await locked.load();
+          expect(image.conversations.single.messages.single.id, 'retained');
+          expect(await receipt.exists(), isTrue);
+          return;
+        }
+        await expectLater(locked.load(), blocked);
+        await expectLater(locked.save(original), blocked);
+        expect(locked.suppressSaved(me, 'anything'), isTrue);
+        expect(await vault.readAsBytes(), orderedEquals(unchanged));
+        await put(target, current);
+        final restored = await locked.load();
+        expect(restored.conversations.single.messages.single.id, 'retained');
+        expect(locked.suppressSaved(me, 'forgotten'), isTrue);
+      });
+    }
   }
+
+  test('protected recovery stays locked with both receipts missing', () async {
+    await removeRow();
+    await legacySave(original);
+    await receipt.delete();
+    final before = await vault.readAsBytes();
+    final locked = open(restore: true);
+    await expectLater(locked.load(), blocked);
+    await expectLater(locked.save(original), blocked);
+    expect(await receipt.exists(), isFalse);
+    expect(await vault.readAsBytes(), orderedEquals(before));
+  });
+
+  test('a protected restore cannot use its own receipt or staging files as independent proof', () async {
+    await removeRow();
+    final confirmed = await receipt.readAsBytes();
+    final before = await vault.readAsBytes();
+    for (final suffix in ['', '.replace-old', '.tmp']) {
+      final local = File('${receipt.path}$suffix');
+      if (suffix.isNotEmpty) await put(local, confirmed);
+      final locked = VaultStore(
+        vaultFileProvider: () async => vault,
+        keyProvider: keys,
+        requiredSavedReceipt: local,
+      );
+      await expectLater(locked.load(), blocked);
+      expect(await local.readAsBytes(), orderedEquals(confirmed));
+      expect(await vault.readAsBytes(), orderedEquals(before));
+    }
+    await receipt.copy(retained.path);
+    expect((await open(restore: true).load()).conversations.single.messages.single.id, 'retained');
+  });
+
+  test('a link to local proof does not provide an independent lower bound', () async {
+    await removeRow();
+    await Link(retained.path).create(receipt.path);
+    await expectLater(open(restore: true).load(), blocked);
+    await Link(retained.path).delete();
+    await receipt.copy(retained.path);
+    await open(restore: true).load();
+  }, skip: Platform.isWindows);
 
   test(
     'a separately retained receipt stops rollback of all vault copies',
@@ -867,7 +960,7 @@ void main() {
       final earlierFloor = await floor.readAsBytes();
       await removeRow();
       final latest = await primary.readAsBytes();
-      final retained = await receipt.copy('${root.path}/retained');
+      await receipt.copy(retained.path);
       final locked = VaultStore(
         vaultFileProvider: () async => vault,
         keyProvider: keys,
@@ -921,6 +1014,7 @@ void main() {
       final oldFloor = await floor.readAsBytes();
       final oldReceipt = await receipt.readAsBytes();
       await removeRow();
+      await receipt.copy(retained.path);
       await put(vault, oldVault);
       await put(primary, oldSet);
       await put(mirror, oldSet);
@@ -928,6 +1022,7 @@ void main() {
       await expectLater(open().load(), blocked);
       await expectLater(open(restore: true).load(), blocked);
       await put(receipt, oldReceipt);
+      await expectLater(open(restore: true).load(), blocked);
       await checkRecovery(deleted: false);
     },
   );

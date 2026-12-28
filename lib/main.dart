@@ -366,8 +366,16 @@ Future<void> _main(List<String> args, CrashCatcher crashes) async {
         await getApplicationSupportDirectory(),
   );
   if (storageResolution.status == AppStorageResolutionStatus.ready) {
-    await _runConestWithProfile(storageResolution.profile!);
-    return;
+    try {
+      await _runConestWithProfile(storageResolution.profile!);
+      return;
+    } on SavedRecoveryRequired {
+      // The lock has been released. Show recovery for this same profile,
+      // never setup or a fresh vault when the evidence cannot be verified.
+      storageResolution = AppStorageResolution.savedRecovery(
+        storageResolution.profile!,
+      );
+    }
   }
 
   final bootstrapThemeController = ConestThemeController.memory();
@@ -392,8 +400,10 @@ bool _mediaKitAvailable = true;
 Future<void> _runConestWithProfile(
   AppStorageProfile profile, {
   String? passphrase,
+  File? requiredSavedReceipt,
 }) async {
   final vaultStore = VaultStore(
+    requiredSavedReceipt: requiredSavedReceipt,
     vaultFileProvider: () async => profile.vaultFile,
     keyProvider: _vaultKeyProviderFor(profile, passphrase: passphrase),
   );
@@ -719,14 +729,28 @@ class BootstrapProfileSelection {
   final String? passphrase;
 }
 
+Future<File?> _chooseSavedReceipt() async {
+  final chosen = await FilePicker.pickFiles(
+    type: FileType.any,
+    allowMultiple: false,
+    withData: false,
+  );
+  if (chosen == null || chosen.files.isEmpty) return null;
+  final path = chosen.files.single.path;
+  if (path == null || path.isEmpty) throw SavedRecoveryRequired();
+  return File(path);
+}
+
 class ConestBootstrapApp extends StatefulWidget {
   const ConestBootstrapApp({
     super.key,
     required this.resolver,
     required this.initialResolution,
     required this.themeController,
+    this.chooseSavedReceipt = _chooseSavedReceipt,
   });
 
+  final Future<File?> Function() chooseSavedReceipt;
   final AppStorageResolver resolver;
   final AppStorageResolution initialResolution;
   final ConestThemeController themeController;
@@ -738,27 +762,50 @@ class ConestBootstrapApp extends StatefulWidget {
 class _ConestBootstrapAppState extends State<ConestBootstrapApp> {
   bool _starting = false;
   String? _error;
+  late AppStorageProfile? _recoveryProfile =
+      widget.initialResolution.status == AppStorageResolutionStatus.needsSavedRecovery
+      ? widget.initialResolution.profile
+      : null;
+  bool _recoveryFailed = false;
 
   Future<void> _start(BootstrapProfileSelection selection) async {
     if (_starting) {
       return;
     }
+    final locked = _recoveryProfile;
+    if (locked != null && !identical(selection.profile, locked)) return;
     setState(() {
       _starting = true;
+      _recoveryFailed = false;
       _error = null;
     });
     try {
+      File? receipt;
+      if (locked != null) {
+        receipt = await widget.chooseSavedReceipt();
+        if (!mounted) return;
+        if (receipt == null) {
+          setState(() => _starting = false);
+          return;
+        }
+      }
       await _runConestWithProfile(
         selection.profile,
         passphrase: selection.passphrase,
+        requiredSavedReceipt: receipt,
       );
     } catch (error) {
-      if (!mounted) {
-        return;
-      }
+      if (!mounted) return;
       setState(() {
         _starting = false;
-        _error = error.toString();
+        if (locked != null || error is SavedRecoveryRequired) {
+          // A cancelled or failed retry must not downgrade the next open.
+          // Keep the receipt path and platform error out of the notice.
+          _recoveryProfile = selection.profile;
+          _recoveryFailed = locked != null;
+        } else {
+          _error = error.toString();
+        }
       });
     }
   }
@@ -775,16 +822,17 @@ class _ConestBootstrapAppState extends State<ConestBootstrapApp> {
               lightDynamic: lightDynamic,
               darkDynamic: darkDynamic,
             );
-            final body =
-                widget.initialResolution.status ==
-                    AppStorageResolutionStatus.needsPassphrase
+            final profile = _recoveryProfile ?? widget.initialResolution.profile;
+            final body = profile != null
                 ? PassphraseUnlockScreen(
                     palette: palette,
-                    profile: widget.initialResolution.profile!,
+                    profile: profile,
+                    requiresReceipt: _recoveryProfile != null,
+                    recoveryFailed: _recoveryFailed,
                     onUnlock: (passphrase) => _start(
                       BootstrapProfileSelection(
-                        profile: widget.initialResolution.profile!,
-                        passphrase: passphrase,
+                        profile: profile,
+                        passphrase: profile.requiresPassphrase ? passphrase : null,
                       ),
                     ),
                     busy: _starting,
@@ -1092,8 +1140,12 @@ class PassphraseUnlockScreen extends StatefulWidget {
     required this.onUnlock,
     this.busy = false,
     this.error,
+    this.requiresReceipt = false,
+    this.recoveryFailed = false,
   });
 
+  final bool requiresReceipt;
+  final bool recoveryFailed;
   final ConestPalette palette;
   final AppStorageProfile profile;
   final ValueChanged<String> onUnlock;
@@ -1119,7 +1171,7 @@ class _PassphraseUnlockScreenState extends State<PassphraseUnlockScreen> {
       return;
     }
     final passphrase = _passphraseController.text;
-    if (passphrase.isEmpty) {
+    if (widget.profile.requiresPassphrase && passphrase.isEmpty) {
       setState(() => _error = 'Enter your passphrase.');
       return;
     }
@@ -1130,7 +1182,9 @@ class _PassphraseUnlockScreenState extends State<PassphraseUnlockScreen> {
   @override
   Widget build(BuildContext context) {
     final palette = widget.palette;
-    final error = _error ?? widget.error;
+    final strings = l10nOf(context);
+    final error = _error ??
+        (widget.recoveryFailed ? strings.savedRecoveryFailed : widget.error);
     return Scaffold(
       body: DecoratedBox(
         decoration: BoxDecoration(gradient: palette.appGradient),
@@ -1154,25 +1208,35 @@ class _PassphraseUnlockScreenState extends State<PassphraseUnlockScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          l10nOf(context).uiUnlockConest033EB6,
+                          widget.requiresReceipt
+                              ? strings.savedRecoveryLocked
+                              : strings.uiUnlockConest033EB6,
                           style: Theme.of(context).textTheme.headlineSmall
                               ?.copyWith(fontWeight: FontWeight.w800),
                         ),
                         const SizedBox(height: 10),
-                        Text(
-                          l10nOf(context).uiEnterThePassphraseForThis891200,
-                          style: TextStyle(color: palette.inkSoft),
-                        ),
-                        const SizedBox(height: 18),
-                        TextField(
-                          key: unlockPassphraseFieldKey,
-                          controller: _passphraseController,
-                          obscureText: true,
-                          onSubmitted: (_) => _unlock(),
-                          decoration: InputDecoration(
-                            labelText: l10nOf(context).uiPassphrase89950C,
+                        if (widget.requiresReceipt)
+                          Text(
+                            strings.savedRecoveryInstructions,
+                            style: TextStyle(color: palette.inkSoft),
                           ),
-                        ),
+                        if (widget.profile.requiresPassphrase) ...[
+                          if (widget.requiresReceipt) const SizedBox(height: 12),
+                          Text(
+                            strings.uiEnterThePassphraseForThis891200,
+                            style: TextStyle(color: palette.inkSoft),
+                          ),
+                          const SizedBox(height: 18),
+                          TextField(
+                            key: unlockPassphraseFieldKey,
+                            controller: _passphraseController,
+                            obscureText: true,
+                            onSubmitted: (_) => _unlock(),
+                            decoration: InputDecoration(
+                              labelText: strings.uiPassphrase89950C,
+                            ),
+                          ),
+                        ],
                         if (error != null) ...[
                           const SizedBox(height: 14),
                           Text(
@@ -1190,7 +1254,9 @@ class _PassphraseUnlockScreenState extends State<PassphraseUnlockScreen> {
                                     strokeWidth: 2,
                                   ),
                                 )
-                              : Text(l10nOf(context).uiUnlock1526A1),
+                              : Text(widget.requiresReceipt
+                                  ? strings.savedRecoveryChoose
+                                  : strings.uiUnlock1526A1),
                         ),
                       ],
                     ),

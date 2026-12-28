@@ -471,6 +471,12 @@ extension _HistoryContinuation on MessengerController {
       if (deferred == null || !deferred.accepted || deferred.chat != chat) {
         return false;
       }
+      // A dispatch already in progress before handoff cannot be a reply.
+      // Leave the single permission for a page sent after this retry.
+      if (atDispatch == null ||
+          !_historyCore.canReply(deferred.issued ?? 0, atDispatch)) {
+        return false;
+      }
       // The first matching page uses this permission even if empty or invalid.
       // No later page can reuse it while the initial one is being parsed.
       deferred.accepted = false;

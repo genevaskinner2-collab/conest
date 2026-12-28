@@ -664,7 +664,20 @@ class VaultStore {
     return VaultSnapshot.fromJson(snapshotJson);
   }
 
-  Future<void> save(VaultSnapshot snapshot) {
+  Future<void> save(VaultSnapshot snapshot) => _save(snapshot);
+
+  /// Keep an identity under review until the last publication boundary.
+  /// Only the prepared bytes go through the worker. The current roster and
+  /// displayed rows must be checked on the controller's isolate.
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) => _save(snapshot, current: current);
+
+  Future<void> _save(
+    VaultSnapshot snapshot, {
+    bool Function()? current,
+  }) {
     if (_snapshotsClosed || _clearing != null) {
       return Future.error(StateError('Vault is closed or resetting.'));
     }
@@ -682,9 +695,16 @@ class VaultStore {
     final provider = _providerProfile?.capture(snapshot, snapshotJson);
     if (index != null) snapshotJson['savedDeletionV2'] = index.marker;
     return _ordered(() async {
+      _requireCurrent(current);
+      // Serialization precedes the queue. An earlier open may have found
+      // protected rows after this writer captured an unfiltered snapshot.
+      // Let the caller retry from the verified image, including on review.
+      if (index == null && _savedIndex != null) {
+        throw SavedRecoveryRequired();
+      }
       // Never publish the omission of a Saved row before its local marker.
       if (index != null) await _commitSavedIndex(index, snapshot.identity!);
-      await _saveSnapshotJson(snapshotJson);
+      await _saveSnapshotJson(snapshotJson, current: current);
       // A prepared set alone cannot authorize a retry if the previous
       // account advanced while replacing the primary failed.
       final source = _joiningSavedFrom;
@@ -696,7 +716,16 @@ class VaultStore {
     });
   }
 
-  Future<void> _saveSnapshotJson(Map<String, dynamic> snapshotJson) async {
+  static void _requireCurrent(bool Function()? current) {
+    if (current != null && !current()) {
+      throw StateError('The contact changed. Review it again.');
+    }
+  }
+
+  Future<void> _saveSnapshotJson(
+    Map<String, dynamic> snapshotJson, {
+    bool Function()? current,
+  }) async {
     final file = await _vaultFile();
     if (_savedLocked) throw SavedRecoveryRequired();
     if (_checkedVaultPath != file.absolute.path) {
@@ -714,22 +743,41 @@ class VaultStore {
     }
     await file.parent.create(recursive: true);
     final key = await _readOrCreateVaultKey();
-    // Keep the entire commit on the same worker. Verifying the prior
-    // primary also decrypts and reconstructs the full message history.
-    // The save tail still waits through both flushes and replacements.
-    final prior = _lastValidated?.proofs;
-    _lastValidated = null;
-    _lastValidated = await compute(
-      _commitVault,
-      _VaultEncryptRequest(
-        path: file.absolute.path,
-        snapshotJson: snapshotJson,
-        previousRows: prior,
-        key: key,
-        nonce: _secureRandomBytes(Chacha20.poly1305Aead().nonceLength),
-      ),
-      debugLabel: 'conest-vault-save',
+    final request = _VaultEncryptRequest(
+      path: file.absolute.path,
+      snapshotJson: snapshotJson,
+      previousRows: _lastValidated?.proofs,
+      key: key,
+      nonce: _secureRandomBytes(Chacha20.poly1305Aead().nonceLength),
     );
+    _lastValidated = null;
+    if (current == null) {
+      // Ordinary saves keep both preparation and publication on one worker.
+      _lastValidated = await compute(
+        _commitVault, request, debugLabel: 'conest-vault-save',
+      );
+      return;
+    }
+    _requireCurrent(current);
+    try {
+      final ready = await compute(
+        _prepareVault, request, debugLabel: 'conest-vault-review',
+      );
+      await _publishVault(request.path, ready, current: current);
+      _lastValidated = ready;
+    } catch (_) {
+      // The writer is still serialized. Never leave a retired decision
+      // staged, even if the primary or backup replacement was interrupted.
+      for (final suffix in ['.tmp', '.bak.tmp']) {
+        final staged = File('${request.path}$suffix');
+        try {
+          if (await staged.exists()) await staged.delete();
+        } on FileSystemException {
+          // Unpublished files are ignored on open and overwritten on retry.
+        }
+      }
+      rethrow;
+    }
   }
 
   static Future<void> _stageVault(_VaultEncryptRequest request) async {
@@ -755,6 +803,12 @@ class VaultStore {
   static const _parallelBackup = bool.fromEnvironment('CONEST_VAULT_PARALLEL');
 
   static Future<_CheckedRows?> _commitVault(_VaultEncryptRequest request) async {
+    final ready = await _prepareVault(request);
+    await _publishVault(request.path, ready);
+    return ready;
+  }
+
+  static Future<_CheckedRows?> _prepareVault(_VaultEncryptRequest request) async {
     final path = request.path;
     final file = File(path);
     final previous = await file.stat();
@@ -781,11 +835,19 @@ class VaultStore {
       await _stageVault(request);
       if (rotate) ready = await _stageBackup(input);
     }
+    return ready;
+  }
+
+  static Future<void> _publishVault(
+    String path,
+    _CheckedRows? ready, {
+    bool Function()? current,
+  }) async {
+    _requireCurrent(current);
     if (ready != null) {
       await _atomicReplace(File('$path.bak.tmp'), File('$path.bak'));
     }
-    await _atomicReplace(File('$path.tmp'), file);
-    return ready;
+    await _atomicReplace(File('$path.tmp'), File(path), current: current);
   }
 
   // Only bad content can skip rotation. Propagate I/O and worker failures
@@ -948,7 +1010,12 @@ class VaultStore {
     await _restrictOwnerOnly(target);
   }
 
-  static Future<void> _atomicReplace(File source, File target) async {
+  static Future<void> _atomicReplace(
+    File source,
+    File target, {
+    bool Function()? current,
+  }) async {
+    _requireCurrent(current);
     try {
       await source.rename(target.path);
       return;
@@ -957,9 +1024,17 @@ class VaultStore {
       // the new same-directory file has taken the canonical path.
     }
     final rollback = File('${target.path}.replace-old');
-    if (await rollback.exists()) await rollback.delete();
-    if (await target.exists()) await target.rename(rollback.path);
+    _requireCurrent(current);
+    if (await rollback.exists()) {
+      _requireCurrent(current);
+      await rollback.delete();
+    }
+    if (await target.exists()) {
+      _requireCurrent(current);
+      await target.rename(rollback.path);
+    }
     try {
+      _requireCurrent(current);
       await source.rename(target.path);
       if (await rollback.exists()) await rollback.delete();
     } catch (_) {

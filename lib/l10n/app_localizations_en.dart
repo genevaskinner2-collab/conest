@@ -9,6 +9,20 @@ class AppLocalizationsEn extends AppLocalizations {
   AppLocalizationsEn([String locale = 'en']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => 'Vault locked';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'Conest couldn’t verify which Saved Messages you deleted. Restore the matching vault and recovery files, then select the latest recovery receipt you kept separately.';
+
+  @override
+  String get savedRecoveryChoose => 'Select recovery receipt';
+
+  @override
+  String get savedRecoveryFailed =>
+      'Conest couldn’t verify this recovery set. Check the files and try again.';
+
+  @override
   String get autoMediaLimitHelp => 'Maximum size per file';
 
   @override

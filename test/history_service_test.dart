@@ -12,6 +12,33 @@ void main() {
     final mode = Platform.environment['CONEST_SERVICE_NATIVE'];
     if (mode != null) expect(HistoryService.isNative, mode == '1');
   });
+  test('a page offered inside a write waits for its own revision', () async {
+    final meter = HistoryService('owner', null);
+    final offer = meter.offer('a', start, 300, 3)!;
+    expect(offer.take(), isTrue);
+    var overlapped = false;
+    var writes = 0;
+    late Future<bool> queued;
+    final first = meter.ensure(() async {
+      final revision = meter.version;
+      var inCallback = true;
+      expect(offer.take(), isTrue);
+      queued = meter.ensure(() async {
+        writes++;
+        overlapped = inCallback;
+        meter.saved(meter.version);
+      });
+      inCallback = false;
+      meter.saved(revision);
+    });
+    expect(await first, isTrue);
+    expect(await queued, isTrue);
+    expect(overlapped, isFalse);
+    expect(writes, 1);
+    expect(meter.dirty, isFalse);
+    expect(meter.count('a'), 2);
+  });
+
   test('partial bursts, independent siblings and exact sliding expiry', () {
     final meter = HistoryService('owner', null);
     final first = meter.offer('a', start, 3, 32)!;
@@ -52,6 +79,50 @@ void main() {
     expect(replay.count('b'), 1);
     expect(reopened.copyWith(clearIdentity: true).historyService, isNull);
   });
+  for (final peers in [1, 32]) {
+    for (final limit in [0, 1]) {
+      test('unspent future offer preserves $peers journal rows at limit $limit', () {
+        final meter = HistoryService('owner', null);
+        for (var i = 0; i < peers; i++) {
+          expect(meter.offer('p$i', start, 1, 1)!.take(), isTrue);
+        }
+        final saved = meter.snapshot;
+        meter.saved(meter.version);
+        final forward = start.add(const Duration(hours: 2));
+        final later = meter.offer(peers == 1 ? 'p0' : 'other', forward, limit, 1)!;
+        expect(later.available, limit == 1);
+        expect(meter.snapshot, same(saved));
+        expect(meter.dirty, isFalse);
+        final reopened = HistoryService('owner', meter.snapshot);
+        for (final store in [meter, reopened]) {
+          for (var i = 0; i < peers; i++) {
+            expect(store.count('p$i'), 1);
+            expect(store.offer('p$i', start, 1, 1)!.take(), isFalse);
+          }
+        }
+      });
+    }
+  }
+
+  test('a new history peer retires just one expired row on first use', () {
+    final meter = HistoryService('owner', null);
+    for (var i = 0; i < 32; i++) {
+      expect(meter.offer('p$i', start, 1, 1)!.take(), isTrue);
+    }
+    final later = start.add(const Duration(hours: 1));
+    final waiting = meter.offer('other', later, 2, 2)!;
+    final renewed = meter.offer('p0', later, 1, 1)!;
+    expect(renewed.take(), isTrue);
+    expect(waiting.take(), isTrue);
+    expect(waiting.take(), isTrue);
+    expect(meter.count('other'), 2);
+    expect(meter.count('p0'), 1);
+    expect(meter.count('p1'), 0);
+    expect(meter.count('p2'), 1);
+    expect((meter.snapshot![2] as Map), hasLength(32));
+    expect(meter.offer('p2', start, 1, 1)!.take(), isFalse);
+  });
+
   test('rollback never shortens a debit and snapshots own their lists', () {
     final meter = HistoryService('owner', null);
     expect(meter.offer('a', start, 2, 1)!.take(), isTrue);

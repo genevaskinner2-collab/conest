@@ -403,6 +403,56 @@ void main() {
     },
   );
 
+  for (final when in ['queued', 'prepared', 'rotated', 'current']) {
+    test('contact decision rechecks live authority when $when', () async {
+      final root = await createTempRoot('conest_review_');
+      final file = File(p.join(root.path, 'vault'));
+      final backup = File('${file.path}.bak');
+      final next = File('${file.path}.tmp');
+      final previous = File('${file.path}.bak.tmp');
+      VaultStore open() => VaultStore(
+        vaultFileProvider: () async => file,
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File(p.join(root.path, 'key')),
+        ),
+      );
+      final store = open();
+      final first = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['first']);
+      final pending = first.copyWith(seenEnvelopeIds: ['pending']);
+      final decision = first.copyWith(seenEnvelopeIds: ['decided']);
+      await store.save(first);
+      final original = await file.readAsBytes();
+      await store.save(pending);
+      final held = await file.readAsBytes();
+      var prepared = false;
+      var rotated = false;
+      final write = store.saveContactDecision(decision, () {
+        if (when == 'queued') return false;
+        if (!next.existsSync()) return true;
+        prepared = true;
+        if (when == 'prepared') return false;
+        if (previous.existsSync()) return true;
+        rotated = true;
+        return when != 'rotated';
+      });
+      if (when == 'current') {
+        await write;
+        expect((await open().load()).seenEnvelopeIds, ['decided']);
+      } else {
+        await expectLater(write, throwsStateError);
+        expect(await file.readAsBytes(), orderedEquals(held));
+        expect((await open().load()).seenEnvelopeIds, ['pending']);
+      }
+      expect(prepared, when != 'queued');
+      expect(rotated, when == 'rotated' || when == 'current');
+      expect(await backup.readAsBytes(), orderedEquals(rotated ? held : original));
+      expect(await next.exists(), isFalse);
+      expect(await previous.exists(), isFalse);
+      await store.save(first);
+      expect((await open().load()).seenEnvelopeIds, ['first']);
+    });
+  }
+
   test('only two finished preparations can replace either vault copy', () async {
     final root = await createTempRoot('conest_prepare_');
     final file = File(p.join(root.path, 'vault'));

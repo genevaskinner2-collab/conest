@@ -1,4 +1,12 @@
 {
+  "savedRecoveryLocked": "Vault locked",
+  "@savedRecoveryLocked": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
+  "savedRecoveryInstructions": "Conest couldn’t verify which Saved Messages you deleted. Restore the matching vault and recovery files, then select the latest recovery receipt you kept separately.",
+  "@savedRecoveryInstructions": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
+  "savedRecoveryChoose": "Select recovery receipt",
+  "@savedRecoveryChoose": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
+  "savedRecoveryFailed": "Conest couldn’t verify this recovery set. Check the files and try again.",
+  "@savedRecoveryFailed": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
   "autoMediaLimitHelp": "Maximum size per file",
   "@autoMediaLimitHelp": {"description": "Automatic download settings: Maximum size per file"},
   "autoMediaTitle": "Automatic downloads",

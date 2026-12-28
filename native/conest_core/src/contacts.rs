@@ -361,3 +361,79 @@ mod link_tests {
         }
     }
 }
+
+/// Disposition of one encrypted inbox entry. Only the local decision that
+/// promotes the exact draft can seal a replay. A contact already present
+/// in a restored or synchronized address book conveys no such decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Review {
+    Unavailable,
+    Pending,
+    Approving,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Binding {
+    Legacy,
+    Draft,
+    Approved,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldAction {
+    Discard,
+    Hold,
+    Seal,
+    Replay,
+}
+
+pub fn held_action(review: Review, binding: Binding, received_ms: i64, now_ms: i64) -> HeldAction {
+    use Binding::{Approved, Draft, Legacy};
+    use HeldAction::{Discard, Hold, Replay, Seal};
+    use Review::{Active, Approving, Pending};
+
+    const LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    if received_ms < 0 || received_ms > now_ms || now_ms - received_ms >= LIFETIME_MS {
+        return Discard;
+    }
+    match (review, binding) {
+        (Pending, Legacy | Draft) => Hold,
+        (Approving, Legacy | Draft) => Seal,
+        (Active, Approved) => Replay,
+        _ => Discard,
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::{Binding::*, HeldAction::*, Review::*, held_action};
+
+    #[test]
+    fn only_a_local_promotion_can_release_a_held_copy() {
+        for binding in [Legacy, Draft] {
+            assert_eq!(held_action(Pending, binding, 100, 100), Hold);
+            assert_eq!(held_action(Approving, binding, 100, 100), Seal);
+            assert_eq!(held_action(Active, binding, 100, 100), Discard);
+        }
+        for state in [Unavailable, Pending, Approving, Active] {
+            assert_eq!(held_action(state, Mismatch, 100, 100), Discard);
+            assert_eq!(
+                held_action(state, Approved, 100, 100),
+                if state == Active { Replay } else { Discard }
+            );
+        }
+    }
+
+    #[test]
+    fn lifetime_cannot_be_extended_by_restart_or_a_clock_rollback() {
+        let week = 604_800_000;
+        for (state, binding) in [(Pending, Draft), (Approving, Legacy), (Active, Approved)] {
+            for (at, now) in [(0, week), (100, 99), (-1, 0), (i64::MIN, i64::MAX)] {
+                assert_eq!(held_action(state, binding, at, now), Discard);
+            }
+            assert_ne!(held_action(state, binding, 1, week), Discard);
+        }
+    }
+}

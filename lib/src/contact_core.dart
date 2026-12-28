@@ -16,6 +16,28 @@ enum ContactTurn { pull, serve, accept, retry }
 
 enum LinkContactAction { keepLocal, importNew, conflict, merge, replace }
 
+enum InboxReview { unavailable, pending, approving, active }
+
+enum InboxBinding { legacy, draft, approved, mismatch }
+
+enum HeldAction { discard, hold, seal, replay }
+
+_Page? _loadHeld() {
+  const name = 'conest_contact_held_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_Native, _Page>(name, isLeaf: true);
+  if (select(1, 0, 0, 1) != 1 ||
+      select(2, 1, 0, 1) != 2 ||
+      select(3, 0, 0, 1) != 0 ||
+      select(3, 2, 0, 1) != 3 ||
+      select(3, 2, 0, 604800000) != 0 ||
+      select(4, 2, 0, 1) != -1) {
+    throw StateError('Contact inbox ABI mismatch');
+  }
+  return select;
+}
+
 typedef _Link = int Function(int);
 
 _Link? _loadLink() {
@@ -112,6 +134,39 @@ _Page? _load() {
 
 /// No strings, handles or secret material cross the boundary.
 class ContactCore {
+  static final _Page? _held = _loadHeld();
+  static bool get nativeHeld => _held != null;
+
+  static HeldAction held(
+    InboxReview review,
+    InboxBinding binding,
+    int receivedMs,
+    int nowMs,
+  ) {
+    final select = _held;
+    if (select != null) {
+      final result = select(review.index, binding.index, receivedMs, nowMs);
+      if (result < 0 || result >= HeldAction.values.length) {
+        throw StateError('Invalid contact inbox decision');
+      }
+      return HeldAction.values[result];
+    }
+    // Older libraries have no contact inbox command.
+    if (receivedMs < 0 ||
+        receivedMs > nowMs ||
+        nowMs - receivedMs >= const Duration(days: 7).inMilliseconds) {
+      return HeldAction.discard;
+    }
+    return switch ((review, binding)) {
+      (InboxReview.pending, InboxBinding.legacy || InboxBinding.draft) =>
+        HeldAction.hold,
+      (InboxReview.approving, InboxBinding.legacy || InboxBinding.draft) =>
+        HeldAction.seal,
+      (InboxReview.active, InboxBinding.approved) => HeldAction.replay,
+      _ => HeldAction.discard,
+    };
+  }
+
   static final _Link? _link = _loadLink();
   static bool get nativeLink => _link != null;
 

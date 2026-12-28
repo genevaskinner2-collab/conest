@@ -6,6 +6,11 @@ const _contactTrial = bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL');
 const _contactPull = 'contact_pull_v1';
 const _contactPage = 'contact_page_v1';
 
+typedef _ContactChange = ({
+  bool Function() current,
+  VaultSnapshot Function(VaultSnapshot source) apply,
+});
+
 /// The displayed identity and its authority are one decision. A dialog that
 /// outlives a reload, a roster change or a revised draft cannot authorize it.
 final class ContactIdentityReview {
@@ -29,6 +34,7 @@ extension OwnContactRepair on MessengerController {
     final owner = _contactApprovalOwner;
     if (_disposed ||
         owner == null ||
+        _reviewingContact != null ||
         !displayed.pendingVerification ||
         !identical(displayed, _contactByDeviceId(displayed.deviceId))) {
       return null;
@@ -43,24 +49,25 @@ extension OwnContactRepair on MessengerController {
     );
   }
 
+  bool _currentContactReview(ContactIdentityReview review) {
+    final displayed = review.contact;
+    final prior = displayed.replacesDeviceId;
+    return !_disposed &&
+        identical(review._owner, _contactApprovalOwner) &&
+        identical(displayed, _contactByDeviceId(displayed.deviceId)) &&
+        identical(review._roster, identity?.accountDeviceList) &&
+        identical(review.predecessor, prior == null ? null : _contactByDeviceId(prior)) &&
+        review._evidence == _snapshot.contactProposals[displayed.deviceId];
+  }
+
   Future<void> decideContactIdentity(
     ContactIdentityReview review, {
     required bool accept,
   }) async {
-    final live = reviewContactIdentity(review.contact);
-    if (live == null ||
-        !identical(live._owner, review._owner) ||
-        !identical(live._roster, review._roster) ||
-        !identical(live.predecessor, review.predecessor) ||
-        live._evidence != review._evidence) {
+    if (_reviewingContact != null || !_currentContactReview(review)) {
       throw StateError('The contact changed. Review it again.');
     }
-    final id = live.contact.deviceId;
-    if (accept) {
-      await confirmContactReplacement(id);
-    } else {
-      await rejectContactReplacement(id);
-    }
+    await _commitContactDecision(review.contact, accept: accept);
   }
 
   static const _count = 20;
@@ -104,6 +111,183 @@ extension OwnContactRepair on MessengerController {
     c.pendingVerification ? c.unverifiedPublicKeyBase64 : c.publicKeyBase64,
     c.signingPublicKeyBase64,
   ]);
+
+  // These names live only inside the encrypted vault. A synchronized row
+  // with the same device id cannot release an approval for another key.
+  String _inboxStamp(ContactRecord peer) {
+    final me = identity!;
+    return _historyStamp([
+      'contact-inbox-v1',
+      me.accountId,
+      me.deviceId,
+      me.accountKeyPublicBase64,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      _fingerprint(peer),
+      peer.revivedAt?.microsecondsSinceEpoch,
+    ]);
+  }
+
+  HeldAction _heldAction(
+    HeldEnvelope entry,
+    InboxReview review,
+    String stamp,
+    DateTime now,
+  ) {
+    final key = entry.peerKey;
+    final binding = key.isEmpty
+        ? InboxBinding.legacy
+        : key == 'pending:$stamp'
+        ? InboxBinding.draft
+        : key == 'approved:$stamp'
+        ? InboxBinding.approved
+        : InboxBinding.mismatch;
+    return ContactCore.held(
+      review,
+      binding,
+      entry.receivedAt.millisecondsSinceEpoch,
+      now.millisecondsSinceEpoch,
+    );
+  }
+
+  List<HeldEnvelope> _approveInbox(
+    List<HeldEnvelope> entries,
+    ContactRecord peer,
+    DateTime now,
+  ) {
+    if (entries.isEmpty) return entries;
+    final stamp = _inboxStamp(peer);
+    return [
+      for (final entry in entries)
+        if (entry.senderDeviceId != peer.deviceId)
+          entry
+        else if (_heldAction(entry, InboxReview.approving, stamp, now) ==
+            HeldAction.seal)
+          HeldEnvelope(
+            senderDeviceId: entry.senderDeviceId,
+            conversationId: entry.conversationId,
+            envelopeJson: entry.envelopeJson,
+            receivedAt: entry.receivedAt,
+            peerKey: 'approved:$stamp',
+            lanIngress: entry.lanIngress,
+          ),
+    ];
+  }
+
+  void _resumeContactInbox() {
+    final owner = _contactApprovalOwner;
+    if (owner == null || _historyInactive ||
+        _snapshot.heldUnverifiedEnvelopes.isEmpty) {
+      return;
+    }
+    if (identical(_drainingContactInbox, owner)) {
+      _contactInboxChanged = true;
+      return;
+    }
+    _drainingContactInbox = owner;
+    _contactInboxTask = _drainContactInbox(owner);
+  }
+
+  @visibleForTesting
+  Future<void> settleContactInboxForTesting() async {
+    await _contactInboxTask;
+  }
+
+  Future<void> _drainContactInbox(Object owner) async {
+    bool current() => !_historyInactive && identical(owner, _contactApprovalOwner);
+    try {
+      do {
+        _contactInboxChanged = false;
+        // Allow unlock and peer startup to finish before doing inbox work.
+        await Future<void>.delayed(Duration.zero);
+        if (!current()) return;
+        final batch = _snapshot.heldUnverifiedEnvelopes;
+        final completed = Set<HeldEnvelope>.identity();
+        final stamps = Map<ContactRecord, String>.identity();
+        var live = batch;
+        var membership = Set<HeldEnvelope>.identity()..addAll(live);
+        for (final entry in batch) {
+          if (!current()) return;
+          if (!identical(live, _snapshot.heldUnverifiedEnvelopes)) {
+            live = _snapshot.heldUnverifiedEnvelopes;
+            membership = Set<HeldEnvelope>.identity()..addAll(live);
+          }
+          if (!membership.contains(entry)) continue;
+          final peer = _indexedContactByDeviceId(entry.senderDeviceId);
+          if (peer == null || peer.isArchived || peer.isHiddenDevice ||
+              peer.accountKeysDiffer ||
+              _snapshot.contactRemovalTombstones.containsKey(entry.senderDeviceId)) {
+            completed.add(entry);
+            continue;
+          }
+          final review = peer.pendingVerification
+              ? InboxReview.pending
+              : peer.canComposeOutbound && peer.publicKeyBase64.isNotEmpty
+              ? InboxReview.active
+              : InboxReview.unavailable;
+          final stamp = stamps.putIfAbsent(peer, () => _inboxStamp(peer));
+          final action = _heldAction(entry, review, stamp, _now().toUtc());
+          if (action == HeldAction.hold) continue;
+          if (action != HeldAction.replay ||
+              entry.envelopeJson.length > 384 * 1024) {
+            completed.add(entry);
+            continue;
+          }
+          final RelayEnvelope envelope;
+          try {
+            envelope = RelayEnvelope.fromJson(
+              jsonDecode(entry.envelopeJson) as Map<String, dynamic>,
+            );
+          } catch (_) {
+            completed.add(entry);
+            continue;
+          }
+          if (envelope.senderDeviceId != peer.deviceId ||
+              envelope.senderAccountId != peer.accountId ||
+              envelope.recipientDeviceId != identity?.deviceId ||
+              envelope.conversationId != entry.conversationId) {
+            completed.add(entry);
+            continue;
+          }
+          if (!current()) return;
+          if (_inFlightEnvelopeIds.contains(envelope.messageId)) continue;
+          try {
+            // The approved copy stays in every intervening save. A crash
+            // after delivery re-enters normal authenticated deduplication.
+            await _processEnvelopes(
+              [envelope],
+              ingressKind: entry.lanIngress
+                  ? PeerRouteKind.lan
+                  : PeerRouteKind.relay,
+              route: entry.lanIngress ? MessageRoute.lanDirect : null,
+              failOnProcessingError: true,
+            );
+            completed.add(entry);
+          } catch (_) {
+            // Keep this copy until a later restart or its original expiry.
+            // One failure cannot prevent unrelated deliveries.
+          }
+        }
+        if (!current()) return;
+        if (completed.isNotEmpty) {
+          final remaining = _snapshot.heldUnverifiedEnvelopes
+              .where((entry) => !completed.contains(entry))
+              .toList(growable: false);
+          if (remaining.length != _snapshot.heldUnverifiedEnvelopes.length) {
+            _snapshot = _snapshot.copyWith(heldUnverifiedEnvelopes: remaining);
+            await _saveSnapshotSilently();
+          }
+        }
+      } while (current() && _contactInboxChanged);
+    } catch (_) {
+      if (current()) recordError('vault', 'Could not finish contact inbox recovery.');
+    } finally {
+      if (identical(owner, _drainingContactInbox)) {
+        _drainingContactInbox = null;
+        _contactInboxTask = null;
+      }
+    }
+  }
 
   String? _removalFingerprint(ContactRecord c) {
     if (!_contactTrial ||
@@ -313,39 +497,34 @@ extension OwnContactRepair on MessengerController {
     };
   }
 
-  Future<bool> _persistRepair(
+  Map<String, Map<String, dynamic>> _repairStates(
+    VaultSnapshot source,
+    String peer,
+    Map<String, dynamic> next,
+  ) => {
+    for (final entry in source.contactRepair.entries.take(maxAccountDevices))
+      if (accountDevices?.deviceFor(entry.key) != null)
+        entry.key: entry.value,
+    peer: next,
+  };
+
+  // Reserve the outgoing turn before another caller can offer it. Nothing
+  // is sent until the debit is durable and still belongs to this link.
+  Future<bool> _reserveContactTurn(
     String peer,
     Map<String, dynamic> prior,
-    Map<String, dynamic> next, {
-    List<ContactRecord>? contacts,
-    Map<String, String>? proposals,
-  }) async {
+    Map<String, dynamic> next,
+  ) async {
     final owner = _contactApprovalOwner;
-    final before = _snapshot;
-    final states = <String, Map<String, dynamic>>{
-      for (final entry in before.contactRepair.entries.take(maxAccountDevices))
-        if (accountDevices?.deviceFor(entry.key) != null)
-          entry.key: entry.value,
-      peer: next,
-    };
+    final states = _repairStates(_snapshot, peer, next);
     if (states.length > maxAccountDevices) return false;
-    _snapshot = before.copyWith(
-      contactRepair: states,
-      contacts: contacts,
-      contactProposals: proposals,
-    );
+    _snapshot = _snapshot.copyWith(contactRepair: states);
     try {
-      await _saveSnapshotSilently(notify: contacts != null);
+      await _saveSnapshotSilently(notify: false);
     } catch (_) {
       if (identical(owner, _contactApprovalOwner) &&
           identical(_snapshot.contactRepair[peer], next)) {
         _snapshot = _snapshot.copyWith(
-          contacts: identical(_snapshot.contacts, contacts)
-              ? before.contacts
-              : null,
-          contactProposals: identical(_snapshot.contactProposals, proposals)
-              ? before.contactProposals
-              : null,
           contactRepair: {..._snapshot.contactRepair, peer: prior},
         );
       }
@@ -382,7 +561,7 @@ extension OwnContactRepair on MessengerController {
       'binding': binding,
     };
     final known = binding == null ? null : _knownPage(state, offset);
-    if (!await _persistRepair(peer, state, next)) return;
+    if (!await _reserveContactTurn(peer, state, next)) return;
     _syncToOwnDevices({
       'type': _contactPull,
       'binding': ?binding,
@@ -530,7 +709,7 @@ extension OwnContactRepair on MessengerController {
         return;
       }
       final next = {...state, 'response': ticket, 'sentAt': ms};
-      if (!await _persistRepair(peer, state, next) || !current()) return;
+      if (!await _reserveContactTurn(peer, state, next) || !current()) return;
       if (binding != null && binding != _mutationBinding(peer)) return;
       final items = _projectContacts(offset, binding != null);
       final end = offset + _count >= _availableContacts(binding != null);
@@ -570,6 +749,7 @@ extension OwnContactRepair on MessengerController {
         ) == null) {
       return;
     }
+    final owner = _contactApprovalOwner;
     final me = identity!;
     final held = _snapshot.contacts;
     final removals = _snapshot.contactRemovalTombstones;
@@ -649,6 +829,7 @@ extension OwnContactRepair on MessengerController {
     );
     var saturated = false;
     final changes = <String, ContactRecord?>{};
+    final observed = <String, ContactRecord?>{};
     Map<String, String>? evidence;
     for (var i = 0; i < decisions.length; i++) {
       final decision = decisions[i];
@@ -658,6 +839,8 @@ extension OwnContactRepair on MessengerController {
       }
       final item = rows[i] as Map;
       final id = item['id'] as String;
+      // Preserve the original references while safety numbers are derived.
+      observed[id] = prior[i];
       if (decision == ProposalAction.withdraw ||
           decision == ProposalAction.remember) {
         if (decision == ProposalAction.withdraw) changes[id] = null;
@@ -701,30 +884,15 @@ extension OwnContactRepair on MessengerController {
       }
       changes[id] = proposal;
     }
-    if ((evidence?.length ?? 0) > _slots ||
-        !current() ||
-        !_repairAllowed(peer) ||
-        _historyScope(peer) != scope ||
-        (binding != null && _mutationBinding(peer) != binding) ||
-        !identical(held, _snapshot.contacts) ||
-        !identical(drafts, _snapshot.contactProposals) ||
-        !identical(removals, _snapshot.contactRemovalTombstones) ||
-        !identical(state, _snapshot.contactRepair[peer])) {
-      return;
-    }
-    List<ContactRecord>? contacts;
-    if (changes.isNotEmpty) {
-      contacts = [];
-      for (final c in held) {
-        if (changes.containsKey(c.deviceId)) {
-          final next = changes.remove(c.deviceId);
-          if (next != null) contacts.add(next);
-        } else {
-          contacts.add(c);
-        }
-      }
-      contacts.addAll(changes.values.whereType<ContactRecord>());
-    }
+    if ((evidence?.length ?? 0) > _slots) return;
+    final removing = {
+      for (final row in changes.entries)
+        if (row.value == null) row.key,
+    };
+    final adding = {
+      for (final row in changes.entries)
+        if (observed[row.key] == null && row.value != null) row.key,
+    };
     final next = {
       ...state,
       if (binding != null)
@@ -748,13 +916,50 @@ extension OwnContactRepair on MessengerController {
           ? 0
           : offset + _count,
     }..remove('ticket');
-    await _persistRepair(
-      peer,
-      state,
-      next,
-      contacts: contacts,
-      proposals: evidence,
+    bool authorized() {
+      if (!identical(owner, _contactApprovalOwner) ||
+          !current() ||
+          !_repairAllowed(peer) ||
+          _historyScope(peer) != scope ||
+          (binding != null && _mutationBinding(peer) != binding) ||
+          !identical(drafts, _snapshot.contactProposals) ||
+          !identical(removals, _snapshot.contactRemovalTombstones) ||
+          !identical(state, _snapshot.contactRepair[peer]) ||
+          _snapshot.contacts.length + adding.length > _slots) {
+        return false;
+      }
+      if (identical(held, _snapshot.contacts)) return true;
+      return observed.entries.every(
+        (row) => identical(row.value, _indexedContactByDeviceId(row.key)),
+      );
+    }
+
+    if (!authorized()) return;
+    // The cursor, draft evidence, withdrawals and visible rows are one
+    // vault commit. No interim contact is exposed to a review or a save.
+    await _publishContactChange(
+      current: authorized,
+      apply: (source) {
+        final states = _repairStates(source, peer, next);
+        if (states.length > maxAccountDevices) {
+          throw StateError('Too many contact repair sources.');
+        }
+        return source.copyWith(
+          contactRepair: states,
+          contactProposals: evidence,
+          contacts: changes.isEmpty ? null : [
+            for (final row in source.contacts)
+              if (!removing.contains(row.deviceId)) changes[row.deviceId] ?? row,
+            for (final id in adding) changes[id]!,
+          ],
+          heldUnverifiedEnvelopes: removing.isEmpty ? null : [
+            for (final entry in source.heldUnverifiedEnvelopes)
+              if (!removing.contains(entry.senderDeviceId)) entry,
+          ],
+        );
+      },
     );
+    if (changes.isNotEmpty && !_historyInactive) notifyListeners();
   }
 
   @visibleForTesting

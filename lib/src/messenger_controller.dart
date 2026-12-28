@@ -1135,6 +1135,9 @@ class MessengerController extends ChangeNotifier {
   // A loaded profile's lifetime. Also gates withdrawal of sibling copies
   // while reset retains the old identity during asynchronous cleanup.
   Object? _contactApprovalOwner;
+  Object? _drainingContactInbox;
+  Future<void>? _contactInboxTask;
+  bool _contactInboxChanged = false;
   Object _contactApprovalGeneration = Object();
   int _contactApprovalResets = 0;
   GroupCallService? _groupCallService;
@@ -1755,6 +1758,7 @@ class MessengerController extends ChangeNotifier {
   Future<int> processEnvelopesForTesting(
     List<RelayEnvelope> envelopes, {
     MessageRoute? route,
+    PeerRouteKind ingressKind = PeerRouteKind.relay,
     // Receipts are sent after processing returns; a test that looks at
     // them waits for them, one that tests processing itself does not.
     bool settleReceipts = true,
@@ -1763,6 +1767,7 @@ class MessengerController extends ChangeNotifier {
     final processed = await _processEnvelopes(
       envelopes,
       route: route,
+      ingressKind: ingressKind,
       failOnProcessingError: failOnProcessingError,
     );
     if (settleReceipts) await _receiptQueue.whenIdle();
@@ -5966,7 +5971,10 @@ class MessengerController extends ChangeNotifier {
         _contactApprovalOwner = initialized && identity != null ? Object() : null;
         _ready = true;
         if (initialized && freshHistory) _restoreHistoryRecovery();
-        if (initialized) _resumeFileCheckpoints();
+        if (initialized) {
+          _resumeFileCheckpoints();
+          _resumeContactInbox();
+        }
         notifyListeners();
         unawaited(_runNotificationActionsFromBeforeStart());
       }
@@ -12623,7 +12631,7 @@ class MessengerController extends ChangeNotifier {
     );
 
     try {
-      await _vaultStore.save(_snapshot);
+      await _writeCurrentSnapshot();
       add(
         'Encrypted vault write',
         DebugCheckStatus.pass,
@@ -14400,21 +14408,17 @@ class MessengerController extends ChangeNotifier {
             if (message.attachment != null) message.attachment!.id,
     };
     // The contact's other devices go with it.
+    final leaving = {
+      deviceId,
+      for (final contact in _snapshot.contacts)
+        if (contact.accountAnchorDeviceId == deviceId) contact.deviceId,
+    };
     if (_carriedPairs.isNotEmpty || _snapshot.pendingForwards.isNotEmpty ||
         _forwardReturnPaths.isNotEmpty) {
-      final leaving = {
-        deviceId,
-        for (final contact in _snapshot.contacts)
-          if (contact.accountAnchorDeviceId == deviceId) contact.deviceId,
-      };
       _withdrawForwards(leaving.contains, destinations: true);
     }
     final contacts = _snapshot.contacts
-        .where(
-          (contact) =>
-              contact.deviceId != deviceId &&
-              contact.accountAnchorDeviceId != deviceId,
-        )
+        .where((contact) => !leaving.contains(contact.deviceId))
         .toList();
     final conversations = _snapshot.conversations
         .where((conversation) => conversation.peerDeviceId != deviceId)
@@ -14422,10 +14426,14 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(
       contacts: contacts,
       conversations: conversations,
-      // What was parked for it is never read.
+      // Removing an account also retires its companion devices' inboxes.
       parkedUnreadable: [
         for (final entry in _snapshot.parkedUnreadable)
-          if (entry.senderDeviceId != deviceId) entry,
+          if (!leaving.contains(entry.senderDeviceId)) entry,
+      ],
+      heldUnverifiedEnvelopes: [
+        for (final entry in _snapshot.heldUnverifiedEnvelopes)
+          if (!leaving.contains(entry.senderDeviceId)) entry,
       ],
       contactRemovalTombstones: <String, ContactRemovalTombstone>{
         ..._snapshot.contactRemovalTombstones,
@@ -15548,111 +15556,125 @@ class MessengerController extends ChangeNotifier {
     if (!contact.pendingVerification) {
       return;
     }
-    final owner = _contactApprovalOwner;
-    if (_disposed || owner == null) throw StateError('Profile changed.');
-    final promotedKey = contact.unverifiedPublicKeyBase64;
-    if (promotedKey == null || promotedKey.isEmpty) {
-      throw StateError(
-        'Cannot confirm ${contact.alias}: no unverified public key on file.',
-      );
+    await _commitContactDecision(contact, accept: true);
+  }
+
+  /// Rejects a pending identity and its held inbound envelopes.
+  Future<void> rejectContactReplacement(String newContactDeviceId) async {
+    final contact = _contactByDeviceId(newContactDeviceId);
+    if (contact == null || !contact.pendingVerification) {
+      throw ArgumentError('Contact $newContactDeviceId is not awaiting verification.');
     }
-    final updatedContacts = <ContactRecord>[
-      for (final existing in _snapshot.contacts)
-        if (existing.deviceId == contact.deviceId)
-          existing.copyWith(
-            publicKeyBase64: promotedKey,
-            pendingVerification: false,
-            clearReplacesDeviceId: true,
-            clearUnverifiedPublicKey: true,
-          )
-        else if (contact.replacesDeviceId != null &&
-            existing.deviceId == contact.replacesDeviceId)
-          existing.copyWith(replacedByDeviceId: contact.deviceId)
-        else
-          existing,
-    ];
-    final remainingHeld = _snapshot.heldUnverifiedEnvelopes
-        .where((entry) => entry.senderDeviceId != contact.deviceId)
-        .toList(growable: false);
-    final toReplay = _snapshot.heldUnverifiedEnvelopes
-        .where((entry) => entry.senderDeviceId == contact.deviceId)
-        .toList(growable: false);
-    _snapshot = _snapshot.copyWith(
-      contacts: updatedContacts,
-      heldUnverifiedEnvelopes: remainingHeld,
-    );
-    // Sessions with the replaced identity cannot continue; drop them before
-    // the held traffic (including any new bundle) is replayed.
-    final promoted = _contactByDeviceId(contact.deviceId);
-    bool current() =>
-        !_disposed &&
-        identical(owner, _contactApprovalOwner) &&
-        promoted != null &&
-        identical(promoted, _contactByDeviceId(contact.deviceId));
-    await _ratchet?.forget(ratchetPeerId(contact));
-    if (!current()) return;
-    await _persist('Confirmed identity replacement for ${contact.alias}.');
-    if (toReplay.isNotEmpty && current()) {
-      final envelopes = <RelayEnvelope>[];
-      for (final entry in toReplay) {
-        try {
-          envelopes.add(
-            RelayEnvelope.fromJson(
-              jsonDecode(entry.envelopeJson) as Map<String, dynamic>,
-            ),
-          );
-        } catch (_) {
-          // Drop malformed entries; the original sender will retry.
-        }
-      }
-      if (envelopes.isNotEmpty) {
-        unawaited(_processEnvelopes(envelopes));
-      }
+    await _commitContactDecision(contact, accept: false);
+  }
+
+  // A contact under review keeps its empty active key until its decision
+  // has been saved. Even an unrelated background save must see either the
+  // old draft on failure or the committed decision on success.
+  ContactIdentityReview? _reviewingContact;
+  Completer<void>? _publishingContact;
+
+  Future<void> _publishContactChange({
+    required bool Function() current,
+    required VaultSnapshot Function(VaultSnapshot source) apply,
+  }) async {
+    while (_publishingContact != null) {
+      await _publishingContact!.future;
+    }
+    if (!current()) throw StateError('The contact changed. Review it again.');
+    final published = _publishingContact = Completer<void>();
+    try {
+      await _saveSnapshotSilently(
+        notify: false,
+        stageContact: (current: current, apply: apply),
+      );
+    } finally {
+      _publishingContact = null;
+      published.complete();
     }
   }
 
-  /// Rejects a `pendingVerification` contact — typically because it's an
-  /// impersonation attempt. Deletes the contact and any held inbound
-  /// envelopes from that sender.
-  Future<void> rejectContactReplacement(String newContactDeviceId) async {
-    final contact = _contactByDeviceId(newContactDeviceId);
-    if (contact == null) {
-      throw ArgumentError('No contact with id $newContactDeviceId.');
+  Future<void> _commitContactDecision(
+    ContactRecord contact, {
+    required bool accept,
+  }) async {
+    final review = reviewContactIdentity(contact);
+    if (review == null) throw StateError('The contact changed. Review it again.');
+    final key = contact.unverifiedPublicKeyBase64;
+    if (accept && (key == null || key.isEmpty)) {
+      throw StateError('No unverified public key on file.');
     }
-    if (!contact.pendingVerification) {
-      throw ArgumentError(
-        'Contact ${contact.alias} is not awaiting verification.',
+    _reviewingContact = review;
+    final id = contact.deviceId;
+    try {
+      // Retire previous sessions before making a promoted key visible.
+      if (accept) await _ratchet?.forget(ratchetPeerId(contact));
+      final at = _now().toUtc();
+      VaultSnapshot apply(VaultSnapshot source) {
+        if (!_currentContactReview(review)) {
+          throw StateError('The contact changed. Review it again.');
+        }
+        if (!accept) {
+          final held = source.heldUnverifiedEnvelopes
+              .where((entry) => entry.senderDeviceId != id)
+              .toList(growable: false);
+          return source.copyWith(
+            contacts: source.contacts.where((c) => c.deviceId != id).toList(),
+            conversations: source.conversations
+                .where((c) => c.peerDeviceId != id).toList(growable: false),
+            reachabilityRecords: source.reachabilityRecords
+                .where((r) => r.deviceId != id).toList(growable: false),
+            heldUnverifiedEnvelopes: held,
+            // A repeated repair page cannot recreate a locally rejected draft.
+            contactRemovalTombstones: {
+              ...source.contactRemovalTombstones,
+              id: ContactRemovalTombstone(
+                deviceId: id,
+                pairingRequestId: contact.pairingRequestId,
+                removedAt: at,
+              ),
+            },
+          );
+        }
+        final approved = _approveInbox(
+          source.heldUnverifiedEnvelopes,
+          contact,
+          _now().toUtc(),
+        );
+        return source.copyWith(
+          contacts: [
+            for (final existing in source.contacts)
+              if (identical(existing, contact))
+                existing.copyWith(
+                  publicKeyBase64: key,
+                  pendingVerification: false,
+                  clearReplacesDeviceId: true,
+                  clearUnverifiedPublicKey: true,
+                )
+              else if (identical(existing, review.predecessor))
+                existing.copyWith(replacedByDeviceId: id)
+              else
+                existing,
+          ],
+          heldUnverifiedEnvelopes: approved,
+        );
+      }
+
+      await _publishContactChange(
+        current: () => _currentContactReview(review),
+        apply: apply,
       );
+    } finally {
+      _reviewingContact = null;
     }
-    final remainingContacts = _snapshot.contacts
-        .where((existing) => existing.deviceId != contact.deviceId)
-        .toList(growable: false);
-    final remainingHeld = _snapshot.heldUnverifiedEnvelopes
-        .where((entry) => entry.senderDeviceId != contact.deviceId)
-        .toList(growable: false);
-    final remainingConversations = _snapshot.conversations
-        .where((conversation) => conversation.peerDeviceId != contact.deviceId)
-        .toList(growable: false);
-    final remainingReachability = _snapshot.reachabilityRecords
-        .where((record) => record.deviceId != contact.deviceId)
-        .toList(growable: false);
-    _snapshot = _snapshot.copyWith(
-      contacts: remainingContacts,
-      conversations: remainingConversations,
-      reachabilityRecords: remainingReachability,
-      heldUnverifiedEnvelopes: remainingHeld,
-      // A repeated repair page cannot recreate a locally rejected draft.
-      // No withdrawal is sent to another installation for this decision.
-      contactRemovalTombstones: {
-        ..._snapshot.contactRemovalTombstones,
-        contact.deviceId: ContactRemovalTombstone(
-          deviceId: contact.deviceId,
-          pairingRequestId: contact.pairingRequestId,
-          removedAt: _now().toUtc(),
-        ),
-      },
+    if (_disposed || !identical(review._owner, _contactApprovalOwner)) return;
+    _syncCarrierPeers();
+    _setTransientStatus(
+      '${accept ? 'Confirmed' : 'Rejected'} identity replacement for ${contact.alias}.',
     );
-    await _persist('Rejected identity replacement for ${contact.alias}.');
+    if (accept && identical(review._owner, _contactApprovalOwner)) {
+      _resumeContactInbox();
+    }
   }
 
   /// Held inbound envelopes from `pendingVerification` contacts. Exposed
@@ -22066,6 +22088,7 @@ class MessengerController extends ChangeNotifier {
           final routeProcessed = await _processEnvelopes(
             envelopes,
             failOnProcessingError: true,
+            callerSavesBeforeAck: true,
             route: _routeForPolled(route),
           );
           processed += routeProcessed;
@@ -22374,6 +22397,7 @@ class MessengerController extends ChangeNotifier {
           await _processEnvelopes(
             envelopes,
             failOnProcessingError: true,
+            callerSavesBeforeAck: true,
             route: _routeForPolled(route),
           );
           if (!slot.active) return;
@@ -22464,6 +22488,7 @@ class MessengerController extends ChangeNotifier {
             await _processEnvelopes(
               envelopes,
               failOnProcessingError: true,
+              callerSavesBeforeAck: true,
               route: _routeForPolled(route),
             );
             if (!slot.active) return;
@@ -24031,6 +24056,7 @@ class MessengerController extends ChangeNotifier {
     List<RelayEnvelope> envelopes, {
     PeerRouteKind ingressKind = PeerRouteKind.relay,
     bool failOnProcessingError = false,
+    bool callerSavesBeforeAck = false,
     MessageRoute? route,
   }) async {
     _notificationsDeferredDepth++;
@@ -24066,7 +24092,14 @@ class MessengerController extends ChangeNotifier {
         _scheduleTransferForegroundSync();
       }
     }
-    if (outcome.parked > 0 && !_disposed) {
+    // Leased text batches already have one mandatory save in the caller.
+    // Transfer-only batches normally skip it, but a held copy needs it too.
+    if (outcome.parked > 0 &&
+        !(callerSavesBeforeAck && _needsEnvelopeDurability(envelopes))) {
+      if (_disposed) {
+        if (failOnProcessingError) throw StateError('Inbox closed before save.');
+        return outcome.processed;
+      }
       // What this batch parked is on disk before its lease is acknowledged;
       // if the save fails the lease is kept (the batch fails) and the relay
       // hands the envelopes out again.
@@ -24142,6 +24175,24 @@ class MessengerController extends ChangeNotifier {
       !_historyInactive &&
       identical(owner, _directInboxOwner) &&
       identity?.deviceId == envelope.recipientDeviceId;
+
+  // Decryption, preview loading and delivery callbacks all yield. A profile
+  // can stay the same while the peer is removed, replaced or revoked.
+  bool _directSenderCurrent(ContactRecord sender, PeerRouteKind ingress) {
+    final live = _indexedContactByDeviceId(sender.deviceId);
+    if (live == null || live.pendingVerification || live.isArchived ||
+        live.ownDevice || live.accountId != sender.accountId ||
+        live.accountAnchorDeviceId != sender.accountAnchorDeviceId ||
+        live.revivedAt != sender.revivedAt ||
+        !_sameKeys(live, sender) || _droppedByIngressMode(live, ingress)) {
+      return false;
+    }
+    final main = live.accountAnchorDeviceId;
+    if (main == null) return true;
+    final anchor = _indexedContactByDeviceId(main);
+    return anchor != null && !anchor.isArchived && !anchor.pendingVerification &&
+        !anchor.accountRevokedDeviceIds.contains(live.deviceId);
+  }
 
   @visibleForTesting
   Future<void> Function()? beforeDirectPublicationForTesting;
@@ -24255,7 +24306,14 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         if (senderContact != null && senderContact.pendingVerification) {
-          _enqueueHeldEnvelope(senderContact.deviceId, envelope);
+          if (!_droppedByIngressMode(senderContact, ingressKind) &&
+              _enqueueHeldEnvelope(
+                senderContact,
+                envelope,
+                lanIngress: ingressKind == PeerRouteKind.lan,
+              )) {
+            parked++;
+          }
           continue;
         }
         // Connectivity mode is bidirectional: if the sender contact's
@@ -24535,14 +24593,8 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
 
-        ContactRecord? contact;
-        for (final candidate in _snapshot.contacts) {
-          if (candidate.deviceId == envelope.senderDeviceId) {
-            contact = candidate;
-            break;
-          }
-        }
-        if (contact == null || contact.ownDevice) {
+        final contact = senderContact;
+        if (contact == null || contact.ownDevice || contact.isArchived) {
           // Strict v2 cannot authenticate an orphan response after the key
           // has been forgotten. Silently ignore instead of emitting a
           // forgeable contact-removal control. This account's other devices
@@ -24568,10 +24620,7 @@ class MessengerController extends ChangeNotifier {
         // From any of the contact's devices, into the contact's one chat;
         // none while that contact is archived or gone.
         final chatId = _chatIdFor(contact);
-        if (contact.isLinkedDevice) {
-          final anchor = _contactByDeviceId(chatId);
-          if (anchor == null || anchor.isArchived) continue;
-        }
+        if (!_directSenderCurrent(contact, ingressKind)) continue;
         _acceptedByTraffic(contact, sentAt: envelope.createdAt);
         final existingConversation = _conversationFor(chatId);
         final alreadyKnown = existingConversation.messages.any(
@@ -24607,6 +24656,7 @@ class MessengerController extends ChangeNotifier {
           final publication = beforeDirectPublicationForTesting;
           if (publication != null) await publication();
           if (!_directInboxCurrent(owner, envelope) ||
+              !_directSenderCurrent(contact, ingressKind) ||
               !_upsertMessage(chatId, inbound, inboxOwner: owner)) {
             refusedDirect = true;
             continue;
@@ -24618,6 +24668,10 @@ class MessengerController extends ChangeNotifier {
           // They just reached us, so our waiting messages can reach them.
           _flushContactSoon(contact.deviceId);
           await _applyDeferredDirectReactions(chatId, inbound.id);
+          if (!_directInboxCurrent(owner, envelope) ||
+              !_directSenderCurrent(contact, ingressKind)) {
+            continue;
+          }
           _showInboundMessageNotification(
             contact: _contactByDeviceId(chatId) ?? contact,
             body: decodedMessage.body,
@@ -32979,11 +33033,28 @@ class MessengerController extends ChangeNotifier {
   /// Persists a raw inbound envelope under quarantine for a contact that's
   /// still in `pendingVerification`. The user-facing confirm action drains
   /// these back into the inbound pipeline; reject discards them.
-  void _enqueueHeldEnvelope(String senderDeviceId, RelayEnvelope envelope) {
+  bool _enqueueHeldEnvelope(
+    ContactRecord sender,
+    RelayEnvelope envelope, {
+    required bool lanIngress,
+  }) {
+    final senderDeviceId = sender.deviceId;
     final encoded = jsonEncode(envelope.toJson());
-    if (utf8.encode(encoded).length > 384 * 1024) return;
+    if (utf8.encode(encoded).length > 384 * 1024) return false;
     final now = _now().toUtc();
     final cutoff = now.subtract(const Duration(days: 7));
+    final stamp = _inboxStamp(sender);
+    final binding = 'pending:$stamp';
+    // A redelivery never extends retention or changes the original ingress.
+    // Retry the save even if the previous failed write left it in memory.
+    for (final entry in _snapshot.heldUnverifiedEnvelopes) {
+      if (entry.senderDeviceId == senderDeviceId &&
+          entry.peerKey == binding &&
+          entry.envelopeJson == encoded &&
+          entry.receivedAt.isAfter(cutoff)) {
+        return true;
+      }
+    }
     final existing =
         _snapshot.heldUnverifiedEnvelopes
             .where(
@@ -32999,6 +33070,8 @@ class MessengerController extends ChangeNotifier {
               conversationId: envelope.conversationId,
               envelopeJson: encoded,
               receivedAt: now,
+              peerKey: binding,
+              lanIngress: lanIngress,
             ),
           );
     final senderEntries = existing
@@ -33019,7 +33092,8 @@ class MessengerController extends ChangeNotifier {
       existing.removeRange(0, existing.length - 256);
     }
     _snapshot = _snapshot.copyWith(heldUnverifiedEnvelopes: existing);
-    unawaited(_saveSnapshotSilently(notify: true));
+    notifyListeners();
+    return true;
   }
 
   // Initial sent envelopes have no outbox entry yet. Track only those
@@ -33141,6 +33215,12 @@ class MessengerController extends ChangeNotifier {
               isOwnDeviceUnconfirmed(current) ||
               (manual != null && !manual._inScope)) {
             throw const TransportSendCancelled('Sync update no longer valid.');
+          }
+          if (deferred != null) {
+            if (!_deferredCurrent(contact.deviceId, deferred)) {
+              throw const TransportSendCancelled('History retry is no longer current.');
+            }
+            deferred.issued ??= _historyCore.nextGeneration();
           }
           attempted = true;
         },
@@ -48673,6 +48753,7 @@ class MessengerController extends ChangeNotifier {
     ChatMessage message, {
     Object? inboxOwner,
   }) {
+    final contacts = _snapshot.contacts;
     _digestCache = null;
     final conversations = List<ConversationRecord>.from(
       _snapshot.conversations,
@@ -48719,9 +48800,12 @@ class MessengerController extends ChangeNotifier {
         }
       }
     }
-    // _withArrival can call out to the clock after the last owner check.
+    // _withArrival can call out to the clock after the last owner and
+    // sender checks. Never put back a conversation removed in that call.
     if (inboxOwner != null &&
-        (_historyInactive || !identical(inboxOwner, _directInboxOwner))) {
+        (_historyInactive ||
+            !identical(inboxOwner, _directInboxOwner) ||
+            !identical(contacts, _snapshot.contacts))) {
       return false;
     }
     _snapshot = _snapshot.copyWith(conversations: conversations);
@@ -49383,7 +49467,27 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  Future<void> _writeCurrentSnapshot({_HistoryWrite? historyWrite}) async {
+  Future<void> _writeCurrentSnapshot({
+    _HistoryWrite? historyWrite,
+    _ContactChange? stageContact,
+  }) async {
+    final barrier = _publishingContact;
+    if (stageContact == null && barrier != null) {
+      final owner = _contactApprovalGeneration;
+      final queued = barrier.future.then((_) {
+        if (!identical(owner, _contactApprovalGeneration)) {
+          throw StateError('The profile changed during a contact decision.');
+        }
+        return _writeCurrentSnapshot(historyWrite: historyWrite);
+      });
+      _activeSnapshotWrites.add(queued);
+      try {
+        await queued;
+      } finally {
+        _activeSnapshotWrites.remove(queued);
+      }
+      return;
+    }
     _includeNetworkHistory();
     _captureHistoryRecovery();
     final ledger = _syncQuota;
@@ -49396,11 +49500,25 @@ class MessengerController extends ChangeNotifier {
       _snapshot = _snapshot.copyWith(syncQuota: quota, historyService: debits);
     }
     historyWrite?.observe(_snapshot);
-    final rows = _snapshot.contacts;
-    final write = _vaultStore.save(_snapshot);
+    final base = _snapshot;
+    final candidate = stageContact == null ? base : stageContact.apply(base);
+    final rows = candidate.contacts;
+    final write = stageContact == null
+        ? _vaultStore.save(candidate)
+        : _vaultStore.saveContactDecision(candidate, stageContact.current);
     _activeSnapshotWrites.add(write);
     try {
       await write;
+      if (stageContact != null) {
+        // Rebase over unrelated edits that arrived during the vault write.
+        // Never install a decision in a different profile or revised row.
+        if (!stageContact.current()) {
+          throw StateError('The contact changed. Review it again.');
+        }
+        _snapshot = identical(base, _snapshot)
+            ? candidate
+            : stageContact.apply(_snapshot);
+      }
       ledger?.saved(quota);
       if (debits != null) service?.saved(revision);
       if (identical(rows, _snapshot.contacts) &&
@@ -49416,7 +49534,9 @@ class MessengerController extends ChangeNotifier {
     bool notify = true,
     bool debounce = false,
     _HistoryWrite? historyWrite,
+    _ContactChange? stageContact,
   }) async {
+    assert(!debounce || stageContact == null);
     _prunePendingRouteUpdateProbes();
     _pruneRelayHealthScores();
     if (debounce) {
@@ -49466,7 +49586,10 @@ class MessengerController extends ChangeNotifier {
     _pendingSaveTimer = null;
     _pendingSaveCompleter = null;
     try {
-      await _writeCurrentSnapshot(historyWrite: historyWrite);
+      await _writeCurrentSnapshot(
+        historyWrite: historyWrite,
+        stageContact: stageContact,
+      );
       _vaultSaveCount++;
       _lastVaultSaveAt = _now();
       if (pendingCompleter != null && !pendingCompleter.isCompleted) {

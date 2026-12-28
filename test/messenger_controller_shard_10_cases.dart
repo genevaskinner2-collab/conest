@@ -27,10 +27,23 @@ class _HistoryDisk extends VaultStore {
   Future<void> Function(VaultSnapshot)? after;
 
   @override
-  Future<void> save(VaultSnapshot snapshot) async {
+  Future<void> save(VaultSnapshot snapshot) => _measuredSave(snapshot);
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) => _measuredSave(snapshot, current: current);
+
+  Future<void> _measuredSave(
+    VaultSnapshot snapshot, {
+    bool Function()? current,
+  }) async {
     await before?.call(snapshot);
     final timer = Stopwatch()..start();
-    final pending = super.save(snapshot);
+    final pending = current == null
+        ? super.save(snapshot)
+        : super.saveContactDecision(snapshot, current);
     captureUs.add(timer.elapsedMicroseconds);
     await pending;
     durations.add(timer.elapsedMicroseconds);
@@ -5321,8 +5334,25 @@ void registerMessengerControllerShard10() {
         expect(alice.queuedSyncEventsForTesting('history_page', id).where((e) => e['chat'] == chat), isEmpty);
       });
 
+      Future<RelayEnvelope> historyEnvelope(
+        MessengerController sender, String target, String id, Map<String, Object?> event,
+      ) {
+        final identity = sender.identity!;
+        final crypto = CryptoService(identityProvider: () => identity);
+        return crypto.encryptPayloadEnvelope(
+          kind: 'account_sync', messageId: id,
+          conversationId: crypto.conversationIdFor(target),
+          senderAccountId: identity.accountId, senderDeviceId: identity.deviceId,
+          recipientDeviceId: target,
+          contact: sender.ownDevices.singleWhere((c) => c.deviceId == target),
+          plaintext: jsonEncode({'events': [event]}),
+          createdAt: identity.createdAt,
+        );
+      }
+
       for (final scenario in ['direct', 'saved', 'unaccepted', 'opt-out',
-          'expiry', 'new ask', 'cap', 'revoke', 'reset', 'more', 'empty', 'clock']) {
+          'expiry', 'new ask', 'cap', 'revoke', 'reset', 'more', 'empty',
+          'clock', 'in flight', 'in flight saved']) {
         test('deferred history response after ordinary timeout: $scenario', () async {
           void Function()? interrupt;
           final (alice, bob, phone, network, relay, advance) = await linkedPair(onClock: () {
@@ -5332,7 +5362,8 @@ void registerMessengerControllerShard10() {
           });
           final me = alice.identity!.deviceId;
           final peer = phone.identity!.deviceId;
-          final saved = scenario == 'saved';
+          final inFlight = scenario.startsWith('in flight');
+          final saved = scenario == 'saved' || scenario == 'in flight saved';
           final direct = saved ? 'saved' : bob.identity!.deviceId;
           final local = saved ? me : direct;
           final outbound = (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!);
@@ -5381,10 +5412,41 @@ void registerMessengerControllerShard10() {
               });
             }
           }
-          final positive = scenario == 'direct' || saved;
+          final positive = scenario == 'direct' || saved && !inFlight;
           final reverse = (outbound.$2, outbound.$1);
           if (!positive) network.droppedPairs.add(reverse);
           if (scenario != 'unaccepted') network.blockedPairs.remove(outbound);
+          if (inFlight) {
+            // Begin decoding before the wait fires. A later successful
+            // handoff cannot turn this envelope into its own reply.
+            Future<RelayEnvelope> terminal(String key) =>
+                historyEnvelope(phone, me, key, {
+                  'type': 'history_page',
+                  'chat': direct,
+                  'messages': [row],
+                  'more': false,
+                });
+            var fired = false;
+            alice.afterOwnSyncDecryptionForTesting = (type) async {
+              if (type != 'history_page') return;
+              alice.afterOwnSyncDecryptionForTesting = null;
+              fire!();
+              fired = true;
+              await _waitForIroh(() => phone.historyPagesServedForTesting(me) > served,
+                  reason: 'deferred request was not served during decryption');
+            };
+            await alice.processEnvelopesForTesting([
+              await terminal('early-terminal'),
+            ], failOnProcessingError: true);
+            expect(fired, isTrue);
+            expect(alice.messagesFor(local).map((m) => m.id), isNot(contains(id)));
+            await alice.processEnvelopesForTesting([
+              await terminal('current-terminal'),
+            ], failOnProcessingError: true);
+            expect(alice.messagesFor(local).map((m) => m.id), contains(id));
+            expect(alice.historyAsksForTesting, before);
+            return;
+          }
           fire!();
           fire!();
           if (scenario == 'unaccepted') {
@@ -6163,22 +6225,6 @@ void registerMessengerControllerShard10() {
             expect(phone.historyAsksForTesting, before);
           }
         });
-      }
-
-      Future<RelayEnvelope> historyEnvelope(
-        MessengerController sender, String target, String id, Map<String, Object?> event,
-      ) {
-        final identity = sender.identity!;
-        final crypto = CryptoService(identityProvider: () => identity);
-        return crypto.encryptPayloadEnvelope(
-          kind: 'account_sync', messageId: id,
-          conversationId: crypto.conversationIdFor(target),
-          senderAccountId: identity.accountId, senderDeviceId: identity.deviceId,
-          recipientDeviceId: target,
-          contact: sender.ownDevices.singleWhere((c) => c.deviceId == target),
-          plaintext: jsonEncode({'events': [event]}),
-          createdAt: identity.createdAt,
-        );
       }
 
       final runLegacy = legacyHistoryForTesting;
@@ -7292,14 +7338,17 @@ void registerMessengerControllerShard10() {
                   continue;
                 }
                 if (round == 0) {
+                  bool? exposed;
                   left.before = (s) async {
                     if (!s.contacts.any((c) => c.alias.startsWith('proposal-'))) return;
                     left.before = null;
+                    exposed = receiver.contacts.any((c) => c.alias.startsWith('proposal-'));
                     throw const FileSystemException('contact write interrupted');
                   };
                   await expectLater(receiver.processEnvelopesForTesting(
                     [page], failOnProcessingError: true,
                   ), throwsStateError);
+                  expect(exposed, isFalse, reason: 'unsaved drafts were visible');
                   expect((await left.load()).contactRepair[to]!['offset'], 0);
                   expect(receiver.contacts.where((c) => c.alias.startsWith('proposal-')), isEmpty);
                 }
@@ -7505,6 +7554,32 @@ void registerMessengerControllerShard10() {
                 expect(receiver.contacts.singleWhere((c) =>
                     c.deviceId == concurrent.deviceId).pendingVerification, isTrue);
                 expect((await left.load()).contactProposals[book[3].deviceId], startsWith('-'));
+                // An edit to the very row being revised wins even if it
+                // arrives after the page was authenticated and staged.
+                await updateSource('late revision');
+                Future<void>? localWrite;
+                String? visible;
+                left.before = (s) async {
+                  if (!s.contacts.any((c) => c.alias == 'late revision')) return;
+                  left.before = null;
+                  visible = byId(2).alias;
+                  localWrite = receiver.updateContactRoutingPreferences(
+                    byId(2).deviceId,
+                    byId(2).routing.copyWith(lanEnabled: false),
+                  );
+                };
+                await expectLater(exchange(0), throwsStateError);
+                expect(visible, 'sibling edit');
+                expect(localWrite, isNotNull);
+                await localWrite;
+                await receiver.flushPendingChanges();
+                final edited = await left.load();
+                final revised = edited.contacts.singleWhere((c) => c.deviceId == book[2].deviceId);
+                expect(revised.alias, 'sibling edit');
+                expect(revised.routing.lanEnabled, isFalse);
+                expect(edited.contactRepair[to]!['offset'], 0);
+                expect(edited.contactRepair[to]!['ticket'], isNotNull);
+                nextWindow();
                 final lastReview = receiver.reviewContactIdentity(byId(2))!;
                 await updateSource('no longer authorized');
                 await exchange(0, revoke: true);

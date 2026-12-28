@@ -106,6 +106,30 @@ abstract class AppLocalizations {
     Locale('zh'),
   ];
 
+  /// Protected vault unlock when Saved deletion evidence cannot be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Vault locked'**
+  String get savedRecoveryLocked;
+
+  /// Protected vault unlock when Saved deletion evidence cannot be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Conest couldn’t verify which Saved Messages you deleted. Restore the matching vault and recovery files, then select the latest recovery receipt you kept separately.'**
+  String get savedRecoveryInstructions;
+
+  /// Protected vault unlock when Saved deletion evidence cannot be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Select recovery receipt'**
+  String get savedRecoveryChoose;
+
+  /// Protected vault unlock when Saved deletion evidence cannot be verified.
+  ///
+  /// In en, this message translates to:
+  /// **'Conest couldn’t verify this recovery set. Check the files and try again.'**
+  String get savedRecoveryFailed;
+
   /// Automatic download settings: Maximum size per file
   ///
   /// In en, this message translates to:

@@ -9,7 +9,12 @@ enum AppStorageMode { device, portable }
 
 enum VaultUnlockMode { secureStorage, keyFile, passphrase }
 
-enum AppStorageResolutionStatus { ready, needsSetup, needsPassphrase }
+enum AppStorageResolutionStatus {
+  ready,
+  needsSetup,
+  needsPassphrase,
+  needsSavedRecovery,
+}
 
 class AppStorageException implements Exception {
   const AppStorageException(this.message);
@@ -159,6 +164,12 @@ class AppStorageResolution {
       profile: profile,
     );
   }
+
+  const AppStorageResolution.savedRecovery(AppStorageProfile profile)
+    : this._(
+        status: AppStorageResolutionStatus.needsSavedRecovery,
+        profile: profile,
+      );
 
   static const needsSetup = AppStorageResolution._(
     status: AppStorageResolutionStatus.needsSetup,

@@ -9,6 +9,20 @@ class AppLocalizationsRu extends AppLocalizations {
   AppLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => 'Хранилище заблокировано';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'Conest не удалось определить, какие сообщения вы удалили из «Избранного». Восстановите хранилище и соответствующие файлы восстановления, затем выберите последнюю квитанцию восстановления, которую вы сохранили отдельно.';
+
+  @override
+  String get savedRecoveryChoose => 'Выбрать квитанцию восстановления';
+
+  @override
+  String get savedRecoveryFailed =>
+      'Не удалось проверить комплект восстановления. Проверьте файлы и повторите попытку.';
+
+  @override
   String get autoMediaLimitHelp => 'Максимальный размер файла';
 
   @override

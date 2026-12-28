@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:math';
 
@@ -35,6 +36,7 @@ final class HistoryOffer {
     this._peer,
     this._at,
     this._rows,
+    this._expired,
     this._remaining,
     this.retrySeconds,
   );
@@ -42,18 +44,23 @@ final class HistoryOffer {
   final String _peer;
   final int _at;
   final List<int> _rows;
+  int _expired;
   int _remaining;
   final int retrySeconds;
 
   bool get available =>
       !_meter._closed &&
       _remaining > 0 &&
-      identical(_meter._rows[_peer], _rows) &&
-      _meter._turns[_peer] == this;
+      identical(_meter._turns[_peer], this);
 
   bool take() {
     if (!available) return false;
-    _remaining--;
+    if (!_meter._claim(_peer, _rows, _at)) return false;
+    if (_expired > 0) {
+      _rows.removeRange(0, _expired);
+      _expired = 0;
+    }
+    if (--_remaining == 0) _meter._turns.remove(_peer);
     _rows.add(_rows.isEmpty ? _at : max(_rows.last, _at));
     _meter._changed();
     return true;
@@ -144,7 +151,14 @@ final class HistoryService {
   Future<bool> ensure(Future<void> Function() save) async {
     final revision = _version;
     while (!_closed && _durable < revision) {
-      final write = _saving ??= _save(save);
+      // Vault capture may synchronously request another reservation.
+      // Publish the in-flight write before any application code runs.
+      var write = _saving;
+      if (write == null) {
+        final started = Completer<bool>();
+        write = _saving = started.future;
+        started.complete(_save(save));
+      }
       final ok = await write;
       if (identical(write, _saving)) _saving = null;
       if (!ok) return false;
@@ -162,6 +176,33 @@ final class HistoryService {
     return !_closed && _durable >= revision;
   }
 
+  // A full ledger needs just one free slot. Only the newest debit in
+  // a row can prove that the entire row has aged out.
+  String? _expiredPeer(int at) {
+    final plan = _native ?? _compat;
+    for (final entry in _rows.entries) {
+      final row = entry.value;
+      if (row.isEmpty || plan(at, row.last, row.length, 1, 1) <= -2) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  bool _claim(String peer, List<int> row, int at) {
+    final prior = _rows[peer];
+    if (prior != null) return identical(row, prior);
+    if (_rows.length >= _maxPeers) {
+      // The slot observed at offer time may since have been renewed.
+      final expired = _expiredPeer(at);
+      if (expired == null) return false;
+      _turns.remove(expired);
+      _rows.remove(expired);
+    }
+    _rows[peer] = row;
+    return true;
+  }
+
   HistoryOffer? offer(String peer, DateTime now, int limit, int request) {
     final at = now.microsecondsSinceEpoch;
     if (_closed ||
@@ -175,36 +216,45 @@ final class HistoryService {
       return null;
     }
     final plan = _native ?? _compat;
-    if (!_rows.containsKey(peer) && _rows.length >= _maxPeers) {
-      _rows.removeWhere((key, row) {
-        if (row.isNotEmpty && plan(at, row.last, row.length, limit, 1) >= -1) {
-          return false;
-        }
-        _turns.remove(key);
-        return true;
-      });
-      if (_rows.length >= _maxPeers) return null;
-      _changed();
+    final prior = _rows[peer];
+    if (prior == null && _rows.length >= _maxPeers && _expiredPeer(at) == null) {
+      return null;
     }
-    final row = _rows.putIfAbsent(peer, () => []);
-    int check() => plan(at, row.firstOrNull ?? 0, row.length, limit, request);
-    var result = check();
+    // A capacity check, disabled chat or corrected clock can abandon an
+    // offer. Compute expiry without mutating any durable debit until take.
+    final row = prior ?? <int>[];
+    var expired = 0;
+    var result = plan(at, row.firstOrNull ?? 0, row.length, limit, request);
     if (result <= -2) {
       final through = -result - 2;
-      final retained = row.indexWhere((stamp) => stamp > through);
-      row.removeRange(0, retained == -1 ? row.length : retained);
-      _changed();
-      result = check();
+      while (expired < row.length && row[expired] <= through) {
+        expired++;
+      }
+      result = plan(
+        at,
+        expired < row.length ? row[expired] : 0,
+        row.length - expired,
+        limit,
+        request,
+      );
     }
     final admitted = result & 255;
     final wait = result >> 8;
     if (admitted > request ||
-        admitted > max(0, limit - row.length) ||
+        admitted > max(0, limit - (row.length - expired)) ||
         wait < 10 ||
         wait > 3600) {
       throw StateError('Invalid history service decision');
     }
-    return _turns[peer] = HistoryOffer._(this, peer, at, row, admitted, wait);
+    final turn = HistoryOffer._(this, peer, at, row, expired, admitted, wait);
+    _turns.remove(peer);
+    if (admitted > 0) {
+      // Unspent offers do not allocate journal rows. Bound their lifetimes
+      // separately so abandoned requests cannot exhaust the peer table.
+      if (_turns.length >= _maxPeers) _turns.remove(_turns.keys.first);
+      _turns[peer] = turn;
+    }
+    return turn;
   }
 
   // Compatibility with deployments that predate the service endpoint.

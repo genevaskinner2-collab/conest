@@ -464,6 +464,15 @@ class _MemoryVaultStore extends VaultStore {
   bool failSaves = false;
 
   @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    if (!current()) throw StateError('Stale decision');
+    await save(snapshot);
+  }
+
+  @override
   Future<VaultSnapshot> load() async => _snapshot;
 
   @override
@@ -506,13 +515,25 @@ class _DelayedVaultStore extends _MemoryVaultStore {
   Completer<void>? writeStarted;
 
   @override
-  Future<void> save(VaultSnapshot snapshot) async {
+  Future<void> save(VaultSnapshot snapshot) => _afterRelease(snapshot);
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) => _afterRelease(snapshot, current: current);
+
+  Future<void> _afterRelease(
+    VaultSnapshot snapshot, {
+    bool Function()? current,
+  }) async {
     final barrier = releaseWrite;
     if (barrier != null) {
       releaseWrite = null;
       writeStarted?.complete();
       await barrier.future;
     }
+    if (current != null && !current()) throw StateError('Stale decision');
     await super.save(snapshot);
   }
 }

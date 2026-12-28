@@ -1697,6 +1697,9 @@ class _DeferredReply {
   final DateTime start;
   final Duration ttl = MessengerController.historyAskTimeout;
   final Stopwatch clock = Stopwatch()..start();
+  // Captured at the first transport handoff, before a response can arrive.
+  // Never restored from an old queued envelope.
+  int? issued;
   bool accepted = false;
 }
 

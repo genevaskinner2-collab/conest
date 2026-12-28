@@ -119,6 +119,51 @@ void main() {
     expect(await retry.ensure(() async => fail('retired')), isFalse);
   });
 
+  test('a reservation from inside save needs its own durable prefix', () async {
+    QuotaTicket reserve(int bytes) =>
+        quota.reserve(a, outgoing, QuotaRate.steady, bytes, now)!;
+    final first = reserve(1);
+    final writing = Completer<void>();
+    final reached = Completer<void>();
+    late Future<bool> nested;
+    late QuotaTicket larger;
+    late int captured;
+    var overlapped = false;
+    final outer = first.ensure(() async {
+      captured = used(outgoing);
+      var inCallback = true;
+      larger = reserve(65536);
+      nested = larger.ensure(() {
+        overlapped = inCallback;
+        reached.complete();
+        return writing.future;
+      });
+      inCallback = false;
+    });
+    expect(await outer, isTrue);
+    await reached.future.timeout(const Duration(seconds: 1));
+    final probe = reserve(1);
+    try {
+      expect(captured, 65536);
+      expect(first.permits(QuotaRate.steady, now), isTrue);
+      expect(larger.permits(QuotaRate.steady, now), isFalse);
+      expect(probe.durable, isFalse);
+      expect(overlapped, isFalse);
+    } finally {
+      writing.completeError(const FileSystemException('not durable'));
+      expect(await nested, isFalse);
+    }
+    probe.refund();
+    larger.refund();
+    first.commit();
+    final retry = reserve(65536);
+    expect(retry.durable, isFalse);
+    var writes = 0;
+    expect(await retry.ensure(() async { writes++; }), isTrue);
+    expect(writes, 1);
+    expect(retry.permits(QuotaRate.steady, now), isTrue);
+  });
+
   test('a larger overlap must wait for its own durable coverage', () async {
     final one = quota.reserve(a, outgoing, QuotaRate.steady, 1, now)!;
     final writing = Completer<void>();

@@ -9,6 +9,20 @@ class AppLocalizationsAr extends AppLocalizations {
   AppLocalizationsAr([String locale = 'ar']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => 'الخزنة مقفلة';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'تعذّر على Conest التحقق مما حذفته من الرسائل المحفوظة. استعد الخزنة وملفات الاسترداد المطابقة لها، ثم اختر أحدث إيصال استرداد احتفظت به بشكل منفصل.';
+
+  @override
+  String get savedRecoveryChoose => 'اختيار إيصال الاسترداد';
+
+  @override
+  String get savedRecoveryFailed =>
+      'تعذّر على Conest التحقق من مجموعة الاسترداد هذه. تحقّق من الملفات وحاول مجددًا.';
+
+  @override
   String get autoMediaLimitHelp => 'الحد الأقصى لحجم الملف';
 
   @override

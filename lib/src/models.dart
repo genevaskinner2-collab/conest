@@ -5395,8 +5395,9 @@ class HeldEnvelope {
   final String envelopeJson;
   final DateTime receivedAt;
 
-  /// The sender's static key when the envelope was parked (parked
-  /// envelopes only): after a key change it is not read again.
+  /// Ratchet parking stores the sender's static key. Contact quarantine
+  /// stores a local draft or approval bound to both identities. An empty
+  /// legacy value never authorizes replay on its own.
   final String peerKey;
 
   /// How often a parked envelope was read again and still failed.

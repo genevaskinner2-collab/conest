@@ -33,6 +33,7 @@ void main() {
       expect((await store.load()).localeCode, lang);
     }
   };
+  suite.registerMessengerControllerShard06();
   suite.registerMessengerControllerShard10();
 }
 """
@@ -60,7 +61,7 @@ def main():
         pattern = 'M33 public history|M33 loaded library identity'
     else:
         source = WRAPPER.replace('READER', (old / 'lib/src/storage.dart').as_uri())
-        pattern = 'M33 Saved rewrite'
+        pattern = 'M33 Saved rewrite|contact quarantine restarts at the approval commit'
     source = source.replace('SUITE', (root / 'test/messenger_controller_test.dart').as_uri())
     with tempfile.NamedTemporaryFile(mode='w', suffix='_test.dart',
                                      dir=root / '.dart_tool') as wrapper:

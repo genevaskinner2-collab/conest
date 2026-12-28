@@ -1,5 +1,21 @@
 part of 'messenger_controller_test.dart';
 
+class _ContactDecisionStore extends _MemoryVaultStore {
+  late VaultSnapshot atCommit;
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    await super.saveContactDecision(snapshot, current);
+    // Simulate process death at this precise commit, before any dispatch.
+    atCommit = VaultSnapshot.fromJson(
+      jsonDecode(jsonEncode(snapshot.toJson())) as Map<String, dynamic>,
+    );
+  }
+}
+
 class _InstallerRelay extends _FakeRelayClient {
   final key = base64Encode(List<int>.filled(32, 7));
   final other = base64Encode(List<int>.filled(32, 9));
@@ -2197,6 +2213,350 @@ void registerMessengerControllerShard06() {
       );
     },
   );
+
+  Future<({MessengerController app, RelayEnvelope envelope})> pendingInbox(
+    _MemoryVaultStore vault, {
+    String kind = 'direct_message',
+    _FakeRelayClient? inbox,
+  }) async {
+    final relay = inbox ?? _FakeRelayClient();
+    Future<MessengerController> open({required bool create}) => _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      vaultStore: vault,
+      createIdentity: create,
+    );
+    final alice = await open(create: true);
+    final bob = await _createController(relayClient: relay, displayName: 'Bob');
+    addTearDown(bob.dispose);
+    late RelayEnvelope envelope;
+    try {
+      await _pairControllers(alice, bob);
+      final target = alice.identity!.deviceId;
+      final crypto = CryptoService(identityProvider: () => bob.identity!);
+      envelope = await crypto.encryptPayloadEnvelope(
+        kind: kind,
+        messageId: 'message-awaiting-review',
+        conversationId: crypto.conversationIdFor(target),
+        senderAccountId: bob.identity!.accountId,
+        senderDeviceId: bob.identity!.deviceId,
+        recipientDeviceId: target,
+        contact: bob.contacts.single,
+        plaintext: 'held for review',
+      );
+      await alice.flushPendingChanges();
+    } finally {
+      alice.dispose();
+    }
+    final row = vault._snapshot.contacts.single;
+    vault._snapshot = vault._snapshot.copyWith(
+      contacts: [
+        row.copyWith(
+          publicKeyBase64: '',
+          unverifiedPublicKeyBase64: row.publicKeyBase64,
+          pendingVerification: true,
+        ),
+      ],
+    );
+    final app = await open(create: false);
+    addTearDown(app.dispose);
+    expect(app.contacts.single.pendingVerification, isTrue);
+    return (app: app, envelope: envelope);
+  }
+
+  test('contact quarantine keeps the relay lease until a retry saves it', () async {
+    final vault = _MemoryVaultStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    Future<int> deliver() => app.processEnvelopesForTesting(
+      [envelope],
+      failOnProcessingError: true,
+    );
+    vault.failSaves = true;
+    try {
+      await expectLater(deliver(), throwsA(isA<FileSystemException>()));
+      expect(vault._snapshot.heldUnverifiedEnvelopes, isEmpty);
+      expect(app.heldUnverifiedEnvelopes, hasLength(1));
+      await expectLater(deliver(), throwsA(isA<FileSystemException>()));
+    } finally {
+      vault.failSaves = false;
+    }
+    expect(await deliver(), 0);
+    expect(vault._snapshot.heldUnverifiedEnvelopes, hasLength(1));
+    expect(app.heldUnverifiedEnvelopes, hasLength(1));
+    expect(app.contacts.single.pendingVerification, isTrue);
+  });
+
+  test('contact quarantine saves a transfer-only lease before release', () async {
+    final relay = _FakeRelayClient();
+    final vault = _FailingVaultStore();
+    final (:app, :envelope) = await pendingInbox(
+      vault,
+      kind: 'attachment_progress',
+      inbox: relay,
+    );
+    final target = envelope.recipientDeviceId;
+    relay.strictLeases = true;
+    relay._queues[target] = [envelope];
+    vault.failNextSave = true;
+    await app.pollNow();
+    expect(relay._rows[target]!.single.envelope, same(envelope));
+    expect(vault.failNextSave, isFalse);
+    relay.leaseLength = Duration.zero;
+    await app.pollNow();
+    expect(relay._rows[target], isEmpty);
+    expect(vault._snapshot.heldUnverifiedEnvelopes, hasLength(1));
+  });
+
+  test('contact quarantine restarts at the approval commit and drains once', () async {
+    final vault = _ContactDecisionStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    final id = envelope.senderDeviceId;
+    await app.processEnvelopesForTesting([envelope], ingressKind: PeerRouteKind.lan);
+    expect(vault._snapshot.heldUnverifiedEnvelopes.single.lanIngress, isTrue);
+    expect(app.messagesFor(id), isEmpty);
+    await app.confirmContactReplacement(id);
+    expect(vault.atCommit.contacts.single.pendingVerification, isFalse);
+    expect(vault.atCommit.heldUnverifiedEnvelopes.single.lanIngress, isTrue);
+
+    final disk = _MemoryVaultStore().._snapshot = vault.atCommit;
+    final rewrite = legacySavedWriterForTesting;
+    if (rewrite != null) {
+      final root = await Directory.systemTemp.createTemp('conest-held-');
+      try {
+        await _HistoryDisk(root).saveContactDecision(vault.atCommit, () => true);
+        await rewrite(root, envelope.messageId);
+        disk._snapshot = await _HistoryDisk(root).load();
+        expect(disk._snapshot.localeCode, 'ru');
+        expect(
+          disk._snapshot.heldUnverifiedEnvelopes.single.toJson(),
+          vault.atCommit.heldUnverifiedEnvelopes.single.toJson(),
+        );
+      } finally {
+        await root.delete(recursive: true);
+      }
+    }
+    Future<MessengerController> reopen() => _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: disk,
+      createIdentity: false,
+    );
+    final recovered = await reopen();
+    try {
+      await recovered.settleContactInboxForTesting();
+      expect(disk._snapshot.heldUnverifiedEnvelopes, isEmpty);
+      expect(recovered.messagesFor(id).single.body, 'held for review');
+      expect(recovered.messagesFor(id).single.route, MessageRoute.lanDirect);
+      await recovered.flushPendingChanges();
+    } finally {
+      recovered.dispose();
+    }
+    final again = await reopen();
+    addTearDown(again.dispose);
+    expect(again.heldUnverifiedEnvelopes, isEmpty);
+    expect(again.messagesFor(id).single.body, 'held for review');
+    await again.processEnvelopesForTesting([envelope]);
+    expect(again.messagesFor(id), hasLength(1));
+    await app.settleContactInboxForTesting();
+    expect(app.messagesFor(id).single.body, 'held for review');
+  });
+
+  test('contact quarantine ignores stale and unauthorized replay after restart', () async {
+    final vault = _ContactDecisionStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    final id = envelope.senderDeviceId;
+    await app.processEnvelopesForTesting(
+      [envelope],
+      ingressKind: PeerRouteKind.lan,
+    );
+    final draft = vault._snapshot.heldUnverifiedEnvelopes.single;
+    await app.confirmContactReplacement(id);
+    final saved = vault.atCommit;
+    final entry = saved.heldUnverifiedEnvelopes.single;
+    final contact = saved.contacts.single;
+    final me = saved.identity!;
+    final unmarked = HeldEnvelope.fromJson(entry.toJson()..remove('peerKey'));
+    final expired = HeldEnvelope.fromJson({
+      ...entry.toJson(),
+      'receivedAt': entry.receivedAt.subtract(const Duration(days: 8)).toIso8601String(),
+    });
+    final invalid = HeldEnvelope.fromJson({...entry.toJson(), 'envelopeJson': '{'});
+    final newer = contact.copyWith(signingPublicKeyBase64: me.signingPublicKeyBase64);
+    expect(newer.signingPublicKeyBase64, isNot(contact.signingPublicKeyBase64));
+    final cases = {
+      'missing approval': saved.copyWith(heldUnverifiedEnvelopes: [unmarked]),
+      'draft with promoted contact': saved.copyWith(heldUnverifiedEnvelopes: [draft]),
+      'expired': saved.copyWith(heldUnverifiedEnvelopes: [expired]),
+      'malformed': saved.copyWith(heldUnverifiedEnvelopes: [invalid]),
+      'changed sender': saved.copyWith(contacts: [newer]),
+      'archived': saved.copyWith(contacts: [contact.copyWith(replacedByDeviceId: 'other')]),
+      'removed': saved.copyWith(contacts: []),
+      'LAN disabled': saved.copyWith(
+        identity: me.copyWith(
+          connectivity: me.connectivity.copyWith(lanEnabled: false, onlineEnabled: true),
+        ),
+      ),
+    };
+    for (final scenario in cases.entries) {
+      final disk = _MemoryVaultStore().._snapshot = scenario.value;
+      final restored = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: disk,
+        createIdentity: false,
+      );
+      try {
+        expect(restored.identity?.deviceId, me.deviceId, reason: scenario.key);
+        await restored.settleContactInboxForTesting();
+        expect(disk._snapshot.heldUnverifiedEnvelopes, isEmpty, reason: scenario.key);
+        expect(restored.messagesFor(id), isEmpty, reason: scenario.key);
+      } finally {
+        restored.dispose();
+      }
+    }
+  });
+
+  test('contact quarantine cannot recreate a chat removed during delivery', () async {
+    final vault = _MemoryVaultStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    final id = envelope.senderDeviceId;
+    await app.processEnvelopesForTesting([envelope]);
+    var removed = false;
+    app.beforeDirectPublicationForTesting = () async {
+      await app.removeContact(id, notifyPeer: false);
+      removed = true;
+    };
+    await app.confirmContactReplacement(id);
+    await app.settleContactInboxForTesting();
+    expect(removed, isTrue);
+    expect(app.contactByDeviceId(id), isNull);
+    expect(app.messagesFor(id), isEmpty);
+    expect(app.heldUnverifiedEnvelopes, isEmpty);
+    expect(vault._snapshot.conversations.where((c) => c.peerDeviceId == id), isEmpty);
+  });
+
+  test('contact quarantine is discarded when its contact is removed', () async {
+    final vault = _MemoryVaultStore();
+    final (:app, :envelope) = await pendingInbox(vault);
+    await app.processEnvelopesForTesting([envelope]);
+    await app.flushPendingChanges();
+    expect(vault._snapshot.heldUnverifiedEnvelopes, hasLength(1));
+    await app.removeContact(envelope.senderDeviceId, notifyPeer: false);
+    expect(vault._snapshot.heldUnverifiedEnvelopes, isEmpty);
+    expect(app.heldUnverifiedEnvelopes, isEmpty);
+  });
+
+  for (final accept in [true, false]) {
+    test('a failed contact decision stays pending and retryable (accept=$accept)', () async {
+      final vault = _DelayedVaultStore();
+      final app = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        vaultStore: vault,
+      );
+      addTearDown(app.dispose);
+      final original = _bobInvite();
+      final replacement = ContactInvite(
+        version: original.version,
+        accountId: 'acc-bob-replacement',
+        deviceId: 'dev-bob-replacement',
+        displayName: original.displayName,
+        bio: original.bio,
+        pairingNonce: 'another-pairing',
+        pairingEpochMs: original.pairingEpochMs + 1,
+        relayCapable: original.relayCapable,
+        publicKeyBase64: 'ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=',
+        routeHints: original.routeHints,
+      );
+      for (final invite in [original, replacement]) {
+        await app.addContactFromInvite(
+          alias: invite.displayName,
+          payload: invite.encodePayload(),
+          codephrase: '',
+        );
+      }
+      await _waitForIroh(() {
+        final row = app.contactByDeviceId(original.deviceId)!;
+        return row.pairingAttempts > 0 &&
+            row.pairingState != ContactPairingState.sending;
+      }, reason: 'initial pairing still in flight');
+      await app.flushPendingChanges();
+      final prior = app.contactByDeviceId(original.deviceId)!;
+      final pending = app.contactByDeviceId(replacement.deviceId)!;
+      final review = app.reviewContactIdentity(pending)!;
+      final started = vault.writeStarted = Completer<void>();
+      final gate = vault.releaseWrite = Completer<void>();
+      final waiting = expectLater(
+        app.decideContactIdentity(review, accept: accept),
+        throwsA(isA<FileSystemException>()),
+      );
+      try {
+        await started.future.timeout(const Duration(seconds: 3));
+        expect(app.contactByDeviceId(replacement.deviceId), same(pending));
+        expect(app.contactByDeviceId(original.deviceId), same(prior));
+        expect(app.reviewContactIdentity(pending), isNull);
+      } finally {
+        gate.completeError(const FileSystemException('simulated disk full'));
+        await waiting;
+      }
+      expect(app.contactByDeviceId(replacement.deviceId), same(pending));
+      expect(app.contactByDeviceId(original.deviceId), same(prior));
+      expect(pending.publicKeyBase64, isEmpty);
+      expect(pending.canComposeOutbound, isFalse);
+      // A revision of the predecessor is a separate authority change.
+      // An in-flight decision must not replace that edit or authorize the draft.
+      final earlier = app.reviewContactIdentity(pending)!;
+      final reached = vault.writeStarted = Completer<void>();
+      final unblock = vault.releaseWrite = Completer<void>();
+      final retired = expectLater(
+        app.decideContactIdentity(earlier, accept: accept),
+        throwsStateError,
+      );
+      await reached.future.timeout(const Duration(seconds: 3));
+      final rename = app.updateContactProfile(
+        deviceId: prior.deviceId,
+        alias: 'Updated predecessor',
+        bio: '',
+      );
+      unblock.complete();
+      await Future.wait([retired, rename]);
+      final unchanged = await vault.load();
+      expect(
+        unchanged.contacts.singleWhere((c) => c.deviceId == pending.deviceId),
+        same(pending),
+      );
+      expect(app.contactByDeviceId(prior.deviceId)!.alias, 'Updated predecessor');
+      final retry = app.reviewContactIdentity(pending)!;
+      final staging = vault.writeStarted = Completer<void>();
+      final commit = vault.releaseWrite = Completer<void>();
+      final saving = app.decideContactIdentity(retry, accept: accept);
+      await staging.future.timeout(const Duration(seconds: 3));
+      final edit = app.updateBio('Concurrent edit');
+      final flush = app.flushPendingChanges();
+      try {
+        await Future<void>.delayed(Duration.zero);
+        expect(app.contactByDeviceId(replacement.deviceId), same(pending));
+        await expectLater(
+          app.decideContactIdentity(review, accept: !accept),
+          throwsStateError,
+        );
+      } finally {
+        commit.complete();
+        await Future.wait([saving, edit, flush]);
+      }
+      final disk = await vault.load();
+      expect(disk.identity!.bio, 'Concurrent edit');
+      final saved = disk.contacts.where((c) => c.deviceId == replacement.deviceId);
+      expect(disk.contacts.singleWhere((c) => c.deviceId == prior.deviceId).isArchived, accept);
+      if (accept) {
+        expect(saved.single.publicKeyBase64, pending.unverifiedPublicKeyBase64);
+        expect(saved.single.pendingVerification, isFalse);
+      } else {
+        expect(saved, isEmpty);
+        expect(disk.contactRemovalTombstones.containsKey(pending.deviceId), isTrue);
+      }
+    });
+  }
 
   test('rejectContactReplacement deletes the pending contact', () async {
     final relayClient = _FakeRelayClient();

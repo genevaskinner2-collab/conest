@@ -1,4 +1,8 @@
 {
+  "savedRecoveryLocked": "Brankas terkunci",
+  "savedRecoveryInstructions": "Conest tidak dapat memastikan pesan mana yang Anda hapus dari Pesan tersimpan. Pulihkan brankas beserta berkas pemulihan yang sesuai, lalu pilih bukti pemulihan terbaru yang Anda simpan secara terpisah.",
+  "savedRecoveryChoose": "Pilih bukti pemulihan",
+  "savedRecoveryFailed": "Conest tidak dapat memverifikasi set pemulihan ini. Periksa berkas lalu coba lagi.",
   "autoMediaLimitHelp": "Ukuran maksimum per file",
   "autoMediaTitle": "Unduhan otomatis",
   "autoMediaHelp": "Atur batas unduhan saat koneksi tidak dibatasi di perangkat ini. Anda juga dapat memulai unduhan secara manual.",

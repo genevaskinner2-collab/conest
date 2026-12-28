@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:math';
 
@@ -139,7 +140,14 @@ class QuotaTicket {
   // Share an in-flight write only when it actually covered the request.
   Future<bool> ensure(Future<void> Function() persist) async {
     while (current && !durable) {
-      final write = _cell.writing ??= _save(persist);
+      // Vault capture may synchronously request another reservation.
+      // Publish the in-flight write before any application code runs.
+      var write = _cell.writing;
+      if (write == null) {
+        final started = Completer<bool>();
+        write = _cell.writing = started.future;
+        started.complete(_save(persist));
+      }
       final ok = await write;
       if (identical(write, _cell.writing)) _cell.writing = null;
       if (!ok) return false;

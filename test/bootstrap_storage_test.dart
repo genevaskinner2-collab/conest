@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,68 @@ void main() {
       mode: app.ConestThemeMode.dark,
       platformBrightness: Brightness.light,
     );
+  }
+
+  for (final mode in VaultUnlockMode.values) {
+    testWidgets('protected $mode recovery stays locked on cancel or failure', (
+      tester,
+    ) async {
+      final profile = AppStorageProfile(
+        mode: mode == VaultUnlockMode.keyFile
+            ? AppStorageMode.portable
+            : AppStorageMode.device,
+        unlockMode: mode,
+        dataRoot: Directory.systemTemp,
+        passphraseKdf: mode == VaultUnlockMode.passphrase
+            ? PassphraseKdfConfig.create()
+            : null,
+      );
+      // Use the supplied in-memory defaults. Loading preferences would
+      // start real file I/O while the widget test runs on a fake clock.
+      final theme = app.ConestThemeController.memory();
+      addTearDown(theme.dispose);
+      final first = Completer<File?>();
+      var attempts = 0;
+      await tester.pumpWidget(
+        app.ConestBootstrapApp(
+          resolver: AppStorageResolver(),
+          initialResolution: AppStorageResolution.savedRecovery(profile),
+          themeController: theme,
+          chooseSavedReceipt: () async {
+            if (++attempts == 1) return first.future;
+            throw const FileSystemException('private file details');
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      final select = find.text('Select recovery receipt');
+      final field = find.byKey(app.unlockPassphraseFieldKey);
+      expect(find.text('Vault locked'), findsOneWidget);
+      expect(find.byType(app.FirstLaunchStorageScreen), findsNothing);
+      if (profile.requiresPassphrase) {
+        await tester.tap(select);
+        await tester.pump();
+        expect(attempts, 0);
+        await tester.enterText(field, 'test passphrase');
+      } else {
+        expect(field, findsNothing);
+      }
+      await tester.tap(select);
+      await tester.pump();
+      expect(attempts, 1);
+      expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed, isNull);
+      first.complete(null);
+      await tester.pumpAndSettle();
+      expect(select, findsOneWidget);
+      expect(find.byType(app.FirstLaunchStorageScreen), findsNothing);
+      await tester.tap(select);
+      await tester.pumpAndSettle();
+      expect(attempts, 2);
+      expect(find.textContaining('Check the files and try again'), findsOneWidget);
+      expect(find.textContaining('private file details'), findsNothing);
+      expect(find.byType(app.FirstLaunchStorageScreen), findsNothing);
+      expect(select, findsOneWidget);
+    });
   }
 
   testWidgets('desktop first launch shows default and ghost storage choices', (

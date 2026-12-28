@@ -9,6 +9,20 @@ class AppLocalizationsId extends AppLocalizations {
   AppLocalizationsId([String locale = 'id']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => 'Brankas terkunci';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'Conest tidak dapat memastikan pesan mana yang Anda hapus dari Pesan tersimpan. Pulihkan brankas beserta berkas pemulihan yang sesuai, lalu pilih bukti pemulihan terbaru yang Anda simpan secara terpisah.';
+
+  @override
+  String get savedRecoveryChoose => 'Pilih bukti pemulihan';
+
+  @override
+  String get savedRecoveryFailed =>
+      'Conest tidak dapat memverifikasi set pemulihan ini. Periksa berkas lalu coba lagi.';
+
+  @override
   String get autoMediaLimitHelp => 'Ukuran maksimum per file';
 
   @override

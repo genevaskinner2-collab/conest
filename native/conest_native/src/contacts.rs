@@ -178,3 +178,52 @@ mod link_tests {
         }
     }
 }
+
+/// Only local classifications and millisecond timestamps cross this boundary.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_held_v1(
+    review: i64,
+    binding: i64,
+    received_ms: i64,
+    now_ms: i64,
+) -> i64 {
+    use conest_core::contacts::{Binding, HeldAction, Review, held_action};
+    let review = match review {
+        0 => Review::Unavailable,
+        1 => Review::Pending,
+        2 => Review::Approving,
+        3 => Review::Active,
+        _ => return -1,
+    };
+    let binding = match binding {
+        0 => Binding::Legacy,
+        1 => Binding::Draft,
+        2 => Binding::Approved,
+        3 => Binding::Mismatch,
+        _ => return -1,
+    };
+    match held_action(review, binding, received_ms, now_ms) {
+        HeldAction::Discard => 0,
+        HeldAction::Hold => 1,
+        HeldAction::Seal => 2,
+        HeldAction::Replay => 3,
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::conest_contact_held_v1 as select;
+
+    #[test]
+    fn approved_is_distinct_from_unknown_or_an_active_address_book_entry() {
+        assert_eq!(select(1, 0, 0, 1), 1);
+        assert_eq!(select(2, 1, 0, 1), 2);
+        assert_eq!(select(3, 0, 0, 1), 0);
+        assert_eq!(select(3, 2, 0, 1), 3);
+        assert_eq!(select(3, 2, 0, 604_800_000), 0);
+        for invalid in [i64::MIN, -1, 4, i64::MAX] {
+            assert_eq!(select(invalid, 2, 0, 0), -1);
+            assert_eq!(select(3, invalid, 0, 0), -1);
+        }
+    }
+}

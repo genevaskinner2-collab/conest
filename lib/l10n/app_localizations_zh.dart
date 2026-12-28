@@ -9,6 +9,19 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => '保险库已锁定';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'Conest 无法核实你删除了哪些已保存消息。请恢复保险库和配套的恢复文件，然后选择你单独保留的最新恢复凭证。';
+
+  @override
+  String get savedRecoveryChoose => '选择恢复凭证';
+
+  @override
+  String get savedRecoveryFailed => 'Conest 无法验证这组恢复文件。请检查文件后重试。';
+
+  @override
   String get autoMediaLimitHelp => '每个文件的大小上限';
 
   @override

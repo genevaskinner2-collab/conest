@@ -9,6 +9,20 @@ class AppLocalizationsFa extends AppLocalizations {
   AppLocalizationsFa([String locale = 'fa']) : super(locale);
 
   @override
+  String get savedRecoveryLocked => 'گاوصندوق قفل است';
+
+  @override
+  String get savedRecoveryInstructions =>
+      'Conest نتوانست بررسی کند کدام پیام‌های ذخیره‌شده را حذف کرده‌اید. گاوصندوق و فایل‌های بازیابی مربوط به آن را بازگردانید، سپس آخرین رسید بازیابی را که جداگانه نگه داشته‌اید انتخاب کنید.';
+
+  @override
+  String get savedRecoveryChoose => 'انتخاب رسید بازیابی';
+
+  @override
+  String get savedRecoveryFailed =>
+      'Conest نتوانست این مجموعهٔ بازیابی را تأیید کند. فایل‌ها را بررسی کنید و دوباره تلاش کنید.';
+
+  @override
   String get autoMediaLimitHelp => 'حداکثر اندازه هر فایل';
 
   @override

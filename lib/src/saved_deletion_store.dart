@@ -319,8 +319,21 @@ class _SavedFiles {
       // Validate the independently retained lower bound before repairing
       // any local copies. Only a cumulative extension may be newer.
       if (!await retained.exists()) throw SavedRecoveryRequired();
+      // A file from the active receipt rotation rolls back with this vault.
+      // Resolve aliases before any repair can replace a local witness.
+      final external = File(await retained.resolveSymbolicLinks());
+      for (final suffix in ['', '.tmp', '.replace-old']) {
+        final local = File('${receipt.path}$suffix');
+        if (await local.exists() &&
+            await FileSystemEntity.identical(
+              external.path,
+              await local.resolveSymbolicLinks(),
+            )) {
+          throw SavedRecoveryRequired();
+        }
+      }
       final (expected, _) = await read(
-        retained,
+        external,
         bound: true,
         allowV1: false,
         recovery: true,
