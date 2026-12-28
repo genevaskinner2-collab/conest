@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 regression controls and strict acceptance on c6cc299b
+run-name: M33 strict replay, contacts, transfer and quota on 7d1bc48c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,9 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5edac3d817adc2336065713db55d4bc3420318bf
-          path: replay
-          fetch-depth: 3
+          ref: 7d1bc48c7b28016f5ac39f2afe2796bbf4170a63
+          repository: glitch-228/conest
+          fetch-depth: 1
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -32,60 +32,56 @@ jobs:
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-      - name: Verify replay branch 5edac3d817adc2336065713db55d4bc3420318bf
-        id: replay
-        if: ${{ !cancelled() }}
-        working-directory: replay
+      - name: Verify candidate and application graph
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "5edac3d817adc2336065713db55d4bc3420318bf"
-          test "$(git rev-parse HEAD^^)" = "c6cc299b50e2f68628b6303bbe49d44db7143aa8"
-          git diff --check HEAD^^ HEAD
-          git diff --stat HEAD^^ HEAD
-          diff -u <(printf '%s\n' test/m33_link_replay_cases.dart test/messenger_controller_shard_09_cases.dart test/messenger_controller_test.dart | sort) <(git diff --name-only HEAD^^ HEAD | sort)
+          test "$(git rev-parse HEAD)" = "7d1bc48c7b28016f5ac39f2afe2796bbf4170a63"
           flutter pub get --enforce-lockfile
-          git diff --exit-code -- pubspec.lock Cargo.lock
-          dart format --output=none --set-exit-if-changed test/m33_link_replay_cases.dart
-          flutter analyze --no-pub test/m33_link_replay_cases.dart
-      - name: Check the default controls
-        working-directory: replay
+          git diff --exit-code HEAD -- pubspec.lock Cargo.lock
+          git diff --check
+      - name: Focused analysis
+        run: flutter analyze --no-pub test/m33_link_replay_cases.dart test/m33_transfer_integrity_cases.dart test/sync_quota_test.dart test/contact_core_test.dart
+      - name: Strict linked acceptance with discovery check
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          sudo unshare --net /bin/bash -ec '
-            ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --name "M33 (delayed history after deletion|contact state after vault restart)" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/controls.log"
-          grep -Fq 'All tests passed!' "$RUNNER_TEMP/controls.log"
-          git diff --exit-code --quiet HEAD
-      - name: Strict replay acceptance including pending cases
-        if: ${{ !cancelled() && steps.replay.outcome == 'success' }}
-        working-directory: replay
-        run: |
-          set -euo pipefail
-          filter='M33 (delayed history after deletion|contact state after vault restart)'
-          result="$RUNNER_TEMP/replay.log"
+          result="$RUNNER_TEMP/strict.jsonl"
           status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded --dart-define=M33_ACCEPTANCE=true --name "$3" test/messenger_controller_test.dart
-          ' offline "$(id -un)" "$(command -v flutter)" "$filter" > "$result" 2>&1 || status=$?
-          cat "$result"
-          git diff --exit-code --quiet HEAD
-          if [ "$status" -eq 0 ]; then
-            grep -Fq '+10: All tests passed!' "$result"
-          else
-            test "$status" = 1
-            grep -Fq '+5 -5: Some tests failed.' "$result"
-            test "$(grep -Fc '[E]' "$result")" -eq 5
-            grep -Fq 'delayed history after deletion saved-restart [E]' "$result"
-            grep -Fq 'delayed page restored deletion saved-restart' "$result"
-            grep -Fq 'delayed history after deletion direct-restart [E]' "$result"
-            grep -Fq 'delayed page restored deletion direct-restart' "$result"
-            grep -Fq 'contact state after vault restart peerRemoved [E]' "$result"
-            grep -Fq 'contact state after vault restart localRemoved [E]' "$result"
-            grep -Fq 'contact state after vault restart reapproved [E]' "$result"
-            grep -Fq 'retired pairing lost during link' "$result"
-            test "$(grep -Fc 'removal lost during link' "$result")" -eq 2
-            if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
-            echo "::warning::replay reproduced 5 outstanding acceptance failures"
-          fi
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
+          python3 - "$result" <<'PY'
+          import json, sys
+          expected = {f'M33 {group} {case}' for group, cases in [
+              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
+              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
+              ('transfer integrity', 'automatic manual cache'),
+          ] for case in cases.split()}
+          seen, outcomes = {}, {}
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'): continue
+              e = json.loads(line)
+              if e.get('type') == 'testStart':
+                  for name in expected:
+                      if e['test']['name'].endswith(name):
+                          seen[e['test']['id']] = name
+              if e.get('type') == 'error': print(e.get('error','')[:500])
+              if e.get('type') == 'testDone' and e['testID'] in seen:
+                  n = seen[e['testID']]
+                  outcomes[n] = 'skipped' if e.get('skipped') else e['result']
+                  print(n, outcomes[n])
+          print('Missing', sorted(expected - outcomes.keys()))
+          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
+          PY
+          exit "$status"
+      - name: Quota and contact compatibility
+        if: ${{ !cancelled() }}
+        run: |
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CI=true CONEST_QUOTA_NATIVE=0 CONEST_CONTACT_NATIVE=0 FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub -r expanded test/sync_quota_test.dart test/contact_core_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)"
+      - name: Verify tracked files
+        if: ${{ always() }}
+        run: git diff --exit-code --quiet HEAD
