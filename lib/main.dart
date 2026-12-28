@@ -18317,10 +18317,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 ),
                               ],
                             ),
-                            if (widget.controller.matrixAvailable) ...[
-                              const SizedBox(height: 16),
-                              AppModeSelector(controller: widget.controller),
-                            ],
+                            const SizedBox(height: 16),
+                            AppModeSelector(controller: widget.controller),
                             if (Platform.isWindows) const _WindowsFirewallTile(),
                             NetworkChatsSettings(
                               controller: widget.controller,
