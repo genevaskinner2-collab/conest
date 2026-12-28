@@ -62,8 +62,12 @@ class FakeDiscord {
     return message;
   }
 
+  DiscordOfflineApi preview(String profile) =>
+      _FakeApi(this, profile, DiscordAuth.user);
+
   DiscordNetwork get network => DiscordNetwork(
     api: (token, auth) => _FakeApi(this, token, auth),
+    offlinePreview: preview,
     pollInterval: const Duration(milliseconds: 30),
   );
 }
@@ -93,7 +97,7 @@ class FakeDiscordAccount {
   final List<({String channel, String content})> sent = [];
 }
 
-class _FakeApi implements DiscordApi {
+class _FakeApi implements DiscordOfflineApi {
   _FakeApi(this.hub, this.token, this.auth);
   final FakeDiscord hub;
   final String token;

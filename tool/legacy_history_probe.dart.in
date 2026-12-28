@@ -1,0 +1,124 @@
+// Instantiated by legacy_saved_probe.py. The public controller and its
+// transitive imports come from the original, unmodified canary.
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+import 'PUBLIC/crypto_service.dart';
+import 'PUBLIC/local_relay_node.dart';
+import 'PUBLIC/messenger_controller.dart';
+import 'PUBLIC/models.dart';
+import 'PUBLIC/relay_client.dart';
+import 'PUBLIC/storage.dart';
+import 'PUBLIC/transport.dart';
+import 'SUITE' as suite;
+
+class _OfflineRelay implements RelayClient {
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw const SocketException('No relay route in the mixed history fixture');
+}
+
+class _NoListener extends LocalRelayNode {
+  @override
+  Future<void> start(int port) async {}
+}
+
+typedef Json = Map<String, dynamic>;
+
+Future<Json> _exchange(
+  Directory root,
+  String target,
+  Json incoming,
+  Future<Json> Function(String, Json) ask,
+) async {
+  final disk = VaultStore(
+    vaultFileProvider: () async => File('${root.path}/vault'),
+    keyProvider: FileVaultKeyProvider(
+      fileProvider: () async => File('${root.path}/key'),
+    ),
+  );
+  final app = MessengerController(
+    vaultStore: disk,
+    relayClient: _OfflineRelay(),
+    localRelayNode: _NoListener(),
+    transportRegistryFactory: (_) async => TransportRegistry(const []),
+    lanAddressProvider: () async => const [],
+    dataRoot: () async => root,
+    enableLongPoll: false,
+    enablePairingBeacon: false,
+    loadNativeMatrixClient: false,
+    tdEngineFactory: () => null,
+  );
+  try {
+    await app.initialize(requireUnlock: true);
+    final me = app.identity!;
+    final peer = app.ownDevices.single;
+    expect(peer.deviceId, target);
+    final crypto = CryptoService(identityProvider: () => me);
+    var serial = 0;
+    Future<Json> outgoing(String type, String chat) async {
+      List<Json> pending() => app.queuedSyncEventsForTesting(type, target)
+          .where((item) => type == 'history_req'
+              ? (item['chats'] as List).single['chat'] == chat
+              : item['chat'] == chat)
+          .toList();
+      final time = Stopwatch()..start();
+      while (pending().isEmpty && time.elapsed < const Duration(seconds: 8)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(pending(), hasLength(1), reason: 'public $type $chat');
+      final event = pending().single;
+      if (type == 'history_req') {
+        expect((event['chats'] as List).single, {'chat': chat});
+      } else {
+        expect(event.containsKey('rid'), isFalse);
+        expect(event['more'], isFalse);
+        expect(event['messages'], hasLength(1));
+      }
+      final sealed = await crypto.encryptPayloadEnvelope(
+        kind: 'account_sync',
+        messageId: 'legacy-$type-${serial++}',
+        conversationId: crypto.conversationIdFor(target),
+        senderAccountId: me.accountId,
+        senderDeviceId: me.deviceId,
+        recipientDeviceId: target,
+        contact: peer,
+        plaintext: jsonEncode({'events': [event]}),
+        createdAt: me.createdAt,
+      );
+      return sealed.toJson();
+    }
+
+    await app.sendMessage(
+      contact: app.savedMessagesContact!,
+      body: 'Saved by public controller',
+    );
+    await app.processEnvelopesForTesting([
+      RelayEnvelope.fromJson(incoming),
+    ], failOnProcessingError: true);
+    final reply = await outgoing('history_page', 'saved');
+    app.askHistoryForTesting(target);
+    final mirror = app.groups.single;
+    expect(mirror.mirroredVia, target);
+    for (final chat in [
+      'saved',
+      app.contacts.single.deviceId,
+      'group:${mirror.groupId}',
+    ]) {
+      final response = await ask(chat, await outgoing('history_req', chat));
+      await app.processEnvelopesForTesting([
+        RelayEnvelope.fromJson(response),
+      ], failOnProcessingError: true);
+    }
+    await app.flushPendingChanges();
+    return reply;
+  } finally {
+    app.dispose();
+    await app.flushPendingChanges();
+  }
+}
+
+void main() {
+  suite.legacyHistoryForTesting = _exchange;
+  suite.registerMessengerControllerShard10();
+}

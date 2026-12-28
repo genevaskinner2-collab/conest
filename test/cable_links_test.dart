@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:conest/src/models.dart';
 import 'package:conest/src/net/cable_links.dart';
+import 'package:conest/src/net/iroh_hint_book.dart';
 import 'package:conest/src/net/link_interfaces.dart';
 import 'package:conest/src/net/link_table.dart';
 import 'package:conest/src/net/link_watcher.dart';
@@ -57,6 +58,7 @@ class Rig {
       },
       buildPing: () async {
         if (heldPayload != null) await heldPayload!.future;
+        if (!payloadReady) return const [];
         return [
           Uint8List.fromList(
             utf8.encode(
@@ -96,6 +98,8 @@ class Rig {
       },
       onConfirmed: confirmed.add,
       onDropped: dropped.addAll,
+      onFilePortWithdrawn: (entry, port) => withdrawn.add((entry, port)),
+      onProbeRetired: (id, device) => retired.add((id, device)),
       networkChanged: () async {
         networkChanges++;
         if (heldNetwork != null) await heldNetwork!.future;
@@ -120,12 +124,15 @@ class Rig {
   int beaconsFed = 0;
   int networkChanges = 0;
   bool probeAnswer = true;
+  bool payloadReady = true;
   bool enabled = true;
   void Function()? beforeId;
   void Function()? beforeClock;
   final probes = <(String, String, String)>[];
   final confirmed = <LinkEntry>[];
   final dropped = <LinkEntry>[];
+  final withdrawn = <(LinkEntry, int)>[];
+  final retired = <(String, String)>[];
   final logLines = <String>[];
 }
 
@@ -141,6 +148,54 @@ void main() {
   }
 
   group('cable discovery lifetime', () {
+    testWidgets('a relay still starting does not consume the cable ping', (
+      tester,
+    ) async {
+      rig.payloadReady = false;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.pingSocketsOpened, 1);
+      expect(rig.me.openSockets, 0);
+      expect(rig.pingsSeenByPeer, 0);
+      rig.payloadReady = true;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.pingSocketsOpened, 2);
+      expect(rig.pingsSeenByPeer, 2);
+      rig.links.dispose();
+    });
+
+    testWidgets('a delayed payload cannot write on the next ping socket', (
+      tester,
+    ) async {
+      final held = rig.heldPayload = Completer<void>();
+      await rig.links.onLinksChanged();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      expect(rig.me.openSockets, 0);
+      rig.heldPayload = null;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      held.complete();
+      await settle(tester);
+      expect(rig.pingSocketsOpened, 2);
+      expect(rig.pingsSeenByPeer, 2);
+      expect(rig.me.openSockets, 1);
+      rig.links.dispose();
+    });
+    testWidgets('a second ping shares a pending interface bind', (
+      tester,
+    ) async {
+      final hold = rig.heldBind = Completer<void>();
+      await rig.links.onLinksChanged();
+      await rig.links.pingNow();
+      expect(rig.pingSocketsOpened, 1);
+      hold.complete();
+      await settle(tester);
+      expect(rig.probes, hasLength(1));
+      rig.links.dispose();
+    });
+
     testWidgets('a list arriving after reset does not publish or ping', (
       tester,
     ) async {
@@ -413,6 +468,30 @@ void main() {
   });
 
   group('who is believed', () {
+    testWidgets('a retired receiving socket cannot borrow another link', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      for (final (host, index) in [
+        ('169.254.10.8', 8),
+        ('203.0.113.8', 7),
+        ('127.0.0.1', 7),
+      ]) {
+        expect(
+          rig.links.observeBeacon(
+            deviceId: 'dev-peer',
+            address: host,
+            relayPort: 7667,
+            ifIndex: index,
+          ),
+          isFalse,
+        );
+      }
+      expect(rig.probes, hasLength(1));
+      rig.links.dispose();
+    });
+
     testWidgets('a device that is no contact or group member changes nothing: '
         'no entry, no probe, no listing', (tester) async {
       await rig.links.onLinksChanged();
@@ -520,6 +599,138 @@ void main() {
   });
 
   group('cable probe lifetime', () {
+    testWidgets('a newer cable probe retires the older port correlation', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final old = rig.probes.single.$3;
+      expect(rig.links.awaitingReply(old, 'dev-peer'), isTrue);
+      rig.now = rig.now.add(const Duration(seconds: 30));
+      rig.links.observeBeacon(
+        deviceId: 'dev-peer',
+        address: rig.peer.address,
+        relayPort: 7667,
+        ifIndex: 7,
+      );
+      final current = rig.probes.last.$3;
+      expect(current, isNot(old));
+      expect(rig.links.probesInFlight, 1);
+      expect(rig.retired, [(old, 'dev-peer')]);
+      expect(rig.links.awaitingReply(old, 'dev-peer'), isFalse);
+      expect(rig.links.onProbeReply(current, 'dev-peer',
+          replyPorts: const LinkPorts(direct: 6767)), isTrue);
+      expect(rig.links.onProbeReply(old, 'dev-peer',
+          replyPorts: const LinkPorts(direct: 6868)), isFalse);
+      expect(rig.links.filePortsFor(rig.confirmed.single)?.direct, 6767);
+      rig.links.dispose();
+    });
+
+    testWidgets('a fresh beacon requests renewal after proof expiry', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer',
+          replyPorts: const LinkPorts(direct: 6767));
+      final entry = rig.confirmed.single;
+      rig.now = rig.now.add(const Duration(minutes: 11));
+      expect(rig.links.filePortsFor(entry), isNull);
+      for (var i = 0; i < 32; i++) {
+        rig.links.observeBeacon(
+          deviceId: 'dev-peer',
+          address: rig.peer.address,
+          relayPort: 7474,
+          ifIndex: 7,
+        );
+      }
+      expect(rig.probes, hasLength(2));
+      expect(entry.relayPort, 7667);
+      expect(rig.links.onProbeReply(rig.probes.last.$3, 'dev-peer',
+          replyPorts: const LinkPorts(iroh4: 45678)), isTrue);
+      expect(rig.withdrawn, [(entry, 6767)]);
+      expect(rig.links.filePortsFor(entry)?.direct, isNull);
+      expect(rig.links.candidateRoutes('dev-peer'), isNotEmpty);
+      rig.links.dispose();
+    });
+
+    testWidgets('a disabled or forgotten peer has no runtime cable route', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer');
+      expect(rig.links.candidateRoutes('dev-peer'), isNotEmpty);
+      rig.enabled = false;
+      expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
+      expect(rig.links.replyRoutes('dev-peer'), isEmpty);
+      expect(rig.links.freshHostsFor('dev-peer'), isEmpty);
+      rig.knownDevices.clear();
+      rig.enabled = true;
+      expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
+      expect(rig.links.replyRoutes('dev-peer'), isEmpty);
+      expect(rig.links.freshHostsFor('dev-peer'), isEmpty);
+      rig.links.dispose();
+    });
+    testWidgets('forgetting a peer retires proofs and outstanding reprobes', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.notePorts('dev-peer', {'direct': 6767});
+      expect(
+        rig.links.onProbeReply(
+          rig.probes.single.$3,
+          'dev-peer',
+          replyPorts: const LinkPorts(direct: 6767),
+        ),
+        isTrue,
+      );
+      final entry = rig.confirmed.single;
+      expect(rig.links.replacementFileEntry('dev-peer'), same(entry));
+      rig.now = rig.now.add(const Duration(seconds: 31));
+      rig.links.reprobeConfirmed();
+      final id = rig.probes.last.$3;
+      expect(rig.links.probeCurrent(id, 'dev-peer', entry.route), isTrue);
+      expect(rig.links.probeCurrent(id, 'dev-peer', entry.udpRoute), isFalse);
+      rig.links.forgetDevice('dev-peer');
+      expect(rig.retired, [(id, 'dev-peer')]);
+      expect(rig.links.probeCurrent(id, 'dev-peer', entry.route), isFalse);
+      expect(rig.links.onProbeReply(id, 'dev-peer'), isFalse);
+      expect(rig.links.hints.portsFor('dev-peer'), isNull);
+      expect(rig.links.filePortsFor(entry), isNull);
+      expect(rig.links.replacementFileEntry('dev-peer'), isNull);
+      expect(rig.dropped, [entry]);
+      rig.links.dispose();
+    });
+
+    testWidgets('a reassigned address retires the previous file proof', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.onProbeReply(
+        rig.probes.single.$3,
+        'dev-peer',
+        replyPorts: const LinkPorts(direct: 6767),
+      );
+      rig.now = rig.now.add(const Duration(minutes: 11));
+      rig.knownDevices.add('dev-new');
+      expect(
+        rig.links.observeBeacon(
+          deviceId: 'dev-new',
+          address: rig.peer.address,
+          relayPort: 7669,
+          ifIndex: 7,
+        ),
+        isTrue,
+      );
+      expect(rig.dropped, [rig.confirmed.single]);
+      expect(rig.links.replacementFileEntry('dev-peer'), isNull);
+      expect(rig.links.candidateRoutes('dev-new'), isEmpty);
+      rig.links.dispose();
+    });
+
     for (final change in ['replug', 'rename', 'addresses']) {
       testWidgets('a confirmed route needs a fresh probe after $change', (
         tester,
@@ -632,6 +843,8 @@ void main() {
         await rig.links.onLinksChanged();
         await settle(tester);
         final id = rig.probes.single.$3;
+        final route = rig.links.table.unconfirmedFor('dev-peer').single.route;
+        expect(rig.links.probeCurrent(id, 'dev-peer', route), isTrue);
         final listed = rig.interfaces.interfaces;
         switch (change) {
           case 'unplug':
@@ -661,6 +874,7 @@ void main() {
           case 'disable':
             rig.enabled = false;
         }
+        expect(rig.links.probeCurrent(id, 'dev-peer', route), isFalse);
         expect(rig.links.onProbeReply(id, 'dev-peer'), isFalse);
         expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
         expect(rig.confirmed, isEmpty);
@@ -801,8 +1015,14 @@ void main() {
       await rig.links.onLinksChanged();
       await tester.pump(const Duration(milliseconds: 50));
       rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer');
+      List<FreshHost> skewed() => rig.links.freshHostsFor(
+        'dev-peer',
+        healthyAt: (_) => rig.now.add(const Duration(seconds: 1)),
+      );
+      expect(skewed().single.at, rig.now);
       rig.now = rig.now.add(const Duration(minutes: 11));
       expect(rig.links.freshHostsFor('dev-peer'), isEmpty);
+      expect(skewed(), isEmpty);
       // The route answered a health check a minute ago.
       expect(
         rig.links
@@ -1002,6 +1222,48 @@ void main() {
   });
 
   group('Iroh hints', () {
+    testWidgets('each cable keeps the Iroh port its own probe proved', (
+      tester,
+    ) async {
+      final listed = rig.interfaces.interfaces;
+      rig.interfaces.interfaces = [
+        ...listed,
+        const RawInterface(name: 'usb0', index: 8, addresses: ['192.168.42.1']),
+      ];
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer',
+          replyPorts: const LinkPorts(iroh4: 41234));
+      rig.now = rig.now.add(const Duration(seconds: 1));
+      rig.links.observeBeacon(
+        deviceId: 'dev-peer',
+        address: '192.168.42.2',
+        relayPort: 7667,
+        ifIndex: 8,
+      );
+      rig.links.onProbeReply(rig.probes.last.$3, 'dev-peer',
+          replyPorts: const LinkPorts(iroh4: 42345));
+      rig.links.notePorts('dev-peer', {'iroh4': 43456});
+      List<String> dial() => rig.links.irohHints(
+        deviceId: 'dev-peer',
+        stored: const [],
+        lanHints: [
+          const PeerEndpoint(kind: PeerRouteKind.lan, host: '169.254.20.2', port: 7667),
+          const PeerEndpoint(kind: PeerRouteKind.lan, host: '192.168.77.1', port: 7667),
+        ],
+        healthOf: (route) => PeerRouteHealth(
+          route: route,
+          available: true,
+          latency: null,
+          checkedAt: rig.now.add(const Duration(seconds: 1)),
+        ),
+      );
+      expect(dial(), ['192.168.42.2:42345', '169.254.20.2:41234']);
+      rig.interfaces.interfaces = listed;
+      await rig.links.onLinksChanged();
+      expect(dial(), ['169.254.20.2:41234']);
+      rig.links.dispose();
+    });
     testWidgets('a confirmed cable host and a healthy LAN host come first, '
         'with the ports the contact told us', (tester) async {
       await rig.links.onLinksChanged();
@@ -1103,6 +1365,62 @@ void main() {
   });
 
   group('probes that found no room', () {
+    testWidgets('the oldest expiry releases a slot without another event', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final first = rig.probes.single.$3;
+      rig.now = rig.now.add(const Duration(seconds: 10));
+      for (var i = 1; i <= 4; i++) {
+        rig.knownDevices.add('dev-$i');
+        rig.links.observeBeacon(
+          deviceId: 'dev-$i',
+          address: '169.254.40.$i',
+          relayPort: 7667,
+          ifIndex: 7,
+        );
+      }
+      expect(rig.probes, hasLength(4));
+      rig.now = rig.now.add(const Duration(seconds: 50));
+      await tester.pump(const Duration(seconds: 50));
+      expect(rig.probes.last.$1, 'dev-4');
+      expect(rig.links.probesInFlight, 4);
+      expect(rig.retired, [(first, 'dev-peer')]);
+      expect(rig.links.onProbeReply(first, 'dev-peer'), isFalse);
+      rig.links.dispose();
+    });
+
+    testWidgets('a confirmed route can queue a new proof after a change', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer');
+      rig.now = rig.now.add(const Duration(seconds: 31));
+      for (var i = 1; i <= 4; i++) {
+        rig.knownDevices.add('dev-$i');
+        rig.links.observeBeacon(
+          deviceId: 'dev-$i',
+          address: '169.254.40.$i',
+          relayPort: 7667,
+          ifIndex: 7,
+        );
+      }
+      rig.links.reprobeConfirmed();
+      expect(rig.probes, hasLength(5));
+      rig.links.onProbeReply(rig.probes[1].$3, 'dev-1');
+      expect(rig.probes, hasLength(6));
+      expect(rig.probes.last.$1, 'dev-peer');
+      final id = rig.probes.last.$3;
+      for (var i = 0; i < 3; i++) {
+        rig.links.noteRouteOutcome(rig.confirmed.first.route, false);
+      }
+      expect(rig.retired, [(id, 'dev-peer')]);
+      expect(rig.links.onProbeReply(id, 'dev-peer'), isFalse);
+      rig.links.dispose();
+    });
+
     testWidgets('wait and go when an answer frees a place', (tester) async {
       await rig.links.onLinksChanged();
       await tester.pump(const Duration(seconds: 6));

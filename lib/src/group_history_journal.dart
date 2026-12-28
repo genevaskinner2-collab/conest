@@ -240,6 +240,24 @@ class GroupHistoryJournal {
     ]);
   }
 
+  /// Follow an exact signed author anchor past the entire contiguous
+  /// segment already in the journal. Return the anchor itself if absent,
+  /// or null at the root and on mismatched authors.
+  Future<String?> firstMissingPredecessor(String author, String anchor) async =>
+      await _request('firstMissing', [author, anchor]) as String?;
+
+  /// An exact held event or the one predecessor named by the first
+  /// verified link may extend the chain. A sequence number never suffices.
+  Future<bool> onSignedChain({
+    required String author,
+    required String anchor,
+    required int anchorSequence,
+    required String candidate,
+    required int sequence,
+  }) async => await _request('onChain', [
+    author, anchor, anchorSequence, candidate, sequence,
+  ]) as bool;
+
   /// Inclusive, contiguous verified ranges. The next page starts after the
   /// previous page's final end; gaps remain visible even with reordered arrival.
   Future<List<({int start, int end})>> rangesForAuthor(
@@ -328,6 +346,10 @@ class _JournalWorker {
   final _cipher = Chacha20.poly1305Aead();
   final _entries = <String, _JournalEntry>{};
   final _authors = SplayTreeMap<String, SplayTreeMap<int, _JournalEntry>>();
+  // One inclusive end -> start pair per contiguous run of authenticated
+  // events. Rebuilt on open and advanced only after signature, predecessor
+  // and durability checks. A gap never supplies evidence for the other side.
+  final _runs = <String, SplayTreeMap<int, int>>{};
   final _ordered = <_JournalEntry>[];
   final _authorHeads = <String, _JournalEntry>{};
   final _sourceMessages = <String, _JournalEntry>{};
@@ -514,6 +536,14 @@ class _JournalWorker {
     final author = _authors[event.authorDeviceId] ??=
         SplayTreeMap<int, _JournalEntry>();
     author[event.sequence] = entry;
+    final runs = _runs[entry.author] ??= SplayTreeMap<int, int>();
+    final start = runs.remove(entry.sequence - 1) ?? entry.sequence;
+    final right = runs.firstKeyAfter(entry.sequence);
+    if (right != null && runs[right] == entry.sequence + 1) {
+      runs[right] = start;
+    } else {
+      runs[entry.sequence] = start;
+    }
     if ((_authorHeads[event.authorDeviceId]?.sequence ?? 0) < event.sequence) {
       _authorHeads[event.authorDeviceId] = entry;
     }
@@ -789,6 +819,30 @@ class _JournalWorker {
           key = _authors.firstKeyAfter(key);
         }
         return authors;
+      case 'firstMissing':
+      case 'onChain':
+        final missing = operation == 'firstMissing';
+        final author = args[0] as String;
+        final anchor = _entries[args[1]];
+        if (anchor == null) return missing ? args[1] : false;
+        if (anchor.author != author) return missing ? null : false;
+        final runs = _runs[author]!;
+        final end = runs.firstKeyAfter(anchor.sequence - 1)!;
+        final start = runs[end]!;
+        final rows = _authors[author]!;
+        final predecessor = rows[start]!.previousId;
+        if (missing) return predecessor;
+        final sequence = args[4] as int;
+        if (anchor.sequence != args[2] ||
+            sequence > anchor.sequence ||
+            sequence < 1 ||
+            sequence < start - 1) {
+          return false;
+        }
+        final expected = sequence == start - 1
+            ? predecessor
+            : rows[sequence]?.id;
+        return expected != null && expected == args[3];
       case 'ranges':
         final after = args[1] as int;
         final limit = args[2] as int;
@@ -796,16 +850,14 @@ class _JournalWorker {
         if (after < 0 || after > groupEventMaxCounter) {
           throw ArgumentError('Invalid range cursor.');
         }
-        final sequences = _authors[args[0]]?.keys ?? const <int>[];
+        final runs = _runs[args[0]];
         final ranges = <List<int>>[];
-        for (final sequence in sequences) {
-          if (sequence <= after) continue;
-          if (ranges.isNotEmpty && ranges.last[1] == sequence - 1) {
-            ranges.last[1] = sequence;
-          } else {
-            if (ranges.length == limit) break;
-            ranges.add([sequence, sequence]);
-          }
+        if (runs == null) return ranges;
+        var end = runs.firstKeyAfter(after);
+        while (end != null && ranges.length < limit) {
+          final start = runs[end]!;
+          ranges.add([start <= after ? after + 1 : start, end]);
+          end = runs.firstKeyAfter(end);
         }
         return ranges;
       case 'range':

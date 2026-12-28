@@ -96,7 +96,8 @@ void main() {
       final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final ingressPort = reserved.port;
       await reserved.close();
-      final node = LocalRelayNode()..attachmentHttpPort = directPort;
+      expect(directPort, isNotNull);
+      final node = LocalRelayNode()..onAttachmentSocket = direct.serveShared;
       var relayStores = 0;
       node.onEnvelopeStored = (_, _) => relayStores++;
       addTearDown(node.stop);
@@ -127,6 +128,62 @@ void main() {
       expect(blocks.last.ciphertext, bytes);
       expect(relayStores, 0);
       expect(node.attachmentIngressPort, ingressPort);
+    },
+  );
+
+  test(
+    'shared HTTP keeps the client socket and closes interrupted PUTs',
+    () async {
+      final channel = HttpLanDirectChannel()..onEnvelope = (_) async {};
+      addTearDown(channel.stop);
+      expect(await channel.start(), isNotNull);
+      final relay = LocalRelayNode();
+      addTearDown(relay.stop);
+      final accepted = Completer<int>();
+      var connections = 0;
+      relay.onAttachmentSocket = (socket, input) {
+        connections++;
+        if (!accepted.isCompleted) accepted.complete(socket.remotePort);
+        return channel.serveShared(socket, input);
+      };
+      final loopback = InternetAddress.loopbackIPv4;
+      final reserved = await ServerSocket.bind(loopback, 0);
+      final port = reserved.port;
+      await reserved.close();
+      await relay.start(port);
+      final socket = await Socket.connect(loopback, port);
+      addTearDown(socket.destroy);
+      final done = socket.drain<void>();
+      socket.write('PU');
+      await socket.flush();
+      socket.write(
+        'T /v1/chunk HTTP/1.1\r\nHost: localhost\r\n'
+        'Content-Length: 1048576\r\n\r\n{}',
+      );
+      await socket.flush();
+      expect(await accepted.future, socket.port);
+      await channel.stop();
+      await done.timeout(const Duration(seconds: 2));
+      expect(channel.acceptedEnvelopeCount, 0);
+
+      // Rebinding the direct listener must not strand the shared port.
+      expect(await channel.start(), isNotNull);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      expect(await _putRaw(port, _envelope(1), client), HttpStatus.accepted);
+      final request = await client.putUrl(
+        Uri.parse('http://127.0.0.1:$port/v1/chunk'),
+      );
+      request.headers.chunkedTransferEncoding = true;
+      final body = utf8.encode(jsonEncode(_envelope(2).toJson()));
+      request.add(body.sublist(0, 3));
+      await request.flush();
+      request.add(body.sublist(3));
+      final response = await request.close();
+      await response.drain<void>();
+      expect(response.statusCode, HttpStatus.accepted);
+      expect(channel.acceptedEnvelopeCount, 2);
+      expect(connections, 2, reason: 'Reuse the shared HTTP connection');
     },
   );
 

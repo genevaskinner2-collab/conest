@@ -5,6 +5,7 @@
 /// last.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart' as crypto;
@@ -236,8 +237,94 @@ class NetworkHistory {
 
   final Map<String, NetworkRecord> _records = {};
   String? _currentId;
+  Object? _observation;
+  Object? _reading;
+  Completer<void>? _next;
+  static final _v4 = RegExp(r'^\d+\.\d+\.\d+\.\d+$');
 
-  NetworkRecord? get current => _records[_currentId];
+  // Outcomes received during an interface change cannot be attributed to
+  // the old network simply because the new addresses are still pending.
+  NetworkRecord? get current =>
+      _observation == null ? _records[_currentId] : null;
+
+  void _wakeNext() {
+    _next?.complete();
+    _next = null;
+  }
+
+  void cancelObservation() {
+    _observation = null;
+    _reading = null;
+    _currentId = null;
+    _wakeNext();
+  }
+
+  /// One address listing and one trailing request. A later event retires
+  /// an older result even if the device has returned to the same interface.
+  Future<bool> observe(
+    String label, {
+    required Future<List<String>> Function() addresses,
+    required NetworkCostClass cost,
+    required DateTime Function() now,
+  }) async {
+    final lower = label.toLowerCase();
+    final turn = _observation = Object();
+    _wakeNext();
+    if (lower.contains('none') || cost == NetworkCostClass.offline) {
+      _observation = null;
+      _currentId = null;
+      return false;
+    }
+    if (_reading != null) {
+      final next = _next = Completer<void>();
+      await next.future;
+      if (!identical(_observation, turn)) return false;
+    }
+    _reading = turn;
+    try {
+      List<String> listed;
+      try {
+        listed = await addresses();
+      } catch (_) {
+        listed = const [];
+      }
+      if (!identical(_observation, turn)) return false;
+      final subnets = [
+        for (final address in listed)
+          if (_v4.hasMatch(address))
+            address.substring(0, address.lastIndexOf('.')),
+      ];
+      final kind = lower.contains('wifi')
+          ? 'wifi'
+          : lower.contains('ethernet')
+          ? 'ethernet'
+          : lower.contains('mobile')
+          ? 'mobile'
+          : lower.contains('bluetooth')
+          ? 'bluetooth'
+          : lower.contains('vpn')
+          ? 'vpn'
+          : subnets.isNotEmpty
+          ? 'wifi'
+          : 'other';
+      final at = now();
+      if (!identical(_observation, turn)) return false;
+      enter(
+        kind: kind,
+        lanSubnets: kind == 'mobile' ? const [] : subnets,
+        vpn: lower.contains('vpn'),
+        cost: cost,
+        now: at,
+      );
+      return true;
+    } finally {
+      if (identical(_observation, turn)) _observation = null;
+      if (identical(_reading, turn)) {
+        _reading = null;
+        _wakeNext();
+      }
+    }
+  }
 
   List<NetworkRecord> get networks =>
       _records.values.toList()

@@ -30,16 +30,15 @@ use matrix_sdk::{
             registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
         },
     },
-    reqwest::Url,
     config::SyncSettings,
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
+    reqwest::Url,
     room::MessagesOptions,
     ruma::{
         OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, TransactionId, UInt,
         api::client::{
             receipt::create_receipt::v3::ReceiptType,
-            uiaa,
-            to_device::send_event_to_device::v3::Request as ToDeviceRequest,
+            to_device::send_event_to_device::v3::Request as ToDeviceRequest, uiaa,
         },
         events::{
             ToDeviceEventType,
@@ -77,6 +76,145 @@ static EVENTS: LazyLock<(Mutex<VecDeque<String>>, Condvar)> =
 /// Bound on queued events: a stalled reader must not grow memory without end.
 const MAX_QUEUED_EVENTS: usize = 4096;
 
+/// An invocation belongs to the exact login that accepted it. A local
+/// replacement may use the same Matrix user and device. The opaque tag
+/// travels only over the process-local event queue, never to the server.
+/// Legacy libraries/callers omit it. The serial still retires their tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClientScope {
+    tag: Option<u128>,
+    serial: u64,
+}
+
+static OWNER: Mutex<ClientScope> = Mutex::new(ClientScope {
+    tag: None,
+    serial: 0,
+});
+// A verification stream can be idle forever. Wake it on retirement even
+// when there is no further traffic from the previous Matrix session.
+static RETIRED: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+// Keep filesystem cleanup away from the admission lock and serialize it
+// with creating a fresh login store. Only runtime workers take this lock.
+static STORE_EDITS: Mutex<()> = Mutex::new(());
+
+impl ClientScope {
+    fn tag(request: &Value, field: &str) -> Result<Option<u128>> {
+        let Some(raw) = request.get(field) else {
+            return Ok(None);
+        };
+        let text = raw.as_str().context("invalid Matrix session tag")?;
+        if text.len() != 24 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(anyhow!("invalid Matrix session tag"));
+        }
+        Ok(Some(u128::from_str_radix(text, 16)?))
+    }
+
+    fn next(self, tag: Option<u128>) -> Self {
+        Self {
+            tag,
+            serial: self.serial.wrapping_add(1),
+        }
+    }
+
+    fn transition(self, op: &str, request: &Value) -> Result<Self> {
+        let tag = Self::tag(request, "clientScope")?;
+        let login = matches!(op, "login_password" | "oauth_start" | "restore");
+        if request["retireClient"] == true {
+            if op != "stop_sync" || tag.is_none() || tag != self.tag {
+                return Err(anyhow!("Matrix client already retired"));
+            }
+            return Ok(self.next(None));
+        }
+        if login && tag.is_some() {
+            if tag == self.tag || Self::tag(request, "previousScope")? != self.tag {
+                return Err(anyhow!("Matrix login superseded"));
+            }
+        } else if self.tag != tag && self.tag.is_some() {
+            return Err(anyhow!("another Matrix profile owns the client"));
+        } else if tag.is_some() && self.tag.is_none() && self.serial != 0 {
+            // Before the first login callers can probe the library with
+            // rooms. Once retired, an old queued call must never claim
+            // the empty slot or interfere with the next profile's login.
+            return Err(anyhow!("not signed in to Matrix"));
+        }
+        if login || self.tag != tag {
+            Ok(self.next(tag))
+        } else {
+            Ok(self)
+        }
+    }
+
+    fn guard(self) -> Result<std::sync::MutexGuard<'static, Self>> {
+        let owner = OWNER
+            .lock()
+            .map_err(|_| anyhow!("Matrix owner lock poisoned"))?;
+        if *owner != self {
+            return Err(anyhow!("Matrix session retired"));
+        }
+        Ok(owner)
+    }
+
+    fn current(self) -> bool {
+        self.guard().is_ok()
+    }
+
+    fn require(self) -> Result<()> {
+        self.guard().map(drop)
+    }
+
+    fn watch(self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut retired = RETIRED.subscribe();
+        if self.current() {
+            RUNTIME.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = retired.changed() => (),
+                    _ = task => (),
+                }
+            });
+        }
+    }
+
+    fn client(self) -> Result<Client> {
+        let _owner = self.guard()?;
+        client()
+    }
+
+    fn pending_oauth(self) -> Result<Option<(Client, CsrfToken, String)>> {
+        let _owner = self.guard()?;
+        Ok(take_pending_oauth())
+    }
+
+    fn publish(self, mut event: Value) {
+        if let Some(tag) = self.tag {
+            event["clientScope"] = json!(format!("{tag:024x}"));
+        }
+        push_event(event);
+    }
+
+    fn emit(self, event: Value) {
+        if self.current() {
+            self.publish(event);
+        }
+    }
+}
+
+/// Caller holds OWNER. Retiring a local profile never logs out on the
+/// server and never deletes its store.
+fn detach_client() {
+    RETIRED.send_replace(());
+    stop_sync();
+    replace_task(&SESSION_TASK, None);
+    if let Ok(mut client) = CLIENT.lock() {
+        *client = None;
+    }
+    if let Ok(mut name) = STORE_NAME.lock() {
+        name.clear();
+    }
+    drop(take_pending_oauth());
+}
+
 fn push_event(value: Value) {
     let (queue, ready) = &*EVENTS;
     if let Ok(mut queue) = queue.lock() {
@@ -106,9 +244,35 @@ pub fn call(request: Value) -> Result<()> {
         .context("missing Matrix operation")?
         .to_owned();
     let request_id = request["requestId"].as_str().unwrap_or_default().to_owned();
+    // Claim a transition before queueing work. A slow login cannot
+    // attach itself after a subsequent login or profile retirement.
+    let scope = {
+        let mut current = OWNER
+            .lock()
+            .map_err(|_| anyhow!("Matrix owner lock poisoned"))?;
+        let prior = *current;
+        let next = prior.transition(&op, &request)?;
+        if next != prior {
+            detach_client();
+            *current = next;
+        }
+        if request["retireClient"] == true {
+            drop(current);
+            prior.publish(
+                json!({"type": "result", "requestId": request_id, "ok": true, "value": {}}),
+            );
+            return Ok(());
+        }
+        next
+    };
     RUNTIME.spawn(async move {
-        let outcome = run(&op, &request).await;
-        push_event(match outcome {
+        let outcome = run(scope, &op, &request).await;
+        let outcome = if scope.current() || matches!(op.as_str(), "logout" | "forget") {
+            outcome
+        } else {
+            Err(anyhow!("Matrix session retired"))
+        };
+        scope.publish(match outcome {
             Ok(value) => json!({"type": "result", "requestId": request_id, "ok": true, "value": value}),
             Err(error) => {
                 json!({"type": "result", "requestId": request_id, "ok": false, "error": format!("{error:#}")})
@@ -135,7 +299,11 @@ fn text<'a>(request: &'a Value, field: &str) -> Result<&'a str> {
 /// Each fresh login gets its own store under the root: the crypto store is
 /// bound to one account and device, and a store left by an earlier session
 /// would refuse the new one.
-fn fresh_store(request: &Value) -> Result<String> {
+fn fresh_store(scope: ClientScope, request: &Value) -> Result<String> {
+    let _edit = STORE_EDITS
+        .lock()
+        .map_err(|_| anyhow!("Matrix store closed"))?;
+    scope.require()?;
     let root = Path::new(text(request, "storePath")?);
     let name = format!("s{}", TransactionId::new());
     std::fs::create_dir_all(root.join(&name))?;
@@ -144,7 +312,13 @@ fn fresh_store(request: &Value) -> Result<String> {
 
 /// Removes every store under the root except `keep`. Best effort: a store
 /// still open on some platforms is retried at the next login.
-fn prune_stores(request: &Value, keep: &str) {
+fn prune_stores(scope: ClientScope, request: &Value, keep: &str) {
+    let Ok(_edit) = STORE_EDITS.lock() else {
+        return;
+    };
+    if !scope.current() {
+        return;
+    }
     let Ok(root) = text(request, "storePath") else {
         return;
     };
@@ -152,6 +326,9 @@ fn prune_stores(request: &Value, keep: &str) {
         return;
     };
     for entry in entries.flatten() {
+        if !scope.current() {
+            break;
+        }
         if entry.file_name().to_str() == Some(keep) {
             continue;
         }
@@ -208,29 +385,32 @@ fn oauth_registration(redirect_uri: &Url) -> Result<ClientRegistrationData> {
     Ok(Raw::new(&metadata)?.into())
 }
 
-fn install(client: Client, store: String) -> Result<()> {
+fn install(scope: ClientScope, client: Client, store: String) -> Result<()> {
+    let _owner = scope.guard()?;
     stop_sync();
     *STORE_NAME
         .lock()
         .map_err(|_| anyhow!("Matrix store lock poisoned"))? = store;
     // Another of the user's sessions asks to verify this one. Other people
     // ask in a direct chat (below), never this way.
-    client.add_event_handler(|event: ToDeviceKeyVerificationRequestEvent, client: Client| async move {
-        if client.user_id() != Some(&*event.sender) {
-            return;
-        }
-        push_event(json!({
-            "type": "verification_request",
-            "userId": event.sender.to_string(),
-            "flowId": event.content.transaction_id.to_string(),
-            "fromDevice": event.content.from_device.to_string(),
-        }));
-    });
+    client.add_event_handler(
+        move |event: ToDeviceKeyVerificationRequestEvent, client: Client| async move {
+            if client.user_id() != Some(&*event.sender) {
+                return;
+            }
+            scope.emit(json!({
+                "type": "verification_request",
+                "userId": event.sender.to_string(),
+                "flowId": event.content.transaction_id.to_string(),
+                "fromDevice": event.content.from_device.to_string(),
+            }));
+        },
+    );
     // Another user asks to verify us, in a direct chat (as Element does):
     // only in a chat with just the two of us, and only while the request
     // is still open (old ones come back with history after a sign-in).
     client.add_event_handler(
-        |event: OriginalSyncRoomMessageEvent, room: matrix_sdk::Room, client: Client| async move {
+        move |event: OriginalSyncRoomMessageEvent, room: matrix_sdk::Room, client: Client| async move {
             let MessageType::VerificationRequest(content) = &event.content.msgtype else {
                 return;
             };
@@ -256,7 +436,7 @@ fn install(client: Client, store: String) -> Result<()> {
             if !open {
                 return;
             }
-            push_event(json!({
+            scope.emit(json!({
                 "type": "verification_request",
                 "userId": event.sender.to_string(),
                 "flowId": event.event_id.to_string(),
@@ -279,11 +459,11 @@ fn install(client: Client, store: String) -> Result<()> {
             match change {
                 SessionChange::TokensRefreshed => {
                     if let Ok(session) = session_json(&watcher) {
-                        push_event(json!({"type": "session", "session": session}));
+                        scope.emit(json!({"type": "session", "session": session}));
                     }
                 }
                 SessionChange::UnknownToken(_) => {
-                    push_event(json!({"type": "session_revoked"}));
+                    scope.emit(json!({"type": "session_revoked"}));
                 }
             }
         }
@@ -313,23 +493,36 @@ fn take_pending_oauth() -> Option<(Client, CsrfToken, String)> {
 
 /// Drops the installed client and deletes its store: after a sign-out, a
 /// revoked session, or when the user gives up on an unreachable server.
-async fn forget(request: &Value) {
-    stop_sync();
-    replace_task(&SESSION_TASK, None);
-    if let Some((pending, state, _)) = take_pending_oauth() {
-        pending.oauth().abort_login(&state).await;
-    }
-    if let Ok(mut client) = CLIENT.lock() {
-        *client = None;
-    }
-    let store = STORE_NAME
-        .lock()
-        .map(|mut name| std::mem::take(&mut *name))
-        .unwrap_or_default();
-    if !store.is_empty() {
-        if let Ok(root) = text(request, "storePath") {
-            let _ = std::fs::remove_dir_all(Path::new(root).join(store));
+async fn forget(scope: ClientScope, request: &Value) {
+    let pending = {
+        let Ok(_edit) = STORE_EDITS.lock() else {
+            return;
+        };
+        let Ok(mut owner) = scope.guard() else {
+            return;
+        };
+        *owner = scope.next(scope.tag);
+        RETIRED.send_replace(());
+        stop_sync();
+        replace_task(&SESSION_TASK, None);
+        let pending = take_pending_oauth();
+        if let Ok(mut client) = CLIENT.lock() {
+            *client = None;
         }
+        let store = STORE_NAME
+            .lock()
+            .map(|mut name| std::mem::take(&mut *name))
+            .unwrap_or_default();
+        drop(owner);
+        if !store.is_empty() {
+            if let Ok(root) = text(request, "storePath") {
+                let _ = std::fs::remove_dir_all(Path::new(root).join(store));
+            }
+        }
+        pending
+    };
+    if let Some((client, state, _)) = pending {
+        client.oauth().abort_login(&state).await;
     }
 }
 
@@ -358,10 +551,11 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
     })
 }
 
-async fn run(op: &str, request: &Value) -> Result<Value> {
+async fn run(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
+    scope.require()?;
     match op {
         "login_password" => {
-            let store = fresh_store(request)?;
+            let store = fresh_store(scope, request)?;
             let client = build_client(request, text(request, "homeserver")?, &store).await?;
             let mut login = client
                 .matrix_auth()
@@ -370,25 +564,28 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             if let Some(device_id) = request["deviceId"].as_str() {
                 login = login.device_id(device_id);
             }
+            scope.require()?;
             login.send().await?;
-            install(client.clone(), store.clone())?;
-            prune_stores(request, &store);
+            install(scope, client.clone(), store.clone())?;
+            prune_stores(scope, request, &store);
             session_json(&client)
         }
         "oauth_start" => {
-            if let Some((pending, state, _)) = take_pending_oauth() {
+            if let Some((pending, state, _)) = scope.pending_oauth()? {
                 pending.oauth().abort_login(&state).await;
             }
-            let store = fresh_store(request)?;
+            let store = fresh_store(scope, request)?;
             let client = build_client(request, text(request, "homeserver")?, &store).await?;
             let redirect_uri = Url::parse(text(request, "redirectUri")?)?;
             let device_id = request["deviceId"].as_str().map(OwnedDeviceId::from);
             let registration = oauth_registration(&redirect_uri)?;
+            scope.require()?;
             let authorization = client
                 .oauth()
                 .login(redirect_uri, device_id, Some(registration), None)
                 .build()
                 .await?;
+            let _owner = scope.guard()?;
             *PENDING_OAUTH
                 .lock()
                 .map_err(|_| anyhow!("Matrix sign-in lock poisoned"))? =
@@ -396,21 +593,28 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({"url": authorization.url.to_string()}))
         }
         "oauth_finish" => {
-            let (client, _, store) =
-                take_pending_oauth().context("no browser sign-in in progress")?;
+            let (client, _, store) = scope
+                .pending_oauth()?
+                .context("no browser sign-in in progress")?;
             let callback = Url::parse(text(request, "callbackUrl")?)?;
             client.oauth().finish_login(callback.into()).await?;
-            install(client.clone(), store.clone())?;
-            prune_stores(request, &store);
+            install(scope, client.clone(), store.clone())?;
+            prune_stores(scope, request, &store);
             session_json(&client)
         }
         "oauth_abort" => {
-            if let Some((pending, state, _)) = take_pending_oauth() {
+            if let Some((pending, state, _)) = scope.pending_oauth()? {
                 pending.oauth().abort_login(&state).await;
             }
             Ok(json!({}))
         }
         "restore" => {
+            {
+                let _edit = STORE_EDITS
+                    .lock()
+                    .map_err(|_| anyhow!("Matrix store closed"))?;
+                scope.require()?;
+            }
             let session = &request["session"];
             let store = session["store"].as_str().unwrap_or_default().to_owned();
             let client = build_client(request, text(session, "homeserver")?, &store).await?;
@@ -429,25 +633,28 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
                 .into(),
                 None => MatrixSession { meta, tokens }.into(),
             };
+            scope.require()?;
             client
                 .restore_session_with(auth, RoomLoadSettings::default())
                 .await?;
-            install(client.clone(), store)?;
+            install(scope, client.clone(), store)?;
             session_json(&client)
         }
         "start_sync" => {
             // Replacing aborts the previous loop: two overlapping starts must
             // not leave a detached loop delivering every event twice.
-            let handle = RUNTIME.spawn(sync_loop(client()?));
+            let _owner = scope.guard()?;
+            let handle = RUNTIME.spawn(sync_loop(scope, client()?));
             replace_task(&SYNC_TASK, Some(handle));
             Ok(json!({}))
         }
         "stop_sync" => {
+            let _owner = scope.guard()?;
             stop_sync();
             Ok(json!({}))
         }
         "rooms" => {
-            let client = client()?;
+            let client = scope.client()?;
             let mut rooms = Vec::new();
             for room in client.joined_rooms() {
                 rooms.push(room_summary(&room, false).await);
@@ -458,7 +665,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({"rooms": rooms}))
         }
         "messages" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let mut options = MessagesOptions::backward();
             options.limit = UInt::from(request["limit"].as_u64().unwrap_or(30).min(100) as u32);
             options.from = request["from"].as_str().map(str::to_owned);
@@ -471,7 +678,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({"events": events, "end": page.end}))
         }
         "send_text" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let sent = room
                 .send(RoomMessageEventContent::text_plain(text(request, "body")?))
                 .await?;
@@ -480,28 +687,28 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
         "send_raw" => {
             // Any message-like event (replies, edits, reactions); the SDK
             // encrypts it in encrypted rooms.
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let sent = room
                 .send_raw(text(request, "type")?, request["content"].clone())
                 .await?;
             Ok(json!({"eventId": sent.response.event_id.to_string()}))
         }
         "redact" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let event_id: OwnedEventId = text(request, "eventId")?.parse()?;
             room.redact(&event_id, request["reason"].as_str(), None)
                 .await?;
             Ok(json!({}))
         }
         "read_receipt" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let event_id: OwnedEventId = text(request, "eventId")?.parse()?;
             room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, event_id)
                 .await?;
             Ok(json!({}))
         }
         "member" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
             let member = room.get_member(&user_id).await?;
             Ok(json!({
@@ -510,8 +717,9 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             }))
         }
         "send_file" => {
-            let room = room(&client()?, request)?;
+            let room = room(&scope.client()?, request)?;
             let data = tokio::fs::read(text(request, "path")?).await?;
+            scope.require()?;
             let mime: mime::Mime = request["mimeType"]
                 .as_str()
                 .unwrap_or("application/octet-stream")
@@ -533,15 +741,26 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
                 )),
                 _ => MediaFormat::File,
             };
-            let data = client()?
+            let data = scope
+                .client()?
                 .media()
                 .get_media_content(&MediaRequestParameters { source, format }, true)
                 .await?;
             // Written aside and renamed, so a partial file never looks done.
             let path = text(request, "path")?;
-            let partial = format!("{path}.part");
-            tokio::fs::write(&partial, &data).await?;
-            tokio::fs::rename(&partial, path).await?;
+            let partial = format!("{path}.{}.part", TransactionId::new());
+            scope.require()?;
+            let result: Result<()> = async {
+                tokio::fs::write(&partial, &data).await?;
+                scope.require()?;
+                tokio::fs::rename(&partial, path).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(error);
+            }
             Ok(json!({"bytes": data.len()}))
         }
         "send_to_device" => {
@@ -558,7 +777,8 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
                 .as_str()
                 .map(Into::into)
                 .unwrap_or_else(TransactionId::new);
-            client()?
+            scope
+                .client()?
                 .send(ToDeviceRequest::new_raw(
                     ToDeviceEventType::from(text(request, "type")?),
                     transaction,
@@ -568,7 +788,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         "recovery_state" => {
-            let client = client()?;
+            let client = scope.client()?;
             let encryption = client.encryption();
             let cross_signing = encryption.cross_signing_status().await;
             Ok(json!({
@@ -580,7 +800,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             // Creates cross-signing keys if the account has none, then secret
             // storage and key backup; the returned key is the only way to
             // read history on a new device without another signed-in one.
-            let client = client()?;
+            let client = scope.client()?;
             let encryption = client.encryption();
             if encryption.secret_storage().is_enabled().await? {
                 // A new store would replace the key the user already has.
@@ -596,7 +816,9 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
                     (error.as_uiaa_response(), request["password"].as_str())
                 else {
                     return Err(match error.as_uiaa_response() {
-                        Some(_) => anyhow!("M_CONEST_NEEDS_PASSWORD: the server asks for your password"),
+                        Some(_) => {
+                            anyhow!("M_CONEST_NEEDS_PASSWORD: the server asks for your password")
+                        }
                         None => error.into(),
                     });
                 };
@@ -624,7 +846,8 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({"recoveryKey": key}))
         }
         "recover" => {
-            client()?
+            scope
+                .client()?
                 .encryption()
                 .recovery()
                 .recover(text(request, "recoveryKey")?)
@@ -633,7 +856,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
         }
         "verify_own_session" => {
             // Ask another signed-in session of this account to verify us.
-            let client = client()?;
+            let client = scope.client()?;
             let user_id = client.user_id().context("not signed in")?.to_owned();
             let identity = client
                 .encryption()
@@ -642,13 +865,13 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
                 .context("set up recovery or cross-signing first")?;
             let request = identity.request_verification().await?;
             let flow_id = request.flow_id().to_owned();
-            RUNTIME.spawn(watch_request(request));
+            scope.watch(watch_request(scope, request));
             Ok(json!({"flowId": flow_id}))
         }
         "verify_user" => {
             // Verify another user (in a direct chat with them, created if
             // needed), as Element X does.
-            let client = client()?;
+            let client = scope.client()?;
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
             let identity = match client.encryption().get_user_identity(&user_id).await? {
                 Some(identity) => Some(identity),
@@ -658,11 +881,11 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             .context("this user has not set up cross-signing yet")?;
             let request = identity.request_verification().await?;
             let flow_id = request.flow_id().to_owned();
-            RUNTIME.spawn(watch_request(request));
+            scope.watch(watch_request(scope, request));
             Ok(json!({"flowId": flow_id}))
         }
         "user_verified" => {
-            let client = client()?;
+            let client = scope.client()?;
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
             let identity = match client.encryption().get_user_identity(&user_id).await? {
                 Some(identity) => Some(identity),
@@ -674,13 +897,13 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             }))
         }
         "verification_accept" => {
-            let request = verification_request(request).await?;
+            let request = verification_request(scope, request).await?;
             request.accept().await?;
-            RUNTIME.spawn(watch_request(request));
+            scope.watch(watch_request(scope, request));
             Ok(json!({}))
         }
         "verification_start_sas" => {
-            let request = verification_request(request).await?;
+            let request = verification_request(scope, request).await?;
             // The request's watcher follows the comparison from here.
             request
                 .start_sas()
@@ -689,7 +912,7 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         "verification_confirm" | "verification_mismatch" => {
-            let client = client()?;
+            let client = scope.client()?;
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
             let verification = client
                 .encryption()
@@ -708,22 +931,22 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         "verification_cancel" => {
-            verification_request(request).await?.cancel().await?;
+            verification_request(scope, request).await?.cancel().await?;
             Ok(json!({}))
         }
         "join" => {
-            room(&client()?, request)?.join().await?;
+            room(&scope.client()?, request)?.join().await?;
             Ok(json!({}))
         }
         "leave" => {
-            room(&client()?, request)?.leave().await?;
+            room(&scope.client()?, request)?.leave().await?;
             Ok(json!({}))
         }
         "create_dm" => {
             // Reuses the direct chat with this user when there is one, as
             // other Matrix apps do, instead of opening another room.
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
-            let client = client()?;
+            let client = scope.client()?;
             let mut existing = None;
             if let Some(room) = client.get_dm_room(&user_id) {
                 // Only a chat both sides are still in: a message to a DM the
@@ -748,21 +971,22 @@ async fn run(op: &str, request: &Value) -> Result<Value> {
         "logout" => {
             // The local session goes only once the server has revoked it;
             // otherwise the caller still holds a token it can retry with.
-            client()?.logout().await?;
-            forget(request).await;
+            scope.client()?.logout().await?;
+            forget(scope, request).await;
             Ok(json!({}))
         }
         "forget" => {
-            forget(request).await;
+            forget(scope, request).await;
             Ok(json!({}))
         }
         other => Err(anyhow!("unknown Matrix operation {other}")),
     }
 }
 
-async fn verification_request(request: &Value) -> Result<VerificationRequest> {
+async fn verification_request(scope: ClientScope, request: &Value) -> Result<VerificationRequest> {
     let user_id: OwnedUserId = text(request, "userId")?.parse()?;
-    client()?
+    scope
+        .client()?
         .encryption()
         .get_verification_request(&user_id, text(request, "flowId")?)
         .await
@@ -771,14 +995,17 @@ async fn verification_request(request: &Value) -> Result<VerificationRequest> {
 
 /// Reports a request's progress; when it becomes emoji verification, hands
 /// over to [`watch_sas`].
-async fn watch_request(request: VerificationRequest) {
+async fn watch_request(scope: ClientScope, request: VerificationRequest) {
     let flow_id = request.flow_id().to_owned();
     let mut watched_starter: Option<bool> = None;
     let mut changes = request.changes();
     while let Some(state) = changes.next().await {
+        if !scope.current() {
+            return;
+        }
         match state {
             VerificationRequestState::Ready { .. } => {
-                push_event(json!({"type": "verification", "flowId": flow_id, "state": "ready"}));
+                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "ready"}));
             }
             VerificationRequestState::Transitioned { verification } => {
                 // Either side may start the comparison; when both do, the
@@ -787,10 +1014,10 @@ async fn watch_request(request: VerificationRequest) {
                 match verification {
                     Verification::SasV1(sas) => {
                         if watched_starter.replace(sas.we_started()) != Some(sas.we_started()) {
-                            push_event(json!({
+                            scope.emit(json!({
                                 "type": "verification", "flowId": flow_id, "state": "started",
                             }));
-                            RUNTIME.spawn(watch_sas(flow_id.clone(), sas));
+                            scope.watch(watch_sas(scope, flow_id.clone(), sas));
                         }
                     }
                     #[allow(unreachable_patterns)]
@@ -798,11 +1025,11 @@ async fn watch_request(request: VerificationRequest) {
                 }
             }
             VerificationRequestState::Done => {
-                push_event(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
+                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
                 return;
             }
             VerificationRequestState::Cancelled(info) => {
-                push_event(json!({
+                scope.emit(json!({
                     "type": "verification", "flowId": flow_id, "state": "cancelled",
                     "reason": info.reason(),
                 }));
@@ -815,10 +1042,13 @@ async fn watch_request(request: VerificationRequest) {
 
 /// Emoji verification: accepts one the other side started, then reports
 /// the emojis to compare and the outcome.
-async fn watch_sas(flow_id: String, sas: SasVerification) {
+async fn watch_sas(scope: ClientScope, flow_id: String, sas: SasVerification) {
+    if !scope.current() {
+        return;
+    }
     if !sas.we_started() {
         if let Err(error) = sas.accept().await {
-            push_event(json!({
+            scope.emit(json!({
                 "type": "verification", "flowId": flow_id, "state": "cancelled",
                 "reason": format!("{error:#}"),
             }));
@@ -827,6 +1057,9 @@ async fn watch_sas(flow_id: String, sas: SasVerification) {
     }
     let mut changes = sas.changes();
     while let Some(state) = changes.next().await {
+        if !scope.current() {
+            return;
+        }
         match state {
             SasState::KeysExchanged { emojis, .. } => {
                 let emojis: Vec<Value> = emojis
@@ -838,23 +1071,23 @@ async fn watch_sas(flow_id: String, sas: SasVerification) {
                             .collect()
                     })
                     .unwrap_or_default();
-                push_event(json!({
+                scope.emit(json!({
                     "type": "verification", "flowId": flow_id, "state": "emojis",
                     "userId": sas.other_user_id().to_string(),
                     "emojis": emojis,
                 }));
             }
             SasState::Done { .. } => {
-                push_event(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
+                scope.emit(json!({"type": "verification", "flowId": flow_id, "state": "done"}));
                 return;
             }
             SasState::Cancelled(info) => {
                 // Superseded by the other side's comparison (both started
                 // at once): its own watcher carries on.
-                if superseded(&sas, &flow_id).await {
+                if superseded(scope, &sas, &flow_id).await {
                     return;
                 }
-                push_event(json!({
+                scope.emit(json!({
                     "type": "verification", "flowId": flow_id, "state": "cancelled",
                     "reason": info.reason(),
                 }));
@@ -865,8 +1098,8 @@ async fn watch_sas(flow_id: String, sas: SasVerification) {
     }
 }
 
-async fn superseded(sas: &SasVerification, flow_id: &str) -> bool {
-    let Ok(client) = client() else {
+async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) -> bool {
+    let Ok(client) = scope.client() else {
         return false;
     };
     match client
@@ -883,9 +1116,9 @@ async fn superseded(sas: &SasVerification, flow_id: &str) -> bool {
 
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
-async fn sync_loop(client: Client) {
+async fn sync_loop(scope: ClientScope, client: Client) {
     let mut backoff = Duration::from_secs(2);
-    loop {
+    while scope.current() {
         let settings = SyncSettings::default().timeout(Duration::from_secs(30));
         match client.sync_once(settings).await {
             Ok(response) => {
@@ -899,7 +1132,7 @@ async fn sync_loop(client: Client) {
                         .filter_map(|event| serde_json::from_str(event.raw().json().get()).ok())
                         .collect();
                     if !events.is_empty() || update.timeline.limited {
-                        push_event(json!({
+                        scope.emit(json!({
                             "type": "timeline",
                             "roomId": room_id.to_string(),
                             "events": events,
@@ -916,7 +1149,7 @@ async fn sync_loop(client: Client) {
                             .as_str()
                             .is_some_and(|kind| kind.starts_with("dev.conest."))
                         {
-                            push_event(json!({"type": "to_device", "event": value}));
+                            scope.emit(json!({"type": "to_device", "event": value}));
                         }
                     }
                 }
@@ -928,10 +1161,10 @@ async fn sync_loop(client: Client) {
                     .chain(response.rooms.left.keys())
                     .map(ToString::to_string)
                     .collect();
-                push_event(json!({"type": "sync", "rooms": changed}));
+                scope.emit(json!({"type": "sync", "rooms": changed}));
             }
             Err(error) => {
-                push_event(json!({"type": "sync_error", "error": format!("{error:#}")}));
+                scope.emit(json!({"type": "sync_error", "error": format!("{error:#}")}));
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
@@ -941,7 +1174,7 @@ async fn sync_loop(client: Client) {
 
 #[cfg(test)]
 mod tests {
-    use super::{call, next_event};
+    use super::{ClientScope, OWNER, call, next_event};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -957,6 +1190,72 @@ mod tests {
         panic!("no result for {request_id}");
     }
 
+    #[test]
+    fn owner_tag_requires_an_exact_handoff() {
+        let initial = ClientScope::default();
+        let first = "112233445566778899aabbcc";
+        let second = "112233445566778899aabbcd";
+        let owner = initial
+            .transition("restore", &json!({"clientScope":first}))
+            .unwrap();
+        for request in [
+            json!({}),
+            json!({"clientScope":"abc"}),
+            json!({"clientScope":second}),
+            json!({"clientScope":second, "previousScope":second}),
+        ] {
+            assert!(owner.transition("restore", &request).is_err());
+        }
+        let replace = json!({"clientScope":second, "previousScope":first});
+        assert!(owner.transition("rooms", &replace).is_err());
+        let new = owner.transition("restore", &replace).unwrap();
+        assert_ne!(owner.tag, new.tag);
+        assert!(new.transition("restore", &replace).is_err());
+        assert!(
+            new.transition(
+                "stop_sync",
+                &json!({"clientScope":first, "retireClient":true})
+            )
+            .is_err()
+        );
+        assert!(
+            new.transition("rooms", &json!({"clientScope":second, "retireClient":true}))
+                .is_err()
+        );
+        let legacy = initial.transition("restore", &json!({})).unwrap();
+        assert_ne!(initial, legacy);
+        assert_eq!(legacy.tag, None);
+        let empty = new
+            .transition(
+                "stop_sync",
+                &json!({"clientScope":second, "retireClient":true}),
+            )
+            .unwrap();
+        for op in [
+            "rooms",
+            "stop_sync",
+            "forget",
+            "oauth_finish",
+            "send_to_device",
+        ] {
+            assert!(
+                empty
+                    .transition(op, &json!({"clientScope":second}))
+                    .is_err()
+            );
+        }
+        assert!(empty.transition("restore", &replace).is_err());
+        assert!(empty.transition("rooms", &json!({})).is_ok());
+        assert!(empty.transition("restore", &json!({})).is_ok());
+        for op in ["login_password", "restore", "oauth_start"] {
+            assert!(
+                empty
+                    .transition(op, &json!({"clientScope":"111111111111111111111111"}))
+                    .is_ok()
+            );
+        }
+    }
+
     /// One test: the event queue is process-wide, so parallel tests would
     /// consume each other's results.
     #[test]
@@ -970,5 +1269,32 @@ mod tests {
         call(json!({"op": "nope", "requestId": "r2"})).unwrap();
         assert_eq!(result_for("r2")["ok"], false);
         assert!(call(json!({"requestId": "r3"})).is_err());
+
+        let first = "d1d1d1d1d1d1d1d1d1d1d1d1";
+        let second = "000000000000000000000012";
+        call(json!({"op":"rooms","requestId":"s1","clientScope":first})).unwrap();
+        assert_eq!(result_for("s1")["clientScope"], first);
+        let old = *OWNER.lock().unwrap();
+        let retired = super::RETIRED.subscribe();
+        // A missing session fails locally, after accepting the replacement.
+        call(json!({"op":"restore","requestId":"s2","clientScope":second,"previousScope":first}))
+            .unwrap();
+        let result = result_for("s2");
+        assert_eq!(result["clientScope"], second);
+        assert_eq!(result["ok"], false);
+        assert!(retired.has_changed().unwrap());
+        assert!(old.require().is_err());
+        old.emit(json!({"type":"session_revoked"}));
+        assert!(next_event(Duration::ZERO).is_none());
+        assert!(call(json!({"op":"stop_sync", "retireClient":true, "clientScope":first})).is_err());
+        call(
+            json!({"op":"stop_sync", "retireClient":true, "clientScope":second, "requestId":"s3"}),
+        )
+        .unwrap();
+        let retired = result_for("s3");
+        assert_eq!(retired["clientScope"], second);
+        assert_eq!(retired["ok"], true);
+        assert!(call(json!({"op":"rooms","requestId":"s4","clientScope":second})).is_err());
+        assert_eq!(OWNER.lock().unwrap().tag, None);
     }
 }

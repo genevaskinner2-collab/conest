@@ -1,0 +1,182 @@
+//! V1 uses only scalars. No pointers, heap allocations or persistent handles.
+//! Each command is bounded and non-blocking, suitable for a Dart leaf call.
+use conest_core::history::{Action, Page, Queue, Request, before};
+
+fn encode(action: Action) -> i64 {
+    match action {
+        Action::Ignore => 0,
+        Action::Advance => 1,
+        Action::Complete => 2,
+        Action::PersistNext => 3,
+        Action::PersistLast => 4,
+        Action::Retry => 5,
+        Action::Cancel => 6,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_step_v1(
+    op: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+) -> i64 {
+    if op == 0 {
+        return 1;
+    }
+    if op == 5 {
+        return before(a, b, c).into();
+    }
+    if [a, b, c, d, e, f].iter().any(|v| *v < 0) {
+        return -1;
+    }
+    let queue = Queue {
+        active: a as usize,
+        waiting: b as usize,
+    };
+    let request = Request {
+        generation: a as u64,
+        attempt: b as u32,
+        pending: c as u64,
+    };
+    match op {
+        1 => request.next_generation().map_or(-1, |v| v as i64),
+        2 => queue.admit(c as usize) as i64,
+        3 => queue.ready() as i64,
+        4 => Queue::deferred_capacity(a as usize, b as usize) as i64,
+        6 if b <= 3 => encode(request.timeout(d != 0, e != 0)),
+        7 if f < 32 => encode(request.prepare(Page {
+            rows: d as usize,
+            taken: e as usize,
+            saved: f & 1 != 0,
+            crossed: f & 2 != 0,
+            valid_more: f & 4 != 0,
+            terminal: f & 8 != 0,
+            changed: f & 16 != 0,
+        })),
+        8 => encode(request.persisted(d as u64, e as u64, f & 1 != 0, f & 2 != 0)),
+        9 if b <= 3 => encode(request.recover(d, e != 0, f != 0)),
+        10 => queue.late_reply(c != 0, d != 0).into(),
+        11 => request.can_reply(d as u64).into(),
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conest_history_step_v1 as step;
+    #[test]
+    fn v1_contract() {
+        assert_eq!(step(0, 0, 0, 0, 0, 0, 0), 1);
+        assert_eq!(step(1, i64::MAX, 0, 0, 0, 0, 0), -1);
+        assert_eq!(step(5, -2, -1, 1, 0, 0, 0), 1);
+        assert_eq!(step(7, 3, 1, 0, 2, 2, 25), 4);
+        assert_eq!(step(8, 3, 1, 10, 3, 10, 3), 2);
+        assert_eq!(step(8, 3, 1, 10, 4, 10, 3), 0);
+        assert_eq!(step(11, 3, 0, 0, 2, 0, 0), 0);
+        assert_eq!(step(12, 0, 0, 0, 0, 0, 0), -1);
+    }
+}
+
+/// An additive endpoint so deployed history-v1 binaries keep their exact
+/// command set. -1 rejects a malformed batch. Values <= -2 encode the
+/// inclusive expiry bound. Otherwise the low byte gives the page count.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_service_v1(
+    now: i64,
+    oldest: i64,
+    used: i64,
+    limit: i64,
+    requested: i64,
+) -> i64 {
+    use conest_core::history::{Service, service};
+    if now < 0 || oldest < 0 {
+        return -1;
+    }
+    match service(
+        now as u64,
+        oldest as u64,
+        used as u64,
+        limit as u64,
+        requested as u64,
+    ) {
+        None => -1,
+        Some(Service::ExpireThrough(bound)) => -(bound as i64) - 2,
+        Some(Service::Offer {
+            pages,
+            retry_seconds,
+        }) => (i64::from(retry_seconds) << 8) | i64::from(pages),
+    }
+}
+
+#[cfg(test)]
+mod serving_tests {
+    use super::conest_history_service_v1 as step;
+    #[test]
+    fn accepts_only_bounded_service_commands() {
+        assert_eq!(step(-1, 0, 0, 300, 1), -1);
+        assert_eq!(step(0, 0, 0, 300, -1), -1);
+        assert_eq!(step(0, 0, 299, 300, 32), (3600 << 8) | 1);
+        assert_eq!(step(3_600_000_000, 0, 12, 300, 32), -2);
+        assert_eq!(step(i64::MAX, 0, 12, 300, 32), -i64::MAX + 3_599_999_998);
+    }
+}
+
+/// Nonzero slots are contiguous. Each carries age in microseconds followed
+/// by an issue flag, a live-permission flag and the two-bit attempt count.
+/// The answer carries the next timer delay above four two-bit decisions.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_window_v1(timeout_us: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    use conest_core::history::{ACTIVE, PullAction, PullSlot, pull_window};
+    let mut slots = [PullSlot::default(); ACTIVE];
+    let mut len = 0;
+    for (i, word) in [a, b, c, d].into_iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        if i != len || word < 0 || (word >> 4) > timeout_us {
+            return -1;
+        }
+        slots[i] = PullSlot {
+            age_us: (word >> 4) as u64,
+            attempt: (word & 3) as u32,
+            eligible: word & 4 != 0,
+            issue: word & 8 != 0,
+        };
+        len += 1;
+    }
+    let Some(plan) = pull_window(&slots[..len], timeout_us as u64) else {
+        return -1;
+    };
+    let mut bits = (plan.wake_us.unwrap_or(0) as i64) << 8;
+    for (i, action) in plan.actions.into_iter().enumerate() {
+        let code = match action {
+            PullAction::Wait => 0,
+            PullAction::Retry => 1,
+            PullAction::Cancel => 2,
+            PullAction::Issue => 3,
+        };
+        bits |= code << (2 * i);
+    }
+    bits
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::conest_history_window_v1 as window;
+
+    #[test]
+    fn exact_window_and_malformed_words() {
+        assert_eq!(window(10, 0, 0, 0, 0), 0);
+        assert_eq!(window(10, 165, 167, 13, 149), 256 + 1 + 8 + 48);
+        assert_eq!(window(10, 165, 0, 149, 0), -1);
+        assert_eq!(window(10, 165, 14, 0, 0), -1);
+        assert_eq!(window(10, 165, -1, 0, 0), -1);
+        assert_eq!(window(10, 181, 0, 0, 0), -1);
+        assert_eq!(window(10, 4, 0, 0, 0), -1);
+        assert_eq!(window(-1, 0, 0, 0, 0), -1);
+    }
+}

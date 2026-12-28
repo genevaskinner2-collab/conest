@@ -13,10 +13,14 @@ class BubbleSelectionArea extends StatelessWidget {
     required this.outbound,
     required this.palette,
     required this.child,
+    this.enabled = true,
+    this.onSelectedTap,
     this.onSelectionChanged,
     this.contextMenuBuilder,
   });
 
+  final bool enabled;
+  final VoidCallback? onSelectedTap;
   final bool outbound;
   final ConestPalette palette;
   final Widget child;
@@ -29,12 +33,21 @@ class BubbleSelectionArea extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!enabled) return child;
     return DefaultSelectionStyle.merge(
       selectionColor: outbound ? outboundSelectionColor(palette) : null,
       child: SelectionArea(
         onSelectionChanged: onSelectionChanged,
         contextMenuBuilder: contextMenuBuilder,
-        child: child,
+        // A second hold can select words. A tap still toggles this message
+        // and must never open a link, start a transfer or vote in a poll.
+        child: onSelectedTap == null
+            ? child
+            : GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onSelectedTap,
+                child: AbsorbPointer(child: child),
+              ),
       ),
     );
   }
@@ -123,7 +136,10 @@ class _ReceiptWrap extends RenderWrap {
       content.size.height,
     );
     final boxes = text.getBoxesForSelection(
-      TextSelection(baseOffset: 0, extentOffset: text.text.toPlainText().length),
+      TextSelection(
+        baseOffset: 0,
+        extentOffset: text.text.toPlainText().length,
+      ),
     );
     if (boxes.isEmpty) return;
     final origin = text.localToGlobal(Offset.zero, ancestor: this);

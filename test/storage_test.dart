@@ -11,6 +11,7 @@ import 'package:conest/src/app_storage.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/ratchet.dart';
 import 'package:conest/src/storage.dart';
+import 'package:conest/src/vault_envelope.dart';
 import 'package:conest/src/sync/sync_prefs.dart';
 
 class _HeldClearKey extends FileVaultKeyProvider {
@@ -401,6 +402,170 @@ void main() {
       expect(await file.readAsBytes(), orderedEquals(exact));
     },
   );
+
+  test('only two finished preparations can replace either vault copy', () async {
+    final root = await createTempRoot('conest_prepare_');
+    final file = File(p.join(root.path, 'vault'));
+    final backup = File('${file.path}.bak');
+    final keys = FileVaultKeyProvider(
+      fileProvider: () async => File(p.join(root.path, 'key')),
+    );
+    final store = VaultStore(vaultFileProvider: () async => file, keyProvider: keys);
+    final first = VaultSnapshot.empty().copyWith(seenEnvelopeIds: ['first']);
+    final current = first.copyWith(
+      seenEnvelopeIds: ['current'],
+      networkHistory: ['large row' * 32768],
+    );
+    await store.save(first);
+    final oldest = await file.readAsBytes();
+    await store.save(current);
+    final prior = await file.readAsBytes();
+    expect(prior.length, inInclusiveRange(256 * 1024, 1024 * 1024));
+    for (final suffix in ['.bak.tmp', '.tmp']) {
+      final temporary = File('${file.path}$suffix');
+      if (await temporary.exists()) await temporary.delete();
+      final blocked = await Directory(temporary.path).create();
+      await expectLater(store.save(first), throwsA(isA<FileSystemException>()));
+      expect(await file.readAsBytes(), orderedEquals(prior));
+      expect(await backup.readAsBytes(), orderedEquals(oldest));
+      await blocked.delete();
+    }
+    await store.save(first);
+    expect(await backup.readAsBytes(), orderedEquals(prior));
+
+    // Its tag is correct but the snapshot is unreadable. It must not
+    // displace the valid backup even after both preparations succeeded.
+    final broken = current.toJson()..['conversations'] = [0];
+    final encoded = await VaultEnvelope.encode(
+      utf8.encode(jsonEncode(broken)),
+      key: await keys.readOrCreateKey(),
+      nonce: List.generate(12, (i) => i),
+    );
+    await file.writeAsBytes(encoded, flush: true);
+    await store.save(first);
+    expect(await backup.readAsBytes(), orderedEquals(prior));
+    await file.writeAsString('interrupted', flush: true);
+    expect((await store.load()).seenEnvelopeIds, ['current']);
+    expect(await file.readAsBytes(), orderedEquals(prior));
+  });
+
+  test('backup validation matches the selected library', () {
+    final mode = Platform.environment['CONEST_VALIDATION_NATIVE'];
+    if (mode != null) {
+      expect(VaultStore.nativeRowValidationAvailable, mode == '1');
+    }
+  });
+
+  test('backup validation never projects the stored copy or a restore', () async {
+    final root = await createTempRoot('conest_backup_rows_');
+    final file = File(p.join(root.path, 'vault'));
+    final backup = File('${file.path}.bak');
+    final keys = FileVaultKeyProvider(
+      fileProvider: () async => File(p.join(root.path, 'key')),
+    );
+    final store = VaultStore(vaultFileProvider: () async => file, keyProvider: keys);
+    final at = DateTime.utc(2026, 12, 27);
+    final contact = ContactRecord.fromJson({
+      'deviceId': 'other',
+      'accountId': 'account',
+      'alias': 'Friend',
+      'displayName': 'Peer',
+      'safetyNumber': '123',
+      'trustedAt': at.toIso8601String(),
+      'publicKeyBase64': 'public',
+    });
+    final messages = [
+      for (var i = 0; i < 53; i++)
+        ChatMessage(
+          id: 'm$i',
+          conversationId: 'room',
+          senderDeviceId: 'other',
+          recipientDeviceId: 'me',
+          body: '📨 },] $i ' * 450,
+          outbound: false,
+          state: DeliveryState.delivered,
+          createdAt: at.add(Duration(seconds: i)),
+        ),
+    ];
+    final chat = ConversationRecord.fromJson({
+      'id': 'room',
+      'peerDeviceId': 'other',
+      'kind': ConversationKind.direct.name,
+      'messages': [for (final m in messages) m.toJson()],
+    });
+    final snapshot = VaultSnapshot.empty().copyWith(
+      contacts: [contact],
+      conversations: [chat],
+    );
+    final changed = snapshot.copyWith(
+      conversations: [
+        chat.copyWith(messages: [
+          ...messages.take(12),
+          messages[12].copyWith(body: 'retained edit'),
+          ...messages.skip(13),
+        ]),
+      ],
+    );
+    final trial = const bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS') &&
+        Platform.environment['CONEST_VALIDATION_NATIVE'] == '1';
+    await store.save(snapshot);
+    await store.save(changed);
+    expect(store.reusedBackupBytes, 0);
+    final exact = await file.readAsBytes();
+    await store.save(snapshot);
+    if (trial) {
+      expect(store.reusedBackupBytes, greaterThan(150000));
+      expect(store.reusedBackupBytes, lessThan(utf8.encode(jsonEncode(changed.toJson())).length));
+    } else if (!VaultEnvelope.isNative ||
+        !const bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS')) {
+      expect(store.reusedBackupBytes, 0);
+    }
+    expect(await backup.readAsBytes(), orderedEquals(exact));
+    final key = await keys.readOrCreateKey();
+    // Even authenticated invalid content in a changed block, its enclosing
+    // chat, a contact or unrelated metadata cannot replace the last backup.
+    for (var i = 0; i < 4; i++) {
+      if (i > 0) {
+        await store.save(changed);
+        await store.save(snapshot);
+      }
+      final before = await backup.readAsBytes();
+      final data = changed.toJson();
+      final room = (data['conversations'] as List).single as Map;
+      switch (i) {
+        case 0:
+          (room['messages'] as List)[52]['createdAt'] = 'unparseable';
+        case 1:
+          room['kind'] = 'unknown';
+        case 2:
+          (data['contacts'] as List).single['trustedAt'] = 'bad';
+        case 3:
+          data['defaultRelayDefaultsVersion'] = {};
+      }
+      await file.writeAsBytes(
+        await VaultEnvelope.encode(
+          utf8.encode(jsonEncode(data)),
+          key: key,
+          nonce: List.generate(12, (j) => i * 12 + j),
+        ),
+        flush: true,
+      );
+      await store.save(snapshot);
+      expect(store.reusedBackupBytes, 0);
+      expect(await backup.readAsBytes(), orderedEquals(before));
+    }
+    await store.save(changed);
+    await store.save(snapshot);
+    await file.writeAsString('interrupted', flush: true);
+    final restored = await store.load();
+    expect(store.reusedBackupBytes, 0);
+    expect(restored.contacts.single.alias, 'Friend');
+    expect(restored.conversations.single.messages, hasLength(53));
+    expect(restored.conversations.single.messages[12].body, 'retained edit');
+    expect(restored.conversations.single.messages.last.body, messages.last.body);
+    await store.save(snapshot);
+    expect(store.reusedBackupBytes, 0);
+  });
 
   test('large previous vaults still stream to a recoverable backup', () async {
     final root = await createTempRoot('conest_large_commit_');

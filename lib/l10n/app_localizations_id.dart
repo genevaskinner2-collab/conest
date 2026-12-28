@@ -7321,4 +7321,44 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => 'Menunggu pengiriman berkas';
+
+  @override
+  String get devicesForwardTitle => 'Penerusan pribadi';
+
+  @override
+  String get devicesForwardScope =>
+      'Perangkat Anda dapat saling meneruskan pesan langsung terenkripsi dan tanda terima. Berkas dan data masuk tetap bersifat pribadi.';
+
+  @override
+  String get devicesForwardCost =>
+      'Penerusan memakai kuota akun ini dan mungkin menggunakan data seluler. Perangkat lain melihat penerima dan ukuran pesan.';
+
+  @override
+  String get devicesForwardAccount => 'Akun di perangkat ini';
+
+  @override
+  String get devicesForwardMerge => 'Gabungkan';
+
+  @override
+  String get devicesForwardMergeHint =>
+      'Pertahankan kedua pengaturan dan gunakan urutan pengiriman biasa.';
+
+  @override
+  String get devicesForwardRelayHint =>
+      'Coba perangkat tertaut ini lebih dulu saat pesan perlu diteruskan.';
+
+  @override
+  String get devicesForwardReady => 'Tersedia';
+
+  @override
+  String get devicesForwardFailed =>
+      'Perubahan gagal disimpan. Periksa perangkat dan akun, lalu coba lagi.';
+
+  @override
+  String get devicesForwardStop =>
+      'Hentikan semua penerusan dengan perangkat ini';
+
+  @override
+  String get devicesForwardStopHint =>
+      'Pesan dan tanda terima dalam antrean penerusan akan dibatalkan. Anda dapat mengizinkan akun lagi nanti.';
 }

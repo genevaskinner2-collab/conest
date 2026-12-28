@@ -6,8 +6,8 @@ import 'package:flutter/material.dart';
 
 import '../messenger_controller.dart';
 import '../radio_chats.dart';
-import 'composer_keys.dart';
 import 'link_cleaning.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 
 /// What a radio's app chats need from the controller.
@@ -306,8 +306,11 @@ class _RadioChatScreenState extends State<_RadioChatScreen> {
             const <RadioChatMessage>[];
         final canWrite = widget.access.canWrite();
         return Scaffold(
-          appBar: AppBar(
-            title: Text(widget.access.title(widget.chatKey)),
+          appBar: courierRoomHeader(
+            context,
+            title: widget.access.title(widget.chatKey),
+            network: widget.access.network,
+            seed: '${widget.access.network.toLowerCase()}:${widget.chatKey}',
             actions: [
               IconButton(
                 tooltip: l10nOf(context).uiDeleteChatDB9121,
@@ -332,63 +335,43 @@ class _RadioChatScreenState extends State<_RadioChatScreen> {
               Expanded(
                 child: ListView.builder(
                   reverse: true,
-                  padding: const EdgeInsets.all(12),
+                  padding: courierHistoryInsets,
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
                     final message = messages[messages.length - 1 - index];
-                    return Align(
-                      alignment: message.outgoing
-                          ? AlignmentDirectional.centerEnd
-                          : AlignmentDirectional.centerStart,
-                      child: Card(
-                        color: message.outgoing
-                            ? theme.colorScheme.primaryContainer
-                            : null,
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (channel && !message.outgoing)
-                                Text(
-                                  // The id shows who sent it when names
-                                  // are alike (names are self-chosen).
-                                  message.from.isEmpty
-                                      ? message.name
-                                      : "${(message.name)} (${(message.from.substring(0, min(6, message.from.length)))})",
-                                  style: theme.textTheme.labelMedium,
-                                ),
-                              LinkedText(
-                                message.text,
-                                openUrl: widget.controller.openExternalUrl,
-                              ),
-                              Text(
-                                [
-                                  TimeOfDay.fromDateTime(
-                                    message.at.toLocal(),
-                                  ).format(context),
-                                  if (message.outgoing && !channel)
-                                    switch (message.state) {
-                                      RadioMessageState.delivered => l10nOf(
-                                        context,
-                                      ).uiDeliveredF81891,
-                                      RadioMessageState.failed => l10nOf(
-                                        context,
-                                      ).uiNotDeliveredTheirRadioCould75D581,
-                                      RadioMessageState.sent => l10nOf(
-                                        context,
-                                      ).uiSent27E770,
-                                    },
-                                  if (!message.outgoing &&
-                                      !channel &&
-                                      !message.authentic)
-                                    l10nOf(context).uiSenderNotVerified2BB0FA,
-                                ].join(' · '),
-                                style: theme.textTheme.labelSmall,
-                              ),
-                            ],
-                          ),
-                        ),
+                    final position = messages.length - 1 - index;
+                    return CourierRoomBubble(
+                      key: ObjectKey(message),
+                      outgoing: message.outgoing,
+                      sender: !channel || message.outgoing
+                          ? null
+                          : message.from.isEmpty
+                          ? message.name
+                          : '${message.name} (${message.from.substring(0, min(6, message.from.length))})',
+                      time: message.at,
+                      previousTime: position == 0
+                          ? null
+                          : messages[position - 1].at,
+                      plainText: message.text.length <= 2048,
+                      trailing: [
+                        if (message.outgoing && !channel)
+                          Text(switch (message.state) {
+                            RadioMessageState.delivered => l10nOf(
+                              context,
+                            ).uiDeliveredF81891,
+                            RadioMessageState.failed => l10nOf(
+                              context,
+                            ).uiNotDeliveredTheirRadioCould75D581,
+                            RadioMessageState.sent => l10nOf(
+                              context,
+                            ).uiSent27E770,
+                          }),
+                        if (!message.outgoing && !channel && !message.authentic)
+                          Text(l10nOf(context).uiSenderNotVerified2BB0FA),
+                      ],
+                      child: LinkedText(
+                        message.text,
+                        openUrl: widget.controller.openExternalUrl,
                       ),
                     );
                   },
@@ -402,37 +385,14 @@ class _RadioChatScreenState extends State<_RadioChatScreen> {
                     style: TextStyle(color: theme.colorScheme.error),
                   ),
                 ),
-              SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: ComposerKeys(
-                          controller: _composer,
-                          onSend: _send,
-                          child: TextField(
-                            key: const ValueKey('radio-composer'),
-                            controller: _composer,
-                            enabled: canWrite,
-                            decoration: InputDecoration(
-                              hintText: canWrite
-                                  ? l10nOf(context).uiMessage68F414
-                                  : l10nOf(context).uiTurnOnAppMessagesTo7DCA13,
-                            ),
-                            onSubmitted: (_) => _send(),
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: l10nOf(context).composerSend,
-                        icon: const Icon(Icons.send),
-                        onPressed: canWrite && !_sending ? _send : null,
-                      ),
-                    ],
-                  ),
-                ),
+              CourierComposer(
+                controller: _composer,
+                onSend: canWrite && !_sending ? _send : null,
+                fieldKey: const ValueKey('radio-composer'),
+                enabled: canWrite,
+                hint: canWrite
+                    ? l10nOf(context).uiMessage68F414
+                    : l10nOf(context).uiTurnOnAppMessagesTo7DCA13,
               ),
             ],
           ),

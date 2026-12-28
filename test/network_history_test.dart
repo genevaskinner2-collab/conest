@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:conest/src/models.dart';
@@ -6,6 +7,71 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final t0 = DateTime.utc(2026, 10, 16, 12);
+
+  test(
+    'bursts of observations apply the latest label and addresses once',
+    () async {
+      final history = NetworkHistory();
+      final first = Completer<List<String>>();
+      var reads = 0;
+      Future<bool> observe(String label) => history.observe(
+        label,
+        addresses: () async {
+          if (++reads == 1) return first.future;
+          return ['10.0.4.20'];
+        },
+        cost: NetworkCostClass.unmetered,
+        now: () => t0,
+      );
+      final results = [
+        observe('wifi'),
+        for (var i = 0; i < 30; i++) observe('mobile'),
+        observe('ethernet'),
+      ];
+      expect(reads, 1);
+      first.complete(['10.0.3.20']);
+      expect((await Future.wait(results)).where((accepted) => accepted), [
+        true,
+      ]);
+      expect(reads, 2);
+      expect(history.networks, hasLength(1));
+      expect(history.current!.kind, 'ethernet');
+      expect(history.current!.label, contains('10.0.4'));
+    },
+  );
+
+  test(
+    'offline and profile changes retire outstanding address listings',
+    () async {
+      final history = NetworkHistory();
+      final gate = Completer<List<String>>();
+      Future<bool> observe(String label) => history.observe(
+        label,
+        addresses: () => gate.future,
+        cost: NetworkCostClass.unmetered,
+        now: () => t0,
+      );
+      final first = observe('wifi');
+      final second = observe('mobile');
+      expect(await observe('none'), isFalse);
+      expect(await second, isFalse);
+      expect(history.current, isNull);
+      history.cancelObservation();
+      expect(
+        await history.observe(
+          'mobile',
+          addresses: () async => [],
+          cost: NetworkCostClass.metered,
+          now: () => t0,
+        ),
+        isTrue,
+      );
+      gate.complete(['192.168.3.20']);
+      expect(await first, isFalse);
+      expect(history.current!.kind, 'mobile');
+      expect(history.networks, hasLength(1));
+    },
+  );
 
   NetworkRecord home(NetworkHistory history, DateTime at) => history.enter(
     kind: 'wifi',

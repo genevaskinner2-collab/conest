@@ -28,6 +28,8 @@ export 'group_call/group_call_models.dart' show GroupCallSummary;
 
 export 'transport_models.dart';
 
+part 'own_mesh/holder_settings.dart';
+
 enum ConversationKind { direct, group, lanLobby }
 
 enum ContactPairingState { queued, sending, awaitingAcceptance, accepted, declined, cancelled }
@@ -895,6 +897,7 @@ class GlobalConnectivityPreferences {
     Map<String, ColdTransportMode>? coldTransportModes,
     bool? shareSettings,
     DateTime? settingsChangedAt,
+    bool clearSettingsChangedAt = false,
     OwnDeviceSyncPrefs? ownDeviceSync,
     Map<String, String>? settingsClocks,
     Map<TransportKind, TransportPolicy>? transportPolicies,
@@ -903,7 +906,9 @@ class GlobalConnectivityPreferences {
     return GlobalConnectivityPreferences(
       circumvention: circumvention ?? this.circumvention,
       shareSettings: shareSettings ?? this.shareSettings,
-      settingsChangedAt: settingsChangedAt ?? this.settingsChangedAt,
+      settingsChangedAt: clearSettingsChangedAt
+          ? null
+          : settingsChangedAt ?? this.settingsChangedAt,
       ownDeviceSyncChoice: ownDeviceSync ?? ownDeviceSyncChoice,
       settingsClocks: settingsClocks ?? this.settingsClocks,
       contentRefusals: contentRefusals ?? this.contentRefusals,
@@ -973,6 +978,7 @@ class GlobalConnectivityPreferences {
   };
 
   factory GlobalConnectivityPreferences.fromJson(Map<String, dynamic> json) {
+    final stamp = json['settingsChangedAt'];
     final lanEnabled = json['lanEnabled'] as bool? ?? true;
     final onlineEnabled = json['onlineEnabled'] as bool? ?? true;
     final defaults = defaultTransportPolicies(
@@ -991,9 +997,9 @@ class GlobalConnectivityPreferences {
       contentRefusals: ContentRefusals.fromJson(json['contentRefusals']),
       circumvention: CircumventionPreferences.fromJson(json['circumvention']),
       shareSettings: json['shareSettings'] == true,
-      settingsChangedAt: DateTime.tryParse(
-        json['settingsChangedAt'] as String? ?? '',
-      )?.toUtc(),
+      settingsChangedAt: stamp is String && stamp.length <= 64
+          ? DateTime.tryParse(stamp)?.toUtc()
+          : null,
       ownDeviceSyncChoice: json['ownDeviceSync'] == null
           ? null
           : OwnDeviceSyncPrefs.fromJson(json['ownDeviceSync']) ??
@@ -1053,6 +1059,7 @@ class ContactRoutingPreferences {
     this.preferred = RoutingPreference.lan,
     this.irohRelayEnabled = true,
     this.carryForContact = false,
+    this.privateHolder = const PrivateHolderSettings.legacy(),
     this.contentRefusals = ContentRefusals.none,
     this.transportPolicies = const {
       TransportKind.lan: TransportPolicy.automatic,
@@ -1083,6 +1090,9 @@ class ContactRoutingPreferences {
   /// reach itself (it learns only which device they are for, size and
   /// time; the content stays sealed for the recipient).
   final bool carryForContact;
+
+  /// Local restrictions on holding sealed traffic for a linked device.
+  final PrivateHolderSettings privateHolder;
 
   /// What is not sent to (nor wanted from) this contact over each
   /// transport, on top of this device's own refusals.
@@ -1126,6 +1136,7 @@ class ContactRoutingPreferences {
     RoutingPreference? preferred,
     bool? irohRelayEnabled,
     bool? carryForContact,
+    PrivateHolderSettings? privateHolder,
     ContentRefusals? contentRefusals,
     Map<TransportKind, TransportPolicy>? transportPolicies,
   }) {
@@ -1136,6 +1147,7 @@ class ContactRoutingPreferences {
       preferred: preferred ?? this.preferred,
       irohRelayEnabled: irohRelayEnabled ?? this.irohRelayEnabled,
       carryForContact: carryForContact ?? this.carryForContact,
+      privateHolder: privateHolder ?? this.privateHolder,
       transportPolicies: transportPolicies ?? this.transportPolicies,
     );
   }
@@ -1158,6 +1170,7 @@ class ContactRoutingPreferences {
     'preferred': preferred.name,
     'irohRelayEnabled': irohRelayEnabled,
     if (carryForContact) 'carryForContact': true,
+    if (!privateHolder.isLegacy) 'privateHolder': privateHolder.toJson(),
     if (!contentRefusals.isEmpty) 'contentRefusals': contentRefusals.toJson(),
     'transportPolicies': transportPoliciesToJson(transportPolicies),
     'transportPolicyVersion': currentTransportPolicyVersion,
@@ -1180,6 +1193,7 @@ class ContactRoutingPreferences {
       preferred: preferred ?? RoutingPreference.lan,
       irohRelayEnabled: json['irohRelayEnabled'] as bool? ?? true,
       carryForContact: json['carryForContact'] == true,
+      privateHolder: PrivateHolderSettings.fromJson(json),
       contentRefusals: ContentRefusals.fromJson(json['contentRefusals']),
       transportPolicies: transportPoliciesFromJson(
         json['transportPolicies'],
@@ -1369,6 +1383,7 @@ class IdentityRecord {
     String? accountKeyPublicBase64,
     String? accountKeyPrivateBase64,
     Map<String, Object?>? accountUpgrade,
+    bool clearAccountUpgrade = false,
     Map<String, Object?>? accountDeviceList,
     int? ownDeviceTouchDays,
   }) {
@@ -1421,7 +1436,7 @@ class IdentityRecord {
           accountKeyPublicBase64 ?? this.accountKeyPublicBase64,
       accountKeyPrivateBase64:
           accountKeyPrivateBase64 ?? this.accountKeyPrivateBase64,
-      accountUpgrade: accountUpgrade ?? this.accountUpgrade,
+      accountUpgrade: clearAccountUpgrade ? null : accountUpgrade ?? this.accountUpgrade,
       accountDeviceList: accountDeviceList ?? this.accountDeviceList,
       ownDeviceTouchDays: ownDeviceTouchDays ?? this.ownDeviceTouchDays,
     );
@@ -2562,7 +2577,9 @@ class ContactRecord {
       if (inTouchAt != null) 'inTouchAt': inTouchAt!.toUtc().toIso8601String(),
       if (siblingsHeardAt != null)
         'siblingsHeardAt': siblingsHeardAt!.toUtc().toIso8601String(),
-      'routing': routing.toJson(),
+      'routing': ownDevice || routing.privateHolder.isLegacy
+          ? routing.toJson()
+          : (routing.toJson()..remove('privateHolder')),
       if (signingPublicKeyBase64 != null)
         'signingPublicKeyBase64': signingPublicKeyBase64,
       if (irohEndpointId != null) 'irohEndpointId': irohEndpointId,
@@ -3464,6 +3481,23 @@ class ChatMessage {
     };
   }
 
+  // These tables are immutable across all rows in a snapshot or page.
+  static final _transportKinds = TransportKind.values.asNameMap();
+  static final _transportPaths = TransportPathKind.values.asNameMap();
+  static final _routes = MessageRoute.values.asNameMap();
+
+  static Map<String, DateTime>? _receiptTimes(Map<String, dynamic>? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final result = <String, DateTime>{};
+    for (final entry in raw.entries) {
+      final value = entry.value;
+      if (value is! String || value.isEmpty) continue;
+      final parsed = DateTime.tryParse(value);
+      if (parsed != null) result[entry.key] = parsed.toUtc();
+    }
+    return result;
+  }
+
   factory ChatMessage.fromJson(
     Map<String, dynamic> json, {
     bool forSync = false,
@@ -3471,15 +3505,8 @@ class ChatMessage {
     final rawRecipientStates =
         json['recipientStates'] as Map<String, dynamic>? ?? const {};
     final rawReactions = json['reactions'] as Map<String, dynamic>? ?? const {};
-    final rawReactionClocks =
-        json['reactionClocks'] as Map<String, dynamic>? ?? const {};
-    final reactionClocks = <String, DateTime>{};
-    for (final entry in rawReactionClocks.entries) {
-      final parsed = entry.value is String
-          ? DateTime.tryParse(entry.value as String)?.toUtc()
-          : null;
-      if (parsed != null) reactionClocks[entry.key] = parsed;
-    }
+    final received = json['receivedAt'] as String?;
+    final readAt = json['recipientReadAt'];
     return ChatMessage(
       id: json['id'] as String,
       conversationId: json['conversationId'] as String,
@@ -3501,7 +3528,9 @@ class ChatMessage {
               (json['editClock'] as String).length <= 200
           ? json['editClock'] as String
           : null,
-      receivedAt: DateTime.tryParse(json['receivedAt'] as String? ?? ''),
+      receivedAt: received == null || received.isEmpty
+          ? null
+          : DateTime.tryParse(received),
       replyToMessageId: json['replyToMessageId'] as String?,
       replySnippet: json['replySnippet'] as String?,
       replySenderDeviceId: json['replySenderDeviceId'] as String?,
@@ -3532,31 +3561,33 @@ class ChatMessage {
       groupHistorySequence: json['groupHistorySequence'] as int?,
       groupHistoryEventId: json['groupHistoryEventId'] as String?,
       groupHistoryClaimed: json['groupHistoryClaimed'] == true,
-      transportKind: TransportKind.values
-          .where((entry) => entry.name == json['transportKind'])
-          .firstOrNull,
-      transportPath: TransportPathKind.values
-          .where((entry) => entry.name == json['transportPath'])
-          .firstOrNull,
+      transportKind: _transportKinds[json['transportKind']],
+      transportPath: _transportPaths[json['transportPath']],
       transportDetail: json['transportDetail'] as String?,
-      route: MessageRoute.values.asNameMap()[json['route']],
-      recipientStates: rawRecipientStates.map(
-        (deviceId, value) =>
-            MapEntry(deviceId, DeliveryState.values.byName(value as String)),
+      route: _routes[json['route']],
+      recipientStates: rawRecipientStates.isEmpty
+          ? null
+          : rawRecipientStates.map(
+              (deviceId, value) => MapEntry(
+                deviceId,
+                DeliveryState.values.byName(value as String),
+              ),
+            ),
+      reactions: rawReactions.isEmpty
+          ? null
+          : {
+              for (final entry in rawReactions.entries)
+                entry.key: (entry.value as List).cast<String>().toSet(),
+            },
+      reactionClocks: _receiptTimes(
+        json['reactionClocks'] as Map<String, dynamic>?,
       ),
-      reactions: {
-        for (final entry in rawReactions.entries)
-          entry.key: (entry.value as List).cast<String>().toSet(),
-      },
-      reactionClocks: reactionClocks,
-      routeTrace: RouteTrace.listFromJson(json['routeTrace']),
-      recipientReadAt: {
-        if (json['recipientReadAt'] case final Map<String, dynamic> raw)
-          for (final entry in raw.entries)
-            if (entry.value is String &&
-                DateTime.tryParse(entry.value as String) != null)
-              entry.key: DateTime.parse(entry.value as String).toUtc(),
-      },
+      routeTrace: json['routeTrace'] == null
+          ? null
+          : RouteTrace.listFromJson(json['routeTrace']),
+      recipientReadAt: _receiptTimes(
+        readAt is Map<String, dynamic> ? readAt : null,
+      ),
       linkPreview: LinkPreview.fromJson(json['linkPreview']),
     );
   }
@@ -4243,7 +4274,31 @@ class ConversationRecord {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({Set<String>? excludeIds}) =>
+      _capture(excludeIds, false);
+
+  // The vault worker's JSON encoder invokes the very same toJson method.
+  // Never defer user-supplied subclasses, local-time formatting or nested
+  // objects that can own mutable data. Always detach the list itself now.
+  static Object _captureMessage(ChatMessage row) {
+    if (row.runtimeType != ChatMessage ||
+        !row.createdAt.isUtc ||
+        row.editedAt?.isUtc == false ||
+        row.receivedAt?.isUtc == false ||
+        row.attachment != null ||
+        row.groupFile != null ||
+        row.poll != null ||
+        row.pollVote != null ||
+        row.linkPreview != null ||
+        row.routeTrace.isNotEmpty ||
+        row.recipientReadAt.isNotEmpty ||
+        row.reactionClocks.isNotEmpty) {
+      return row.toJson();
+    }
+    return row;
+  }
+
+  Map<String, dynamic> _capture(Set<String>? excludeIds, bool worker) {
     return {
       'draft': draft,
       'pinned': pinned,
@@ -4255,7 +4310,18 @@ class ConversationRecord {
       'id': id,
       'kind': kind.name,
       'peerDeviceId': peerDeviceId,
-      'messages': messages.map((message) => message.toJson()).toList(),
+      'messages': worker
+          ? <Object>[
+              for (final row in messages)
+                if (excludeIds == null || !excludeIds.contains(row.id))
+                  _captureMessage(row),
+            ]
+          : excludeIds == null || excludeIds.isEmpty
+          ? messages.map((message) => message.toJson()).toList()
+          : [
+              for (final m in messages)
+                if (!excludeIds.contains(m.id)) m.toJson(),
+            ],
       'lastReadAt': lastReadAt?.toIso8601String(),
     };
   }
@@ -4307,6 +4373,7 @@ class PendingForward {
     required this.receivedAt,
     this.attempts = 0,
     this.lastAttemptAt,
+    this.ownerBinding,
   });
 
   final String fromDeviceId;
@@ -4316,6 +4383,7 @@ class PendingForward {
   final DateTime receivedAt;
   final int attempts;
   final DateTime? lastAttemptAt;
+  final String? ownerBinding;
 
   PendingForward attempted(DateTime at) => PendingForward(
     fromDeviceId: fromDeviceId,
@@ -4325,6 +4393,7 @@ class PendingForward {
     receivedAt: receivedAt,
     attempts: attempts + 1,
     lastAttemptAt: at,
+    ownerBinding: ownerBinding,
   );
 
   Map<String, dynamic> toJson() => {
@@ -4334,6 +4403,7 @@ class PendingForward {
     'hints': hints,
     'receivedAt': receivedAt.toUtc().toIso8601String(),
     'attempts': attempts,
+    'ownerBinding': ?ownerBinding,
     if (lastAttemptAt != null)
       'lastAttemptAt': lastAttemptAt!.toUtc().toIso8601String(),
   };
@@ -4359,6 +4429,9 @@ class PendingForward {
         hints: hints,
         receivedAt: receivedAt,
         attempts: json['attempts'] as int? ?? 0,
+        ownerBinding: json.containsKey('ownerBinding')
+            ? (json['ownerBinding'] as String? ?? '')
+            : null,
         lastAttemptAt: DateTime.tryParse(
           json['lastAttemptAt'] as String? ?? '',
         ),
@@ -5401,12 +5474,14 @@ class ContactRemovalTombstone {
     required this.removedAt,
     this.pairingRequestId,
     this.contact,
+    this.repairFingerprint,
     this.invitePayload,
   });
 
   final String deviceId;
   final DateTime removedAt;
   final String? pairingRequestId;
+  final String? repairFingerprint;
 
   /// The invite of a declined request, to decline its repeats with the
   /// keys it came with (never with keys a repeat brings).
@@ -5424,6 +5499,7 @@ class ContactRemovalTombstone {
     'removedAt': removedAt.toUtc().toIso8601String(),
     if (pairingRequestId != null) 'pairingRequestId': pairingRequestId,
     if (contact != null) 'contact': contact!.toJson(),
+    if (repairFingerprint != null) 'repairFingerprint': repairFingerprint,
     if (invitePayload != null) 'invitePayload': invitePayload,
   };
 
@@ -5432,6 +5508,7 @@ class ContactRemovalTombstone {
     deviceId: deviceId,
     removedAt: removedAt,
     pairingRequestId: pairingRequestId,
+    repairFingerprint: repairFingerprint,
     invitePayload: invitePayload,
   );
 
@@ -5449,6 +5526,9 @@ class ContactRemovalTombstone {
           DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
       pairingRequestId: json['pairingRequestId'] as String?,
       contact: contact,
+      repairFingerprint: json['repairFingerprint'] is String
+          ? json['repairFingerprint'] as String
+          : null,
       invitePayload: json['invitePayload'] as String?,
     );
   }
@@ -5728,6 +5808,12 @@ class VaultSnapshot {
     this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
     this.seenMessageDigests = const <String, String>{},
+    this.savedDeletionMarker,
+    this.historyRecovery = const [],
+    this.contactRepair = const {},
+    this.contactProposals = const {},
+    this.syncQuota,
+    this.historyService,
     this.defaultRelayRouteKeys = const <String>{},
     this.defaultRelayHosts = const <String>{},
     this.defaultRelaysLastFetchedAt,
@@ -5821,6 +5907,20 @@ class VaultSnapshot {
   /// first, capped), so an identical copy arriving later over another route
   /// or after a restart is acknowledged without decrypting it again.
   final Map<String, String> seenMessageDigests;
+
+  /// Minimum authenticated Saved companion generation for an enrolled profile.
+  final String? savedDeletionMarker;
+
+  /// Optional v1 active pulls for this encrypted local profile.
+  final List<Map<String, dynamic>> historyRecovery;
+  final Map<String, Map<String, dynamic>> contactRepair;
+
+  /// Encrypted local-only evidence for untouched sibling proposals and
+  /// withdrawn identities. Absence never authorizes modifying a contact.
+  final Map<String, String> contactProposals;
+  final Object? syncQuota;
+  /// Bounded hourly page debits. Absent in vaults written by older clients.
+  final Object? historyService;
 
   /// `PeerEndpoint.routeKey` values for relays that were ingested from
   /// the signed default-relay manifest. The UI shows these as
@@ -5996,6 +6096,11 @@ class VaultSnapshot {
     Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
     Map<String, String>? seenMessageDigests,
+    List<Map<String, dynamic>>? historyRecovery,
+    Map<String, Map<String, dynamic>>? contactRepair,
+    Map<String, String>? contactProposals,
+    Object? syncQuota,
+    Object? historyService,
     Set<String>? defaultRelayRouteKeys,
     Set<String>? defaultRelayHosts,
     DateTime? defaultRelaysLastFetchedAt,
@@ -6037,6 +6142,11 @@ class VaultSnapshot {
     bool clearMatrixSession = false,
     bool clearIdentity = false,
   }) {
+    final newOwner = clearIdentity ||
+        (identity != null &&
+            (identity.accountId != this.identity?.accountId ||
+                identity.deviceId != this.identity?.deviceId ||
+                identity.accountKeyPublicBase64 != this.identity?.accountKeyPublicBase64));
     return VaultSnapshot(
       identity: clearIdentity ? null : identity ?? this.identity,
       contacts: contacts ?? this.contacts,
@@ -6058,6 +6168,12 @@ class VaultSnapshot {
       groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
+      savedDeletionMarker: clearIdentity ? null : savedDeletionMarker,
+      historyRecovery: historyRecovery ?? this.historyRecovery,
+      contactRepair: contactRepair ?? this.contactRepair,
+      syncQuota: newOwner ? null : syncQuota ?? this.syncQuota,
+      historyService: newOwner ? null : historyService ?? this.historyService,
+      contactProposals: clearIdentity ? const {} : contactProposals ?? this.contactProposals,
       defaultRelayRouteKeys:
           defaultRelayRouteKeys ?? this.defaultRelayRouteKeys,
       defaultRelayHosts: defaultRelayHosts ?? this.defaultRelayHosts,
@@ -6110,16 +6226,35 @@ class VaultSnapshot {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({Set<String>? excludeSaved}) =>
+      _captureSnapshot(excludeSaved, false);
+
+  /// Freeze message membership and Saved omissions before joining the
+  /// writer queue. Only the worker should consume the result with jsonEncode.
+  Map<String, dynamic> captureForVaultWorker({Set<String>? excludeSaved}) =>
+      runtimeType == VaultSnapshot
+          ? _captureSnapshot(excludeSaved, true)
+          : toJson(excludeSaved: excludeSaved);
+
+  Map<String, dynamic> _captureSnapshot(Set<String>? excludeSaved, bool worker) {
+    Map<String, dynamic> capture(ConversationRecord conversation) {
+      final omitted = excludeSaved != null &&
+              conversation.kind == ConversationKind.direct &&
+              conversation.peerDeviceId == identity?.deviceId
+          ? excludeSaved
+          : null;
+      return worker && conversation.runtimeType == ConversationRecord
+          ? conversation._capture(omitted, true)
+          : conversation.toJson(excludeIds: omitted);
+    }
+
     return {
       'identity': identity?.toJson(),
       'contacts': contacts.map((contact) => contact.toJson()).toList(),
       'reachabilityRecords': reachabilityRecords
           .map((record) => record.toJson())
           .toList(),
-      'conversations': conversations
-          .map((conversation) => conversation.toJson())
-          .toList(),
+      'conversations': conversations.map(capture).toList(),
       'groups': groups.map((group) => group.toJson()).toList(),
       'seenEnvelopeIds': seenEnvelopeIds,
       'relayHealthScores': relayHealthScores.map(
@@ -6141,6 +6276,12 @@ class VaultSnapshot {
             .toList(),
       if (seenMessageDigests.isNotEmpty)
         'seenMessageDigests': seenMessageDigests,
+      if (savedDeletionMarker != null) 'savedDeletionV2': savedDeletionMarker,
+      if (historyRecovery.isNotEmpty) 'historyRecoveryV1': historyRecovery,
+      if (contactRepair.isNotEmpty) 'contactRepairV1': contactRepair,
+      if (contactProposals.isNotEmpty) 'contactProposalsV1': contactProposals,
+      if (syncQuota != null) 'syncQuotaV1': syncQuota,
+      if (historyService != null) 'historyServiceV1': historyService,
       'defaultRelayRouteKeys': defaultRelayRouteKeys.toList(),
       'defaultRelayHosts': defaultRelayHosts.toList(),
       if (defaultRelaysLastFetchedAt != null)
@@ -6364,6 +6505,29 @@ class VaultSnapshot {
         for (final entry
             in json['pendingForwards'] as List<dynamic>? ?? const [])
           if (entry is Map<String, dynamic>) ?PendingForward.tryFromJson(entry),
+      ],
+      syncQuota: json.containsKey('syncQuotaV1') ? json['syncQuotaV1'] ?? false : null,
+      historyService: json.containsKey('historyServiceV1')
+          ? json['historyServiceV1'] ?? false : null,
+      contactProposals: {
+        if (json['contactProposalsV1'] case final Map<String, dynamic> records)
+          for (final entry in records.entries.take(4096))
+            if (entry.key.length == 24 && entry.value is String &&
+                (entry.value as String).length <= 160)
+              entry.key: entry.value as String,
+      },
+      contactRepair: {
+        if (json['contactRepairV1'] case final Map<String, dynamic> records)
+          for (final entry in records.entries.take(16))
+            if (entry.key.length <= 170 && entry.value is Map<String, dynamic>)
+              entry.key: entry.value as Map<String, dynamic>,
+      },
+      savedDeletionMarker: json.containsKey('savedDeletionV2')
+          ? (json['savedDeletionV2'] is String ? json['savedDeletionV2'] as String : '')
+          : null,
+      historyRecovery: [
+        if (json['historyRecoveryV1'] case final List records)
+          ...records.take(16).whereType<Map<String, dynamic>>(),
       ],
       seenMessageDigests: <String, String>{
         if (json['seenMessageDigests'] case final Map<String, dynamic> map)

@@ -67,14 +67,22 @@ class LinkTable {
   final List<LinkEntry> _entries = [];
 
   void _expire() {
-    final cutoff = _now().subtract(unconfirmedTtl);
+    final now = _now();
+    final cutoff = now.subtract(unconfirmedTtl);
     _entries.removeWhere(
-      (entry) => !entry.confirmed && entry.seenAt.isBefore(cutoff),
+      (entry) =>
+          !entry.confirmed &&
+          (entry.seenAt.isBefore(cutoff) || entry.seenAt.isAfter(now)),
     );
   }
 
   /// Nothing known (no clock read, no expiry: cheap enough for a hot path).
   bool get isEmpty => _entries.isEmpty;
+
+  bool contains(LinkEntry entry) {
+    _expire();
+    return _entries.contains(entry);
+  }
 
   int get linkCount {
     _expire();
@@ -106,7 +114,11 @@ class LinkTable {
   /// (a lease that moved on to another device).
   static const Duration _staleHolder = Duration(minutes: 10);
 
-  bool _addressTakenByOther(String deviceId, String address) {
+  bool _addressTakenByOther(
+    String deviceId,
+    String address,
+    List<LinkEntry>? dropped,
+  ) {
     final holders = [
       for (final entry in _entries)
         if (entry.address == address && entry.deviceId != deviceId) entry,
@@ -114,6 +126,7 @@ class LinkTable {
     if (holders.isEmpty) return false;
     final now = _now();
     if (holders.every((entry) => now.difference(entry.seenAt) > _staleHolder)) {
+      dropped?.addAll(holders.where((entry) => entry.confirmed));
       _entries.removeWhere(holders.contains);
       return false;
     }
@@ -121,8 +134,12 @@ class LinkTable {
   }
 
   /// Room for a new entry on [ifIndex] (null when the link is new and the
-  /// table is full of other links, which cannot happen for [force]).
-  bool _makeRoom(int ifIndex, {required bool confirmed}) {
+  /// table is full of other links, which cannot happen for a confirmation).
+  bool _makeRoom(
+    int ifIndex, {
+    required bool confirmed,
+    List<LinkEntry>? dropped,
+  }) {
     final onLink = [
       for (final entry in _entries)
         if (entry.ifIndex == ifIndex) entry,
@@ -141,6 +158,11 @@ class LinkTable {
       final oldest = stale.entries.reduce(
         (a, b) => a.value.isBefore(b.value) ? a : b,
       );
+      dropped?.addAll(
+        _entries.where(
+          (entry) => entry.ifIndex == oldest.key && entry.confirmed,
+        ),
+      );
       _entries.removeWhere((entry) => entry.ifIndex == oldest.key);
       return true;
     }
@@ -154,29 +176,33 @@ class LinkTable {
     if (!confirmed) return false;
     final oldest = onLink.reduce((a, b) => a.seenAt.isBefore(b.seenAt) ? a : b);
     _entries.remove(oldest);
+    dropped?.add(oldest);
     return true;
   }
 
   /// A beacon or ping from [deviceId] at [address] on a link. Returns its
   /// entry, or null when the table refuses it (the address belongs to
-  /// another device, or the link is full of confirmed entries).
+  /// another device, or the link is full of confirmed entries). A confirmed
+  /// holder whose lease has expired is reported in [dropped].
   LinkEntry? observe({
     required String deviceId,
     required int ifIndex,
     required String ifName,
     required String address,
     required int relayPort,
+    List<LinkEntry>? dropped,
   }) {
     _expire();
     final now = _now();
     final existing = _at(deviceId, address);
     if (existing != null) {
+      if (existing.ifIndex != ifIndex || existing.ifName != ifName) return null;
       existing.seenAt = now;
       // A confirmed entry keeps the port it proved.
       if (!existing.confirmed) existing.relayPort = relayPort;
       return existing;
     }
-    if (_addressTakenByOther(deviceId, address)) return null;
+    if (_addressTakenByOther(deviceId, address, dropped)) return null;
     final sameDevice = [
       for (final entry in _entries)
         if (entry.deviceId == deviceId &&
@@ -202,21 +228,24 @@ class LinkTable {
 
   /// An evicted candidate can still prove its original endpoint. An answer
   /// for one endpoint never proves a newer beacon's port or another link.
+  bool matchesProbe(LinkEntry issued, int port) {
+    final row = _at(issued.deviceId, issued.address);
+    return issued.relayPort == port &&
+        (row == null ||
+            (row.ifIndex == issued.ifIndex &&
+                row.ifName == issued.ifName &&
+                row.relayPort == port));
+  }
+
   LinkEntry? confirmProbe(
     LinkEntry issued,
     int port, {
     required bool Function() current,
+    List<LinkEntry>? dropped,
   }) {
     _expire();
     final now = _now();
-    if (!current()) return null;
-    final row = _at(issued.deviceId, issued.address);
-    if (row != null &&
-        (row.ifIndex != issued.ifIndex ||
-            row.ifName != issued.ifName ||
-            row.relayPort != port)) {
-      return null;
-    }
+    if (!current() || !matchesProbe(issued, port)) return null;
     return _confirmAt(
       now,
       deviceId: issued.deviceId,
@@ -224,6 +253,7 @@ class LinkTable {
       ifName: issued.ifName,
       address: issued.address,
       relayPort: port,
+      dropped: dropped,
     );
   }
 
@@ -254,15 +284,17 @@ class LinkTable {
     required String ifName,
     required String address,
     required int relayPort,
+    List<LinkEntry>? dropped,
   }) {
     var entry = _at(deviceId, address);
     if (entry == null) {
       // The answer is proof: another device's older claim on this address
       // (a stale lease) gives way.
-      _entries.removeWhere(
-        (other) => other.address == address && other.deviceId != deviceId,
+      dropped?.addAll(
+        _entries.where((other) => other.address == address && other.confirmed),
       );
-      _makeRoom(ifIndex, confirmed: true);
+      _entries.removeWhere((other) => other.address == address);
+      _makeRoom(ifIndex, confirmed: true, dropped: dropped);
       entry = LinkEntry(
         deviceId: deviceId,
         ifIndex: ifIndex,
@@ -285,7 +317,9 @@ class LinkTable {
           other,
     ]..sort((a, b) => a.seenAt.compareTo(b.seenAt));
     while (confirmed.length >= _perDeviceAndLink) {
-      _entries.remove(confirmed.removeAt(0));
+      final old = confirmed.removeAt(0);
+      _entries.remove(old);
+      dropped?.add(old);
     }
     return entry;
   }
@@ -310,6 +344,12 @@ class LinkTable {
         if (!present.contains(entry.ifIndex)) entry,
     ];
     _entries.removeWhere((entry) => !present.contains(entry.ifIndex));
+    return removed;
+  }
+
+  List<LinkEntry> forgetDevice(String deviceId) {
+    final removed = _entries.where((e) => e.deviceId == deviceId).toList();
+    _entries.removeWhere((entry) => entry.deviceId == deviceId);
     return removed;
   }
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../telegram/telegram_client.dart';
@@ -68,13 +70,15 @@ class ClientOnlyChoices extends StatelessWidget {
             label: Text(l10n.onbTelegramInstead),
           ),
         ],
-        const SizedBox(height: 8),
-        OutlinedButton.icon(
-          key: const ValueKey('onboarding-discord-only'),
-          onPressed: () => controller.setAppMode(AppMode.discordOnly),
-          icon: const Icon(Icons.forum_outlined),
-          label: Text(l10n.discordOnbInstead),
-        ),
+        if (controller.discord.supported) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('onboarding-discord-only'),
+            onPressed: () => controller.setAppMode(AppMode.discordOnly),
+            icon: const Icon(Icons.forum_outlined),
+            label: Text(l10n.discordOnbInstead),
+          ),
+        ],
       ],
     );
   }
@@ -195,7 +199,7 @@ class XmppHomeScreen extends StatelessWidget {
 }
 
 /// Telegram-only mode: the account's chats and nothing of Conest.
-class TelegramHomeScreen extends StatelessWidget {
+class TelegramHomeScreen extends StatefulWidget {
   const TelegramHomeScreen({
     super.key,
     required this.controller,
@@ -208,7 +212,55 @@ class TelegramHomeScreen extends StatelessWidget {
   final bool canaryFeatures;
 
   @override
+  State<TelegramHomeScreen> createState() => _TelegramHomeScreenState();
+}
+
+class _TelegramHomeScreenState extends State<TelegramHomeScreen> {
+  late StreamSubscription<String> _opens;
+
+  void _listen() {
+    final controller = widget.controller;
+    _opens = controller.platformBridge.notificationOpens.listen((id) {
+      if (!mounted ||
+          !identical(controller, widget.controller) ||
+          controller.appMode != AppMode.telegramOnly) {
+        return;
+      }
+      openTelegramNotification(
+        context,
+        controller,
+        id,
+        canaryFeatures: widget.canaryFeatures,
+      );
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _listen();
+  }
+
+  @override
+  void didUpdateWidget(TelegramHomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.controller, oldWidget.controller)) {
+      unawaited(_opens.cancel());
+      _listen();
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_opens.cancel());
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final palette = widget.palette;
+    final canaryFeatures = widget.canaryFeatures;
     final l10n = l10nOf(context);
     return ListenableBuilder(
       listenable: controller,

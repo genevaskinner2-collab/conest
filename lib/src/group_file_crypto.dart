@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
+import 'native_attachment_crypto.dart';
+
 /// Routing metadata is untrusted until [decryptGroupFileBinary] succeeds.
 /// Membership/admission must additionally authorize the group/event identity.
 class GroupFileBinaryHeader {
@@ -131,8 +133,15 @@ Future<Uint8List?> _checkLargeFrame(
   String digest,
 ) => Isolate.run(() => _checkedFrame(data.materialize().asUint8List(), digest));
 
+// Large frames always run on a worker isolate, including the digest.
+final _nativeFrameCrypto = NativeAttachmentCrypto.tryCreate();
+
+List<int> _frameDigest(Uint8List bytes) =>
+    (bytes.length > 64 * 1024 ? _nativeFrameCrypto?.hashPiece(bytes) : null) ??
+    crypto.sha256.convert(bytes).bytes;
+
 Uint8List? _checkedFrame(Uint8List bytes, String digest) =>
-    base64Encode(crypto.sha256.convert(bytes).bytes) == digest
+    base64Encode(_frameDigest(bytes)) == digest
     ? bytes.asUnmodifiableView()
     : null;
 
@@ -141,9 +150,7 @@ Uint8List? _checkedFrame(Uint8List bytes, String digest) =>
 final class SealedGroupFileFrame {
   SealedGroupFileFrame._(Uint8List frame)
     : bytes = frame.asUnmodifiableView(),
-      hash = Uint8List.fromList(
-        crypto.sha256.convert(frame).bytes,
-      ).asUnmodifiableView();
+      hash = Uint8List.fromList(_frameDigest(frame)).asUnmodifiableView();
 
   final Uint8List bytes;
   final Uint8List hash;
@@ -170,7 +177,11 @@ Future<SealedGroupFileFrame> sealGroupFileBinary({
   if (cleartext.isEmpty || cleartext.length > _maxClearBytes) {
     throw const FormatException('Invalid group file payload length.');
   }
-  return _encrypt(pairwiseKey, header, Uint8List.fromList(cleartext));
+  return _encrypt(
+    pairwiseKey,
+    header,
+    TransferableTypedData.fromList([cleartext]),
+  );
 }
 
 Future<SecretKey> _key(List<int> pairwiseKey, {required bool epoch}) =>
@@ -185,17 +196,31 @@ Future<SecretKey> _key(List<int> pairwiseKey, {required bool epoch}) =>
 Future<SealedGroupFileFrame> _encrypt(
   List<int> pairwiseKey,
   GroupFileBinaryHeader header,
-  Uint8List cleartext,
+  TransferableTypedData data,
 ) => Isolate.run(() async {
+  final cleartext = data.materialize().asUint8List();
   final metadata = utf8.encode(jsonEncode(header.toJson()));
   final aad = Uint8List(8 + metadata.length)..setRange(0, 4, _magic);
   ByteData.sublistView(aad).setUint32(4, metadata.length);
   aad.setRange(8, aad.length, metadata);
-  final box = await Chacha20.poly1305Aead().encrypt(
-    cleartext,
-    secretKey: await _key(pairwiseKey, epoch: header.epoch != null),
-    aad: aad,
-  );
+  final key = await _key(pairwiseKey, epoch: header.epoch != null);
+  final cipher = Chacha20.poly1305Aead();
+  final native = cleartext.length > 64 * 1024 ? _nativeFrameCrypto : null;
+  if (native != null && native.supportsChaChaFrames) {
+    final frame = Uint8List(aad.length + 12 + cleartext.length + 16)
+      ..setAll(0, aad)
+      ..setAll(aad.length, cipher.newNonce())
+      ..setAll(aad.length + 12, cleartext);
+    return SealedGroupFileFrame._(
+      native.applyChaChaFrame(
+        key: await key.extractBytes(),
+        frame: frame,
+        aadLength: aad.length,
+        seal: true,
+      ),
+    );
+  }
+  final box = await cipher.encrypt(cleartext, secretKey: key, aad: aad);
   final result = Uint8List(aad.length + 12 + box.cipherText.length + 16);
   result.setRange(0, aad.length, aad);
   result.setRange(aad.length, aad.length + 12, box.nonce);
@@ -215,28 +240,40 @@ Future<Uint8List> decryptGroupFileBinary({
   }
   return _decrypt(
     pairwiseKey,
-    Uint8List.fromList(frame),
+    TransferableTypedData.fromList([frame]),
     epoch: header.epoch != null,
   );
 }
 
 Future<Uint8List> _decrypt(
   List<int> pairwiseKey,
-  Uint8List frame, {
+  TransferableTypedData data, {
   required bool epoch,
 }) => Isolate.run(() async {
+  final frame = data.materialize().asUint8List();
   final end = _headerEnd(frame);
+  final length = frame.length - end - 28;
+  if (length <= 0 || length > _maxClearBytes) {
+    throw const FormatException('Invalid decrypted group file length.');
+  }
+  final key = await _key(pairwiseKey, epoch: epoch);
+  final native = length > 64 * 1024 ? _nativeFrameCrypto : null;
+  if (native != null && native.supportsChaChaFrames) {
+    return native.applyChaChaFrame(
+      key: await key.extractBytes(),
+      frame: frame,
+      aadLength: end,
+      seal: false,
+    );
+  }
   final clear = await Chacha20.poly1305Aead().decrypt(
     SecretBox(
       Uint8List.sublistView(frame, end + 12, frame.length - 16),
       nonce: Uint8List.sublistView(frame, end, end + 12),
       mac: Mac(Uint8List.sublistView(frame, frame.length - 16)),
     ),
-    secretKey: await _key(pairwiseKey, epoch: epoch),
+    secretKey: key,
     aad: Uint8List.sublistView(frame, 0, end),
   );
-  if (clear.isEmpty || clear.length > _maxClearBytes) {
-    throw const FormatException('Invalid decrypted group file length.');
-  }
   return Uint8List.fromList(clear);
 });

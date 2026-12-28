@@ -1,0 +1,245 @@
+import 'dart:ffi';
+
+import 'matrix_native.dart' show conestNativeLibraryCandidates;
+
+enum ProposalState {
+  protected,
+  vacant,
+  sameSource,
+  incomingPreferred,
+  currentPreferred,
+}
+
+enum ProposalAction { keep, propose, revise, withdraw, remember }
+
+enum ContactTurn { pull, serve, accept, retry }
+
+typedef _CursorNative =
+    Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64);
+typedef _Cursor = int Function(int, int, int, int, int, int);
+
+typedef SiblingProtocols = ({
+  int accepted,
+  bool retireRepair,
+  bool retireHistory,
+});
+typedef _ProtocolsNative = Int64 Function(Int64, Int64, Int64);
+typedef _Protocols = int Function(int, int, int);
+
+// All contact commands must come from the same library. Older images
+// may implement a subset.
+DynamicLibrary? _loadContacts() {
+  for (final path in conestNativeLibraryCandidates()) {
+    try {
+      return DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+  }
+  return null;
+}
+
+final _contacts = _loadContacts();
+
+_Protocols? _loadProtocols() {
+  const name = 'conest_sibling_protocols_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_ProtocolsNative, _Protocols>(
+    name,
+    isLeaf: true,
+  );
+  if (select(7, 0, 1) != 24 ||
+      select(7, 0, -1) != 7 ||
+      select(7, 4, 0) != 12 ||
+      select(0, 2, 1) != 0) {
+    throw StateError('Sibling protocol ABI mismatch');
+  }
+  return select;
+}
+
+_Cursor? _loadCursor() {
+  const symbol = 'conest_contact_cursor_v1';
+  final library = _contacts;
+  if (library == null) return null;
+  if (!library.providesSymbol(symbol)) return null;
+  final select = library.lookupFunction<_CursorNative, _Cursor>(
+    symbol,
+    isLeaf: true,
+  );
+  if (select(0, 100, -1, -1, 4100, 0) != 0 ||
+      select(1, 100, -1, -1, 4100, 1) != 4100 ||
+      select(2, 100, -1, -1, 20, 1) != -1 ||
+      select(3, 100, 99, -1, 20, 1) != 20) {
+    throw StateError('Contact cursor ABI mismatch');
+  }
+  return select;
+}
+
+typedef _Native = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _Page = int Function(int, int, int, int);
+
+_Page? _load() {
+  final library = _contacts;
+  if (library == null) return null;
+  const symbol = 'conest_contact_page_v1';
+  if (!library.providesSymbol(symbol)) return null;
+  final page = library.lookupFunction<_Native, _Page>(symbol, isLeaf: true);
+  if (page(2, 1 | (2 << 3), 2, 1) != (1 | (3 << 3))) {
+    throw StateError('Contact page ABI mismatch');
+  }
+  return page;
+}
+
+/// No strings, handles or secret material cross the boundary.
+class ContactCore {
+  static final _Protocols? _protocols = _loadProtocols();
+  static bool get nativeProtocols => _protocols != null;
+
+  // Private to the ABI. Never use application enum ordinals here.
+  static const repair = 1;
+  static const mutations = 2;
+  static const history = 4;
+  static SiblingProtocols protocols(int prior, int offered, int order) {
+    if ((prior | offered) & ~7 != 0 || order < -1 || order > 1) {
+      throw ArgumentError('Invalid sibling protocols');
+    }
+    final select = _protocols;
+    if (select != null) {
+      final decision = select(prior, offered, order);
+      if (decision < 0 || decision > 31) {
+        throw StateError('Invalid sibling protocol result');
+      }
+      return (
+        accepted: decision & 7,
+        retireRepair: decision & 8 != 0,
+        retireHistory: decision & 16 != 0,
+      );
+    }
+    var next = order < 0
+        ? prior
+        : order == 0
+        ? prior & offered
+        : offered;
+    if (next & repair == 0) next &= ~mutations;
+    final removed = prior & ~next;
+    return (
+      accepted: next,
+      retireRepair: removed & (repair | mutations) != 0,
+      retireHistory: removed & history != 0,
+    );
+  }
+
+  static final _Page? _native = _load();
+  static bool get isNative => _native != null;
+  static final _Cursor? _cursor = _loadCursor();
+  static bool get nativeCursor => _cursor != null;
+
+  /// A malformed debit is never treated as missing. Only a fresh pull
+  /// from an older peer can rewind a cursor past the contact section.
+  static int? cursor(
+    ContactTurn turn,
+    int now,
+    Object? debit,
+    Object? received,
+    Object? offset,
+    bool mutations,
+  ) {
+    if (offset is! int ||
+        (debit != null && (debit is! int || debit < 0)) ||
+        (received != null && (received is! int || received < 0))) {
+      return null;
+    }
+    final at = debit as int?;
+    final last = received as int?;
+    final select = _cursor;
+    if (select != null) {
+      final result = select(
+        turn.index,
+        now,
+        at ?? -1,
+        last ?? -1,
+        offset,
+        mutations ? 1 : 0,
+      );
+      if (result == -1) return null;
+      if (result < 0 ||
+          result >= (mutations ? 8192 : 4096) ||
+          result % 20 != 0 ||
+          (result != offset &&
+              !(turn == ContactTurn.pull &&
+                  result == 0 &&
+                  !mutations &&
+                  offset >= 4096 &&
+                  offset < 8192))) {
+        throw StateError('Invalid contact cursor result');
+      }
+      return result;
+    }
+    // Libraries predating the optional cursor entry point.
+    if (now < 0 ||
+        (at != null && at > now) ||
+        (last != null && last > now) ||
+        offset < 0 ||
+        offset >= 8192 ||
+        offset % 20 != 0) {
+      return null;
+    }
+    bool due(int? value) =>
+        value == null || now - value >= const Duration(hours: 5).inMilliseconds;
+    final allowed = switch (turn) {
+      ContactTurn.pull => due(at) && due(last),
+      ContactTurn.serve => due(at),
+      ContactTurn.accept => !due(at) && due(last),
+      ContactTurn.retry => !due(at),
+    };
+    if (!allowed) return null;
+    if (!mutations && offset >= 4096) {
+      return turn == ContactTurn.pull ? 0 : null;
+    }
+    return offset;
+  }
+
+  static List<ProposalAction> decide(
+    List<ProposalState> states,
+    int removed,
+    int room,
+  ) {
+    final n = states.length;
+    if (n > 20 || removed >> n != 0 || room < 0 || room > 4096) {
+      throw ArgumentError('Invalid contact page');
+    }
+    final page = _native;
+    if (page == null) {
+      // Compatibility with builds predating this optional entry point.
+      return List.generate(n, (i) {
+        final state = states[i];
+        if (state == ProposalState.protected) return ProposalAction.keep;
+        if ((removed & (1 << i)) != 0) {
+          return state == ProposalState.vacant
+              ? ProposalAction.remember
+              : ProposalAction.withdraw;
+        }
+        if (state == ProposalState.vacant) {
+          return room-- > 0 ? ProposalAction.propose : ProposalAction.keep;
+        }
+        return state == ProposalState.currentPreferred
+            ? ProposalAction.keep
+            : ProposalAction.revise;
+      }, growable: false);
+    }
+    var packed = 0;
+    for (var i = 0; i < n; i++) {
+      packed |= states[i].index << (3 * i);
+    }
+    final result = page(n, packed, removed, room);
+    if (result < 0 || result >> (3 * n) != 0) {
+      throw StateError('Contact page rejected');
+    }
+    return List.generate(
+      n,
+      (i) => ProposalAction.values[(result >> (3 * i)) & 7],
+      growable: false,
+    );
+  }
+}

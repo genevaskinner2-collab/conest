@@ -1,0 +1,637 @@
+part of 'messenger_controller_test.dart';
+
+class _TrialVault extends _MemoryVaultStore {
+  _TrialVault(this.enabled);
+  final bool enabled;
+
+  @override
+  bool get enableProviderReservationTrial => enabled;
+}
+
+class _StoredPieceMedia extends FakeMatrixNative {
+  _StoredPieceMedia() : super(FakeMatrixHub()) {
+    rooms = [
+      {'roomId': room, 'name': 'Room'},
+    ];
+  }
+
+  static const room = '!room:example.org';
+  late Uint8List bytes;
+  int downloads = 0;
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String op, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(minutes: 2),
+  ]) async {
+    if (op == 'download') {
+      downloads++;
+      await File(parameters['path'] as String).writeAsBytes(bytes);
+      return {'bytes': bytes.length};
+    }
+    if (op == 'send_file') throw UnsupportedError('Unexpected public message');
+    return super.request(op, parameters, timeout);
+  }
+}
+
+class _TrialTransfer implements ProviderAccess {
+  final api = _StoredPieceMedia();
+  final relay = _FakeRelayClient();
+  final bytes = Uint8List(71023)..last = 29;
+  late MessengerController receiver;
+  late MessengerController sender;
+  late ChatMessage message;
+  late ProviderDescriptor offer;
+  late MatrixRoomMedia media;
+  int requests = 0;
+  bool signed = true;
+  bool consent = true;
+  int admissions = 0;
+  void Function()? onRead;
+  String get id => message.attachment!.id;
+  String get senderId => sender.identity!.deviceId;
+
+  @override
+  String get recipientId => receiver.identity!.deviceId;
+  @override
+  bool authenticates(ProviderDescriptor descriptor) =>
+      signed && descriptor.binding == offer.binding;
+  @override
+  bool allowsRetention(ProviderDescriptor descriptor) => consent;
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      false;
+
+  Future<void> start({
+    bool enabled = true,
+    bool damage = false,
+    bool outbox = false,
+    MailConnector? trialMailbox,
+    Future<void> Function(_TrialTransfer transfer)? issue,
+  }) async {
+    final prior = MessengerController.blobLeaveDelay;
+    MessengerController.blobLeaveDelay = const Duration(minutes: 2);
+    addTearDown(() => MessengerController.blobLeaveDelay = prior);
+    receiver = await _createController(
+      relayClient: relay,
+      displayName: 'Receiver',
+      matrixCarrierEnabled: true,
+      matrixNativeApi: api,
+      lanAddresses: const [],
+      vaultStore: _TrialVault(enabled),
+      mailConnector: trialMailbox,
+    );
+    addTearDown(receiver.dispose);
+    VaultStore? vault;
+    FakeMailServer? server;
+    if (outbox) {
+      final directory = _tempDirRemovedAfterTest('conest-provider-outbox-');
+      vault = VaultStore(
+        enableProviderReservationTrial: enabled,
+        vaultFileProvider: () async => File('${directory.path}/vault'),
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File('${directory.path}/key'),
+        ),
+      );
+      addTearDown(vault.closeGroupHistory);
+      if (trialMailbox == null) {
+        server = await FakeMailServer.start();
+        addTearDown(server.close);
+      }
+    }
+    sender = await _createController(
+      relayClient: relay,
+      displayName: 'Sender',
+      lanAddresses: const [],
+      vaultStore: vault,
+      mailConnector: trialMailbox ?? server?.connect,
+    );
+    addTearDown(sender.dispose);
+    if (vault != null) {
+      if (trialMailbox == null) {
+        await sender.enableChatmailCarrier('chat.test');
+      } else {
+        await sender.enableOwnEmailCarrier(
+          mail: 'sender@chat.test',
+          password: 'synthetic',
+          imapHost: 'chat.test',
+          smtpHost: 'chat.test',
+        );
+      }
+      await sender.flushPendingChanges();
+      expect(await vault.initializeProviderReservations(), enabled);
+    }
+    await _pairControllers(sender, receiver);
+    await receiver.updateGlobalConnectivity(
+      receiver.identity!.connectivity.copyWith(
+        autoDownloadPreset: AutoDownloadPreset.custom,
+      ),
+    );
+    final client = receiver.matrixClient!;
+    await client.signInWithPassword(
+      homeserver: 'https://example.org',
+      user: 'receiver',
+      password: 'synthetic',
+    );
+    await client.refreshRooms();
+    relay.shouldFailStore = (_, _, _, _, envelope) {
+      if (envelope.kind == 'attachment_chunk_request') {
+        requests++;
+        return true;
+      }
+      return envelope.kind == 'attachment_chunk';
+    };
+    if (issue == null) {
+      await sender.sendAttachment(
+        contact: sender.contacts.single,
+        bytes: bytes,
+        fileName: 'stored-piece.bin',
+      );
+    } else {
+      await issue(this);
+    }
+    await _waitForIroh(() {
+      unawaited(receiver.pollNow());
+      final received = receiver
+          .messagesFor(senderId)
+          .where(
+            (m) => issue == null
+                ? m.attachment?.fileName == 'stored-piece.bin'
+                : m.attachment != null,
+          )
+          .firstOrNull;
+      if (received == null) return false;
+      message = received;
+      return receiver.attachmentAwaitingAcceptance(received.attachment!.id);
+    });
+    final file = message.attachment!;
+    expect(file.chunkSize, 128 * 1024);
+    expect(file.chunkCount, 1);
+    if (issue != null) return;
+    final worker = AttachmentBlockWorker();
+    try {
+      final result = await worker.encrypt(
+        key: base64Decode(file.encryptionKeyBase64),
+        nonce: Uint8List(24)..setAll(0, base64Decode(file.noncePrefixBase64)),
+        aad: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'version': 2,
+              'attachmentId': file.id,
+              'fileHashBase64': file.fileHashBase64,
+              'sizeBytes': file.sizeBytes,
+              'blockSize': file.chunkSize,
+              'index': 0,
+              'plaintextLength': bytes.length,
+            }),
+          ),
+        ),
+        plaintext: bytes,
+      );
+      api.bytes = Uint8List.fromList(result.ciphertext);
+    } finally {
+      worker.close();
+    }
+    if (damage) api.bytes.last ^= 1;
+    offer = ProviderDescriptor(
+      providerId: 'matrix',
+      transferId: file.id,
+      objectId: 'piece',
+      recipientId: recipientId,
+      length: api.bytes.length,
+      digest: hashes.sha256.convert(api.bytes).toString(),
+      expiresAtMs: DateTime.now()
+          .add(const Duration(minutes: 5))
+          .millisecondsSinceEpoch,
+    );
+    const room = _StoredPieceMedia.room;
+    client.timeline(room).appendAll([
+      {
+        'type': 'm.room.message',
+        'event_id': 'piece',
+        'sender': '@peer:example.org',
+        'origin_server_ts': 123,
+        'content': {
+          'msgtype': 'm.file',
+          'body': 'piece.bin',
+          'url': 'mxc://example.org/piece',
+        },
+      },
+    ]);
+    media = MatrixRoomMedia(client, room, client.timeline(room)['piece']!);
+    // Populate the private cache explicitly, entirely within the fake SDK.
+    await media.cached();
+    expect(api.downloads, 1);
+  }
+
+  void Function()? stage({String? from, String? messageId}) =>
+      receiver.offerRetainedProvider(
+        senderDeviceId: from ?? senderId,
+        messageId: messageId ?? message.id,
+        descriptor: offer,
+        access: this,
+        source: RetainedProviderSource.matrixCache(
+          media: media,
+          authenticatesMedia: (view, descriptor) {
+            admissions++;
+            onRead?.call();
+            return identical(view, media) &&
+                view.item.eventId == descriptor.objectId &&
+                view.item.media?['url'] == 'mxc://example.org/piece';
+          },
+        ),
+      );
+}
+
+/// The local test account owns a single pacing turn. Only its final
+/// authorize() advances issued, and only the real file receipt can close it.
+class _TrialOutbox implements AccountSmtp, ProviderAccess {
+  _TrialOutbox.fromOffer(this.transfer, SignedRetainedEmail offer) {
+    descriptor = offer.descriptor;
+    incarnation = transfer.sender.emailChannel!;
+    mailbox = transfer.sender.emailCarrierConfig!.mail;
+  }
+
+  _TrialOutbox(this.transfer, {int extend = 0, String? digest}) {
+    final prior = transfer.offer;
+    descriptor = ProviderDescriptor(
+      providerId: 'email',
+      transferId: prior.transferId,
+      objectId: prior.objectId,
+      recipientId: prior.recipientId,
+      length: prior.length,
+      digest: digest ?? prior.digest,
+      expiresAtMs: prior.expiresAtMs + extend,
+    );
+    incarnation = transfer.sender.emailChannel!;
+    mailbox = transfer.sender.emailCarrierConfig!.mail;
+  }
+
+  final _TrialTransfer transfer;
+  late final ProviderDescriptor descriptor;
+  @override
+  late Object incarnation;
+  @override
+  late String mailbox;
+  bool signed = true;
+  bool consent = true;
+  bool loseReply = false;
+  bool paced = false;
+  int encoded = 0;
+  int issued = 0;
+  Uint8List? sealed;
+  Uint8List? submitted;
+  Completer<void>? pace;
+  Completer<void>? reply;
+  final waiting = Completer<void>();
+  final dispatched = Completer<void>();
+
+  @override
+  String get recipientId => transfer.recipientId;
+  @override
+  bool authenticates(ProviderDescriptor offer) =>
+      signed && descriptor.binding == offer.binding;
+  @override
+  bool allowsRetention(ProviderDescriptor offer) => consent;
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      false;
+  @override
+  bool permits(ProviderDescriptor offer) => descriptor.binding == offer.binding;
+
+  @override
+  Future<Uint8List> encode(Uint8List bytes, Future<void> cancelled) async {
+    encoded++;
+    sealed = bytes;
+    return bytes;
+  }
+
+  @override
+  Future<void> submit(
+    Uint8List message,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  }) async {
+    paced = TurnToken.take();
+    if (!waiting.isCompleted) waiting.complete();
+    if (pace case final gate?) await gate.future;
+    if (!authorize()) return;
+    issued++;
+    submitted = message;
+    if (!dispatched.isCompleted) dispatched.complete();
+    if (reply case final gate?) await gate.future;
+    if (loseReply) throw StateError('Lost SMTP reply');
+  }
+
+  ChatMessage get row => transfer.sender
+      .messagesFor(recipientId)
+      .singleWhere((message) => message.attachment?.id == transfer.id);
+
+  Future<MailSubmission> send({String? id}) =>
+      transfer.sender.submitRetainedEmail(
+        messageId: id ?? row.id,
+        account: this,
+        descriptor: descriptor,
+        access: this,
+      );
+
+  Future<({ProviderClaimState submission, bool recipientConfirmed})?>
+  status() => transfer.sender.retainedEmailDelivery(
+    messageId: row.id,
+    descriptor: descriptor,
+    access: this,
+  );
+}
+
+void registerProviderControllerCases() {
+  group('M53 retained provider controller', () {
+    const source = BlockSource.retained('matrix');
+
+    for (final lost in [false, true]) {
+      final result = lost ? 'lost reply' : 'SMTP accepted';
+      test(
+        '$result survives restart and needs real recipient verification',
+        () async {
+          final f = _TrialTransfer();
+          await f.start(outbox: true);
+          final sender = f.sender;
+          final smtp = _TrialOutbox(f)..loseReply = lost;
+          final evidence = lost
+              ? ProviderClaimState.uncertain
+              : ProviderClaimState.accepted;
+          expect(
+            await smtp.send(),
+            lost ? MailSubmission.uncertain : MailSubmission.accepted,
+          );
+          expect(smtp.issued, 1);
+          expect(smtp.sealed, f.api.bytes);
+          expect(smtp.row.state.awaitsRecipientAck, isTrue);
+          expect(await smtp.status(), (
+            submission: evidence,
+            recipientConfirmed: false,
+          ));
+          expect(await smtp.send(), MailSubmission.uncertain);
+          expect(smtp.encoded, 1);
+
+          // A re-signed lifetime cannot repeat the same handoff or borrow
+          // the original file's claim even when the bytes are identical.
+          final renewal = _TrialOutbox(f, extend: 1000);
+          expect(await renewal.send(), MailSubmission.uncertain);
+          expect(renewal.encoded, 0);
+          expect(await renewal.status(), (
+            submission: ProviderClaimState.otherBinding,
+            recipientConfirmed: false,
+          ));
+          expect(f.stage(), isNotNull);
+          await f.receiver.acceptIncomingAttachment(f.id);
+          await _waitForIroh(() {
+            unawaited(sender.pollNow());
+            return smtp.row.state == DeliveryState.delivered ||
+                smtp.row.state == DeliveryState.read;
+          }, reason: 'Missing authenticated file completion after $result');
+          expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+          expect(await smtp.status(), (
+            submission: evidence,
+            recipientConfirmed: true,
+          ));
+          await sender.flushPendingChanges();
+          await sender.initialize(requireUnlock: true);
+          final reopened = _TrialOutbox(f);
+          expect(await reopened.status(), (
+            submission: evidence,
+            recipientConfirmed: true,
+          ));
+          expect((await renewal.status())?.recipientConfirmed, isFalse);
+          expect(await reopened.send(), MailSubmission.skipped);
+          expect(reopened.issued, 0);
+        },
+      );
+    }
+
+    test(
+      'current consent, account, file and sealed bytes are independent',
+      () async {
+        final f = _TrialTransfer();
+        await f.start(outbox: true);
+        final smtp = _TrialOutbox(f);
+        expect(await smtp.send(id: 'another'), MailSubmission.skipped);
+        smtp.incarnation = Object();
+        expect(await smtp.send(), MailSubmission.skipped);
+        smtp.incarnation = f.sender.emailChannel!;
+        smtp.signed = false;
+        expect(await smtp.send(), MailSubmission.skipped);
+        smtp.signed = true;
+        smtp.consent = false;
+        expect(await smtp.send(), MailSubmission.skipped);
+        expect(await smtp.status(), isNull);
+        smtp.consent = true;
+        final changed = _TrialOutbox(f, digest: 'c' * 64);
+        expect(await changed.send(), MailSubmission.skipped);
+        expect(changed.encoded, 0);
+        expect(await smtp.status(), (
+          submission: ProviderClaimState.available,
+          recipientConfirmed: false,
+        ));
+        expect(smtp.issued, 0);
+      },
+    );
+
+    test(
+      'pause retires pacing and keeps uncertainty after reopening',
+      () async {
+        final f = _TrialTransfer();
+        await f.start(outbox: true);
+        final gate = Completer<void>();
+        final smtp = _TrialOutbox(f)..pace = gate;
+        final attempt = smtp.send();
+        await smtp.waiting.future.timeout(const Duration(seconds: 5));
+        await f.sender.pauseAttachment(f.id);
+        expect(
+          await attempt.timeout(const Duration(seconds: 1)),
+          MailSubmission.uncertain,
+        );
+        gate.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(smtp.issued, 0);
+        await f.sender.flushPendingChanges();
+        await f.sender.initialize(requireUnlock: true);
+        final reopened = _TrialOutbox(f);
+        expect(await reopened.status(), (
+          submission: ProviderClaimState.uncertain,
+          recipientConfirmed: false,
+        ));
+        await f.sender.resumeAttachment(f.id);
+        expect(await reopened.send(), MailSubmission.uncertain);
+        expect(reopened.encoded, 0);
+      },
+    );
+
+    test(
+      'a restored contact policy cannot revive a staged cached read',
+      () async {
+        final f = _TrialTransfer();
+        await f.start();
+        expect(f.stage(), isNotNull);
+        final initial = f.receiver.contacts.single.routing;
+        await f.receiver.updateContactRoutingPreferences(
+          f.senderId,
+          initial.copyWith(
+            contentRefusals: initial.contentRefusals.withRefused(
+              TransportKind.matrix,
+              ContentClass.fileSmall,
+              true,
+            ),
+          ),
+        );
+        await f.receiver.updateContactRoutingPreferences(f.senderId, initial);
+        await f.receiver.acceptIncomingAttachment(f.id);
+        await _waitForIroh(
+          () => f.requests > 0,
+          reason: 'Missing peer fallback after contact refusal',
+        );
+        expect(f.admissions, 0);
+        expect(f.receiver.attachmentAvailableLocally(f.id), isFalse);
+      },
+    );
+
+    for (final change in ['global refusal', 'carrier detach']) {
+      test('$change retires a paced SMTP command before its turn', () async {
+        final f = _TrialTransfer();
+        await f.start(outbox: true, trialMailbox: _TrialCarrierInbox.connect);
+        final turn = Completer<void>();
+        final smtp = _TrialOutbox(f)..pace = turn;
+        final pending = smtp.send();
+        await smtp.waiting.future.timeout(const Duration(seconds: 5));
+        final sender = f.sender;
+        const kind = TransportKind.deltaChat;
+        if (change == 'global refusal') {
+          final initial = sender.identity!.connectivity;
+          await sender.updateGlobalConnectivity(
+            initial.copyWith(
+              contentRefusals: initial.contentRefusals.withRefused(
+                kind,
+                ContentClass.fileSmall,
+                true,
+              ),
+            ),
+          );
+          await sender.updateGlobalConnectivity(initial);
+        } else {
+          await sender.unregisterCarrierTransport(kind);
+        }
+        expect(
+          await pending.timeout(const Duration(seconds: 1)),
+          MailSubmission.uncertain,
+        );
+        turn.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(smtp.issued, 0);
+        expect(await smtp.status(), (
+          submission: ProviderClaimState.uncertain,
+          recipientConfirmed: false,
+        ));
+        expect(
+          await smtp.send(),
+          change == 'global refusal'
+              ? MailSubmission.uncertain
+              : MailSubmission.skipped,
+        );
+        expect(smtp.encoded, 1);
+      });
+    }
+
+    test('a disabled vault does not admit a source', () async {
+      final f = _TrialTransfer();
+      await f.start(enabled: false);
+      expect(f.stage(), isNull);
+      expect(f.admissions, 0);
+      expect(
+        f.receiver.blockSourcesForTesting(f.id)!.contains(source),
+        isFalse,
+      );
+    });
+
+    test(
+      'admission requires the signed direct offer and independent consent',
+      () async {
+        final f = _TrialTransfer();
+        await f.start();
+        expect(f.stage(from: 'unknown'), isNull);
+        expect(f.stage(messageId: 'other'), isNull);
+        f.signed = false;
+        expect(f.stage(), isNull);
+        f.signed = true;
+        f.consent = false;
+        expect(f.stage(), isNull);
+        f.consent = true;
+        final prefs = f.receiver.identity!.connectivity;
+        await f.receiver.updateGlobalConnectivity(
+          prefs.copyWith(
+            contentRefusals: prefs.contentRefusals.withRefused(
+              TransportKind.matrix,
+              ContentClass.fileSmall,
+              true,
+            ),
+          ),
+        );
+        expect(f.stage(), isNull);
+        expect(f.admissions, 0);
+        expect(f.receiver.attachmentAvailableLocally(f.id), isFalse);
+      },
+    );
+
+    test(
+      'one selected object completes through the real inbound journal',
+      () async {
+        final f = _TrialTransfer();
+        await f.start();
+        final sources = f.receiver.blockSourcesForTesting(f.id)!;
+        final stale = f.stage()!;
+        final live = f.stage()!;
+        stale();
+        expect(f.admissions, 0);
+        expect(f.receiver.attachmentAwaitingAcceptance(f.id), isTrue);
+        await f.receiver.acceptIncomingAttachment(f.id);
+        await _waitForIroh(() => f.receiver.attachmentAvailableLocally(f.id));
+        live();
+        expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+        expect(sources.deliveredBy(source), 1);
+        expect(sources.hasRequests, isFalse);
+        expect(f.api.downloads, 1);
+        expect(f.requests, 0);
+        expect(f.stage(), isNull);
+      },
+    );
+
+    for (final reason in ['cancel', 'bad block', 'consent', 'signature']) {
+      test(
+        '$reason releases the lease without a recipient completion',
+        () async {
+          final f = _TrialTransfer();
+          await f.start(damage: reason == 'bad block');
+          final sources = f.receiver.blockSourcesForTesting(f.id)!;
+          final stop = f.stage()!;
+          f.onRead = () {
+            if (reason == 'cancel') stop();
+            if (reason == 'consent') f.consent = false;
+            if (reason == 'signature') f.signed = false;
+          };
+          await f.receiver.acceptIncomingAttachment(f.id);
+          await _waitForIroh(
+            () => f.requests > 0,
+            reason:
+                'No peer fallback after $reason retired the selected object',
+          );
+          expect(f.admissions, greaterThan(0));
+          expect(sources.contains(source), isFalse);
+          expect(sources.inFlightOn(source), 0);
+          expect(sources.deliveredBy(source), 0);
+          expect(f.receiver.attachmentTransferProgress(f.id), 0);
+          expect(f.receiver.attachmentAvailableLocally(f.id), isFalse);
+          expect(f.api.downloads, 1);
+        },
+      );
+    }
+  });
+}

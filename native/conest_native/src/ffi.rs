@@ -875,6 +875,123 @@ pub unsafe extern "C" fn conest_attachment_hash_file(path: *const c_char) -> *mu
     }
 }
 
+/// Compute both levels of the group manifest from the same bounded read.
+/// The caller has already checked the size. Check it again here so a racing
+/// replacement cannot make us accumulate an unbounded list of hashes.
+///
+/// # Safety
+/// `path` must be a NUL-terminated UTF-8 string. Release the returned value
+/// with `conest_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_attachment_hash_group_file(path: *const c_char) -> *mut c_char {
+    let result = (|| -> anyhow::Result<serde_json::Value> {
+        use std::io::Read;
+        anyhow::ensure!(!path.is_null(), "Missing group file path");
+        let path = unsafe { CStr::from_ptr(path) }.to_str()?;
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        anyhow::ensure!((1..=2_147_483_648).contains(&size), "Invalid group file size");
+        let mut remaining = size;
+        let mut buffer = vec![0u8; (size as usize).min(MAX_FFI_ATTACHMENT_BLOCK_LEN)];
+        let mut whole = Sha256::new();
+        let mut pieces = Vec::new();
+        while remaining != 0 {
+            let count = (remaining as usize).min(buffer.len());
+            let bytes = &mut buffer[..count];
+            file.read_exact(bytes)?;
+            whole.update(&*bytes);
+            pieces.push(format!("{:x}", Sha256::digest(&*bytes)));
+            remaining -= count as u64;
+        }
+        anyhow::ensure!(file.metadata()?.len() == size, "Group file changed while hashing");
+        Ok(serde_json::json!({
+            "sizeBytes": size,
+            "fileHash": format!("{:x}", whole.finalize()),
+            "pieceHashes": pieces,
+        }))
+    })();
+    match result {
+        Ok(value) => json_string(&value),
+        Err(error) => {
+            record_error(error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+// Bounds mirror group_file_crypto.dart. The AAD includes the eight-byte
+// header prefix. Group frames use regular ChaCha20-Poly1305 (12-byte nonce),
+// unlike the XChaCha20-Poly1305 direct-block format.
+const MAX_GROUP_AAD: usize = 8 + 1024;
+const MAX_GROUP_CLEAR: usize = MAX_FFI_ATTACHMENT_BLOCK_LEN + 8196;
+const MAX_GROUP_FRAME: usize = MAX_GROUP_AAD + 12 + MAX_GROUP_CLEAR + 16;
+
+/// Seal/open the payload in an owned frame [AAD | nonce | payload | tag].
+/// Key derivation, header validation and nonce generation stay with the
+/// existing group protocol. No output is published on failure.
+///
+/// # Safety
+/// `key` must reference 32 readable bytes and `frame` must reference a
+/// disjoint, initialized, writable allocation of exactly `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_frame_apply(
+    key: *const u8,
+    frame: *mut u8,
+    len: usize,
+    aad_len: usize,
+    seal: bool,
+) -> bool {
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    if key.is_null()
+        || frame.is_null()
+        || !(9..=MAX_GROUP_AAD).contains(&aad_len)
+        || !(aad_len + 29..=aad_len + 28 + MAX_GROUP_CLEAR).contains(&len)
+    {
+        return false;
+    }
+    let key = unsafe { slice::from_raw_parts(key, ATTACHMENT_KEY_LEN) };
+    let frame = unsafe { slice::from_raw_parts_mut(frame, len) };
+    let (aad, rest) = frame.split_at_mut(aad_len);
+    let (nonce, rest) = rest.split_at_mut(12);
+    let (payload, tag) = rest.split_at_mut(rest.len() - 16);
+    let nonce = Nonce::from_slice(nonce);
+    let Ok(cipher) = ChaCha20Poly1305::new_from_slice(key) else {
+        return false;
+    };
+    if seal {
+        if let Ok(mac) = cipher.encrypt_in_place_detached(nonce, aad, payload) {
+            tag.copy_from_slice(&mac);
+            return true;
+        }
+    } else if cipher
+        .decrypt_in_place_detached(nonce, aad, payload, Tag::from_slice(tag))
+        .is_ok()
+    {
+        return true;
+    }
+    payload.fill(0);
+    false
+}
+
+/// SHA-256 of one in-memory group piece or sealed frame. Hash the bytes being served,
+/// never a reopened path that may no longer correspond to those bytes.
+///
+/// # Safety
+/// `bytes` must be readable for `len` bytes and `output` writable for 32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_attachment_hash_piece(
+    bytes: *const u8,
+    len: usize,
+    output: *mut u8,
+) -> bool {
+    if bytes.is_null() || output.is_null() || !(1..=MAX_GROUP_FRAME).contains(&len) {
+        return false;
+    }
+    let digest = Sha256::digest(unsafe { std::slice::from_raw_parts(bytes, len) });
+    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), output, digest.len()) };
+    true
+}
+
 /// Encrypts one already-bounded attachment block without JSON or base64.
 ///
 /// The caller owns every buffer. `ciphertext_out` must be exactly

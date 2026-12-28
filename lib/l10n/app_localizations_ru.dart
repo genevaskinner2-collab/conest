@@ -7461,4 +7461,44 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => 'Ожидание доставки файла';
+
+  @override
+  String get devicesForwardTitle => 'Приватная пересылка';
+
+  @override
+  String get devicesForwardScope =>
+      'Ваши устройства могут пересылать друг за друга зашифрованные личные сообщения и подтверждения доставки. Файлы и данные для входа не передаются.';
+
+  @override
+  String get devicesForwardCost =>
+      'Пересылка расходует лимит аккаунта и может использовать мобильный интернет. Другое устройство видит получателя и размер сообщения.';
+
+  @override
+  String get devicesForwardAccount => 'Аккаунт на этом устройстве';
+
+  @override
+  String get devicesForwardMerge => 'Объединить';
+
+  @override
+  String get devicesForwardMergeHint =>
+      'Сохранить обе настройки и обычный порядок доставки.';
+
+  @override
+  String get devicesForwardRelayHint =>
+      'При пересылке сначала пробовать это связанное устройство.';
+
+  @override
+  String get devicesForwardReady => 'Доступен';
+
+  @override
+  String get devicesForwardFailed =>
+      'Не удалось сохранить изменение. Проверьте устройство и аккаунт и попробуйте снова.';
+
+  @override
+  String get devicesForwardStop =>
+      'Остановить всю пересылку с этим устройством';
+
+  @override
+  String get devicesForwardStopHint =>
+      'Сообщения и подтверждения доставки в очереди на пересылку будут отменены. Позже можно снова разрешить пересылку для аккаунта.';
 }

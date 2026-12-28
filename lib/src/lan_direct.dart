@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'lan_ingress.dart';
 import 'models.dart';
 
 /// nightly.9 LocalSend-style direct PUT transport. Every chunk delivered via
@@ -108,6 +109,7 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
   static const int _maxBytesPerMinutePerIp = 64 * 1024 * 1024 * 1024;
   static const Duration _readTimeout = Duration(seconds: 15);
 
+  LanIngress? _ingress;
   HttpServer? _server;
   HttpClient? _outboundClient;
   Future<void> Function(RelayEnvelope envelope)? _handler;
@@ -151,27 +153,37 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
   Future<int?> start() async {
     if (_server != null) return _server!.port;
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+      final socket = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+      final ingress = _ingress = LanIngress(socket);
+      _server = HttpServer.listenOn(ingress);
       _server!.listen(_onRequest, onError: (_) {}, cancelOnError: false);
       return _server!.port;
     } catch (_) {
-      _server = null;
+      await stop();
       return null;
     }
+  }
+
+  /// Accept a PUT connection already identified by the LAN messaging port.
+  Future<void> serveShared(Socket socket, Stream<Uint8List> input) async {
+    await _ingress?.serveShared(socket, input);
   }
 
   @override
   Future<void> stop() async {
     final s = _server;
+    final ingress = _ingress;
     _server = null;
+    _ingress = null;
     _pendingEnvelopes.clear();
     _pendingBlocks.clear();
     _outboundClient?.close(force: true);
     _outboundClient = null;
-    if (s != null) {
-      try {
-        await s.close(force: true);
-      } catch (_) {}
+    // HttpServer.listenOn leaves the supplied ServerSocket to its owner.
+    try {
+      await ingress?.close();
+    } finally {
+      await s?.close(force: true);
     }
   }
 

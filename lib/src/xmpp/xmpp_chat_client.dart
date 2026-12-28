@@ -68,9 +68,41 @@ typedef XmppHttpPut =
     Future<void> Function(Uri url, Map<String, String> headers, File file);
 
 final class _UploadCapability {
-  const _UploadCapability(this.service, this.maxBytes);
+  const _UploadCapability(this.service, this.maxBytes, this.providerLimit);
   final String service;
   final int? maxBytes;
+  final int? providerLimit;
+
+  /// Provider uploads require a unique XEP-0363 size from the matching
+  /// result form. Preserve the existing tolerant chat behavior separately.
+  static int? limitForProvider(XmppElement query) {
+    final selected = query
+        .all('x', XmppNs.dataForms)
+        .where((form) {
+          if (form.attr('type') != 'result') return false;
+          final type = form
+              .all('field', XmppNs.dataForms)
+              .where((f) => f.attr('var') == 'FORM_TYPE')
+              .singleOrNull;
+          return type?.attr('type') == 'hidden' &&
+              type?.all('value', XmppNs.dataForms).singleOrNull?.text ==
+                  XmppNs.httpUpload;
+        })
+        .singleOrNull;
+    final field = selected
+        ?.all('field', XmppNs.dataForms)
+        .where((f) => f.attr('var') == 'max-file-size')
+        .singleOrNull;
+    final size = field?.all('value', XmppNs.dataForms).singleOrNull?.text;
+    if (size == null ||
+        size.isEmpty ||
+        size.length > 16 ||
+        !RegExp(r'^[0-9]+$').hasMatch(size)) {
+      return null;
+    }
+    final bytes = int.tryParse(size);
+    return bytes != null && bytes > 0 ? bytes : null;
+  }
 }
 
 /// PUTs over HTTPS only, with a timeout.
@@ -156,6 +188,7 @@ class XmppChatClient {
   bool _started = false;
   int _clientGeneration = 0;
   Object _uploadTurn = Object();
+  Object _providerConnection = Object();
   _UploadCapability? _upload;
   bool _uploadDiscovering = false;
   bool _uploadInterrupted = false;
@@ -201,6 +234,9 @@ class XmppChatClient {
 
   void _onConnected(bool resumed) {
     if (!_started) return;
+    // Stream resumption can preserve chat discovery, but cannot revive a
+    // provider grant held across the transport interruption.
+    _providerConnection = Object();
     if (resumed) {
       if (_upload == null && !_uploadDiscovering && _uploadInterrupted) {
         _uploadInterrupted = false;
@@ -366,7 +402,13 @@ class XmppChatClient {
               }
             }
           }
-          if (current()) _upload = _UploadCapability(candidate, maxBytes);
+          if (current()) {
+            _upload = _UploadCapability(
+              candidate,
+              maxBytes,
+              _UploadCapability.limitForProvider(query),
+            );
+          }
           return;
         }
       }
@@ -377,6 +419,18 @@ class XmppChatClient {
 
   /// Whether files can be sent (the server offers HTTP upload).
   bool get canSendFiles => _started && connected && _upload != null;
+
+  /// Pinned to a specific discovery, withdrawn on account stop or reset.
+  ({Object incarnation, String service, int limit})? get providerUpload {
+    final current = _upload;
+    final limit = current?.providerLimit;
+    if (!canSendFiles || current == null || limit == null) return null;
+    return (
+      incarnation: _providerConnection,
+      service: current.service,
+      limit: limit,
+    );
+  }
 
   /// History after the last message seen: this account's archive (null) or
   /// a room's, at most [maxCatchUp] messages.

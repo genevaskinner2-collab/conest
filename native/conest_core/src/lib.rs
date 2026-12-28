@@ -1,0 +1,25 @@
+#![forbid(unsafe_code)]
+
+/// Participates in Cargo's input fingerprint even when a build directory
+/// is reused across two locations with different source timestamps.
+pub const BUILD_ID: Option<&str> = option_env!("CONEST_BUILD_ID");
+
+pub mod adaptation;
+pub mod authority;
+pub mod block_schedule;
+pub mod contacts;
+pub mod departure;
+pub mod forwarding;
+pub mod group_schedule;
+pub mod history;
+pub mod history_index;
+pub mod holder_plan;
+pub mod owner_projection;
+pub mod providers;
+pub mod quota;
+pub mod receipts;
+pub mod route_lifecycle;
+pub mod signed_accounts;
+pub mod sync_policy;
+pub mod transfer;
+pub mod vault_validation;

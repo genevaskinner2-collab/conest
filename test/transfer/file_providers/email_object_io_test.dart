@@ -423,6 +423,20 @@ void main() {
     expect(mail.calls, isEmpty);
   });
 
+  test(
+    'IMAP account guard can revoke the separate grant before peek',
+    () async {
+      final gate = mail.readTurn = Completer<void>();
+      final attempt = io.fetch(mail, descriptor: mail.pinned);
+      await mail.waitingToRead.future;
+      mail.onPermit = () => allowed = false;
+      gate.complete();
+      expect(await attempt, isNull);
+      expect(mail.readGrant!(), isFalse);
+      expect(mail.calls, isEmpty);
+    },
+  );
+
   test('fresh reads each have exactly one grant and a new snapshot', () async {
     final gate = mail.delayPeek = Completer<void>();
     final first = io.fetch(mail, descriptor: mail.pinned);
@@ -945,6 +959,22 @@ void _submissionTests() {
       expect(mail.journal.submissions, 0);
     });
   }
+
+  test(
+    'account guard cannot dispatch after withdrawing separate consent',
+    () async {
+      final gate = mail.release = Completer<void>();
+      final pending = session().send(mail.piece);
+      await mail.queued.future;
+      mail.onPermit = () => access.consent = false;
+      gate.complete();
+      expect(await pending, MailSubmission.uncertain);
+      expect(mail.lastCheck!(), isFalse);
+      access.consent = true;
+      expect(await restart(), MailSubmission.uncertain);
+      expect(mail.journal.submissions, 0);
+    },
+  );
 
   test('cancellation before starting never asks the account', () async {
     final active = session()..cancel();

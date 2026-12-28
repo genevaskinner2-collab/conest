@@ -7,6 +7,33 @@ import 'package:conest/src/receipt_sender.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('file completions and retries share a queue with distinct workers', () {
+    final trace = ReceiptDiagnostics();
+    trace.registerQueue('ordinary', 'peer', 'group');
+    trace.registerQueue('files', 'peer', 'group');
+    trace.registerQueue('other', 'second', 'group');
+    trace.registerQueue('private', 'peer', 'chat');
+    trace.enqueue('a', 'ordinary', ReceiptDiagnosticKind.delivered);
+    final ordinary = trace.worker('ordinary')!;
+    final files = trace.worker('files')!;
+    trace.attempt('files', ['a'])!.finish();
+    files.finish();
+    trace.attempt('ordinary', ['a'])!.finish();
+    ordinary.finish();
+    final data = trace.toJson();
+    expect(data['queues'], hasLength(3));
+    final workers = data['workers'] as List;
+    expect(workers[0]['lane'], isNot(workers[1]['lane']));
+    final id = (data['receipts'] as List).single['queue'];
+    final attempts = data['attempts'] as List;
+    expect(attempts[0]['worker'], workers[1]['id']);
+    expect(attempts[1]['worker'], workers[0]['id']);
+    for (final row in [...workers, ...attempts]) {
+      expect(row['queue'], id);
+    }
+    trace.close();
+  });
+
   test('receipt diagnostic mode matrix defaults off and rejects release', () {
     for (final requested in [false, true]) {
       for (final channel in [false, true]) {

@@ -62,15 +62,22 @@ bool isValidDiscordBotToken(String token) => RegExp(
 /// A snowflake id: up to 20 digits.
 bool isDiscordId(String value) => RegExp(r'^\d{15,20}$').hasMatch(value);
 
-/// Which kind of credential the Authorization header carries.
+/// The real API accepts bot authorization only. The local chat model has
+/// a separate in-memory interface that cannot use the HTTP implementation.
 enum DiscordAuth { bot, user }
+
+abstract interface class DiscordOfflineApi implements DiscordApi {}
 
 /// The real REST API over HTTPS. The credential only goes in the
 /// Authorization header and never into errors.
 class HttpDiscordApi implements DiscordApi {
   HttpDiscordApi(this.token, this.auth, {Uri? apiRoot, HttpClient? client})
     : apiRoot = apiRoot ?? Uri.parse('https://discord.com/api/v10'),
-      _client = client ?? (HttpClient()..userAgent = 'Conest');
+      _client = auth == DiscordAuth.bot
+          ? client ?? (HttpClient()..userAgent = 'Conest')
+          : throw UnsupportedError(
+              'Discord personal-account access is unavailable.',
+            );
 
   final String token;
   final DiscordAuth auth;
@@ -110,10 +117,7 @@ class HttpDiscordApi implements DiscordApi {
   ) async {
     final request = await _client.openUrl(method, url);
     request.followRedirects = false;
-    request.headers.set(
-      HttpHeaders.authorizationHeader,
-      auth == DiscordAuth.bot ? 'Bot $token' : token,
-    );
+    request.headers.set(HttpHeaders.authorizationHeader, 'Bot $token');
     if (body != null) {
       request.headers.contentType = ContentType.json;
       request.add(utf8.encode(jsonEncode(body)));
@@ -161,10 +165,14 @@ class HttpDiscordApi implements DiscordApi {
 class DiscordNetwork {
   const DiscordNetwork({
     this.api = _http,
+    this.offlinePreview,
     this.pollInterval = const Duration(seconds: 4),
   });
 
   final DiscordApi Function(String token, DiscordAuth auth) api;
+
+  /// Optional in-memory chat data. Packaged clients have no provider.
+  final DiscordOfflineApi Function(String profile)? offlinePreview;
 
   /// How often the carrier asks the channel for news.
   final Duration pollInterval;

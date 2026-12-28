@@ -19,6 +19,50 @@ void main() {
   }
 
   group('debounce', () {
+    testWidgets('disabled sources cancel a queued event and stay idle', (
+      tester,
+    ) async {
+      watcher = make();
+      watcher
+        ..setEnabled(true)
+        ..note(LinkEventSource.monitor)
+        ..setEnabled(false);
+      for (var i = 0; i < 100; i++) {
+        watcher.note(LinkEventSource.monitor);
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 0);
+      watcher
+        ..setEnabled(true)
+        ..note(LinkEventSource.monitor);
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 1);
+      watcher.dispose();
+    });
+
+    testWidgets('a retired listing cannot stall or replay after restart', (
+      tester,
+    ) async {
+      final hold = Completer<void>();
+      watcher = make(hold: hold);
+      watcher
+        ..setEnabled(true)
+        ..note(LinkEventSource.monitor);
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 1);
+      watcher
+        ..note(LinkEventSource.monitor)
+        ..setEnabled(false)
+        ..setEnabled(true)
+        ..note(LinkEventSource.manual);
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 2);
+      hold.complete();
+      await tester.pump(const Duration(seconds: 1));
+      expect(changes, 2);
+      watcher.dispose();
+    });
+
     testWidgets('a burst of events is one change, 500 ms after the first', (
       tester,
     ) async {

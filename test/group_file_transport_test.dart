@@ -8,6 +8,132 @@ import 'package:conest/src/group_file_transport.dart';
 
 void main() {
   test(
+    'withdrawn requests cannot dispatch after a pending access check',
+    () async {
+      final gate = Completer<bool>();
+      var sends = 0;
+      final transport = GroupFileTransport(
+        groupId: 'group',
+        eventId: 'event',
+        authorized: (_) => gate.future,
+        sendEncrypted: (_, _, _) async => sends++,
+        cancelAndDrain: (_, _) async {},
+      );
+      final piece = expectLater(
+        transport.requestPiece('peer', 0, 1),
+        throwsStateError,
+      );
+      final query = expectLater(
+        transport.queryAvailability('peer'),
+        throwsStateError,
+      );
+      transport.interruptPieces();
+      expect(transport.interruptAvailability(), isTrue);
+      gate.complete(true);
+      await Future.wait([piece, query]);
+      expect(sends, 0);
+      await transport.close();
+    },
+  );
+
+  test('retiring one provider cancels exactly its pending piece', () async {
+    final ready = Completer<void>();
+    final sent = <String>[];
+    final cancelled = <String>[];
+    final transport = GroupFileTransport(
+      groupId: 'group',
+      eventId: 'event',
+      authorized: (_) => true,
+      sendEncrypted: (peer, _, _) async {
+        sent.add(peer);
+        if (sent.length == 2) ready.complete();
+      },
+      cancelAndDrain: (peer, _) async => cancelled.add(peer),
+    );
+    final a = expectLater(transport.requestPiece('a', 0, 1), throwsStateError);
+    final b = expectLater(transport.requestPiece('b', 1, 1), throwsStateError);
+    await ready.future;
+    transport.interruptPieces(peer: 'a');
+    await a;
+    expect(cancelled, ['a']);
+    await transport.close();
+    await b;
+    expect(cancelled, ['a', 'b']);
+  });
+
+  test(
+    'an expired piece request cannot send after authorization resumes',
+    () async {
+      final permitted = Completer<bool>();
+      var checks = 0;
+      var sends = 0;
+      var drains = 0;
+      final transport = GroupFileTransport(
+        groupId: 'group',
+        eventId: 'event',
+        authorized: (_) => ++checks == 2 ? permitted.future : true,
+        timeout: const Duration(milliseconds: 20),
+        sendEncrypted: (_, _, _) async => sends++,
+        cancelAndDrain: (_, _) async => drains++,
+      );
+      await expectLater(
+        transport.requestPiece('peer', 0, 1),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(checks, 2);
+      permitted.complete(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(sends, 0);
+      expect(drains, 1);
+      await transport.close();
+    },
+  );
+
+  test(
+    'concurrent close waits for piece and availability drains once',
+    () async {
+      final gate = Completer<void>();
+      final ready = Completer<void>();
+      final ids = <String>[];
+      final drained = <String>[];
+      final transport = GroupFileTransport(
+        groupId: 'group',
+        eventId: 'event',
+        authorized: (_) => true,
+        sendEncrypted: (_, id, _) async {
+          ids.add(id);
+          if (ids.length == 2) ready.complete();
+          await gate.future;
+        },
+        cancelAndDrain: (_, id) async {
+          drained.add(id);
+          await gate.future;
+        },
+      );
+      final piece = expectLater(
+        transport.requestPiece('peer', 0, 1),
+        throwsStateError,
+      );
+      final query = expectLater(
+        transport.queryAvailability('peer'),
+        throwsStateError,
+      );
+      await ready.future;
+      final stop = transport.close();
+      expect(transport.close(), same(stop));
+      var closed = false;
+      unawaited(stop.then((_) => closed = true));
+      await Future<void>.delayed(Duration.zero);
+      expect(closed, isFalse);
+      expect(drained, unorderedEquals(ids));
+      gate.complete();
+      await Future.wait([stop, piece, query]);
+      expect(closed, isTrue);
+      expect(drained, unorderedEquals(ids));
+    },
+  );
+
+  test(
     'provider queue is bounded and rechecks access before reading',
     () async {
       final release = Completer<void>();

@@ -374,7 +374,28 @@ class ConestThemeController extends ChangeNotifier {
   }
 }
 
+// Routes opened from an extension can be several navigators away from Home.
+// Keep the selected palette, including custom colours, with the Material theme.
+class _ChatPalette extends ThemeExtension<_ChatPalette> {
+  const _ChatPalette(this.palette);
+  final ConestPalette palette;
+
+  @override
+  _ChatPalette copyWith({ConestPalette? palette}) =>
+      _ChatPalette(palette ?? this.palette);
+
+  @override
+  _ChatPalette lerp(_ChatPalette? other, double t) =>
+      t < .5 ? this : other ?? this;
+}
+
 class ConestPalette {
+  static ConestPalette of(BuildContext context) {
+    final theme = Theme.of(context);
+    return theme.extension<_ChatPalette>()?.palette ??
+        ConestPalette(brightness: theme.brightness);
+  }
+
   factory ConestPalette({
     ConestThemeMode mode = ConestThemeMode.system,
     Brightness brightness = Brightness.light,
@@ -777,6 +798,7 @@ class ConestPalette {
       fontFamily: interfaceFont,
     );
     return ThemeData(
+      extensions: [_ChatPalette(this)],
       brightness: brightness,
       scaffoldBackgroundColor: appBackground,
       colorScheme: scheme,

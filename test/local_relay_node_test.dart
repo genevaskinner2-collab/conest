@@ -73,8 +73,8 @@ Future<Map<String, dynamic>?> _udpAsk(
 void main() {
   test('a stored envelope reports the address that stored it', () async {
     final node = LocalRelayNode();
-    final port = await _freePort();
-    await node.start(port);
+    await node.start(0);
+    final port = node.port!;
     addTearDown(node.stop);
     final peers = <String?>[];
     node.onEnvelopeStored = (_, _) => peers.add(node.storingPeer);
@@ -128,6 +128,29 @@ void main() {
     }
   });
 
+  test('ephemeral relays keep distinct matching TCP and UDP ports', () async {
+    final nodes = List.generate(4, (_) => LocalRelayNode());
+    for (final node in nodes) {
+      addTearDown(node.stop);
+    }
+    await Future.wait([for (final node in nodes) node.start(0)]);
+    final ports = nodes.map((node) => node.port!).toSet();
+    expect(ports, hasLength(nodes.length));
+    for (final node in nodes) {
+      final port = node.port!;
+      expect(port, greaterThan(0));
+      await node.start(0);
+      expect(node.port, port);
+      await _storeOverTcp(port, _envelope('from-$port', 10));
+      final response = await _udpAsk(port, {
+        'action': 'fetch',
+        'recipient_device_id': 'd2',
+        'limit': 1,
+      });
+      expect((response!['messages'] as List).single['messageId'], 'from-$port');
+    }
+  });
+
   test('overlapping starts bind the port once', () async {
     final node = LocalRelayNode();
     addTearDown(node.stop);
@@ -161,8 +184,8 @@ void main() {
   test('a UDP fetch answers with what fits in one datagram, and the rest '
       'stays queued', () async {
     final node = LocalRelayNode();
-    final port = await _freePort();
-    await node.start(port);
+    await node.start(0);
+    final port = node.port!;
     addTearDown(node.stop);
     // Four of 20 kB: together far more than one datagram carries.
     for (var i = 0; i < 4; i++) {
@@ -185,8 +208,8 @@ void main() {
 
   test('UDP keeps answering after the system closes its socket', () async {
     final node = LocalRelayNode();
-    final port = await _freePort();
-    await node.start(port);
+    await node.start(0);
+    final port = node.port!;
     addTearDown(node.stop);
     expect(await _udpAsk(port, {'action': 'health'}), isNotNull);
     // A failed send makes Dart close the socket (as an oversized answer or

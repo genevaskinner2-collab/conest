@@ -13,7 +13,7 @@ import 'package:conest/src/models.dart';
 import 'package:conest/src/ui/bulk_attachment_state.dart';
 
 void main() {
-  for (final stop in ['close', 'pause']) {
+  for (final stop in ['close', 'pause', 'route withdrawal']) {
     test(
       'a $stop while a group piece is queued prevents publication',
       () async {
@@ -41,6 +41,7 @@ void main() {
         );
         final sessions = <String, GroupFileSession>{};
         late GroupFileService receiver;
+        var permitted = true;
         Future<void>? stopping;
         GroupFileService service(String name) => GroupFileService(
           root: Directory('${root.path}/$name'),
@@ -50,9 +51,15 @@ void main() {
             // The first proof check precedes enqueue. Retire on the very
             // next turn, before the queued worker can publish the piece.
             stopping ??= Future.microtask(
-              () => stop == 'close'
-                  ? receiver.close()
-                  : sessions['receiver']!.setPaused(true),
+              () async {
+                if (stop == 'route withdrawal') {
+                  permitted = false;
+                } else if (stop == 'close') {
+                  await receiver.close();
+                } else {
+                  await sessions['receiver']!.setPaused(true);
+                }
+              },
             );
             return true;
           },
@@ -63,7 +70,11 @@ void main() {
           ),
           savePreferences: (_, _) async {},
           sendEncrypted: (_, peer, _, frame) async {
-            await sessions[peer]!.transport.receive(name, frame);
+            await sessions[peer]!.transport.receive(
+              name,
+              frame,
+              ingressAllowed: () => permitted,
+            );
           },
           cancelAndDrain: (_, _, _) async {},
         );

@@ -6,8 +6,8 @@ import 'package:flutter/services.dart';
 
 import '../messenger_controller.dart';
 import '../nostr_chats.dart';
-import 'composer_keys.dart';
 import 'link_cleaning.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 
 /// Nostr private messages (NIP-17) in Settings → Connectivity: on or off,
@@ -286,8 +286,11 @@ class _NostrChatScreenState extends State<_NostrChatScreen> {
           );
         }
         return Scaffold(
-          appBar: AppBar(
-            title: Text(nostrChatTitle(controller, chat)),
+          appBar: courierRoomHeader(
+            context,
+            title: nostrChatTitle(controller, chat),
+            network: 'Nostr',
+            seed: 'nostr:${widget.chatKey}',
             actions: [
               IconButton(
                 tooltip: l10nOf(context).uiDeleteChatDB9121,
@@ -308,42 +311,27 @@ class _NostrChatScreenState extends State<_NostrChatScreen> {
               Expanded(
                 child: ListView.builder(
                   reverse: true,
-                  padding: const EdgeInsets.all(12),
+                  padding: courierHistoryInsets,
                   itemCount: chat.messages.length,
                   itemBuilder: (context, index) {
                     final message =
                         chat.messages[chat.messages.length - 1 - index];
-                    return Align(
-                      alignment: message.outgoing
-                          ? AlignmentDirectional.centerEnd
-                          : AlignmentDirectional.centerStart,
-                      child: Card(
-                        color: message.outgoing
-                            ? theme.colorScheme.primaryContainer
-                            : null,
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (chat.isGroup && !message.outgoing)
-                                Text(
-                                  controller.nostrName(message.author),
-                                  style: theme.textTheme.labelMedium,
-                                ),
-                              LinkedText(
-                                message.text,
-                                openUrl: widget.controller.openExternalUrl,
-                              ),
-                              Text(
-                                TimeOfDay.fromDateTime(
-                                  message.at.toLocal(),
-                                ).format(context),
-                                style: theme.textTheme.labelSmall,
-                              ),
-                            ],
-                          ),
-                        ),
+                    final position = chat.messages.length - 1 - index;
+                    return CourierRoomBubble(
+                      key: ObjectKey(message),
+                      outgoing: message.outgoing,
+                      sender: chat.isGroup && !message.outgoing
+                          ? controller.nostrName(message.author)
+                          : null,
+                      time: message.at,
+                      previousTime: position == 0
+                          ? null
+                          : chat.messages[position - 1].at,
+                      plainText: message.text.length <= 2048,
+
+                      child: LinkedText(
+                        message.text,
+                        openUrl: widget.controller.openExternalUrl,
                       ),
                     );
                   },
@@ -357,36 +345,10 @@ class _NostrChatScreenState extends State<_NostrChatScreen> {
                     style: TextStyle(color: theme.colorScheme.error),
                   ),
                 ),
-              SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: ComposerKeys(
-                          controller: _composer,
-                          onSend: _send,
-                          child: TextField(
-                            key: const ValueKey('nostr-composer'),
-                            controller: _composer,
-                            minLines: 1,
-                            maxLines: 4,
-                            decoration: InputDecoration(
-                              hintText: l10nOf(context).uiMessage68F414,
-                            ),
-                            onSubmitted: (_) => _send(),
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: l10nOf(context).composerSend,
-                        icon: const Icon(Icons.send),
-                        onPressed: _sending ? null : _send,
-                      ),
-                    ],
-                  ),
-                ),
+              CourierComposer(
+                controller: _composer,
+                onSend: _sending ? null : _send,
+                fieldKey: const ValueKey('nostr-composer'),
               ),
             ],
           ),

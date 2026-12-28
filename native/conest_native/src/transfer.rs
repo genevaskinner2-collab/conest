@@ -1,10 +1,12 @@
 //! Attachment protocol v2 primitives.
 //!
-//! This module owns the performance- and crash-sensitive portion of file
-//! transfer: stable block framing, application-level authenticated encryption,
-//! exact byte accounting and a durable range journal. Network adapters can
-//! carry the same frame over LAN, Iroh or a store-forward relay without
-//! changing file integrity or resume semantics.
+//! The worker uses `deployed` with the original JSON associated data and
+//! `source` for private spool reads. The CAT2 frame and CAJ2 journal below
+//! are separate preview formats. Existing transfers keep their encrypted
+//! vault checkpoints and partial files.
+
+mod deployed;
+mod source;
 
 use std::{
     collections::BTreeSet,
@@ -19,17 +21,16 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
+use conest_core::transfer::BlockLayout;
+pub use conest_core::transfer::{
+    ATTACHMENT_BLOCK_SIZE, ATTACHMENT_IROH_BLOCK_SIZE, ATTACHMENT_LAN_BLOCK_SIZE,
+    MAX_ATTACHMENT_BYTES,
+};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
-pub const ATTACHMENT_BLOCK_SIZE: u32 = 128 * 1024;
-pub const ATTACHMENT_LAN_BLOCK_SIZE: u32 = 4 * 1024 * 1024;
-/// Iroh-only transfers to receivers that take them: finer progress and
-/// cheaper retries on slow paths.
-pub const ATTACHMENT_IROH_BLOCK_SIZE: u32 = 1024 * 1024;
-pub const MAX_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const JOURNAL_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 pub const JOURNAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -94,6 +95,10 @@ pub struct TransferManifest {
 
 impl TransferManifest {
     pub fn validate(&self) -> Result<()> {
+        self.validated_layout().map(|_| ())
+    }
+
+    fn validated_layout(&self) -> Result<BlockLayout> {
         if self.protocol_version != ATTACHMENT_PROTOCOL_VERSION {
             bail!("unsupported attachment protocol version");
         }
@@ -129,26 +134,19 @@ impl TransferManifest {
         if self.size_bytes == 0 || self.size_bytes > MAX_ATTACHMENT_BYTES {
             bail!("attachment size is outside the allowed range");
         }
-        if self.block_size != ATTACHMENT_BLOCK_SIZE
-            && self.block_size != ATTACHMENT_IROH_BLOCK_SIZE
-            && self.block_size != ATTACHMENT_LAN_BLOCK_SIZE
-        {
-            bail!("attachment v2 requires 128 KiB, 1 MiB or 4 MiB blocks");
-        }
-        let expected = self.size_bytes.div_ceil(self.block_size as u64);
-        if self.block_count == 0 || self.block_count as u64 != expected {
+        let layout = BlockLayout::new(self.size_bytes, self.block_size)
+            .context("attachment v2 requires 128 KiB, 1 MiB or 4 MiB blocks")?;
+        if self.block_count != layout.count() {
             bail!("attachment block geometry is inconsistent");
         }
-        Ok(())
+        Ok(layout)
     }
 
     pub fn expected_plaintext_len(&self, block_index: u32) -> Result<u32> {
-        self.validate()?;
-        if block_index >= self.block_count {
-            bail!("attachment block index is outside the manifest");
-        }
-        let offset = block_index as u64 * self.block_size as u64;
-        Ok((self.size_bytes - offset).min(self.block_size as u64) as u32)
+        self.validated_layout()?
+            .range(block_index)
+            .map(|range| range.len)
+            .context("attachment block index is outside the manifest")
     }
 
     pub fn digest(&self) -> [u8; 32] {

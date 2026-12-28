@@ -239,6 +239,10 @@ class TelegramMods {
   /// content itself is dropped, never kept.
   bool deletedNotice;
 
+  /// The verified local Telegram user who opted in to generic notifications.
+  /// Another login in this same TDLib database needs fresh consent.
+  int? notificationActor;
+
   /// Language code messages are translated into on request; empty = the
   /// app language.
   String translateTo;
@@ -309,6 +313,7 @@ class TelegramMods {
 
   Map<String, Object?> toJson() => {
     'hidden': hiddenWords,
+    'notificationActor': ?notificationActor,
     'deletedNotice': deletedNotice,
     'translate': translateTo,
     'plugins': pluginSources.values.toList(),
@@ -325,6 +330,8 @@ class TelegramMods {
       ];
     }
     mods.deletedNotice = json['deletedNotice'] != false;
+    final actor = json['notificationActor'];
+    if (actor is int && actor > 0) mods.notificationActor = actor;
     final translate = json['translate'];
     if (translate is String && translate.length <= 8) {
       mods.translateTo = translate;

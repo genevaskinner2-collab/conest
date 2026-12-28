@@ -124,13 +124,10 @@ void main() {
   test(
     'relay client can store and fetch through UDP local relay protocol',
     () async {
-      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final port = reserved.port;
-      await reserved.close();
-
       final node = LocalRelayNode();
       addTearDown(node.stop);
-      await node.start(port);
+      await node.start(0);
+      final port = node.port!;
 
       const client = RelayClient();
       final envelope = RelayEnvelope(
@@ -209,13 +206,10 @@ void main() {
   test(
     'relay client can store and fetch through HTTP local relay protocol',
     () async {
-      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final port = reserved.port;
-      await reserved.close();
-
       final node = LocalRelayNode();
       addTearDown(node.stop);
-      await node.start(port);
+      await node.start(0);
+      final port = node.port!;
 
       const client = RelayClient();
       final envelope = RelayEnvelope(
@@ -258,13 +252,10 @@ void main() {
   );
 
   test('local relay notifies when an envelope is stored', () async {
-    final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final port = reserved.port;
-    await reserved.close();
-
     final node = LocalRelayNode();
     addTearDown(node.stop);
-    await node.start(port);
+    await node.start(0);
+    final port = node.port!;
 
     final storedEnvelope = Completer<RelayEnvelope>();
     node.onEnvelopeStored = (recipientDeviceId, envelope) {
@@ -372,13 +363,10 @@ void main() {
   });
 
   test('local relay validates mailbox ids and clamps fetch limits', () async {
-    final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final port = reserved.port;
-    await reserved.close();
-
     final node = LocalRelayNode(maxQueuePerMailbox: 2, maxFetchLimit: 1);
     addTearDown(node.stop);
-    await node.start(port);
+    await node.start(0);
+    final port = node.port!;
 
     const client = RelayClient();
     RelayEnvelope envelope(String id) => RelayEnvelope(
@@ -446,17 +434,14 @@ void main() {
   test(
     'local relay rejects oversize envelopes and rate limits peers',
     () async {
-      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final port = reserved.port;
-      await reserved.close();
-
       final node = LocalRelayNode(
         maxEnvelopeBytes: 128,
         maxLineBytes: 256,
         maxRequestsPerMinute: 1,
       );
       addTearDown(node.stop);
-      await node.start(port);
+      await node.start(0);
+      final port = node.port!;
 
       const client = RelayClient();
       final envelope = RelayEnvelope(
@@ -482,14 +467,9 @@ void main() {
       );
 
       final limited = LocalRelayNode(maxRequestsPerMinute: 1);
-      final reservedLimited = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
-      final limitedPort = reservedLimited.port;
-      await reservedLimited.close();
       addTearDown(limited.stop);
-      await limited.start(limitedPort);
+      await limited.start(0);
+      final limitedPort = limited.port!;
 
       expect(
         await client.health(

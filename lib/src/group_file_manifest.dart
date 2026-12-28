@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 
 import 'group_history_event.dart';
 import 'feature_models.dart';
+import 'native_attachment_crypto.dart';
 
 /// Content description carried by an author-signed attachment history event.
 /// Membership/signature authorization remains the history replica's job.
@@ -161,33 +162,20 @@ Future<GroupFileManifest> hashGroupFile({
           'Group files must be between 1 byte and 2 GiB.',
         );
       }
-      final result = _DigestSink();
-      final whole = sha256.startChunkedConversion(result);
-      final pieces = <String>[];
-      var remaining = size;
-      while (remaining > 0) {
-        final count = remaining < GroupFileManifest.pieceSize
-            ? remaining
-            : GroupFileManifest.pieceSize;
-        final bytes = await file.read(count);
-        if (bytes.length != count) {
-          throw const FormatException('Group file changed while hashing.');
-        }
-        whole.add(bytes);
-        pieces.add(sha256.convert(bytes).toString());
-        remaining -= count;
-      }
-      if (await file.length() != size) {
+      final native = size >= 64 * 1024
+          ? NativeAttachmentCrypto.tryCreate()?.hashGroupFile(path)
+          : null;
+      if (native != null && native.sizeBytes != size) {
         throw const FormatException('Group file changed while hashing.');
       }
-      whole.close();
+      final hashes = native ?? await _hashDart(file, size);
       return GroupFileManifest(
         fileName: fileName,
         mimeType: mimeType,
         caption: caption,
         sizeBytes: size,
-        fileHash: result.value!.toString(),
-        pieceHashes: pieces,
+        fileHash: hashes.fileHash,
+        pieceHashes: hashes.pieceHashes,
         voiceMetadata: metadataPayload == null
             ? null
             : VoiceMessageMetadata.fromJson(
@@ -198,6 +186,37 @@ Future<GroupFileManifest> hashGroupFile({
       await file.close();
     }
   });
+}
+
+Future<({int sizeBytes, String fileHash, List<String> pieceHashes})> _hashDart(
+  RandomAccessFile file,
+  int size,
+) async {
+  final result = _DigestSink();
+  final whole = sha256.startChunkedConversion(result);
+  final pieces = <String>[];
+  var remaining = size;
+  while (remaining > 0) {
+    final count = remaining < GroupFileManifest.pieceSize
+        ? remaining
+        : GroupFileManifest.pieceSize;
+    final bytes = await file.read(count);
+    if (bytes.length != count) {
+      throw const FormatException('Group file changed while hashing.');
+    }
+    whole.add(bytes);
+    pieces.add(sha256.convert(bytes).toString());
+    remaining -= count;
+  }
+  if (await file.length() != size) {
+    throw const FormatException('Group file changed while hashing.');
+  }
+  whole.close();
+  return (
+    sizeBytes: size,
+    fileHash: result.value!.toString(),
+    pieceHashes: pieces,
+  );
 }
 
 class _DigestSink implements Sink<Digest> {

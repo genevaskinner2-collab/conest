@@ -11869,6 +11869,72 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Waiting for file delivery'**
   String get fileWaitingDelivery;
+
+  /// Private message forwarding between linked devices in Settings. Private forwarding
+  ///
+  /// In en, this message translates to:
+  /// **'Private forwarding'**
+  String get devicesForwardTitle;
+
+  /// Private message forwarding between linked devices in Settings. Your devices can pass on each other’s encrypted direct messages and receipts. This feature never shares files or sign-ins.
+  ///
+  /// In en, this message translates to:
+  /// **'Your devices can pass on each other’s encrypted direct messages and receipts. This feature never shares files or sign-ins.'**
+  String get devicesForwardScope;
+
+  /// Private message forwarding between linked devices in Settings. Forwarding uses this account’s quota and may use mobile data. The other device sees the recipient and message size.
+  ///
+  /// In en, this message translates to:
+  /// **'Forwarding uses this account’s quota and may use mobile data. The other device sees the recipient and message size.'**
+  String get devicesForwardCost;
+
+  /// Private message forwarding between linked devices in Settings. Account on this device
+  ///
+  /// In en, this message translates to:
+  /// **'Account on this device'**
+  String get devicesForwardAccount;
+
+  /// Private message forwarding between linked devices in Settings. Merge
+  ///
+  /// In en, this message translates to:
+  /// **'Merge'**
+  String get devicesForwardMerge;
+
+  /// Private message forwarding between linked devices in Settings. Keep both setups and use the usual delivery order.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep both setups and use the usual delivery order.'**
+  String get devicesForwardMergeHint;
+
+  /// Private message forwarding between linked devices in Settings. Try this linked device first when a message needs forwarding.
+  ///
+  /// In en, this message translates to:
+  /// **'Try this linked device first when a message needs forwarding.'**
+  String get devicesForwardRelayHint;
+
+  /// Private message forwarding between linked devices in Settings. Available
+  ///
+  /// In en, this message translates to:
+  /// **'Available'**
+  String get devicesForwardReady;
+
+  /// Private message forwarding between linked devices in Settings. Could not save this change. Check the device and account and try again.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save this change. Check the device and account and try again.'**
+  String get devicesForwardFailed;
+
+  /// Private message forwarding between linked devices in Settings. Stop all forwarding with this device
+  ///
+  /// In en, this message translates to:
+  /// **'Stop all forwarding with this device'**
+  String get devicesForwardStop;
+
+  /// Private message forwarding between linked devices in Settings. This cancels queued forwards and return receipts. You can allow an account again later.
+  ///
+  /// In en, this message translates to:
+  /// **'This cancels queued forwards and return receipts. You can allow an account again later.'**
+  String get devicesForwardStopHint;
 }
 
 class _AppLocalizationsDelegate

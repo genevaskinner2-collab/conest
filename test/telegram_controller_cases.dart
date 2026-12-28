@@ -1,5 +1,34 @@
 part of 'messenger_controller_test.dart';
 
+class _TelegramSystemAlerts extends _AndroidBridge {
+  final taps = StreamController<String>.broadcast();
+
+  @override
+  Stream<String> get notificationOpens => taps.stream;
+
+  void incoming(FakeTdEngine engine, int id) => engine.emit({
+    '@type': 'updateNotificationGroup',
+    'notification_group_id': 9,
+    'chat_id': 10,
+    'total_count': 1,
+    'added_notifications': [
+      {
+        '@type': 'notification',
+        'id': id,
+        'is_silent': false,
+        'type': {
+          '@type': 'notificationTypeNewMessage',
+          'message': FakeTdEngine.message(
+            id: id,
+            chatId: 10,
+            text: 'private message $id',
+          ),
+        },
+      },
+    ],
+  });
+}
+
 class _NestedHistoryScroll extends UserScrollNotification {
   _NestedHistoryScroll(ScrollPosition position, BuildContext context)
     : super(
@@ -323,6 +352,52 @@ void _telegramControllerTests() {
       expect(noEngine.telegram.enabled, isFalse);
     });
 
+    test(
+      'Telegram-only starts without a Conest identity and closes on a disabled profile',
+      () async {
+        final root = await tempDirectory();
+        final vault = _MemoryVaultStore();
+        final engine = FakeTdEngine(loggedIn: true)..addChat(10, 'Standalone');
+        final owner = await _createController(
+          relayClient: _FakeRelayClient(),
+          createIdentity: false,
+          displayName: 'Standalone',
+          vaultStore: vault,
+          telegramApiKeys: keys,
+          telegramDirectory: () async => root,
+          tdEngineFactory: () => engine,
+        );
+        addTearDown(owner.dispose);
+        expect(owner.identity, isNull);
+        await owner.setAppMode(AppMode.telegramOnly);
+        expect(owner.conestActive, isFalse);
+        await owner.telegram.enable();
+        await until(() => owner.telegram.client?.chats.containsKey(10) == true);
+        final client = owner.telegram.client!;
+        expect(client.auth, TgAuth.ready);
+        expect(client.bridgeLogin, isNotNull);
+        expect(owner.identity, isNull);
+        expect(await client.sendText(10, 'standalone message'), isTrue);
+        await until(
+          () => client.messagesOf(10).any(
+            (m) => m.content.text == 'standalone message' &&
+                m.sendState.name == 'sent',
+          ),
+        );
+        await owner.flushPendingChanges();
+        final disabled = VaultSnapshot.empty().copyWith(
+          appMode: AppMode.telegramOnly,
+        );
+        await vault.save(disabled);
+        await owner.initialize();
+        await until(() => owner.telegram.client == null && engine.closed);
+        expect(owner.identity, isNull);
+        expect(owner.telegram.enabled, isFalse);
+        expect(client.messagesOf(10), isEmpty);
+        expect((await vault.load()).carrierAccounts['telegramClient'], isNull);
+      },
+    );
+
     test('signs in, survives a restart, follows Online, logs out', () async {
       final dir = await tempDirectory();
       final vault = _MemoryVaultStore();
@@ -506,6 +581,8 @@ void _telegramControllerTests() {
     Future<(MessengerController, FakeTdEngine)> start(
       WidgetTester tester, {
       bool loggedIn = false,
+      bool createIdentity = true,
+      PlatformBridge? platformBridge,
       void Function(FakeTdEngine engine)? seed,
     }) async {
       late MessengerController controller;
@@ -517,6 +594,8 @@ void _telegramControllerTests() {
         controller = await _createController(
           relayClient: _FakeRelayClient(),
           displayName: 'Alice',
+          createIdentity: createIdentity,
+          platformBridge: platformBridge,
           telegramApiKeys: keys,
           telegramDirectory: () async => dir,
           tdEngineFactory: () => engine,
@@ -540,6 +619,196 @@ void _telegramControllerTests() {
         await tester.pump();
       }
     }
+
+    test('M30 Telegram alerts respect quiet hours and master suppression', () async {
+      final root = _tempDirRemovedAfterTest('tg-local-notice-');
+      final bridge = _TelegramSystemAlerts();
+      addTearDown(bridge.taps.close);
+      final engine = FakeTdEngine(loggedIn: true)..addChat(10, 'Private chat');
+      final owner = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        nowProvider: () => DateTime(2026, 12, 27, 23),
+        telegramApiKeys: keys,
+        telegramDirectory: () async => root,
+        tdEngineFactory: () => engine,
+        platformBridge: bridge,
+      );
+      addTearDown(owner.dispose);
+      await owner.updateQuietHours(const QuietHours(enabled: true));
+      await owner.telegram.enable();
+      await _waitForIroh(() => owner.telegram.client?.chats[10] != null);
+      final login = owner.telegram.client!.bridgeLogin!;
+      await owner.telegram.setNotificationsEnabled(login, true);
+      bridge.incoming(engine, 101);
+      await _waitForIroh(() => bridge.shown.isNotEmpty);
+      final shown = bridge.shown.single;
+      expect(shown.title, 'Telegram');
+      expect(shown.body, isNot(contains('private message')));
+      expect(shown.senderName, isNull);
+      expect(shown.selfName, isNull);
+      expect(shown.recentMessages, isEmpty);
+      expect(shown.throughMessageId, isNull);
+      expect(shown.replyLabel, isNull);
+      expect(shown.markReadLabel, isNull);
+      expect(shown.silent, isTrue);
+      await owner.updateNotificationsEnabled(false);
+      expect(bridge.dismissed, contains(shown.conversationId));
+      expect(owner.telegram.takeNotification(shown.conversationId), isNull);
+      bridge.incoming(engine, 102);
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.shown, hasLength(1));
+    });
+
+    testWidgets('M30 a standalone Telegram alert opens the live chat once', (
+      tester,
+    ) async {
+      final bridge = _TelegramSystemAlerts();
+      addTearDown(bridge.taps.close);
+      final (owner, engine) = await start(
+        tester,
+        loggedIn: true,
+        createIdentity: false,
+        platformBridge: bridge,
+        seed: (engine) => engine.addChat(10, 'Private room'),
+      );
+      await tester.runAsync(() async {
+        await owner.setAppMode(AppMode.telegramOnly);
+        await owner.telegram.enable();
+        await _waitForIroh(() => owner.telegram.client?.chats[10] != null);
+      });
+      await tester.pumpWidget(host(TelegramClientPanel(controller: owner)));
+      final alerts = find.byKey(const ValueKey('telegram-notifications'));
+      expect(tester.widget<SwitchListTile>(alerts).value, isFalse);
+      await tester.ensureVisible(alerts);
+      await tester.tap(alerts);
+      await settleUi(tester);
+      expect(owner.telegram.notificationsEnabled, isTrue);
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: TelegramHomeScreen(
+          controller: owner,
+          palette: app.ConestPalette(),
+        ),
+      ));
+      await tester.runAsync(() async {
+        bridge.incoming(engine, 100);
+        await _waitForIroh(() => bridge.shown.isNotEmpty);
+      });
+      expect(owner.identity, isNull);
+      final token = bridge.shown.single.conversationId;
+      bridge.taps.add(token);
+      await tester.pumpAndSettle();
+      expect(find.byType(TelegramChatScreen), findsOneWidget);
+      expect(bridge.dismissed, contains(token));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      bridge.taps.add(token);
+      await tester.pumpAndSettle();
+      expect(find.byType(TelegramChatScreen), findsNothing);
+      expect(engine.requests.where((r) => r['@type'] == 'openChat'), hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('M30 restarting a closed Telegram engine retires its login form', (
+      tester,
+    ) async {
+      final owner = (await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('tg-local-retry-');
+        addTearDown(() => root.delete(recursive: true));
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Standalone',
+          createIdentity: false,
+          telegramApiKeys: keys,
+          telegramDirectory: () async => root,
+          tdEngineFactory: () => FakeTdEngine(),
+        );
+        await controller.setAppMode(AppMode.telegramOnly);
+        await controller.telegram.enable();
+        await _waitForIroh(() => controller.telegram.client?.auth == TgAuth.waitPhone);
+        return controller;
+      }))!;
+      addTearDown(owner.dispose);
+      await tester.pumpWidget(host(TelegramClientPanel(controller: owner)));
+      await settleUi(tester);
+      final first = owner.telegram.client!;
+      final engine = first.engine as FakeTdEngine;
+      final phone = find.byKey(const ValueKey('telegram-phone-field'));
+      await tester.enterText(phone, '+15550001');
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateClosed'},
+      });
+      await settleUi(tester);
+      expect(phone, findsNothing);
+      expect(owner.telegram.client, same(first));
+      await expectLater(first.submitPhone('+15550001'), throwsStateError);
+      await tester.tap(find.byKey(const ValueKey('telegram-restart-sign-in')));
+      await settleUi(tester);
+      expect(engine.closed, isTrue);
+      final next = owner.telegram.client!;
+      expect(next, isNot(same(first)));
+      expect(next.databaseKey, first.databaseKey);
+      expect(next.databaseDirectory, first.databaseDirectory);
+      expect(next.auth, TgAuth.waitPhone);
+      expect(tester.widget<TextField>(phone).controller!.text, isEmpty);
+      for (final instance in [engine, next.engine as FakeTdEngine]) {
+        expect(instance.requests.map((r) => r['@type']),
+            isNot(contains('setAuthenticationPhoneNumber')));
+      }
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('M30 local account picker detaches old Telegram controls', (
+      tester,
+    ) async {
+      final controller = (await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('tg-local-picker-');
+        addTearDown(() => root.delete(recursive: true));
+        final owner = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Standalone',
+          createIdentity: false,
+          telegramApiKeys: keys,
+          telegramDirectory: () async => root,
+          tdEngineFactory: () => FakeTdEngine(loggedIn: true),
+        );
+        await owner.setAppMode(AppMode.telegramOnly);
+        await owner.telegram.enable();
+        await _waitForIroh(() => owner.telegram.client?.bridgeLogin != null);
+        return owner;
+      }))!;
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(host(TelegramClientPanel(controller: controller)));
+      await settleUi(tester);
+      final service = controller.telegram;
+      final initial = service.client!;
+      final relay = find.byKey(const ValueKey('telegram-relay-saved'));
+      final stale = tester.widget<SwitchListTile>(relay).onChanged!;
+      final first = find.byKey(const ValueKey('telegram-account-1'));
+      final second = find.byKey(const ValueKey('telegram-account-2'));
+      expect(tester.widget<ChoiceChip>(first).selected, isTrue);
+      await tester.tap(find.byKey(const ValueKey('telegram-account-add')));
+      await settleUi(tester);
+      expect(tester.widget<ChoiceChip>(second).selected, isTrue);
+      expect(relay, findsNothing);
+      expect(service.client!.databaseKey, isNot(initial.databaseKey));
+      stale(true);
+      await tester.tap(first);
+      await settleUi(tester);
+      expect(tester.widget<ChoiceChip>(first).selected, isTrue);
+      expect(service.client!.databaseKey, initial.databaseKey);
+      stale(true);
+      expect(tester.widget<SwitchListTile>(relay).value, isFalse);
+      expect(service.bridge.savedMessages, isFalse);
+      expect(controller.identity, isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
 
     for (final failure in ['getMe', 'chatListMain', 'chatListArchive']) {
       testWidgets('Telegram manually retries only failed startup $failure', (
@@ -914,6 +1183,203 @@ void _telegramControllerTests() {
       await tester.pumpAndSettle();
       return (controller, engine);
     }
+
+    testWidgets('Courier keeps provider chats in the desktop conversation pane', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1250, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final (owner, _) = await start(
+        tester,
+        loggedIn: true,
+        seed: (engine) {
+          for (final id in [10, 11]) {
+            engine.addChat(
+              id,
+              'Room $id',
+              type: 'private',
+              messages: [
+                FakeTdEngine.message(id: id, chatId: id, text: 'Hello $id'),
+              ],
+            );
+          }
+        },
+      );
+      await tester.runAsync(() async {
+        await owner.telegram.enable();
+        await _waitForIroh(
+          () => owner.telegram.client?.selfUserId == 1 &&
+              owner.telegram.client?.chats.length == 2,
+        );
+      });
+      final theme = app.ConestThemeController.memory();
+      final updates = _createUpdateService();
+      addTearDown(theme.dispose);
+      addTearDown(updates.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: app.HomeScreen(
+            controller: owner,
+            updateService: updates,
+            buildInfo: _createBuildInfo(),
+            themeController: theme,
+            palette: app.ConestPalette(),
+          ),
+        ),
+      );
+      final sidebar = find.byKey(const ValueKey('courier-chat-list'));
+      final draft = find.byKey(const ValueKey('telegram-composer'));
+      await tester.tap(find.text('Room 10'));
+      await tester.pumpAndSettle();
+      expect(sidebar, findsOneWidget);
+      expect(
+        tester.getRect(draft).left,
+        greaterThan(tester.getRect(sidebar).right),
+      );
+      await tester.enterText(draft, 'private draft');
+      tester.view.physicalSize = const Size(700, 800);
+      await tester.pumpAndSettle();
+      expect(sidebar, findsNothing);
+      expect(find.text('private draft'), findsOneWidget);
+      tester.view.physicalSize = const Size(1250, 800);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Room 11'));
+      await tester.pumpAndSettle();
+      expect(find.text('private draft'), findsNothing);
+      expect(find.byKey(const ValueKey('telegram-message-11')), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(draft, findsNothing);
+      expect(sidebar, findsOneWidget);
+      await tester.tap(find.text('Room 10'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('LAN lobby'));
+      await tester.pumpAndSettle();
+      expect(draft, findsNothing);
+      expect(find.byTooltip('Broadcast'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('M30 standalone history search keeps drafts and unread state', (
+      tester,
+    ) async {
+      final (owner, engine) = await start(
+        tester,
+        loggedIn: true,
+        createIdentity: false,
+        seed: (fake) => fake.addChat(
+          10,
+          'Group',
+          type: 'group',
+          unread: 2,
+          messages: [
+            FakeTdEngine.message(
+              id: 1,
+              chatId: 10,
+              text: 'Needle in older page',
+            ),
+            for (var id = 2; id <= 50; id++)
+              FakeTdEngine.message(id: id, chatId: 10, text: 'Message $id'),
+            FakeTdEngine.message(id: 51, chatId: 10, text: 'Needle hidden'),
+            FakeTdEngine.message(id: 52, chatId: 10, text: 'Recent needle'),
+          ],
+        ),
+      );
+      await tester.runAsync(() async {
+        await owner.setAppMode(AppMode.telegramOnly);
+        await owner.telegram.enable();
+        await _waitForIroh(() => owner.telegram.client?.chats[10] != null);
+      });
+      final client = owner.telegram.client!;
+      client.mods.hiddenWords = ['hidden'];
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(
+            controller: owner,
+            chatId: 10,
+            canaryFeatures: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(owner.identity, isNull);
+      final composer = find.byKey(const ValueKey('telegram-composer'));
+      await tester.enterText(composer, 'unsent');
+      final before = engine.requests.length;
+      final marker = client.chats[10]!.unread;
+      await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-search-history')));
+      await tester.pumpAndSettle();
+      final field = find.byKey(const ValueKey('telegram-history-query'));
+      await tester.enterText(field, '  NEEDLE ');
+      await tester.pumpAndSettle();
+      expect(find.text('Recent needle'), findsOneWidget);
+      expect(find.text('Needle hidden'), findsNothing);
+      expect(find.text('Needle in older page'), findsNothing);
+      expect(engine.requests, hasLength(before));
+      await tester.tap(find.byKey(const ValueKey('telegram-earlier-next')));
+      await tester.pumpAndSettle();
+      expect(find.text('Recent needle'), findsNothing);
+      expect(find.text('Needle in older page'), findsOneWidget);
+      expect(find.text('Message 2'), findsNothing);
+      expect(client.visibleMessage(10, 1), isNull);
+      await tester.tap(find.byKey(const ValueKey('telegram-history-clear')));
+      await tester.pumpAndSettle();
+      expect(find.text('Message 2'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('unsent'), findsOneWidget);
+      expect(client.chats[10]!.unread, marker);
+      final request = engine.requests.skip(before).single;
+      expect(request['@type'], 'getChatHistory');
+      expect(request['from_message_id'], 3);
+      expect(request.containsKey('query'), isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('M30 Telegram search drops edits and retired pages', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(
+        tester,
+        canary: true,
+        writable: true,
+      );
+      await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-search-history')));
+      await tester.pumpAndSettle();
+      final query = find.byKey(const ValueKey('telegram-history-query'));
+      await tester.enterText(query, 'firs');
+      await tester.pumpAndSettle();
+      expect(find.text('first'), findsOneWidget);
+      engine.hold = 'getChatHistory';
+      await tester.tap(find.byKey(const ValueKey('telegram-earlier-next')));
+      await tester.pump();
+      expect(engine.entered.isCompleted, isTrue);
+      engine.emit({
+        '@type': 'updateMessageEdited',
+        'chat_id': 10,
+        'message_id': 100,
+        'edit_date': 1790000001,
+      });
+      await tester.pumpAndSettle();
+      expect(query, findsNothing);
+      expect(find.text('first'), findsNothing);
+      engine.released.complete();
+      await tester.pumpAndSettle();
+      expect(query, findsNothing);
+      expect(find.text('first'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets(
       'Telegram canary stops ineffective older-page requests at the raw cap',
@@ -2845,6 +3311,20 @@ void _telegramControllerTests() {
         stale();
         await tester.pumpAndSettle();
         expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        // A changed actor cannot see or open the prior account's rows.
+        // Confirm the actor again before capturing a second, valid tap.
+        expect(opened, isEmpty);
+        expect(find.byType(ListTile), findsNothing);
+        (first.engine as FakeTdEngine).emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'},
+        });
+        await tester.pump();
+        await tester.runAsync(() => _waitForIroh(
+          () => first.bridgeLogin != null && first.chatList().isNotEmpty,
+        ));
+        await tester.pumpAndSettle();
+        expect(find.text('Original'), findsOneWidget);
         await tester.enterText(search, 'original');
         await tester.pumpAndSettle();
         final old = tester.widget<ListTile>(find.byType(ListTile)).onTap!;
@@ -4003,7 +4483,7 @@ void _telegramControllerTests() {
         transportRegistryFactory: network.registry,
         telegramApiKeys: TelegramApiKeys.parse('424242', 'abcdef0123456789abcdef0123456789'),
         telegramDirectory: () async => dir,
-        tdEngineFactory: () => engine,
+        tdEngineFactory: () => engine.closed ? FakeTdEngine() : engine,
       );
       addTearDown(source.dispose);
       await source.setOwnDeviceSyncSpeed(SyncSpeed.paused);
@@ -4063,6 +4543,22 @@ void _telegramControllerTests() {
       fresh();
       final batch = source.queuedSyncEventsForTesting('tgx', target).single;
       expect((batch['items'] as List).single['text'], 'message 2');
+
+      expect(source.telegramBridgeInbox.accept({
+        'chat': '10', 'id': '4', 'title': 'First account', 'text': 'Original',
+        'at': DateTime.now().toUtc().toIso8601String(),
+      }), isTrue);
+      final inbox = source.telegramBridgeInbox;
+      await source.telegram.addAccount();
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      expect(source.telegramBridgeInbox.chats, isEmpty);
+      expect(source.telegram.bridgeAvailable, isFalse);
+      fresh();
+      expect(source.queuedSyncForTesting('tgx', target), 0);
+      await source.telegram.selectAccount(source.telegram.accounts.first);
+      expect(source.telegramBridgeInbox, same(inbox));
+      expect(source.telegramBridgeInbox.chats['10']!.unread, 1);
+      expect(source.queuedSyncForTesting('tgx', target), 0);
     });
 
     test('relays chosen chats as text to a device without Telegram', () async {

@@ -9,8 +9,8 @@ import '../../main.dart' show buildDeltaAttachment;
 import '../delta_chats.dart';
 import 'delta_content_widgets.dart';
 import '../messenger_controller.dart';
-import 'composer_keys.dart';
 import 'link_cleaning.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 
 /// Delta Chat in Settings → Connectivity: on or off, this account's
@@ -568,27 +568,18 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
             ) ||
             (peer != null && peer.key == null);
         return Scaffold(
-          appBar: AppBar(
-            title: Row(
-              children: [
-                deltaChatAvatar(controller, chat, radius: 16),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    deltaChatTitle(controller, chat),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (peer?.verified ?? false)
-                  Padding(
-                    padding: EdgeInsetsDirectional.only(start: 6),
-                    child: Tooltip(
-                      message: l10nOf(context).uiVerifiedWithAnInviteBD826F,
-                      child: Icon(Icons.verified_user, size: 18),
-                    ),
-                  ),
-              ],
-            ),
+          appBar: courierRoomHeader(
+            context,
+            title: deltaChatTitle(controller, chat),
+            network: 'Delta Chat',
+            seed: 'deltaChat:${chat.key}',
+            avatar: deltaListAvatar(controller, 'deltaChat:${chat.key}'),
+            badge: peer?.verified == true
+                ? Tooltip(
+                    message: l10nOf(context).uiVerifiedWithAnInviteBD826F,
+                    child: const Icon(Icons.verified_user, size: 18),
+                  )
+                : null,
             actions: [
               if (chat.isGroup && !chat.left) ...[
                 IconButton(
@@ -652,7 +643,7 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
               Expanded(
                 child: ListView.builder(
                   reverse: true,
-                  padding: const EdgeInsets.all(12),
+                  padding: courierHistoryInsets,
                   itemCount: chat.messages.length,
                   itemBuilder: (context, index) {
                     final message =
@@ -668,93 +659,83 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                         ),
                       );
                     }
-                    return Align(
-                      alignment: message.outgoing
-                          ? AlignmentDirectional.centerEnd
-                          : AlignmentDirectional.centerStart,
-                      child: Card(
-                        color: message.outgoing
-                            ? theme.colorScheme.primaryContainer
-                            : null,
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (chat.isGroup && !message.outgoing)
-                                Text(
-                                  controller.deltaName(message.author),
-                                  style: theme.textTheme.labelMedium,
-                                ),
-                              if (message.deleted)
-                                Text(l10nOf(context).uiMessageDeleted3271A7)
-                              else ...[
-                                if (message.text.isNotEmpty)
-                                  LinkedText(
-                                    message.text,
-                                    openUrl: widget.controller.openExternalUrl,
-                                  ),
-                                if (message.pending != null)
-                                  Text(
-                                    '${message.pending!.name}, ${(message.pending!.size / (1024 * 1024)).toStringAsFixed(1)} MB, '
-                                    '${message.pendingExpired(DateTime.now()) ? 'not received' : 'downloading…'}',
-                                  ),
-                                for (final attachment in message.attachments)
-                                  buildDeltaAttachment(
-                                    context,
-                                    controller,
-                                    attachment,
-                                    message.outgoing,
-                                  ),
-                                if (message.reactions.values.any(
-                                  (v) => v.isNotEmpty,
-                                ))
-                                  Wrap(
-                                    spacing: 4,
-                                    children: [
-                                      for (final emoji
-                                          in message.reactions.values
-                                              .where((v) => v.isNotEmpty)
-                                              .toSet())
-                                        Chip(
-                                          label: Text(
-                                            '$emoji ${message.reactions.values.where((v) => v == emoji).length}',
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                if (!chat.left)
-                                  DeltaMessageMenu(
-                                    controller: controller,
-                                    chat: chat,
-                                    message: message,
-                                    act: _act,
-                                  ),
-                              ],
-                              Text(
-                                [
-                                  TimeOfDay.fromDateTime(
-                                    message.at.toLocal(),
-                                  ).format(context),
-                                  if (message.editedAt != null) 'edited',
-                                  if (message.outgoing)
-                                    switch (message.state) {
-                                      DeltaMessageState.read => l10nOf(
-                                        context,
-                                      ).uiReadA7AFDD,
-                                      DeltaMessageState.failed => l10nOf(
-                                        context,
-                                      ).uiNotSentBE2B9D,
-                                      DeltaMessageState.sent => l10nOf(
-                                        context,
-                                      ).uiSent27E770,
-                                    },
-                                ].join(' · '),
-                                style: theme.textTheme.labelSmall,
+                    final position = chat.messages.length - 1 - index;
+                    return CourierRoomBubble(
+                      key: ObjectKey(message),
+                      outgoing: message.outgoing,
+                      sender: chat.isGroup && !message.outgoing
+                          ? controller.deltaName(message.author)
+                          : null,
+                      time: message.at,
+                      previousTime: position == 0
+                          ? null
+                          : chat.messages[position - 1].at,
+
+                      trailing: [
+                        if (message.editedAt != null)
+                          Text(l10nOf(context).xmppEdited),
+                        if (message.outgoing)
+                          Text(switch (message.state) {
+                            DeltaMessageState.read => l10nOf(
+                              context,
+                            ).uiReadA7AFDD,
+                            DeltaMessageState.failed => l10nOf(
+                              context,
+                            ).uiNotSentBE2B9D,
+                            DeltaMessageState.sent => l10nOf(
+                              context,
+                            ).uiSent27E770,
+                          }),
+                      ],
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (message.deleted)
+                            Text(l10nOf(context).uiMessageDeleted3271A7)
+                          else ...[
+                            if (message.text.isNotEmpty)
+                              LinkedText(
+                                message.text,
+                                openUrl: widget.controller.openExternalUrl,
                               ),
-                            ],
-                          ),
-                        ),
+                            if (message.pending != null)
+                              Text(
+                                '${message.pending!.name}, ${(message.pending!.size / (1024 * 1024)).toStringAsFixed(1)} MB, '
+                                '${message.pendingExpired(DateTime.now()) ? 'not received' : 'downloading…'}',
+                              ),
+                            for (final attachment in message.attachments)
+                              buildDeltaAttachment(
+                                context,
+                                controller,
+                                attachment,
+                                message.outgoing,
+                              ),
+                            if (message.reactions.values.any(
+                              (v) => v.isNotEmpty,
+                            ))
+                              Wrap(
+                                spacing: 4,
+                                children: [
+                                  for (final emoji
+                                      in message.reactions.values
+                                          .where((v) => v.isNotEmpty)
+                                          .toSet())
+                                    Chip(
+                                      label: Text(
+                                        '$emoji ${message.reactions.values.where((v) => v == emoji).length}',
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            if (!chat.left)
+                              DeltaMessageMenu(
+                                controller: controller,
+                                chat: chat,
+                                message: message,
+                                act: _act,
+                              ),
+                          ],
+                        ],
                       ),
                     );
                   },
@@ -768,74 +749,50 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                     style: TextStyle(color: theme.colorScheme.error),
                   ),
                 ),
-              SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Row(
-                    children: [
-                      PopupMenuButton<bool>(
-                        tooltip: l10nOf(context).deltaAttach,
-                        enabled: !chat.left && !_sending,
-                        icon: const Icon(Icons.attach_file),
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(
-                            value: false,
-                            child: Text('File'),
-                          ),
-                          const PopupMenuItem(
-                            value: true,
-                            child: Text('Photo or video'),
-                          ),
-                        ],
-                        onSelected: (photos) => _act(() async {
-                          setState(() => _sending = true);
-                          try {
-                            await pickDeltaFiles(
-                              context,
-                              controller,
-                              chat.key,
-                              photos: photos,
-                              caption: _composer.text,
-                            );
-                          } finally {
-                            if (mounted) setState(() => _sending = false);
-                          }
-                        }),
-                      ),
-                      Expanded(
-                        child: ComposerKeys(
-                          controller: _composer,
-                          onSend: _send,
-                          child: TextField(
-                            key: const ValueKey('delta-composer'),
-                            controller: _composer,
-                            enabled: !chat.left,
-                            minLines: 1,
-                            maxLines: 4,
-                            decoration: InputDecoration(
-                              hintText: chat.left
-                                  ? l10nOf(context).uiYouAreNotInThisCF5BD5
-                                  : l10nOf(context).uiMessage68F414,
-                            ),
-                            onSubmitted: (_) => _send(),
-                          ),
-                        ),
-                      ),
-                      DeltaVoiceComposer(
-                        controller: controller,
-                        chatKey: chat.key,
-                        enabled: !chat.left && !_sending,
-                        act: _act,
-                      ),
-                      IconButton(
-                        tooltip: l10nOf(context).composerSend,
-                        icon: const Icon(Icons.send),
-                        onPressed: _sending || chat.left ? null : _send,
+              CourierComposer(
+                controller: _composer,
+                onSend: _sending || chat.left ? null : _send,
+                fieldKey: const ValueKey('delta-composer'),
+                enabled: !chat.left,
+                leading: [
+                  PopupMenuButton<bool>(
+                    tooltip: l10nOf(context).deltaAttach,
+                    enabled: !chat.left && !_sending,
+                    icon: const Icon(Icons.attach_file),
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: false, child: Text('File')),
+                      const PopupMenuItem(
+                        value: true,
+                        child: Text('Photo or video'),
                       ),
                     ],
+                    onSelected: (photos) => _act(() async {
+                      setState(() => _sending = true);
+                      try {
+                        await pickDeltaFiles(
+                          context,
+                          controller,
+                          chat.key,
+                          photos: photos,
+                          caption: _composer.text,
+                        );
+                      } finally {
+                        if (mounted) setState(() => _sending = false);
+                      }
+                    }),
                   ),
-                ),
+                ],
+                trailing: [
+                  DeltaVoiceComposer(
+                    controller: controller,
+                    chatKey: chat.key,
+                    enabled: !chat.left && !_sending,
+                    act: _act,
+                  ),
+                ],
+                hint: chat.left
+                    ? l10nOf(context).uiYouAreNotInThisCF5BD5
+                    : l10nOf(context).uiMessage68F414,
               ),
             ],
           ),

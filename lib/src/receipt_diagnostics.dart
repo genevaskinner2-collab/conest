@@ -36,6 +36,8 @@ class ReceiptDiagnostics {
   final _peers = <String, int>{};
   final _conversations = <String, int>{};
   final _queues = <String, int>{};
+  final _conversationQueues = <(int, int), int>{};
+  final _workerLanes = <String, int>{};
   final _receipts = <String, int>{};
   final _rests = <Object, int>{};
   final _activeWorkers = <String, int>{};
@@ -99,7 +101,16 @@ class ReceiptDiagnostics {
       'conversations',
     );
     if (p == 0 || c == 0) return;
-    final id = _queues[key] = _queueRows.length + 1;
+    // File completions have their own worker, but both it and the retry
+    // worker drain the same peer/conversation obligations. Track their
+    // overlap independently without assigning two queues to one receipt.
+    _workerLanes[key] = _workerLanes.length + 1;
+    if (_conversationQueues[(p, c)] case final existing?) {
+      _queues[key] = existing;
+      return;
+    }
+    final id = _conversationQueues[(p, c)] = _queues[key] =
+        _queueRows.length + 1;
     _queueRows.add({'id': id, 'peer': p, 'conversation': c});
   }
 
@@ -164,7 +175,12 @@ class ReceiptDiagnostics {
       return null;
     }
     final id = _workerRows.length + 1;
-    final row = <String, Object>{'id': id, 'queue': queue, 'start': _stamp()};
+    final row = <String, Object>{
+      'id': id,
+      'queue': queue,
+      'lane': _workerLanes[key]!,
+      'start': _stamp(),
+    };
     _workerRows.add(row);
     _activeWorkers[key] = id;
     return ReceiptDiagnosticWorker._(this, key, row);
@@ -268,6 +284,8 @@ class ReceiptDiagnostics {
     _peers.clear();
     _conversations.clear();
     _queues.clear();
+    _conversationQueues.clear();
+    _workerLanes.clear();
     _receipts.clear();
     _rests.clear();
     _activeWorkers.clear();

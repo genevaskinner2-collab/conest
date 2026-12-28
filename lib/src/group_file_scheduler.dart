@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'group_file_manifest.dart';
+import 'group_schedule_core.dart';
 
 /// Scheduling only: callers supply authenticated, currently authorized peers
 /// and recheck transport/storage policy before dispatching each reservation.
@@ -8,8 +11,10 @@ class GroupFileScheduler {
     this.minHedgeDelay = const Duration(seconds: 3),
     this.maxHedgeShare = 0.2,
     this.maxHedgesInFlight = 2,
+    this.useNativePlanner = true,
   });
   final GroupFileManifest manifest;
+  final bool useNativePlanner;
 
   /// A piece that is late may also be asked of a second provider, but not
   /// sooner than this, and only within a share of the bytes already fetched.
@@ -27,13 +32,13 @@ class GroupFileScheduler {
   static const double _lanPriorBytesPerSecond = 8 * 1024 * 1024;
   static const double _netPriorBytesPerSecond = 1024 * 1024;
   final _verified = <int>{};
-  final _blockedRequests = <String, DateTime>{};
+  int _verifiedBytes = 0;
+  final _blockedRequests = <(String, int), DateTime>{};
   int _generation = 0;
 
   static const Duration _failedPieceCooldown = Duration(seconds: 30);
 
-  int get verifiedBytes =>
-      _verified.fold(0, (sum, piece) => sum + manifest.lengthOf(piece));
+  int get verifiedBytes => _verifiedBytes;
   bool isVerified(int piece) => _verified.contains(piece);
   bool get complete => _verified.length == manifest.pieceHashes.length;
   Set<int> get verifiedPieces => Set.unmodifiable(_verified);
@@ -45,6 +50,7 @@ class GroupFileScheduler {
     _requests.clear();
     _hedges.clear();
     _verified.clear();
+    _verifiedBytes = 0;
     _blockedRequests.clear();
     _deliveredBytes = 0;
     _hedgedBytes = 0;
@@ -72,7 +78,7 @@ class GroupFileScheduler {
       ..samples = before?.samples ?? 0;
     // A fresh authenticated availability response means the peer is back;
     // do not keep a transient piece failure quarantined across rediscovery.
-    _blockedRequests.removeWhere((key, _) => key.startsWith('$peer|'));
+    _blockedRequests.removeWhere((key, _) => key.$1 == peer);
     _dropRequests(
       (request) => request.peer == peer && !available.contains(request.piece),
     );
@@ -81,7 +87,7 @@ class GroupFileScheduler {
   void removeProvider(String peer) {
     _providers.remove(peer);
     _dropRequests((request) => request.peer == peer);
-    _blockedRequests.removeWhere((key, _) => key.startsWith('$peer|'));
+    _blockedRequests.removeWhere((key, _) => key.$1 == peer);
   }
 
   /// Reserve at most four pieces / 16 MiB, using at most three providers.
@@ -90,6 +96,7 @@ class GroupFileScheduler {
     DateTime now, {
     required bool Function(String peer, bool lan) allowed,
     Duration timeout = const Duration(seconds: 15),
+    int window = 4,
   }) {
     _blockedRequests.removeWhere((_, until) => !now.isBefore(until));
     final stalled = [
@@ -111,14 +118,50 @@ class GroupFileScheduler {
     };
     _dropRequests((r) => !eligible.containsKey(r.peer));
     final result = <GroupPieceRequest>[];
-    while (eligible.isNotEmpty && _requests.length < 4) {
-      final active = _requests.values.map((r) => r.peer).toSet();
+    final slots = window.clamp(0, 4) - _requests.length;
+    if (slots <= 0 || eligible.isEmpty || complete) return result;
+    void issue(int piece, String peer) {
+      final request = GroupPieceRequest(
+        piece,
+        peer,
+        ++_generation,
+        now.add(timeout),
+        issuedAt: now,
+      );
+      _requests[piece] = request;
+      result.add(request);
+    }
+
+    final count = manifest.pieceHashes.length;
+    if (useNativePlanner &&
+        GroupScheduleCore.supports(count, eligible.length)) {
+      final picks = GroupScheduleCore.reserve(
+        count: count,
+        slots: slots,
+        providers: [
+          for (final entry in eligible.entries)
+            (id: entry.key, rate: entry.value.speed, pieces: entry.value.mask),
+        ],
+        durable: _verified,
+        active: [
+          for (final r in _requests.values) (r.peer, r.piece),
+          for (final r in _hedges.values) (r.peer, r.piece),
+        ],
+        blocked: _blockedRequests.keys,
+      );
+      for (final pick in picks) {
+        issue(pick.piece, pick.peer);
+      }
+      return result;
+    }
+    while (result.length < slots) {
+      final active = _activePeers();
       // Scan in index order so the first equally scarce piece wins. A
       // single source is the rarest possible match, so stop there.
       int? piece;
       final peers = <String>[];
       final candidates = <String>[];
-      for (var i = 0; i < manifest.pieceHashes.length; i++) {
+      for (var i = 0; i < count; i++) {
         if (_verified.contains(i) || _requests.containsKey(i)) continue;
         candidates.clear();
         for (final entry in eligible.entries) {
@@ -141,16 +184,7 @@ class GroupFileScheduler {
         if (peers.length == 1) break;
       }
       if (piece == null) break;
-      peers.sort(_byScore);
-      final request = GroupPieceRequest(
-        piece,
-        peers.first,
-        ++_generation,
-        now.add(timeout),
-        issuedAt: now,
-      );
-      _requests[piece] = request;
-      result.add(request);
+      issue(piece, _bestPeer(peers));
     }
     return result;
   }
@@ -165,7 +199,7 @@ class GroupFileScheduler {
     final hedge = _hedges.remove(request.piece);
     for (final other in [primary, hedge]) {
       if (other != null) {
-        _blockedRequests.remove(_key(other.peer, other.piece));
+        _blockedRequests.remove((other.peer, other.piece));
       }
     }
     final length = manifest.lengthOf(request.piece);
@@ -178,6 +212,7 @@ class GroupFileScheduler {
       if (seconds > 0) provider.learn(length / seconds);
     }
     if (_verified.add(request.piece)) {
+      _verifiedBytes += length;
       _deliveredBytes += length;
       return true;
     }
@@ -213,7 +248,7 @@ class GroupFileScheduler {
                 (_deliveredBytes + length) * maxHedgeShare)) {
       return null;
     }
-    final active = _requests.values.map((r) => r.peer).toSet();
+    final active = _activePeers();
     final peers = _providers.keys
         .where(
           (peer) =>
@@ -225,10 +260,9 @@ class GroupFileScheduler {
         )
         .toList();
     if (peers.isEmpty) return null;
-    peers.sort(_byScore);
     final request = GroupPieceRequest(
       piece,
-      peers.first,
+      _bestPeer(peers),
       ++_generation,
       now.add(timeout),
       issuedAt: now,
@@ -284,15 +318,33 @@ class GroupFileScheduler {
     }
   }
 
-  /// Providers best first: faster, shared with the pieces already on them.
-  int _byScore(String a, String b) {
-    double score(String peer) =>
-        _providers[peer]!.speed /
-        (_requests.values.where((r) => r.peer == peer).length +
-            _hedges.values.where((r) => r.peer == peer).length +
-            1);
-    final byScore = score(b).compareTo(score(a));
-    return byScore != 0 ? byScore : a.compareTo(b);
+  Set<String> _activePeers() => {
+    for (final request in _requests.values) request.peer,
+    for (final request in _hedges.values) request.peer,
+  };
+
+  /// One comparison per eligible peer. Include hedges in the load and
+  /// retain the deterministic device-id tie break.
+  String _bestPeer(List<String> peers) {
+    if (peers.length == 1) return peers.first;
+    var best = peers.first;
+    var bestScore = -1.0;
+    for (final peer in peers) {
+      var load = 1;
+      for (final request in _requests.values) {
+        if (request.peer == peer) load++;
+      }
+      for (final request in _hedges.values) {
+        if (request.peer == peer) load++;
+      }
+      final score = _providers[peer]!.speed / load;
+      if (score > bestScore ||
+          (score == bestScore && peer.compareTo(best) < 0)) {
+        bestScore = score;
+        best = peer;
+      }
+    }
+    return best;
   }
 
   /// Recovery must verify retained bytes against the manifest before calling.
@@ -301,25 +353,31 @@ class GroupFileScheduler {
     for (final piece in checked) {
       manifest.lengthOf(piece);
     }
-    _verified.addAll(checked);
+    for (final piece in checked) {
+      if (_verified.add(piece)) _verifiedBytes += manifest.lengthOf(piece);
+    }
     for (final request in [..._requests.values, ..._hedges.values]) {
       if (!checked.contains(request.piece)) continue;
-      _blockedRequests.remove(_key(request.peer, request.piece));
+      _blockedRequests.remove((request.peer, request.piece));
     }
     _requests.removeWhere((piece, _) => checked.contains(piece));
     _hedges.removeWhere((piece, _) => checked.contains(piece));
   }
 
-  String _key(String peer, int piece) => '$peer|$piece';
+  /// A later disk check found a damaged or missing file. Only that range
+  /// becomes eligible for retry, retaining all other durable progress.
+  void discardVerified(int piece) {
+    if (_verified.remove(piece)) _verifiedBytes -= manifest.lengthOf(piece);
+  }
 
   bool _isBlocked(String peer, int piece, DateTime now) {
     if (_blockedRequests.isEmpty) return false;
-    final until = _blockedRequests[_key(peer, piece)];
+    final until = _blockedRequests[(peer, piece)];
     return until != null && now.isBefore(until);
   }
 
   void _block(String peer, int piece, DateTime now) {
-    _blockedRequests[_key(peer, piece)] = now.add(_failedPieceCooldown);
+    _blockedRequests[(peer, piece)] = now.add(_failedPieceCooldown);
   }
 }
 
@@ -341,6 +399,7 @@ class GroupPieceRequest {
 class _Provider {
   _Provider(this.pieces, this.lan);
   final Set<int> pieces;
+  late final Uint64List mask = GroupScheduleCore.mask(pieces);
   final bool lan;
   double? bytesPerSecond;
   int samples = 0;

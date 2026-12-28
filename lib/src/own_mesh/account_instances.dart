@@ -1,0 +1,805 @@
+part of '../messenger_controller.dart';
+
+/// The old one-account-per-network vault is already a catalogue of slots.
+/// Project its keys without moving the encrypted settings or duplicating
+/// account data. Client-only slots (for example xmppChats) are separate.
+extension VaultCarrierInstances on VaultSnapshot {
+  TransportInstanceKey? carrierInstance(TransportKind kind) {
+    if (!kind.isCarrier) return null;
+    final configured = kind == TransportKind.matrix
+        ? matrixSession != null
+        : carrierAccounts.containsKey(kind.name);
+    return configured ? defaultTransportInstance(kind) : null;
+  }
+
+  /// A private lookup within this vault only. Device ids and resource
+  /// changes do not buy a second allowance on the same server account.
+  String? _carrierOwner(TransportKind kind) {
+    final address = switch (kind) {
+      TransportKind.xmpp => carrierAccounts[kind.name]?['jid'],
+      TransportKind.deltaChat => carrierAccounts[kind.name]?['mail'],
+      TransportKind.matrix => matrixSession?['userId'],
+      _ => null,
+    };
+    if (address is! String || address.isEmpty || address.length > 1024) {
+      return null;
+    }
+    return kind == TransportKind.matrix ? address : address.toLowerCase();
+  }
+}
+
+/// One book per local installation. A registration is short-lived, but a
+/// provider's wait applies after the same account reconnects. Only opaque,
+/// local slot keys reach the limiter. No address goes in a route identifier.
+final class _CarrierBudgets {
+  final _book = LimiterBook();
+  final _managed = Expando<bool>();
+  final _recent = <TransportInstanceKey, Map<String, String>>{};
+  int _next = 0;
+
+  // Three account-backed networks, plus one slot for each remaining
+  // legacy kind. Stay within LimiterBook's bound without evicting another
+  // network's active adapter when the user changes accounts repeatedly.
+  static const _perNetwork = 16;
+
+  String? _key(VaultSnapshot snapshot, TransportKind kind, bool create) {
+    final instance = snapshot.carrierInstance(kind);
+    final owner = snapshot._carrierOwner(kind);
+    if (instance == null || owner == null) {
+      return defaultTransportInstance(kind).$2;
+    }
+    if (!create) return _recent[instance]?[owner];
+    final keys = _recent[instance] ??= {};
+    final known = keys.remove(owner);
+    if (known != null) return keys[owner] = known;
+    if (keys.length == _perNetwork) {
+      // A new sign-in must never clear a named server wait.
+      final idle = keys.entries.where((entry) {
+        final limiter = _book.peek(entry.value);
+        return limiter == null ||
+            (!limiter.isResting &&
+                limiter.queueLength == 0 &&
+                limiter.projectedWait == Duration.zero &&
+                limiter.usedShare == 0);
+      }).firstOrNull;
+      if (idle == null) {
+        throw const LimiterRefused(LimiterRefusal.queueFull);
+      }
+      keys.remove(idle.key);
+      _book.remove(idle.value);
+    }
+    return keys[owner] = '${instance.$2}/${++_next}';
+  }
+
+  bool owns(NetworkLimiter turns) => _managed[turns] == true;
+
+  NetworkLimiter bind(
+    VaultSnapshot snapshot,
+    TransportKind kind,
+    LimiterBudget policy,
+  ) {
+    final turns = _book.forAccount(_key(snapshot, kind, true)!, policy);
+    _managed[turns] = true;
+    return turns;
+  }
+
+  NetworkLimiter? peek(VaultSnapshot snapshot, TransportKind kind) {
+    final key = _key(snapshot, kind, false);
+    return key == null ? null : _book.peek(key);
+  }
+
+  void close() {
+    _recent.clear();
+    _book.close();
+  }
+}
+
+extension _PrivateCarrierInstances on MessengerController {
+  /// Stops are reversible. A replaced installation must also relinquish
+  /// the account references that ordinary "resume" would otherwise reopen.
+  /// Remove every binding and listener synchronously, then drain only the
+  /// objects captured here. A later owner can never be detached by this job.
+  ///
+  /// During a same-profile reload keep the existing connections unless the
+  /// vault really selected a different account. Cursor and endpoint writes
+  /// leave a running connection and its server wait alone.
+  Future<void>? _retireCarrierBindings({VaultSnapshot? retaining}) {
+    final replace = retaining == null;
+    final changes = <TransportKind>{};
+    if (replace) {
+      changes.addAll(_carrierTransports.keys);
+      changes.addAll(_carrierInboundSubscriptions.keys);
+      changes.addAll(_carrierReceiptSubscriptions.keys);
+      _carrierRegistrationTurns.clear();
+      _carrierKeys.clear();
+      _carrierRefreshAskedAt.clear();
+      _carrierRefreshAskedDigest.clear();
+      _bitchatChannel = null;
+      _discordChannel = null;
+      _meshCoreChannel = null;
+      _meshtasticChannel = null;
+      _nostrChannel = null;
+      _reticulumChannel = null;
+      _telegramChannel = null;
+      _torChannel = null;
+    } else {
+      for (final (kind, fields) in const [
+        (TransportKind.xmpp, ['jid', 'resource']),
+        (TransportKind.deltaChat, ['mail', 'mailboxKey']),
+      ]) {
+        final old = _snapshot.carrierAccounts[kind.name];
+        final next = retaining.carrierAccounts[kind.name];
+        if (fields.any((field) => old?[field] != next?[field])) {
+          changes.add(kind);
+        }
+      }
+    }
+
+    final registry = _transportRegistry;
+    void retire(TransportAdapter adapter) {
+      final key = defaultTransportInstance(adapter.kind);
+      final registration = registry?.registrationFor(key);
+      if (registration != null) {
+        registry!.unregisterBinding(registration, adapter);
+      }
+    }
+
+    final subscriptions = <StreamSubscription<dynamic>>[];
+    final retired = <CarrierTransportAdapter>[];
+    for (final kind in changes) {
+      _carrierRegistrationTurns.remove(kind);
+      final adapter = _carrierTransports.remove(kind);
+      if (adapter != null) {
+        retire(adapter);
+        retired.add(adapter);
+      }
+      subscriptions.addAll([
+        ?_carrierInboundSubscriptions.remove(kind),
+        ?_carrierReceiptSubscriptions.remove(kind),
+      ]);
+    }
+    if (replace || changes.contains(TransportKind.xmpp)) {
+      _xmppChannel = null;
+      _xmppCarrierSettingsTurn = Object();
+    }
+    if (replace || changes.contains(TransportKind.deltaChat)) {
+      _emailChannel = null;
+      _emailEdit = null;
+    }
+    final matrix = _matrixTransport;
+    if (matrix != null &&
+        (replace ||
+            const ['homeserver', 'userId', 'deviceId'].any(
+              (field) =>
+                  _snapshot.matrixSession?[field] !=
+                  retaining.matrixSession?[field],
+            ))) {
+      retire(matrix);
+      _matrixTransport = null;
+      final client = _matrixClient;
+      _matrixClient = null;
+      final inbound = _matrixInboundSubscription;
+      _matrixInboundSubscription = null;
+      if (inbound != null) subscriptions.add(inbound);
+      // Local detachment only. Never log the user out on the server.
+      client?.dispose();
+      matrix.detach();
+    }
+    // Two overlapping restores can both see an empty registry after the
+    // first withdrawal. Neither may start a conflicting session while
+    // the old adapter is still draining.
+    final previous = _closingCarrierBindings;
+    if (subscriptions.isEmpty && retired.isEmpty) return previous;
+    final closing = Completer<void>();
+    _closingCarrierBindings = closing.future;
+    Future<void> drain() async {
+      try {
+        await Future.wait<void>([
+          ?previous,
+          for (final subscription in subscriptions) subscription.cancel(),
+          for (final adapter in retired) adapter.detach(),
+        ]);
+      } catch (error) {
+        appendDebugLog('Carrier cleanup failed: ${error.runtimeType}');
+      } finally {
+        if (identical(_closingCarrierBindings, closing.future)) {
+          _closingCarrierBindings = null;
+        }
+        closing.complete();
+      }
+    }
+
+    unawaited(drain());
+    return closing.future;
+  }
+
+  bool _matrixBindingCurrent(MatrixTransportAdapter? owner) =>
+      owner != null &&
+      !_disposed &&
+      _contactApprovalResets == 0 &&
+      identical(owner, _matrixTransport);
+
+  /// Adapters may supply an independently owned limiter. Rebind only the
+  /// ones created here, including when a Matrix adapter changes sign-in.
+  NetworkLimiter? _bindCarrierBudget(TransportKind kind, NetworkLimiter? old) {
+    if (old != null && !_limiters.owns(old)) return old;
+    return _limiterFor(kind);
+  }
+
+  /// A private request to a sibling may ride an already working contact
+  /// route. Pin this exact local session and its ordinary chat/group budget
+  /// before sealing. Neither an address nor an observation creates access.
+  HolderTurn? _privateCarrierTurn(
+    TransportKind kind,
+    bool Function() permitted,
+  ) {
+    final registry = _transportRegistry;
+    final key = _snapshot.carrierInstance(kind);
+    if (registry == null || key == null) return null;
+    final adapter = registry.adapterForInstance(key);
+    final session = switch (kind) {
+      TransportKind.xmpp => _xmppChannel,
+      TransportKind.deltaChat => _emailChannel,
+      TransportKind.matrix => _matrixTransport?.session,
+      _ => null,
+    };
+    if (session == null) return null;
+    final budget = _limiters.peek(_snapshot, kind);
+    if (adapter is! RateLimited ||
+        budget == null ||
+        !identical((adapter as RateLimited).limiter, budget)) {
+      return null;
+    }
+
+    final mailbox = session is EmailCarrierChannel
+        ? base64Url.encode(session.config.mailboxKey)
+        : null;
+    bool active() {
+      if (!identical(_transportRegistry, registry) ||
+          !_carrierAllowed(kind) ||
+          !identical(_limiters.peek(_snapshot, kind), budget)) {
+        return false;
+      }
+      return switch (session) {
+        XmppCarrierChannel channel =>
+          identical(channel, _xmppChannel) &&
+              identical(adapter, _carrierTransports[kind]) &&
+              identical(channel, _carrierTransports[kind]?.channel) &&
+              channel.config.jid == _snapshot._carrierOwner(kind) &&
+              channel.config.resource ==
+                  _snapshot.carrierAccounts[kind.name]?['resource'],
+        EmailCarrierChannel channel =>
+          identical(channel, _emailChannel) &&
+              identical(adapter, _carrierTransports[kind]) &&
+              identical(channel, _carrierTransports[kind]?.channel) &&
+              channel.config.mail == _snapshot._carrierOwner(kind) &&
+              _snapshot.carrierAccounts[kind.name]?['mailboxKey'] == mailbox,
+        MatrixSession matrix =>
+          identical(adapter, _matrixTransport) &&
+              identical(_matrixTransport?.session, matrix) &&
+              matrix.userId == _snapshot._carrierOwner(kind) &&
+              matrix.deviceId == _snapshot.matrixSession?['deviceId'] &&
+              matrix.homeserver.toString() ==
+                  _snapshot.matrixSession?['homeserver'],
+        _ => false,
+      };
+    }
+
+    return registry.holderTurn(key, authorized: () => active() && permitted());
+  }
+}
+
+/// A one-use confirmation for one linked peer on one local account. No
+/// address, login session or credential is copied into the review.
+final class PrivateHolderReview {
+  PrivateHolderReview._(
+    this.deviceId,
+    this.kind,
+    this.mode,
+    this._nonce,
+    this._link,
+    this._owner,
+    this._current,
+  );
+
+  final String deviceId;
+  final TransportKind kind;
+  final PrivateHolderMode mode;
+  final Object _nonce;
+  final String _link;
+  final String? _owner;
+  final bool Function() _current;
+}
+
+extension PrivateHolderChoices on MessengerController {
+  String? _privateLinkBinding(ContactRecord peer) {
+    final me = identity;
+    final id = peer.deviceId;
+    final cert = accountDevices?.deviceFor(id);
+    if (me == null ||
+        cert == null ||
+        !peer.ownDevice ||
+        cert.accountId != me.accountId ||
+        cert.accountId != peer.accountId ||
+        cert.encryptionKeyBase64 != peer.publicKeyBase64 ||
+        cert.signingKeyBase64 != peer.signingPublicKeyBase64) {
+      return null;
+    }
+    return _historyStamp([
+      'private-link-v1',
+      me.accountId,
+      me.accountKeyPublicBase64,
+      me.deviceId,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      id,
+      cert.linkedAt.microsecondsSinceEpoch,
+      cert.encryptionKeyBase64,
+      cert.signingKeyBase64,
+    ]);
+  }
+
+  /// Legacy means this vault predates explicit local restrictions. It
+  /// preserves only the existing behavior for confirmed siblings.
+  bool _privateHolderAllowed(ContactRecord peer) {
+    final settings = peer.routing.privateHolder;
+    return peer.ownDevice &&
+        !_forwards.holderWrites.containsKey(peer.deviceId) &&
+        (settings.isLegacy ||
+            (!settings.denied &&
+                settings.binding == _privateLinkBinding(peer)));
+  }
+
+  String? _privateRouteOwner(ContactRecord peer, TransportKind kind) {
+    if (!PrivateHolderSettings.supported.contains(kind)) return null;
+    final slot = _snapshot.carrierInstance(kind);
+    final owner = _snapshot._carrierOwner(kind);
+    final address = peer.carrierAddress(kind);
+    if (slot == null ||
+        owner == null ||
+        address == null ||
+        address.isEmpty ||
+        address.length > 2048) {
+      return null;
+    }
+    // A replacement login must never inherit a choice made for someone
+    // else's account at the same legacy slot. No password, token, mailbox
+    // key or other secret is used to identify an installation.
+    return _historyStamp([
+      'private-route-v1',
+      kind.name,
+      slot.$2,
+      owner,
+      if (kind == TransportKind.matrix) _snapshot.matrixSession?['homeserver'],
+      address,
+    ]);
+  }
+
+  PrivateHolderMode _privateRouteMode(ContactRecord peer, TransportKind kind) {
+    final settings = peer.routing.privateHolder;
+    if (!PrivateHolderSettings.supported.contains(kind) ||
+        !_privateHolderAllowed(peer)) {
+      return PrivateHolderMode.off;
+    }
+    if (settings.isLegacy) return PrivateHolderMode.merge;
+    return settings.mode(kind, _privateRouteOwner(peer, kind));
+  }
+
+  /// A saved choice cannot override current membership, a detached
+  /// carrier or disabled routes. Offline accounts remain configured.
+  PrivateHolderMode privateHolderMode(String deviceId, TransportKind kind) {
+    final peer = _contactByDeviceId(deviceId);
+    if (peer == null ||
+        !peer.ownDevice ||
+        _forwardPermission(peer) == null ||
+        peer.carrierAddress(kind) == null ||
+        _snapshot.carrierInstance(kind) == null) {
+      return PrivateHolderMode.off;
+    }
+    return _privateRouteMode(peer, kind);
+  }
+
+  /// Merge keeps ordinary dispatch order. Relay gives this sibling
+  /// priority for private fallback via the chosen live carrier. Neither
+  /// publishes a route, copies a login or overrides a direct delivery.
+  PrivateHolderReview? reviewPrivateHolder({
+    required String deviceId,
+    required TransportKind kind,
+    required PrivateHolderMode mode,
+  }) {
+    final broker = _forwards;
+    broker.review = null;
+    final peer = _contactByDeviceId(deviceId);
+    final me = identity;
+    final list = accountDevices;
+    final cert = list?.deviceFor(deviceId);
+    if (me == null ||
+        peer == null ||
+        !peer.ownDevice ||
+        cert == null ||
+        mode == PrivateHolderMode.replace ||
+        !PrivateHolderSettings.supported.contains(kind) ||
+        _historyInactive ||
+        !conestActive ||
+        broker.holderWrites.containsKey(deviceId) ||
+        list!.revoked.containsKey(deviceId) ||
+        !_localHolderConfirmed(me, list) ||
+        !_historyDispatchCurrent(me, peer, cert)) {
+      return null;
+    }
+    final epoch = _captureHistoryPeer(cert);
+    final link = _privateLinkBinding(peer);
+    if (epoch == null || link == null) return null;
+    final enabling = mode != PrivateHolderMode.off;
+    final owner = enabling ? _privateRouteOwner(peer, kind) : null;
+    final started = _now();
+    bool current() {
+      final live = _contactByDeviceId(deviceId);
+      final age = _now().difference(started);
+      return identical(broker, _forwards) &&
+          !age.isNegative &&
+          age < const Duration(minutes: 2) &&
+          conestActive &&
+          live != null &&
+          _historyPeerCurrent(deviceId, epoch) &&
+          _historyDispatchCurrent(me, live, cert) &&
+          _localHolderConfirmed(me, accountDevices) &&
+          _privateLinkBinding(live) == link &&
+          (!enabling || _privateRouteOwner(live, kind) == owner);
+    }
+
+    final pin = enabling ? _privateCarrierTurn(kind, current) : null;
+    if (enabling && (owner == null || pin == null)) return null;
+    final nonce = Object();
+    broker.review = nonce;
+    return PrivateHolderReview._(
+      deviceId,
+      kind,
+      mode,
+      nonce,
+      link,
+      owner,
+      () => pin?.current ?? current(),
+    );
+  }
+
+  Future<bool> confirmPrivateHolder(
+    PrivateHolderReview review, {
+    required bool consent,
+  }) async {
+    final broker = _forwards;
+    if (!identical(broker.review, review._nonce)) return false;
+    broker.review = null;
+    if (!consent || !review._current()) return false;
+    final peer = _contactByDeviceId(review.deviceId);
+    if (peer == null || broker.holderWrites.containsKey(review.deviceId)) {
+      return false;
+    }
+    final next = peer.routing.privateHolder.reviewed(
+      link: review._link,
+      kind: review.kind,
+      mode: review.mode,
+      owner: review._owner,
+    );
+    return _storePrivateHolder(
+      peer,
+      next,
+      review._current,
+      withdrawing: review.mode == PrivateHolderMode.off,
+    );
+  }
+
+  /// Withdrawal is immediate even while an account is offline or the
+  /// preceding confirmation is waiting for storage.
+  Future<bool> withdrawPrivateHolder(String deviceId) async {
+    final peer = _contactByDeviceId(deviceId);
+    if (_disposed ||
+        _contactApprovalOwner == null ||
+        peer == null ||
+        !peer.ownDevice) {
+      return false;
+    }
+    _forwards.review = null;
+    return _storePrivateHolder(
+      peer,
+      const PrivateHolderSettings.off(),
+      () => true,
+      withdrawing: true,
+    );
+  }
+
+  Future<bool> _storePrivateHolder(
+    ContactRecord peer,
+    PrivateHolderSettings next,
+    bool Function() current, {
+    required bool withdrawing,
+  }) async {
+    final id = peer.deviceId;
+    final broker = _forwards;
+    final nonce = Object();
+    broker.holderWrites[id] = nonce;
+    bool owns() =>
+        identical(_forwards, broker) &&
+        identical(broker.holderWrites[id], nonce);
+
+    void install(PrivateHolderSettings settings) {
+      _snapshot = _snapshot.copyWith(
+        contacts: [
+          for (final live in _snapshot.contacts)
+            if (live.deviceId == id && live.ownDevice)
+              live.copyWith(
+                routing: live.routing.copyWith(privateHolder: settings),
+              )
+            else
+              live,
+        ],
+      );
+      if (withdrawing || settings.denied) {
+        _withdrawForwards((device) => device == id);
+        // Return paths carry only an endpoint, with no durable device
+        // proof. Never use one to get around a withdrawn sibling.
+        _forwardReturnPaths.removeWhere(
+          (_, path) => path.$1 == peer.irohEndpointId,
+        );
+      }
+    }
+
+    try {
+      install(next);
+      try {
+        await _saveSnapshotSilently(notify: false);
+      } catch (_) {
+        if (owns() && !withdrawing) {
+          install(peer.routing.privateHolder);
+        }
+        rethrow;
+      }
+      if (!owns()) return false;
+      final live = _contactByDeviceId(id);
+      if (live == null || !live.ownDevice) return false;
+      final persisted = live.routing.privateHolder;
+      if (!identical(next, persisted) &&
+          jsonEncode(persisted.toJson()) != jsonEncode(next.toJson())) {
+        return false;
+      }
+      if (!withdrawing && !current()) {
+        // The session retired during the write. Keep an older denial or
+        // pending restriction, never an unconfirmed replacement grant.
+        install(peer.routing.privateHolder);
+        await _saveSnapshotSilently(notify: false);
+        return false;
+      }
+      broker.holderWrites.remove(id);
+      if (conestActive &&
+          live.canSendOutbound &&
+          !isOwnDeviceUnconfirmed(live)) {
+        unawaited(
+          _sendReciprocalContactExchange(
+            live,
+            recipientKnowsIdentity: true,
+          ).then<void>((_) {}).catchError((Object _) {}),
+        );
+      }
+      return true;
+    } finally {
+      if (owns()) broker.holderWrites.remove(id);
+      if (!_disposed && identical(_forwards, broker)) notifyListeners();
+    }
+  }
+}
+
+typedef PrivateHolderAccount = ({
+  TransportKind kind,
+  String name,
+  PrivateHolderMode mode,
+  bool available,
+});
+typedef PrivateHolderCommit = Future<bool> Function();
+
+/// A point-in-time view for Settings. It contains display names and local
+/// actions only. The controller retains all checks and account ownership.
+final class PrivateHolderEditor {
+  const PrivateHolderEditor({
+    required this.deviceName,
+    required this.accounts,
+    required this.sharing,
+    required this.changes,
+    required this.current,
+    required this.prepare,
+    required this.withdraw,
+  });
+
+  final String deviceName;
+  final List<PrivateHolderAccount> accounts;
+  final bool sharing;
+  final Listenable changes;
+  final bool Function() current;
+  final PrivateHolderCommit? Function(TransportKind, PrivateHolderMode) prepare;
+  final PrivateHolderCommit withdraw;
+}
+
+extension PrivateHolderPreferences on MessengerController {
+  // Never fall back to raw provider configuration, a status message,
+  // transport secret or URL when a display address is unavailable.
+  String? _holderAccountName(TransportKind kind) {
+    final name = _snapshot._carrierOwner(kind);
+    if (name == null || name.length > 255) return null;
+    final valid = kind == TransportKind.matrix
+        ? RegExp(r'^@[a-zA-Z0-9._+=/-]+:[a-zA-Z0-9.-]+(:[0-9]{1,5})?$')
+        : RegExp(r'^[a-zA-Z0-9._+=-]+@[a-zA-Z0-9.-]+$');
+    return valid.hasMatch(name) ? name : null;
+  }
+
+  bool _holderAccountReady(ContactRecord peer, TransportKind kind) {
+    final settings = identity?.connectivity;
+    if (settings == null ||
+        _privateRouteOwner(peer, kind) == null ||
+        isOwnDeviceUnconfirmed(peer) ||
+        !_carrierAllowed(kind) ||
+        (_limiters.peek(_snapshot, kind)?.isResting ?? true)) {
+      return false;
+    }
+    final policy = peer.routing.effectivePolicy(kind, settings);
+    if (policy != TransportPolicy.automatic &&
+        policy != TransportPolicy.preferred) {
+      return false;
+    }
+    final ready = switch (kind) {
+      TransportKind.xmpp => _xmppChannel?.state == XmppCarrierState.connected,
+      TransportKind.deltaChat =>
+        _emailChannel?.state == EmailCarrierState.connected,
+      TransportKind.matrix => _matrixTransport?.status.syncing == true,
+      _ => false,
+    };
+    if (!ready) return false;
+    final pin = _privateCarrierTurn(kind, () => true);
+    if (pin == null) return false;
+    pin.cancel();
+    return true;
+  }
+
+  /// Open only for a member already present in the signed list. An offline
+  /// peer can still be withdrawn, including while its account is stopped.
+  PrivateHolderEditor? privateHolderEditor(String deviceId) {
+    final peer = _contactByDeviceId(deviceId);
+    final owner = _forwards;
+    final profile = _contactApprovalOwner;
+    if (_historyInactive ||
+        profile == null ||
+        peer == null ||
+        !peer.ownDevice ||
+        accountDevices?.revoked.containsKey(deviceId) == true) {
+      return null;
+    }
+    final link = _privateLinkBinding(peer);
+    if (link == null) return null;
+    final choice = peer.routing.privateHolder;
+    final devices = identity?.accountDeviceList;
+    Object? session(TransportKind kind) => switch (kind) {
+      TransportKind.xmpp => _xmppChannel,
+      TransportKind.deltaChat => _emailChannel,
+      TransportKind.matrix => _matrixTransport?.session,
+      _ => null,
+    };
+    // A restart can reuse the adapter and the exact same public account
+    // and channel. A pre-restart selection must still be reviewed again.
+    HolderConnection? connection(TransportKind kind) => switch (kind) {
+      TransportKind.matrix => _matrixTransport?.holderConnection,
+      _ => _carrierTransports[kind]?.holderConnection,
+    };
+    final options = <PrivateHolderAccount>[];
+    final bindings = <TransportKind, String?>{};
+    final stamps =
+        <
+          TransportKind,
+          (String?, String?, WeakReference<Object>?, HolderConnection?)
+        >{};
+    for (final kind in PrivateHolderSettings.supported) {
+      final name = _holderAccountName(kind);
+      final active = session(kind);
+      stamps[kind] = (
+        name,
+        peer.carrierAddress(kind),
+        active == null ? null : WeakReference(active),
+        connection(kind),
+      );
+      if (name == null) continue;
+      bindings[kind] = _privateRouteOwner(peer, kind);
+      options.add((
+        kind: kind,
+        name: name,
+        available: _holderAccountReady(peer, kind),
+        mode: _privateRouteMode(peer, kind),
+      ));
+    }
+    bool current() {
+      if (_historyInactive ||
+          !identical(owner, _forwards) ||
+          !identical(profile, _contactApprovalOwner) ||
+          !identical(devices, identity?.accountDeviceList)) {
+        return false;
+      }
+      final live = _contactByDeviceId(deviceId);
+      if (live == null ||
+          !live.ownDevice ||
+          live.accountId != peer.accountId ||
+          live.pairingRequestId != peer.pairingRequestId ||
+          live.revivedAt != peer.revivedAt ||
+          !MessengerController._sameKeys(peer, live) ||
+          live.deviceName != peer.deviceName ||
+          !identical(choice, live.routing.privateHolder)) {
+        return false;
+      }
+      for (final entry in stamps.entries) {
+        final kind = entry.key;
+        final (name, address, watched, selected) = entry.value;
+        final active = session(kind);
+        if (selected != connection(kind) ||
+            name != _holderAccountName(kind) ||
+            address != live.carrierAddress(kind) ||
+            (watched == null
+                ? active != null
+                : active == null || !identical(watched.target, active))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Recheck the exact signed link and current account at both gesture
+    // boundaries. Do not rely on the label or the displayed status. A
+    // changed or paused peer can still have its access withdrawn.
+    ContactRecord? linked() {
+      if (!current()) return null;
+      final live = _contactByDeviceId(deviceId);
+      if (live == null || _privateLinkBinding(live) != link) return null;
+      return live;
+    }
+
+    return PrivateHolderEditor(
+      deviceName: (peer.deviceName ?? peer.alias)
+          .replaceAll(
+            RegExp(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]'),
+            '',
+          )
+          .trim(),
+      accounts: List.unmodifiable(options),
+      sharing: !choice.denied,
+      changes: this,
+      current: current,
+      prepare: (kind, mode) {
+        bool usable() {
+          final live = linked();
+          if (live == null ||
+              !bindings.containsKey(kind) ||
+              bindings[kind] != _privateRouteOwner(live, kind)) {
+            return false;
+          }
+          if (mode == PrivateHolderMode.off) return true;
+          final me = identity;
+          final list = accountDevices;
+          final cert = list?.deviceFor(deviceId);
+          return bindings[kind] != null &&
+              me != null &&
+              cert != null &&
+              !list!.revoked.containsKey(deviceId) &&
+              _localHolderConfirmed(me, list) &&
+              _historyDispatchCurrent(me, live, cert) &&
+              _holderAccountReady(live, kind);
+        }
+
+        if (!usable()) return null;
+        final review = reviewPrivateHolder(
+          deviceId: deviceId,
+          kind: kind,
+          mode: mode,
+        );
+        if (review == null) return null;
+        return () async =>
+            usable() && await confirmPrivateHolder(review, consent: true);
+      },
+      withdraw: () async =>
+          linked() != null && await withdrawPrivateHolder(deviceId),
+    );
+  }
+}

@@ -2,94 +2,37 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:conest/src/transfer/file_providers/provider.dart';
+import 'package:conest/src/transfer/file_providers/provider_session.dart';
+import 'package:conest/src/transfer/file_providers/xmpp_slot_owner.dart';
 import 'package:conest/src/transfer/file_providers/xmpp_slot_read.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-final _slot = Uri.parse('https://files.example.org/get/part?ticket=test');
+import 'fake_xmpp_slot.dart';
 
-class _Response extends Fake implements HttpClientResponse {
-  @override
-  int statusCode = 200;
-  @override
-  int contentLength = -1;
-  Stream<List<int>> body = Stream.fromIterable([
-    [1, 2],
-    [3],
-  ]);
-  bool read = false;
+class _Access implements ProviderAccess {
+  _Access(this.binding);
+  final String binding;
+  bool consent = true;
+  bool member = true;
 
   @override
-  StreamSubscription<List<int>> listen(
-    void Function(List<int>)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) {
-    read = true;
-    return body.listen(
-      onData,
-      onError: onError,
-      onDone: onDone,
-      cancelOnError: cancelOnError,
-    );
-  }
+  String recipientId = 'peer';
+  @override
+  bool authenticates(ProviderDescriptor descriptor) =>
+      descriptor.binding == binding;
+  @override
+  bool allowsRetention(ProviderDescriptor descriptor) => consent;
+  @override
+  bool isMember(String groupId, String membershipId, String recipientId) =>
+      groupId == 'group' && membershipId == 'approved' && member;
 }
 
-class _Request extends Fake implements HttpClientRequest {
-  final response = _Response();
-  void Function()? onConfigure;
-  bool _followRedirects = true;
-
-  @override
-  bool get followRedirects => _followRedirects;
-
-  @override
-  set followRedirects(bool value) {
-    _followRedirects = value;
-    onConfigure?.call();
-  }
-
-  Completer<void>? wait;
-  bool sent = false;
-
-  @override
-  Future<HttpClientResponse> close() async {
-    sent = true;
-    if (followRedirects) throw StateError('redirects enabled');
-    if (wait != null) await wait!.future;
-    return response;
-  }
-}
-
-class _Client extends Fake implements HttpClient {
-  final request = _Request();
-  Completer<void>? wait;
-  int opens = 0;
-  bool closed = false;
-  @override
-  bool autoUncompress = true;
-
-  @override
-  Future<HttpClientRequest> getUrl(Uri url) async {
-    if (url != _slot) throw StateError('wrong slot');
-    if (autoUncompress) throw StateError('compression enabled');
-    if (++opens != 1) throw StateError('unexpected retry');
-    if (wait != null) await wait!.future;
-    return request;
-  }
-
-  @override
-  void close({bool force = false}) {
-    if (!force) throw StateError('expected forced close');
-    if (closed) throw StateError('duplicate close');
-    closed = true;
-  }
-}
+final _slot = SlotSession.get;
 
 void main() {
-  late _Client client;
-  late _Response response;
+  late SlotClient client;
+  late SlotResponse response;
   late XmppSlotRead reader;
   final digest = sha256.convert([1, 2, 3]).toString();
 
@@ -117,13 +60,162 @@ void main() {
   setUp(() {
     now = 0;
     granted = true;
-    client = _Client();
+    client = SlotClient();
     response = client.request.response;
     reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
   });
 
   Future<List<int>?> read() =>
       reader.fetch(_slot, descriptor: expectedPiece, advertisedLimit: 3);
+
+  group('M53 retained slot', () {
+    late SlotSession login;
+    late _Access access;
+    late ProviderDescriptor offer;
+    late Uri slot;
+    ProviderSession session({ProviderCheckpoint? resume}) =>
+        ProviderSession.retained(
+          descriptor: offer,
+          source: RetainedProviderSource.xmpp(
+            owner: XmppSlotOwner.pin(login.client)!,
+            slot: slot,
+            newClient: () => client,
+            authenticatesSlot: (url, descriptor) =>
+                granted && url == _slot && descriptor.binding == offer.binding,
+          ),
+          access: access,
+          nowMs: clock,
+          resume: resume,
+        );
+
+    setUp(() async {
+      login = SlotSession();
+      addTearDown(login.client.stop);
+      await login.discover();
+      access = _Access(expectedPiece.binding);
+      offer = expectedPiece;
+      slot = _slot;
+    });
+
+    test('only authorized exact bytes establish a local receipt', () async {
+      final attempt = session();
+      final pending = attempt.fetch();
+      expect(await attempt.fetch(), isNull);
+      expect(attempt.receipt, isNull);
+      expect(await pending, [1, 2, 3]);
+      expect(attempt.receipt, expectedPiece.binding);
+      expect(await attempt.fetch(), isNull);
+      expect(client.opens, 1);
+      expect(login.slots, 0);
+      expect(client.closed, isTrue);
+      await login.discover();
+      expect(attempt.receipt, isNull);
+    });
+
+    test(
+      'a resumed stream needs a fresh grant even with the same service',
+      () async {
+        final prior = session();
+        login.resume();
+        expect(await prior.fetch(), isNull);
+        expect(client.opens, 0);
+        expect(await session().fetch(), [1, 2, 3]);
+        expect(client.opens, 1);
+        expect(login.slots, 0);
+      },
+    );
+
+    test(
+      'ticket substitution, wrong recipient and stale account are refused',
+      () async {
+        slot = _slot.replace(query: 'ticket=other');
+        expect(await session().fetch(), isNull);
+        slot = _slot;
+        access.recipientId = 'different';
+        expect(await session().fetch(), isNull);
+        access.recipientId = offer.recipientId;
+        final expired = session();
+        await login.discover();
+        expect(await expired.fetch(), isNull);
+        access.consent = false;
+        expect(await session().fetch(), isNull);
+        expect(client.opens, 0);
+      },
+    );
+
+    test('a broken body restarts in full under fresh discovery', () async {
+      final first = session();
+      response.body = Stream.value([1, 2]);
+      expect(await first.fetch(), isNull);
+      expect(first.receipt, isNull);
+      expect(first.checkpoint.progress, ProviderProgress.pending);
+      client = SlotClient();
+      await login.discover();
+      final fresh = session(resume: first.checkpoint);
+      expect(await fresh.fetch(), [1, 2, 3]);
+      expect(fresh.receipt, offer.binding);
+      expect(client.opens, 1);
+      expect(login.slots, 0);
+    });
+
+    for (final event in [
+      'cancel',
+      'restart',
+      'membership',
+      'policy',
+      'expiry',
+    ]) {
+      test('$event during streaming cannot commit bytes', () async {
+        offer = ProviderDescriptor(
+          providerId: 'xmpp',
+          transferId: 'transfer',
+          objectId: 'piece',
+          recipientId: 'peer',
+          length: 3,
+          digest: digest,
+          expiresAtMs: 60000,
+          groupId: 'group',
+          membershipId: 'approved',
+        );
+        access = _Access(offer.binding);
+        final attempt = session();
+        final first = Completer<void>();
+        final resume = Completer<void>();
+        response.body = (() async* {
+          yield [1];
+          first.complete();
+          await resume.future;
+          yield [2, 3];
+        })();
+        final pending = attempt.fetch();
+        await first.future.timeout(const Duration(seconds: 5));
+        switch (event) {
+          case 'cancel':
+            attempt.cancel();
+            expect(client.closed, isTrue);
+            expect(await pending, isNull);
+          case 'restart':
+            await login.discover();
+          case 'membership':
+            access.member = false;
+          case 'policy':
+            access.consent = false;
+          case 'expiry':
+            now = offer.expiresAtMs;
+        }
+        resume.complete();
+        expect(await pending, isNull);
+        expect(client.closed, isTrue);
+        expect(attempt.receipt, isNull);
+        expect(
+          attempt.checkpoint.progress,
+          event == 'cancel'
+              ? ProviderProgress.cancelled
+              : ProviderProgress.pending,
+        );
+      });
+    }
+  });
 
   test('rejects invalid slots and limits before allocating a client', () async {
     Future<List<int>?> invalid(Uri uri, int length, int limit) {
@@ -220,7 +312,7 @@ void main() {
     })();
     expect(await read(), isNull);
     expect(client.closed, isTrue);
-    client = _Client();
+    client = SlotClient();
     reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
     expect(await read(), isNull);
     expect(client.opens, 0);
@@ -276,7 +368,7 @@ void main() {
     })();
     expect(await read(), isNull);
     expect(client.closed, isTrue);
-    client = _Client();
+    client = SlotClient();
     reader = XmppSlotRead(() => client, nowMs: clock, allows: allows);
     expect(await read(), [1, 2, 3]);
   });

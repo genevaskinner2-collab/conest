@@ -7315,4 +7315,43 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => 'Waiting for file delivery';
+
+  @override
+  String get devicesForwardTitle => 'Private forwarding';
+
+  @override
+  String get devicesForwardScope =>
+      'Your devices can pass on each other’s encrypted direct messages and receipts. This feature never shares files or sign-ins.';
+
+  @override
+  String get devicesForwardCost =>
+      'Forwarding uses this account’s quota and may use mobile data. The other device sees the recipient and message size.';
+
+  @override
+  String get devicesForwardAccount => 'Account on this device';
+
+  @override
+  String get devicesForwardMerge => 'Merge';
+
+  @override
+  String get devicesForwardMergeHint =>
+      'Keep both setups and use the usual delivery order.';
+
+  @override
+  String get devicesForwardRelayHint =>
+      'Try this linked device first when a message needs forwarding.';
+
+  @override
+  String get devicesForwardReady => 'Available';
+
+  @override
+  String get devicesForwardFailed =>
+      'Could not save this change. Check the device and account and try again.';
+
+  @override
+  String get devicesForwardStop => 'Stop all forwarding with this device';
+
+  @override
+  String get devicesForwardStopHint =>
+      'This cancels queued forwards and return receipts. You can allow an account again later.';
 }

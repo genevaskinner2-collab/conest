@@ -25,6 +25,31 @@ void main() {
       expect(gate.admit('tablet', block, allowed), Duration.zero);
     });
 
+    test('steady 100 MB service needs a moving clock and 24 turns', () {
+      const size = 100000000;
+      const range = 4 << 20;
+      final start = DateTime.utc(2026);
+      var now = start;
+      final frozen = OwnDeviceServeGate(now: () => start);
+      final moving = OwnDeviceServeGate(now: () => now);
+      var turns = 0;
+      for (var offset = 0; offset < size; offset += range) {
+        final bytes = (size - offset).clamp(1, range);
+        final scheduled = Duration(seconds: 16 * turns);
+        final wait = frozen.admit('phone', bytes, allowed);
+        expect(wait, scheduled <= frozen.maxWait ? scheduled : null);
+        now = now.add(moving.admit('phone', bytes, allowed)!);
+        expect(now.difference(start), scheduled);
+        turns++;
+      }
+      expect(turns, 24);
+      expect(now.difference(start), const Duration(seconds: 368));
+      expect(
+        moving.busyUntil('phone')!.difference(start),
+        const Duration(microseconds: 381469727),
+      );
+    });
+
     test('no cap serves at once, however much', () {
       final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
       const fast = SyncPermission(allowed: true, maxPaths: 8);

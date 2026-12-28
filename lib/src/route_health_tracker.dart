@@ -57,6 +57,11 @@ class RouteHealthTracker {
   DateTime? Function(PeerEndpoint route)? rateLimitedUntil;
   final Map<String, PeerRouteHealth> _health = <String, PeerRouteHealth>{};
   final Map<String, RouteRuntimeState> _runtime = <String, RouteRuntimeState>{};
+  Object _generation = Object();
+
+  /// Asynchronous probes capture this before dispatch. A late outcome
+  /// cannot repopulate the health cache for a different interface.
+  Object get generation => _generation;
 
   Map<String, PeerRouteHealth> get healthMap => _health;
   Map<String, RouteRuntimeState> get runtimeMap => _runtime;
@@ -69,6 +74,7 @@ class RouteHealthTracker {
   }
 
   void clear() {
+    _generation = Object();
     _health.clear();
     _runtime.clear();
   }
@@ -77,6 +83,7 @@ class RouteHealthTracker {
   /// latency and success history, but allow every route to be tried
   /// immediately on the new interface.
   void clearBackoffWindows() {
+    _generation = Object();
     for (final state in _runtime.values) {
       state.stats.clearCooldown();
     }
@@ -84,6 +91,7 @@ class RouteHealthTracker {
 
   /// Drops everything known about LAN routes, after a network change.
   void forgetLanRoutes() {
+    _generation = Object();
     _health.removeWhere((_, health) => health.route.kind == PeerRouteKind.lan);
     _runtime.removeWhere(
       (key, _) => key.startsWith('${PeerRouteKind.lan.name}:'),

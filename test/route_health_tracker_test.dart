@@ -30,6 +30,23 @@ void main() {
       expect(tracker.healthFor(lanRoute), isNull);
     });
 
+    test('only interface or profile invalidation retires probes', () {
+      final before = tracker.generation;
+      tracker.recordSuccess(lanRoute);
+      tracker.recordFailure(relayRoute);
+      expect(tracker.generation, same(before));
+      tracker.clearBackoffWindows();
+      final switched = tracker.generation;
+      expect(switched, isNot(same(before)));
+      tracker.forgetLanRoutes();
+      final relisted = tracker.generation;
+      expect(relisted, isNot(same(switched)));
+      expect(tracker.healthFor(lanRoute), isNull);
+      expect(tracker.healthFor(relayRoute), isNotNull);
+      tracker.clear();
+      expect(tracker.generation, isNot(same(relisted)));
+    });
+
     test(
       'recordFailure marks the route backed off with an escalating window',
       () {

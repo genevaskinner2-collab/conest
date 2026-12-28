@@ -61,6 +61,19 @@ void main() {
   });
 
   group('stored and sent', () {
+    test('an explicit file opt-out survives a default-shaped vault row', () {
+      final implicit = OwnDeviceSyncPrefs.legacy;
+      final explicit = implicit.withCategory(SyncCategory.files, SyncAmount.off);
+      expect(implicit.legacyDefaults, isTrue);
+      expect(implicit.toJson(), isNull);
+      expect(explicit, isNot(implicit));
+      expect(explicit.toJson(), isNotNull);
+      final restored = OwnDeviceSyncPrefs.fromJson(explicit.toJson())!;
+      expect(restored, explicit);
+      expect(restored.legacyDefaults, isFalse);
+      expect(restored.allows(SyncCategory.files), isFalse);
+    });
+
     test('it round-trips, and the default is not written', () {
       expect(OwnDeviceSyncPrefs.legacy.toJson(), isNull);
       final prefs = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.full)

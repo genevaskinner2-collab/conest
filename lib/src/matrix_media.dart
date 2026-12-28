@@ -39,17 +39,32 @@ class MatrixRoomMedia {
 
   static final _downloads = Expando<Map<(Object, String), Future<File>>>();
 
+  String _cacheKey(bool thumbnail) => attachmentStorageKey(
+    jsonEncode([
+      client.userId,
+      client.deviceId,
+      client.session?['homeserver'],
+      _source,
+      if (thumbnail) 640,
+    ]),
+  );
+
+  /// Never start or join a native download for an offline cache read.
+  Future<File?> cachedOnly() async {
+    _check();
+    final key = _cacheKey(false);
+    final directory = await client.mediaCacheDirectory();
+    _check();
+    if (directory == null) return null;
+    final target = File('${directory.path}/$key');
+    final type = await FileSystemEntity.type(target.path, followLinks: false);
+    _check();
+    return type == FileSystemEntityType.file ? target : null;
+  }
+
   Future<File> cached({bool thumbnail = false}) async {
     _check();
-    final key = attachmentStorageKey(
-      jsonEncode([
-        client.userId,
-        client.deviceId,
-        client.session?['homeserver'],
-        _source,
-        if (thumbnail) 640,
-      ]),
-    );
+    final key = _cacheKey(thumbnail);
     final pending = _downloads[client] ??= {};
     final request = (_session!, key);
     final future = pending[request] ??= _fetch(key, thumbnail);

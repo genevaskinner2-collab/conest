@@ -445,7 +445,8 @@ final class _CarrierRoute extends RouteCandidate {
 /// Store-and-forward route over a carrier network: envelopes are sealed,
 /// split into binary frames and sent through a [CarrierChannel]; frames the
 /// channel receives come in through [receiveFrame].
-class CarrierTransportAdapter implements TransportAdapter, RateLimited {
+class CarrierTransportAdapter
+    implements TransportAdapter, RateLimited, HolderTransport {
   CarrierTransportAdapter({
     required this.kind,
     required CarrierSealer sealer,
@@ -535,6 +536,11 @@ class CarrierTransportAdapter implements TransportAdapter, RateLimited {
   );
 
   CarrierChannel? get channel => _channel;
+
+  @override
+  HolderConnection? get holderConnection => _started && _channel != null
+      ? (generation: _generation, owner: _generation)
+      : null;
 
   /// This device's address, or null while the carrier is not ready.
   String? get localAddress => _channel?.localAddress;

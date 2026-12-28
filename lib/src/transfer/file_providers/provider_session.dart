@@ -1,11 +1,17 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import '../../matrix_media.dart';
+import '../../matrix_timeline.dart' show MatrixItemKind;
 import 'email_object_io.dart';
 import 'provider.dart';
+import 'provider_coordinator.dart';
+import 'xmpp_slot_owner.dart';
+import 'xmpp_slot_read.dart';
 
 enum ProviderProgress { pending, cancelled, received }
 
@@ -13,7 +19,7 @@ enum ProviderProgress { pending, cancelled, received }
 /// access grants or credentials. Interrupted reads restart from pending.
 typedef ProviderCheckpoint = ({String binding, ProviderProgress progress});
 
-// Only the two readers below may supply a private, digest-checked snapshot.
+// Only readers in this library may supply a private, digest-checked snapshot.
 typedef _VerifiedRead =
     Future<Uint8List?> Function(_ReadAttempt attempt, bool Function() current);
 
@@ -24,10 +30,140 @@ final class _ReadAttempt {
   void cancel() {
     if (stop.isCompleted) return;
     stop.complete();
-    // A mailbox check may synchronously cancel just before dispatch.
+    // A policy check may synchronously cancel just before dispatch.
     // Waiting for stop.future here would leave its grant open.
     abort?.call();
   }
+}
+
+/// Bind exactly one selected source. Handles never grant retention,
+/// authenticate an offer, or replace a missing account on reconnect.
+final class RetainedProviderSource {
+  RetainedProviderSource._(this._id, this._ownedBy, this._permits, this._read);
+
+  final String _id;
+  final bool Function(Object) _ownedBy;
+  bool ownedBy(Object owner, String providerId) {
+    try {
+      return _id == providerId && _ownedBy(owner);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  final bool Function(ProviderDescriptor) _permits;
+  final Future<Uint8List?> Function(
+    ProviderDescriptor,
+    int Function() nowMs,
+    _ReadAttempt attempt,
+    bool Function() current,
+  )
+  _read;
+
+  /// Controller trials require the active local mail channel as the
+  /// incarnation. A new IMAP selection still retires this grant.
+  factory RetainedProviderSource.email(ObjectImap imap) {
+    final account = imap.incarnation;
+    final selection = imap.selection;
+    return RetainedProviderSource._(
+      'email',
+      (owner) =>
+          identical(owner, account) && identical(imap.incarnation, owner),
+      (descriptor) =>
+          imap.permits(descriptor) &&
+          identical(imap.incarnation, account) &&
+          identical(imap.selection, selection),
+      (descriptor, _, attempt, current) {
+        final io = EmailObjectIo(descriptor.length, descriptor.digest, current);
+        attempt.abort = io.cancel;
+        return io.fetch(imap, descriptor: descriptor);
+      },
+    );
+  }
+
+  /// Reuse an existing full-size cache entry only. The Matrix SDK's
+  /// ordinary download buffers the whole response, and its sendFile posts
+  /// a room message. Neither operation is a provider command.
+  factory RetainedProviderSource.matrixCache({
+    required MatrixRoomMedia media,
+    required bool Function(MatrixRoomMedia, ProviderDescriptor)
+    authenticatesMedia,
+  }) => RetainedProviderSource._(
+    'matrix',
+    (owner) => identical(media.client, owner) && media.current,
+    (descriptor) =>
+        media.current &&
+        media.item.kind == MatrixItemKind.file &&
+        (media.item.sizeBytes == null ||
+            media.item.sizeBytes == descriptor.length) &&
+        authenticatesMedia(media, descriptor) &&
+        media.current,
+    (descriptor, _, attempt, current) async {
+      try {
+        final cached = await media.cachedOnly();
+        if (cached == null || !current()) return null;
+        final file = await cached.open();
+        final Uint8List bytes;
+        try {
+          final length = descriptor.length;
+          if (await file.length() != length || !current()) return null;
+          bytes = Uint8List(length);
+          var offset = 0;
+          while (offset < length) {
+            if (!current()) return null;
+            final end = (offset + 65536).clamp(0, length);
+            final read = await file.readInto(bytes, offset, end);
+            if (read <= 0) return null;
+            offset += read;
+          }
+          if (!current() || await file.readByte() != -1) return null;
+        } finally {
+          await file.close();
+        }
+        if (!current()) return null;
+        final hash = bytes.length <= 64 * 1024
+            ? ProviderSession._digest(bytes)
+            : await ProviderSession._backgroundDigest(bytes);
+        return hash == descriptor.digest ? bytes : null;
+      } on FileSystemException {
+        return null;
+      } on StateError {
+        return null;
+      }
+    },
+  );
+
+  /// The independent offer owner must authenticate the complete GET URI
+  /// including the query, current service, origin and recipient. A pending
+  /// checkpoint never records a URL, a partial body or a session grant.
+  factory RetainedProviderSource.xmpp({
+    required XmppSlotOwner owner,
+    required Uri slot,
+    required bool Function(Uri, ProviderDescriptor) authenticatesSlot,
+    required HttpClient Function() newClient,
+  }) => RetainedProviderSource._(
+    'xmpp',
+    owner.ownedBy,
+    (descriptor) =>
+        descriptor.length <= owner.limit &&
+        owner.current &&
+        authenticatesSlot(slot, descriptor) &&
+        owner.current,
+    (descriptor, nowMs, attempt, current) {
+      final io = XmppSlotRead(
+        newClient,
+        nowMs: nowMs,
+        allows: (url, object) =>
+            identical(object, descriptor) && url == slot && current(),
+      );
+      attempt.abort = io.cancel;
+      return io.fetch(
+        slot,
+        descriptor: descriptor,
+        advertisedLimit: owner.limit,
+      );
+    },
+  );
 }
 
 /// Disabled until integrated by the transfer scheduler. A session owns one
@@ -63,34 +199,37 @@ final class ProviderSession {
 
   /// One selected mailbox for the lifetime of this session. A reconnect
   /// requires a new session and fresh authorization, even for the same UID.
-  factory ProviderSession.email({
+  ProviderSession.email({
     required ProviderDescriptor descriptor,
     required ObjectImap imap,
     required ProviderAccess access,
     required int Function() nowMs,
     ProviderCheckpoint? resume,
-  }) {
-    final account = imap.incarnation;
-    final selection = imap.selection;
-    return ProviderSession._(
-      descriptor: descriptor,
-      access: access,
-      nowMs: nowMs,
-      resume: resume,
-      matches: () => descriptor.providerId == 'email',
-      permits: () =>
-          access.allowsRetention(descriptor) &&
-          imap.permits(descriptor) &&
-          identical(imap.incarnation, account) &&
-          identical(imap.selection, selection),
-      read: (attempt, current) {
-        // EmailObjectIo already snapshots and verifies the sealed piece.
-        final io = EmailObjectIo(descriptor.length, descriptor.digest, current);
-        attempt.abort = io.cancel;
-        return io.fetch(imap, descriptor: descriptor);
-      },
-    );
-  }
+  }) : this.retained(
+         descriptor: descriptor,
+         source: RetainedProviderSource.email(imap),
+         access: access,
+         nowMs: nowMs,
+         resume: resume,
+       );
+
+  ProviderSession.retained({
+    required ProviderDescriptor descriptor,
+    required RetainedProviderSource source,
+    required ProviderAccess access,
+    required int Function() nowMs,
+    ProviderCheckpoint? resume,
+  }) : this._(
+         descriptor: descriptor,
+         access: access,
+         nowMs: nowMs,
+         resume: resume,
+         matches: () => descriptor.providerId == source._id,
+         permits: () =>
+             access.allowsRetention(descriptor) && source._permits(descriptor),
+         read: (attempt, current) =>
+             source._read(descriptor, nowMs, attempt, current),
+       );
 
   ProviderSession._({
     required this.descriptor,
@@ -157,13 +296,17 @@ final class ProviderSession {
     try {
       if (!current()) return null;
       final remaining = descriptor.expiresAtMs - _nowMs();
-      if (remaining <= 0 || stop.isCompleted) return null;
+      final window = ProviderCoordinator.plan(
+        sealedBytes: descriptor.length,
+        remainingMs: remaining,
+      );
+      if (window == null || stop.isCompleted) return null;
       // Offer expiry retires the session. A stalled transport only ends
       // this attempt, leaving the trusted checkpoint pending for restart.
-      const limitMs = 60000;
-      timer = remaining <= limitMs
-          ? Timer(Duration(milliseconds: remaining), cancel)
-          : Timer(const Duration(milliseconds: limitMs), attempt.cancel);
+      timer = Timer(
+        Duration(milliseconds: window.timeoutMs),
+        remaining <= window.timeoutMs ? cancel : attempt.cancel,
+      );
       final bytes = await Future.any<Uint8List?>([
         _read(attempt, current),
         stop.future.then<Uint8List?>((_) => null),

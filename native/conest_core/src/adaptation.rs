@@ -1,0 +1,205 @@
+//! A power or settings event yields the complete delivery and upkeep plan.
+//! The caller can switch networks without another power read or native call.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Setting {
+    Balanced,
+    Eco,
+    Fast,
+    Cold,
+    Automatic,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cost {
+    Unmetered,
+    Metered,
+    Roaming,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Unconstrained,
+    Limited,
+    Saver,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Budget {
+    Full,
+    Reduced,
+    Eco,
+    Cold,
+    Saver,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fanout {
+    Single,
+    Escalating,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Power {
+    pub has_battery: Option<bool>,
+    pub charging: Option<bool>,
+    pub percent: Option<u8>,
+    pub saver: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Resources {
+    pub setting: Setting,
+    pub phone: bool,
+    pub fixed: Option<Mode>,
+    pub power: Power,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Plan {
+    pub mode: Mode,
+    pub budget: Budget,
+    /// Upper bound. Sending a copy still requires peer support and large
+    /// groups escalate even when a direct conversation could use all routes.
+    pub fanout: Fanout,
+    pub quiet_foreground: bool,
+    pub quiet_background: bool,
+    pub periodic: bool,
+}
+
+impl Resources {
+    pub fn effective(self) -> Setting {
+        if self.setting != Setting::Automatic {
+            return self.setting;
+        }
+        let battery = self.power.has_battery == Some(true) && self.power.charging == Some(false);
+        if self.fixed.is_none() && (self.phone || battery) {
+            Setting::Cold
+        } else {
+            Setting::Balanced
+        }
+    }
+
+    pub fn plan(self, cost: Cost) -> Plan {
+        let expensive = matches!(cost, Cost::Metered | Cost::Roaming);
+        let power = self.power;
+        let discharging = power.has_battery != Some(false) && power.charging == Some(false);
+        let mode = match self.fixed {
+            Some(mode) => mode,
+            None if power.saver || (discharging && power.percent.is_some_and(|p| p < 20)) => {
+                Mode::Saver
+            }
+            None if expensive => Mode::Limited,
+            None if power.has_battery == Some(false) || power.charging == Some(true) => {
+                Mode::Unconstrained
+            }
+            None => Mode::Limited,
+        };
+        let setting = self.effective();
+        let mode = if mode == Mode::Limited && setting == Setting::Fast && !expensive {
+            Mode::Unconstrained
+        } else {
+            mode
+        };
+        let budget = match (mode, setting) {
+            (Mode::Saver, _) => Budget::Saver,
+            (_, Setting::Cold) => Budget::Cold,
+            (Mode::Limited, Setting::Eco) => Budget::Eco,
+            (Mode::Limited, _) => Budget::Reduced,
+            (Mode::Unconstrained, _) => Budget::Full,
+        };
+        let fanout = match budget {
+            Budget::Saver | Budget::Cold | Budget::Eco => Fanout::Single,
+            Budget::Reduced => Fanout::Escalating,
+            Budget::Full => Fanout::All,
+        };
+        let quiet = mode != Mode::Saver && cost != Cost::Offline;
+        Plan {
+            mode,
+            budget,
+            fanout,
+            quiet_foreground: quiet,
+            quiet_background: quiet && cost != Cost::Metered,
+            periodic: mode == Mode::Unconstrained && quiet,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAPTOP: Resources = Resources {
+        setting: Setting::Automatic,
+        phone: false,
+        fixed: None,
+        power: Power {
+            has_battery: Some(true),
+            charging: Some(false),
+            percent: Some(20),
+            saver: false,
+        },
+    };
+
+    #[test]
+    fn automatic_tracks_charging_and_phone_without_overriding_the_user() {
+        let mut r = LAPTOP;
+        assert_eq!(r.effective(), Setting::Cold);
+        assert_eq!(r.plan(Cost::Unmetered).budget, Budget::Cold);
+        r.power.charging = Some(true);
+        assert_eq!(r.effective(), Setting::Balanced);
+        assert_eq!(r.plan(Cost::Unmetered).fanout, Fanout::All);
+        r.phone = true;
+        assert_eq!(r.effective(), Setting::Cold);
+        r.setting = Setting::Balanced;
+        assert_eq!(r.effective(), Setting::Balanced);
+        r.setting = Setting::Automatic;
+        r.fixed = Some(Mode::Limited);
+        assert_eq!(r.effective(), Setting::Balanced);
+    }
+
+    #[test]
+    fn low_power_never_enables_copies_or_quiet_work() {
+        for setting in [
+            Setting::Automatic,
+            Setting::Cold,
+            Setting::Balanced,
+            Setting::Eco,
+            Setting::Fast,
+        ] {
+            for cost in [Cost::Unmetered, Cost::Metered, Cost::Roaming, Cost::Offline] {
+                let mut r = Resources { setting, ..LAPTOP };
+                for (saver, percent) in [(true, Some(99)), (false, Some(19)), (true, None)] {
+                    r.power.saver = saver;
+                    r.power.percent = percent;
+                    r.power.has_battery = None;
+                    let plan = r.plan(cost);
+                    assert_eq!(plan.budget, Budget::Saver);
+                    assert_eq!(plan.fanout, Fanout::Single);
+                    assert!(!plan.quiet_foreground && !plan.quiet_background && !plan.periodic);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_is_limited_on_expensive_paths_and_offline_never_probes() {
+        let fast = Resources {
+            setting: Setting::Fast,
+            ..LAPTOP
+        };
+        let full = fast.plan(Cost::Unmetered);
+        assert!(full.periodic && full.quiet_background && full.quiet_foreground);
+        for cost in [Cost::Metered, Cost::Roaming] {
+            let plan = fast.plan(cost);
+            assert_eq!(plan.mode, Mode::Limited);
+            assert_eq!(plan.fanout, Fanout::Escalating);
+            assert!(!plan.periodic && plan.quiet_foreground);
+        }
+        assert!(!fast.plan(Cost::Metered).quiet_background);
+        let offline = fast.plan(Cost::Offline);
+        assert!(!offline.quiet_foreground && !offline.quiet_background && !offline.periodic);
+    }
+}

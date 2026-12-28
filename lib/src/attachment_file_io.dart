@@ -100,16 +100,40 @@ Future<AttachmentFileDigest> _copyAndHash(
   final clock = Stopwatch()..start();
   var lastReport = 0;
   try {
-    await for (final chunk in source.openRead()) {
-      written += chunk.length;
-      if (written > source.sizeBytes) {
-        throw const FormatException('Attachment source grew while copying.');
-      }
-      await output.writeFrom(chunk);
+    void report(int count) {
+      written += count;
       if (clock.elapsedMilliseconds - lastReport >= 100 ||
           written == source.sizeBytes) {
         progress.send(written);
         lastReport = clock.elapsedMilliseconds;
+      }
+    }
+
+    if (source.hasInlineBytes) {
+      await for (final chunk in source.openRead()) {
+        await output.writeFrom(chunk);
+        report(chunk.length);
+      }
+    } else {
+      // Runs entirely in the copy isolate. Coalesce small filesystem reads
+      // without queueing the whole file or handing buffers back to the UI.
+      final input = File(source.filePath!).openSync();
+      try {
+        const batch = 512 * 1024;
+        final buffer = Uint8List(source.sizeBytes.clamp(1, batch));
+        while (true) {
+          final count = input.readIntoSync(buffer);
+          if (count == 0) break;
+          if (written + count > source.sizeBytes) {
+            throw const FormatException(
+              'Attachment source grew while copying.',
+            );
+          }
+          output.writeFromSync(buffer, 0, count);
+          report(count);
+        }
+      } finally {
+        input.closeSync();
       }
     }
     if (written != source.sizeBytes) {

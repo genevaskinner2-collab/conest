@@ -1203,6 +1203,67 @@ void _registerContactScaling() {
 
   });
   for (final group in [false, true]) {
+    testWidgets('Courier holds and sweeps message bodies group=$group', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final relay = _FakeRelayClient();
+      final theme = _ListTheme(ConestShell.courier);
+      final updates = _createUpdateService();
+      late MessengerController alice, bob;
+      await tester.runAsync(() async {
+        alice = await _createController(relayClient: relay, displayName: 'Alice');
+        bob = await _createController(relayClient: relay, displayName: 'Bob');
+        await _pairControllers(alice, bob);
+        final chat = group
+            ? await alice.createGroup(title: 'Team test', members: alice.contacts)
+            : null;
+        for (final body in ['First', 'Middle', 'Last']) {
+          if (chat != null) {
+            await alice.sendGroupMessage(groupId: chat.groupId, body: body);
+          } else {
+            await alice.sendMessage(contact: alice.contacts.first, body: body);
+          }
+        }
+      });
+      await tester.pumpWidget(MaterialApp(home: app.HomeScreen(
+        controller: alice, updateService: updates, buildInfo: _createBuildInfo(),
+        themeController: theme, palette: app.ConestPalette(),
+      )));
+      await tester.pump();
+      await tester.tap(find.text(group ? 'Team test' : 'Bob').first);
+      await tester.pumpAndSettle();
+      Offset at(String text) => tester.getCenter(find.text(text).last);
+      final hold = await tester.startGesture(at('Last'));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.text('1 selected'), findsOneWidget);
+      await hold.moveTo(at('First'));
+      await tester.pump();
+      expect(find.text('3 selected'), findsOneWidget);
+      await hold.moveTo(at('Middle'));
+      await tester.pump();
+      expect(find.text('2 selected'), findsOneWidget);
+      await hold.moveTo(at('Last'));
+      await tester.pump();
+      expect(find.text('1 selected'), findsOneWidget);
+      await hold.up();
+      await tester.pumpAndSettle();
+      await tester.tapAt(at('Last'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('selection-forward')), findsNothing);
+      final reverse = await tester.startGesture(at('First'));
+      await tester.pump(const Duration(milliseconds: 600));
+      await reverse.moveTo(at('Last'));
+      await tester.pump();
+      expect(find.text('3 selected'), findsOneWidget);
+      await reverse.up();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async { alice.dispose(); bob.dispose(); theme.dispose(); updates.dispose(); });
+      debugDefaultTargetPlatformOverride = null;
+    });
     testWidgets('Courier selects ranges and toggles message content group=$group', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -2034,10 +2095,32 @@ void _registerContactScaling() {
             ),
           ),
         );
-        expect(controller.chatDigestsForTesting(), {
-          'saved': ChatDigest.of(['note']),
-          'group:team': ChatDigest.of(['group-row']),
-        });
+        // The messages preference covers both direct and group history.
+        // Neither the group nor the colliding direct record may leak a
+        // digest. Saved remains an independent choice.
+        final savedOnly = controller.chatDigestsForTesting();
+        expect(savedOnly, {'saved': ChatDigest.of(['note'])});
+        expect(savedOnly, isNot(contains('group:team')));
+        now = now.add(const Duration(seconds: 21));
+        expect(controller.chatDigestsForTesting(), savedOnly);
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy
+                .withCategory(SyncCategory.messages, SyncAmount.off)
+                .withCategory(SyncCategory.saved, SyncAmount.off),
+          ),
+        );
+        expect(controller.chatDigestsForTesting(), isEmpty);
+        await controller.updateGlobalConnectivity(
+          controller.identity!.connectivity.copyWith(
+            ownDeviceSync: OwnDeviceSyncPrefs.legacy,
+          ),
+        );
+        expect(controller.chatDigestsForTesting(), expected);
+        expect(
+          controller.chatDigestsForTesting()['group:team'],
+          ChatDigest.of(['group-row']),
+        );
       },
     );
   }

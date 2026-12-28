@@ -1,0 +1,1731 @@
+part of 'messenger_controller_test.dart';
+
+class _ForwardVault extends _MemoryVaultStore {
+  final queued = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    if (snapshot.pendingForwards.isNotEmpty && !queued.isCompleted) {
+      queued.complete();
+      await release.future;
+    }
+    await super.save(snapshot);
+  }
+}
+
+class _ReplyVault extends _MemoryVaultStore {
+  final queued = <String>{};
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    for (final entry in snapshot.pendingForwards) {
+      if (entry.fromDeviceId.startsWith('iroh:')) {
+        queued.add(entry.envelope.messageId);
+      }
+    }
+    await super.save(snapshot);
+  }
+}
+
+class _HeldMatrixLogin extends FakeMatrixNative {
+  _HeldMatrixLogin() : super(FakeMatrixHub());
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String op, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(minutes: 2),
+  ]) async {
+    if (op == 'login_password' && !entered.isCompleted) {
+      entered.complete();
+      await release.future;
+    }
+    return super.request(op, parameters, timeout);
+  }
+}
+
+class _ForwardFixture {
+  final relay = _FakeRelayClient();
+  final network = _InProcessIrohNetwork();
+  late final MessengerController holder;
+  late final MessengerController client;
+  late TransportRegistry registry;
+  var now = DateTime.now().toUtc();
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  final attempts = <String>[];
+  static const first = 'first.example.org';
+  static const second = 'second.example.org';
+  static const target = 'dev-remote';
+  final endpoint = 'a' * 64;
+  int sequence = 0;
+
+  Future<void> start({
+    bool sibling = false,
+    VaultStore? vault,
+    XmppNetwork? xmpp,
+  }) async {
+    holder = await _createController(
+      relayClient: relay,
+      displayName: 'Holder',
+      vaultStore: vault,
+      xmppNetwork: xmpp,
+      nowProvider: () => now,
+      transportRegistryFactory: (identity) async =>
+          registry = (await network.registry(identity))!,
+    );
+    addTearDown(holder.dispose);
+    client = await _createController(
+      relayClient: relay,
+      displayName: 'Client',
+      xmppNetwork: xmpp,
+      nowProvider: () => now,
+      transportRegistryFactory: network.registry,
+    );
+    addTearDown(client.dispose);
+    if (sibling) {
+      final qr = await client.startLinkAsNewDevice();
+      await holder.startLinkFromQrCode(qr);
+      await _waitForIroh(
+        () => holder.linkCode != null && client.linkCode != null,
+      );
+      await client.confirmLinkCode();
+      await holder.confirmLinkCode();
+      await _waitForIroh(
+        () =>
+            client.linkState == LinkState.linked &&
+            holder.ownDevices.isNotEmpty &&
+            client.ownDevices.isNotEmpty,
+      );
+    } else {
+      await _pairControllers(client, holder);
+      await consent(true);
+    }
+    addTearDown(unblock);
+    relay.storeGateFor = (envelope) {
+      if (envelope.recipientDeviceId != target || entered.isCompleted) {
+        return null;
+      }
+      entered.complete();
+      return release.future;
+    };
+    relay.shouldFailStore = (host, _, _, _, envelope) {
+      if (envelope.recipientDeviceId != target) return false;
+      attempts.add(host);
+      return host == first;
+    };
+  }
+
+  void unblock() {
+    if (!release.isCompleted) release.complete();
+  }
+
+  Future<void> consent(bool value) {
+    final peer = holder.contacts.single;
+    return holder.updateContactRoutingPreferences(
+      peer.deviceId,
+      peer.routing.copyWith(carryForContact: value),
+    );
+  }
+
+  Future<void> reply(String id) async {
+    final inner = RelayEnvelope(
+      kind: 'direct_message',
+      messageId: id,
+      conversationId: 'c',
+      senderAccountId: 'acc-remote',
+      senderDeviceId: target,
+      recipientDeviceId: client.identity!.deviceId,
+      createdAt: now,
+      nonceBase64: base64Encode(Uint8List(12)),
+      ciphertextBase64: base64Encode(Uint8List(4)),
+      macBase64: base64Encode(Uint8List(16)),
+    );
+    final bridge = network.bridges[holder.identity!.irohEndpointId!]!;
+    bridge._inbound.add(
+      IrohBridgeInbound(
+        senderEndpointId: endpoint,
+        bytes: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({'conestForwarded': 1, 'envelope': inner.toJson()}),
+          ),
+        ),
+        relayed: false,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await holder.flushPendingChanges();
+  }
+
+  Future<void> request({
+    bool iroh = false,
+    bool onlyFirst = false,
+    Map<String, dynamic>? hints,
+    MessageRoute? route,
+    String? claimedAccount,
+  }) async {
+    final me = client.identity!;
+    final peer = client.ownDevices.isEmpty
+        ? client.contacts.single
+        : client.ownDevices.single;
+    final crypto = CryptoService(identityProvider: () => me);
+    final inner = RelayEnvelope(
+      kind: 'direct_message',
+      messageId: 'held-forward',
+      conversationId: 'c',
+      senderAccountId: claimedAccount ?? me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: target,
+      createdAt: now,
+      nonceBase64: base64Encode(Uint8List(12)),
+      ciphertextBase64: base64Encode(Uint8List(4)),
+      macBase64: base64Encode(Uint8List(16)),
+    );
+    final envelope = await crypto.encryptPayloadEnvelope(
+      kind: 'forward_request',
+      messageId: 'fwd-${++sequence}',
+      conversationId: crypto.conversationIdFor(peer.deviceId),
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: peer.deviceId,
+      contact: peer,
+      createdAt: now,
+      plaintext: jsonEncode({
+        'v': 1,
+        'to': target,
+        'envelope': inner.toJson(),
+        'hints':
+            hints ??
+            {
+              if (iroh) 'iroh': endpoint,
+              'routes': [
+                for (final host in [first, if (!onlyFirst && !iroh) second])
+                  PeerEndpoint(
+                    kind: PeerRouteKind.relay,
+                    host: host,
+                    port: defaultRelayPort,
+                  ).toJson(),
+              ],
+            },
+      }),
+    );
+    if (route != null) {
+      await holder.processEnvelopesForTesting([envelope], route: route);
+      return;
+    }
+    relay.deliverDirectly(peer.deviceId, envelope);
+    await holder.pollNow();
+  }
+
+  Future<void> startXmppSiblings(_MemoryVaultStore vault) async {
+    final server = FakeXmppServer()
+      ..addAccount('holder', 'one')
+      ..addAccount('client', 'two')
+      ..addAccount('other', 'three');
+    await start(
+      sibling: true,
+      vault: vault,
+      xmpp: XmppNetwork(
+        connector: server.connect,
+        webSocketConnector: server.connectWebSocket,
+        webSocketLookup: null,
+      ),
+    );
+    await holder.enableXmppCarrier(jid: 'holder@xmpp.test', password: 'one');
+    await client.enableXmppCarrier(jid: 'client@xmpp.test', password: 'two');
+    await holder.updateContactRoutingPreferences(
+      client.identity!.deviceId,
+      holder.ownDevices.single.routing.copyWith(carryForContact: true),
+    );
+    await _waitForIroh(() {
+      unawaited(holder.pollNow());
+      unawaited(client.pollNow());
+      return holder.xmppChannel?.state == XmppCarrierState.connected &&
+          client.xmppChannel?.state == XmppCarrierState.connected &&
+          holder.ownDevices.single.carrierAddress(TransportKind.xmpp) ==
+              client.xmppChannel!.localAddress;
+    });
+  }
+
+  PrivateHolderReview? review(PrivateHolderMode mode) =>
+      holder.reviewPrivateHolder(
+        deviceId: client.identity!.deviceId,
+        kind: TransportKind.xmpp,
+        mode: mode,
+      );
+}
+
+void registerForwardBrokerCases() {
+  group('forward broker', () {
+    test(
+      'link grants cannot import private holder choices or own peers',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        final contact = f.holder.contacts.single;
+        final raw = contact.toJson();
+        final routing = Map<String, dynamic>.from(raw['routing'] as Map)
+          ..['privateHolder'] = const PrivateHolderSettings.off().toJson();
+        final imported = {...raw, 'routing': routing};
+        final self = f.holder.identity!.deviceId;
+        final contacts = importLinkContacts([
+          null,
+          {'deviceId': 'malformed'},
+          {...raw, 'deviceId': self},
+          {...raw, 'ownDevice': true},
+          imported,
+        ], self);
+        expect(contacts.single.deviceId, contact.deviceId);
+        expect(contacts.single.routing.privateHolder.isLegacy, isTrue);
+        expect(contacts.single.ownDevice, isFalse);
+        expect(routing, contains('privateHolder'));
+        expect(
+          importLinkContacts([...List.filled(4096, null), raw], self),
+          isEmpty,
+        );
+        final forged = contact.copyWith(
+          routing: contact.routing.copyWith(
+            privateHolder: const PrivateHolderSettings.off(),
+          ),
+        );
+        expect(forged.toJson()['routing'], isNot(contains('privateHolder')));
+      },
+    );
+
+    test(
+      'an authenticated requester cannot borrow another account id',
+      () async {
+        final f = _ForwardFixture();
+        await f.start(sibling: true);
+        f.unblock();
+        await f.request(claimedAccount: 'someone-else');
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        expect(f.attempts, isEmpty);
+        await f.request();
+        await _waitForIroh(() => f.attempts.length == 2);
+      },
+    );
+
+    test(
+      'withdrawal cancels a held sibling and survives a generic edit and restart',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(sibling: true, vault: vault);
+        final id = f.client.identity!.deviceId;
+        final stale = f.holder.ownDevices.single.routing;
+        await f.request();
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        final withdrawal = f.holder.withdrawPrivateHolder(id);
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        expect(await withdrawal, isTrue);
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        await f.holder.updateContactRoutingPreferences(
+          id,
+          stale.copyWith(carryForContact: true),
+        );
+        await f.request();
+        await f.holder.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        await f.holder.initialize(requireUnlock: true);
+        expect(f.holder.ownDevices.single.routing.privateHolder.denied, isTrue);
+        await f.request();
+        await f.holder.retryUnacknowledgedMessagesNow();
+        expect(f.attempts, [_ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+      },
+    );
+
+    test(
+      'owner proof follows failed retries but never a replacement pairing',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final row = f.holder.pendingForwardsForTesting.single;
+        expect(row.ownerBinding, matches(RegExp(r'^[0-9a-f]{64}$')));
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        await f.holder.initialize(requireUnlock: true);
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        await f.holder.flushPendingChanges();
+        final second = f.holder.pendingForwardsForTesting.single;
+        expect(second.ownerBinding, row.ownerBinding);
+        vault._snapshot = vault._snapshot.copyWith(
+          contacts: [
+            vault._snapshot.contacts.single.copyWith(
+              pairingRequestId: 'new-pairing',
+            ),
+          ],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting.single.attempts, 2);
+      },
+    );
+
+    test(
+      'an account review is single use and bound to the exact live login',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        final id = f.client.identity!.deviceId;
+        final holder = f.holder;
+        expect(f.review(PrivateHolderMode.replace), isNull);
+        final first = f.review(PrivateHolderMode.merge)!;
+        final second = f.review(PrivateHolderMode.relay)!;
+        expect(
+          await holder.confirmPrivateHolder(first, consent: true),
+          isFalse,
+        );
+        expect(
+          await holder.confirmPrivateHolder(second, consent: false),
+          isFalse,
+        );
+        expect(
+          await holder.confirmPrivateHolder(second, consent: true),
+          isFalse,
+        );
+        final expired = f.review(PrivateHolderMode.merge)!;
+        f.now = f.now.add(const Duration(minutes: 2));
+        expect(
+          await holder.confirmPrivateHolder(expired, consent: true),
+          isFalse,
+        );
+        final approved = f.review(PrivateHolderMode.relay)!;
+        expect(
+          await holder.confirmPrivateHolder(approved, consent: true),
+          isTrue,
+        );
+        expect(
+          holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.relay,
+        );
+        final prefs = holder.ownDevices.single.routing;
+        final stored = jsonEncode(prefs.privateHolder.toJson());
+        expect(stored, isNot(contains('xmpp.test')));
+        expect(stored, isNot(contains(id)));
+        expect(stored, isNot(contains('password')));
+        final stale = f.review(PrivateHolderMode.merge)!;
+        await holder.enableXmppCarrier(
+          jid: 'other@xmpp.test',
+          password: 'three',
+        );
+        expect(
+          await holder.confirmPrivateHolder(stale, consent: true),
+          isFalse,
+        );
+        expect(
+          holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.off,
+        );
+        await f.request(route: MessageRoute.xmppCarrier);
+        expect(f.attempts, isEmpty);
+        expect(holder.pendingForwardsForTesting, isEmpty);
+        await holder.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        await holder.initialize(requireUnlock: true);
+        expect(
+          holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.off,
+        );
+        expect(
+          holder.ownDevices.single.routing.privateHolder.isLegacy,
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'a holder editor never selects or confirms for a replacement account',
+      () async {
+        const kind = TransportKind.xmpp;
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(_MemoryVaultStore());
+        final id = f.client.identity!.deviceId;
+        final holder = f.holder;
+        final editor = holder.privateHolderEditor(id)!;
+        final account = editor.accounts.singleWhere((a) => a.kind == kind);
+        expect(account.available, isTrue);
+        expect(account.name, 'holder@xmpp.test');
+        final confirm = editor.prepare(kind, PrivateHolderMode.relay)!;
+        await holder.enableXmppCarrier(
+          jid: 'other@xmpp.test',
+          password: 'three',
+        );
+        expect(editor.current(), isFalse);
+        expect(editor.prepare(kind, PrivateHolderMode.merge), isNull);
+        expect(await confirm(), isFalse);
+        expect(await editor.withdraw(), isFalse);
+        expect(holder.ownDevices.single.routing.privateHolder.isLegacy, isTrue);
+        await _waitForIroh(
+          () => holder.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        final next = holder.privateHolderEditor(id)!;
+        expect(
+          next.accounts.singleWhere((a) => a.kind == kind).name,
+          'other@xmpp.test',
+        );
+        final pending = next.prepare(kind, PrivateHolderMode.relay)!;
+        await holder.revokeAccountDevice(id);
+        expect(next.current(), isFalse);
+        expect(next.prepare(kind, PrivateHolderMode.merge), isNull);
+        expect(await pending(), isFalse);
+        expect(holder.privateHolderEditor(id), isNull);
+      },
+    );
+
+    test(
+      'a single reviewed carrier cannot reopen a withdrawn generic route',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        final id = f.client.identity!.deviceId;
+        expect(await f.holder.withdrawPrivateHolder(id), isTrue);
+        final review = f.review(PrivateHolderMode.merge)!;
+        expect(
+          await f.holder.confirmPrivateHolder(review, consent: true),
+          isTrue,
+        );
+        f.unblock();
+        await f.request();
+        expect(f.attempts, isEmpty);
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        await f.request(route: MessageRoute.xmppCarrier, onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        final row = f.holder.pendingForwardsForTesting.single;
+        expect(row.ownerBinding, matches(RegExp(r'^xmpp:[0-9a-f]{64}$')));
+        await f.holder.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        await f.holder.initialize(requireUnlock: true);
+        expect(
+          f.holder.privateHolderMode(id, TransportKind.xmpp),
+          PrivateHolderMode.merge,
+        );
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        expect(
+          f.holder.pendingForwardsForTesting.single.ownerBinding,
+          row.ownerBinding,
+        );
+        await f.holder.enableXmppCarrier(
+          jid: 'other@xmpp.test',
+          password: 'three',
+        );
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        expect(f.holder.pendingForwardsForTesting.single.attempts, 2);
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+      },
+    );
+
+    test(
+      'an XMPP adapter restart retires both the editor and reply permission',
+      () async {
+        const kind = TransportKind.xmpp;
+        final vault = _ReplyVault();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        f.unblock();
+        await f.request(route: MessageRoute.xmppCarrier);
+        await _waitForIroh(
+          () =>
+              f.attempts.length == 2 &&
+              f.holder.pendingForwardsForTesting.isEmpty,
+        );
+        final id = f.client.identity!.deviceId;
+        final holder = f.holder;
+        final editor = holder.privateHolderEditor(id)!;
+        final approval = editor.prepare(kind, PrivateHolderMode.merge)!;
+        final adapter = holder.carrierTransport(kind)!;
+        final channel = holder.xmppChannel;
+        final before = adapter.holderConnection;
+        expect(before, isNotNull);
+        await adapter.stop();
+        expect(adapter.holderConnection, isNull);
+        await adapter.start();
+        await _waitForIroh(
+          () => holder.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        expect(holder.xmppChannel, same(channel));
+        expect(adapter.holderConnection, isNot(before));
+        expect(editor.current(), isFalse);
+        expect(editor.prepare(kind, PrivateHolderMode.merge), isNull);
+        expect(await approval(), isFalse);
+        await f.reply('before-restart');
+        expect(vault.queued, isEmpty);
+        expect(holder.privateHolderEditor(id)!.current(), isTrue);
+      },
+    );
+
+    test(
+      'a restarted XMPP holder parks the interrupted forward until fresh retry',
+      () async {
+        const kind = TransportKind.xmpp;
+        final vault = _ReplyVault();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        await f.request(route: MessageRoute.xmppCarrier);
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        final adapter = f.holder.carrierTransport(kind)!;
+        final pending = f.holder.pendingForwardsForTesting.single;
+        await f.reply('premature');
+        expect(vault.queued, isEmpty);
+        await adapter.stop();
+        await adapter.start();
+        await _waitForIroh(
+          () => f.holder.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        await f.holder.flushPendingChanges();
+        expect(f.attempts, [_ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting.single, same(pending));
+        f.now = f.now.add(const Duration(minutes: 20));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+        expect(f.attempts, [
+          _ForwardFixture.first,
+          _ForwardFixture.first,
+          _ForwardFixture.second,
+        ]);
+        await f.reply('after-retry');
+        expect(vault.queued, {'after-retry'});
+      },
+    );
+
+    test(
+      'a replacement XMPP account cannot inherit a return permission',
+      () async {
+        final vault = _ReplyVault();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        f.unblock();
+        await f.request(route: MessageRoute.xmppCarrier);
+        await _waitForIroh(
+          () =>
+              f.attempts.length == 2 &&
+              f.holder.pendingForwardsForTesting.isEmpty,
+        );
+        await f.reply('eligible');
+        expect(vault.queued, {'eligible'});
+        await f.holder.enableXmppCarrier(
+          jid: 'other@xmpp.test',
+          password: 'three',
+        );
+        await f.reply('retired');
+        expect(vault.queued, {'eligible'});
+      },
+    );
+
+    test('overlapping restores wait for the exact retiring carrier', () async {
+      final vault = _MemoryVaultStore();
+      final local = await _createController(
+        relayClient: _FakeRelayClient(),
+        vaultStore: vault,
+        displayName: 'First',
+      );
+      addTearDown(local.dispose);
+      final other = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Second',
+      );
+      addTearDown(other.dispose);
+      final before = local.identity!.deviceId;
+      final after = other.identity!.deviceId;
+      final stopping = _HeldCarrierStop();
+      final previous = CarrierTransportAdapter(
+        kind: TransportKind.nostr,
+        sealer: local.carrierSealer,
+        framing: CarrierFraming.nostr,
+      )..attach(stopping);
+      await local.registerCarrierTransport(previous, advertise: false);
+      await local.flushPendingChanges();
+      vault._snapshot = vault._snapshot.copyWith(identity: other.identity);
+      final first = local.initialize();
+      late final Future<void> last;
+      try {
+        await stopping.stopEntered.future.timeout(const Duration(seconds: 5));
+        expect(previous.channel, isNull);
+        expect(local.carrierTransport(TransportKind.nostr), isNull);
+        last = local.initialize();
+        // The memory vault load resolves in a microtask. Neither restore
+        // should publish this identity until the old session has stopped.
+        await Future<void>.delayed(Duration.zero);
+        expect(local.identity!.deviceId, before);
+      } finally {
+        stopping.firstStop.complete();
+      }
+      await Future.wait([first, last]);
+      expect(local.identity!.deviceId, after);
+      expect(local.carrierTransport(TransportKind.nostr), isNull);
+      expect(stopping.stops, 1);
+    });
+
+    test(
+      'a reused Matrix adapter takes only its signed-in account wait',
+      () async {
+        const kind = TransportKind.matrix;
+        final server = await FakeHomeserver.start();
+        addTearDown(server.close);
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Local',
+          matrixCarrierEnabled: true,
+          matrixNativeApi: FakeMatrixNative(FakeMatrixHub()),
+        );
+        addTearDown(local.dispose);
+        Future<NetworkLimiter> choose(String user) async {
+          await local.signInToMatrix(
+            homeserver: server.url.toString(),
+            user: user,
+            password: 'unused',
+          );
+          return local.limiterForTesting(kind)!;
+        }
+
+        final original = await choose('local');
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        await local.signOutOfMatrix();
+        final other = await choose('other');
+        expect(other, isNot(same(original)));
+        expect(other.isResting, isFalse);
+        await local.signOutOfMatrix();
+        expect(await choose('local'), same(original));
+        expect(original.isResting, isTrue);
+      },
+    );
+
+    test('changing a mailbox restores its own server quota and wait', () async {
+      const kind = TransportKind.deltaChat;
+      final server = await FakeMailServer.start();
+      addTearDown(server.close);
+      server.passwords['local@tarpit.fun'] = 'one';
+      server.passwords['other@normal.test'] = 'two';
+      final local = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Local',
+        mailConnector: server.connect,
+      );
+      addTearDown(local.dispose);
+      Future<NetworkLimiter> choose(String address, String password) async {
+        final host = address.split('@').last;
+        await local.enableOwnEmailCarrier(
+          mail: address,
+          password: password,
+          imapHost: host,
+          smtpHost: host,
+        );
+        final budget = local.limiterForTesting(kind)!;
+        expect(local.carrierTransport(kind)!.limiter, same(budget));
+        return budget;
+      }
+
+      final first = await choose('local@tarpit.fun', 'one');
+      expect(first.budget.window, const Duration(minutes: 1));
+      local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+      final second = await choose('other@normal.test', 'two');
+      expect(second, isNot(same(first)));
+      expect(second.budget.window, const Duration(hours: 1));
+      expect(second.isResting, isFalse);
+      expect(await choose('local@tarpit.fun', 'one'), same(first));
+      expect(first.isResting, isTrue);
+    });
+
+    test(
+      'a late Matrix login cannot attach to a replacement profile',
+      () async {
+        final server = await FakeHomeserver.start();
+        addTearDown(server.close);
+        final vault = _MemoryVaultStore();
+        final native = _HeldMatrixLogin();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          vaultStore: vault,
+          displayName: 'First',
+          matrixCarrierEnabled: true,
+          matrixNativeApi: native,
+        );
+        addTearDown(local.dispose);
+        final retired = local.matrixClient!;
+        final login = local.signInToMatrix(
+          homeserver: server.url.toString(),
+          user: 'local',
+          password: 'unused',
+        );
+        try {
+          await native.entered.future.timeout(const Duration(seconds: 5));
+          await local.resetIdentity();
+          await local.createIdentity(displayName: 'Second');
+        } finally {
+          native.release.complete();
+        }
+        await login;
+        await local.flushPendingChanges();
+        expect(local.matrixClient, isNot(same(retired)));
+        expect(local.matrixClient!.signedIn, isFalse);
+        expect(local.matrixStatus!.signedIn, isFalse);
+        expect(vault._snapshot.matrixSession, isNull);
+        expect(native.ops, isNot(contains('start_sync')));
+        expect(native.ops, isNot(contains('logout')));
+        expect(local.limiterForTesting(TransportKind.matrix), isNull);
+      },
+    );
+
+    for (final cancel in [false, true]) {
+      test(
+        'a late Matrix login cannot displace a ${cancel ? 'cancelled' : 'completed'} replacement',
+        () async {
+          final server = await FakeHomeserver.start();
+          addTearDown(server.close);
+          final vault = _MemoryVaultStore();
+          final native = _HeldMatrixLogin();
+          final local = await _createController(
+            relayClient: _FakeRelayClient(),
+            vaultStore: vault,
+            displayName: 'Local',
+            matrixCarrierEnabled: true,
+            matrixNativeApi: native,
+          );
+          addTearDown(local.dispose);
+          final base = server.url.toString();
+          final old = local.signInToMatrix(
+            homeserver: base,
+            user: 'old',
+            password: 'unused',
+          );
+          try {
+            await native.entered.future.timeout(const Duration(seconds: 5));
+            if (cancel) {
+              final replacement = local.signInToMatrixWithBrowser(
+                homeserver: base,
+                openUrl: (_) async => fail('cancelled login opened'),
+              );
+              local.cancelMatrixBrowserSignIn();
+              await replacement;
+            } else {
+              await local.signInToMatrix(
+                homeserver: base,
+                user: 'current',
+                password: 'unused',
+              );
+            }
+          } finally {
+            native.release.complete();
+          }
+          await old;
+          await local.flushPendingChanges();
+          final expected = cancel ? null : '@current:fake.test';
+          expect(local.matrixClient!.signedIn, !cancel);
+          expect(local.matrixClient!.userId, expected);
+          expect(local.matrixStatus!.userId, expected);
+          expect(vault._snapshot.matrixSession?['userId'], expected);
+          expect(
+            native.ops.where((op) => op == 'start_sync'),
+            hasLength(cancel ? 0 : 1),
+          );
+          expect(native.ops, isNot(contains('oauth_start')));
+          expect(native.ops, isNot(contains('logout')));
+        },
+      );
+    }
+
+    test(
+      'reload keeps the XMPP owner and drops a replaced account on restore',
+      () async {
+        const kind = TransportKind.xmpp;
+        final server = FakeXmppServer()
+          ..addAccount('local', 'one')
+          ..addAccount('second', 'two');
+        final vault = _MemoryVaultStore();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          vaultStore: vault,
+          displayName: 'Local',
+          xmppNetwork: XmppNetwork(
+            connector: server.connect,
+            webSocketConnector: server.connectWebSocket,
+            webSocketLookup: null,
+          ),
+        );
+        addTearDown(local.dispose);
+        await local.enableXmppCarrier(jid: 'local@xmpp.test', password: 'one');
+        await _waitForIroh(
+          () => local.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        final original = local.xmppChannel!;
+        final adapter = local.carrierTransport(kind)!;
+        final firstTurns = local.limiterForTesting(kind)!;
+        await local.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson()))
+              as Map<String, dynamic>,
+        );
+        await local.initialize();
+        expect(local.xmppChannel, same(original));
+        expect(local.carrierTransport(kind), same(adapter));
+        expect(local.limiterForTesting(kind), same(firstTurns));
+        await local.flushPendingChanges();
+        vault._snapshot = vault._snapshot.copyWith(
+          carrierAccounts: {
+            ...vault._snapshot.carrierAccounts,
+            kind.name: {
+              ...vault._snapshot.carrierAccounts[kind.name]!,
+              'jid': 'second@xmpp.test',
+              'password': 'two',
+            },
+          },
+        );
+        await local.initialize();
+        await _waitForIroh(
+          () => local.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        expect(original.state, XmppCarrierState.stopped);
+        expect(adapter.channel, isNull);
+        expect(local.carrierTransport(kind), isNot(same(adapter)));
+        expect(local.xmppChannel!.config.jid, 'second@xmpp.test');
+        expect(local.limiterForTesting(kind), isNot(same(firstTurns)));
+        final second = local.xmppChannel!;
+        await local.resetIdentity();
+        expect(second.state, XmppCarrierState.stopped);
+        expect(local.xmppChannel, isNull);
+        expect(local.carrierTransport(kind), isNull);
+        await local.createIdentity(displayName: 'New local identity');
+        expect(local.xmppChannel, isNull);
+        expect(local.carrierTransport(kind), isNull);
+        expect(local.limiterForTesting(kind), isNull);
+      },
+    );
+
+    test(
+      'an XMPP legacy slot survives restart and budgets follow accounts',
+      () async {
+        const kind = TransportKind.xmpp;
+        final server = FakeXmppServer()
+          ..addAccount('local', 'one')
+          ..addAccount('second', 'two');
+        final vault = _MemoryVaultStore();
+        Future<MessengerController> open({bool fresh = false}) =>
+            _createController(
+              relayClient: _FakeRelayClient(),
+              vaultStore: vault,
+              createIdentity: fresh,
+              displayName: 'Local',
+              xmppNetwork: XmppNetwork(
+                connector: server.connect,
+                webSocketConnector: server.connectWebSocket,
+                webSocketLookup: null,
+              ),
+            );
+        var local = await open(fresh: true);
+        addTearDown(() => local.dispose());
+        Future<NetworkLimiter> choose(String name, String password) async {
+          await local.enableXmppCarrier(
+            jid: '$name@xmpp.test',
+            password: password,
+          );
+          final budget = local.limiterForTesting(kind)!;
+          expect(local.carrierTransport(kind)!.limiter, same(budget));
+          expect(
+            vault._snapshot.carrierInstance(kind),
+            defaultTransportInstance(kind),
+          );
+          return budget;
+        }
+
+        final original = await choose('local', 'one');
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        expect(original.isResting, isTrue);
+        final second = await choose('second', 'two');
+        expect(second, isNot(same(original)));
+        expect(second.isResting, isFalse);
+        await second.acquire(maxWait: Duration.zero);
+        expect(await choose('local', 'one'), same(original));
+        expect(original.isResting, isTrue);
+        await local.flushPendingChanges();
+        final resource = local.xmppCarrierConfig!.resource;
+        final encoded = jsonEncode(vault._snapshot.toJson());
+        final restored = VaultSnapshot.fromJson(
+          jsonDecode(encoded) as Map<String, dynamic>,
+        );
+        expect(restored.carrierInstance(kind), (kind, 'legacy:xmpp'));
+        expect(restored.carrierAccounts, vault._snapshot.carrierAccounts);
+        expect(
+          restored
+              .copyWith(
+                carrierAccounts: {
+                  'xmppChats': restored.carrierAccounts[kind.name]!,
+                },
+              )
+              .carrierInstance(kind),
+          isNull,
+        );
+        local.dispose();
+        await vault.closeGroupHistory();
+        vault._snapshot = restored;
+        local = await open();
+        await _waitForIroh(() => local.xmppChannel != null);
+        expect(local.xmppCarrierConfig?.resource, resource);
+        final next = local.limiterForTesting(kind)!;
+        expect(next, isNot(same(original)));
+        expect(local.carrierTransport(kind)!.limiter, same(next));
+        await local.resetIdentity();
+        await expectLater(next.acquire(), throwsA(isA<LimiterRefused>()));
+        expect(local.limiterForTesting(kind), isNull);
+        expect(vault._snapshot.carrierInstance(kind), isNull);
+      },
+    );
+
+    test(
+      'a sibling request spends the normal XMPP budget once per frame',
+      () async {
+        const kind = TransportKind.xmpp;
+        const quota = 250;
+        final server = FakeXmppServer()
+          ..addAccount('sender', 'one')
+          ..addAccount('sibling', 'two');
+        final f = _ForwardFixture();
+        await f.start(
+          sibling: true,
+          xmpp: XmppNetwork(
+            connector: server.connect,
+            webSocketConnector: server.connectWebSocket,
+            webSocketLookup: null,
+          ),
+        );
+        final sender = f.holder;
+        final sibling = f.client;
+        final target = await _createController(
+          relayClient: f.relay,
+          displayName: 'Target',
+          nowProvider: () => f.now,
+          transportRegistryFactory: f.network.registry,
+        );
+        addTearDown(target.dispose);
+        await _pairControllers(sender, target);
+        sender.limiterBudgetForTesting = (network, ordinary) => network == kind
+            ? const LimiterBudget(name: 'local', quota: quota)
+            : ordinary;
+        await sender.enableXmppCarrier(
+          jid: 'sender@xmpp.test',
+          password: 'one',
+        );
+        await sibling.enableXmppCarrier(
+          jid: 'sibling@xmpp.test',
+          password: 'two',
+        );
+        await sibling.updateContactRoutingPreferences(
+          sender.identity!.deviceId,
+          sibling.ownDevices.single.routing.copyWith(carryForContact: true),
+        );
+        await _waitForIroh(() {
+          unawaited(sender.pollNow());
+          unawaited(sibling.pollNow());
+          final peer = sender.ownDevices.single;
+          return sender.xmppChannel?.state == XmppCarrierState.connected &&
+              sibling.xmppChannel?.state == XmppCarrierState.connected &&
+              peer.featureCapabilities.contains(
+                ApplicationCapability.forwardForContactsV1,
+              ) &&
+              peer.carrierAddress(kind) == sibling.xmppChannel!.localAddress &&
+              sibling.ownDevices.single.carrierAddress(kind) ==
+                  sender.xmppChannel!.localAddress;
+        });
+        final senderEndpoint = sender.identity!.irohEndpointId!;
+        final siblingEndpoint = sibling.identity!.irohEndpointId!;
+        final targetEndpoint = target.identity!.irohEndpointId!;
+        f.network.blockedPairs.addAll([
+          (senderEndpoint, siblingEndpoint),
+          (senderEndpoint, targetEndpoint),
+          (siblingEndpoint, targetEndpoint),
+        ]);
+        f.relay.shouldFailStore = (_, _, _, _, _) => true;
+        final turns = sender.limiterForTesting(kind)!;
+        expect(sender.carrierTransport(kind)!.limiter, same(turns));
+        final peer = sibling.xmppCarrierConfig!.address.fullJid;
+        int frames() => server.received
+            .where(
+              (stanza) =>
+                  stanza.name == 'message' &&
+                  stanza.attr('to') == peer &&
+                  stanza.child('conest') != null,
+            )
+            .length;
+        final issued = frames();
+        final paid = turns.usedShare;
+        final targetId = target.identity!.deviceId;
+        await sender.sendMessage(
+          contact: sender.contacts.singleWhere((c) => c.deviceId == targetId),
+          body: 'carry via the linked device',
+        );
+        await _waitForIroh(
+          () => sibling.pendingForwardsForTesting.any(
+            (row) => row.toDeviceId == targetId,
+          ),
+        );
+        final row = sibling.pendingForwardsForTesting.firstWhere(
+          (row) => row.toDeviceId == targetId,
+        );
+        expect(row.fromDeviceId, sender.identity!.deviceId);
+        expect(row.envelope.senderDeviceId, sender.identity!.deviceId);
+        expect(frames(), greaterThan(issued));
+        expect(((turns.usedShare - paid) * quota).round(), frames() - issued);
+      },
+    );
+
+    test(
+      'a sibling uses the live local holder for the original sealed bytes',
+      () async {
+        final f = _ForwardFixture();
+        await f.start(sibling: true);
+        f.network.bridges[f.endpoint] = _InProcessIrohBridge(
+          f.network,
+          f.endpoint,
+        );
+        final received = <RelayEnvelope>[];
+        f.network.holdEnvelope = (envelope) async {
+          if (envelope.recipientDeviceId != _ForwardFixture.target) {
+            return false;
+          }
+          received.add(envelope);
+          return true;
+        };
+        await f.request(iroh: true);
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        final queued = f.holder.pendingForwardsForTesting.single;
+        final adapter = f.registry.adapterFor(TransportKind.iroh)!;
+        f.registry.register(adapter);
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        expect(received, isEmpty);
+        expect(f.holder.pendingForwardsForTesting.single, same(queued));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+        expect(received.single.toJson(), queued.envelope.toJson());
+        expect(received.single.senderDeviceId, f.client.identity!.deviceId);
+        expect(
+          received.single.senderDeviceId,
+          isNot(f.holder.identity!.deviceId),
+        );
+      },
+    );
+
+    test(
+      'a fresh private reach report selects a confirmed sibling first',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        final sender = f.client;
+        final volunteer = f.holder;
+        Future<MessengerController> create(String name) async {
+          final device = await _createController(
+            relayClient: f.relay,
+            displayName: name,
+            nowProvider: () => f.now,
+            transportRegistryFactory: f.network.registry,
+          );
+          addTearDown(device.dispose);
+          return device;
+        }
+
+        final target = await create('Target');
+        await _pairControllers(sender, target);
+        final sibling = await create('Sibling');
+        final invite = await sibling.startLinkAsNewDevice();
+        await sender.startLinkFromQrCode(invite);
+        await _waitForIroh(
+          () => sender.linkCode != null && sibling.linkCode != null,
+        );
+        await sibling.confirmLinkCode();
+        await sender.confirmLinkCode();
+        await _waitForIroh(
+          () =>
+              sibling.linkState == LinkState.linked &&
+              sender.ownDevices.isNotEmpty,
+        );
+
+        final senderId = sender.identity!.deviceId;
+        final siblingId = sibling.identity!.deviceId;
+        final targetId = target.identity!.deviceId;
+        await sibling.updateContactRoutingPreferences(
+          senderId,
+          sibling.ownDevices.single.routing.copyWith(carryForContact: true),
+        );
+        await sibling.sendAccountSyncForTesting(senderId, {
+          'type': 'reach',
+          'heard': {targetId: 2},
+        });
+        bool carries(ContactRecord device) => device.featureCapabilities
+            .contains(ApplicationCapability.forwardForContactsV1);
+        await _waitForIroh(() {
+          unawaited(sender.pollNow());
+          return sender.ownReachForTesting(siblingId)?[targetId] == 2 &&
+              carries(sender.ownDevices.single) &&
+              carries(
+                sender.contacts.singleWhere(
+                  (c) => c.deviceId == volunteer.identity!.deviceId,
+                ),
+              );
+        }, reason: 'The sender did not receive both capability advertisements');
+
+        f.relay.shouldFailStore = (_, _, _, _, _) => true;
+        f.network.blockedPairs.add((
+          sender.identity!.irohEndpointId!,
+          target.identity!.irohEndpointId!,
+        ));
+        final asked = <String>[];
+        f.network.holdEnvelope = (envelope) async {
+          if (envelope.kind != 'forward_request' ||
+              envelope.senderDeviceId != senderId) {
+            return false;
+          }
+          asked.add(envelope.recipientDeviceId);
+          return true;
+        };
+        await sender.sendMessage(
+          contact: sender.contacts.singleWhere((c) => c.deviceId == targetId),
+          body: 'private holder first',
+        );
+        await _waitForIroh(() => asked.isNotEmpty);
+        expect(asked.first, siblingId);
+        await sender.revokeAccountDevice(siblingId);
+        asked.clear();
+        await sender.sendMessage(
+          contact: sender.contacts.singleWhere((c) => c.deviceId == targetId),
+          body: 'use the consenting fallback',
+        );
+        await _waitForIroh(() => asked.isNotEmpty);
+        expect(asked, everyElement(volunteer.identity!.deviceId));
+      },
+    );
+
+    test(
+      'a holder that knows the target cannot bypass text refusals',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        final sender = f.client;
+        final target = await _createController(
+          relayClient: f.relay,
+          displayName: 'Target',
+          nowProvider: () => f.now,
+          transportRegistryFactory: f.network.registry,
+        );
+        addTearDown(target.dispose);
+        await _pairControllers(sender, target);
+        await _pairControllers(f.holder, target);
+        final targetId = target.identity!.deviceId;
+        final holderId = f.holder.identity!.deviceId;
+        ContactRecord peer(String id) =>
+            sender.contacts.singleWhere((c) => c.deviceId == id);
+        await _waitForIroh(() {
+          unawaited(sender.pollNow());
+          return peer(holderId).featureCapabilities.contains(
+            ApplicationCapability.forwardForContactsV1,
+          );
+        });
+        final prefs = peer(targetId).routing;
+        await sender.updateContactRoutingPreferences(
+          targetId,
+          prefs.copyWith(
+            contentRefusals: prefs.contentRefusals
+                .withRefused(TransportKind.iroh, ContentClass.text, true)
+                .withRefused(
+                  TransportKind.conestRelay,
+                  ContentClass.text,
+                  true,
+                ),
+          ),
+        );
+        f.relay.shouldFailStore = (_, _, _, _, _) => true;
+        f.network.blockedPairs.add((
+          sender.identity!.irohEndpointId!,
+          target.identity!.irohEndpointId!,
+        ));
+        final asked = <String>[];
+        f.network.holdEnvelope = (envelope) async {
+          if (envelope.kind != 'forward_request' ||
+              envelope.senderDeviceId != sender.identity!.deviceId) {
+            return false;
+          }
+          asked.add(envelope.recipientDeviceId);
+          return true;
+        };
+        await sender.sendMessage(contact: peer(targetId), body: 'hold this');
+        await sender.retryUnacknowledgedMessagesNow();
+        expect(asked, isEmpty);
+        await sender.updateContactRoutingPreferences(targetId, prefs);
+        await sender.sendMessage(
+          contact: peer(targetId),
+          body: 'can carry now',
+        );
+        await _waitForIroh(() => asked.isNotEmpty);
+        expect(asked, everyElement(holderId));
+      },
+    );
+
+    test('malformed hint shapes never reserve a new row', () async {
+      final f = _ForwardFixture();
+      await f.start();
+      f.unblock();
+      for (final hints in [
+        {'routes': 'bad'},
+        {'direct': {}},
+        {'routes': List.filled(5, {})},
+        {'direct': List.filled(9, 'example.org')},
+      ]) {
+        await f.request(hints: hints);
+      }
+      await f.holder.flushPendingChanges();
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(f.attempts, isEmpty);
+      // The malformed envelopes did not block the rest of the inbox.
+      await f.request();
+      await _waitForIroh(() => f.attempts.length == 2);
+    });
+
+    test('a removed destination cannot become an unknown relay hint', () async {
+      final vault = _MemoryVaultStore();
+      final f = _ForwardFixture();
+      await f.start(vault: vault);
+      f.unblock();
+      await f.holder.flushPendingChanges();
+      vault._snapshot = vault._snapshot.copyWith(
+        contactRemovalTombstones: {
+          _ForwardFixture.target: ContactRemovalTombstone(
+            deviceId: _ForwardFixture.target,
+            removedAt: f.now,
+          ),
+        },
+      );
+      await f.holder.initialize(requireUnlock: true);
+      await f.request();
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await f.holder.flushPendingChanges();
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(f.attempts, isEmpty);
+    });
+
+    test('an expired request cannot continue to a second store', () async {
+      final f = _ForwardFixture();
+      await f.start();
+      await f.request();
+      await f.entered.future.timeout(const Duration(seconds: 5));
+      f.now = f.now.add(const Duration(days: 7, microseconds: 1));
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+      f.unblock();
+      await _waitForIroh(() => f.attempts.isNotEmpty);
+      expect(f.attempts, [_ForwardFixture.first]);
+    });
+
+    test('a clock correction during dispatch holds the next hint', () async {
+      final f = _ForwardFixture();
+      await f.start();
+      await f.request();
+      await f.entered.future.timeout(const Duration(seconds: 5));
+      final original = f.holder.pendingForwardsForTesting.single;
+      f.now = f.now.subtract(const Duration(minutes: 2));
+      f.unblock();
+      await _waitForIroh(() => f.attempts.isNotEmpty);
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await Future<void>.delayed(Duration.zero);
+      expect(f.holder.pendingForwardsForTesting.single, same(original));
+      expect(f.attempts, [_ForwardFixture.first]);
+      f.now = original.receivedAt;
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+      expect(f.attempts, [
+        _ForwardFixture.first,
+        _ForwardFixture.first,
+        _ForwardFixture.second,
+      ]);
+    });
+
+    for (final mode in ['disabled', 'ask', 'text refused']) {
+      test('a relay hint respects current $mode policy on retry', () async {
+        final f = _ForwardFixture();
+        await f.start();
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        final original = f.holder.pendingForwardsForTesting.single;
+        final prefs = f.holder.identity!.connectivity;
+        const relay = TransportKind.conestRelay;
+        await f.holder.updateGlobalConnectivity(
+          mode == 'text refused'
+              ? prefs.copyWith(
+                  contentRefusals: prefs.contentRefusals.withRefused(
+                    relay,
+                    ContentClass.text,
+                    true,
+                  ),
+                )
+              : prefs.copyWith(
+                  transportPolicies: {
+                    ...prefs.transportPolicies,
+                    relay: mode == 'ask'
+                        ? TransportPolicy.askBeforeUse
+                        : TransportPolicy.disabled,
+                  },
+                ),
+        );
+        f.now = f.now.add(const Duration(minutes: 30));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.attempts, [_ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting.single, same(original));
+        await f.holder.updateGlobalConnectivity(prefs);
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+      });
+    }
+
+    test('opt-out during the vault write prevents the first store', () async {
+      final f = _ForwardFixture();
+      final vault = _ForwardVault();
+      await f.start(vault: vault);
+      f.unblock();
+      final request = f.request();
+      await vault.queued.future.timeout(const Duration(seconds: 5));
+      final off = f.consent(false);
+      vault.release.complete();
+      await Future.wait([off, request]);
+      await Future<void>.delayed(Duration.zero);
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(f.entered.isCompleted, isFalse);
+    });
+
+    test(
+      'only one attempt owns a held request across the scheduled drain',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        await f.request();
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.attempts, isEmpty);
+        f.unblock();
+        await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.second]);
+      },
+    );
+
+    test(
+      'opt-out stops the next hinted store even after consent returns',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        await f.request();
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        await f.consent(false);
+        await f.consent(true);
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        expect(f.attempts, [_ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+      },
+    );
+
+    test('a held completion cannot settle a new same-id request', () async {
+      final f = _ForwardFixture();
+      await f.start();
+      await f.request();
+      await f.entered.future.timeout(const Duration(seconds: 5));
+      await f.consent(false);
+      await f.consent(true);
+      await f.request(onlyFirst: true);
+      await _waitForIroh(
+        () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+      );
+      final replacement = f.holder.pendingForwardsForTesting.single;
+      f.unblock();
+      await _waitForIroh(() => f.attempts.length >= 2);
+      expect(f.holder.pendingForwardsForTesting.single, same(replacement));
+      expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+    });
+
+    test('revocation retires a confirmed sibling during a store', () async {
+      final f = _ForwardFixture();
+      await f.start(sibling: true);
+      await f.request();
+      await f.entered.future.timeout(const Duration(seconds: 5));
+      await f.holder.revokeAccountDevice(f.client.identity!.deviceId);
+      f.unblock();
+      await _waitForIroh(() => f.attempts.isNotEmpty);
+      f.now = f.now.add(const Duration(minutes: 20));
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await Future<void>.delayed(Duration.zero);
+      expect(f.attempts, [_ForwardFixture.first]);
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+    });
+
+    test(
+      'a revoked destination never becomes an unknown hint target',
+      () async {
+        final f = _ForwardFixture();
+        await f.start(sibling: true);
+        await f.request();
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        await f.holder.revokeAccountDevice(_ForwardFixture.target);
+        expect(
+          f.holder.accountDevices!.revoked,
+          contains(_ForwardFixture.target),
+        );
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        await f.request();
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.attempts, [_ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting, isEmpty);
+      },
+    );
+
+    for (final change in ['opt-out', 'profile reload', 'none']) {
+      test('return permission after $change', () async {
+        final vault = _ReplyVault();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request();
+        await _waitForIroh(
+          () =>
+              f.attempts.isNotEmpty &&
+              f.holder.pendingForwardsForTesting.isEmpty,
+        );
+        await f.holder.flushPendingChanges();
+        if (change == 'opt-out') {
+          await f.consent(false);
+          await f.consent(true);
+        } else if (change == 'profile reload') {
+          await f.holder.initialize(requireUnlock: true);
+        }
+        await f.reply('return');
+        expect(vault.queued, change == 'none' ? {'return'} : isEmpty);
+        expect(f.holder.contacts.single.routing.carryForContact, isTrue);
+      });
+    }
+
+    test(
+      'an expired row cannot discard a fresh same-id row on restore',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final fresh = f.holder.pendingForwardsForTesting.single;
+        final expired = PendingForward(
+          fromDeviceId: fresh.fromDeviceId,
+          toDeviceId: fresh.toDeviceId,
+          envelope: fresh.envelope,
+          hints: fresh.hints,
+          receivedAt: f.now.subtract(const Duration(days: 8)),
+        );
+        vault._snapshot = vault._snapshot.copyWith(
+          pendingForwards: [expired, fresh],
+        );
+        await f.holder.initialize(requireUnlock: true);
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.holder.pendingForwardsForTesting, [same(fresh)]);
+      },
+    );
+
+    test('malformed restored hints remain parked until expiry', () async {
+      final vault = _MemoryVaultStore();
+      final f = _ForwardFixture();
+      await f.start(vault: vault);
+      f.unblock();
+      await f.request(onlyFirst: true);
+      await _waitForIroh(
+        () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+      );
+      await f.holder.flushPendingChanges();
+      final saved = f.holder.pendingForwardsForTesting.single;
+      final damaged = PendingForward(
+        fromDeviceId: saved.fromDeviceId,
+        toDeviceId: saved.toDeviceId,
+        envelope: saved.envelope,
+        hints: {...saved.hints, 'direct': 'bad'},
+        receivedAt: saved.receivedAt,
+      );
+      vault._snapshot = vault._snapshot.copyWith(pendingForwards: [damaged]);
+      await f.holder.initialize(requireUnlock: true);
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await Future<void>.delayed(Duration.zero);
+      expect(f.holder.pendingForwardsForTesting, [same(damaged)]);
+      expect(f.attempts, [_ForwardFixture.first]);
+      f.now = f.now.add(const Duration(days: 8));
+      await f.holder.retryUnacknowledgedMessagesNow();
+      await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+    });
+
+    test(
+      'a parked batch yields to the next row and reload resets its cursor',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        await f.request(onlyFirst: true);
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final eligible = f.holder.pendingForwardsForTesting.single;
+        final parked = [
+          for (var i = 0; i < 20; i++)
+            PendingForward(
+              fromDeviceId: eligible.fromDeviceId,
+              toDeviceId: eligible.toDeviceId,
+              envelope: RelayEnvelope.fromJson({
+                ...eligible.envelope.toJson(),
+                'messageId': 'parked-$i',
+              }),
+              hints: {...eligible.hints, 'direct': 'bad'},
+              receivedAt: eligible.receivedAt,
+              lastAttemptAt: eligible.lastAttemptAt,
+              attempts: eligible.attempts,
+            ),
+        ];
+        final restored = [...parked, eligible];
+        vault._snapshot = vault._snapshot.copyWith(pendingForwards: restored);
+        final at = f.now;
+        for (var profile = 0; profile < 2; profile++) {
+          f.now = at;
+          await f.holder.initialize(requireUnlock: true);
+          // Join the automatic startup poll while every retry is still
+          // parked. Advancing the clock before it finishes would issue
+          // two valid drains instead of the single one under test.
+          await f.holder.pollNow();
+          expect(f.holder.pendingForwardsForTesting, restored);
+          f.now = at.add(const Duration(seconds: 30));
+          await f.holder.retryUnacknowledgedMessagesNow();
+          await Future<void>.delayed(Duration.zero);
+          expect(f.attempts, [_ForwardFixture.first], reason: 'load $profile');
+          expect(f.holder.pendingForwardsForTesting, restored);
+        }
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.last.attempts == 2,
+        );
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+        expect(f.holder.pendingForwardsForTesting.take(20), parked);
+      },
+    );
+
+    for (final issued in [true, false]) {
+      test(
+        'Iroh retirement preserves issued acceptance $issued without redial',
+        () async {
+          final f = _ForwardFixture();
+          await f.start();
+          f.network.bridges[f.endpoint] = _InProcessIrohBridge(
+            f.network,
+            f.endpoint,
+          );
+          final dial = Completer<void>();
+          final finish = Completer<void>();
+          addTearDown(() {
+            if (!finish.isCompleted) finish.complete();
+          });
+          f.network.holdEnvelope = (envelope) async {
+            if (envelope.recipientDeviceId != _ForwardFixture.target) {
+              return false;
+            }
+            if (!dial.isCompleted) dial.complete();
+            await finish.future;
+            if (!issued) throw StateError('First stream refused.');
+            return true;
+          };
+          f.unblock();
+          await f.request(iroh: true);
+          await dial.future.timeout(const Duration(seconds: 5));
+          final original = f.holder.pendingForwardsForTesting.single;
+          f.registry.register(f.registry.adapterFor(TransportKind.iroh)!);
+          finish.complete();
+          await Future<void>.delayed(Duration.zero);
+          if (issued) {
+            expect(f.holder.pendingForwardsForTesting, isEmpty);
+          } else {
+            expect(f.holder.pendingForwardsForTesting, [same(original)]);
+            expect(original.attempts, 0);
+            expect(original.lastAttemptAt, isNull);
+          }
+          expect(
+            f.network.hintsSent.where((hint) => hint.$2 == f.endpoint),
+            hasLength(1),
+          );
+        },
+      );
+    }
+
+    test(
+      'Iroh replacement retires fallback, a fresh retry uses the current default',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        await f.request(iroh: true);
+        await f.entered.future.timeout(const Duration(seconds: 5));
+        final iroh = f.registry.adapterFor(TransportKind.iroh)!;
+        f.registry.register(iroh);
+        f.unblock();
+        await _waitForIroh(() => f.attempts.isNotEmpty);
+        Iterable<Object> issued() =>
+            f.network.hintsSent.where((hint) => hint.$2 == f.endpoint);
+        expect(issued(), isEmpty);
+        final retained = f.holder.pendingForwardsForTesting.single;
+        expect(retained.attempts, 0);
+        expect(retained.lastAttemptAt, isNull);
+        await f.holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(() => issued().isNotEmpty);
+        expect(f.holder.pendingForwardsForTesting.single.attempts, 1);
+        expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
+      },
+    );
+  });
+}

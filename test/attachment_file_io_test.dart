@@ -151,6 +151,40 @@ void main() {
     },
   );
 
+  test('file spool copies a partial final batch and rejects growth', () async {
+    final root = await Directory.systemTemp.createTemp('conest-batch-');
+    addTearDown(() => root.delete(recursive: true));
+    final bytes = Uint8List(1024 * 1024 + 19)
+      ..[524288] = 3
+      ..last = 42;
+    final input = await File('${root.path}/input').writeAsBytes(bytes);
+    final target = File('${root.path}/target');
+    final source = StagedAttachment(
+      id: 'file',
+      fileName: 'a.bin',
+      mimeType: 'application/octet-stream',
+      sizeBytes: bytes.length,
+      filePath: input.path,
+    );
+    final progress = <int>[];
+    final digest = await copyAndHashAttachment(
+      source,
+      target.path,
+      onProgress: progress.add,
+    );
+    expect(
+      digest.sha256Base64,
+      base64Encode(crypto.sha256.convert(bytes).bytes),
+    );
+    expect(progress.last, bytes.length);
+    await input.writeAsBytes([1], mode: FileMode.append);
+    await expectLater(
+      copyAndHashAttachment(source, target.path),
+      throwsFormatException,
+    );
+    expect(await target.length(), lessThanOrEqualTo(bytes.length));
+  });
+
   test('background spool rejects a changing source size', () async {
     final root = await Directory.systemTemp.createTemp('conest-file-worker-');
     addTearDown(() => root.delete(recursive: true));

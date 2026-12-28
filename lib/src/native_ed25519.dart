@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:ffi/ffi.dart';
 
-import 'matrix_native.dart' show conestNativeLibraryCandidates;
+import 'native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _SignNative =
     Bool Function(Pointer<Uint8>, Pointer<Uint8>, UintPtr, Pointer<Uint8>);

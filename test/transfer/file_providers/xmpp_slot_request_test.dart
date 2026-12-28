@@ -126,6 +126,43 @@ void main() {
     expect(await attempt.upload(piece, put), isNull);
   });
 
+  test('an overbroad grant cannot admit a foreign or group upload', () async {
+    for (final provider in ['email', 'xmpp']) {
+      final group = provider == 'xmpp';
+      final wrong = ProviderDescriptor(
+        providerId: provider,
+        transferId: expected.transferId,
+        objectId: expected.objectId,
+        recipientId: expected.recipientId,
+        length: expected.length,
+        digest: expected.digest,
+        expiresAtMs: expected.expiresAtMs,
+        groupId: group ? 'group' : null,
+        membershipId: group ? 'membership' : null,
+      );
+      final invalid = XmppSlotRequest(
+        service: _service,
+        advertisedLimit: 3,
+        descriptor: wrong,
+        nowMs: () => now,
+        request: request,
+        allowed: (_) => true,
+        allowsOrigin: (_) => true,
+      );
+      expect(await invalid.upload(piece, put), isNull);
+    }
+    expect(requests, 0);
+    expect(puts, 0);
+  });
+
+  test('a completed PUT without an issued grant publishes nothing', () async {
+    final result = await attempt.upload(piece, (_, _, _, _, _) async {});
+    expect(result, isNull);
+    expect(attempt.uncertain, isTrue);
+    expect(requests, 1);
+    expect(puts, 0);
+  });
+
   test('mutation while awaiting the slot cannot change the PUT', () async {
     final input = Uint8List.fromList(piece);
     final pending = attempt.upload(input, put);

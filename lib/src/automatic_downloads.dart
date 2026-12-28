@@ -44,16 +44,13 @@ class AutomaticDownloads {
     );
   }
 
-  bool allows({
+  static DownloadCategory categoryFor({
     required String mimeType,
-    required int sizeBytes,
-    required bool group,
     required bool voice,
-    bool asFile = false,
+    required bool asFile,
   }) {
-    if (!enabled || sizeBytes <= 0) return false;
     final type = mimeType.toLowerCase();
-    final category = asFile
+    return asFile
         ? DownloadCategory.file
         : voice
         ? DownloadCategory.voice
@@ -64,6 +61,17 @@ class AutomaticDownloads {
         : type.startsWith('audio/')
         ? DownloadCategory.music
         : DownloadCategory.file;
+  }
+
+  bool allows({
+    required String mimeType,
+    required int sizeBytes,
+    required bool group,
+    required bool voice,
+    bool asFile = false,
+  }) {
+    if (!enabled || sizeBytes <= 0) return false;
+    final category = categoryFor(mimeType: mimeType, voice: voice, asFile: asFile);
     return sizeBytes <= limit(category, group: group);
   }
 

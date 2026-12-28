@@ -44,10 +44,11 @@ class LinkPorts {
 
 /// A host seen recently on this device's links, and when.
 class FreshHost {
-  const FreshHost(this.host, this.at);
+  const FreshHost(this.host, this.at, {this.iroh4});
 
   final String host;
   final DateTime at;
+  final int? iroh4;
 }
 
 /// What Iroh is told to dial. Offline there is no relay and no discovery,
@@ -81,12 +82,15 @@ class IrohHintBook {
   LinkPorts? portsFor(String deviceId) {
     final entry = _ports[deviceId];
     if (entry == null) return null;
-    if (_now().difference(entry.$2) > portsTtl) {
+    final age = _now().difference(entry.$2);
+    if (age.isNegative || age > portsTtl) {
       _ports.remove(deviceId);
       return null;
     }
     return entry.$1;
   }
+
+  void forgetDevice(String deviceId) => _ports.remove(deviceId);
 
   void clear() => _ports.clear();
 
@@ -123,7 +127,7 @@ class IrohHintBook {
       if (freshHints.length >= room) break;
       final family = InternetAddress.tryParse(host.host.split('%').first)?.type;
       final port = switch (family) {
-        InternetAddressType.IPv4 => ports?.iroh4 ?? storedPort4,
+        InternetAddressType.IPv4 => host.iroh4 ?? ports?.iroh4 ?? storedPort4,
         InternetAddressType.IPv6 => ports?.iroh6 ?? storedPort6,
         _ => null,
       };

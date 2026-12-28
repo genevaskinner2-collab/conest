@@ -1,30 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'matrix_service.dart';
+import 'native_library.dart';
 
-/// Locations to try for `conest_native`, honouring CONEST_NATIVE_LIBRARY.
-Iterable<String> conestNativeLibraryCandidates() sync* {
-  final override = Platform.environment['CONEST_NATIVE_LIBRARY'];
-  if (override != null && override.trim().isNotEmpty) yield override.trim();
-  final name = Platform.isWindows
-      ? 'conest_native.dll'
-      : Platform.isMacOS
-      ? 'libconest_native.dylib'
-      : 'libconest_native.so';
-  if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
-    final directory = File(Platform.resolvedExecutable).parent.path;
-    yield '$directory${Platform.pathSeparator}$name';
-    yield '$directory${Platform.pathSeparator}lib${Platform.pathSeparator}$name';
-  }
-  yield name;
-}
+export 'native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _CallNative = Bool Function(Pointer<Utf8>);
 typedef _CallDart = bool Function(Pointer<Utf8>);
@@ -42,29 +28,60 @@ class MatrixClientException implements Exception {
   String toString() => 'MatrixClientException: $message';
 }
 
-/// The native Matrix client (`native/conest_native/src/matrix.rs`): commands
-/// go out as JSON and answers come back through an event queue that a
-/// background isolate drains, so nothing here blocks the UI isolate.
-class NativeMatrixClient implements MatrixNativeApi {
-  NativeMatrixClient._(this._libraryPath, DynamicLibrary library)
-    : _call = library.lookupFunction<_CallNative, _CallDart>(
-        'conest_matrix_call',
-      ),
-      _lastError = library.lookupFunction<_StringNative, _StringNative>(
-        'conest_last_error',
-      ),
-      _free = library.lookupFunction<_FreeNative, _FreeDart>(
-        'conest_string_free',
-      );
+typedef MatrixReaderFactory =
+    Future<void Function()> Function(
+      void Function(String) onMessage,
+      void Function() onExit,
+    );
 
-  /// Null when no library with the Matrix symbols is available (tests,
-  /// builds without the native client).
+/// The event queue in the library is process-wide. The current profile
+/// owns one reader, even when several commands launch together. Disposing
+/// the profile retires its session without signing out on the server.
+class NativeMatrixClient implements MatrixProfileApi {
+  NativeMatrixClient._(this._send, this._openReader);
+
+  @visibleForTesting
+  NativeMatrixClient.forTesting({
+    required void Function(String) send,
+    required MatrixReaderFactory openReader,
+  }) : this._(send, openReader);
+
   static NativeMatrixClient? tryCreate() {
     for (final candidate in conestNativeLibraryCandidates()) {
       try {
         final library = DynamicLibrary.open(candidate);
         library.lookup('conest_matrix_next_event');
-        return NativeMatrixClient._(candidate, library);
+        final call = library.lookupFunction<_CallNative, _CallDart>(
+          'conest_matrix_call',
+        );
+        final error = library.lookupFunction<_StringNative, _StringNative>(
+          'conest_last_error',
+        );
+        final free = library.lookupFunction<_FreeNative, _FreeDart>(
+          'conest_string_free',
+        );
+        void send(String json) {
+          final input = json.toNativeUtf8();
+          try {
+            if (call(input)) return;
+            final pointer = error();
+            if (pointer == nullptr) {
+              throw const MatrixClientException('Matrix command failed.');
+            }
+            try {
+              throw MatrixClientException(pointer.toDartString());
+            } finally {
+              free(pointer);
+            }
+          } finally {
+            malloc.free(input);
+          }
+        }
+
+        return NativeMatrixClient._(
+          send,
+          (receive, exited) => _spawnReader(candidate, receive, exited),
+        );
       } catch (_) {
         // Try the next location.
       }
@@ -72,47 +89,127 @@ class NativeMatrixClient implements MatrixNativeApi {
     return null;
   }
 
-  final String _libraryPath;
-  final _CallDart _call;
-  final _StringNative _lastError;
-  final _FreeDart _free;
+  /// The controller can keep the library functions across a profile reset.
+  /// The reader, event stream, live requests and session never cross it.
+  @override
+  MatrixProfileApi forProfile() => NativeMatrixClient._(_send, _openReader);
+
+  static NativeMatrixClient? _active;
+  static Future<void>? _closing;
+  final void Function(String) _send;
+  final MatrixReaderFactory _openReader;
   final _pending = <String, Completer<Map<String, dynamic>>>{};
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final _random = Random.secure();
-  ReceivePort? _port;
-  Isolate? _reader;
+  bool _disposed = false;
+  Future<void>? _starting;
+  void Function()? _stop;
+  Completer<void>? _exited;
+  String? _scope;
+  bool? _tagged;
+  bool _listening = true;
+  String? _releaseId;
+  Completer<void>? _released;
+  static const _closed = MatrixClientException('Matrix client retired.');
 
-  /// Live events that are not command results: `sync` (with changed room
-  /// ids) and `sync_error`.
   @override
-  Stream<Map<String, dynamic>> get events => _events.stream;
+  Stream<Map<String, dynamic>> get events => _events.stream.where(
+    (event) => !_disposed && _listening && _matches(event),
+  );
 
-  Future<void> _ensureReader() async {
-    if (_reader != null) return;
-    final port = ReceivePort();
-    _port = port;
-    port.listen((message) {
-      if (message is! String) return;
-      final Object? decoded;
-      try {
-        decoded = jsonDecode(message);
-      } on FormatException {
+  String _id() => List.generate(
+    12,
+    (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+
+  bool _matches(Map<String, dynamic> message) =>
+      _scope != null &&
+      (message['clientScope'] == _scope ||
+          (_tagged == false && !message.containsKey('clientScope')));
+
+  void _receive(String message) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(message);
+    } on FormatException {
+      return;
+    }
+    if (decoded is! Map<String, dynamic>) return;
+    if (decoded['type'] == 'result') {
+      final id = decoded['requestId'];
+      if (id is! String) return;
+      if (_disposed) {
+        if (id == _releaseId && _released?.isCompleted == false) {
+          _released!.complete();
+        }
         return;
       }
-      if (decoded is! Map<String, dynamic>) return;
-      if (decoded['type'] == 'result') {
-        _pending.remove(decoded['requestId'])?.complete(decoded);
-      } else {
-        _events.add(decoded);
+      final pending = _pending[id];
+      if (pending == null) return;
+      // Only a matching command result can identify an older library.
+      // An unsolicited untagged event cannot turn off ownership checks.
+      if (_tagged == null && !decoded.containsKey('clientScope')) {
+        _tagged = false;
       }
-    });
-    _reader = await Isolate.spawn(_readEvents, (
-      _libraryPath,
-      port.sendPort,
-    ), debugName: 'conest-matrix-events');
+      if (!_matches(decoded)) return;
+      _tagged ??= true;
+      _pending.remove(id);
+      pending.complete(decoded);
+    } else if (!_disposed && _listening && _matches(decoded)) {
+      _events.add(decoded);
+    }
   }
 
-  /// Runs one command and returns its `value`, or throws with its error.
+  void _rejectPending() {
+    for (final pending in _pending.values) {
+      pending.completeError(_closed);
+    }
+    _pending.clear();
+  }
+
+  Future<void> _start() async {
+    final previous = _closing;
+    if (previous != null) await previous;
+    if (_disposed) throw _closed;
+    final exited = _exited = Completer<void>();
+    try {
+      final stop = await _openReader(_receive, () {
+        if (!exited.isCompleted) exited.complete();
+        if (!identical(_exited, exited)) return;
+        _stop = null;
+        _starting = null;
+        if (_released?.isCompleted == false) _released!.complete();
+        _rejectPending();
+      });
+      if (exited.isCompleted) throw _closed;
+      _stop = stop;
+    } catch (_) {
+      if (!exited.isCompleted) exited.complete();
+      rethrow;
+    }
+  }
+
+  Future<void> _ensureReader() async {
+    if (_disposed) throw _closed;
+    if (_active != null && !identical(_active, this)) {
+      throw const MatrixClientException('Matrix is open in another profile.');
+    }
+    _active = this;
+    final startup = _starting ??= _start();
+    try {
+      await startup;
+    } catch (_) {
+      if (identical(_starting, startup)) {
+        _starting = null;
+        if (_scope == null && identical(_active, this)) _active = null;
+      }
+      rethrow;
+    }
+    if (_disposed || _stop == null) throw _closed;
+  }
+
+  /// A fresh sign-in invalidates every pending response from the previous
+  /// local session, including another login to the very same device.
   @override
   Future<Map<String, dynamic>> request(
     String op, [
@@ -120,60 +217,131 @@ class NativeMatrixClient implements MatrixNativeApi {
     Duration timeout = const Duration(minutes: 2),
   ]) async {
     await _ensureReader();
-    final requestId = List<int>.generate(
-      12,
-      (_) => _random.nextInt(256),
-    ).map((value) => value.toRadixString(16).padLeft(2, '0')).join();
-    final completer = Completer<Map<String, dynamic>>();
-    _pending[requestId] = completer;
-    final input = jsonEncode({
+    if (_disposed) throw _closed;
+    final rotate =
+        op == 'login_password' || op == 'restore' || op == 'oauth_start';
+    if (!rotate && _pending.length >= 256) {
+      throw const MatrixClientException('Matrix command queue is full.');
+    }
+    final previous = _scope;
+    final epoch = previous == null || rotate ? _id() : previous;
+    final id = _id();
+    final json = jsonEncode({
       ...parameters,
       'op': op,
-      'requestId': requestId,
-    }).toNativeUtf8();
-    try {
-      if (!_call(input)) {
-        _pending.remove(requestId);
-        throw MatrixClientException(_takeLastError());
-      }
-    } finally {
-      malloc.free(input);
+      'requestId': id,
+      'clientScope': epoch,
+      if (rotate && previous != null) 'previousScope': previous,
+    });
+    final wasListening = _listening;
+    final wasTagged = _tagged;
+    if (rotate) {
+      _rejectPending();
+      _listening = true;
+      // Suppress untagged traffic queued before a legacy login result.
+      if (_tagged == false) _tagged = null;
     }
+    _scope = epoch;
+    final pending = _pending[id] = Completer<Map<String, dynamic>>();
     final Map<String, dynamic> result;
     try {
-      result = await completer.future.timeout(timeout);
+      try {
+        _send(json);
+      } catch (_) {
+        _scope = previous;
+        _listening = wasListening;
+        _tagged = wasTagged;
+        rethrow;
+      }
+      result = await pending.future.timeout(timeout);
     } on TimeoutException {
-      _pending.remove(requestId);
       throw MatrixClientException('Matrix $op timed out.');
+    } finally {
+      _pending.remove(id);
     }
+    if (_disposed || _scope != epoch) throw _closed;
     if (result['ok'] != true) {
       throw MatrixClientException(
         result['error'] as String? ?? 'Matrix $op failed.',
       );
     }
+    if (op == 'forget' || op == 'logout') _listening = false;
     return (result['value'] as Map<String, dynamic>?) ?? const {};
   }
 
-  String _takeLastError() {
-    final pointer = _lastError();
-    if (pointer == nullptr) return 'Unknown Matrix error.';
+  Future<void> _closeReader() async {
     try {
-      return pointer.toDartString();
+      try {
+        await _starting;
+      } catch (_) {
+        // A failed reader restart can still have an installed session.
+      }
+      if (_scope != null) {
+        final released = _released = Completer<void>();
+        _send(
+          jsonEncode({
+            'op': 'stop_sync',
+            'requestId': _releaseId = _id(),
+            'clientScope': _scope,
+            'retireClient': true,
+          }),
+        );
+        // A legacy library understands stop_sync. Wait before handing its
+        // queue to a new reader so that the late stop cannot race startup.
+        if (_stop != null) {
+          await released.future.timeout(const Duration(seconds: 2));
+        }
+      }
+    } catch (_) {
+      // The library or reader may already have exited.
     } finally {
-      _free(pointer);
+      _stop?.call();
+      await _exited?.future;
     }
   }
 
+  @override
   void dispose() {
-    _reader?.kill(priority: Isolate.immediate);
-    _reader = null;
-    _port?.close();
-    _port = null;
-    for (final completer in _pending.values) {
-      completer.completeError(const MatrixClientException('Closed.'));
-    }
-    _pending.clear();
+    if (_disposed) return;
+    _disposed = true;
+    _rejectPending();
     unawaited(_events.close());
+    if (!identical(_active, this)) return;
+    _active = null;
+    final closing = _closing = _closeReader();
+    unawaited(
+      closing.whenComplete(() {
+        if (identical(_closing, closing)) _closing = null;
+      }),
+    );
+  }
+}
+
+Future<void Function()> _spawnReader(
+  String path,
+  void Function(String) receive,
+  void Function() exited,
+) async {
+  final port = ReceivePort();
+  port.listen((message) {
+    if (message == null) {
+      port.close();
+      exited();
+    } else if (message is String) {
+      receive(message);
+    }
+  });
+  try {
+    final reader = await Isolate.spawn(
+      _readEvents,
+      (path, port.sendPort),
+      onExit: port.sendPort,
+      debugName: 'conest-matrix-events',
+    );
+    return () => reader.kill(priority: Isolate.immediate);
+  } catch (_) {
+    port.close();
+    rethrow;
   }
 }
 

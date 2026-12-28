@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
 import 'provider.dart';
+import 'provider_coordinator.dart';
 
 /// Fresh local grant pinned to an account and an owned storage capability.
 /// Recheck exact authenticated descriptor, recipient, membership, retention,
@@ -38,8 +39,12 @@ final class PieceAttempt {
     } on Exception {
       return false;
     }
-    if (remaining <= 0 || _stop.isCompleted) return false;
-    _timer = Timer(Duration(milliseconds: remaining.clamp(1, 60000)), cancel);
+    final window = ProviderCoordinator.plan(
+      sealedBytes: descriptor.length,
+      remainingMs: remaining,
+    );
+    if (window == null || _stop.isCompleted) return false;
+    _timer = Timer(Duration(milliseconds: window.timeoutMs), cancel);
     return true;
   }
 

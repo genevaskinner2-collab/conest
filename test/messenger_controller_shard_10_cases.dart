@@ -1,5 +1,44 @@
 part of 'messenger_controller_test.dart';
 
+// Set only by the isolated historical-reader harness.
+Future<void> Function(Directory,String)? legacySavedWriterForTesting;
+Future<Map<String, dynamic>> Function(
+  Directory,
+  String,
+  Map<String, dynamic>,
+  Future<Map<String, dynamic>> Function(String, Map<String, dynamic>),
+)? legacyHistoryForTesting;
+
+class _HistoryDisk extends VaultStore {
+  _HistoryDisk(this.folder,{bool trial=false})
+      : super(
+          enableSavedDeletionTrial:trial,
+          vaultFileProvider: () async => File('${folder.path}/vault'),
+          keyProvider: FileVaultKeyProvider(
+            fileProvider: () async => File('${folder.path}/key'),
+          ),
+        );
+
+  final Directory folder;
+  final durations = <int>[];
+  final captureUs = <int>[];
+  final reused = <int>[];
+  Future<void> Function(VaultSnapshot)? before;
+  Future<void> Function(VaultSnapshot)? after;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    await before?.call(snapshot);
+    final timer = Stopwatch()..start();
+    final pending = super.save(snapshot);
+    captureUs.add(timer.elapsedMicroseconds);
+    await pending;
+    durations.add(timer.elapsedMicroseconds);
+    reused.add(reusedBackupBytes);
+    await after?.call(snapshot);
+  }
+}
+
 class _HeldStatusRead extends _MemoryVaultStore {
   Completer<void>? release;
 
@@ -91,6 +130,42 @@ class _HistoryReadProbe extends ChatMessage {
 }
 
 void registerMessengerControllerShard10() {
+  _attachmentCheckpointControllerTests();
+  registerProviderControllerCases();
+  registerRetainedEmailCleanupCases();
+  final mode = Platform.environment['CONEST_CHECK_MODE'];
+  if (mode != null) {
+    test('M33 loaded library identity', () async {
+      final native = NativeAttachmentCrypto.tryCreate();
+      // A pinned release image may have a revision suffix. Count every
+      // image so a second copy cannot hide behind an alternate filename.
+      final paths = File('/proc/self/maps').readAsLinesSync()
+          .where((line) => line.contains('/libconest_native'))
+          .map((line) => line.split(RegExp(r'\s+')).skip(5).join(' '))
+          .toSet();
+      if (mode == 'fallback') {
+        expect(native, isNull);
+        expect(paths, isEmpty);
+        return;
+      }
+      expect(native, isNotNull);
+      final file = File(Platform.environment['CONEST_NATIVE_LIBRARY']!);
+      expect(paths, {file.resolveSymbolicLinksSync()});
+      final hash = await hashes.sha256.bind(file.openRead()).single;
+      expect(hash.toString(),
+          Platform.environment['CONEST_CHECK_DIGEST']);
+      final lib = ffi.DynamicLibrary.open(paths.single);
+      if (mode == 'legacy') {
+        expect(lib.providesSymbol('conest_build_identity_v1'), isFalse);
+      } else {
+        final read = lib.lookupFunction<ffi.Uint8 Function(ffi.Uint32), int Function(int)>(
+            'conest_build_identity_v1');
+        final stamp = Platform.environment['CONEST_CHECK_ID']!;
+        expect(stamp, hasLength(64));
+        expect(String.fromCharCodes(List.generate(64, read)), stamp);
+      }
+    });
+  }
   if (const bool.fromEnvironment('CONEST_ISOLATED_LAB')) {
     test('isolated fixture file uses measured headroom only for paired peers', () async {
       const capacity = StorageCapacity(
@@ -1196,11 +1271,13 @@ void registerMessengerControllerShard10() {
         _InProcessLanDirectChannel? aliceLan,
         _InProcessLanDirectChannel? phoneLan,
         VaultStore? aliceVault,
+        VaultStore? phoneVault,
         Future<Directory> Function()? aliceAttachmentRoot,
         StorageCapacityProvider? aliceStorageCapacity,
         EnergyPolicy? aliceEnergyPolicy,
         bool Function()? aliceStopped,
         void Function()? onClock,
+        DateTime Function()? syncClock,
       }) async {
         final network = _InProcessIrohNetwork();
         final relay = _FakeRelayClient();
@@ -1221,9 +1298,9 @@ void registerMessengerControllerShard10() {
             lanDirectChannel: lan,
             lanAddresses: [lan?.host ?? '192.168.1.20'],
             transportRegistryFactory: network.registry,
-            nowProvider: () { onClock?.call(); return now; },
+            nowProvider: () { onClock?.call(); return syncClock?.call() ?? now; },
             platformBridge: bridge,
-            vaultStore: name == 'Alice' ? aliceVault : null,
+            vaultStore: name == 'Alice' ? aliceVault : name == 'Phone' ? phoneVault : null,
             attachmentRootProvider: name == 'Alice'
                 ? aliceAttachmentRoot
                 : null,
@@ -1289,6 +1366,65 @@ void registerMessengerControllerShard10() {
           },
         );
       }
+
+      test(
+        'M33 serving survives a vault reload across midnight and expires by age',
+        () async {
+          final oldLimit = MessengerController.historyPagesPerHour;
+          addTearDown(() => MessengerController.historyPagesPerHour = oldLimit);
+          final vault = _MemoryVaultStore();
+          var now = DateTime.utc(2026, 12, 27, 21, 35);
+          final (alice, _, phone, _, _, _) = await linkedPair(
+            aliceVault: vault,
+            syncClock: () => now,
+          );
+          final peer = phone.identity!.deviceId;
+          final me = alice.identity!.deviceId;
+          // Let the initial handshake finish. Age the resulting page debits out.
+          for (var i = 0; i < 4; i++) {
+            await alice.pollNow();
+            await phone.pollNow();
+          }
+          now = now.add(const Duration(hours: 2));
+          MessengerController.historyPagesPerHour = 1;
+          Future<void> ask(String tag) async {
+            await phone.sendAccountSyncBatchForTesting(me, [
+              {
+                'type': 'history_req',
+                'chats': [
+                  {'chat': 'saved'},
+                ],
+              },
+              {
+                'type': 'reach',
+                'heard': {tag: 1},
+              },
+            ]);
+            await _waitForIroh(() {
+              unawaited(alice.pollNow());
+              return alice.ownReachForTesting(peer)?[tag] == 1;
+            }, reason: 'history service did not process $tag');
+            await alice.flushPendingChanges();
+          }
+
+          await ask('first');
+          expect(alice.historyPagesServedForTesting(peer), 1);
+          final initial = jsonEncode(vault._snapshot.historyService);
+          expect(initial, isNot('null'));
+          now = now.add(const Duration(minutes: 30));
+          vault._snapshot = VaultSnapshot.fromJson(
+            jsonDecode(jsonEncode(vault._snapshot.toJson())),
+          );
+          await alice.initialize(requireUnlock: true);
+          expect(alice.historyPagesServedForTesting(peer), 1);
+          await ask('refused');
+          expect(jsonEncode(vault._snapshot.historyService), initial);
+          now = now.add(const Duration(minutes: 30));
+          await ask('renewed');
+          expect(alice.historyPagesServedForTesting(peer), 1);
+          expect(jsonEncode(vault._snapshot.historyService), isNot(initial));
+        },
+      );
 
       for (final change in [
         'none',
@@ -1494,6 +1630,13 @@ void registerMessengerControllerShard10() {
               await again.flushPendingChanges();
             });
             expect(again.identity!.connectivity.ownDeviceSync, prefs);
+            // Give allowed categories a real request. Keep the provider's
+            // automatic empty reply from racing the authenticated fixture.
+            network.blockedPairs.add((
+              again.identity!.irohEndpointId!, phone.identity!.irohEndpointId!,
+            ));
+            relay.shouldFailStore = (_, _, _, target, _) => target == phoneId;
+            again.askHistoryForTesting(phoneId);
             final asksBefore = again.historyAsksForTesting;
             final now = DateTime.now().toUtc();
             await phone.sendAccountSyncForTesting(aliceId, {
@@ -1850,11 +1993,12 @@ void registerMessengerControllerShard10() {
           id: 'existing', conversationId: 'conv', senderDeviceId: chat,
           recipientDeviceId: alice.identity!.deviceId, body: 'already imported',
           outbound: false, state: DeliveryState.delivered,
-          createdAt: DateTime.now().toUtc()).toJson());
+          createdAt: alice.identity!.createdAt).toJson());
+        final bound = alice.identity!.createdAt.add(const Duration(seconds: 1));
         void page(String id, int count) {
           alice.importHistoryPageForTesting(peer, {
             'chat': chat, 'messages': List.filled(count, row), 'more': true,
-            'cursor': {'at': '2026-01-02T00:00:00Z', 'id': id},
+            'cursor': {'at': bound.toIso8601String(), 'id': id},
           });
         }
         final asks = alice.historyAsksForTesting;
@@ -1953,6 +2097,36 @@ void registerMessengerControllerShard10() {
           expect(alice.historyAsksForTesting, original + count * 2);
         });
       }
+
+      test('ordinary history retry keeps the original deadline after a partial wait', () async {
+        final (alice, _, phone, _, _, advance) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final peer = phone.identity!.deviceId;
+        alice.forgetHistoryAsksForTesting();
+        alice.askHistoryForTesting(peer);
+        final sent = alice.historyAsksForTesting;
+        final timeout = MessengerController.historyAskTimeout;
+        final elapsed = timeout ~/ 3;
+        advance(elapsed);
+        final remaining = timeout - elapsed;
+        final timers = <Timer>[];
+        runZoned(
+          () => alice.expireHistoryAsksForTesting(peer),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, delay, callback) {
+              final timer = parent.createTimer(zone, delay, callback);
+              if (delay == remaining) timers.add(timer);
+              return timer;
+            },
+          ),
+        );
+        expect(alice.historyAsksForTesting, sent);
+        expect(timers, hasLength(1));
+        advance(remaining);
+        alice.expireHistoryAsksForTesting(peer);
+        expect(timers.single.isActive, isFalse);
+        expect(alice.historyAsksForTesting, sent + 2);
+      });
 
       test('ordinary history retry preserves another linked peer', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
@@ -2310,6 +2484,7 @@ void registerMessengerControllerShard10() {
           ]);
           await alice.initialize();
           alice.forgetHistoryAsksForTesting();
+          alice.askHistoryForTesting(peer);
           final unread = alice.unreadCountFor(chat);
           expect(unread, saved ? 0 : 1);
           final beforeRevision = alice.conversationRevision.value;
@@ -2435,6 +2610,18 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      // A stale link must not write even the reach marker in the same
+      // bundle. Observe completion independently, then check its effects.
+      Completer<void> syncDispatch(MessengerController receiver, String first) {
+        final done = Completer<void>();
+        receiver.afterOwnSyncDispatchForTesting = (type) {
+          if (type != first) return;
+          receiver.afterOwnSyncDispatchForTesting = null;
+          done.complete();
+        };
+        return done;
+      }
+
       for (final change in ['same profile', 'revoke then restore']) {
         test('history dispatch after decrypt and $change', () async {
           final vault = _MemoryVaultStore();
@@ -2475,6 +2662,7 @@ void registerMessengerControllerShard10() {
             return alice.ownReachForTesting(peer)?[id] == 123;
           }, reason: 'control after $id not processed');
           late int before;
+          final dispatched = syncDispatch(alice, 'history_req');
           final pending = send('old');
           try {
             await _waitForIroh(() {
@@ -2493,7 +2681,14 @@ void registerMessengerControllerShard10() {
             release.complete();
           }
           await pending;
-          await received('old');
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return dispatched.isCompleted;
+          }, reason: 'initial history dispatch did not finish');
+          expect(
+            alice.ownReachForTesting(peer)?['old'],
+            change == 'same profile' ? 123 : null,
+          );
           final count = alice.historyPagesServedForTesting(peer);
           expect(count - before, change == 'same profile' ? 1 : 0);
           await send('fresh');
@@ -2551,7 +2746,9 @@ void registerMessengerControllerShard10() {
             createdAt: now,
           );
           var waited = false;
+          final dispatched = syncDispatch(alice, 'sent');
           alice.forgetHistoryAsksForTesting();
+          alice.askHistoryForTesting(peer);
           duringWait = () async {
             if (revoke) await alice.revokeAccountDevice(peer);
             waited = true;
@@ -2583,8 +2780,12 @@ void registerMessengerControllerShard10() {
           ]);
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(peer)?['history-sentinel'] == 123;
-          }, reason: 'control after history was not processed');
+            return dispatched.isCompleted;
+          }, reason: 'mixed history dispatch did not finish');
+          expect(
+            alice.ownReachForTesting(peer)?['history-sentinel'],
+            revoke ? null : 123,
+          );
           expect(waited, isTrue);
           expect(alice.accountDevices!.deviceFor(peer) == null, revoke);
           final rows = alice.messagesFor(me);
@@ -2849,6 +3050,19 @@ void registerMessengerControllerShard10() {
           if (!optOut && !seed) expect(duplicateChecked, isTrue);
           expect(await existing.readAsBytes(), seed ? [1, 2, 3, 4, 5] : [0, 0, 0]);
           expect(alice.attachmentAwaitingAcceptance(file.id), seed);
+          if (seed) {
+            // An explicit choice authorizes a transfer, never truncation
+            // of a partial which belongs to a different journal.
+            await alice.acceptIncomingAttachment(file.id);
+            expect(alice.attachmentAwaitingAcceptance(file.id), isTrue);
+            expect(await existing.readAsBytes(), [1, 2, 3, 4, 5]);
+            if (!optOut) {
+              await existing.rename('${existing.path}.preserved');
+              await alice.acceptIncomingAttachment(file.id);
+              expect(alice.attachmentAwaitingAcceptance(file.id), isFalse);
+              expect(await existing.readAsBytes(), [0, 0, 0]);
+            }
+          }
           expect(
             alice.messagesFor(bobId).any((m) => m.id == 'after-wait'),
             optOut ? isFalse : isTrue,
@@ -5297,8 +5511,25 @@ void registerMessengerControllerShard10() {
                 {'chat': chat, 'cursor': cursor(chat)},
             ],
           };
+          // The cursor requests are created while processing the first
+          // envelope. No event in that envelope can answer either request.
           await phone.sendAccountSyncBatchForTesting(me, [
             page('saved'), page(direct),
+            wait,
+            if (change == 'finish')
+              {'type': 'history_page', 'chat': 'saved', 'messages': [], 'more': false},
+            if (change == 'advance')
+              {...page('saved'), 'cursor': {'at': at, 'id': 'older'}},
+            {'type': 'reach', 'heard': {'cursor-ready': 122}},
+          ]);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return alice.ownReachForTesting(peer)?['cursor-ready'] == 122;
+          }, reason: 'initial cursor bundle not processed');
+          expect(next, isEmpty);
+          expect(alice.pendingHistoryWaitsForTesting, 0);
+          expect(alice.ownSyncStatus().peers.single.asked, 2);
+          await phone.sendAccountSyncBatchForTesting(me, [
             // Neither a mismatched echo nor a duplicate can own another timer.
             {'type': 'history_wait', 'seconds': 10, 'chats': [
               {'chat': direct, 'cursor': cursor('wrong')},
@@ -5804,6 +6035,67 @@ void registerMessengerControllerShard10() {
                 phone.ownSyncStatus().peers.single.queued == 0;
           }, reason: 'initial history incomplete');
 
+      test('M29 concurrent revocations retain settings and all signed removals', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
+        await idleHistory(alice, phone);
+        final id = phone.identity!.deviceId;
+        final initial = alice.accountDevices!;
+        final first = alice.revokeAccountDevice(id);
+        final second = alice.revokeAccountDevice('dev-lost');
+        final prefs = alice.identity!.connectivity;
+        final disabled = prefs.ownDeviceSync.withCategory(
+          SyncCategory.contacts,
+          SyncAmount.off,
+        );
+        await Future.wait([
+          first,
+          second,
+          alice.updateGlobalConnectivity(prefs.copyWith(ownDeviceSync: disabled)),
+        ]);
+        await alice.flushPendingChanges();
+        for (final me in [alice.identity!, (await vault.load()).identity!]) {
+          final signed = AccountDeviceList.fromJson(me.accountDeviceList)!;
+          expect(signed.version, initial.version + 2);
+          expect(signed.deviceFor(id), isNull);
+          expect(signed.revoked.keys, containsAll([id, 'dev-lost']));
+          expect(await signed.verify(me.accountKeyPublicBase64!), isTrue);
+          expect(me.connectivity.ownDeviceSync.allows(SyncCategory.contacts), isFalse);
+        }
+        expect(alice.ownDevices, isEmpty);
+      });
+
+      test('M29 parallel signed lists preserve independent revocations', () async {
+        final (alice, _, phone, _, _, advance) = await linkedPair();
+        await idleHistory(alice, phone);
+        advance(const Duration(hours: 25));
+        final me = phone.identity!;
+        final keys = AccountKeys(
+          publicKeyBase64: me.accountKeyPublicBase64!,
+          privateKeyBase64: me.accountKeyPrivateBase64!,
+        );
+        final initial = alice.accountDevices!;
+        final lists = [
+          for (final id in ['dev-left', 'dev-right'])
+            await AccountDeviceList.issue(
+              account: keys,
+              accountId: me.accountId,
+              version: initial.version + 1,
+              devices: initial.devices,
+              revoked: {id: DateTime.now().toUtc()},
+              issuedAt: DateTime.now().toUtc(),
+            ),
+        ];
+        await Future.wait([
+          for (final list in lists)
+            alice.receiveOwnDeviceListForTesting(me.deviceId, {'devices': list.toJson()}),
+        ]);
+        final merged = alice.accountDevices!;
+        expect(merged.version, initial.version + 2);
+        expect(merged.revoked.keys, containsAll(['dev-left', 'dev-right']));
+        expect(await merged.verify(keys.publicKeyBase64), isTrue);
+      });
+
       for (final change in ['paused', 'unconfirmed', 'restart', 'clock', 'cap', 'off', 'pending', 'queued', 'replay', 'reset']) {
         test('explicit Saved request refuses $change without disturbing other asks', () async {
           late MessengerController current;
@@ -5867,6 +6159,2174 @@ void registerMessengerControllerShard10() {
             expect(phone.historyAsksForTesting, before);
           }
         });
+      }
+
+      Future<RelayEnvelope> historyEnvelope(
+        MessengerController sender, String target, String id, Map<String, Object?> event,
+      ) {
+        final identity = sender.identity!;
+        final crypto = CryptoService(identityProvider: () => identity);
+        return crypto.encryptPayloadEnvelope(
+          kind: 'account_sync', messageId: id,
+          conversationId: crypto.conversationIdFor(target),
+          senderAccountId: identity.accountId, senderDeviceId: identity.deviceId,
+          recipientDeviceId: target,
+          contact: sender.ownDevices.singleWhere((c) => c.deviceId == target),
+          plaintext: jsonEncode({'events': [event]}),
+          createdAt: identity.createdAt,
+        );
+      }
+
+      final runLegacy = legacyHistoryForTesting;
+      if (runLegacy != null) {
+        test('M33 public history exchanges Saved, direct and mirrored group pages', () async {
+          final root = await Directory.systemTemp.createTemp('mixed-history-');
+          addTearDown(() => root.delete(recursive: true));
+          final left = _MemoryVaultStore();
+          final right = _MemoryVaultStore();
+          final (alice, bob, phone, network, relay, _) = await linkedPair(
+            aliceVault: left,
+            phoneVault: right,
+          );
+          await idleHistory(alice, phone);
+          final group = await alice.createGroup(
+            title: 'Mixed version history',
+            members: [alice.contacts.single],
+          );
+          final mirror = 'group:${group.groupId}';
+          final direct = bob.identity!.deviceId;
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(bob.pollNow());
+            unawaited(phone.pollNow());
+            return phone.groups.any((g) =>
+                g.groupId == group.groupId &&
+                g.mirroredVia == alice.identity!.deviceId);
+          }, reason: 'Missing initial group mirror');
+          final a = alice.identity!;
+          final b = phone.identity!;
+          network.blockedPairs.addAll([
+            (a.irohEndpointId!, b.irohEndpointId!),
+            (b.irohEndpointId!, a.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, target, _) =>
+              target == a.deviceId || target == b.deviceId;
+          // Start with a real link but no advertised support for request ids.
+          // Only the historical controller runs on the other side from here.
+          await alice.flushPendingChanges();
+          await phone.flushPendingChanges();
+          final seed = await left.load();
+          await left.save(seed.copyWith(
+            contacts: [
+              for (final c in seed.contacts)
+                if (c.ownDevice)
+                  c.copyWith(
+                    featureCapabilityVersion: 1,
+                    featureCapabilities: const [],
+                  )
+                else
+                  c,
+            ],
+            pendingAckDeliveries: const [],
+            historyRecovery: const [],
+          ));
+          await alice.initialize();
+          final old = _HistoryDisk(root);
+          await old.save((await right.load()).copyWith(
+            pendingAckDeliveries: const [],
+            historyRecovery: const [],
+          ));
+          await alice.sendMessage(
+            contact: alice.savedMessagesContact!,
+            body: 'Saved by current controller',
+          );
+          await alice.sendMessage(
+            contact: alice.contacts.single,
+            body: 'Mixed direct message',
+          );
+          await alice.sendGroupMessage(
+            groupId: group.groupId,
+            body: 'Mixed group message',
+          );
+          alice.askHistoryForTesting(b.deviceId);
+          Future<Map<String, dynamic>> take(String type, String chat) async {
+            List<Map<String, dynamic>> pending() => alice
+                .queuedSyncEventsForTesting(type, b.deviceId)
+                .where((event) => type == 'history_req'
+                    ? (event['chats'] as List).single['chat'] == chat
+                    : event['chat'] == chat)
+                .toList();
+            await _waitForIroh(() => pending().isNotEmpty, reason: 'current $type');
+            return pending().single;
+          }
+
+          final ask = await take('history_req', 'saved');
+          expect((ask['chats'] as List).single, {'chat': 'saved'});
+          final outgoing = await historyEnvelope(alice, b.deviceId, 'ask-current', ask);
+          final served = <String>{};
+          final reply = await runLegacy(root, a.deviceId, outgoing.toJson(), (chat, request) async {
+            expect(['saved', direct, mirror], contains(chat));
+            expect(served.add(chat), isTrue);
+            await alice.processEnvelopesForTesting([
+              RelayEnvelope.fromJson(request),
+            ], failOnProcessingError: true);
+            final page = await take('history_page', chat);
+            expect(page.containsKey('rid'), isFalse);
+            expect(page['more'], isFalse);
+            final texts = (page['messages'] as List)
+                .map((item) => jsonDecode(item as String)['body']);
+            expect(texts, contains(chat == mirror
+                ? 'Mixed group message'
+                : chat == direct
+                ? 'Mixed direct message'
+                : 'Saved by current controller'));
+            return (await historyEnvelope(
+              alice, b.deviceId, 'page-current-${served.length}', page,
+            )).toJson();
+          });
+          expect(served, {'saved', direct, mirror});
+          final received = RelayEnvelope.fromJson(reply);
+          final initial = alice.ownSyncStatus().peers.single.asked;
+          expect(initial, 3);
+          await alice.processEnvelopesForTesting([received], failOnProcessingError: true);
+          expect(alice.ownSyncStatus().peers.single.asked, initial - 1);
+          await alice.flushPendingChanges();
+          for (final image in [await left.load(), await old.load()]) {
+            final groups = image.conversations.where((c) => c.kind == ConversationKind.group);
+            final directs = image.conversations.where((c) => c.peerDeviceId == direct);
+            expect(groups.expand((c) => c.messages)
+                .where((m) => m.body == 'Mixed group message'), hasLength(1));
+            expect(directs.expand((c) => c.messages)
+                .where((m) => m.body == 'Mixed direct message'), hasLength(1));
+            final notes = image.conversations.expand((c) => c.messages)
+                .where((m) => m.body.startsWith('Saved by '));
+            expect(notes.map((m) => m.body), unorderedEquals([
+              'Saved by public controller',
+              'Saved by current controller',
+            ]));
+          }
+        });
+      }
+
+      const profileSamples = int.fromEnvironment('CONEST_PAGE_SAMPLES');
+      if (Platform.environment['CONEST_CHECK_MODE'] != null || profileSamples > 0) {
+        Future<void> benchmark(int pages, int sample) async {
+          final root = await Directory.systemTemp.createTemp('m33-pages-');
+          addTearDown(() => root.delete(recursive: true));
+          final disk = _HistoryDisk(root);
+          final (alice, _, phone, network, relay, _) = await linkedPair(aliceVault: disk);
+          await idleHistory(alice, phone);
+          final a = alice.identity!;
+          final b = phone.identity!;
+          network.blockedPairs.addAll([
+            (a.irohEndpointId!, b.irohEndpointId!),
+            (b.irohEndpointId!, a.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, to, _) => to == b.deviceId;
+          alice.askHistoryForTesting(b.deviceId);
+          await _waitForIroh(() =>
+              alice.queuedSyncEventsForTesting('history_req', b.deviceId).length == 2);
+          final envelopes = <RelayEnvelope>[];
+          for (var n = 0; n < pages; n++) {
+            final rows = List.generate(50, (j) {
+              final i = 50 * n + j;
+              return ChatMessage(id: 'row-$i', conversationId: 'conv',
+                  senderDeviceId: a.deviceId, recipientDeviceId: a.deviceId,
+                  body: 'Linked history benchmark row $i', outbound: true,
+                  state: DeliveryState.delivered,
+                  createdAt: a.createdAt.subtract(Duration(seconds: i + 1)));
+            });
+            envelopes.add(await historyEnvelope(phone, a.deviceId, 'page-$n', {
+              'type': 'history_page', 'chat': 'saved',
+              'messages': rows.map((r) => jsonEncode(r.toJson())).toList(),
+              'more': n != pages - 1,
+              if (n != pages - 1) 'cursor': {
+                'id': rows.last.id, 'at': rows.last.createdAt.toIso8601String(),
+              },
+            }));
+          }
+          await alice.flushPendingChanges();
+          final initial = alice.historyAsksForTesting;
+          final start = alice.historyCoreForTesting;
+          int cpu() {
+            final fields = File('/proc/self/stat').readAsStringSync().split(') ').last.split(' ');
+            return int.parse(fields[11]) + int.parse(fields[12]);
+          }
+          disk.durations.clear();
+          disk.captureUs.clear();
+          disk.reused.clear();
+          const compare = bool.fromEnvironment('CONEST_VERIFY_PAGE_JSON');
+          late VaultSnapshot last;
+          if (compare) disk.before = (snapshot) async { last = snapshot; };
+          var notifications = 0;
+          alice.addListener(() => notifications++);
+          final ticks = cpu();
+          final pagesUs = <int>[];
+          final time = Stopwatch()..start();
+          for (final page in envelopes) {
+            final at = time.elapsedMicroseconds;
+            await alice.processEnvelopesForTesting([page], failOnProcessingError: true);
+            pagesUs.add(time.elapsedMicroseconds - at);
+          }
+          await alice.flushPendingChanges();
+          time.stop();
+          final used = cpu() - ticks;
+          final rss = ProcessInfo.currentRss;
+          final read = Stopwatch()..start();
+          final data = await _HistoryDisk(root).load();
+          read.stop();
+          final messages = data.conversations.expand((c) => c.messages)
+              .where((m) => m.id.startsWith('row-'));
+          expect(messages.length, pages * 50);
+          expect(messages.map((m) => m.id).toSet(), hasLength(pages * 50));
+          expect(alice.historyAsksForTesting - initial, pages - 1);
+          expect(alice.ownSyncStatus().peers.single.asked, 1);
+          final core = alice.historyCoreForTesting;
+          final mode = Platform.environment['CONEST_CHECK_MODE'];
+          if (mode != null) expect(core.$1, mode == 'native' || mode == 'full');
+          expect(core.$3 - start.$3, pages);
+          expect(core.$4 - start.$4, pages);
+          final codec = Platform.environment['CONEST_ENVELOPE_NATIVE'];
+          if (codec != null) expect(VaultEnvelope.isNative, codec == '1');
+          expect(disk.durations, hasLength(pages));
+          if (compare) {
+            // Diagnostics run separately from timing comparisons. Compare
+            // both encoders on exactly the snapshot given to the writer,
+            // then check the authenticated bytes actually stored.
+            final direct = last.toJson();
+            final expected = jsonEncode(direct);
+            final deferred = jsonEncode(last.captureForVaultWorker());
+            expect(expected == deferred, isTrue, reason: 'Captured rows differ');
+            final key = FileVaultKeyProvider(
+              fileProvider: () async => File('${root.path}/key'),
+            );
+            final raw = await VaultEnvelope.decode(
+              await File('${root.path}/vault').readAsBytes(),
+              key: await key.readOrCreateKey(),
+            );
+            expect(utf8.decode(raw) == expected, isTrue, reason: 'Stored rows differ');
+            // Emit lengths only, never actual vault contents.
+            // ignore: avoid_print
+            print('M33_LENGTHS ${jsonEncode({
+              for (final entry in direct.entries)
+                entry.key: utf8.encode(jsonEncode(entry.value)).length,
+            })}');
+          }
+          // ignore: avoid_print
+          print('M33_BENCH ${jsonEncode({
+            'sample': sample, 'notifications': notifications,
+            'envelope': VaultEnvelope.isNative,
+            'worker_rows': const bool.fromEnvironment('CONEST_VAULT_WORKER_ROWS'),
+            'parallel': const bool.fromEnvironment('CONEST_VAULT_PARALLEL'),
+            'capture_us': disk.captureUs,
+            'row_checks': const bool.fromEnvironment('CONEST_VAULT_ROW_CHECKS'),
+            'reused_bytes': disk.reused,
+            'vault_bytes': await File('${root.path}/vault').length(),
+            'rows': messages.length, 'pages': envelopes.length,
+            'native': core.$1, 'commands': core.$2 - start.$2,
+            'page_us': pagesUs, 'save_samples_us': disk.durations,
+            'elapsed_us': time.elapsedMicroseconds, 'cpu_ticks': used, 'rss': rss,
+            'max_rss': ProcessInfo.maxRss, 'reopen_us': read.elapsedMicroseconds,
+            'writes': disk.durations.length,
+            'save_us': disk.durations.fold<int>(0, (a, b) => a + b),
+          })}');
+        }
+
+        if (Platform.environment['CONEST_CHECK_MODE'] != null) {
+          test('M33 encrypted page benchmark', () => benchmark(10, 0));
+        }
+        if (profileSamples > 0) {
+          const pages = int.fromEnvironment('CONEST_PAGE_COUNT', defaultValue: 10);
+          RangeError.checkValueInInterval(profileSamples, 1, 32);
+          RangeError.checkValueInInterval(pages, 1, 40);
+          for (var n = 0; n < profileSamples; n++) {
+            test('M33 repeated encrypted pages $n', () => benchmark(pages, n));
+          }
+        }
+      }
+
+      for (final saved in [false, true]) {
+        final scope = saved ? 'Saved' : 'direct';
+        test('history range rejects crossed $scope replies before import', () async {
+          final vault = _DelayedVaultStore();
+          final (alice, bob, phone, network, relay, advance) =
+              await linkedPair(aliceVault: vault);
+          await idleHistory(alice, phone);
+          final self = alice.identity!.deviceId;
+          final peer = phone.identity!.deviceId;
+          final chat = saved ? 'saved' : bob.identity!.deviceId;
+          final id = saved ? self : chat;
+          network.blockedPairs.addAll([
+            (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!),
+            (phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+          alice.askHistoryForTesting(peer);
+          await _waitForIroh(
+            () => alice.queuedSyncEventsForTesting('history_req', peer).length == 2,
+            reason: 'initial requests not held',
+          );
+          await alice.flushPendingChanges();
+          final start = alice.historyAsksForTesting;
+          final at = alice.identity!.createdAt.toUtc().add(
+            saved ? const Duration(hours: 1) : const Duration(minutes: -1),
+          );
+          String row(String key, {int offset = 0}) => jsonEncode(ChatMessage(
+            id: key, conversationId: 'conv', senderDeviceId: id,
+            recipientDeviceId: self, body: key, outbound: saved,
+            state: DeliveryState.delivered,
+            createdAt: at.add(Duration(microseconds: offset)),
+          ).toJson());
+          Future<void> page(List<String> rows, {String? tail, bool more = false}) async {
+            final offset = relay.storedEnvelopes.length;
+            await phone.sendAccountSyncBatchForTesting(self, [
+              {
+                'type': 'history_page', 'chat': chat, 'messages': rows, 'more': more,
+                if (tail != null) 'cursor': {'at': at.toIso8601String(), 'id': tail},
+              },
+            ]);
+            final reply = relay.storedEnvelopes.skip(offset).firstWhere(
+              (e) => e.kind == 'account_sync' && e.senderDeviceId == peer,
+            );
+            await alice.processEnvelopesForTesting([reply], failOnProcessingError: true);
+          }
+          int active() => alice.ownSyncStatus().peers.single.asked;
+          Iterable<String> ids() => alice.messagesFor(id).map((m) => m.id);
+          await page([row('middle')], tail: 'middle', more: true);
+          expect(alice.historyAsksForTesting, start + 1);
+          expect(ids(), contains('middle'));
+          if (saved) {
+            // A future timestamp must be compared before local clamping.
+            await page([row('early'), row('ahead', offset: 1)], tail: 'early', more: true);
+          } else {
+            // Even a duplicate row can close a later slot.
+            await page([row('middle')]);
+          }
+          expect(active(), 2);
+          expect(alice.historyAsksForTesting, start + 1);
+          expect(ids(), isNot(contains('early')));
+          expect(ids(), isNot(contains('ahead')));
+          advance(MessengerController.historyAskTimeout);
+          alice.expireHistoryAsksForTesting(peer);
+          expect(alice.historyAsksForTesting, start + 3);
+          await page([], tail: 'middle');
+          expect(active(), 2);
+          await page([row('early'), row('newer')]);
+          expect(active(), 2);
+          expect(ids(), isNot(contains('early')));
+          expect(ids(), isNot(contains('newer')));
+          await page([row('earlier'), row('z', offset: -1)]);
+          expect(active(), 1);
+          expect(ids(), containsAll(['middle', 'earlier', 'z']));
+          expect(vault._snapshot.conversations.expand((c) => c.messages)
+              .where((m) => m.id == 'earlier'), hasLength(1));
+        });
+      }
+
+      test('history range charges rejected replays until the direct cap', () async {
+        final (alice, bob, phone, _, _, _) = await linkedPair();
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final chat = bob.identity!.deviceId;
+        final peer = phone.identity!.deviceId;
+        alice.forgetHistoryAsksForTesting();
+        final row = jsonEncode(ChatMessage(
+          id: 'outside', conversationId: 'conv', senderDeviceId: chat,
+          recipientDeviceId: alice.identity!.deviceId, body: 'late',
+          outbound: false, state: DeliveryState.delivered,
+          createdAt: alice.identity!.createdAt,
+        ).toJson());
+        final bound = alice.identity!.createdAt.subtract(const Duration(seconds: 1));
+        alice.importHistoryPageForTesting(peer, {
+          'chat': chat, 'messages': [], 'more': true,
+          'cursor': {'at': bound.toIso8601String(), 'id': 'b'},
+        });
+        for (var n = 1; n <= 10; n++) {
+          expect(alice.importHistoryPageForTesting(peer, {
+            'chat': chat, 'messages': List.filled(50, row), 'more': false,
+          }), isFalse);
+          expect(alice.ownSyncStatus().peers.single.asked, n < 10 ? 1 : 0);
+        }
+        expect(alice.messagesFor(chat).where((m) => m.id == 'outside'), isEmpty);
+      });
+
+      test('history range drops a page when a retry takes its slot during parsing', () async {
+        void Function()? interrupt;
+        final (alice, _, phone, _, _, advance) = await linkedPair(onClock: () {
+          final callback = interrupt;
+          interrupt = null;
+          callback?.call();
+        });
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final peer = phone.identity!.deviceId;
+        alice.forgetHistoryAsksForTesting();
+        alice.importHistoryPageForTesting(peer, {
+          'chat': 'saved', 'messages': [], 'more': true,
+          'cursor': {'at': '2026-01-02T00:00:00Z', 'id': 'b'},
+        });
+        final asks = alice.historyAsksForTesting;
+        advance(MessengerController.historyAskTimeout);
+        interrupt = () => alice.expireHistoryAsksForTesting(peer);
+        alice.importHistoryPageForTesting(peer, {
+          'chat': 'saved', 'messages': [], 'more': false,
+        });
+        expect(alice.historyAsksForTesting, asks + 1);
+        expect(alice.ownSyncStatus().peers.single.asked, 1);
+        // No proof of the range when the bounded parser cannot see all rows.
+        alice.importHistoryPageForTesting(peer, {
+          'chat': 'saved',
+          'messages': List.filled(MessengerController.historyPageMessages * 2 + 1, null),
+          'more': false,
+        });
+        expect(alice.ownSyncStatus().peers.single.asked, 1);
+      });
+
+      test(
+        'M33 authenticated history quota survives restart and rolls over only once',
+        () async {
+          final root = await Directory.systemTemp.createTemp('m33-daily-');
+          addTearDown(() => root.delete(recursive: true));
+          final disk = _HistoryDisk(root);
+          final (alice, _, phone, network, relay, advance) = await linkedPair(
+            aliceVault: disk,
+          );
+          await idleHistory(alice, phone);
+          final me = alice.identity!;
+          final other = phone.identity!;
+          final peer = other.deviceId;
+          network.blockedPairs.addAll([
+            (me.irohEndpointId!, other.irohEndpointId!),
+            (other.irohEndpointId!, me.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, target, _) => target == peer;
+          Future<void> deliver(String key) async {
+            alice.askHistoryForTesting(peer);
+            final row = ChatMessage(
+              id: key,
+              conversationId: 'self',
+              body: key,
+              senderDeviceId: me.deviceId,
+              recipientDeviceId: me.deviceId,
+              outbound: true,
+              state: DeliveryState.delivered,
+              createdAt: me.createdAt,
+            );
+            final page = await historyEnvelope(phone, me.deviceId, key, {
+              'type': 'history_page',
+              'chat': 'saved',
+              'more': false,
+              'rid': ?alice.historyRequestIdForTesting(peer, 'saved'),
+              'messages': [jsonEncode(row.toJson())],
+            });
+            await alice.processEnvelopesForTesting([
+              page,
+            ], failOnProcessingError: true);
+            await alice.flushPendingChanges();
+          }
+
+          await deliver('day-one');
+          final snapshot = await disk.load();
+          final record = snapshot.syncQuota as List;
+          final row = (record[3] as List).single as List;
+          expect(row[1], greaterThan(0));
+          expect(row[0], isNot(peer));
+          expect(
+            alice.messagesFor(me.deviceId).any((m) => m.id == 'day-one'),
+            isTrue,
+          );
+          // An existing other sibling has already spent the account ceiling.
+          final exhausted = [
+            1,
+            record[1],
+            record[2],
+            [
+              ['a' * 64, 32 * 1024 * 1024, 0, 0, 0],
+            ],
+          ];
+          await disk.save(snapshot.copyWith(syncQuota: exhausted));
+          await alice.initialize();
+          await deliver('blocked');
+          expect(
+            alice.messagesFor(me.deviceId).any((m) => m.id == 'blocked'),
+            isFalse,
+          );
+          expect(alice.ownSyncStatus().peers.single.asked, 2);
+          final locked = await disk.load();
+          expect(locked.syncQuota, exhausted);
+          advance(const Duration(days: 1));
+          await deliver('day-two');
+          expect(
+            alice.messagesFor(me.deviceId).any((m) => m.id == 'day-two'),
+            isTrue,
+          );
+          final next = (await disk.load()).syncQuota as List;
+          expect(next[2], record[2] + 1);
+          expect((next[3] as List).single[0], row[0]);
+          advance(const Duration(days: -1));
+          await deliver('adjusted');
+          final adjusted = (await disk.load()).syncQuota as List;
+          expect(adjusted[2], next[2]);
+          expect(
+            (adjusted[3] as List).single[1],
+            greaterThan((next[3] as List).single[1]),
+          );
+        },
+      );
+
+      if (const bool.fromEnvironment('CONEST_M33_HISTORY_IDS')) {
+        for (final scenario in [
+          'legacy',
+          'negotiated',
+          'malformed range',
+          'restart',
+          'retry',
+          'withdrawn',
+        ]) {
+          test('M33 history token $scenario over authenticated sync', () async {
+            final root = await Directory.systemTemp.createTemp('m33-request-');
+            addTearDown(() => root.delete(recursive: true));
+            final left = _HistoryDisk(
+              await Directory('${root.path}/left').create(),
+            );
+            final right = _HistoryDisk(
+              await Directory('${root.path}/right').create(),
+            );
+            final (alice, _, phone, network, relay, advance) = await linkedPair(
+              aliceVault: left,
+              phoneVault: right,
+            );
+            await idleHistory(alice, phone);
+            final me = alice.identity!;
+            final peer = phone.identity!;
+            final from = peer.deviceId;
+            final to = me.deviceId;
+            network.blockedPairs.addAll([
+              (me.irohEndpointId!, peer.irohEndpointId!),
+              (peer.irohEndpointId!, me.irohEndpointId!),
+            ]);
+            relay.shouldFailStore = (_, _, _, target, _) =>
+                target == to || target == from;
+            Future<void> configure(
+              _HistoryDisk store,
+              MessengerController app,
+              bool enabled,
+            ) async {
+              await app.flushPendingChanges();
+              final snapshot = await store.load();
+              await store.save(
+                snapshot.copyWith(
+                  contacts: [
+                    for (final c in snapshot.contacts)
+                      if (c.ownDevice)
+                        c.copyWith(
+                          featureCapabilityVersion: 1,
+                          featureCapabilities: [
+                            if (enabled) ApplicationCapability.ownHistoryRequestV1,
+                          ],
+                        )
+                      else
+                        c,
+                  ],
+                ),
+              );
+              await app.initialize();
+            }
+
+            final tagged = scenario != 'legacy';
+            await configure(left, alice, tagged);
+            await configure(right, phone, tagged);
+            List<Map<String, dynamic>> asks() => [
+              for (final event in alice.queuedSyncEventsForTesting(
+                'history_req',
+                from,
+              ))
+                if ((event['chats'] as List).single['chat'] == 'saved') event,
+            ];
+            Future<Map<String, dynamic>> issue({bool retry = false}) async {
+              final prior = asks().length;
+              if (retry) {
+                advance(MessengerController.historyAskTimeout);
+                alice.expireHistoryAsksForTesting(from);
+              } else {
+                alice.askHistoryForTesting(from);
+              }
+              await _waitForIroh(() => asks().length > prior);
+              return asks().last;
+            }
+
+            String? rid(Map<String, dynamic> event) =>
+                (event['chats'] as List).single['rid'] as String?;
+            final first = await issue();
+            final id = rid(first);
+            if (tagged) {
+              expect(id, matches(RegExp(r'^req-[0-9a-f]{20}$')));
+            } else {
+              expect((first['chats'] as List).single, {'chat': 'saved'});
+            }
+            if (scenario == 'malformed range') {
+              final charged = phone.historyPagesServedForTesting(to);
+              final at = me.createdAt.toUtc().toIso8601String();
+              final request = {'chat': 'saved', 'rid': id};
+              final cursors = [
+                null,
+                0,
+                {'id': 'missing-time'},
+                {'at': 'invalid'},
+                {'at': at, 'id': 42},
+                {'at': at, 'id': null},
+                {'at': at, 'id': 'x' * 161},
+              ];
+              await phone.processEnvelopesForTesting([
+                await historyEnvelope(alice, from, 'ask-malformed', {
+                  'type': 'history_req',
+                  'chats': [
+                    for (final cursor in cursors) {...request, 'cursor': cursor},
+                  ],
+                }),
+              ], failOnProcessingError: true);
+              expect(phone.historyPagesServedForTesting(to), charged);
+              await phone.processEnvelopesForTesting([
+                await historyEnvelope(alice, from, 'ask-duplicate', {
+                  'type': 'history_req',
+                  'chats': [
+                    {...request, 'cursor': {'at': at, 'id': 'older'}},
+                    request,
+                  ],
+                }),
+              ], failOnProcessingError: true);
+              expect(phone.historyPagesServedForTesting(to), charged + 1);
+              return;
+            }
+            await phone.processEnvelopesForTesting([
+              await historyEnvelope(alice, from, 'ask-original', first),
+            ], failOnProcessingError: true);
+            List<Map<String, dynamic>> replies() => phone
+                .queuedSyncEventsForTesting('history_page', to)
+                .where((p) => p['chat'] == 'saved')
+                .toList();
+            await _waitForIroh(() => replies().isNotEmpty);
+            final original = replies().last;
+            expect(original['rid'], id);
+            expect(original['more'], isFalse);
+            var app = alice;
+            var serial = 0;
+            Future<void> receive(Map<String, Object?> event) async {
+              final envelope = await historyEnvelope(
+                phone,
+                to,
+                'reply-${serial++}',
+                event,
+              );
+              await app.processEnvelopesForTesting([
+                envelope,
+              ], failOnProcessingError: true);
+            }
+
+            int active() => app.ownSyncStatus().peers.single.asked;
+            expect(active(), 2);
+            if (!tagged) {
+              expect(original.containsKey('rid'), isFalse);
+              await receive({...original, 'rid': 'req-${'0' * 20}'});
+              expect(active(), 2);
+              await receive(original);
+              expect(active(), 1);
+              return;
+            }
+            if (scenario == 'restart' || scenario == 'withdrawn') {
+              await alice.flushPendingChanges();
+              final copy = await Directory('${root.path}/restore').create();
+              for (final name in ['key', 'vault']) {
+                await File('${left.folder.path}/$name').copy('${copy.path}/$name');
+              }
+              final store = _HistoryDisk(copy);
+              final image = await store.load();
+              final request = (image.historyRecovery.single['active'] as List)
+                  .singleWhere((r) => r['chat'] == 'saved');
+              expect(request['rid'], id);
+              if (scenario == 'withdrawn') {
+                await store.save(
+                  image.copyWith(
+                    contacts: [
+                      for (final c in image.contacts)
+                        c.ownDevice ? c.copyWith(featureCapabilities: const []) : c,
+                    ],
+                  ),
+                );
+              }
+              app = await _createController(
+                relayClient: _FakeRelayClient(),
+                displayName: 'restored',
+                createIdentity: false,
+                vaultStore: store,
+                transportRegistryFactory: _InProcessIrohNetwork().registry,
+              );
+              addTearDown(() async {
+                app.dispose();
+                await app.flushPendingChanges();
+              });
+              if (scenario == 'withdrawn') {
+                expect(active(), 0);
+                await receive(original);
+                expect(active(), 0);
+                return;
+              }
+              expect(active(), 2);
+              await receive({...original}..remove('rid'));
+              expect(active(), 2);
+              await receive(original);
+              expect(active(), 1);
+              return;
+            }
+            final replacement = await issue(retry: scenario == 'retry');
+            final next = rid(replacement);
+            expect(next, isNotNull);
+            expect(next, isNot(id));
+            await receive(original);
+            await receive({...original}..remove('rid'));
+            await receive({...original, 'rid': null});
+            await receive({...original, 'rid': 'req-${'1' * 21}'});
+            expect(active(), 2);
+            await receive({
+              'type': 'history_wait',
+              'seconds': 300,
+              'chats': first['chats'],
+            });
+            expect(alice.pendingHistoryWaitsForTesting, 0);
+            await receive({
+              'type': 'history_wait',
+              'seconds': 300,
+              'chats': replacement['chats'],
+            });
+            expect(alice.pendingHistoryWaitsForTesting, 1);
+            await receive({...original, 'rid': next});
+            expect(alice.pendingHistoryWaitsForTesting, 0);
+            expect(active(), 1);
+            await receive({...original, 'rid': next});
+            expect(active(), 1);
+          });
+        }
+      }
+
+      if (const bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL')) {
+        if (const bool.fromEnvironment('CONEST_M33_HISTORY_IDS')) {
+          test('M33 negotiated contact withdrawal survives late profiles and restart', () async {
+            final disk = _MemoryVaultStore();
+            final (alice, _, phone, network, relay, advance) = await linkedPair(
+              aliceVault: disk,
+            );
+            await idleHistory(alice, phone);
+            final me = alice.identity!;
+            final peer = phone.identity!;
+            final id = peer.deviceId;
+            final target = phone.ownDevices.single;
+            const protocols = [
+              ApplicationCapability.ownContactRepairV1,
+              ApplicationCapability.ownContactMutationV1,
+              ApplicationCapability.ownHistoryRequestV1,
+            ];
+            network.blockedPairs.addAll([
+              (me.irohEndpointId!, peer.irohEndpointId!),
+              (peer.irohEndpointId!, me.irohEndpointId!),
+            ]);
+            relay.shouldFailStore = (_, _, _, target, _) =>
+                target == me.deviceId || target == id;
+            final crypto = CryptoService(identityProvider: () => peer);
+            final invite = (await phone.buildInvite()).encodePayload();
+            var serial = 0;
+            final base = alice.ownDevices.single.matrixAddressAt!;
+            advance(const Duration(hours: 6));
+            Future<void> profile(int seconds, bool enabled) async {
+              final envelope = await crypto.encryptPayloadEnvelope(
+                kind: 'contact_exchange',
+                messageId: 'own-ad-${++serial}',
+                conversationId: 'contact-exchange-${target.deviceId}',
+                senderAccountId: peer.accountId,
+                senderDeviceId: id,
+                recipientDeviceId: target.deviceId,
+                contact: target,
+                plaintext: jsonEncode({
+                  'exchangeVersion': 2,
+                  'invitePayload': invite,
+                  'featureCapabilityVersion': 1,
+                  'featureCapabilities': [
+                    if (enabled) for (final cap in protocols) cap.name,
+                  ],
+                }),
+                createdAt: base.add(Duration(seconds: seconds)),
+              );
+              await alice.processEnvelopesForTesting(
+                [envelope], failOnProcessingError: true,
+              );
+              await alice.flushPendingChanges();
+            }
+
+            await profile(1, true);
+            alice.askHistoryForTesting(id);
+            await alice.pullContactsForTesting(id);
+            int queued(String type) => alice.queuedSyncForTesting(type, id);
+            await _waitForIroh(() =>
+                queued('history_req') == 2 && queued('contact_pull_v1') == 1);
+            final old = alice.historyRequestIdForTesting(id, 'saved');
+            expect(old, isNotNull);
+            await profile(3, false);
+            expect(queued('contact_pull_v1'), 0);
+            expect(queued('history_req'), 0);
+            expect(alice.ownSyncStatus().peers.single.asked, 0);
+            await alice.initialize();
+            await profile(2, true);
+            await profile(3, true);
+            final withdrawn = alice.ownDevices.single;
+            expect(withdrawn.featureCapabilities.where(protocols.contains), isEmpty);
+            expect(queued('history_req'), 0);
+            expect(queued('contact_pull_v1'), 0);
+            await profile(4, true);
+            await profile(1, false);
+            expect(alice.ownDevices.single.featureCapabilities, containsAll(protocols));
+            alice.askHistoryForTesting(id);
+            final fresh = alice.historyRequestIdForTesting(id, 'saved');
+            expect(fresh, isNotNull);
+            expect(fresh, isNot(old));
+            await alice.processEnvelopesForTesting([
+              await historyEnvelope(phone, me.deviceId, 'late-terminal', {
+                'type': 'history_page',
+                'chat': 'saved',
+                'rid': old,
+                'messages': const [],
+                'more': false,
+              }),
+            ], failOnProcessingError: true);
+            expect(alice.historyRequestIdForTesting(id, 'saved'), fresh);
+            await alice.pullContactsForTesting(id);
+            expect(queued('contact_pull_v1'), 0);
+          });
+        }
+
+        test('M33 negotiated contact discovery uses only confirmed peers', () async {
+          final vault = _MemoryVaultStore();
+          final (alice, bob, phone, network, relay, advance) = await linkedPair(
+            aliceVault: vault,
+          );
+          await idleHistory(alice, phone);
+          final aliceId = alice.identity!.deviceId;
+          final phoneId = phone.identity!.deviceId;
+          const repair = ApplicationCapability.ownContactRepairV1;
+          const mutation = ApplicationCapability.ownContactMutationV1;
+          const history = ApplicationCapability.ownHistoryRequestV1;
+          bool offers(MessengerController receiver, bool expected) {
+            final peer = receiver.ownDevices.single;
+            return peer.featureCapabilityVersion == 1 &&
+                peer.featureCapabilities.contains(repair) == expected &&
+                peer.featureCapabilities.contains(mutation) == expected;
+          }
+
+          Future<void> waitFor(bool Function() ready, String reason) =>
+              _waitForIroh(() {
+                unawaited(alice.pollNow());
+                unawaited(phone.pollNow());
+                unawaited(bob.pollNow());
+                return ready();
+              }, reason: reason);
+
+          await waitFor(
+            () => offers(alice, true) && offers(phone, true),
+            'the linked pair did not exchange authenticated capabilities',
+          );
+          void checkVisibility() {
+            for (final peer in [...bob.contacts, ...bob.linkedDevicesOf(aliceId)]) {
+              expect(peer.featureCapabilities, isNot(contains(repair)));
+              expect(peer.featureCapabilities, isNot(contains(mutation)));
+              expect(peer.featureCapabilities, isNot(contains(history)));
+            }
+            expect(
+              alice.ownDevices.single.featureCapabilities.contains(history),
+              const bool.fromEnvironment('CONEST_M33_HISTORY_IDS'),
+            );
+          }
+
+          checkVisibility();
+          Future<void> configure(SyncAmount amount) {
+            final prefs = phone.identity!.connectivity;
+            return phone.updateGlobalConnectivity(prefs.copyWith(
+              ownDeviceSync: prefs.ownDeviceSync.withCategory(
+                SyncCategory.contacts,
+                amount,
+              ),
+            ));
+          }
+
+          advance(const Duration(minutes: 1));
+          await configure(SyncAmount.off);
+          await waitFor(() => offers(alice, false), 'withdrawal was not received');
+          final carol = await _createController(
+            relayClient: relay,
+            displayName: 'Carol',
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(carol.dispose);
+          await _pairControllers(phone, carol);
+          final id = carol.identity!.deviceId;
+          ContactRecord? proposal() =>
+              alice.contacts.where((c) => c.deviceId == id).firstOrNull;
+          advance(const Duration(hours: 6));
+          await alice.flushPendingChanges();
+          final prior = (await vault.load()).contactRepair[phoneId]?['requestAt'];
+          alice.sendSyncStatusForTesting(phoneId);
+          await alice.pollNow();
+          await phone.pollNow();
+          await alice.flushPendingChanges();
+          expect((await vault.load()).contactRepair[phoneId]?['requestAt'], prior);
+          expect(proposal(), isNull);
+
+          await configure(SyncAmount.all);
+          await waitFor(() => offers(alice, true), 're-enabling was not received');
+          alice.sendSyncStatusForTesting(phoneId);
+          await waitFor(() => proposal() != null, 'the contact page never arrived');
+          final row = proposal()!;
+          expect(row.pendingVerification, isTrue);
+          expect(row.canSendOutbound, isFalse);
+          expect(row.unverifiedPublicKeyBase64, carol.identity!.publicKeyBase64);
+          expect(row.signingPublicKeyBase64, carol.identity!.signingPublicKeyBase64);
+          await alice.flushPendingChanges();
+          expect((await vault.load()).contactProposals[id], startsWith(phoneId));
+          checkVisibility();
+          // Block both routes after a successful exchange. A queued ticket
+          // cannot return on the next opt-in or reset the debit on restart.
+          network.blockedPairs.addAll([
+            (alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!),
+            (phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!),
+          ]);
+          relay.shouldFailStore = (_, _, _, target, _) =>
+              target == phoneId || target == aliceId;
+          advance(const Duration(hours: 6));
+          await alice.pullContactsForTesting(phoneId);
+          int queued() => alice.queuedSyncForTesting('contact_pull_v1', phoneId);
+          await _waitForIroh(() => queued() == 1, reason: 'missing pending pull');
+          await alice.flushPendingChanges();
+          final pending = (await vault.load()).contactRepair[phoneId]!;
+          expect(pending['ticket'], isNotNull);
+          final settings = alice.identity!.connectivity;
+          await alice.updateGlobalConnectivity(settings.copyWith(
+            ownDeviceSync: settings.ownDeviceSync.withCategory(
+              SyncCategory.contacts,
+              SyncAmount.off,
+            ),
+          ));
+          expect(queued(), 0);
+          await alice.flushPendingChanges();
+          await alice.initialize();
+          await alice.updateGlobalConnectivity(settings);
+          await alice.pullContactsForTesting(phoneId);
+          await alice.flushPendingChanges();
+          expect(queued(), 0);
+          final retired = (await vault.load()).contactRepair[phoneId]!;
+          expect(retired['ticket'], isNull);
+          expect(retired['requestAt'], pending['requestAt']);
+          advance(const Duration(hours: 5));
+          await alice.pullContactsForTesting(phoneId);
+          await _waitForIroh(() => queued() == 1, reason: 'fresh pull was blocked');
+          await alice.flushPendingChanges();
+          final fresh = (await vault.load()).contactRepair[phoneId]!;
+          expect(fresh['ticket'], isNotNull);
+          expect(fresh['ticket'], isNot(pending['ticket']));
+        });
+
+        for (final total in [25, 270, 1000]) {
+          test(
+            'M33 negotiated contact repair reaches $total across restart',
+            () async {
+              final root = await Directory.systemTemp.createTemp('m33-contacts-');
+              addTearDown(() => root.delete(recursive: true));
+              final left = _HistoryDisk(
+                await Directory('${root.path}/left').create(),
+              );
+              final right = _HistoryDisk(
+                await Directory('${root.path}/right').create(),
+              );
+              var stopped = false;
+              final (alice, bob, phone, network, relay, advance) = await linkedPair(
+                aliceVault: left,
+                phoneVault: right,
+                aliceStopped: () => stopped,
+              );
+              await idleHistory(alice, phone);
+              final me = alice.identity!;
+              final peer = phone.identity!;
+              final other = bob.identity!.deviceId;
+              final to = peer.deviceId;
+              final from = me.deviceId;
+              network.blockedPairs.addAll([
+                (me.irohEndpointId!, peer.irohEndpointId!),
+                (peer.irohEndpointId!, me.irohEndpointId!),
+              ]);
+              relay.shouldFailStore = (_, _, _, target, _) =>
+                  target == to || target == from;
+              await alice.flushPendingChanges();
+              await phone.flushPendingChanges();
+              // The public peer has no separate repair capability.
+              final a = await left.load();
+              final b = await right.load();
+              ContactRecord capability(ContactRecord c, bool enabled) =>
+                  !c.ownDevice
+                  ? c
+                  : c.copyWith(
+                      featureCapabilityVersion: 1,
+                      featureCapabilities: [
+                        if (enabled) ApplicationCapability.ownContactRepairV1,
+                        if (enabled && total != 270) ApplicationCapability.ownContactMutationV1,
+                      ],
+                    );
+              final seed = phone.contacts.single;
+              final book = [
+                for (var n = 1; n <= total; n++)
+                  ContactRecord.fromJson({
+                    ...seed.toJson(),
+                    'alias': 'proposal-$n',
+                    'displayName': 'example-$n',
+                    'accountId': 'example-$n',
+                    'deviceId': 'dev-${n.toRadixString(16).padLeft(20, '0')}',
+                  }),
+              ];
+              await left.save(
+                a.copyWith(
+                  contactRepair: const {},
+                  contacts: [for (final c in a.contacts) capability(c, false)],
+                ),
+              );
+              await alice.initialize();
+              final count = alice.queuedSyncForTesting('contact_pull_v1', to);
+              await alice.pullContactsForTesting(to);
+              expect(alice.queuedSyncForTesting('contact_pull_v1', to), count);
+              final pinned = book.first.copyWith(
+                alias: 'local pinned name', publicKeyBase64: me.publicKeyBase64,
+              );
+              final removed = book[1];
+              await left.save(
+                a.copyWith(
+                  contactRepair: const {},
+                  contacts: [
+                    for (final c in a.contacts) capability(c, true),
+                    pinned,
+                    removed,
+                  ],
+                ),
+              );
+              await right.save(
+                b.copyWith(
+                  contactRepair: const {},
+                  contacts: [
+                    ...book,
+                    for (final c in b.contacts) capability(c, true),
+                  ],
+                ),
+              );
+              await alice.initialize();
+              await phone.initialize();
+              await alice.removeContact(removed.deviceId, notifyPeer: false);
+              var receiver = alice;
+              var stamp = DateTime.now().toUtc();
+              void nextWindow() {
+                const step = Duration(hours: 5, minutes: 1);
+                advance(step);
+                stamp = stamp.add(step);
+              }
+
+              nextWindow();
+              final elapsed = Stopwatch()..start();
+              var round = 0;
+              var dropped = false;
+              Object? ticket(MessengerController controller, String type, String device) {
+                final events = controller.queuedSyncEventsForTesting(type, device);
+                expect(events.length, lessThanOrEqualTo(1));
+                return events.isEmpty ? null : events.single['ticket'];
+              }
+              Future<Map<String, dynamic>> pull() async {
+                final old = ticket(receiver, 'contact_pull_v1', to);
+                await receiver.pullContactsForTesting(to);
+                await _waitForIroh(() {
+                  final current = ticket(receiver, 'contact_pull_v1', to);
+                  return current != null && current != old;
+                }, reason: 'missing pull $round');
+                return Map<String, dynamic>.from(
+                  receiver.queuedSyncEventsForTesting('contact_pull_v1', to).single,
+                );
+              }
+              while (round * 20 < total) {
+                final ask = await pull();
+                expect(ask['offset'], round * 20);
+                final request = await historyEnvelope(
+                  receiver,
+                  to,
+                  'pull-${ask['ticket']}',
+                  ask,
+                );
+                await phone.processEnvelopesForTesting([
+                  request,
+                ], failOnProcessingError: true);
+                await _waitForIroh(
+                  () => ticket(phone, 'contact_page_v1', from) == ask['ticket'],
+                  reason: 'missing response $round',
+                );
+                final answer = phone
+                    .queuedSyncEventsForTesting('contact_page_v1', from)
+                    .last;
+                expect(answer['ticket'], ask['ticket']);
+                expect((answer['items'] as List).length, lessThanOrEqualTo(20));
+                expect(jsonEncode(answer), isNot(contains('routeHints')));
+                final page = await historyEnvelope(
+                  phone,
+                  from,
+                  'answer-${ask['ticket']}',
+                  answer,
+                );
+                if (!dropped) {
+                  dropped = true;
+                  await receiver.pullContactsForTesting(to);
+                  expect(
+                    ticket(receiver, 'contact_pull_v1', to),
+                    ask['ticket'],
+                  );
+                  nextWindow();
+                  continue;
+                }
+                if (round == 0) {
+                  left.before = (s) async {
+                    if (!s.contacts.any((c) => c.alias.startsWith('proposal-'))) return;
+                    left.before = null;
+                    throw const FileSystemException('contact write interrupted');
+                  };
+                  await expectLater(receiver.processEnvelopesForTesting(
+                    [page], failOnProcessingError: true,
+                  ), throwsStateError);
+                  expect((await left.load()).contactRepair[to]!['offset'], 0);
+                  expect(receiver.contacts.where((c) => c.alias.startsWith('proposal-')), isEmpty);
+                }
+                await receiver.processEnvelopesForTesting([
+                  page,
+                ], failOnProcessingError: true);
+                await receiver.processEnvelopesForTesting([
+                  page,
+                ], failOnProcessingError: true);
+                await receiver.flushPendingChanges();
+                final after = await left.load();
+                expect(after.contactRepair[to]!['ticket'], isNull, reason: 'uncommitted page $round');
+                expect(
+                  after.contacts
+                      .where((c) => c.alias.startsWith('proposal-'))
+                      .length,
+                  min(total, (round + 1) * 20) - 2,
+                );
+                if (round == 0) {
+                  receiver.dispose();
+                  stopped = true;
+                  await receiver.flushPendingChanges();
+                  receiver = await _createController(
+                    relayClient: relay,
+                    displayName: 'restored',
+                    vaultStore: left,
+                    createIdentity: false,
+                    nowProvider: () => stamp,
+                    transportRegistryFactory: network.registry,
+                  );
+                  addTearDown(() async {
+                    receiver.dispose();
+                    await receiver.flushPendingChanges();
+                  });
+                  final before = receiver.queuedSyncForTesting(
+                    'contact_pull_v1',
+                    to,
+                  );
+                  await receiver.pullContactsForTesting(to);
+                  expect(
+                    receiver.queuedSyncForTesting('contact_pull_v1', to),
+                    before,
+                  );
+                }
+                nextWindow();
+                round++;
+                if (total == 1000 && round % 10 == 0) {
+                  // ignore: avoid_print
+                  print('M33_CONTACT_PROGRESS page=$round elapsed_ms=${elapsed.elapsedMilliseconds} '
+                      'writes=${left.durations.length + right.durations.length} '
+                      'left_bytes=${await File('${left.folder.path}/vault').length()} '
+                      'right_bytes=${await File('${right.folder.path}/vault').length()}');
+                }
+              }
+              elapsed.stop();
+              final kept = receiver.contacts;
+              final restoredEvidence = (await left.load()).contactProposals;
+              expect(restoredEvidence, hasLength(total == 270 ? 0 : total - 2));
+              expect(kept.where((c) => c.deviceId == other), hasLength(1));
+              expect(kept.where((c) => c.deviceId == removed.deviceId), isEmpty);
+              expect(
+                kept.singleWhere((c) => c.deviceId == pinned.deviceId).alias,
+                'local pinned name',
+              );
+              expect(kept.singleWhere((c) => c.deviceId == pinned.deviceId).publicKeyBase64,
+                  pinned.publicKeyBase64);
+              final added = kept
+                  .where((c) => c.alias.startsWith('proposal-'))
+                  .toList();
+              expect(added, hasLength(total - 2));
+              expect(
+                added.every((c) => c.pendingVerification && !c.canSendOutbound &&
+                      c.publicKeyBase64.isEmpty && c.unverifiedPublicKeyBase64 != null),
+                isTrue,
+              );
+              expect(added.map((c) => c.deviceId).toSet(), hasLength(total - 2));
+              if (total == 25) {
+                Future<Map<String, dynamic>> exchange(int offset, {bool revoke = false}) async {
+                  final ask = await pull();
+                  expect(ask['binding'], isA<String>());
+                  expect(ask['offset'], offset);
+                  await phone.processEnvelopesForTesting([
+                    await historyEnvelope(receiver, to, 'pull-${ask['ticket']}', ask),
+                  ], failOnProcessingError: true);
+                  await _waitForIroh(() =>
+                      ticket(phone, 'contact_page_v1', from) == ask['ticket']);
+                  final answer = phone.queuedSyncEventsForTesting('contact_page_v1', from).last;
+                  expect(answer['binding'], ask['binding']);
+                  expect(answer['ticket'], ask['ticket']);
+                  final response = await historyEnvelope(
+                    phone, from, 'answer-${ask['ticket']}', answer,
+                  );
+                  if (revoke) {
+                    receiver.afterOwnSyncDecryptionForTesting = (type) async {
+                      if (type != 'contact_page_v1') return;
+                      receiver.afterOwnSyncDecryptionForTesting = null;
+                      await receiver.revokeAccountDevice(to);
+                    };
+                  } else {
+                    final invalid = await historyEnvelope(
+                      phone, from, 'other-${ask['ticket']}',
+                      {...answer, 'binding': '0' * 64},
+                    );
+                    await receiver.processEnvelopesForTesting(
+                      [invalid], failOnProcessingError: true,
+                    );
+                    expect((await left.load()).contactRepair[to]!['ticket'], ask['ticket']);
+                  }
+                  await receiver.processEnvelopesForTesting(
+                    [response], failOnProcessingError: true,
+                  );
+                  await receiver.flushPendingChanges();
+                  nextWindow();
+                  return Map<String, dynamic>.from(answer);
+                }
+
+                // Repeated windows use receipts for identical content.
+                for (final offset in [0, 20]) {
+                  final same = await exchange(offset);
+                  expect(same['same'], isTrue);
+                  expect(same['items'], isEmpty);
+                }
+                // Independent offline edits, a key replacement and concurrent
+                // local removal must all survive the next authenticated sweep.
+                final rejected = book[7].deviceId;
+                final pending = receiver.contactByDeviceId(rejected)!;
+                final decision = receiver.reviewContactIdentity(pending)!;
+                await receiver.decideContactIdentity(decision, accept: false);
+                await expectLater(
+                  receiver.decideContactIdentity(decision, accept: true),
+                  throwsStateError,
+                );
+                await receiver.removeContact(book[6].deviceId, notifyPeer: false);
+                await receiver.flushPendingChanges();
+                final local = await left.load();
+                expect(local.contactRemovalTombstones.containsKey(rejected), isTrue);
+                expect(local.contactRemovalTombstones[rejected]!.contact, isNull);
+                await left.save(local.copyWith(contacts: [
+                  for (final c in local.contacts)
+                    c.deviceId == book[5].deviceId ? c.copyWith(alias: 'local edit') : c,
+                ]));
+                await receiver.initialize();
+                await phone.removeContact(book[3].deviceId, notifyPeer: false);
+                await phone.flushPendingChanges();
+                final remote = await right.load();
+                expect(remote.contactRemovalTombstones[book[3].deviceId]?.repairFingerprint, isNotNull);
+                final concurrent = ContactRecord.fromJson({
+                  ...seed.toJson(), 'alias':'added offline', 'accountId':'other account',
+                  'deviceId':'dev-aaaaaaaaaaaaaaaaaaaa',
+                });
+                Future<void> updateSource(String label) async {
+                  final snapshot = await right.load();
+                  await right.save(snapshot.copyWith(contacts: [
+                    for (final c in snapshot.contacts)
+                      if (c.deviceId == book[4].deviceId)
+                        c.copyWith(publicKeyBase64: me.publicKeyBase64, alias: 'wrong key')
+                      else if ([book[2],book[5],book[6]].any((v) => v.deviceId == c.deviceId))
+                        c.copyWith(alias: label)
+                      else c,
+                    if (!snapshot.contacts.any((c) => c.deviceId == concurrent.deviceId)) concurrent,
+                  ]));
+                  await phone.initialize();
+                }
+                final original = receiver.contactByDeviceId(book[2].deviceId)!;
+                final opened = receiver.reviewContactIdentity(original)!;
+                await updateSource('sibling edit');
+                final page = await exchange(0);
+                expect(page['same'], isNull);
+                final last = await exchange(20);
+                expect((last['items'] as List).where((e) => e['withdraw'] != null), hasLength(1));
+                ContactRecord byId(int i) => receiver.contacts.singleWhere((c) => c.deviceId == book[i].deviceId);
+                expect(byId(2).alias, 'sibling edit');
+                expect(receiver.contactByDeviceId(rejected), isNull);
+                expect(receiver.reviewContactIdentity(original), isNull);
+                for (final accept in [false, true]) {
+                  await expectLater(
+                    receiver.decideContactIdentity(opened, accept: accept),
+                    throwsStateError,
+                  );
+                }
+                expect(byId(2).pendingVerification, isTrue);
+                expect(byId(2).canSendOutbound, isFalse);
+                expect(byId(4).unverifiedPublicKeyBase64, book[4].publicKeyBase64);
+                expect(byId(4).alias, book[4].alias);
+                expect(byId(5).alias, 'local edit');
+                expect(receiver.contacts.where((c) =>
+                    [book[3].deviceId, book[6].deviceId].contains(c.deviceId)), isEmpty);
+                expect(receiver.contacts.singleWhere((c) =>
+                    c.deviceId == concurrent.deviceId).pendingVerification, isTrue);
+                expect((await left.load()).contactProposals[book[3].deviceId], startsWith('-'));
+                final lastReview = receiver.reviewContactIdentity(byId(2))!;
+                await updateSource('no longer authorized');
+                await exchange(0, revoke: true);
+                expect(receiver.accountDevices!.deviceFor(to), isNull);
+                await expectLater(
+                  receiver.decideContactIdentity(lastReview, accept: true),
+                  throwsStateError,
+                );
+                expect(byId(2).alias, 'sibling edit');
+                expect(byId(2).canSendOutbound, isFalse);
+              }
+              if (total == 25) {
+                // A revocation after decrypt must already have retired the pull.
+                expect(receiver.queuedSyncForTesting('contact_pull_v1', to), 0);
+                final state = (await left.load()).contactRepair[to];
+                expect(state?['ticket'], isNull);
+                expect(state?['response'], isNull);
+              }
+              await receiver.updateGlobalConnectivity(
+                receiver.identity!.connectivity.copyWith(
+                  ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(
+                    SyncCategory.contacts,
+                    SyncAmount.off,
+                  ),
+                ),
+              );
+              await receiver.pullContactsForTesting(to);
+              expect(receiver.queuedSyncForTesting('contact_pull_v1', to), 0);
+              expect(receiver.queuedSyncForTesting('contact_page_v1', to), 0);
+              await receiver.flushPendingChanges();
+              final retired = (await left.load()).contactRepair[to];
+              expect(retired?['ticket'], isNull);
+              expect(retired?['response'], isNull);
+              // ignore: avoid_print
+              print(
+                'M33_CONTACTS input=$total accepted=${added.length} pages=$round elapsed_us=${elapsed.elapsedMicroseconds}',
+              );
+            },
+            // Each window includes two real encrypted stores and reopen.
+            // Keep the 5 s transport checks and verify every durable offset.
+            timeout: Timeout(Duration(seconds: max(120, 60 + ((total + 19) ~/ 20) * 5))),
+          );
+        }
+      }
+
+      for (final deleted in [false, true]) {
+        test('M33 enrolled phone guards first grant with prior deletion=$deleted', () async {
+          final root = _tempDirRemovedAfterTest('m33-saved-grant-');
+          final disk = _HistoryDisk(root, trial: true);
+          final network = _InProcessIrohNetwork();
+          final relay = _FakeRelayClient();
+          final alice = await _createController(
+            relayClient: relay, displayName: 'Alice',
+            transportRegistryFactory: network.registry,
+          );
+          addTearDown(alice.dispose);
+          final phone = await _createController(
+            relayClient: relay, displayName: 'Phone', vaultStore: disk,
+            transportRegistryFactory: network.registry,
+          );
+          final release = Completer<void>();
+          addTearDown(() async {
+            if (!release.isCompleted) release.complete();
+            phone.dispose();
+            await phone.flushPendingChanges();
+          });
+          final prior = phone.identity!;
+          if (deleted) {
+            final saved = phone.savedMessagesContact!;
+            await phone.sendMessage(contact: saved, body: 'old account');
+            await phone.deleteMessage(
+              contact: saved,
+              messageId: phone.messagesFor(prior.deviceId).single.id,
+            );
+            await phone.flushPendingChanges();
+          }
+          await alice.startLinkFromQrCode(await phone.startLinkAsNewDevice());
+          await _waitForIroh(() => phone.linkCode != null && alice.linkCode != null);
+          if (deleted) {
+            await expectLater(phone.confirmLinkCode(), throwsA(isA<SavedRecoveryRequired>()));
+            expect(phone.linkState, LinkState.compareCode);
+            expect(phone.identity!.accountId, prior.accountId);
+            expect(alice.accountDevices!.deviceFor(prior.deviceId), isNull);
+            expect((await _HistoryDisk(root).load()).identity!.accountId, prior.accountId);
+            return;
+          }
+          final held = Completer<void>();
+          disk.before = (snapshot) async {
+            if (snapshot.identity?.accountId != alice.identity!.accountId) return;
+            if (!held.isCompleted) held.complete();
+            await release.future;
+          };
+          await phone.confirmLinkCode();
+          final confirming = alice.confirmLinkCode();
+          try {
+            await _waitForIroh(() => held.isCompleted);
+            expect(phone.linkState, isNot(LinkState.linked));
+            expect((await _HistoryDisk(root).load()).identity!.accountId, prior.accountId);
+          } finally {
+            release.complete();
+            await confirming;
+          }
+          await _waitForIroh(() => phone.linkState == LinkState.linked);
+          await phone.flushPendingChanges();
+          expect((await _HistoryDisk(root).load()).identity!.accountId, alice.identity!.accountId);
+        });
+      }
+
+      test('M33 enrolled phone joins and persists its new Saved scope', () async {
+        final root = _tempDirRemovedAfterTest('m33-saved-phone-');
+        final disk = _HistoryDisk(root, trial: true);
+        final (alice, _, phone, _, _, _) = await linkedPair(phoneVault: disk);
+        addTearDown(phone.flushPendingChanges);
+        await idleHistory(alice, phone);
+        await phone.flushPendingChanges();
+        final me = phone.identity!;
+        expect(me.accountId, alice.identity!.accountId);
+        final joined = await _HistoryDisk(root).load();
+        expect(joined.identity!.accountId, me.accountId);
+        expect(joined.identity!.accountKeyPublicBase64, me.accountKeyPublicBase64);
+        expect(joined.savedDeletionMarker, isNotNull);
+        final saved = phone.savedMessagesContact!;
+        await phone.sendMessage(contact: saved, body: 'phone-only removal');
+        final removed = phone.messagesFor(me.deviceId)
+            .singleWhere((m) => m.body == 'phone-only removal');
+        await phone.deleteMessage(contact: saved, messageId: removed.id);
+        await phone.flushPendingChanges();
+        final fresh = _HistoryDisk(root);
+        final finalImage = await fresh.load();
+        expect(fresh.suppressSaved(me, removed.id), isTrue);
+        expect(fresh.suppressSaved(alice.identity!, removed.id), isFalse);
+        expect(finalImage.conversations.expand((c) => c.messages)
+            .where((m) => m.id == removed.id), isEmpty);
+      });
+
+      for (final trial in [false, true]) {
+        test('M33 Saved rewrite and authenticated deletion replay trial=$trial', () async {
+          final root=await Directory.systemTemp.createTemp('m33-saved-');
+          addTearDown(()=>root.delete(recursive:true));
+          var stopped=false;
+          final disk=_HistoryDisk(root,trial:trial);
+          final (alice, _, phone, _, _, _)=await linkedPair(
+              aliceVault:disk,aliceStopped:()=>stopped);
+          await idleHistory(alice,phone);
+          final me=alice.identity!;
+          final peer=phone.identity!;
+          await alice.sendMessage(contact:alice.savedMessagesContact!,body:'local deletion');
+          final row=alice.messagesFor(me.deviceId).singleWhere((m)=>m.body=='local deletion');
+          await _waitForIroh(() {
+            unawaited(phone.pollNow());
+            return phone.messagesFor(peer.deviceId).any((m)=>m.id==row.id);
+          });
+          await alice.deleteMessage(contact:alice.savedMessagesContact!,messageId:row.id);
+          await alice.flushPendingChanges();
+          alice.dispose();
+          stopped=true;
+          await alice.flushPendingChanges();
+          final index=Directory('${root.path}/vault.saved');
+          expect(await index.exists(),trial);
+          late final File enrolled;
+          if (trial) {
+            final marker=(await disk.load()).savedDeletionMarker!;
+            final scope=(jsonDecode(marker) as List)[1];
+            final encrypted=enrolled=File('${index.path}/$scope');
+            expect(utf8.decode(await File(encrypted.path).readAsBytes(),allowMalformed:true),
+                isNot(contains(row.id)));
+          }
+          final rewrite=legacySavedWriterForTesting;
+          if (rewrite!=null) {
+            for (var cycle = 0; cycle < 3; cycle++) {
+              await rewrite(root,row.id);
+              if (cycle == 2) break;
+              final upgraded = _HistoryDisk(root);
+              final image = await upgraded.load();
+              expect(upgraded.suppressSaved(me,row.id), trial);
+              await upgraded.save(image.copyWith(localeCode:'en'));
+            }
+          } else {
+            final writer=_HistoryDisk(root);
+            final image=await writer.load();
+            expect(image.conversations.expand((c)=>c.messages).where((m)=>m.id==row.id),isEmpty);
+            await writer.save(image.copyWith(historyRecovery:const [],localeCode:'ru'));
+          }
+          final store=_HistoryDisk(root);
+          expect((await store.load()).localeCode,'ru');
+          final fresh=await _createController(relayClient:_FakeRelayClient(),displayName:'restored',
+              vaultStore:store,createIdentity:false,transportRegistryFactory:_InProcessIrohNetwork().registry);
+          addTearDown(() async { fresh.dispose(); await fresh.flushPendingChanges(); });
+          expect(fresh.messagesFor(me.deviceId).where((m)=>m.id==row.id),isEmpty);
+          fresh.askHistoryForTesting(peer.deviceId);
+          final payload=await historyEnvelope(phone,me.deviceId,'saved-after-legacy',{
+            'rid': ?fresh.historyRequestIdForTesting(peer.deviceId, 'saved'),
+            'type':'history_page','chat':'saved','more':false,
+            'messages':[jsonEncode(row.toJson()),
+              jsonEncode({...row.toJson(),'id':'unrelated-id','body':'unrelated'})],
+          });
+          await fresh.processEnvelopesForTesting([payload],failOnProcessingError:true);
+          expect(fresh.messagesFor(me.deviceId).where((m)=>m.id==row.id),hasLength(trial?0:1));
+          expect(fresh.messagesFor(me.deviceId).where((m)=>m.id=='unrelated-id'),hasLength(1));
+          for (final chat in ['saved',me.deviceId]) {
+            final live=await historyEnvelope(phone,me.deviceId,'sent-$chat',{
+              'type':'sent','chat':chat,'id':row.id,'payload':'local deletion',
+            });
+            await fresh.processEnvelopesForTesting([live],failOnProcessingError:true);
+          }
+          await fresh.flushPendingChanges();
+          expect(fresh.messagesFor(me.deviceId).where((m)=>m.id==row.id),hasLength(trial?0:1));
+          expect(phone.messagesFor(peer.deviceId).where((m)=>m.id==row.id),hasLength(1));
+          if (trial) {
+            expect(()=>store.stageSavedDeletion(me,List.generate(2048,(i)=>'id-$i'),
+              validateOnly:true),throwsStateError);
+            expect(store.suppressSaved(me,row.id),isTrue);
+            expect(store.suppressSaved(peer,row.id),isFalse);
+            await enrolled.writeAsBytes([1,2,3],flush:true);
+            final repaired=_HistoryDisk(root);
+            await repaired.load();
+            expect(repaired.suppressSaved(me,row.id),isTrue);
+            expect(repaired.suppressSaved(me,'anything'),isFalse);
+            await enrolled.writeAsBytes([1,2,3],flush:true);
+            await File('${enrolled.path}.copy').writeAsBytes([1,2,3],flush:true);
+            final damaged=_HistoryDisk(root);
+            await expectLater(damaged.load(),throwsA(isA<SavedRecoveryRequired>()));
+            expect(damaged.suppressSaved(me,'anything'),isTrue);
+            expect(()=>damaged.stageSavedDeletion(me,['anything']),throwsStateError);
+          }
+        });
+      }
+
+      for (final phase in ['before', 'during', 'committed', 'continued', 'retry',
+          'cancelled', 'revoked', 'changed scope', 'expired', 'absent']) {
+        test('M33 encrypted recovery $phase', () async {
+          final root = await Directory.systemTemp.createTemp('m33-restart-');
+          addTearDown(() => root.delete(recursive:true));
+          final disk=_HistoryDisk(root);
+          final (alice, _, phone, network, relay, advance)=await linkedPair(aliceVault:disk);
+          await idleHistory(alice,phone);
+          final me=alice.identity!;
+          final peer=phone.identity!;
+          network.blockedPairs.addAll([
+            (me.irohEndpointId!,peer.irohEndpointId!),
+            (peer.irohEndpointId!,me.irohEndpointId!),
+          ]);
+          relay.shouldFailStore=(_,_,_,to,_)=>to==peer.deviceId;
+          final id=me.deviceId;
+          final from=peer.deviceId;
+          final at=me.createdAt.toUtc();
+          alice.askHistoryForTesting(from);
+          Future<RelayEnvelope> page(MessengerController target, String key, String row, int age, bool more) =>
+              historyEnvelope(phone,id,key,{
+                'type':'history_page','chat':'saved','more':more,
+                'rid': ?target.historyRequestIdForTesting(from, 'saved'),
+                'messages':[jsonEncode(ChatMessage(id:row,conversationId:'conv',
+                  senderDeviceId:id,recipientDeviceId:id,body:row,outbound:true,
+                  state:DeliveryState.delivered,createdAt:at.subtract(Duration(seconds:age))).toJson())],
+                if(more) 'cursor':{'at':at.subtract(Duration(seconds:age)).toIso8601String(),'id':row},
+              });
+          final first=await page(alice,'first','r-first',1,true);
+          final copy=await page(alice,'again','r-first',1,true);
+          final initialId = alice.historyRequestIdForTesting(from, 'saved');
+          await _waitForIroh(()=>alice.queuedSyncEventsForTesting('history_req',from).length==2);
+          await alice.flushPendingChanges();
+          final frozen=await Directory('${root.path}/frozen').create();
+          final store=_HistoryDisk(frozen);
+          Future<void> freeze() async {
+            for (final name in ['key','vault']) {
+              await File('${root.path}/$name').copy('${frozen.path}/$name');
+            }
+          }
+          if (phase=='during' || phase=='committed') {
+            final entered=Completer<void>();
+            final release=Completer<void>();
+            Future<void> hold(VaultSnapshot s) async {
+              if (!s.conversations.expand((c)=>c.messages).any((m)=>m.id=='r-first')) return;
+              disk.before=null;
+              disk.after=null;
+              entered.complete();
+              await release.future;
+            }
+            if (phase=='during') { disk.before=hold; } else { disk.after=hold; }
+            final writing=alice.processEnvelopesForTesting([first],failOnProcessingError:true);
+            try {
+              await entered.future.timeout(const Duration(seconds:5));
+              await freeze();
+            } finally {
+              release.complete();
+              await writing;
+            }
+          } else {
+            if (phase=='continued') {
+              await alice.processEnvelopesForTesting([first],failOnProcessingError:true);
+            } else if (phase=='retry' || phase=='cancelled') {
+              for (var i=0; i<(phase=='retry'?1:3);i++) {
+                advance(MessengerController.historyAskTimeout);
+                alice.expireHistoryAsksForTesting(from);
+              }
+            } else if (phase=='revoked') {
+              await alice.revokeAccountDevice(from);
+            }
+            await alice.flushPendingChanges();
+            await freeze();
+          }
+          final snapshot=await store.load();
+          if (phase=='absent') {
+            await store.save(snapshot.copyWith(historyRecovery:const []));
+          } else if (phase=='changed scope') {
+            await store.save(snapshot.copyWith(historyRecovery:[
+              for (final r in snapshot.historyRecovery) {...r,'scope':'different local profile'},
+            ]));
+          }
+          final offset=phase=='expired'?const Duration(days:2):
+              phase=='retry'?MessengerController.historyAskTimeout:Duration.zero;
+          final restored=await _createController(relayClient:_FakeRelayClient(),displayName:'restored',
+              createIdentity:false,vaultStore:store,nowProvider:()=>DateTime.now().toUtc().add(offset),
+              transportRegistryFactory:_InProcessIrohNetwork().registry);
+          addTearDown(() async { restored.dispose(); await restored.flushPendingChanges(); });
+          List<String> rows()=>restored.messagesFor(id).where((m)=>m.id.startsWith('r-')).map((m)=>m.id).toList();
+          Future<int> receive(RelayEnvelope e) =>
+              restored.processEnvelopesForTesting([e],failOnProcessingError:true);
+          if (['revoked','changed scope','expired','cancelled','absent'].contains(phase)) {
+            expect(restored.ownSyncStatus().peers.map((p)=>p.asked),everyElement(0));
+            await receive(copy);
+            expect(rows(),isEmpty);
+            return;
+          }
+          expect(restored.ownSyncStatus().peers.single.asked,2,reason:phase);
+          final advanced=phase=='committed'||phase=='continued';
+          expect(rows(),advanced?['r-first']:isEmpty);
+          final count=restored.historyAsksForTesting;
+          final recoveredId = restored.historyRequestIdForTesting(from, 'saved');
+          if (initialId != null) {
+            expect(recoveredId, isNotNull);
+            expect(recoveredId == initialId, !advanced && phase != 'retry');
+          }
+          await receive(copy);
+          if (!advanced && initialId != recoveredId) {
+            expect(phase, 'retry');
+            expect(rows(), isEmpty);
+            await receive(await page(restored, 'current', 'r-first', 1, true));
+          }
+          expect(rows(),['r-first']);
+          expect(restored.historyAsksForTesting,count+(advanced?0:1));
+          final last=await page(restored,'second','r-last',2,false);
+          await receive(last);
+          await receive(last);
+          expect(rows(),unorderedEquals(['r-first','r-last']));
+          expect(restored.ownSyncStatus().peers.single.asked,1);
+          await restored.flushPendingChanges();
+          expect((await store.load()).conversations.expand((c)=>c.messages)
+            .where((m)=>m.id.startsWith('r-')),hasLength(2));
+        });
+      }
+
+      for (final setting in ['legacy', 'media', 'files', 'all']) {
+        test(
+          'M33 history attachment admission follows $setting through replay',
+          () async {
+            final disk = _MemoryVaultStore();
+            final (alice, _, phone, network, relay, _) = await linkedPair(
+              aliceVault: disk,
+            );
+            await idleHistory(alice, phone);
+            final me = alice.identity!;
+            final peer = phone.identity!;
+            final at = me.createdAt.toUtc();
+            network.blockedPairs.addAll([
+              (me.irohEndpointId!, peer.irohEndpointId!),
+              (peer.irohEndpointId!, me.irohEndpointId!),
+            ]);
+            relay.shouldFailStore = (_, _, _, target, _) => target == peer.deviceId;
+            if (setting != 'legacy') {
+              final prefs = OwnDeviceSyncPrefs.legacy
+                  .withWindowDays(7)
+                  .withCategory(
+                    SyncCategory.media,
+                    setting == 'media'
+                        ? SyncAmount.recent
+                        : setting == 'all'
+                        ? SyncAmount.all
+                        : SyncAmount.off,
+                  )
+                  .withCategory(
+                    SyncCategory.files,
+                    setting == 'files'
+                        ? SyncAmount.recent
+                        : setting == 'all'
+                        ? SyncAmount.all
+                        : SyncAmount.off,
+                  );
+              await outboundPrefs(alice, prefs);
+            }
+            alice.forgetHistoryAsksForTesting();
+            alice.askHistoryForTesting(peer.deviceId);
+            await _waitForIroh(
+              () => alice
+                  .queuedSyncEventsForTesting('history_req', peer.deviceId)
+                  .any(
+                    (e) => (e['chats'] as List).any((c) => c['chat'] == 'saved'),
+                  ),
+            );
+            final expected = <String, bool>{};
+            final rows = <String>[];
+            for (final (label, asFile, days) in [
+              ('photo', false, 1),
+              ('document', true, 1),
+              ('old', false, 8),
+            ]) {
+              final id = 'file-$setting-$label';
+              final time = at.subtract(Duration(days: days));
+              expected[id] =
+                  setting == 'all' ||
+                  (days < 7 && (asFile ? setting == 'files' : setting == 'media'));
+              final file = AttachmentDescriptor(
+                id: id,
+                fileName: '$label.jpg',
+                mimeType: 'image/jpeg',
+                presentation: asFile
+                    ? AttachmentPresentation.file
+                    : AttachmentPresentation.media,
+                sizeBytes: 3,
+                chunkSize: 128 * 1024,
+                chunkCount: 1,
+                chunkHashes: const [],
+                fileHashBase64: base64Encode(List<int>.filled(32, 7)),
+                encryptionKeyBase64: base64Encode(List<int>.filled(32, 8)),
+                noncePrefixBase64: base64Encode(List<int>.filled(16, 9)),
+                createdAt: time,
+              );
+              rows.add(
+                jsonEncode(
+                  ChatMessage(
+                    id: 'note-$id',
+                    conversationId: 'saved',
+                    senderDeviceId: peer.deviceId,
+                    recipientDeviceId: peer.deviceId,
+                    body: label,
+                    outbound: true,
+                    state: DeliveryState.delivered,
+                    createdAt: time,
+                    attachment: file,
+                  ).toJson(),
+                ),
+              );
+            }
+            final page =
+                await historyEnvelope(phone, me.deviceId, 'files-$setting', {
+                  'rid': ?alice.historyRequestIdForTesting(peer.deviceId, 'saved'),
+                  'type': 'history_page',
+                  'chat': 'saved',
+                  'messages': rows,
+                  'more': false,
+                });
+            for (var i = 0; i < 2; i++) {
+              await alice.processEnvelopesForTesting([
+                page,
+              ], failOnProcessingError: true);
+            }
+            await _waitForIroh(
+              () =>
+                  disk._snapshot.transferSessions
+                      .where((s) => expected.containsKey(s.id))
+                      .length ==
+                  expected.length,
+              reason: 'each admitted descriptor should own exactly one transfer',
+            );
+            await alice.flushPendingChanges();
+            for (final entry in expected.entries) {
+              final row = disk._snapshot.transferSessions.singleWhere(
+                (s) => s.id == entry.key,
+              );
+              expect(row.automaticAdmission, entry.value, reason: entry.key);
+              expect(row.relativePath.isNotEmpty, entry.value, reason: entry.key);
+              expect(
+                alice.attachmentAwaitingAcceptance(entry.key),
+                !entry.value,
+                reason: entry.key,
+              );
+              expect(alice.attachmentAvailableLocally(entry.key), isFalse);
+            }
+          },
+        );
+      }
+
+      for (final enabled in [true, false]) {
+        test(
+          'M33 group page respects current messages preference $enabled',
+          () async {
+            final root = await Directory.systemTemp.createTemp('m33-group-');
+            addTearDown(() => root.delete(recursive: true));
+            final disk = _HistoryDisk(root);
+            final (alice, _, phone, network, relay, _) = await linkedPair(
+              aliceVault: disk,
+            );
+            await idleHistory(alice, phone);
+            final group = await alice.createGroup(
+              title: 'sibling history',
+              members: [alice.contacts.single],
+            );
+            final me = alice.identity!;
+            final peer = phone.identity!;
+            network.blockedPairs.addAll([
+              (me.irohEndpointId!, peer.irohEndpointId!),
+              (peer.irohEndpointId!, me.irohEndpointId!),
+            ]);
+            relay.shouldFailStore = (_, _, _, target, _) => target == peer.deviceId;
+            alice.askHistoryForTesting(peer.deviceId);
+            final chat = 'group:${group.groupId}';
+            await _waitForIroh(
+              () => alice
+                  .queuedSyncEventsForTesting('history_req', peer.deviceId)
+                  .any((e) => (e['chats'] as List).any((c) => c['chat'] == chat)),
+            );
+            if (!enabled) {
+              await alice.updateGlobalConnectivity(
+                me.connectivity.copyWith(
+                  ownDeviceSync: OwnDeviceSyncPrefs.legacy.withCategory(
+                    SyncCategory.messages,
+                    SyncAmount.off,
+                  ),
+                ),
+              );
+            }
+            final row = ChatMessage(
+              id: 'from-group',
+              conversationId: group.groupId,
+              senderDeviceId: me.deviceId,
+              recipientDeviceId: group.groupId,
+              body: 'linked copy',
+              outbound: true,
+              state: DeliveryState.delivered,
+              createdAt: me.createdAt,
+            );
+            final page = await historyEnvelope(phone, me.deviceId, 'group-test', {
+              'rid': ?alice.historyRequestIdForTesting(peer.deviceId, chat),
+              'type': 'history_page',
+              'chat': chat,
+              'messages': [jsonEncode(row.toJson())],
+              'more': false,
+            });
+            await alice.processEnvelopesForTesting([
+              page,
+            ], failOnProcessingError: true);
+            await alice.processEnvelopesForTesting([
+              page,
+            ], failOnProcessingError: true);
+            await alice.flushPendingChanges();
+            final reopened = await disk.load();
+            expect(
+              reopened.conversations
+                  .expand((c) => c.messages)
+                  .where((m) => m.id == 'from-group'),
+              hasLength(enabled ? 1 : 0),
+            );
+            expect(alice.chatDigestsForTesting().containsKey(chat), enabled);
+          },
+        );
+      }
+
+      test('M33 replacement during decryption rejects a stale history wait', () async {
+        final (alice, _, phone, network, relay, _) = await linkedPair();
+        await idleHistory(alice, phone);
+        final self = alice.identity!;
+        final peer = phone.identity!;
+        network.blockedPairs.add((self.irohEndpointId!, peer.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, target, _) => target == peer.deviceId;
+        alice.askHistoryForTesting(peer.deviceId);
+        Future<RelayEnvelope> wait(String id) =>
+            historyEnvelope(phone, self.deviceId, id, {
+              'type': 'history_wait',
+              'seconds': 3600,
+              'chats': [
+                {'chat': 'saved', 'rid': ?alice.historyRequestIdForTesting(peer.deviceId, 'saved')},
+              ],
+            });
+        final old = await wait('old-wait');
+        var replaced = false;
+        alice.afterOwnSyncDecryptionForTesting = (type) async {
+          if (type != 'history_wait') return;
+          alice.afterOwnSyncDecryptionForTesting = null;
+          alice.askHistoryForTesting(peer.deviceId);
+          replaced = true;
+        };
+        await alice.processEnvelopesForTesting([old], failOnProcessingError: true);
+        expect(replaced, isTrue);
+        expect(alice.pendingHistoryWaitsForTesting, 0);
+        await alice.processEnvelopesForTesting([
+          await wait('new-wait'),
+        ], failOnProcessingError: true);
+        expect(alice.pendingHistoryWaitsForTesting, 1);
+      });
+
+      for (final change in ['alias', 'key', 'verification']) {
+        test('M33 direct completion rechecks $change during the encrypted write', () async {
+          final root = _tempDirRemovedAfterTest('m33-direct-commit-');
+          final disk = _HistoryDisk(root);
+          final (alice, bob, phone, network, relay, _) =
+              await linkedPair(aliceVault: disk);
+          await idleHistory(alice, phone);
+          final self = alice.identity!;
+          final peer = phone.identity!;
+          final chat = bob.identity!.deviceId;
+          network.blockedPairs.add((self.irohEndpointId!, peer.irohEndpointId!));
+          relay.shouldFailStore = (_, _, _, target, _) => target == peer.deviceId;
+          alice.askHistoryForTesting(peer.deviceId);
+          await _waitForIroh(() =>
+              alice.queuedSyncEventsForTesting('history_req', peer.deviceId).length == 2);
+          await alice.flushPendingChanges();
+          final page = await historyEnvelope(phone, self.deviceId, 'data-$change', {
+            'rid': ?alice.historyRequestIdForTesting(peer.deviceId, chat),
+            'type': 'history_page',
+            'chat': chat,
+            'messages': [
+              jsonEncode(ChatMessage(
+                id: 'during-$change',
+                conversationId: chat,
+                senderDeviceId: chat,
+                recipientDeviceId: self.deviceId,
+                outbound: false,
+                body: 'from another device',
+                state: DeliveryState.delivered,
+                createdAt: self.createdAt,
+              ).toJson()),
+            ],
+            'more': false,
+          });
+          var observed = false;
+          disk.after = (snapshot) async {
+            if (!snapshot.conversations.expand((c) => c.messages)
+                .any((m) => m.id == 'during-$change')) return;
+            disk.after = null;
+            observed = true;
+            if (change == 'key') {
+              await alice.setContactSigningKeyForTesting(chat, 'changed');
+            } else if (change == 'verification') {
+              alice.markContactKeysDifferForTesting(chat);
+            } else {
+              await alice.updateContactProfile(deviceId: chat, alias: 'renamed', bio: '');
+            }
+          };
+          await alice.processEnvelopesForTesting([page], failOnProcessingError: true);
+          expect(observed, isTrue);
+          expect(alice.messagesFor(chat).where((m) => m.id == 'during-$change'), hasLength(1));
+          expect(alice.ownSyncStatus().peers.single.asked, change == 'alias' ? 1 : 2);
+          await alice.flushPendingChanges();
+        });
+      }
+
+      test('M33 replacement during decryption rejects a late terminal reply', () async {
+        final (alice, _, phone, network, relay, _) = await linkedPair();
+        await idleHistory(alice, phone);
+        final self = alice.identity!;
+        final peer = phone.identity!;
+        network.blockedPairs.add((self.irohEndpointId!, peer.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, target, _) => target == peer.deviceId;
+        alice.askHistoryForTesting(peer.deviceId);
+        final old = await historyEnvelope(phone, self.deviceId, 'in-flight', {
+          'rid': ?alice.historyRequestIdForTesting(peer.deviceId, 'saved'),
+          'type': 'history_page', 'chat': 'saved', 'messages': [], 'more': false,
+        });
+        var replaced = false;
+        alice.afterOwnSyncDecryptionForTesting = (type) async {
+          if (type != 'history_page') return;
+          alice.afterOwnSyncDecryptionForTesting = null;
+          alice.askHistoryForTesting(peer.deviceId);
+          replaced = true;
+        };
+        await alice.processEnvelopesForTesting([old], failOnProcessingError: true);
+        expect(replaced, isTrue);
+        expect(alice.ownSyncStatus().peers.single.asked, 2);
+        final fresh = await historyEnvelope(phone, self.deviceId, 'after-replacement', {
+          'rid': ?alice.historyRequestIdForTesting(peer.deviceId, 'saved'),
+          'type': 'history_page', 'chat': 'saved', 'messages': [], 'more': false,
+        });
+        await alice.processEnvelopesForTesting([fresh], failOnProcessingError: true);
+        expect(alice.ownSyncStatus().peers.single.asked, 1);
+      });
+
+      test('M33 terminal failure keeps the fifth chat queued through exact replay', () async {
+        final root = await Directory.systemTemp.createTemp('m33-terminal-');
+        addTearDown(() => root.delete(recursive: true));
+        final disk = _HistoryDisk(root);
+        final (alice, _, phone, network, relay, _) = await linkedPair(aliceVault: disk);
+        await idleHistory(alice, phone);
+        await alice.flushPendingChanges();
+        final snapshot = await disk.load();
+        final seed = alice.contacts.single;
+        final contacts = [
+          for (var i = 1; i <= 3; i++)
+            ContactRecord.fromJson({
+              ...seed.toJson(),
+              'deviceId': 'dev-${'0' * 19}$i',
+              'accountId': 'waiting-$i',
+            }),
+        ];
+        await disk.save(snapshot.copyWith(contacts: [...snapshot.contacts, ...contacts]));
+        await alice.initialize();
+        final self = alice.identity!;
+        final other = phone.identity!;
+        final peer = other.deviceId;
+        network.blockedPairs.addAll([
+          (self.irohEndpointId!, other.irohEndpointId!),
+          (other.irohEndpointId!, self.irohEndpointId!),
+        ]);
+        relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+        alice.askHistoryForTesting(peer);
+        Iterable<String> requested() => alice.queuedSyncEventsForTesting('history_req', peer)
+            .expand((e) => e['chats'] as List)
+            .map((item) => item['chat'] as String);
+        await _waitForIroh(() => requested().length == 4);
+        await alice.flushPendingChanges();
+        final count = alice.historyAsksForTesting;
+        final fifth = contacts.last.deviceId;
+        void waiting() {
+          expect(alice.ownSyncStatus().peers.single.asked, 4);
+          expect(alice.ownSyncStatus().historyFor(0).waiting, 1);
+          expect(alice.historyAsksForTesting, count);
+          expect(requested(), isNot(contains(fifth)));
+        }
+        waiting();
+        const key = 'terminal-disk';
+        final page = await historyEnvelope(phone, self.deviceId, 'disk-replay', {
+          'rid': ?alice.historyRequestIdForTesting(peer, 'saved'),
+          'type': 'history_page', 'chat': 'saved', 'more': false,
+          'messages': [jsonEncode(ChatMessage(
+            id: key, conversationId: 'conv', senderDeviceId: self.deviceId,
+            recipientDeviceId: self.deviceId, body: 'only once', outbound: true,
+            state: DeliveryState.delivered, createdAt: self.createdAt,
+          ).toJson())],
+        });
+        Iterable<ChatMessage> saved(VaultSnapshot s) =>
+            s.conversations.expand((c) => c.messages).where((m) => m.id == key);
+        for (final fail in [true, false]) {
+          final started = Completer<void>();
+          final release = Completer<void>();
+          disk.before = (s) async {
+            if (saved(s).isEmpty) return;
+            disk.before = null;
+            started.complete();
+            await release.future;
+            if (fail) throw const FileSystemException('failed terminal commit');
+          };
+          final result = alice.processEnvelopesForTesting([page], failOnProcessingError: true);
+          final finished = fail ? expectLater(result, throwsStateError) : result;
+          try {
+            await started.future.timeout(const Duration(seconds: 5));
+            waiting();
+            expect(alice.messagesFor(self.deviceId).where((m) => m.id == key), hasLength(1));
+          } finally {
+            release.complete();
+            await finished;
+          }
+          if (fail) waiting();
+        }
+        await _waitForIroh(() => requested().contains(fifth));
+        expect(requested().where((id) => id == fifth), hasLength(1));
+        expect(alice.historyAsksForTesting, count + 1);
+        expect(alice.ownSyncStatus().historyFor(0).waiting, 0);
+        final reopened = await _HistoryDisk(root).load();
+        expect(saved(reopened).single.body, 'only once');
+        await alice.processEnvelopesForTesting([page], failOnProcessingError: true);
+        expect(alice.historyAsksForTesting, count + 1);
+      });
+
+      for (final terminal in [false, true]) {
+        test(
+          'M33 paid empty page requires a durable debit before ${terminal ? 'completion' : 'continuation'}',
+          () async {
+            final vault = _DelayedVaultStore();
+            final (alice, _, phone, network, relay, _) = await linkedPair(
+              aliceVault: vault,
+            );
+            await idleHistory(alice, phone);
+            final me = alice.identity!;
+            final peer = phone.identity!.deviceId;
+            network.blockedPairs.addAll([
+              (me.irohEndpointId!, phone.identity!.irohEndpointId!),
+              (phone.identity!.irohEndpointId!, me.irohEndpointId!),
+            ]);
+            relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+            alice.askHistoryForTesting(peer);
+            await _waitForIroh(
+              () =>
+                  alice.queuedSyncEventsForTesting('history_req', peer).length == 2,
+            );
+            await alice.flushPendingChanges();
+            final requestCount = alice.historyAsksForTesting;
+            final prior = vault._snapshot.syncQuota;
+            final page = await historyEnvelope(
+              phone,
+              me.deviceId,
+              'empty-advance',
+              {
+                'type': 'history_page',
+                'chat': 'saved',
+                'messages': <String>[],
+                'more': !terminal,
+                'rid': ?alice.historyRequestIdForTesting(peer, 'saved'),
+                if (!terminal)
+                  'cursor': {
+                    'at': me.createdAt
+                        .toUtc()
+                        .subtract(const Duration(minutes: 1))
+                        .toIso8601String(),
+                    'id': 'skipped',
+                  },
+              },
+            );
+            for (final fail in [true, false]) {
+              final started = vault.writeStarted = Completer<void>();
+              final gate = vault.releaseWrite = Completer<void>();
+              final result = alice.processEnvelopesForTesting([
+                page,
+              ], failOnProcessingError: true);
+              try {
+                await started.future.timeout(const Duration(seconds: 5));
+                expect(alice.historyAsksForTesting, requestCount);
+                expect(alice.ownSyncStatus().peers.single.asked, 2);
+                expect(vault._snapshot.syncQuota, prior);
+              } finally {
+                if (fail) {
+                  gate.completeError(StateError('simulated debit commit failure'));
+                  await expectLater(result, throwsStateError);
+                } else {
+                  gate.complete();
+                  await result;
+                }
+              }
+              expect(
+                alice.historyAsksForTesting,
+                requestCount + (!fail && !terminal ? 1 : 0),
+              );
+              expect(
+                alice.ownSyncStatus().peers.single.asked,
+                !fail && terminal ? 1 : 2,
+              );
+            }
+            final row =
+                ((vault._snapshot.syncQuota as List)[3] as List).single as List;
+            expect(row[1], greaterThan(0));
+            expect(vault._snapshot.syncQuota, isNot(equals(prior)));
+          },
+        );
       }
 
       void durablePageTest(String change, {bool terminal = false}) {
@@ -5974,7 +8434,8 @@ void registerMessengerControllerShard10() {
               afterOptOut = active();
             } else if (second != null) {
               await alice.processEnvelopesForTesting([second], failOnProcessingError: true);
-              expect(alice.historyAsksForTesting, before + 1);
+              expect(alice.historyAsksForTesting, before + (terminal ? 0 : 1));
+              if (terminal) expect(active(), slots - 1);
             }
           } finally {
             if (change == 'failed replay' || change == 'ordinary timeout') {
@@ -6073,6 +8534,7 @@ void registerMessengerControllerShard10() {
         durablePageTest(change);
       }
       durablePageTest('next chat', terminal: true);
+      durablePageTest('overlap', terminal: true);
 
       test('explicit Saved request preserves a long wait after ordinary timeout', () async {
         final (alice, _, phone, network, relay, advance) = await linkedPair();
@@ -6713,6 +9175,7 @@ void registerMessengerControllerShard10() {
               await release.future;
             };
           }
+          final finished = syncDispatch(alice, 'state');
           final pending = phone.sendAccountSyncBatchForTesting(receiver, [
             for (final state in ['read', 'delivered'])
               {'type': 'state', 'chat': chat, 'id': 'early-$state', 'state': state},
@@ -6732,8 +9195,12 @@ void registerMessengerControllerShard10() {
           await pending;
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(sender)?['state-done'] == 1;
+            return finished.isCompleted;
           }, reason: 'initial receipt bundle not processed');
+          expect(
+            alice.ownReachForTesting(sender)?['state-done'],
+            change == 'held revoke' ? null : 1,
+          );
           if (change == 'reset') await alice.resetIdentity();
           if (change == 'replacement' || change == 'switched back') {
             vault._snapshot = VaultSnapshot.fromJson(next);
@@ -6818,6 +9285,7 @@ void registerMessengerControllerShard10() {
             if (revoke) await alice.revokeAccountDevice(peer);
             waited = true;
           };
+          final finished = syncDispatch(alice, 'state');
           await phone.sendAccountSyncBatchForTesting(me, [
             {
               'type': 'state', 'chat': chat, 'id': 'early-file-row', 'state': 'read',
@@ -6831,8 +9299,9 @@ void registerMessengerControllerShard10() {
           ]);
           await _waitForIroh(() {
             unawaited(alice.pollNow());
-            return alice.ownReachForTesting(peer)?['early-file-done'] == 1;
-          }, reason: 'control after file not processed');
+            return finished.isCompleted;
+          }, reason: 'file bundle not processed');
+          expect(alice.ownReachForTesting(peer)?['early-file-done'], revoke ? null : 1);
           expect(waited, isTrue);
           final row = alice.messagesFor(chat).singleWhere((m) => m.id == 'early-file-row');
           expect(row.state, revoke ? DeliveryState.relayed : DeliveryState.read);
@@ -7066,6 +9535,7 @@ void registerMessengerControllerShard10() {
             unawaited(alice.pollNow());
             return alice.ownReachForTesting(peer)?[tag] == 1;
           }, reason: 'missing control after $tag');
+          final finished = syncDispatch(alice, 'seen');
           final pending = send('held');
           try {
             await _waitForIroh(() {
@@ -7086,7 +9556,11 @@ void registerMessengerControllerShard10() {
             release.complete();
           }
           await pending;
-          await received('held');
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return finished.isCompleted;
+          }, reason: 'held seen notice did not finish');
+          expect(alice.ownReachForTesting(peer)?['held'], change == 'same profile' ? 1 : null);
           expect(queued(), {
             if (change != 'same profile') 'target',
             'unrelated',
@@ -7300,7 +9774,10 @@ void registerMessengerControllerShard10() {
           expect(again.attachmentAvailableLocally(id), !bad);
           expect(again.attachmentAwaitingAcceptance(id), bad);
           expect(await again.attachmentCachePathFor(id), bad ? isNull : isNotNull);
-          if (bad) expect(again.attachmentBytesFor(id), isNull);
+          if (bad) {
+            expect(again.attachmentBytesFor(id), isNull);
+            expect(again.attachmentTransferProgress(id), 0);
+          }
         });
       }
 
@@ -7393,6 +9870,365 @@ void registerMessengerControllerShard10() {
         expect(vault.full!.bytesTransferred, bytes.length);
         expect(vault.full!.completedChunks.length, greaterThan(1));
       });
+
+      if (Platform.environment['CONEST_M33_LARGE'] == '1') {
+        final mode = Platform.environment['CONEST_M33_STEADY'] ?? 'fast';
+        final interruptions = Platform.environment['CONEST_M33_INTERRUPTS'] == '2'
+            ? 2
+            : 1;
+        final real = mode == 'real';
+        final steady = real || mode == 'virtual';
+        const size = 100000000;
+        const rate = 256 * 1024;
+        const pacedSeconds = (size + rate - 1) ~/ rate;
+        test(
+          'M33 interrupted 100 MB linked file survives encrypted restart $mode x$interruptions',
+          () async {
+            final root = await Directory.systemTemp.createTemp('m33-file-');
+            addTearDown(() => root.delete(recursive: true));
+            final disk = _HistoryDisk(root);
+            Future<Directory> attachments() async =>
+                Directory('${root.path}/attachments');
+            var stopped = false;
+            final reference = DateTime.now().toUtc();
+            final clock = Stopwatch()..start();
+            var logical = Duration.zero;
+            Duration elapsed() => real ? clock.elapsed : logical;
+            DateTime syncClock() => reference.add(elapsed());
+            final (alice, bob, phone, network, relay, _) = await linkedPair(
+              syncClock: steady ? syncClock : null,
+              aliceVault: disk,
+              aliceAttachmentRoot: attachments,
+              aliceStopped: () => stopped,
+            );
+            await idleHistory(alice, phone);
+            expect(['fast', 'virtual', 'real'], contains(mode));
+            var timers = 0;
+            if (mode == 'virtual') {
+              phone.ownServeTimerForTesting = (wait, fire) {
+                final deadline = logical + wait;
+                timers++;
+                return Timer(Duration.zero, () {
+                  if (deadline > logical) logical = deadline;
+                  fire();
+                });
+              };
+            }
+            if (!steady) {
+              await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+            }
+            expect(phone.ownDeviceSyncPolicy.fastConfirmed, !steady);
+            expect(phone.ownDeviceSyncPolicy.steadyBytesPerSecond, rate);
+            final receivingEndpoint = alice.identity!.irohEndpointId;
+            final seen = <int>{};
+            final resumedOffsets = <int>{};
+            final received = <int>{};
+            var arrivals = 0;
+            final durable = <int>[];
+            final charges = <int>[];
+            int chargedBytes(VaultSnapshot image) =>
+                ((image.syncQuota as List)[3] as List).fold<int>(
+                  0,
+                  (n, row) => n + (row[3] as int),
+                );
+            final start = elapsed();
+            var largest = 0;
+            network.onAttachmentRange = (path, range, dropped) async {
+              if (dropped || path.$2 != receivingEndpoint) return;
+              arrivals++;
+              if (durable.isNotEmpty) resumedOffsets.add(range.offset);
+              if (!seen.add(range.offset)) return;
+              largest = max(largest, range.bytes.length);
+              if (steady && (seen.length == 1 || seen.length % 4 == 0)) {
+                // ignore: avoid_print
+                print(
+                  'M33_STEADY mode=$mode blocks=${seen.length} '
+                  'offset=${range.offset} time_ms=${(elapsed() - start).inMilliseconds}',
+                );
+              }
+            };
+            final source = File('${root.path}/stream-source');
+            final chunk = Uint8List(1000000);
+            final sink = await source.open(mode: FileMode.write);
+            try {
+              for (var n = 0; n < 100; n++) {
+                for (var i = 0; i < chunk.length; i++) {
+                  chunk[i] = (i * 37 + (i >> 16) + n) & 255;
+                }
+                await sink.writeFrom(chunk);
+              }
+            } finally {
+              await sink.close();
+            }
+            final digest = await hashes.sha256.bind(source.openRead()).single;
+            var partial = Completer<TransferSession>();
+            Future<void> observe(VaultSnapshot s) async {
+              for (final item in s.transferSessions) {
+                if (!partial.isCompleted &&
+                    item.chatDeviceId != null &&
+                    item.bytesTransferred > (durable.lastOrNull ?? 0) &&
+                    item.bytesTransferred < size) {
+                  partial.complete(item);
+                }
+              }
+            }
+
+            disk.after = observe;
+            final watch = Stopwatch()..start();
+            await phone.sendAttachmentSource(
+              contact: phone.contacts.single,
+              source: StagedAttachment(
+                id: 'stream-trial',
+                fileName: 'm33-large.bin',
+                mimeType: 'application/octet-stream',
+                sizeBytes: size,
+                filePath: source.path,
+              ),
+            );
+            String? offered;
+            await _waitForIroh(
+              () {
+                unawaited(alice.pollNow());
+                unawaited(phone.pollNow());
+                offered = alice
+                    .messagesFor(bob.identity!.deviceId)
+                    .where((m) => m.attachment?.fileName == 'm33-large.bin')
+                    .firstOrNull
+                    ?.attachment
+                    ?.id;
+                return offered != null &&
+                    (alice.attachmentAwaitingAcceptance(offered!) ||
+                        alice.attachmentTransferProgress(offered!) != null);
+              },
+              reason: 'No linked 100 MB file offer',
+              timeout: const Duration(seconds: 25),
+            );
+            if (alice.attachmentAwaitingAcceptance(offered!)) {
+              await alice.acceptIncomingAttachment(offered!);
+            }
+            final id = offered!;
+            var again = alice;
+            var resumed = disk;
+            var overpayment = 0;
+            var live = true;
+            addTearDown(() async {
+              if (live && stopped) {
+                again.dispose();
+                await again.flushPendingChanges();
+                await resumed.closeGroupHistory();
+              }
+            });
+            for (var round = 0; round < interruptions; round++) {
+              final previous = durable.lastOrNull ?? 0;
+              await _waitForIroh(
+                () {
+                  unawaited(again.pollNow());
+                  unawaited(phone.pollNow());
+                  unawaited(bob.pollNow());
+                  return partial.isCompleted;
+                },
+                reason: 'No linked checkpoint for round $round',
+                timeout: Duration(seconds: real && round > 0 ? 120 : 60),
+              );
+              expect((await partial.future).id, id);
+              await again.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+              expect(again.attachmentAvailableLocally(id), isFalse);
+              await again.flushPendingChanges();
+              again.dispose();
+              stopped = true;
+              live = false;
+              await again.flushPendingChanges();
+              await resumed.closeGroupHistory();
+              resumed = _HistoryDisk(root);
+              final image = await resumed.load();
+              final persisted = image.transferSessions.singleWhere((s) => s.id == id);
+              final count = persisted.bytesTransferred;
+              expect(count, inExclusiveRange(previous, size));
+              final completed = persisted.completedChunks.toSet();
+              final width = persisted.attachment.chunkSize;
+              expect(completed, containsAll(received));
+              expect(
+                completed.fold<int>(0, (n, i) => n + min(width, size - i * width)),
+                count,
+              );
+              received.addAll(completed);
+              expect(received, isNotEmpty);
+              durable.add(count);
+              final charge = chargedBytes(image);
+              final extra = charge - count - overpayment;
+              // Interrupted writes can reserve up to the outstanding window.
+              expect(extra, inInclusiveRange(0, 4 * width));
+              overpayment += extra;
+              charges.add(charge);
+              resumedOffsets.clear();
+              partial = Completer<TransferSession>();
+              resumed.after = observe;
+              again = await _createController(
+                relayClient: relay,
+                displayName: 'Alice',
+                vaultStore: resumed,
+                nowProvider: steady ? syncClock : null,
+                createIdentity: false,
+                transportRegistryFactory: network.registry,
+                attachmentRootProvider: attachments,
+              );
+              live = true;
+              expect(again.attachmentAvailableLocally(id), isFalse);
+              expect(again.attachmentAwaitingAcceptance(id), isFalse);
+              expect(
+                again.attachmentTransferProgress(id),
+                closeTo(count / size, 0.00000001),
+              );
+              await again.setOwnDeviceSyncSpeed(
+                steady ? SyncSpeed.steady : SyncSpeed.fast,
+                confirmFast: !steady,
+              );
+              expect(again.ownDeviceSyncPolicy.fastConfirmed, !steady);
+            }
+            await _waitForIroh(
+              () {
+                unawaited(again.pollNow());
+                unawaited(phone.pollNow());
+                return again.attachmentAvailableLocally(id);
+              },
+              reason: '100 MB linked file did not finish',
+              // At 256 KiB/s the complete payload costs 381.47 seconds,
+              // plus bounded setup, checkpoint and retry time.
+              timeout: real
+                  ? const Duration(seconds: pacedSeconds + 90)
+                  : const Duration(minutes: 3),
+            );
+            watch.stop();
+            expect(again.attachmentTransferProgress(id), isNull);
+            final file = File((await again.attachmentCachePathFor(id))!);
+            expect(await file.length(), size);
+            expect(await hashes.sha256.bind(file.openRead()).single, digest);
+            await again.flushPendingChanges();
+            expect(
+              (await resumed.load()).transferSessions.where((s) => s.id == id),
+              isEmpty,
+            );
+            expect(resumedOffsets, isNotEmpty);
+            if (received.contains(0)) expect(resumedOffsets, isNot(contains(0)));
+            final charged = chargedBytes(await resumed.load());
+            expect(charged, size + overpayment);
+            if (steady) {
+              expect(phone.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+              if (!real) expect(timers, greaterThan(0));
+              expect(largest, inInclusiveRange(1, 8 * 1024 * 1024 + 64));
+              // The first block may leave immediately. The remainder
+              // cannot arrive sooner than all but the last block's cost.
+              final minimum =
+                  (size - largest) * Duration.microsecondsPerSecond ~/ rate;
+              expect(
+                (elapsed() - start).inMicroseconds,
+                greaterThanOrEqualTo(minimum),
+              );
+            }
+            // ignore: avoid_print
+            print(
+              'M33_FILE bytes=${size} durable=$durable paid=$charges arrivals=$arrivals '
+              'resumed_ranges=${resumedOffsets.length} elapsed_ms=${watch.elapsedMilliseconds} '
+              'mode=$mode charged=$charged policy_ms=${(elapsed() - start).inMilliseconds}',
+            );
+          },
+          timeout: Timeout(Duration(seconds: real ? pacedSeconds + 180 : 360)),
+        );
+      }
+
+      _attachmentHedgeControllerTests(linkedPair);
+
+      for (final change in ['revoke', 'meter', 'pause', 'files', 'messages']) {
+        test('M33 own file rechecks $change after the partial write', () async {
+          final disk = _MemoryVaultStore();
+          final (alice, bob, phone, _, _, advance) = await linkedPair(
+            aliceVault: disk,
+          );
+          final peer = phone.identity!.deviceId;
+          final bytes = Uint8List(512 * 1024)..[0] = 42;
+          final done = Completer<String>();
+          alice.ownBlockWrittenForTesting = (id, index) async {
+            alice.ownBlockWrittenForTesting = null;
+            try {
+              expect(index, 0);
+              switch (change) {
+                case 'revoke':
+                  await alice.revokeAccountDevice(peer);
+                case 'meter':
+                  alice.onConnectivityChanged(interfaceLabel: 'mobile');
+                case 'pause':
+                  await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+                case 'files':
+                case 'messages':
+                  await outboundPrefs(
+                    alice,
+                    OwnDeviceSyncPrefs.legacy.withCategory(
+                      change == 'files' ? SyncCategory.files : SyncCategory.messages,
+                      SyncAmount.off,
+                    ),
+                  );
+              }
+              // Observe after the block handler has settled its reservation.
+              Timer.run(() => done.complete(id));
+            } catch (e, st) {
+              done.completeError(e, st);
+            }
+          };
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: bytes,
+            fileName: 'hold-$change.bin',
+          );
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            unawaited(bob.pollNow());
+            return done.isCompleted;
+          }, reason: 'No authenticated write before $change');
+          final id = await done.future;
+          await alice.flushPendingChanges();
+          expect(alice.attachmentAvailableLocally(id), isFalse);
+          expect(alice.attachmentTransferProgress(id) ?? 0, 0);
+          final snapshot = await disk.load();
+          for (final s in snapshot.transferSessions.where((s) => s.id == id)) {
+            expect(s.completedChunks, isEmpty);
+            expect(s.bytesTransferred, 0);
+          }
+          final rows = (snapshot.syncQuota as List)[3] as List;
+          expect(rows, everyElement(predicate<List>((r) => r[3] == 0)));
+          if (change == 'revoke') {
+            expect(alice.accountDevices?.deviceFor(peer), isNull);
+            return;
+          }
+          if (change == 'files' || change == 'messages') {
+            expect(alice.attachmentAwaitingAcceptance(id), isTrue);
+            expect(snapshot.identity!.connectivity.ownDeviceSync.legacyDefaults, isFalse);
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          }
+          if (change == 'meter') {
+            expect(alice.ownSyncStatus().files.limit, SyncLimit.filesMetered);
+            alice.onConnectivityChanged(interfaceLabel: 'wifi');
+          }
+          advance(const Duration(seconds: 45));
+          await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          await _waitForIroh(
+            () {
+              unawaited(alice.pollNow());
+              unawaited(phone.pollNow());
+              return alice.attachmentAvailableLocally(id);
+            },
+            reason: 'No verified completion after $change',
+            timeout: const Duration(seconds: 25),
+          );
+          expect(
+            await File((await alice.attachmentCachePathFor(id))!).readAsBytes(),
+            bytes,
+          );
+          await alice.flushPendingChanges();
+          final resumed = ((await disk.load()).syncQuota as List)[3] as List;
+          expect(resumed.fold<int>(0, (n, r) => n + (r[3] as int)), bytes.length);
+        });
+      }
 
       test('paused linked-device file waits and resumes without acceptance', () async {
         final folder = await Directory.systemTemp.createTemp('own-file-hold-');
@@ -7809,6 +10645,51 @@ void registerMessengerControllerShard10() {
         advance(const Duration(seconds: 6));
         expect(await phone.ownDeviceServesForTesting(aliceId, id), isFalse);
       });
+
+      test(
+        'M33 contact opt-out withdraws queued reach reports without stopping Saved',
+        () async {
+          final (alice, _, phone, network, relay, _) = await linkedPair();
+          final peer = phone.identity!.deviceId;
+          await idleHistory(alice, phone);
+          network.blockedPairs.add((
+            alice.identity!.irohEndpointId!,
+            phone.identity!.irohEndpointId!,
+          ));
+          relay.shouldFailStore = (_, _, _, _, _) => true;
+          alice.sendSyncStatusForTesting(peer);
+          await _waitForIroh(
+            () => alice.queuedSyncEventsForTesting('reach', peer).isNotEmpty,
+          );
+          Future<void> share(SyncAmount amount) async {
+            final prefs = alice.identity!.connectivity;
+            await alice.updateGlobalConnectivity(
+              prefs.copyWith(
+                ownDeviceSync: prefs.ownDeviceSync.withCategory(
+                  SyncCategory.contacts,
+                  amount,
+                ),
+              ),
+            );
+          }
+
+          await share(SyncAmount.off);
+          expect(alice.queuedSyncEventsForTesting('reach', peer), isEmpty);
+          alice.sendSyncStatusForTesting(peer);
+          alice.askHistoryForTesting(peer);
+          await _waitForIroh(
+            () => alice
+                .queuedSyncEventsForTesting('history_req', peer)
+                .any((request) => jsonEncode(request).contains('"saved"')),
+          );
+          expect(alice.queuedSyncEventsForTesting('reach', peer), isEmpty);
+          await share(SyncAmount.all);
+          alice.sendSyncStatusForTesting(peer);
+          await _waitForIroh(
+            () => alice.queuedSyncEventsForTesting('reach', peer).isNotEmpty,
+          );
+        },
+      );
 
       test('a reach report is bounded, and digests leave out what history '
           'does not carry and are not recomputed at once', () async {
@@ -9187,6 +12068,7 @@ void registerMessengerControllerShard10() {
             unawaited(alice.pollNow());
             return alice.ownReachForTesting(peer)?['settings-$edit'] == 123;
           }, reason: 'reach control after settings edit $edit not processed');
+          final dispatched = syncDispatch(alice, 'settings');
           final pending = send(1);
           try {
             await _waitForIroh(() {
@@ -9208,9 +12090,13 @@ void registerMessengerControllerShard10() {
             release.complete();
           }
           await pending;
-          await received(1);
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            return dispatched.isCompleted;
+          }, reason: 'first settings dispatch did not finish');
           final prefs = alice.identity!.connectivity;
           final retained = change == 'same profile';
+          expect(alice.ownReachForTesting(peer)?['settings-1'], retained ? 123 : null);
           expect(prefs.autoDownloadPreset, retained ? AutoDownloadPreset.low : AutoDownloadPreset.medium);
           expect(prefs.settingsChangedAt, retained ? stamp.add(const Duration(seconds: 1)) : stamp);
           expect(alice.lastSharedSettingsNoticeForTesting != null, retained);
@@ -9227,6 +12113,7 @@ void registerMessengerControllerShard10() {
         final sender = phone.identity!.deviceId;
         final me = alice.identity!;
         final stamp = me.connectivity.settingsChangedAt!;
+        final dispatched = syncDispatch(alice, 'settings');
         final pending = phone.sendAccountSyncBatchForTesting(me.deviceId, [
           {
             'type': 'settings',
@@ -9249,8 +12136,9 @@ void registerMessengerControllerShard10() {
         await pending;
         await _waitForIroh(() {
           unawaited(alice.pollNow());
-          return alice.ownReachForTesting(sender)?['settings-done'] == 1;
-        }, reason: 'control after held write not processed');
+          return dispatched.isCompleted;
+        }, reason: 'dispatch after held write did not finish');
+        expect(alice.ownReachForTesting(sender)?['settings-done'], isNull);
         expect(alice.lastSharedSettingsNoticeForTesting, isNull);
       });
 
@@ -10271,7 +13159,7 @@ void registerMessengerControllerShard10() {
       );
     });
 
-    test('history on its way goes on after a restart', () async {
+    test('history continues after a fresh request following cancellation', () async {
       final size = MessengerController.historyPageMessages;
       MessengerController.historyPageMessages = 1;
       addTearDown(() => MessengerController.historyPageMessages = size);
@@ -10310,11 +13198,12 @@ void registerMessengerControllerShard10() {
         return got() > 0;
       }, reason: 'no history came');
       phone.forgetHistoryAsksForTesting();
+      phone.askHistoryForTesting(alice.identity!.deviceId);
       await _waitForIroh(() {
         unawaited(alice.pollNow());
         unawaited(phone.pollNow());
         return got() == 6;
-      }, reason: 'history stopped at the restart');
+      }, reason: 'history stopped after a fresh request');
     });
 
     test('history not answered in time is asked for again', () async {
@@ -11889,6 +14778,47 @@ void registerMessengerControllerShard10() {
         }
       }, timeout: const Timeout(Duration(seconds: 90)));
     }
+
+    test(
+      'a late relay reply cannot commit a paused or replaced read',
+      () async {
+        final s = await offlineSender(
+          accept: false,
+          restartVault: _MemoryVaultStore(),
+        );
+        final hold = Completer<void>();
+        addTearDown(() {
+          if (!hold.isCompleted) hold.complete();
+          s.alice.dispose();
+          s.bob.dispose();
+        });
+        s.relay.blobReadGate = hold.future;
+        await s.alice.acceptIncomingAttachment(s.id);
+        await _waitForIroh(() => s.relay.blobGets > 0);
+        final set = s.alice.blockSourcesForTesting(s.id)!;
+        final source = set.sources.firstWhere(
+          (s) => s.route == SourceRoute.relayBlob,
+        );
+        expect(set.inFlightOn(source), greaterThan(0));
+        await s.alice.pauseAttachment(s.id);
+        expect(set.inFlightOn(source), 0);
+        hold.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(s.alice.attachmentTransferProgress(s.id), 0);
+        expect(set.deliveredBy(source), 0);
+        expect(s.alice.attachmentAvailableLocally(s.id), isFalse);
+        await s.alice.resumeAttachment(s.id);
+        await _waitForIroh(
+          () => s.alice.attachmentAvailableLocally(s.id),
+          timeout: const Duration(seconds: 30),
+        );
+        expect(
+          await File((await s.alice.attachmentCachePathFor(s.id))!).readAsBytes(),
+          s.bytes,
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
 
     test(
       'relay reads wait for durable receiver publication before completion',

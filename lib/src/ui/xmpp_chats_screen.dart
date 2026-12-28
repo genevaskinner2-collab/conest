@@ -11,6 +11,7 @@ import '../network_errors.dart';
 import '../xmpp/xmpp_chat_client.dart';
 import '../xmpp/xmpp_chats.dart';
 import '../xmpp/xmpp_files.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 import 'route_visibility.dart';
 import 'xmpp_omemo_screens.dart';
@@ -549,11 +550,10 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     final controller = widget.controller;
     final chat = controller.xmppChats.chats[widget.jid];
     final client = _client;
-    final theme = Theme.of(context);
     _renderedNewest = chat?.messages.lastOrNull;
     _renderedRevision = _renderedNewest?.revision;
     if (allContainingRoutesCurrent(context)) _scheduleRead();
-    final palette = ConestPalette(brightness: Theme.of(context).brightness);
+    final palette = ConestPalette.of(context);
     if (chat == null) {
       return Scaffold(
         appBar: AppBar(),
@@ -561,35 +561,27 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
       );
     }
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      appBar: courierRoomHeader(
+        context,
+        title: xmppChatTitle(controller, chat),
+        network: 'XMPP',
+        seed: 'xmpp:${chat.jid}',
+        status: Row(
           children: [
-            Text(
-              xmppChatTitle(controller, chat),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (xmppShowsLock(chat))
-                  const Padding(
-                    padding: EdgeInsetsDirectional.only(end: 4),
-                    child: Icon(Icons.lock_outline, size: 12),
-                  ),
-                Flexible(
-                  child: Text(
-                    // What protects this chat, said plainly.
-                    '${chat.room ? l10n.xmppGroupChat : chat.jid} · '
-                    '${xmppEncryptionLabel(context, chat, verified: xmppChatVerified(controller, chat))}',
-                    key: const ValueKey('xmpp-encryption-mark'),
-                    style: theme.textTheme.labelSmall,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+            if (xmppShowsLock(chat))
+              const Padding(
+                padding: EdgeInsetsDirectional.only(end: 4),
+                child: Icon(Icons.lock_outline, size: 12),
+              ),
+            Flexible(
+              child: Text(
+                // What protects this chat, said plainly.
+                'XMPP · ${xmppEncryptionLabel(context, chat, verified: xmppChatVerified(controller, chat))} · '
+                '${chat.room ? l10n.xmppGroupChat : chat.jid}',
+                key: const ValueKey('xmpp-encryption-mark'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ],
         ),
@@ -656,15 +648,25 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
             child: SizedBox.expand(
               key: _viewportKey,
               child: ListView.builder(
-              controller: _scroll,
-              reverse: true,
-              padding: const EdgeInsets.all(8),
-              itemCount: chat.messages.length,
-              itemBuilder: (context, index) {
-                final message = chat.messages[chat.messages.length - 1 - index];
-                final bubble = _bubble(context, chat, message, palette);
-                return index == 0 ? KeyedSubtree(key: _newestKey, child: bubble) : bubble;
-              },
+                controller: _scroll,
+                reverse: true,
+                padding: courierHistoryInsets,
+                itemCount: chat.messages.length,
+                itemBuilder: (context, index) {
+                  final message =
+                      chat.messages[chat.messages.length - 1 - index];
+                  final previousIndex = chat.messages.length - 2 - index;
+                  final bubble = _bubble(
+                    context,
+                    chat,
+                    message,
+                    palette,
+                    previousIndex < 0 ? null : chat.messages[previousIndex].at,
+                  );
+                  return index == 0
+                      ? KeyedSubtree(key: _newestKey, child: bubble)
+                      : bubble;
+                },
               ),
             ),
           ),
@@ -689,39 +691,20 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
               ),
             ),
           if (!chat.request)
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-                child: Row(
-                  children: [
-                    if (client?.canSendFiles ?? false)
-                      IconButton(
-                        tooltip: l10n.xmppAttach,
-                        onPressed: _busy ? null : _attach,
-                        icon: const Icon(Icons.attach_file),
-                      ),
-                    Expanded(
-                      child: TextField(
-                        key: const ValueKey('xmpp-composer'),
-                        controller: _text,
-                        minLines: 1,
-                        maxLines: 5,
-                        decoration: InputDecoration(
-                          hintText: l10n.xmppMessageHint,
-                          isDense: true,
-                        ),
-                        onSubmitted: _busy ? null : (_) => _send(),
-                      ),
-                    ),
-                    IconButton(
-                      key: const ValueKey('xmpp-send'),
-                      onPressed: _busy || client == null ? null : _send,
-                      icon: const Icon(Icons.send),
-                    ),
-                  ],
-                ),
-              ),
+            CourierComposer(
+              controller: _text,
+              onSend: _busy || client == null ? null : _send,
+              fieldKey: const ValueKey('xmpp-composer'),
+              sendKey: const ValueKey('xmpp-send'),
+              leading: [
+                if (client?.canSendFiles ?? false)
+                  IconButton(
+                    tooltip: l10n.xmppAttach,
+                    onPressed: _busy ? null : _attach,
+                    icon: const Icon(Icons.attach_file),
+                  ),
+              ],
+              hint: l10n.xmppMessageHint,
             ),
         ],
       ),
@@ -733,6 +716,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     XmppChat chat,
     XmppChatMessage message,
     ConestPalette palette,
+    DateTime? previousTime,
   ) {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
@@ -745,151 +729,129 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
       XmppMessageState.read => Icons.visibility_outlined,
       XmppMessageState.failed => Icons.error_outline,
     };
-    return Align(
-      alignment: outgoing
-          ? AlignmentDirectional.centerEnd
-          : AlignmentDirectional.centerStart,
-      child: GestureDetector(
-        onLongPress: () => _actions(message, chat),
-        onSecondaryTap: () => _actions(message, chat),
-        child: Container(
-          key: ValueKey('xmpp-message-${message.id}'),
-          constraints: const BoxConstraints(maxWidth: 480),
-          margin: const EdgeInsets.symmetric(vertical: 3),
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: outgoing
-                ? palette.primary.withValues(alpha: 0.15)
-                : palette.panel,
-            borderRadius: BorderRadius.circular(12),
+    return CourierRoomBubble(
+      contentKey: ValueKey((message.id, message.text)),
+      bubbleKey: ValueKey('xmpp-message-${message.id}'),
+      outgoing: outgoing,
+      time: message.at,
+      previousTime: previousTime,
+      sender: chat.room && !outgoing ? message.from : null,
+      onMenu: () => _actions(message, chat),
+      palette: palette,
+      plainText:
+          message.replySnippet == null &&
+          message.fileUrl == null &&
+          message.text.length <= 2048 &&
+          message.reactions.isEmpty,
+      trailing: [
+        if (message.editedAt != null) Text(l10n.xmppEdited),
+        if (message.security == XmppSecurity.omemo2Verified) ...[
+          const Icon(Icons.lock_outline, size: 12),
+        ] else if (message.security == XmppSecurity.omemo2) ...[
+          const Icon(Icons.gpp_maybe_outlined, size: 12),
+        ] else if (xmppSecurityNote(context, message) case final note?
+            when message.security != XmppSecurity.unreadable) ...[
+          Text(
+            note,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color:
+                  message.security == XmppSecurity.untrusted ||
+                      message.security == XmppSecurity.unconfirmed
+                  ? theme.colorScheme.error
+                  : null,
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (chat.room && !outgoing)
-                Text(message.from, style: theme.textTheme.labelMedium),
-              if (message.replySnippet != null)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 4),
-                  padding: const EdgeInsetsDirectional.only(start: 6),
-                  decoration: BoxDecoration(
-                    border: BorderDirectional(
-                      start: BorderSide(color: palette.primary, width: 2),
-                    ),
-                  ),
-                  child: Text(
-                    message.replySnippet!,
-                    maxLines: 2,
-                    style: theme.textTheme.bodySmall,
-                  ),
+        ],
+        if (outgoing) Icon(state, size: 14),
+      ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (message.replySnippet != null)
+            Container(
+              margin: const EdgeInsets.only(bottom: 4),
+              padding: const EdgeInsetsDirectional.only(start: 6),
+              decoration: BoxDecoration(
+                border: BorderDirectional(
+                  start: BorderSide(color: palette.primary, width: 2),
                 ),
-              if (message.security == XmppSecurity.unreadable)
-                Text(
-                  l10n.xmppUnreadable,
-                  key: const ValueKey('xmpp-unreadable'),
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontStyle: FontStyle.italic,
-                  ),
-                )
-              else if (message.retracted)
-                Text(
-                  l10n.xmppRetracted,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontStyle: FontStyle.italic,
-                  ),
-                )
-              else if (message.fileUrl != null)
-                ActionChip(
-                  avatar: const Icon(Icons.insert_drive_file_outlined),
-                  label: Text(
-                    Uri.parse(message.fileUrl!).pathSegments.lastOrNull ??
-                        l10n.xmppFile,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onPressed: () {
-                    if (!context.mounted || !_currentComposer(token)) return;
-                    final lifecycle = WidgetsBinding.instance.lifecycleState;
-                    final currentChat = widget.controller.xmppChats.chats[widget.jid];
-                    final currentMessage = currentChat?.messages.where((m) => m.id == message.id).firstOrNull;
-                    if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
-                        !allContainingRoutesCurrent(context) || !TickerMode.valuesOf(context).enabled ||
-                        currentChat == null || !identical(currentChat.incarnation, chat.incarnation) ||
-                        currentMessage == null || currentMessage.retracted ||
-                        currentMessage.security == XmppSecurity.unreadable ||
-                        !identical(currentMessage.revision, message.revision) ||
-                        currentMessage.fileUrl != message.fileUrl) {
-                      return;
-                    }
-                    widget.controller.openExternalUrl(Uri.parse(message.fileUrl!));
-                  },
-                )
-              else
-                LinkedText(
-                  message.text,
-                  openUrl: widget.controller.openExternalUrl,
-                ),
-              if (message.reactions.isNotEmpty)
-                Wrap(
-                  spacing: 4,
-                  children: [
-                    for (final MapEntry(:key, :value)
-                        in message.reactions.entries)
-                      Chip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text('$key ${value.length}'),
-                      ),
-                  ],
-                ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    TimeOfDay.fromDateTime(
-                      message.at.toLocal(),
-                    ).format(context),
-                    style: theme.textTheme.labelSmall,
-                  ),
-                  if (message.editedAt != null) ...[
-                    const SizedBox(width: 4),
-                    Text(l10n.xmppEdited, style: theme.textTheme.labelSmall),
-                  ],
-                  if (message.security == XmppSecurity.omemo2Verified) ...[
-                    const SizedBox(width: 4),
-                    const Icon(Icons.lock_outline, size: 12),
-                  ] else if (message.security == XmppSecurity.omemo2) ...[
-                    const SizedBox(width: 4),
-                    const Icon(Icons.gpp_maybe_outlined, size: 12),
-                  ] else if (xmppSecurityNote(context, message) case final note?
-                      when message.security != XmppSecurity.unreadable) ...[
-                    const SizedBox(width: 4),
-                    Text(
-                      note,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color:
-                            message.security == XmppSecurity.untrusted ||
-                                message.security == XmppSecurity.unconfirmed
-                            ? theme.colorScheme.error
-                            : null,
-                      ),
-                    ),
-                  ],
-                  if (outgoing) ...[
-                    const SizedBox(width: 4),
-                    Icon(state, size: 14),
-                  ],
-                ],
               ),
-            ],
-          ),
-        ),
+              child: Text(
+                message.replySnippet!,
+                maxLines: 2,
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+          if (message.security == XmppSecurity.unreadable)
+            Text(
+              l10n.xmppUnreadable,
+              key: const ValueKey('xmpp-unreadable'),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontStyle: FontStyle.italic,
+              ),
+            )
+          else if (message.retracted)
+            Text(
+              l10n.xmppRetracted,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontStyle: FontStyle.italic,
+              ),
+            )
+          else if (message.fileUrl != null)
+            ActionChip(
+              avatar: const Icon(Icons.insert_drive_file_outlined),
+              label: Text(
+                Uri.parse(message.fileUrl!).pathSegments.lastOrNull ??
+                    l10n.xmppFile,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onPressed: () {
+                if (!context.mounted || !_currentComposer(token)) return;
+                final lifecycle = WidgetsBinding.instance.lifecycleState;
+                final currentChat =
+                    widget.controller.xmppChats.chats[widget.jid];
+                final currentMessage = currentChat?.messages
+                    .where((m) => m.id == message.id)
+                    .firstOrNull;
+                if ((lifecycle != null &&
+                        lifecycle != AppLifecycleState.resumed) ||
+                    !allContainingRoutesCurrent(context) ||
+                    !TickerMode.valuesOf(context).enabled ||
+                    currentChat == null ||
+                    !identical(currentChat.incarnation, chat.incarnation) ||
+                    currentMessage == null ||
+                    currentMessage.retracted ||
+                    currentMessage.security == XmppSecurity.unreadable ||
+                    !identical(currentMessage.revision, message.revision) ||
+                    currentMessage.fileUrl != message.fileUrl) {
+                  return;
+                }
+                widget.controller.openExternalUrl(Uri.parse(message.fileUrl!));
+              },
+            )
+          else
+            LinkedText(
+              message.text,
+              openUrl: widget.controller.openExternalUrl,
+            ),
+          if (message.reactions.isNotEmpty)
+            Wrap(
+              spacing: 4,
+              children: [
+                for (final MapEntry(:key, :value) in message.reactions.entries)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text('$key ${value.length}'),
+                  ),
+              ],
+            ),
+        ],
       ),
     );
   }
 }
 
-/// XMPP chats in Settings → Connectivity: on with the carrier's account or
-/// another, the state, and new chats.
 class XmppChatsPanel extends StatefulWidget {
   const XmppChatsPanel({super.key, required this.controller});
 

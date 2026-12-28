@@ -1,5 +1,13 @@
 part of 'messenger_controller_test.dart';
 
+final _lanAndIroh = _irohOnlyConnectivity.copyWith(
+  lanEnabled: true,
+  transportPolicies: const {
+    TransportKind.lan: TransportPolicy.automatic,
+    TransportKind.iroh: TransportPolicy.automatic,
+  },
+);
+
 class _HeldResetBridge extends _RecordingPlatformBridge {
   Completer<void>? started;
   Completer<void>? release;
@@ -1210,16 +1218,10 @@ void registerMessengerControllerShard02() {
       addTearDown(alice.dispose);
       addTearDown(bob.dispose);
       await alice.updateGlobalConnectivity(
-        _irohOnlyConnectivity.copyWith(
-          irohRelayEnabled: false,
-          lanEnabled: true,
-        ),
+        _lanAndIroh.copyWith(irohRelayEnabled: false),
       );
       await bob.updateGlobalConnectivity(
-        _irohOnlyConnectivity.copyWith(
-          irohRelayEnabled: false,
-          lanEnabled: true,
-        ),
+        _lanAndIroh.copyWith(irohRelayEnabled: false),
       );
       await _pairControllers(alice, bob);
       relay.storedEnvelopes.clear();
@@ -1269,7 +1271,7 @@ void registerMessengerControllerShard02() {
         );
         addTearDown(side.dispose);
         await side.updateGlobalConnectivity(
-          _irohOnlyConnectivity.copyWith(lanEnabled: true),
+          _lanAndIroh,
         );
         await side.setEnergyBudget(EnergyBudgetSetting.balanced);
         return side;
@@ -1386,10 +1388,7 @@ void registerMessengerControllerShard02() {
       addTearDown(bob.dispose);
       for (final side in [alice, bob]) {
         await side.updateGlobalConnectivity(
-          _irohOnlyConnectivity.copyWith(
-            irohRelayEnabled: false,
-            lanEnabled: true,
-          ),
+          _lanAndIroh.copyWith(irohRelayEnabled: false),
         );
       }
       await _pairControllers(alice, bob);
@@ -1441,87 +1440,132 @@ void registerMessengerControllerShard02() {
     },
   );
 
-  test(
-    'group file pieces to a member on both LAN and Iroh go over both',
-    () async {
-      final network = _InProcessIrohNetwork();
-      final relay = _FakeRelayClient();
-      final aliceLan = _InProcessLanDirectChannel(host: '192.168.63.10');
-      final bobLan = _InProcessLanDirectChannel(host: '192.168.63.11');
-      addTearDown(aliceLan.stop);
-      addTearDown(bobLan.stop);
-      final aliceRoot = await Directory.systemTemp.createTemp('conest_gfs_a-');
-      final bobRoot = await Directory.systemTemp.createTemp('conest_gfs_b-');
-      addTearDown(() async {
-        if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
-        if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
-      });
-      final alice = await _createController(
-        relayClient: relay,
-        displayName: 'Alice',
-        lanAddresses: const ['192.168.63.10'],
-        lanDirectChannel: aliceLan,
-        transportRegistryFactory: network.registry,
-        attachmentRootProvider: () async => aliceRoot,
-      );
-      final bob = await _createController(
-        relayClient: relay,
-        displayName: 'Bob',
-        lanAddresses: const ['192.168.63.11'],
-        lanDirectChannel: bobLan,
-        transportRegistryFactory: network.registry,
-        attachmentRootProvider: () async => bobRoot,
-      );
-      addTearDown(alice.dispose);
-      addTearDown(bob.dispose);
-      for (final side in [alice, bob]) {
-        await side.updateGlobalConnectivity(
-          _irohOnlyConnectivity.copyWith(
-            irohRelayEnabled: false,
-            lanEnabled: true,
-          ),
+  for (final lanPolicy in [
+    TransportPolicy.automatic,
+    TransportPolicy.disabled,
+    TransportPolicy.askBeforeUse,
+  ]) {
+    final striped = lanPolicy == TransportPolicy.automatic;
+    test(
+      striped
+          ? 'group file pieces to a member on both LAN and Iroh go over both'
+          : 'group file pieces stay on Iroh with LAN policy ${lanPolicy.name}',
+      () async {
+        final network = _InProcessIrohNetwork();
+        final relay = _FakeRelayClient();
+        final aliceLan = _InProcessLanDirectChannel(host: '192.168.63.10');
+        final bobLan = _InProcessLanDirectChannel(host: '192.168.63.11');
+        addTearDown(aliceLan.stop);
+        addTearDown(bobLan.stop);
+        final aliceRoot = await Directory.systemTemp.createTemp('conest_gfs_a-');
+        final bobRoot = await Directory.systemTemp.createTemp('conest_gfs_b-');
+        addTearDown(() async {
+          if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
+          if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
+        });
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          lanAddresses: const ['192.168.63.10'],
+          lanDirectChannel: aliceLan,
+          transportRegistryFactory: network.registry,
+          attachmentRootProvider: () async => aliceRoot,
         );
-      }
-      await _pairControllers(alice, bob);
-      final group = await alice.createGroup(
-        title: 'Striped',
-        members: [alice.contacts.single],
-      );
-      await _waitForIroh(() => bob.groups.isNotEmpty, reason: 'group');
-      final content = Uint8List(14 * 1024 * 1024);
-      for (var i = 0; i < content.length; i += 4099) {
-        content[i] = i & 0xff;
-      }
-      final source = await File(
-        '${aliceRoot.path}/big.bin',
-      ).writeAsBytes(content);
-      await alice.publishGroupFile(
-        groupId: group.groupId,
-        path: source.path,
-        fileName: 'big.bin',
-        mimeType: 'application/octet-stream',
-      );
-      final eventId = alice
-          .messagesForGroup(group.groupId)
-          .singleWhere((message) => message.groupFile != null)
-          .id;
-      await _waitForIroh(
-        () =>
-            bob.groupFileSession(eventId)?.download.state ==
-            GroupFileDownloadState.complete,
-        reason: 'group file download',
-        timeout: const Duration(seconds: 60),
-      );
-      expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
-      expect(bobLan.acceptedBlocks, greaterThan(0), reason: 'LAN carried some');
-      expect(
-        network.groupFileHeaders.where((h) => h.eventId == eventId),
-        isNotEmpty,
-        reason: 'Iroh carried some',
-      );
-    },
-    timeout: const Timeout(Duration(minutes: 2)),
-  );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          lanAddresses: const ['192.168.63.11'],
+          lanDirectChannel: bobLan,
+          transportRegistryFactory: network.registry,
+          attachmentRootProvider: () async => bobRoot,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        for (final side in [alice, bob]) {
+          await side.updateGlobalConnectivity(
+            _irohOnlyConnectivity.copyWith(
+              irohRelayEnabled: false,
+              lanEnabled: true,
+              transportPolicies: {
+                TransportKind.iroh: TransportPolicy.automatic,
+                TransportKind.lan: lanPolicy,
+              },
+            ),
+          );
+        }
+        await _pairControllers(alice, bob);
+        final group = await alice.createGroup(
+          title: 'Striped',
+          members: [alice.contacts.single],
+        );
+        await _waitForIroh(() => bob.groups.isNotEmpty, reason: 'group');
+        final content = Uint8List(14 * 1024 * 1024);
+        for (var i = 0; i < content.length; i += 4099) {
+          content[i] = i & 0xff;
+        }
+        final source = await File(
+          '${aliceRoot.path}/big.bin',
+        ).writeAsBytes(content);
+        // Availability and request controls also travel as binary frames.
+        // Count only payload frames (the smallest piece here is 2 MiB).
+        final lan = <int>[];
+        final iroh = <int>[];
+        aliceLan.beforeBlockPut = (block) async {
+          if (block.ciphertext.length > 1024 * 1024) lan.add(block.ciphertext.length);
+        };
+        network.onGroupFileFrame = (bytes) {
+          if (bytes > 1024 * 1024) iroh.add(bytes);
+        };
+        final elapsed = Stopwatch()..start();
+        await alice.publishGroupFile(
+          groupId: group.groupId,
+          path: source.path,
+          fileName: 'big.bin',
+          mimeType: 'application/octet-stream',
+        );
+        final eventId = alice
+            .messagesForGroup(group.groupId)
+            .singleWhere((message) => message.groupFile != null)
+            .id;
+        try {
+          await _waitForIroh(
+            () =>
+                bob.groupFileSession(eventId)?.download.state ==
+                GroupFileDownloadState.complete,
+            reason: 'group file download',
+            timeout: const Duration(seconds: 60),
+          );
+        } finally {
+          final download = bob.groupFileSession(eventId)?.download;
+          // ignore: avoid_print
+          print('GROUP_STRIPED ms=${elapsed.elapsedMilliseconds} lan=$lan iroh=$iroh '
+              'state=${download?.state} verified=${download?.scheduler.verifiedPieces} '
+              'bytes=${download?.verifiedBytes} error=${download?.lastError}');
+          if (download?.state != GroupFileDownloadState.complete) {
+            for (final side in [alice, bob]) {
+              for (final line in side.recentDebugLog.where(
+                (line) => line.toLowerCase().contains('group file'),
+              ).take(16)) {
+                // ignore: avoid_print
+                print(line);
+              }
+            }
+          }
+        }
+        expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
+        expect(bobLan.acceptedBlocks, striped ? greaterThan(0) : equals(0));
+        if (!striped) expect(aliceLan.acceptedBlocks, 0);
+        expect(
+          network.groupFileHeaders.where((h) => h.eventId == eventId),
+          isNotEmpty,
+          reason: 'Iroh carried some',
+        );
+        expect(lan, striped ? isNotEmpty : isEmpty);
+        expect(iroh, isNotEmpty, reason: 'Iroh carried a piece');
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  }
 
   for (final mode in _LanStartupCase.values) {
     test(
@@ -1558,7 +1602,7 @@ void registerMessengerControllerShard02() {
     addTearDown(bob.dispose);
     for (final side in [alice, bob]) {
       await side.updateGlobalConnectivity(
-        _irohOnlyConnectivity.copyWith(lanEnabled: true),
+        _lanAndIroh,
       );
     }
     await _pairControllers(alice, bob);
@@ -1706,7 +1750,7 @@ void registerMessengerControllerShard02() {
     addTearDown(bob.dispose);
     for (final side in [alice, bob]) {
       await side.updateGlobalConnectivity(
-        _irohOnlyConnectivity.copyWith(lanEnabled: true),
+        _lanAndIroh,
       );
     }
     await _pairControllers(alice, bob);
@@ -1865,10 +1909,7 @@ void registerMessengerControllerShard02() {
       addTearDown(bob.dispose);
       for (final side in [alice, bob]) {
         await side.updateGlobalConnectivity(
-          _irohOnlyConnectivity.copyWith(
-            irohRelayEnabled: false,
-            lanEnabled: true,
-          ),
+          _lanAndIroh.copyWith(irohRelayEnabled: false),
         );
       }
       await alice.updateGlobalConnectivity(
@@ -2049,7 +2090,7 @@ void registerMessengerControllerShard02() {
         addTearDown(bob.dispose);
         for (final controller in [alice, bob]) {
           await controller.updateGlobalConnectivity(
-            _irohOnlyConnectivity.copyWith(lanEnabled: true),
+            _lanAndIroh,
           );
         }
         await _pairControllers(alice, bob);
@@ -2245,7 +2286,7 @@ void registerMessengerControllerShard02() {
       // LAN stays enabled, so the send is staged; it just never works.
       for (final controller in [alice, bob]) {
         await controller.updateGlobalConnectivity(
-          _irohOnlyConnectivity.copyWith(lanEnabled: true),
+          _lanAndIroh,
         );
         controller.irohTransferLimitBytesForTesting = 1024 * 1024;
       }
@@ -4194,7 +4235,7 @@ Future<void> _testLanStartup(_LanStartupCase mode) async {
   addTearDown(bob.dispose);
   for (final side in [alice, bob]) {
     await side.updateGlobalConnectivity(
-      _irohOnlyConnectivity.copyWith(lanEnabled: true),
+      _lanAndIroh,
     );
   }
   await _pairControllers(alice, bob);

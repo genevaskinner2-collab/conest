@@ -9,21 +9,13 @@ import 'provider.dart';
 
 /// Both ports are pinned to one account and one authenticated descriptor.
 /// Implementations must abort on cancellation and refuse session changes.
-abstract interface class ObjectSmtp {
+abstract interface class ObjectSmtpSession {
   /// Opaque local session identity. Replace on account/session change.
   Object get incarnation;
 
   /// Independently verify the full pinned descriptor, expiry, current account,
   /// recipient, membership and retention consent. No external I/O.
   bool permits(ProviderDescriptor descriptor);
-
-  /// Under the account owner's durable namespace, authenticate [descriptor]
-  /// again and atomically store an uncertain marker before returning true.
-  /// Only the first owner of a full binding may succeed. Unknown, missing
-  /// established, corrupt or full state must refuse. Never evict or erase a
-  /// marker on cancellation, failure or acceptance. A retry or restart must
-  /// consult the same owner even when this SMTP session has been replaced.
-  Future<bool> reserve(ProviderDescriptor descriptor, Future<void> cancelled);
 
   /// Build the complete encrypted message for the pinned recipient locally.
   Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled);
@@ -37,6 +29,22 @@ abstract interface class ObjectSmtp {
     Future<void> cancelled, {
     required bool Function() authorize,
   });
+}
+
+/// One selected, independently authenticated account. The vault adapter
+/// attaches the reservation owner before this session may submit.
+abstract interface class AccountSmtp implements ObjectSmtpSession {
+  String get mailbox;
+}
+
+abstract interface class ObjectSmtp implements ObjectSmtpSession {
+  /// Under the account owner's durable namespace, authenticate [descriptor]
+  /// again and atomically store an uncertain marker before returning true.
+  /// Only the first owner of a full binding may succeed. Unknown, missing
+  /// established, corrupt or full state must refuse. Never evict or erase a
+  /// marker on cancellation, failure or acceptance. A retry or restart must
+  /// consult the same owner even when this SMTP session has been replaced.
+  Future<bool> reserve(ProviderDescriptor descriptor, Future<void> cancelled);
 }
 
 abstract interface class ObjectImap {
@@ -110,7 +118,7 @@ final class EmailObjectIo {
   }
 
   /// The scheduler supplies the authenticated descriptor. The SMTP owner
-  /// pins the account independently. No production reservation owner exists.
+  /// pins the account independently across reservation and pacing.
   Future<MailSubmission> send(
     ObjectSmtp smtp,
     Uint8List sealed, {
@@ -155,7 +163,12 @@ final class EmailObjectIo {
               authorize: () {
                 if (!pending) return false;
                 pending = false;
-                dispatched = current();
+                // The account guard can synchronously withdraw the separate
+                // transfer grant. Check it again before issuing the command.
+                dispatched =
+                    current() &&
+                    _active &&
+                    identical(smtp.incarnation, session);
                 return dispatched;
               },
             )
@@ -186,6 +199,7 @@ final class EmailObjectIo {
     bool current() =>
         _active &&
         imap.permits(descriptor) &&
+        _active &&
         identical(imap.incarnation, session) &&
         identical(imap.selection, selection) &&
         !_stop.isCompleted;

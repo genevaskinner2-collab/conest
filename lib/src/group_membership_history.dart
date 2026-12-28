@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart' as hashes;
 import 'account/account_model.dart';
 import 'group_account_member.dart';
 import 'group_accounts.dart';
+import 'group_authority_core.dart';
+import 'group_departure.dart';
 import 'group_history_event.dart';
 import 'models.dart';
 
@@ -177,6 +179,19 @@ class GroupMembershipRecord {
   }
 }
 
+typedef _AccountDeparture = ({
+  String parent,
+  String accountId,
+  bool left,
+  bool Function(String device) applies,
+});
+
+typedef _GrantPlan = ({
+  bool account,
+  GroupDepartureVerdict verdict,
+  List<GroupHistoryCheckpoint> checkpoints,
+});
+
 /// Authenticated membership DAG. Missing dependencies are retriable; competing
 /// heads freeze history serving until the owner of their common ancestor signs
 /// a resolution. An ordinary carrier cannot grant itself membership.
@@ -224,8 +239,14 @@ class GroupMembershipHistory {
   // history event, so these avoid re-walking the DAG and re-decoding groups.
   final _ancestorCache = <String, Set<String>>{};
   final _departureCache = <String, Map<String, List<String>>>{};
+  final _accountDepartures = <String, Map<String, List<_AccountDeparture>>>{};
   final _activeCache = <String, Set<String>>{};
   final _departureCheckpointCache = <String, GroupHistoryCheckpoint?>{};
+  // Keep one signed head and bound both the keys and retained checkpoint
+  // references. An event's signature, chain and live cutoff are never cached.
+  String? _grantHead;
+  final _grantPlans = <(String, String, String, bool), _GrantPlan>{};
+  int _grantCheckpointCount = 0;
   Future<void> _tail = Future.value();
 
   /// Competing heads that count. A head whose branch holds a record signed
@@ -409,6 +430,36 @@ class GroupMembershipHistory {
   Set<String> get activeInSomeHead => {
     for (final id in heads) ...groupOf(_records[id]!).activeMemberDeviceIds,
   };
+
+  /// A signed list can remove or exclude a sibling that never fit in
+  /// the projection. Capture that author's journal head at the same time
+  /// as projected departures, before a later grant can replace it.
+  Set<String> departingSiblings(GroupRecord next) {
+    final remaining = _pinnedMembers(next);
+    return {
+      for (final head in heads)
+        for (final device in _active(head))
+          if (!remaining.contains(device)) device,
+    };
+  }
+
+  /// An automatic sibling can write before its first signed list pin.
+  /// A writer needs the matching journal authors even if the device has
+  /// already disappeared from this machine's live view.
+  bool Function(String account, String device)? accountDepartureFilter(
+    GroupRecord next,
+  ) {
+    final rules = _accountBoundaries(heads, next);
+    if (rules.isEmpty) return null;
+    final byAccount = <String, List<_AccountDeparture>>{};
+    for (final changes in rules.values) {
+      for (final change in changes) {
+        (byAccount[change.accountId] ??= []).add(change);
+      }
+    }
+    return (account, device) =>
+        byAccount[account]?.any((change) => change.applies(device)) ?? false;
+  }
 
   /// Every group of a current head (the owner's merge reads removals and
   /// lists from all of them).
@@ -684,8 +735,8 @@ class GroupMembershipHistory {
   String? _admittedByRevokedKey;
   Set<String> _admittedByRevokedCache = const {};
 
-  /// Devices of the current head that were first admitted by a record whose
-  /// author is revoked (or in a compromised account) in the local view, and
+  /// Devices whose current admission was signed by a device that is
+  /// revoked (or in a compromised account) in the local view, and
   /// that the owner has not answered: no new message is delivered to them
   /// until it does. A local rule, not consensus. A record the author signed
   /// on its own chain at or below its cutoff (the earlier of the owner's
@@ -701,45 +752,81 @@ class GroupMembershipHistory {
     if (_admittedByRevokedKey == key) return _admittedByRevokedCache;
     final result = <String>{};
     final headGroup = groupOf(head);
-    GroupAccountMember? revokedAuthor(String authorDeviceId, GroupRecord at) {
-      final profile = at.memberProfileFor(authorDeviceId);
-      if (profile == null) return null;
-      for (final entry in at.memberAccounts) {
-        if (entry.accountId != profile.accountId) continue;
-        final facts = lists.factsFor(entry);
-        return facts.compromised || facts.revoked.contains(authorDeviceId)
-            ? entry
-            : null;
+    // Admission ids refer to the current grant, including a re-admission
+    // after departure. The previous record in Lamport order can be on a
+    // different branch and need not identify the admitting authority.
+    final checked = <String, GroupAccountMember?>{};
+    GroupAccountMember? revokedAuthor(GroupMembershipRecord record) {
+      if (checked.containsKey(record.id)) return checked[record.id];
+      final author = record.proof.authorDeviceId;
+      for (final parent in record.parents) {
+        final entry = groupOf(_records[parent]!).accountOf(author);
+        if (entry == null) continue;
+        final local = lists.factsFor(entry);
+        final signed = accountFacts(head.id, entry.accountKeyBase64);
+        if (local.compromised ||
+            local.revoked.contains(author) ||
+            signed.compromised ||
+            signed.revoked.contains(author)) {
+          return checked[record.id] = entry;
+        }
       }
-      return null;
+      return checked[record.id] = null;
     }
 
-    if (headGroup.memberAccounts.isNotEmpty) {
-      final ordered = _ancestors(head.id).map((id) => _records[id]!).toList()
-        ..sort((a, b) => a.proof.lamport.compareTo(b.proof.lamport));
-      final seen = <String>{};
-      GroupRecord? previous;
-      for (final record in ordered) {
-        final group = groupOf(record);
-        for (final device in group.activeMemberDeviceIds) {
-          if (!seen.add(device)) continue;
-          if (!headGroup.hasActiveMember(device) ||
-              device == headGroup.ownerDeviceId) {
-            continue;
-          }
-          final author = record.proof.authorDeviceId;
-          final entry = revokedAuthor(author, previous ?? group);
-          if (entry != null &&
-              !await _signedBeforeCutoff(head, record, entry) &&
-              !_answeredByOwner(head, record, device, entry)) {
-            result.add(device);
-          }
+    for (final device in headGroup.activeMemberDeviceIds) {
+      if (device == headGroup.ownerDeviceId) continue;
+      final admission = _records[head.admissions[device]]!;
+      final revoked = revokedAuthor(admission);
+      if (revoked != null &&
+          !await _signedBeforeCutoff(head, admission, revoked) &&
+          !_answeredByOwner(
+            head,
+            admission,
+            revoked,
+            (group) => group.hasActiveMember(device),
+          )) {
+        result.add(device);
+      }
+    }
+    // An automatic sibling may never appear in the signed projection.
+    // It receives on the same grant as its account, even after re-pins.
+    for (final entry in headGroup.memberAccounts) {
+      final admission = _records[head.accountAdmission(entry)]!;
+      final revoked = revokedAuthor(admission);
+      if (revoked == null ||
+          await _signedBeforeCutoff(head, admission, revoked) ||
+          _answeredByOwner(
+            head,
+            admission,
+            revoked,
+            (group) => group.memberAccounts.any(
+              (held) =>
+                  held.accountId == entry.accountId &&
+                  held.accountKeyBase64 == entry.accountKeyBase64,
+            ),
+          )) {
+        continue;
+      }
+      for (final profile in headGroup.memberProfiles) {
+        if (profile.accountId == entry.accountId &&
+            profile.deviceId != headGroup.ownerDeviceId &&
+            headGroup.hasActiveMember(profile.deviceId)) {
+          result.add(profile.deviceId);
         }
-        previous = group;
+      }
+      for (final cert in lists.effectiveCerts(
+        entry,
+        confirmNewDevices: headGroup.confirmNewDevices,
+        pins: this.lists,
+      )) {
+        if (_siblingProfile(head, cert.deviceId)?.accountId == entry.accountId) {
+          result.add(cert.deviceId);
+        }
       }
     }
     _admittedByRevokedKey = key;
-    return _admittedByRevokedCache = result;
+    return _admittedByRevokedCache = Set.unmodifiable(result);
   }
 
   /// Whether [record] (by a revoked author of [entry]'s account) is on the
@@ -777,14 +864,14 @@ class GroupMembershipHistory {
   }
 
   /// Whether a record the owner signed strictly after the record that
-  /// pins the revocation of [admitting]'s author still lists [device]: the
+  /// pins the revocation of [admitting]'s author still lists the grantee: the
   /// owner's answer. The owner's own pin is not an answer, nobody has looked
   /// at the device yet.
   bool _answeredByOwner(
     GroupMembershipRecord head,
     GroupMembershipRecord admitting,
-    String device,
     GroupAccountMember entry,
+    bool Function(GroupRecord group) stillListed,
   ) {
     final author = admitting.proof.authorDeviceId;
     bool pins(GroupMembershipRecord record) {
@@ -809,7 +896,7 @@ class GroupMembershipHistory {
       final record = _records[id]!;
       final group = groupOf(record);
       if (record.proof.authorDeviceId != group.ownerDeviceId ||
-          !group.hasActiveMember(device)) {
+          !stillListed(group)) {
         continue;
       }
       // Strictly after a pin.
@@ -822,14 +909,14 @@ class GroupMembershipHistory {
   /// device of the head, or an effective sibling of a member account.
   bool isActiveOrSibling(String deviceId) {
     final head = current;
-    return head != null && _mayReceive(groupOf(head), deviceId);
+    return head != null && _mayReceive(head, deviceId);
   }
 
   /// Whether [deviceId] is active in every head (during a fork).
   bool activeInEveryHead(String deviceId) =>
       _heads.isNotEmpty &&
       _effectiveHeads.every(
-        (id) => _mayReceive(groupOf(_records[id]!), deviceId),
+        (id) => _mayReceive(_records[id]!, deviceId),
       );
 
   /// A candidate index can be validated before its proof is flushed, then
@@ -940,7 +1027,13 @@ class GroupMembershipHistory {
       exempt = handoff || selfRevocation;
       if (!ownerAction &&
           !exempt &&
-          !_adminUpdateAllowed(authority, incoming)) {
+          !GroupAuthorityCore.permitsAdminUpdate(
+            authorityGroup,
+            group,
+            actor: incoming.proof.authorDeviceId,
+            visibilityChanged:
+                authority.historyVisibility != incoming.historyVisibility,
+          )) {
         throw const FormatException('Unauthorized membership change.');
       }
       if (group.ownerDeviceId != authorityGroup.ownerDeviceId &&
@@ -1089,9 +1182,6 @@ class GroupMembershipHistory {
           .contains(ApplicationCapability.groupAccountsV1) ==
       true;
 
-  bool _allCapable(GroupRecord group) =>
-      group.activeMemberDeviceIds.every((device) => _capable(group, device));
-
   Future<void> _verifyPinnedLists(GroupRecord group) async {
     for (final entry in group.memberAccounts) {
       final list = lists.get(entry.listDigest)!;
@@ -1107,15 +1197,6 @@ class GroupMembershipHistory {
       }
     }
   }
-
-  GroupMemberRole _roleOfEntry(GroupAccountMember entry, bool isOwnerDevice) =>
-      switch (entry.role) {
-        GroupAccountRole.owner =>
-          isOwnerDevice ? GroupMemberRole.owner : GroupMemberRole.admin,
-        GroupAccountRole.admin => GroupMemberRole.admin,
-        GroupAccountRole.moderator => GroupMemberRole.moderator,
-        GroupAccountRole.member => GroupMemberRole.member,
-      };
 
   static GroupAccountRole _entryRoleFor(GroupMemberRole role) => switch (role) {
     GroupMemberRole.owner => GroupAccountRole.owner,
@@ -1158,8 +1239,7 @@ class GroupMembershipHistory {
   ) {
     final prev = groupOf(authority);
     if (next.ownerDeviceId == prev.ownerDeviceId ||
-        next.ownerDeviceId != actor.deviceId ||
-        !_allCapable(prev)) {
+        next.ownerDeviceId != actor.deviceId) {
       return false;
     }
     final ownerEntry = prev.memberAccounts
@@ -1175,22 +1255,14 @@ class GroupMembershipHistory {
         nextEntry.accountKeyBase64 != ownerEntry.accountKeyBase64) {
       return false;
     }
-    final revoked = _revokedOf(facts, ownerEntry);
-    if (!revoked.contains(prev.ownerDeviceId)) return false;
-    final eligible =
-        prev.activeMemberDeviceIds
-            .where(
-              (device) =>
-                  device != prev.ownerDeviceId &&
-                  prev.memberProfileFor(device)?.accountId ==
-                      ownerEntry.accountId &&
-                  prev.roleFor(device) == GroupMemberRole.admin &&
-                  !revoked.contains(device) &&
-                  !ownerEntry.excludedDeviceIds.contains(device),
-            )
-            .toList()
-          ..sort();
-    if (eligible.isEmpty || eligible.first != actor.deviceId) return false;
+    final deputy = GroupAuthorityCore.deputy(
+      prev,
+      ownerEntry,
+      _revokedOf(facts, ownerEntry),
+    );
+    if (deputy == null || !deputy.handoff || deputy.signer != actor.deviceId) {
+      return false;
+    }
     for (final parent in parents) {
       final theirs = groupOf(parent).memberAccounts
           .where((entry) => entry.accountId == ownerEntry.accountId)
@@ -1229,8 +1301,7 @@ class GroupMembershipHistory {
     final after = next.activeMemberDeviceIds.toSet();
     final removed = before.difference(after);
     if (!after.every(before.contains) ||
-        !removed.contains(prev.ownerDeviceId) ||
-        !removed.every(revoked.contains)) {
+        !_sameSet(removed, deputy.removed)) {
       return false;
     }
     final admins = {...prev.adminDeviceIds}
@@ -1247,27 +1318,6 @@ class GroupMembershipHistory {
     return left.length == right.length && left.containsAll(right);
   }
 
-  /// The device that signs an account's own revocation pin when the owner's
-  /// app does not: the smallest projected device of the account that is
-  /// neither revoked nor the owner device (the owner device writes as the
-  /// owner). Null when there is none.
-  String? _designatedSigner(
-    GroupRecord group,
-    String accountId,
-    Set<String> revoked,
-  ) {
-    String? best;
-    for (final device in group.activeMemberDeviceIds) {
-      if (device == group.ownerDeviceId ||
-          revoked.contains(device) ||
-          group.memberProfileFor(device)?.accountId != accountId) {
-        continue;
-      }
-      if (best == null || device.compareTo(best) < 0) best = device;
-    }
-    return best;
-  }
-
   /// A projected, not revoked device of an account pins a newer list of its
   /// own account and drops the devices that list revokes, so a stolen admin
   /// phone loses its power without waiting for the owner. Only where every
@@ -1281,7 +1331,6 @@ class GroupMembershipHistory {
     _Facts facts,
   ) {
     final prev = groupOf(authority);
-    if (!_allCapable(prev)) return false;
     final entry = prev.memberAccounts
         .where((candidate) => candidate.accountId == actor.accountId)
         .firstOrNull;
@@ -1315,21 +1364,21 @@ class GroupMembershipHistory {
         return false;
       }
     }
-    final revoked = _revokedOf(facts, entry);
     // One writer per account: two siblings (or a sibling and a returning
     // device) signing alike would fork the group for good.
-    final designated = _designatedSigner(prev, entry.accountId, revoked);
-    if (designated != actor.deviceId) return false;
+    final deputy = GroupAuthorityCore.deputy(
+      prev,
+      entry,
+      _revokedOf(facts, entry),
+    );
+    if (deputy == null || deputy.handoff || deputy.signer != actor.deviceId) {
+      return false;
+    }
     final before = prev.activeMemberDeviceIds.toSet();
     final after = next.activeMemberDeviceIds.toSet();
     final removed = before.difference(after);
     if (!after.every(before.contains) ||
-        removed.isEmpty ||
-        !removed.every(
-          (device) =>
-              revoked.contains(device) &&
-              prev.memberProfileFor(device)?.accountId == entry.accountId,
-        )) {
+        !_sameSet(removed, deputy.removed)) {
       return false;
     }
     return _sameSet(
@@ -1428,7 +1477,7 @@ class GroupMembershipHistory {
         }
       }
     }
-    var ownerEntries = 0;
+    final evidence = <SignedAccountEvidence>[];
     for (final entry in next.memberAccounts) {
       final list = lists.get(entry.listDigest)!;
       final accountFacts =
@@ -1440,8 +1489,7 @@ class GroupMembershipHistory {
             .firstOrNull;
         if (theirs != null) holders.add((parents[i], theirs));
       }
-      final projected = projectedBy[entry.accountId] ?? const [];
-      if (entry.role == GroupAccountRole.owner) ownerEntries++;
+      final projected = projectedBy[entry.accountId] ?? const <GroupMemberProfile>[];
       if (entry.excludedDeviceIds.length > maxGroupAccountDeviceIds ||
           entry.approvedDeviceIds.length > maxGroupAccountDeviceIds) {
         throw const FormatException('Too many approved or excluded devices.');
@@ -1517,103 +1565,27 @@ class GroupMembershipHistory {
           throw const FormatException('Invalid new account entry.');
         }
       }
-      // Confirmation lists.
-      final listed = {for (final cert in list.devices) cert.deviceId};
-      if (!next.confirmNewDevices && entry.approvedDeviceIds.isNotEmpty) {
-        throw const FormatException('Approvals need device confirmation.');
-      }
-      if (!entry.approvedDeviceIds.every(listed.contains)) {
-        throw const FormatException('Approved devices must be listed.');
-      }
-      if (limited && authorityEntry != null && holders.isNotEmpty) {
-        final prevApproved = authorityEntry.approvedDeviceIds.where(
-          (id) =>
-              !accountFacts.revoked.contains(id) &&
-              listed.contains(id) &&
-              !entry.excludedDeviceIds.contains(id),
-        );
-        final prevExcluded = authorityEntry.excludedDeviceIds.where(
-          (id) => !accountFacts.revoked.contains(id),
-        );
-        if (!prevApproved.every(entry.approvedDeviceIds.contains) ||
-            !prevExcluded.every(entry.excludedDeviceIds.contains)) {
-          throw const FormatException('Approvals only grow.');
-        }
-      }
-      // The projection is a subset of what is effective.
-      for (final profile in projected) {
-        final cert = list.deviceFor(profile.deviceId);
-        if (cert == null ||
-            accountFacts.compromised ||
-            accountFacts.revoked.contains(profile.deviceId) ||
-            entry.excludedDeviceIds.contains(profile.deviceId) ||
-            (next.confirmNewDevices &&
-                !entry.approvedDeviceIds.contains(profile.deviceId)) ||
-            _Ident.ofCert(cert) != _Ident.ofProfile(profile)) {
-          throw const FormatException(
-            'A projected device is not effective for its account.',
-          );
-        }
-        final expected = _roleOfEntry(
-          entry,
-          profile.deviceId == next.ownerDeviceId,
-        );
-        if (next.roleFor(profile.deviceId) != expected) {
-          throw const FormatException(
-            'A projected device must have its account role.',
-          );
-        }
-      }
-      if (entry.role == GroupAccountRole.owner &&
-          !projected.any((p) => p.deviceId == next.ownerDeviceId)) {
-        throw const FormatException(
-          'The owner account must project its owner.',
-        );
-      }
-      if (entry.role != GroupAccountRole.owner &&
-          projected.any((p) => p.deviceId == next.ownerDeviceId)) {
-        throw const FormatException('Only the owner account holds the owner.');
-      }
+      evidence.add((
+        entry: entry,
+        limitedBy: limited && holders.isNotEmpty ? authorityEntry : null,
+        list: list,
+        revoked: accountFacts.revoked,
+        compromised: accountFacts.compromised,
+        projected: projected,
+      ));
     }
-    if (ownerEntries > 1) {
-      throw const FormatException('Only one account holds the owner.');
-    }
-    // Confirmation switch: everything effective is approved at once.
-    if (next.confirmNewDevices && !prev.confirmNewDevices) {
-      for (final entry in next.memberAccounts) {
-        final list = lists.get(entry.listDigest)!;
-        final accountFacts =
-            facts.accounts[entry.accountKeyBase64] ?? AccountFacts.empty;
-        final effective = {
-          for (final cert in list.devices)
-            if (!accountFacts.revoked.contains(cert.deviceId) &&
-                !entry.excludedDeviceIds.contains(cert.deviceId))
-              cert.deviceId,
-        };
-        if (!_sameSet(entry.approvedDeviceIds, effective)) {
-          throw const FormatException(
-            'Switching on confirmation approves every current device.',
-          );
-        }
-      }
-    }
-    // A device that is not an account's projected device may not be one of
-    // an account's certified devices (a device-only member must not hide in
-    // an account's list).
-    for (final device in activeNext) {
-      final profile = next.memberProfileFor(device)!;
-      if (byId.containsKey(profile.accountId)) continue;
-      for (final entry in next.memberAccounts) {
-        if (lists
-            .get(entry.listDigest)!
-            .devices
-            .any((cert) => cert.deviceId == device)) {
-          throw const FormatException(
-            'A device-only member appears in an account list.',
-          );
-        }
-      }
-    }
+    validateSignedGroupAccounts(
+      group: next,
+      accounts: evidence,
+      deviceOnly: {
+        for (final profiles in projectedBy.entries)
+          if (!byId.containsKey(profiles.key))
+            for (final profile in profiles.value) profile.deviceId,
+      },
+      previouslyConfirmed: prev.confirmNewDevices,
+      sameIdentity: (cert, profile) =>
+          _Ident.ofCert(cert) == _Ident.ofProfile(profile),
+    );
   }
 
   Future<void> _checkFold(
@@ -1645,38 +1617,6 @@ class GroupMembershipHistory {
         entry.admission != authority.admissions[folded.deviceId]) {
       throw const FormatException('Invalid fold of a member into an account.');
     }
-  }
-
-  bool _adminUpdateAllowed(
-    GroupMembershipRecord before,
-    GroupMembershipRecord after,
-  ) {
-    final previous = before.group;
-    final next = after.group;
-    if (previous.roleFor(after.proof.authorDeviceId) != GroupMemberRole.admin ||
-        next.ownerDeviceId != previous.ownerDeviceId ||
-        next.title != previous.title ||
-        next.isDissolved ||
-        after.historyVisibility != before.historyVisibility) {
-      return false;
-    }
-    for (final device in previous.activeMemberDeviceIds) {
-      if (!next.hasActiveMember(device)) {
-        if (!previous.canRemoveMember(
-          actorDeviceId: after.proof.authorDeviceId,
-          memberDeviceId: device,
-        )) {
-          return false;
-        }
-      } else if (previous.roleFor(device) != next.roleFor(device)) {
-        return false;
-      }
-    }
-    return next.activeMemberDeviceIds.every(
-      (device) =>
-          previous.hasActiveMember(device) ||
-          next.roleFor(device) == GroupMemberRole.member,
-    );
   }
 
   GroupMembershipRecord _resolutionAuthority(
@@ -1729,8 +1669,111 @@ class GroupMembershipHistory {
 
   Set<String> _active(String recordId) => _activeCache.putIfAbsent(
     recordId,
-    () => Set.unmodifiable(_records[recordId]!.group.activeMemberDeviceIds),
+    () => Set.unmodifiable(
+      _pinnedMembers(groupOf(_records[recordId]!), recordId: recordId),
+    ),
   );
+
+  // The signed device list outlives projection changes made to fit old
+  // clients. Never consult the mutable live view for a historical grant.
+  Set<String> _pinnedMembers(GroupRecord group, {String? recordId}) {
+    final result = group.activeMemberDeviceIds.toSet();
+    if (group.isDissolved) return result;
+    for (final entry in group.memberAccounts) {
+      // The writer's prospective list becomes pinned only after the new
+      // proof is accepted. Its digest is already available in the store.
+      final pinned = recordId == null
+          ? lists.get(entry.listDigest)
+          : lists.pinnedListFor(entry);
+      if (pinned == null ||
+          pinned.accountId != entry.accountId ||
+          pinned.version != entry.listVersion) {
+        continue;
+      }
+      final facts = recordId == null
+          ? AccountFacts.empty
+          : accountFacts(recordId, entry.accountKeyBase64);
+      if (facts.compromised) continue;
+      for (final cert in pinned.devices) {
+        final device = cert.deviceId;
+        if (group.removedDeviceIds.contains(device) ||
+            facts.revoked.contains(device) ||
+            entry.excludedDeviceIds.contains(device) ||
+            (group.confirmNewDevices &&
+                !entry.approvedDeviceIds.contains(device))) {
+          continue;
+        }
+        result.add(device);
+      }
+    }
+    return result;
+  }
+
+  /// The account grant can end without a projected or pinned device
+  /// departing. Use only signed restrictions and the original account key.
+  Map<String, List<_AccountDeparture>> _departedAccounts(String recordId) =>
+      _accountDepartures.putIfAbsent(recordId, () {
+        final record = _records[recordId]!;
+        return _accountBoundaries(record.parents, groupOf(record));
+      });
+
+  Map<String, List<_AccountDeparture>> _accountBoundaries(
+    Iterable<String> parents,
+    GroupRecord next,
+  ) {
+    final remaining = {
+      for (final entry in next.memberAccounts) entry.accountKeyBase64: entry,
+    };
+    final result = <String, List<_AccountDeparture>>{};
+    for (final parent in parents) {
+      final before = groupOf(_records[parent]!);
+      if (before.memberAccounts.isEmpty) continue;
+      final removed = next.removedDeviceIds.toSet()
+        ..removeAll(before.removedDeviceIds);
+      for (final prior in before.memberAccounts) {
+        final key = prior.accountKeyBase64;
+        final held = remaining[key];
+        if (held == null || held.accountId != prior.accountId) {
+          (result[key] ??= []).add((
+            parent: parent,
+            accountId: prior.accountId,
+            left: true,
+            applies: (_) => true,
+          ));
+          continue;
+        }
+        // Confirmed devices were necessarily pinned. Ordinary signed
+        // departures already cover them, including older checkpoint repair.
+        if (before.confirmNewDevices) continue;
+        final pin = held.listDigest == prior.listDigest
+            ? null
+            : lists.get(held.listDigest);
+        final facts = accountFacts(parent, key);
+        if (!next.confirmNewDevices &&
+            removed.isEmpty &&
+            held.excludedDeviceIds.every(prior.excludedDeviceIds.contains) &&
+            (pin == null || pin.revoked.keys.every(facts.revoked.contains))) {
+          continue;
+        }
+        (result[key] ??= []).add((
+          parent: parent,
+          accountId: prior.accountId,
+          left: false,
+          applies: (device) =>
+              !_active(parent).contains(device) &&
+              !before.removedDeviceIds.contains(device) &&
+              !prior.excludedDeviceIds.contains(device) &&
+              !facts.revoked.contains(device) &&
+              (removed.contains(device) ||
+                  held.excludedDeviceIds.contains(device) ||
+                  (pin?.revoked.containsKey(device) ?? false) ||
+                  (next.confirmNewDevices &&
+                      !held.approvedDeviceIds.contains(device))),
+        ));
+      }
+    }
+    return result;
+  }
 
   /// The signed cutoff for [author]'s departure at [removalId], as seen from
   /// [headId]. Removal records created before departure checkpoints existed
@@ -1760,6 +1803,9 @@ class GroupMembershipHistory {
       }
       // A cutoff signed after a readmission could cover the later epoch.
       if (_staysDeparted(removalId, author, id)) earliest = attested;
+    }
+    if (_departureCheckpointCache.length >= 4096) {
+      _departureCheckpointCache.remove(_departureCheckpointCache.keys.first);
     }
     return _departureCheckpointCache[key] = earliest;
   }
@@ -1793,58 +1839,158 @@ class GroupMembershipHistory {
     return missing;
   }
 
-  Future<bool> _isBeforeRemovalFences(
+  _GrantPlan _grantPlan(
     GroupHistoryEvent event,
-    GroupMembershipRecord head,
-  ) async {
-    final ancestors = _ancestors(head.id);
-    for (final recordId in ancestors) {
-      final departedFrom = _departures(recordId)[event.authorDeviceId];
-      if (departedFrom != null &&
-          _isAncestor(event.membershipId, recordId) &&
-          departedFrom.any(
-            (parentId) => _isAncestor(event.membershipId, parentId),
-          )) {
-        final checkpoint = _departureCheckpoint(
-          recordId,
-          event.authorDeviceId,
-          head.id,
-        );
-        // Without any signed cutoff, reject new-carried events at the removal
-        // boundary rather than guessing from time.
-        if (checkpoint == null || event.sequence > checkpoint.sequence) {
-          return false;
-        }
-        if (event.sequence == checkpoint.sequence &&
-            event.eventId != checkpoint.eventId) {
-          return false;
-        }
-        if (_revokedByDag(head, event.authorAccountId, event.authorDeviceId) &&
-            !await _onChain(event, checkpoint)) {
-          return false;
+    GroupMembershipRecord head, {
+    required bool suspended,
+  }) {
+    if (_grantHead != head.id) {
+      _grantHead = head.id;
+      _grantPlans.clear();
+      _grantCheckpointCount = 0;
+    }
+    final key = (
+      event.membershipId,
+      event.authorAccountId,
+      event.authorDeviceId,
+      suspended,
+    );
+    final cached = _grantPlans[key];
+    if (cached != null) return cached;
+    final atEvent = groupOf(_records[event.membershipId]!);
+    final entry = atEvent.memberAccounts
+        .where((entry) => entry.accountId == event.authorAccountId)
+        .firstOrNull;
+    final siblingKey = atEvent.memberDeviceIds.contains(event.authorDeviceId)
+        ? null
+        : entry?.accountKeyBase64;
+    final admission = entry == null
+        ? null
+        : _records[event.membershipId]!.accountAdmission(entry);
+    bool coversGrant(String parent) {
+      if (!_isAncestor(event.membershipId, parent)) return false;
+      if (entry == null) return true;
+      final record = _records[parent]!;
+      return groupOf(record).memberAccounts.any(
+        (held) =>
+            held.accountKeyBase64 == entry.accountKeyBase64 &&
+            held.accountId == entry.accountId &&
+            record.accountAdmission(held) == admission,
+      );
+    }
+
+    final author = event.authorDeviceId;
+    final rows = <GroupDepartureFacts>[];
+    final cutoffs = <GroupHistoryCheckpoint?>[];
+    for (final recordId in _ancestors(head.id)) {
+      final departures = _departures(recordId)[author];
+      final changes = siblingKey == null
+          ? null
+          : _departedAccounts(recordId)[siblingKey];
+      if (departures == null && changes == null) continue;
+      final record = _records[recordId]!;
+      var pinned = 0;
+      var projected = 0;
+      var automatic = 0;
+      var left = 0;
+      var eligible = 0;
+      if (departures != null) {
+        for (final parent in departures) {
+          final bit = 1 << record.parents.indexOf(parent);
+          pinned |= bit;
+          if (groupOf(_records[parent]!).hasActiveMember(author)) {
+            projected |= bit;
+          }
         }
       }
+      if (changes != null) {
+        for (final change in changes) {
+          if (!change.applies(author)) continue;
+          final bit = 1 << record.parents.indexOf(change.parent);
+          automatic |= bit;
+          if (change.left) left |= bit;
+        }
+      }
+      for (final (i, parent) in record.parents.indexed) {
+        final bit = 1 << i;
+        if ((pinned | automatic) & bit != 0 && coversGrant(parent)) {
+          eligible |= bit;
+        }
+      }
+      if (eligible == 0) continue;
+      // Only a signed device departure can establish continuous absence
+      // for an older repair. Later admissions cannot attest a prior grant.
+      final direct = record.checkpoints[author];
+      final repaired = direct == null && pinned & eligible != 0
+          ? _departureCheckpoint(recordId, author, head.id)
+          : null;
+      cutoffs.add(direct ?? repaired);
+      rows.add((
+        parents: record.parents.length,
+        eligible: eligible,
+        pinned: pinned,
+        projected: projected,
+        automatic: automatic,
+        left: left,
+        direct: direct != null,
+        repaired: repaired != null,
+        revoked:
+            siblingKey != null &&
+            accountFacts(recordId, siblingKey).revoked.contains(author),
+      ));
     }
-    return true;
+    final plan = GroupDepartureCore.plan(
+      rows,
+      sibling: siblingKey != null,
+      suspended: suspended,
+    );
+    final _GrantPlan grant = (
+      account: entry != null,
+      verdict: plan.verdict,
+      checkpoints: [for (final index in plan.selected) cutoffs[index]!],
+    );
+    final count = grant.checkpoints.length;
+    if (count <= 4096) {
+      while (_grantPlans.length >= 512 ||
+          _grantCheckpointCount + count > 4096) {
+        final old = _grantPlans.remove(_grantPlans.keys.first)!;
+        _grantCheckpointCount -= old.checkpoints.length;
+      }
+      _grantPlans[key] = grant;
+      _grantCheckpointCount += count;
+    }
+    return grant;
   }
 
-  /// Whether a list pinned in [head]'s ancestry revokes [deviceId] of the
-  /// account [accountId].
-  bool _revokedByDag(
-    GroupMembershipRecord head,
-    String accountId,
-    String deviceId,
-  ) {
-    final facts = _facts[head.id];
-    if (facts == null || facts.accounts.isEmpty) return false;
-    for (final entry in groupOf(head).memberAccounts) {
-      if (entry.accountId == accountId &&
-          (facts.accounts[entry.accountKeyBase64]?.revoked.contains(deviceId) ??
-              false)) {
-        return true;
+  Future<bool> _isBeforeRemovalFences(
+    GroupHistoryEvent event,
+    GroupMembershipRecord head, {
+    required bool suspended,
+  }) async {
+    final grant = _grantPlan(event, head, suspended: suspended);
+    if (grant.verdict == GroupDepartureVerdict.deny) return false;
+    for (final checkpoint in grant.checkpoints) {
+      if (grant.account) {
+        if (!await _onChain(event, checkpoint)) return false;
+      } else if (event.sequence > checkpoint.sequence ||
+          (event.sequence == checkpoint.sequence &&
+              event.eventId != checkpoint.eventId)) {
+        return false;
       }
     }
-    return false;
+    // Only a departure covering this exact grant replaces the provisional
+    // sibling cutoff. A departure before a re-admission says nothing about
+    // events authored on the later grant.
+    if (grant.verdict == GroupDepartureVerdict.checkSelected) return true;
+    final cutoff = view?.cutoffFor(event.authorAccountId, event.authorDeviceId);
+    return cutoff != null &&
+        await _onChain(
+          event,
+          GroupHistoryCheckpoint(
+            sequence: cutoff.sequence,
+            eventId: cutoff.eventId,
+          ),
+        );
   }
 
   /// A revoked author's event counts only if it is the cutoff event or
@@ -1865,36 +2011,74 @@ class GroupMembershipHistory {
   bool _isAncestor(String ancestor, String descendant) =>
       _ancestors(descendant).contains(ancestor);
 
-  /// Revoked authors whose old events count only along their own chain, with
-  /// the cutoff event to start the walk from: from the signed records that
-  /// removed them, and from the cutoffs siblings signed for devices no
-  /// record ever projected. History sync fetches these chains by id.
-  Map<String, GroupHistoryCheckpoint> chainTargets() {
+  /// History sync starts at the latest checkpoint of each departed author.
+  /// A later chain may cross an interval when the author was not allowed to
+  /// publish. Keep earlier signed anchors so sync can resume below that gap.
+  Map<String, GroupHistoryCheckpoint> chainTargets({
+    void Function(String author, String eventId)? earlier,
+  }) {
     final head = current;
     if (head == null) return const {};
     final targets = <String, GroupHistoryCheckpoint>{};
+    void target(String author, GroupHistoryCheckpoint checkpoint) {
+      final previous = targets[author];
+      if (previous == null || checkpoint.sequence > previous.sequence) {
+        if (previous != null) earlier?.call(author, previous.eventId);
+        targets[author] = checkpoint;
+      } else if (checkpoint.eventId != previous.eventId) {
+        earlier?.call(author, checkpoint.eventId);
+      }
+    }
+
     for (final recordId in _ancestors(head.id)) {
-      for (final author in _departures(recordId).keys) {
-        final profile = _records[recordId]!.parents
-            .map((id) => groupOf(_records[id]!).memberProfileFor(author))
-            .nonNulls
-            .firstOrNull;
-        if (profile == null ||
-            !_revokedByDag(head, profile.accountId, author)) {
+      for (final removal in _departures(recordId).entries) {
+        final author = removal.key;
+        final account = _facts[head.id]?.identities[author]?.accountId;
+        if (account == null ||
+            !removal.value.any(
+              (id) => groupOf(_records[id]!).memberAccounts.any(
+                (entry) => entry.accountId == account,
+              ),
+            )) {
           continue;
         }
         final checkpoint = _departureCheckpoint(recordId, author, head.id);
-        if (checkpoint != null) targets[author] = checkpoint;
+        if (checkpoint != null) target(author, checkpoint);
+      }
+      // Some automatic siblings first appeared in the live view, before
+      // any signed projection or device-list pin could include them.
+      final departed = _departedAccounts(recordId);
+      if (departed.isEmpty || view == null) continue;
+      final record = _records[recordId]!;
+      for (final grant in departed.entries) {
+        for (final checkpoint in record.checkpoints.entries) {
+          if (grant.value.any(
+            (change) =>
+                change.applies(checkpoint.key) &&
+                view!.certFor(
+                      change.accountId,
+                      checkpoint.key,
+                      accountKey: grant.key,
+                    ) !=
+                    null,
+          )) {
+            target(checkpoint.key, checkpoint.value);
+          }
+        }
       }
     }
     for (final cutoff in view?.allCutoffs ?? const <AccountCutoff>[]) {
-      targets.putIfAbsent(
-        cutoff.deviceId,
-        () => GroupHistoryCheckpoint(
+      if (_active(head.id).contains(cutoff.deviceId) ||
+          !targets.containsKey(cutoff.deviceId)) {
+        final signed = targets[cutoff.deviceId];
+        if (signed != null && signed.eventId != cutoff.eventId) {
+          earlier?.call(cutoff.deviceId, signed.eventId);
+        }
+        targets[cutoff.deviceId] = GroupHistoryCheckpoint(
           sequence: cutoff.sequence,
           eventId: cutoff.eventId,
-        ),
-      );
+        );
+      }
     }
     return targets;
   }
@@ -1903,18 +2087,29 @@ class GroupMembershipHistory {
   /// projection: effective in the newest list of the first account that
   /// holds it (a later claimant of the same device id is ignored). Message
   /// events only; the signed projection never depends on this.
-  GroupMemberProfile? _siblingProfile(GroupRecord group, String deviceId) {
+  GroupMemberProfile? _siblingProfile(
+    GroupMembershipRecord head,
+    String deviceId,
+  ) {
+    final group = groupOf(head);
     final lists = view;
-    if (lists == null ||
+    if (group.isDissolved ||
+        lists == null ||
         group.memberAccounts.isEmpty ||
         group.memberDeviceIds.contains(deviceId) ||
         group.removedDeviceIds.contains(deviceId)) {
       return null;
     }
     for (final entry in group.memberAccounts) {
+      // The signed head can move before the controller absorbs its lists.
+      // An older live view must not restore a just-revoked projection as
+      // an automatic sibling during that interval.
+      final facts = accountFacts(head.id, entry.accountKeyBase64);
+      if (facts.compromised || facts.revoked.contains(deviceId)) continue;
       for (final cert in lists.effectiveCerts(
         entry,
         confirmNewDevices: group.confirmNewDevices,
+        pins: this.lists,
       )) {
         if (cert.deviceId != deviceId) continue;
         if (group.confirmNewDevices &&
@@ -1941,7 +2136,11 @@ class GroupMembershipHistory {
     for (final earlier in group.memberAccounts) {
       if (earlier.accountId == entry.accountId) return false;
       if (lists
-          .effectiveCerts(earlier, confirmNewDevices: group.confirmNewDevices)
+          .effectiveCerts(
+            earlier,
+            confirmNewDevices: group.confirmNewDevices,
+            pins: this.lists,
+          )
           .any((cert) => cert.deviceId == deviceId)) {
         return true;
       }
@@ -1957,19 +2156,16 @@ class GroupMembershipHistory {
     for (final entry in group.memberAccounts) {
       if (entry.accountId != accountId) continue;
       final facts = lists.factsFor(entry);
+      final local = lists.knows(entry) ? lists.current(accountId) : null;
+      final pinned = this.lists.pinnedListFor(entry);
+      final newest = pinned != null &&
+              (local == null || pinned.version > local.version)
+          ? pinned
+          : local;
       return facts.compromised ||
           facts.revoked.contains(deviceId) ||
-          entry.excludedDeviceIds.contains(deviceId);
-    }
-    return false;
-  }
-
-  /// Whether a signed record in the ancestry of the head took [deviceId] out
-  /// of the projection: its checkpoint (or the want of one) decides what of
-  /// its events still counts, in [_isBeforeRemovalFences].
-  bool _departedInDag(GroupMembershipRecord head, String deviceId) {
-    for (final recordId in _ancestors(head.id)) {
-      if (_departures(recordId).containsKey(deviceId)) return true;
+          entry.excludedDeviceIds.contains(deviceId) ||
+          (newest != null && newest.deviceFor(deviceId) == null);
     }
     return false;
   }
@@ -1978,11 +2174,11 @@ class GroupMembershipHistory {
   /// it, or null when the author did not count then. A projected device is
   /// vouched for by the signed projection; any other device by its account's
   /// certificate in a verified list (message events only).
-  Future<GroupMemberProfile?> _authorProfile(
+  ({GroupMemberProfile profile, bool suspended})? _authorProfile(
     GroupRecord group,
     GroupHistoryEvent event,
     GroupMembershipRecord head,
-  ) async {
+  ) {
     final accountId = event.authorAccountId;
     final deviceId = event.authorDeviceId;
     final projected = group.hasActiveMember(deviceId)
@@ -1991,14 +2187,23 @@ class GroupMembershipHistory {
     final entry = group.memberAccounts
         .where((candidate) => candidate.accountId == accountId)
         .firstOrNull;
-    if (entry == null) return projected;
+    if (entry == null) {
+      return projected == null ? null : (profile: projected, suspended: false);
+    }
     final lists = view;
     if (lists != null && lists.factsFor(entry).compromised) return null;
-    final suspended = _suspended(group, accountId, deviceId);
+    final atEvent = accountFacts(event.membershipId, entry.accountKeyBase64);
+    if (atEvent.compromised || atEvent.revoked.contains(deviceId)) return null;
+    final latest = accountFacts(head.id, entry.accountKeyBase64);
+    if (latest.compromised) return null;
+    final suspended =
+        latest.revoked.contains(deviceId) ||
+        _suspended(group, accountId, deviceId);
     var profile = projected;
     if (profile == null) {
       if (group.memberDeviceIds.contains(deviceId) ||
           group.removedDeviceIds.contains(deviceId) ||
+          entry.excludedDeviceIds.contains(deviceId) ||
           lists == null ||
           _claimedByEarlier(group, entry, deviceId)) {
         return null;
@@ -2006,15 +2211,17 @@ class GroupMembershipHistory {
       // A sibling counts through the account's *effective* devices; a
       // revoked one only through the certificate it had, up to its cutoff.
       final cert = suspended
-          ? lists.certFor(
-              accountId,
-              deviceId,
-              accountKey: entry.accountKeyBase64,
-            )
+          ? this.lists.pinnedListFor(entry)?.deviceFor(deviceId) ??
+                lists.certFor(
+                  accountId,
+                  deviceId,
+                  accountKey: entry.accountKeyBase64,
+                )
           : lists
                 .effectiveCerts(
                   entry,
                   confirmNewDevices: group.confirmNewDevices,
+                  pins: this.lists,
                 )
                 .where((c) => c.deviceId == deviceId)
                 .firstOrNull;
@@ -2030,32 +2237,16 @@ class GroupMembershipHistory {
         profile = profileFromCert(cert);
       }
     }
-    if (profile == null) return null;
-    // A device a signed record took out of the projection is held to the
-    // checkpoint that record carries (see [_isBeforeRemovalFences]); only a
-    // device no record ever listed needs a cutoff a sibling signed.
-    if (suspended && !_departedInDag(head, deviceId)) {
-      final cutoff = lists?.cutoffFor(accountId, deviceId);
-      if (cutoff == null ||
-          !await _onChain(
-            event,
-            GroupHistoryCheckpoint(
-              sequence: cutoff.sequence,
-              eventId: cutoff.eventId,
-            ),
-          )) {
-        return null;
-      }
-    }
-    return profile;
+    return profile == null ? null : (profile: profile, suspended: suspended);
   }
 
   /// Whether [deviceId] may receive history now: an active member of the
   /// head (not suspended in the view) or an effective sibling.
-  bool _mayReceive(GroupRecord head, String deviceId) {
-    final profile = head.memberProfileFor(deviceId);
-    if (head.hasActiveMember(deviceId) && profile != null) {
-      return !_suspended(head, profile.accountId, deviceId);
+  bool _mayReceive(GroupMembershipRecord head, String deviceId) {
+    final group = groupOf(head);
+    final profile = group.memberProfileFor(deviceId);
+    if (group.hasActiveMember(deviceId) && profile != null) {
+      return !_suspended(group, profile.accountId, deviceId);
     }
     return _siblingProfile(head, deviceId) != null;
   }
@@ -2070,7 +2261,7 @@ class GroupMembershipHistory {
   ) {
     final accountId =
         group.memberProfileFor(deviceId)?.accountId ??
-        _siblingProfile(group, deviceId)?.accountId;
+        _siblingProfile(head, deviceId)?.accountId;
     if (accountId != null) {
       for (final entry in group.memberAccounts) {
         if (entry.accountId == accountId) {
@@ -2111,17 +2302,23 @@ class GroupMembershipHistory {
     }
     final epoch = view?.epoch;
     final headGroup = groupOf(head);
-    if (!_mayReceive(headGroup, recipientDeviceId)) return false;
-    final author = await _authorProfile(groupOf(membership), event, head);
+    if (!_mayReceive(head, recipientDeviceId)) return false;
+    final author = _authorProfile(groupOf(membership), event, head);
     if (author == null || epoch != view?.epoch) return false;
     final admission = _admissionFor(head, headGroup, recipientDeviceId);
     if (!_withinAdmission(event, admission)) return false;
-    if (!await _isBeforeRemovalFences(event, head)) return false;
+    if (!await _isBeforeRemovalFences(
+      event,
+      head,
+      suspended: author.suspended,
+    )) {
+      return false;
+    }
     final verified = await event.verify(
       expectedGroupId: groupId,
-      expectedAccountId: author.accountId,
-      expectedDeviceId: author.deviceId,
-      expectedSigningKeyBase64: author.signingPublicKeyBase64!,
+      expectedAccountId: author.profile.accountId,
+      expectedDeviceId: author.profile.deviceId,
+      expectedSigningKeyBase64: author.profile.signingPublicKeyBase64!,
     );
     // A removal, conflict or revocation may arrive while signature
     // verification yields.
@@ -2154,7 +2351,14 @@ class GroupMembershipHistory {
       return false;
     }
     final group = groupOf(head);
-    return _mayReceive(group, recipientDeviceId) &&
+    // Apply the same local hold to signed replay and attachment delivery
+    // as to live sends. Control proofs remain available for owner repair.
+    if (accounts != null &&
+        group.memberAccounts.isNotEmpty &&
+        (await admittedByRevokedAuthors()).contains(recipientDeviceId)) {
+      return false;
+    }
+    return _mayReceive(head, recipientDeviceId) &&
         _withinAdmission(
           event,
           _admissionFor(head, group, recipientDeviceId),

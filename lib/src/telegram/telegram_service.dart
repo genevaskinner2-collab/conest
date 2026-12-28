@@ -13,6 +13,9 @@ import 'telegram_client.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
 
+part 'telegram_accounts.dart';
+part 'telegram_notifications.dart';
+
 /// Owns the Telegram client for the app: whether it is available in this
 /// build, its on/off state and TDLib's database key (kept in the vault by
 /// the caller), and the mod settings.
@@ -31,6 +34,11 @@ class TelegramService extends ChangeNotifier {
     this.writeBridge,
     this.bridgeOut,
     this.bridgeOwner,
+    this.canBridge,
+    this.onRetireBridge,
+    this.notificationsAllowed,
+    this.showNotification,
+    this.dismissNotification,
     this.probe,
     this.canConnect,
   }) : _engineFactory = engineFactory;
@@ -45,11 +53,13 @@ class TelegramService extends ChangeNotifier {
   final bool Function()? canConnect;
   bool _disposed = false;
 
+  bool _currentProfile(Object? profile) =>
+      !_disposed && profile != null && identical(profile, _owner);
+
   bool _canStart(Object? profile) =>
-      !_disposed &&
+      _currentProfile(profile) &&
+      !_switching &&
       _disabling == 0 &&
-      profile != null &&
-      identical(profile, _owner) &&
       (canConnect?.call() ?? true);
 
   /// Where TDLib keeps its database and files.
@@ -66,16 +76,125 @@ class TelegramService extends ChangeNotifier {
   final Object? Function()? readBridge;
   final void Function(Map<String, Object?> settings)? writeBridge;
   final void Function(Map<String, Object?> event)? bridgeOut;
+  final bool Function()? canBridge;
+  final void Function()? onRetireBridge;
+
+  /// The platform receives only a one-use opaque token, silence and channel.
+  final bool Function()? notificationsAllowed;
+  final Future<void> Function(String id, bool silent, bool group)?
+  showNotification;
+  final Future<void> Function(String id)? dismissNotification;
+  _TelegramNotifications? _notices;
+
+  bool get supportsNotifications =>
+      showNotification != null && dismissNotification != null;
+
+  bool get notificationsEnabled {
+    final client = _client;
+    return client != null &&
+        supportsNotifications &&
+        client.bridgeLogin != null &&
+        client.mods.notificationActor == client.selfUserId;
+  }
+
+  bool _currentLogin(TelegramClient client, TelegramBridgeLogin login) {
+    if (!_canStart(_ownerAtStart) ||
+        !identical(client, _client) ||
+        !identical(login, client.bridgeLogin) ||
+        !enabled) {
+      return false;
+    }
+    final active = _Sessions.read(readAccount())?.active;
+    return active != null &&
+        active.id == _sessionAtStart &&
+        active.key == _databaseAtStart;
+  }
+
+  Future<void> setNotificationsEnabled(
+    TelegramBridgeLogin login,
+    bool on,
+  ) async {
+    final client = _client;
+    if (!supportsNotifications ||
+        client == null ||
+        !_currentLogin(client, login)) {
+      return;
+    }
+    client.mods.notificationActor = on ? client.selfUserId : null;
+    await saveMods();
+    if (_currentLogin(client, login)) notifyListeners();
+  }
+
+  void retireNotifications() => _notices?.dismissAll();
+
+  ({TelegramClient client, int chatId, TelegramBridgeLogin login})?
+  takeNotification(String id) => _notices?.take(id);
 
   // A standalone service owns its own lifetime. The application supplies
   // a profile generation that retires before reset, replacement or disposal.
   final Object? Function()? bridgeOwner;
   Object? get _owner => bridgeOwner == null ? this : bridgeOwner!();
   Object? _ownerAtStart;
+  String? _databaseAtStart;
+  String? _sessionAtStart;
   TelegramBridgeLogin? _pausedLogin;
   int _disabling = 0;
+  bool _switching = false;
+  Object _selection = Object();
+  _Sessions? _presented;
+
+  static const int maxAccounts = 3;
+
+  List<TelegramLocalAccount> get accounts {
+    final raw = readAccount();
+    if (_presented != null && !_presented!.matches(raw)) {
+      _selection = Object();
+      _presented = null;
+    }
+    final saved = _presented ??= _Sessions.read(raw);
+    if (saved == null) return const [];
+    final profile = _owner;
+    return [
+      for (final account in saved.all)
+        TelegramLocalAccount._(
+          account.number,
+          account.id == saved.active.id,
+          account.id,
+          profile,
+          _selection,
+        ),
+    ];
+  }
+
+  // The legacy bridge addresses a numeric chat without a Telegram account
+  // namespace. Only the original session can own it. A relay-only device
+  // without a local session still receives the account's existing inbox.
+  bool get bridgeAvailable {
+    if (_switching || _disabling != 0) return false;
+    final raw = readAccount();
+    return !_Sessions.extended(raw) ||
+        _Sessions.read(raw)?.active.original == true;
+  }
+
+  bool _sameDatabase() {
+    final account = readAccount();
+    return account?['enabled'] == true && account?['dbKey'] == _databaseAtStart;
+  }
 
   TelegramBridgeSettings? _bridge;
+  Object? _settingsOwner;
+  String? _settingsSlot;
+
+  void _scopePreferences() {
+    final profile = _owner;
+    final selected = readAccount()?['selectedSession'];
+    final id = selected is String ? selected : _Session.primary;
+    if (identical(_settingsOwner, profile) && _settingsSlot == id) return;
+    _settingsOwner = profile;
+    _settingsSlot = id;
+    _bridge = null;
+    _mods = null;
+  }
 
   TelegramBridgeBatcher? _batcher;
 
@@ -88,10 +207,14 @@ class TelegramService extends ChangeNotifier {
   }
 
   /// What this device relays to the account's other devices.
-  TelegramBridgeSettings get bridge =>
-      _bridge ??= TelegramBridgeSettings.fromJson(readBridge?.call());
+  TelegramBridgeSettings get bridge {
+    _scopePreferences();
+    if (!bridgeAvailable) return TelegramBridgeSettings();
+    return _bridge ??= TelegramBridgeSettings.fromJson(readBridge?.call());
+  }
 
   void saveBridge() {
+    if (!bridgeAvailable) return;
     writeBridge?.call(bridge.toJson());
     notifyListeners();
   }
@@ -101,11 +224,13 @@ class TelegramService extends ChangeNotifier {
     final profile = _ownerAtStart;
     final send = bridgeOut;
     if (send == null ||
-        _disabling != 0 ||
+        !(canBridge?.call() ?? true) ||
+        !bridgeAvailable ||
         login == null ||
         profile == null ||
         !identical(client, _client) ||
         !identical(profile, _owner) ||
+        !_sameDatabase() ||
         !bridge.any) {
       return;
     }
@@ -127,14 +252,21 @@ class TelegramService extends ChangeNotifier {
       settings: bridge,
       ownerCurrent: () =>
           identical(batcher, _batcher) &&
-          _disabling == 0 &&
+          bridgeAvailable &&
+          (canBridge?.call() ?? true) &&
           identical(profile, _owner) &&
           identical(profile, _ownerAtStart) &&
-          identical(login, _client == null ? _pausedLogin : _client!.bridgeLogin),
+          _sameDatabase() &&
+          identical(
+            login,
+            _client == null ? _pausedLogin : _client!.bridgeLogin,
+          ) &&
+          !mods.hidden(message),
     );
   }
 
   TelegramClient? _client;
+  TelegramClient? _retiring;
   TelegramMods? _mods;
   bool? _engineAvailable;
   TdEngine? _probe;
@@ -143,6 +275,7 @@ class TelegramService extends ChangeNotifier {
   /// TDLib. Without them the client is hidden.
   bool get supported {
     if (_disposed || keys == null) return false;
+    if (_client != null || _retiring != null) return true;
     return _engineAvailable ??= probe != null
         ? probe!()
         : (_probe = _engineFactory()) != null;
@@ -153,9 +286,121 @@ class TelegramService extends ChangeNotifier {
   /// The user turned the client on.
   bool get enabled => readAccount()?['enabled'] == true;
 
-  TelegramMods get mods => _mods ??= TelegramMods.fromJson(readMods());
+  TelegramMods get mods {
+    _scopePreferences();
+    final cached = _mods;
+    if (cached != null) return cached;
+    final active = _Sessions.read(readAccount())?.active;
+    final saved = readMods();
+    final local = saved is Map ? saved['localMods'] : null;
+    return _mods = TelegramMods.fromJson(
+      active == null || active.original
+          ? saved
+          : local is Map
+          ? local[active.id]
+          : null,
+    );
+  }
 
-  Future<void> saveMods() async => writeMods(mods.toJson());
+  void _storeMods(_Session? active, Map<String, Object?>? value) {
+    final saved = readMods();
+    final old = saved is Map<String, Object?>
+        ? {...saved}
+        : <String, Object?>{};
+    final extra = old.remove('localMods');
+    final others = extra is Map<String, Object?>
+        ? {...extra}
+        : <String, Object?>{};
+    final primary = active == null || active.original;
+    if (active != null && !primary) {
+      if (value == null) {
+        others.remove(active.id);
+      } else {
+        others[active.id] = value;
+      }
+    }
+    writeMods({
+      if (primary) ...?value else ...old,
+      if (others.isNotEmpty) 'localMods': others,
+    });
+  }
+
+  Future<void> saveMods() async {
+    if (_switching || _disabling != 0) return;
+    // A changed filter may hide a row with an outstanding notification.
+    retireNotifications();
+    _storeMods(_Sessions.read(readAccount())?.active, mods.toJson());
+  }
+
+  Future<void> addAccount() => _switch(null);
+  Future<void> selectAccount(TelegramLocalAccount choice) => _switch(choice);
+
+  Future<void> removeAccount(TelegramLocalAccount choice) async {
+    if (!choice.selected ||
+        !identical(choice._profile, _owner) ||
+        !identical(choice._turn, _selection) ||
+        _presented?.active.id != choice._id ||
+        _presented?.matches(readAccount()) != true) {
+      throw StateError('Telegram accounts changed. Please retry.');
+    }
+    await disable();
+  }
+
+  void _forgetSelection() {
+    _selection = Object();
+    _presented = null;
+    _ownerAtStart = null;
+    _databaseAtStart = null;
+    _sessionAtStart = null;
+    _pausedLogin = null;
+    _mods = null;
+    _bridge = null;
+    retireBridgeBatches();
+  }
+
+  Future<void> _switch(TelegramLocalAccount? choice) async {
+    final profile = _owner;
+    final saved = _Sessions.read(readAccount());
+    if (!_currentProfile(profile) ||
+        !enabled ||
+        !supported ||
+        _switching ||
+        _disabling != 0 ||
+        saved == null ||
+        (choice != null &&
+            (!identical(choice._profile, profile) ||
+                !identical(choice._turn, _selection) ||
+                _presented?.matches(readAccount()) != true ||
+                !saved.all.any((row) => row.id == choice._id)))) {
+      throw StateError('Telegram accounts changed. Please retry.');
+    }
+    if (choice?._id == saved.active.id) return;
+    final next = choice == null ? saved.add() : saved.select(choice._id);
+    _switching = true;
+    retireNotifications();
+    retireBridgeBatches();
+    await _locked(() async {
+      bool current() =>
+          _currentProfile(profile) && enabled && saved.matches(readAccount());
+      try {
+        if (!current()) return;
+        onRetireBridge?.call();
+        await _stop();
+        if (!current()) return;
+        if (_retiring != null) {
+          throw StateError('Telegram is still closing. Please retry.');
+        }
+        _forgetSelection();
+        await writeAccount(next.toJson());
+      } finally {
+        _switching = false;
+        if (!_disposed) notifyListeners();
+      }
+      if (_currentProfile(profile) && next.matches(readAccount())) {
+        await _start(profile, bridgeRetired: true);
+      }
+    });
+  }
 
   /// Turns the client on (making TDLib's database key the first time) and
   /// starts it.
@@ -164,15 +409,31 @@ class TelegramService extends ChangeNotifier {
       throw StateError('Telegram is not available in this build.');
     }
     final profile = _owner;
-    final existing = readAccount();
-    final key = existing?['dbKey'];
-    await writeAccount({
-      'enabled': true,
-      'dbKey': key is String && key.isNotEmpty ? key : _newKey(),
+    await _locked(() async {
+      // The vault write belongs to the same turn as opening the database.
+      // Two concurrent enables must not install two different keys.
+      if (!_currentProfile(profile)) return;
+      final existing = readAccount();
+      if (_Sessions.extended(existing)) {
+        final saved = _Sessions.read(existing);
+        if (saved == null) {
+          throw StateError('Telegram accounts could not be restored.');
+        }
+        if (!enabled) await writeAccount(saved.toJson());
+        if (_currentProfile(profile)) await _start(profile);
+        return;
+      }
+      final key = existing?['dbKey'];
+      if (existing?['enabled'] != true || key is! String || key.isEmpty) {
+        await writeAccount({
+          'enabled': true,
+          'dbKey': key is String && key.isNotEmpty ? key : _newKey(),
+        });
+      }
+      if (!_currentProfile(profile)) return;
+      notifyListeners();
+      await _start(profile);
     });
-    if (_disposed || !identical(profile, _owner)) return;
-    notifyListeners();
-    await _locked(() => _start(profile));
   }
 
   static String _newKey() {
@@ -196,38 +457,89 @@ class TelegramService extends ChangeNotifier {
     return _locked(() => _start(profile));
   }
 
-  Future<void> _start(Object? profile) async {
+  Future<void> _start(Object? profile, {bool bridgeRetired = false}) async {
     if (!_canStart(profile)) return;
     final account = readAccount();
     final keys = this.keys;
-    if (_client != null || keys == null || account?['enabled'] != true) return;
-    final key = account?['dbKey'];
-    if (key is! String || key.isEmpty) return;
+    if (keys == null || account?['enabled'] != true) return;
+    final saved = _Sessions.read(account);
+    if (saved == null) {
+      await _stop();
+      if (_Sessions.extended(account)) {
+        throw StateError('Telegram accounts could not be restored.');
+      }
+      return;
+    }
+    final slot = saved.active;
+    final key = slot.key;
+    bool sameSession() =>
+        identical(profile, _ownerAtStart) &&
+        slot.id == _sessionAtStart &&
+        key == _databaseAtStart;
+    if (!bridgeRetired && !slot.original && !sameSession()) {
+      retireBridgeBatches();
+      onRetireBridge?.call();
+    }
+    if (probe != null && !supported) return;
+    if (_retiring != null) {
+      await _stop();
+      if (_retiring != null || !_canStart(profile)) return;
+    }
+    final running = _client;
+    if (running != null) {
+      if (sameSession() &&
+          running.auth != TgAuth.loggedOut &&
+          running.auth != TgAuth.closed) {
+        return;
+      }
+      await _stop();
+      if (_retiring != null || !_canStart(profile)) return;
+    }
     final root = await directory();
     // Online, the app mode or the active profile can change during lookup.
     // Allocate the native engine only after checking the current account.
     if (!_canStart(profile)) return;
-    final current = readAccount();
-    if (current?['enabled'] != true || current?['dbKey'] != key) return;
+    if (!enabled || !saved.matches(readAccount())) return;
+    if (_ownerAtStart != null && !sameSession()) _forgetSelection();
     final engine = _probe ?? _engineFactory();
     _probe = null;
     if (engine == null) return;
+    final folder = slot.folder(root);
     final client = TelegramClient(
-      pausedBridgeLogin: identical(profile, _ownerAtStart) ? _pausedLogin : null,
+      pausedBridgeLogin: sameSession() ? _pausedLogin : null,
       engine: engine,
       keys: keys,
-      databaseDirectory: p.join(root.path, 'telegram', 'db'),
-      filesDirectory: p.join(root.path, 'telegram', 'files'),
+      databaseDirectory: p.join(folder.path, 'db'),
+      filesDirectory: p.join(folder.path, 'files'),
       databaseKey: key,
       mods: mods,
       languageCode: languageCode,
       log: log,
     )..addListener(notifyListeners);
     client.onLiveMessage = (message, chat) => _relay(client, message, chat);
+    if (supportsNotifications) {
+      final notices = _notices = _TelegramNotifications(this, client);
+      client.onNotification = notices.update;
+      client.onNotificationState = notices.recheck;
+    }
+    client.onWithdrawMessage = (chat, id) {
+      if (identical(client, _client)) {
+        _batcher?.withdraw(chat, id);
+        _notices?.withdraw(chat, id);
+      }
+    };
     _ownerAtStart = profile;
+    _databaseAtStart = key;
+    _sessionAtStart = slot.id;
     _pausedLogin = null;
     _client = client;
-    await client.start();
+    try {
+      await client.start();
+    } catch (_) {
+      // Do not leave a failed subscription occupying this database slot.
+      if (identical(client, _client)) await _stop();
+      rethrow;
+    }
     if (!_disposed) notifyListeners();
   }
 
@@ -236,64 +548,123 @@ class TelegramService extends ChangeNotifier {
   Future<void> stop() => _locked(_stop);
 
   Future<void> _stop() async {
-    final client = _client;
+    final client = _client ?? _retiring;
     if (client == null) return;
-    _pausedLogin = _disabling == 0 ? client.bridgeLogin : null;
+    retireNotifications();
+    _notices = null;
+    _pausedLogin = _disabling == 0 && !_switching ? client.bridgeLogin : null;
     _client = null;
+    _retiring = client;
     _engineAvailable = null;
     client.removeListener(notifyListeners);
     try {
       await client.close();
+      _retiring = null;
     } catch (error) {
       _pausedLogin = null;
-      log?.call('Telegram: close failed: $error');
+      log?.call('Telegram: close failed (${error.runtimeType}).');
     }
     if (!_disposed) notifyListeners();
   }
 
-  /// Signs out of Telegram, deletes TDLib's database and files here and
-  /// forgets the key.
-  Future<void> disable() {
+  /// Sign out and erase only the selected account. A remaining account
+  /// resumes through its own saved database after the close completes.
+  Future<void> disable() async {
+    if (_switching) {
+      throw StateError('Telegram accounts changed. Please retry.');
+    }
     // Retire pending work before waiting behind an in-flight start or stop.
+    final profile = _owner;
+    final raw = readAccount();
+    final requested = _Sessions.read(raw);
+    if (requested == null && raw != null) {
+      throw StateError('Telegram accounts could not be restored.');
+    }
     _disabling++;
+    retireNotifications();
     _pausedLogin = null;
-    _batcher?.dispose();
-    return _locked(_disable).whenComplete(() {
+    retireBridgeBatches();
+    _Sessions? next;
+    try {
+      onRetireBridge?.call();
+      next = await _locked(() => _disable(profile, requested));
+    } finally {
       _disabling--;
-    });
+    }
+    if (next != null &&
+        _currentProfile(profile) &&
+        next.matches(readAccount())) {
+      await start();
+    }
   }
 
-  Future<void> _disable() async {
+  Future<_Sessions?> _disable(Object? profile, _Sessions? requested) async {
+    if (!_currentProfile(profile)) return null;
+    final raw = readAccount();
+    if (requested != null && !requested.matches(raw)) return null;
+    final saved = _Sessions.read(raw);
+    if (saved == null) {
+      if (raw != null) {
+        throw StateError('Telegram accounts could not be restored.');
+      }
+      return null;
+    }
+    final slot = saved.active;
+    bool current() => _currentProfile(profile) && saved.matches(readAccount());
     final client = _client;
-    if (client != null && client.auth == TgAuth.ready) {
+    if (client != null &&
+        client.auth == TgAuth.ready &&
+        identical(profile, _ownerAtStart) &&
+        slot.id == _sessionAtStart &&
+        slot.key == _databaseAtStart) {
       try {
         await client.logOut();
-        await Future<void>.delayed(const Duration(milliseconds: 200));
       } catch (error) {
-        log?.call('Telegram: log out failed: $error');
+        log?.call('Telegram: sign-out failed (${error.runtimeType}).');
+        if (!current()) return null;
+        throw StateError('Telegram sign-out failed. Please retry.');
       }
     }
     await _stop();
+    if (!current()) return null;
+    if (_retiring != null) {
+      throw StateError('Telegram is still closing. Please retry.');
+    }
     try {
       final root = await directory();
-      final folder = Directory(p.join(root.path, 'telegram'));
-      if (await folder.exists()) await folder.delete(recursive: true);
+      if (!current()) return null;
+      final folder = slot.folder(root);
+      if (await folder.exists() && current()) {
+        await folder.delete(recursive: true);
+      }
     } catch (error) {
-      log?.call('Telegram: could not delete the database: $error');
+      log?.call('Telegram: database cleanup failed (${error.runtimeType}).');
+      if (!current()) return null;
+      throw StateError('Telegram data could not be removed. Please retry.');
     }
-    await writeAccount(null);
+    if (!current()) return null;
+    final next = saved.withoutActive();
+    _forgetSelection();
+    _storeMods(slot, null);
+    if (slot.original) writeBridge?.call(TelegramBridgeSettings().toJson());
+    if (!current()) return null;
+    await writeAccount(next?.toJson());
     if (!_disposed) notifyListeners();
+    return next;
   }
 
   @override
   void dispose() {
     _disposed = true;
+    retireNotifications();
+    _notices = null;
     final probe = _probe;
     _probe = null;
     if (probe != null) unawaited(probe.close().catchError((Object _) {}));
     _batcher?.flush();
-    final client = _client;
+    final client = _client ?? _retiring;
     _client = null;
+    _retiring = null;
     if (client != null) {
       client.removeListener(notifyListeners);
       unawaited(client.close().catchError((Object _) {}));

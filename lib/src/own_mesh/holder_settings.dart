@@ -1,0 +1,166 @@
+part of '../models.dart';
+
+/// Local choices for the existing private, sealed forwarding path.
+/// A carrier still needs an independently authorized, active local session.
+/// Replace is unavailable until a provider supports a reviewed import.
+enum PrivateHolderMode { off, merge, relay, replace }
+
+/// Scoped to one linked contact inside the encrypted vault. The only
+/// identifiers persisted here are local digests. These are restrictions,
+/// never evidence of membership, account ownership or route capability.
+final class PrivateHolderSettings {
+  const PrivateHolderSettings.legacy()
+    : binding = null,
+      _keepLegacyRoutes = true,
+      _routes = const {};
+
+  const PrivateHolderSettings.off()
+    : binding = null,
+      _keepLegacyRoutes = false,
+      _routes = const {};
+
+  const PrivateHolderSettings._(
+    this.binding,
+    this._keepLegacyRoutes,
+    this._routes,
+  );
+
+  static const supported = {
+    TransportKind.matrix,
+    TransportKind.xmpp,
+    TransportKind.deltaChat,
+  };
+  final String? binding;
+  final bool _keepLegacyRoutes;
+  final Map<TransportKind, (PrivateHolderMode, String?)> _routes;
+
+  bool get isLegacy => binding == null && _keepLegacyRoutes;
+  bool get denied => binding == null && !_keepLegacyRoutes;
+
+  /// Reviewing one carrier after a full withdrawal never reopens generic
+  /// relay, LAN or Iroh requests on this link.
+  bool get permitsUnscoped => _keepLegacyRoutes;
+
+  PrivateHolderMode mode(TransportKind kind, String? owner) {
+    if (denied || !supported.contains(kind) || owner == null) {
+      return PrivateHolderMode.off;
+    }
+    final choice = _routes[kind];
+    if (choice == null) {
+      return _keepLegacyRoutes
+          ? PrivateHolderMode.merge
+          : PrivateHolderMode.off;
+    }
+    return choice.$2 == owner ? choice.$1 : PrivateHolderMode.off;
+  }
+
+  static final _digest = RegExp(r'^[0-9a-f]{64}$');
+  static bool _valid(Object? raw) =>
+      raw is String && raw.length == 64 && _digest.hasMatch(raw);
+
+  /// A new pairing never inherits remembered rights. Turning off one
+  /// carrier cannot lift an earlier withdrawal of the entire link.
+  PrivateHolderSettings reviewed({
+    required String link,
+    required TransportKind kind,
+    required PrivateHolderMode mode,
+    required String? owner,
+  }) {
+    if (!_valid(link) ||
+        !supported.contains(kind) ||
+        mode == PrivateHolderMode.replace ||
+        (mode != PrivateHolderMode.off && !_valid(owner))) {
+      throw const FormatException('Unsupported private holder choice');
+    }
+    final current = isLegacy || binding == link;
+    if (!current && mode == PrivateHolderMode.off) {
+      return const PrivateHolderSettings.off();
+    }
+    return PrivateHolderSettings._(link, current && _keepLegacyRoutes, {
+      if (current) ..._routes,
+      kind: (mode, mode == PrivateHolderMode.off ? null : owner),
+    });
+  }
+
+  Map<String, dynamic> toJson() => {
+    'v': 1,
+    if (binding != null) ...{
+      'link': binding,
+      'keep': _keepLegacyRoutes,
+      'routes': {
+        for (final entry in _routes.entries)
+          entry.key.name: [entry.value.$1.name, entry.value.$2],
+      },
+    },
+  };
+
+  /// Only the absence of the entire field means a pre-migration vault.
+  /// A damaged record or an unsupported version always withdraws access.
+  factory PrivateHolderSettings.fromJson(Map<String, dynamic> routing) {
+    if (!routing.containsKey('privateHolder')) {
+      return const PrivateHolderSettings.legacy();
+    }
+    const denied = PrivateHolderSettings.off();
+    final json = routing['privateHolder'];
+    if (json is! Map || json['v'] != 1) return denied;
+    final link = json['link'];
+    final keep = json['keep'];
+    final rows = json['routes'];
+    if (!_valid(link) ||
+        keep is! bool ||
+        rows is! Map ||
+        rows.isEmpty ||
+        rows.length > supported.length) {
+      return denied;
+    }
+    final routes = <TransportKind, (PrivateHolderMode, String?)>{};
+    for (final entry in rows.entries) {
+      final kind = supported.where((k) => k.name == entry.key).firstOrNull;
+      final row = entry.value;
+      if (kind == null || row is! List || row.length != 2) return denied;
+      final mode = PrivateHolderMode.values
+          .where((m) => m.name == row.first)
+          .firstOrNull;
+      if (mode == null ||
+          mode == PrivateHolderMode.replace ||
+          (mode == PrivateHolderMode.off
+              ? row.last != null
+              : !_valid(row.last))) {
+        return denied;
+      }
+      routes[kind] = (mode, row.last as String?);
+    }
+    return PrivateHolderSettings._(link as String, keep, routes);
+  }
+}
+
+/// The contacts in a link grant do not confer sibling membership or
+/// transfer the old installation's private holder choices. The separately
+/// verified account statement reconstructs own devices.
+List<ContactRecord> importLinkContacts(Object? raw, String localId) {
+  final contacts = <ContactRecord>[];
+  if (raw is! List) return contacts;
+  for (final item in raw.take(4096)) {
+    if (item is! Map<String, dynamic> ||
+        item['deviceId'] == localId ||
+        item['ownDevice'] == true) {
+      continue;
+    }
+    try {
+      final contact = ContactRecord.fromJson(item);
+      if (contact.ownDevice || contact.deviceId == localId) continue;
+      contacts.add(
+        contact.routing.privateHolder.isLegacy
+            ? contact
+            : contact.copyWith(
+                routing: contact.routing.copyWith(
+                  privateHolder: const PrivateHolderSettings.legacy(),
+                ),
+              ),
+      );
+    } catch (_) {
+      // Continue with the remaining independently decodable contacts.
+    }
+  }
+  return contacts;
+}

@@ -102,7 +102,22 @@ Future<DiscordBotConfig> checkDiscordBot(
     final botId = me['id'] as String;
     if (!isDiscordId(botId)) throw StateError('Discord sent an odd bot id.');
     // The bot must see the channel.
-    await api.call('GET', '/channels/$channel/messages', query: {'limit': '1'});
+    final history = await api.call(
+      'GET',
+      '/channels/$channel/messages',
+      query: {'limit': '1'},
+    );
+    if (history is! List ||
+        history.length > 1 ||
+        history.any(
+          (row) =>
+              row is! Map ||
+              row['channel_id'] != channel ||
+              row['id'] is! String ||
+              !isDiscordId(row['id'] as String),
+        )) {
+      throw StateError('Discord sent an invalid channel history.');
+    }
     return DiscordBotConfig(
       token: trimmed,
       botId: botId,

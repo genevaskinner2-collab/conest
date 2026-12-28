@@ -29,6 +29,7 @@ extension OwnDeviceSyncController on MessengerController {
   }
 
   void _resumeFileCheckpoints() {
+    _resumeHistoryRecovery();
     for (final state in _inboundAttachments.values) {
       if (state.recoverCheckpoint) _queueFileCheckpoint(state);
     }
@@ -43,7 +44,7 @@ extension OwnDeviceSyncController on MessengerController {
     if (_contactApprovalOwner == null || _disposed || state.paused ||
         (state.finalizing && !resumed) ||
         (state.fromOwnDevice
-            ? !_fileSyncPermission.allowed || !_ownSyncAllowsChat(state.chatId)
+            ? !_ownTransferAllowed(state)
             : !conestActive) ||
         !_fileRecoveries.add(state)) {
       return;
@@ -101,8 +102,7 @@ extension OwnDeviceSyncController on MessengerController {
     bool authorized() {
       if (state.fromOwnDevice) {
         return peer != null &&
-            _fileSyncPermission.allowed &&
-            _ownSyncAllowsChat(state.chatId) &&
+            _ownTransferAllowed(state) &&
             _historyOwner(state.peerDeviceId, account: peer.account) == peer &&
             accountDevices?.revoked.containsKey(state.peerDeviceId) == false;
       }
@@ -158,7 +158,7 @@ extension OwnDeviceSyncController on MessengerController {
       state
         ..recoverCheckpoint = false
         ..partialPath = null
-        ..received.clear()
+        ..clearVerifiedProgress()
         ..accepted = false
         ..awaitingAcceptance = true;
       _upsertTransferSession(session.copyWith(
@@ -225,7 +225,7 @@ extension OwnDeviceSyncController on MessengerController {
       final later = deferred[id] ?? const <String>{};
       final asked = _historyAsked[id] ?? const <String>{};
       final slots = _historyAskedAt[id];
-      final pending = _historyQueue[id] ?? const <String>[];
+      final pending = _historyQueue[id] ?? const <String>{};
       final active = {
         for (final chat in asked)
           if (slots?.containsKey(chat) == true && !later.contains(chat)) chat,
@@ -301,8 +301,7 @@ extension OwnDeviceSyncController on MessengerController {
       // Only a previously admitted local request can reach this branch.
       final before = DateTime.parse(previous['at'] as String);
       final beforeId = previous['id'] as String? ?? '';
-      if (time.isAfter(before) ||
-          (time.isAtSameMomentAs(before) && id.compareTo(beforeId) >= 0)) {
+      if (!_historyCore.before(time, before, id.compareTo(beforeId))) {
         return null;
       }
     }
@@ -342,7 +341,11 @@ extension OwnDeviceSyncController on MessengerController {
 
   /// A wait may outlive all three ordinary tries. Timeout alone must not
   /// retire it. A completed page, cursor change or fresh run does.
-  void _historyWait(ContactRecord sender, Map<String, dynamic> event) {
+  void _historyWait(
+    ContactRecord sender,
+    Map<String, dynamic> event,
+    int atDispatch,
+  ) {
     final peer = sender.deviceId;
     final chats = event['chats'];
     final seconds = event['seconds'];
@@ -351,9 +354,9 @@ extension OwnDeviceSyncController on MessengerController {
     if (chats is! List || seconds is! int || asked == null || at == null) return;
     final requests = <String, Map<String, Object?>>{};
     // A full deferred queue leaves the ordinary timeout and attempts intact.
-    final available = min(
-      64 - _historyWaits.length,
-      8 - _historyWaits.keys.where((key) => key.$1 == peer).length,
+    final available = _historyCore.waitCapacity(
+      _historyWaits.length,
+      _historyWaits.keys.where((key) => key.$1 == peer).length,
     );
     for (final item in chats.take(32)) {
       if (requests.length >= available) break;
@@ -365,13 +368,19 @@ extension OwnDeviceSyncController on MessengerController {
         continue;
       }
       final current = at[chat];
-      if (current == null || !_sameHistoryCursor(current.cursor, item['cursor'])) {
+      // The peer cannot already have seen a request created during
+      // decryption or by an earlier page in this very envelope.
+      if (current == null ||
+          !_historyCore.canReply(current.replyGeneration, atDispatch) ||
+          !_matchesHistoryId(peer, current.requestId, item) ||
+          !_sameHistoryCursor(current.cursor, item['cursor'])) {
         continue;
       }
       // Only retain the bounded fields from the actual local request.
       final cursor = current.cursor;
       requests[chat] = {
         'chat': chat,
+        'rid': ?current.requestId,
         if (cursor is Map)
           'cursor': {'at': cursor['at'], if (cursor['id'] != null) 'id': cursor['id']},
       };
@@ -396,20 +405,29 @@ extension OwnDeviceSyncController on MessengerController {
           final key = (peer, entry.key);
           if (!identical(_historyWaits[key], timer)) continue;
           _historyWaits.remove(key);
-          if (_ownSyncAllowsHistory(entry.key) && _historyMessages(entry.key) != null) {
-            due.add(entry.value);
+          if (!_ownSyncAllowsHistory(entry.key) || _historyMessages(entry.key) == null) continue;
+          final rid = entry.value['rid'];
+          final live = _historyAskedAt[peer]?[entry.key];
+          if (rid != null && (!_taggedHistory(peer) ||
+              (live != null && live.requestId != rid))) {
+            continue;
           }
+          due.add(entry.value);
         }
         if (due.isEmpty || _historyOwner(peer) != owner) return;
         _DeferredReply? reply;
         if (single != null && profile != null && (single == 'saved' || contact != null) &&
-            asked.isEmpty && _historyQueue[peer]?.isEmpty == true &&
-            _deferredReplies.length < maxAccountDevices && !_liveSyncHeld &&
-            _historySyncPermission.allowed) {
+            _historyCore.lateReply(asked.length, _historyQueue[peer]?.length ?? 1,
+                requests.length == 1, _deferredReplies.length < maxAccountDevices &&
+                !_liveSyncHeld && _historySyncPermission.allowed)) {
           final start = _now();
           if (identical(_historyAsked[peer], asked) &&
               identical(profile, _contactApprovalOwner) && !_historyInactive) {
-            reply = _DeferredReply(single, owner, profile, contact, asked, start);
+            // Once the original slot timed out, authorize only a fresh
+            // deferred request. A late terminal for the old id cannot win.
+            final rid = due.single['rid'] == null ? null : _randomId('req');
+            if (rid != null) due.single['rid'] = rid;
+            reply = _DeferredReply(single, owner, profile, contact, asked, start, rid);
             _deferredReplies[peer] = reply;
           }
         }
@@ -425,7 +443,7 @@ extension OwnDeviceSyncController on MessengerController {
 
   // The caller already excluded every ID in [held]. A deferred inbound
   // batch needs only one copy and mutation notice for these new rows.
-  bool _appendDirectHistoryBatch(
+  List<ChatMessage>? _appendDirectHistoryBatch(
     String chat,
     IdentityRecord me,
     List<ChatMessage> held,
@@ -433,9 +451,8 @@ extension OwnDeviceSyncController on MessengerController {
   ) {
     if (_notificationsDeferredDepth <= 0 ||
         imported.length < 2 ||
-        held.isEmpty ||
         chat.startsWith('group:')) {
-      return false;
+      return null;
     }
     final ids = <String>{};
     for (final message in imported) {
@@ -443,7 +460,7 @@ extension OwnDeviceSyncController on MessengerController {
       if (message.attachment != null ||
           message.receivedAt == null ||
           !ids.add(message.id)) {
-        return false;
+        return null;
       }
     }
     final peer = chat == 'saved' ? me.deviceId : chat;
@@ -451,17 +468,28 @@ extension OwnDeviceSyncController on MessengerController {
     // Match the exact slot used by _upsertMessage, even for malformed
     // histories where a different kind also has this peer ID.
     final index = conversations.indexWhere((c) => c.peerDeviceId == peer);
-    if (index < 0 ||
+    if (index < 0 ? held.isNotEmpty :
         conversations[index].kind != ConversationKind.direct ||
         !identical(conversations[index].messages, held)) {
-      return false;
+      return null;
     }
     final updated = List<ConversationRecord>.of(conversations);
-    updated[index] = updated[index].copyWith(messages: [...held, ...imported]);
+    final appended = _OwnedChatHistory([...held, ...imported]);
+    if (index < 0) {
+      updated.add(ConversationRecord(
+        id: _crypto.conversationIdFor(peer),
+        kind: ConversationKind.direct,
+        peerDeviceId: peer,
+        messages: appended,
+        lastReadAt: imported.first.outbound ? imported.first.createdAt : null,
+      ));
+    } else {
+      updated[index] = updated[index].copyWith(messages: appended);
+    }
     _digestCache = null;
     _snapshot = _snapshot.copyWith(conversations: updated);
     _markConversationMutationForBatch();
-    return true;
+    return appended;
   }
 
   _HistoryLink? _captureHistoryPeer(DeviceCert cert) {
@@ -868,9 +896,12 @@ extension OwnDeviceSyncController on MessengerController {
       for (final request in chats) {
         if (request is! Map || !admit(request['chat'])) return null;
         if (!seen.add(request['chat'] as String)) return null;
-        if (request.length == 1) continue;
+        final tagged = request.containsKey('rid');
+        if (tagged && !_validHistoryTag(request['rid'])) return null;
+        final fields = tagged ? 2 : 1;
+        if (request.length == fields) continue;
         final cursor = request['cursor'];
-        if (request.length != 2 || cursor is! Map) return null;
+        if (request.length != fields + 1 || cursor is! Map) return null;
         final at = cursor['at'];
         final id = cursor['id'];
         if (at is! String ||
@@ -903,13 +934,16 @@ extension OwnDeviceSyncController on MessengerController {
   bool Function()? _queuedHistoryGuard(
     Map<String, dynamic>? event,
     _HistoryRetryIndex index,
+    String peer,
   ) {
     if (event?['type'] != 'history_page') return null;
     final chat = event!['chat'];
-    if (chat is String && chat.startsWith('group:')) return null;
     final rows = event['messages'];
     if (rows == null || (rows is List && rows.isEmpty)) return null;
     if (chat is! String || chat.isEmpty) return _denyHistory;
+    if (chat.startsWith('group:')) {
+      return () => _allowDelegatedHistory(chat, peer: peer);
+    }
     final held = _historyMessages(chat);
     final queued = _HistoryRetryIndex.decode(rows);
     if (held == null || queued == null) return _denyHistory;
@@ -969,7 +1003,7 @@ extension OwnDeviceSyncController on MessengerController {
   ({Map<String, Object?> event, _PageReservation reservation})?
   _currentHistoryPage(
     Map<String, Object?> request,
-    List<ChatMessage> held,
+    ConversationRecord record,
     DateTime now, {
     _PageReservation? reserved,
   }) {
@@ -980,21 +1014,40 @@ extension OwnDeviceSyncController on MessengerController {
     final window = _historyServingWindow(chat);
     final oldest = window == null ? null : now.subtract(window);
     final limit = MessengerController.historyPageMessages;
-    final candidates = SplayTreeSet<ChatMessage>(MessengerController._historyOrder);
-    for (final message in held) {
-      if (message.groupFile != null ||
-          message.poll != null ||
-          message.deleted ||
-          (oldest != null && !message.createdAt.isAfter(oldest)) ||
-          (before != null &&
-              (message.createdAt.isAfter(before) ||
-                  (message.createdAt.isAtSameMomentAs(before) &&
-                      message.id.compareTo(beforeId) >= 0)))) {
-        continue;
+    Iterable<ChatMessage> scan() {
+      final candidates = SplayTreeSet<ChatMessage>(
+        MessengerController._historyOrder,
+      );
+      for (final message in record.messages) {
+        if (message.groupFile != null ||
+            message.poll != null ||
+            message.deleted ||
+            (oldest != null && !message.createdAt.isAfter(oldest)) ||
+            (before != null &&
+                (message.createdAt.isAfter(before) ||
+                    (message.createdAt.isAtSameMomentAs(before) &&
+                        message.id.compareTo(beforeId) >= 0)))) {
+          continue;
+        }
+        candidates.add(message);
+        if (candidates.length > limit + 1) {
+          candidates.remove(candidates.last);
+        }
       }
-      candidates.add(message);
-      if (candidates.length > limit + 1) candidates.remove(candidates.last);
+      return candidates;
     }
+
+    final candidates =
+        _historyTimes.select(
+          record.messages,
+          immutable: _hasImmutableHistory(record),
+          limit: limit + 1,
+          distinct: true,
+          oldest: oldest?.microsecondsSinceEpoch,
+          before: before?.microsecondsSinceEpoch,
+          beforeId: beforeId,
+        ) ??
+        scan();
 
     final page = <String>[];
     final skipped = <(DateTime, String)>{};
@@ -1004,6 +1057,7 @@ extension OwnDeviceSyncController on MessengerController {
     ChatMessage? last;
     Map<String, Object?> eventFor(ChatMessage? tail, bool more) => {
       'type': 'history_page',
+      'rid': ?request['rid'],
       'chat': chat,
       'messages': const <String>[],
       'more': more,
@@ -1082,15 +1136,20 @@ extension OwnDeviceSyncController on MessengerController {
           !currentCert.linkedAt.isAtSameMomentAs(cert.linkedAt) ||
           currentCert.encryptionKeyBase64 != cert.encryptionKeyBase64 ||
           currentCert.signingKeyBase64 != cert.signingKeyBase64 ||
-          !_ownSyncAllowsHistory(chat)) {
+          !_ownSyncAllowsHistory(chat, peer: sender.deviceId)) {
         return;
       }
-      final held = _historyMessages(chat);
-      if (held == null) return;
+      final record = _historyRecord(chat);
+      if (record == null) return;
       // The slot and pacer turn were charged at admission. Queue without
       // awaiting, re-reserving or advancing the cursor on refusal.
       final page = _historySyncPermission.allowed
-          ? _currentHistoryPage(request, held, _now().toUtc(), reserved: reservation)
+          ? _currentHistoryPage(
+              request,
+              record,
+              _now().toUtc(),
+              reserved: reservation,
+            )
           : null;
       _syncToOwnDevices(
         page?.event ?? {
@@ -1140,7 +1199,7 @@ extension OwnDeviceSyncController on MessengerController {
       if (payload['maxIrohBytes'] case final int limit) 'maxIrohBytes': limit,
     };
     turn.deferred = true;
-    final timer = Timer(wait, () {
+    final timer = (ownServeTimerForTesting ?? Timer.new)(wait, () {
       _ownServeTimers.remove(key);
       turn.deferred = false;
       final current = _contactByDeviceId(deviceId);
@@ -1273,27 +1332,64 @@ extension OwnDeviceSyncController on MessengerController {
     return true;
   }
 
+  bool get _syncContactsAllowed =>
+      identity?.connectivity.ownDeviceSync.allows(SyncCategory.contacts) == true;
+
+  bool get _syncMessagesAllowed =>
+      identity?.connectivity.ownDeviceSync.allows(SyncCategory.messages) == true;
+
   /// The queue stores one event per envelope. Direct and Saved content
   /// includes captions and attachment details. Controls retain their own rules.
-  bool _syncContentAllowed(Map<String, Object?>? event) {
+  bool _syncContentAllowed(Map<String, Object?>? event, {String? peer}) {
+    if (event != null && !_currentHistoryIds(peer, event)) return false;
+    if (event != null && (event['type'] == _contactPull || event['type'] == _contactPage)) {
+      return _currentRepair(event);
+    }
+    final kind = event?['type'];
+    if (kind == 'reach') return _syncContactsAllowed;
+    if (kind == 'tgx') return conestActive && telegram.bridgeAvailable;
+    if (kind == 'have' || kind == 'have_q') {
+      final id = event?['id'];
+      if (id is! String) return false;
+      if (kind == 'have') return _ownFileAdvertisementAllowed(id);
+      final active = _inboundAttachments[id];
+      return active != null && _ownTransferAllowed(active);
+    }
     final chat = event?['chat'];
     if (chat is! String) return true;
+    if (peer != null) {
+      final type = event?['type'];
+      if (type == 'group_message' || type == 'group_state' || type == 'gtx') {
+        final group = _groupById(chat);
+        final me = identity;
+        if (group == null || me == null) return false;
+        if (type == 'gtx') {
+          return group.mirroredVia == peer &&
+              _allowDelegatedHistory('group:$chat', peer: peer);
+        }
+        if (!group.hasActiveMember(me.deviceId) ||
+            !_allowGroupMirror(group, peer)) {
+          return false;
+        }
+      }
+    }
     return switch (event?['type']) {
       'sent' || 'rx' => _ownSyncAllowsChat(chat),
       'state' when event?['attachmentComplete'] != null => _ownSyncAllowsChat(
         chat,
       ),
-      'history_page' => _ownSyncAllowsHistory(chat),
+      'history_page' => _ownSyncAllowsHistory(chat, peer: peer),
+      'group_message' => _syncMessagesAllowed,
       _ => true,
     };
   }
 
   /// Recheck a queued history transfer at retry time. Live updates remain
   /// eligible when only background or battery limits hold bulk work.
-  bool _syncRetryAllowed(Map<String, Object?>? event) =>
+  bool _syncRetryAllowed(Map<String, Object?>? event, String peer) =>
       !_liveSyncHeld &&
       _syncTrafficAllowed(event?['type']) &&
-      _syncContentAllowed(event);
+      _syncContentAllowed(event, peer: peer);
 
   bool _syncTrafficAllowed(Object? type) {
     if (type == null || type == 'history_page' || type == 'history_req' ||
@@ -1337,6 +1433,7 @@ extension OwnDeviceSyncController on MessengerController {
   /// each other device is told what this one holds, so what a full queue
   /// dropped is asked for again.
   void _resumeOwnDeviceSync() {
+    _resumeHistoryRecovery();
     _pausedSavedIntents = null;
     final now = _now().toUtc();
     final refreshed = <PendingAckDelivery>[];
@@ -1397,6 +1494,7 @@ class _OwnServeTurn {
   DateTime? _reservedUntil;
   bool deferred = false;
   bool handedOff = false;
+  QuotaTicket? quota;
 
   bool get reserved => _permission != null;
 
@@ -1414,7 +1512,10 @@ class _OwnServeTurn {
     final permission = _permission;
     if (permission == null || deferred) return;
     _permission = null;
-    if (!handedOff) {
+    if (handedOff) {
+      quota?.commit();
+    } else {
+      quota?.refund();
       gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
     }
   }
@@ -1547,7 +1648,8 @@ class _DirectHistoryParticipants {
 }
 
 class _DeferredReply {
-  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks, this.start);
+  _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks, this.start, this.requestId);
+  final String? requestId;
   final String chat;
   final _HistoryOwner owner;
   final Object profile;

@@ -1183,7 +1183,7 @@ void registerMessengerControllerShard05() {
     await tester.pump();
     await tester.tap(find.text('Bob').first);
     await tester.pump();
-    // Beside the bubble (on the text itself, a long press selects text).
+    // Beside the bubble for the same gesture on phone and desktop.
     Offset beside(String text) {
       final rect = tester.getRect(find.text(text).last);
       return Offset(rect.left - 120, rect.center.dy);
@@ -1266,11 +1266,11 @@ void registerMessengerControllerShard05() {
       for (var i = 0; i < 2; i++) {
         await alice.sendAttachment(
           contact: bobContact,
-          bytes: Uint8List.fromList(
-            List<int>.generate(3000, (j) => (i + j) % 251),
-          ),
-          fileName: 'part$i.pdf',
-          mimeType: 'application/pdf',
+          bytes: i == 0
+              ? Uint8List.fromList(List<int>.generate(3000, (j) => j % 251))
+              : Uint8List.fromList(img.encodePng(img.Image(width: 4, height: 4))),
+          fileName: i == 0 ? 'part.pdf' : 'photo.png',
+          mimeType: i == 0 ? 'application/pdf' : 'image/png',
           albumId: 'album-pick',
           caption: i == 0 ? 'two files' : '',
         );
@@ -1299,13 +1299,17 @@ void registerMessengerControllerShard05() {
     await tester.pump();
     expect(ids, hasLength(2));
 
-    // Near a corner: in transfer, the card's middle holds its pause and
-    // cancel buttons, whose tooltips take a long press.
-    Offset corner(String id) =>
-        tester.getTopLeft(find.byKey(ValueKey('album-item-$id'))) +
-        const Offset(6, 6);
-    // One file, not the album.
-    await tester.longPressAt(corner(ids[0]));
+    // Holding the file itself selects it even over transfer controls.
+    Offset tile(int i) => tester.getCenter(find.byKey(ValueKey('album-item-${ids[i]}')));
+    final hold = await tester.startGesture(tile(0));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('1 selected'), findsOneWidget);
+    await hold.moveTo(tile(1));
+    await tester.pump();
+    expect(find.text('2 selected'), findsOneWidget);
+    await hold.moveTo(tile(0));
+    await tester.pump();
+    await hold.up();
     await tester.pump();
     expect(find.text('1 selected'), findsOneWidget);
     // While selecting, a tap on the other file adds just that one.
@@ -1318,16 +1322,31 @@ void registerMessengerControllerShard05() {
     await tester.tap(find.byKey(ValueKey('album-item-${ids[0]}')));
     await tester.pump();
 
+    // A hold on a photo selects that photo without opening the viewer.
+    await tester.longPressAt(tile(1));
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+    await tester.tapAt(tile(1));
+    await tester.pump();
+    expect(find.text('1 selected'), findsNothing);
+
+    // The in-flight photo has a continuously animating progress ring.
+    Future<void> finishMenuTransition() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+    }
+
     // Right-click on a file: its own menu.
     await tester.tap(
       find.byKey(ValueKey('album-item-${ids[0]}')),
       buttons: kSecondaryButton,
     );
-    await tester.pumpAndSettle();
+    await finishMenuTransition();
     expect(find.text('Forward attachment'), findsOneWidget);
     expect(find.text('Select'), findsOneWidget);
     await tester.tap(find.text('Select'));
-    await tester.pumpAndSettle();
+    await finishMenuTransition();
     expect(find.text('1 selected'), findsOneWidget);
     await tester.tap(find.byKey(ValueKey('album-item-${ids[0]}')));
     await tester.pump();
@@ -1335,11 +1354,11 @@ void registerMessengerControllerShard05() {
     // Right-click on the album (its caption): the album's menu.
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     await tester.tap(find.text('two files'), buttons: kSecondaryButton);
-    await tester.pumpAndSettle();
+    await finishMenuTransition();
     expect(find.text('Select album'), findsOneWidget);
     expect(find.text('Forward album'), findsOneWidget);
     await tester.tap(find.text('Select album'));
-    await tester.pumpAndSettle();
+    await finishMenuTransition();
     expect(find.text('2 selected'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
@@ -1497,6 +1516,8 @@ void registerMessengerControllerShard05() {
   testWidgets('message bubbles support selection and copy message actions', (
     tester,
   ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(1400, 1000);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1585,6 +1606,7 @@ void registerMessengerControllerShard05() {
     alice.dispose();
     bob.dispose();
     await tester.pump(const Duration(milliseconds: 100));
+    debugDefaultTargetPlatformOverride = null;
   });
 
   Future<(MessengerController, MessengerController)> openChatWithMessage(
@@ -1695,12 +1717,32 @@ void registerMessengerControllerShard05() {
   testWidgets('phone: a tap on a message opens its menu', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     final pair = await openChatWithMessage(tester, 'tap me');
-    // The bubble around the text (a tap on the text is the text's).
-    final rect = tester.getRect(find.text('tap me').last);
-    await tester.tapAt(Offset(rect.center.dx, rect.top - 4));
+    // On phone the text itself opens the menu too.
+    await tester.tap(find.text('tap me').last);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('Copy message'), findsOneWidget);
+    await closeChat(tester, pair);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('phone: select a message before selecting its text', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final pair = await openChatWithMessage(tester, 'pick this word');
+    final text = find.text('pick this word').last;
+    final area = find.ancestor(of: text, matching: find.byType(SelectionArea));
+    expect(area, findsNothing);
+    await tester.longPress(text);
+    await tester.pumpAndSettle();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(area, findsOneWidget);
+    final rect = tester.getRect(text);
+    await tester.longPressAt(Offset(rect.left + 5, rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(find.byType(AdaptiveTextSelectionToolbar), findsOneWidget);
+    expect(find.text('Copy message'), findsNothing);
     await closeChat(tester, pair);
     debugDefaultTargetPlatformOverride = null;
   });

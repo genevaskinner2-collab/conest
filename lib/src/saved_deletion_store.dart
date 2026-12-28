@@ -1,0 +1,816 @@
+part of 'storage.dart';
+
+/// The vault remains untouched until a matching recovery set is available.
+/// This is distinct from a corrupt main file: rotating an older backup must
+/// never be used to bypass a missing deletion record.
+class SavedRecoveryRequired extends StateError {
+  SavedRecoveryRequired() : super('A matching Saved recovery set is required.');
+}
+
+class _SavedIndex {
+  _SavedIndex(this.owner, this.lineage, this.generation, this.ids, this.bytes);
+
+  final String owner;
+  final String lineage;
+  final int generation;
+  final Set<String> ids;
+  final int bytes;
+  static const maxBytes = 96 * 1024;
+  static const maxIds = 2048;
+  static const maxGeneration = 0x1fffffffffffff;
+  static final _id = RegExp(r'^[a-f0-9]{32}$');
+
+  // Retain the v1 lookup so an existing deployment cannot lose its markers.
+  static String scope(IdentityRecord me, {bool beforeUpgrade = false}) => hashes
+      .sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            me.deviceId,
+            me.publicKeyBase64,
+            me.signingPublicKeyBase64,
+            me.accountId,
+            beforeUpgrade ? null : me.accountKeyPublicBase64,
+          ]),
+        ),
+      )
+      .toString();
+
+  static _SavedIndex empty(String owner) => _SavedIndex(
+    owner,
+    _secureRandomBytes(
+      16,
+    ).map((b) => b.toRadixString(16).padLeft(2, '0')).join(),
+    1,
+    const {},
+    2,
+  );
+
+  String digest(int count) => hashes.sha256
+      .convert(utf8.encode(jsonEncode(ids.take(count).toList())))
+      .toString();
+
+  late final String marker = jsonEncode([
+    2,
+    owner,
+    lineage,
+    generation,
+    digest(ids.length),
+    ids.length,
+  ]);
+
+  void requireMarker(Object? raw) {
+    if (raw is! String || raw.length > 256) throw SavedRecoveryRequired();
+    final data = jsonDecode(raw);
+    if (data is! List ||
+        data.length != 6 ||
+        data.first != 2 ||
+        data[1] != owner ||
+        data[2] != lineage ||
+        data[3] is! int ||
+        data[3] < 1 ||
+        data[3] > generation ||
+        data[4] is! String ||
+        data[5] is! int ||
+        data[5] < 0 ||
+        data[5] > ids.length ||
+        (data[3] < generation && data[4] != digest(data[5])) ||
+        (data[3] == generation && raw != marker)) {
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  _SavedIndex add(Iterable<String> values) {
+    final result = Set.of(ids);
+    var size = bytes;
+    for (final id in values) {
+      if (id.isEmpty || id.length > 160) {
+        throw const FormatException('Invalid Saved id');
+      }
+      if (!result.add(id)) continue;
+      size += utf8.encode(jsonEncode(id)).length + (result.length > 1 ? 1 : 0);
+      if (result.length > maxIds ||
+          size > maxBytes ||
+          generation >= maxGeneration) {
+        throw StateError('Saved deletion index is full.');
+      }
+    }
+    return result.length == ids.length
+        ? this
+        : _SavedIndex(
+            owner,
+            lineage,
+            generation + 1,
+            Set.unmodifiable(result),
+            size,
+          );
+  }
+
+  static _SavedIndex decode(
+    String owner,
+    Object? record, {
+    required bool legacy,
+  }) {
+    final String lineage;
+    final int generation;
+    final List ids;
+    if (legacy && record is List && record.isNotEmpty) {
+      lineage = empty(owner).lineage;
+      generation = 1;
+      ids = record;
+    } else if (!legacy &&
+        record is List &&
+        record.length == 5 &&
+        record[0] == 2 &&
+        record[1] == owner &&
+        record[2] is String &&
+        _id.hasMatch(record[2]) &&
+        record[3] is int &&
+        record[3] >= 1 &&
+        record[3] <= maxGeneration &&
+        record[4] is List) {
+      lineage = record[2];
+      generation = record[3];
+      ids = record[4];
+    } else {
+      throw SavedRecoveryRequired();
+    }
+    if (ids.length > maxIds) throw SavedRecoveryRequired();
+    final checked = _SavedIndex(
+      owner,
+      lineage,
+      0,
+      const {},
+      2,
+    ).add(ids.cast<String>());
+    if (checked.ids.length != ids.length) throw SavedRecoveryRequired();
+    return _SavedIndex(owner, lineage, generation, checked.ids, checked.bytes);
+  }
+
+  bool covers(_SavedIndex older) =>
+      owner == older.owner &&
+      lineage == older.lineage &&
+      generation >= older.generation &&
+      (generation != older.generation || marker == older.marker) &&
+      ids.length >= older.ids.length &&
+      digest(older.ids.length) == older.digest(older.ids.length);
+
+  // The original device adds an account signing key on its first upgrade.
+  // Never transfer an index between two already-signed accounts.
+  bool upgradesTo(IdentityRecord me) =>
+      me.accountKeyPublicBase64 != null &&
+      me.accountUpgrade != null &&
+      owner == scope(me, beforeUpgrade: true);
+
+  // A founder can add the account key once. Keep the entire deletion
+  // sequence and compare it under the new scope, never in reverse.
+  _SavedIndex forProfile(IdentityRecord me) {
+    if (matches(me)) return this;
+    if (!upgradesTo(me)) throw SavedRecoveryRequired();
+    return _SavedIndex(scope(me), lineage, generation, ids, bytes);
+  }
+
+  WeakReference<IdentityRecord>? _identity;
+  bool matches(IdentityRecord me) {
+    if (identical(_identity?.target, me)) return true;
+    if (scope(me) != owner) return false;
+    _identity = WeakReference(me);
+    return true;
+  }
+
+  VaultSnapshot filter(VaultSnapshot snapshot) {
+    if (ids.isEmpty) return snapshot;
+    final me = snapshot.identity!;
+    List<ConversationRecord>? changed;
+    for (var i = 0; i < snapshot.conversations.length; i++) {
+      final chat = snapshot.conversations[i];
+      if (chat.kind != ConversationKind.direct ||
+          chat.peerDeviceId != me.deviceId) {
+        continue;
+      }
+      if (!chat.messages.any((m) => ids.contains(m.id))) {
+        continue;
+      }
+      final kept = chat.messages.where((m) => !ids.contains(m.id)).toList();
+      changed ??= snapshot.conversations.toList();
+      changed[i] = chat.copyWith(messages: kept);
+    }
+    return changed == null
+        ? snapshot
+        : snapshot.copyWith(conversations: changed);
+  }
+}
+
+// All operations run under VaultStore._ordered. The two sealed copies
+// contain the same cumulative set. The small independent floor and the
+// encrypted vault contain a minimum generation and exact-set commitment.
+// A legacy vault rewrite can drop only the latter. No clock decides order.
+class _SavedFiles {
+  _SavedFiles(this.file, this.owner, this.profile, this.key);
+  final File file;
+  final String owner;
+  final int profile;
+  final SecretKey key;
+
+  // During repair the only surviving newer intent may itself be a
+  // temporary file. Publish to the opposite replica before touching it.
+  bool _primaryFirst = false;
+
+  File get primary => File('${file.path}.saved/$owner');
+  File get mirror => File('${file.path}.saved/$owner.copy');
+  File get floor => File('${file.path}.saved-bound/$owner');
+  static const _prefix = [67, 83, 68, 2];
+  List<int> aad(bool bound, bool recovery) => recovery
+      ? utf8.encode('conest.saved.receipt.v2/$owner/$profile')
+      : utf8.encode(
+          'conest.saved.local.v2/$owner/$profile/${bound ? 'floor' : 'set'}',
+        );
+
+  Future<List<int>> seal(
+    Object body, {
+    bool bound = false,
+    bool recovery = false,
+  }) async {
+    final box = await Chacha20.poly1305Aead().encrypt(
+      utf8.encode(jsonEncode(body)),
+      secretKey: key,
+      aad: aad(bound, recovery),
+    );
+    return [..._prefix, ...box.concatenation()];
+  }
+
+  Future<(Object?, bool)> read(
+    File source, {
+    required bool bound,
+    required bool allowV1,
+    bool recovery = false,
+  }) async {
+    if (await source.length() > (bound ? 512 : _SavedIndex.maxBytes + 512)) {
+      throw SavedRecoveryRequired();
+    }
+    final bytes = await source.readAsBytes();
+    final v2 = bytes.length > 4 && listEquals(bytes.sublist(0, 4), _prefix);
+    if (!v2 &&
+        bytes.length >= 4 &&
+        listEquals(bytes.sublist(0, 3), _prefix.sublist(0, 3))) {
+      throw SavedRecoveryRequired();
+    }
+    if (!v2 && !allowV1) throw SavedRecoveryRequired();
+    final box = SecretBox.fromConcatenation(
+      v2 ? bytes.sublist(4) : bytes,
+      nonceLength: 12,
+      macLength: 16,
+    );
+    final clear = await Chacha20.poly1305Aead().decrypt(
+      box,
+      secretKey: key,
+      aad: v2
+          ? aad(bound, recovery)
+          : utf8.encode('conest.saved.local.v1/$owner'),
+    );
+    return (jsonDecode(utf8.decode(clear)), !v2);
+  }
+
+  // This small receipt belongs to the profile, separately from the vault
+  // backup and its companions. A declared restore must retain it. It is
+  // bound to its own role, account and profile. A copy of the floor
+  // cannot substitute for a separately retained receipt.
+  File get receipt => File('${file.path}.saved-recovery');
+
+  // A phone can start with its own unsigned account id. On its first
+  // verified link the old id cannot be derived from the signed account.
+  // Remember only the empty marker, sealed under the destination's scope.
+  // This is a recovery hint, never a substitute for the replicas or floor.
+  File get join => File('${floor.path}.join');
+
+  Future<_SavedIndex?> priorJoin(_SavedIndex index) async {
+    if (!await join.exists()) return null;
+    final (raw, _) = await read(join, bound: true, allowV1: false);
+    if (raw is! List ||
+        raw.length != 3 ||
+        raw[0] != 'join-v2' ||
+        raw[1] is! String ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(raw[1]) ||
+        raw[1] == owner) {
+      throw SavedRecoveryRequired();
+    }
+    final before = _SavedIndex(raw[1], index.lineage, 1, const {}, 2);
+    if (raw[2] != before.marker) throw SavedRecoveryRequired();
+    return before;
+  }
+
+  Future<bool> verifyReceipt(
+    _SavedIndex index,
+    IdentityRecord me, {
+    required bool requireLocal,
+    File? retained,
+  }) async {
+    if (retained != null) {
+      // Validate the independently retained lower bound before repairing
+      // any local copies. Only a cumulative extension may be newer.
+      if (!await retained.exists()) throw SavedRecoveryRequired();
+      final (expected, _) = await read(
+        retained,
+        bound: true,
+        allowV1: false,
+        recovery: true,
+      );
+      index.requireMarker(expected);
+    }
+    var current = false;
+    var pending = false;
+    var found = false;
+    for (final suffix in ['', '.tmp', '.replace-old']) {
+      final path = File('${receipt.path}$suffix');
+      if (!await path.exists()) continue;
+      found = true;
+      if (suffix.isNotEmpty) pending = true;
+      try {
+        final (sealed, _) = await read(
+          path,
+          bound: true,
+          allowV1: false,
+          recovery: true,
+        );
+        index.requireMarker(sealed);
+        if (suffix.isEmpty && sealed == index.marker) current = true;
+      } on SecretBoxAuthenticationError {
+        // A crash between publishing the upgraded vault and retiring the
+        // old scope can leave its authenticated founder receipt in place.
+        if (me.accountKeyPublicBase64 == null) throw SavedRecoveryRequired();
+        final joined = await priorJoin(index);
+        if (joined == null && me.accountUpgrade == null) {
+          throw SavedRecoveryRequired();
+        }
+        final old = joined?.owner ?? _SavedIndex.scope(me, beforeUpgrade: true);
+        final founder = _SavedFiles(file, old, profile, key);
+        final (raw, _) = await founder.read(
+          path,
+          bound: true,
+          allowV1: false,
+          recovery: true,
+        );
+        if (joined != null) {
+          joined.requireMarker(raw);
+          continue;
+        }
+        if (raw is! String || raw.length > 256) throw SavedRecoveryRequired();
+        final fields = jsonDecode(raw);
+        if (fields is! List || fields.length != 6 || fields[1] != old) {
+          throw SavedRecoveryRequired();
+        }
+        fields[1] = owner;
+        index.requireMarker(jsonEncode(fields));
+      }
+    }
+    if (!found && requireLocal) throw SavedRecoveryRequired();
+    return current && !pending;
+  }
+
+  Future<void> publishReceipt(_SavedIndex index) async {
+    await put(receipt, await seal(index.marker, bound: true, recovery: true));
+    final rollback = File('${receipt.path}.replace-old');
+    if (await rollback.exists()) await rollback.delete();
+  }
+
+  // Include a completely flushed intent even if rename never ran.
+  // Never publish an older floor after a partial replacement.
+  Future<(_SavedIndex?, bool)> resolve(String? marker) async {
+    final sets = <_SavedIndex>[];
+    final mirrorIntents = <_SavedIndex>[];
+    final markers = <String>[?marker];
+    var modern = 0;
+    var broken = false;
+    var pending = false;
+    _SavedIndex? legacy;
+    for (final target in [primary, mirror, floor]) {
+      for (final suffix in ['', '.tmp', '.replace-old']) {
+        final source = File('${target.path}$suffix');
+        if (!await source.exists()) continue;
+        final bound = target.path == floor.path;
+        if (suffix.isNotEmpty) pending = true;
+        try {
+          final (value, old) = await read(
+            source,
+            bound: bound,
+            allowV1: target.path == primary.path,
+          );
+          if (bound) {
+            if (value is! String) throw SavedRecoveryRequired();
+            markers.add(value);
+          } else {
+            final parsed = _SavedIndex.decode(owner, value, legacy: old);
+            if (old) {
+              if (legacy != null && !parsed.ids.containsAll(legacy.ids)) {
+                throw SavedRecoveryRequired();
+              }
+              legacy = parsed;
+              continue;
+            }
+            sets.add(parsed);
+            if (target.path == mirror.path && suffix.isNotEmpty) {
+              mirrorIntents.add(parsed);
+            }
+          }
+          if (suffix.isEmpty) modern++;
+        } on FileSystemException {
+          rethrow;
+        } on SavedRecoveryRequired {
+          rethrow;
+        } catch (_) {
+          broken = true;
+        }
+      }
+    }
+    if (sets.isEmpty) {
+      if (broken || markers.isNotEmpty) throw SavedRecoveryRequired();
+      return (legacy, legacy != null);
+    }
+    final newest = sets.reduce((a, b) => a.generation > b.generation ? a : b);
+    _primaryFirst = mirrorIntents.contains(newest);
+    if (!sets.every(newest.covers) ||
+        (legacy != null && !newest.ids.containsAll(legacy.ids))) {
+      throw SavedRecoveryRequired();
+    }
+    for (final expected in markers) {
+      newest.requireMarker(expected);
+    }
+    // With only one intact replica, require an independent matching floor.
+    // Two matching authenticated replicas can repair a missing floor.
+    final exact = markers.contains(newest.marker);
+    final copies = sets.where((v) => v.marker == newest.marker).length;
+    if (!exact &&
+        copies < 2 &&
+        (broken || (sets.length == 1 && legacy == null))) {
+      throw SavedRecoveryRequired();
+    }
+    return (
+      newest,
+      broken ||
+          pending ||
+          modern != 3 ||
+          !exact ||
+          sets.any((v) => v.generation != newest.generation) ||
+          markers.skip(marker == null ? 0 : 1).any((m) => m != newest.marker),
+    );
+  }
+
+  Future<void> put(File target, List<int> sealed) async {
+    final tmp = File('${target.path}.tmp');
+    await VaultStore._copyFlushed(target, tmp, validated: sealed);
+    await VaultStore._atomicReplace(tmp, target);
+  }
+
+  Future<void> persist(_SavedIndex index) async {
+    final sealed = await seal([
+      2,
+      owner,
+      index.lineage,
+      index.generation,
+      index.ids.toList(),
+    ]);
+    // A prepared set is a one-way suppression intent. Even if the main
+    // save fails, recovery never drops a deletion that reached this point.
+    await put(_primaryFirst ? primary : mirror, sealed);
+    await put(floor, await seal(index.marker, bound: true));
+    await put(_primaryFirst ? mirror : primary, sealed);
+    for (final target in [primary, mirror, floor]) {
+      final rollback = File('${target.path}.replace-old');
+      if (await rollback.exists()) await rollback.delete();
+    }
+  }
+}
+
+extension SavedDeletionStore on VaultStore {
+  // Check before accepting the offer, before sending the user's choice
+  // and at the verified grant. Replacing an enrolled account or moving a
+  // deletion set between accounts is never a first link.
+  void checkSavedLink(IdentityRecord me, String account, String signingKey) {
+    final current = _savedIndex;
+    if (_savedLocked) throw SavedRecoveryRequired();
+    if (current == null) return;
+    if (!current.matches(me) ||
+        _savedProfile != me.createdAt.microsecondsSinceEpoch) {
+      throw SavedRecoveryRequired();
+    }
+    if (me.accountId == account && me.accountKeyPublicBase64 == signingKey) {
+      return;
+    }
+    if (me.accountKeyPublicBase64 != null ||
+        _protectedRestore ||
+        current.ids.isNotEmpty ||
+        current.generation != 1 ||
+        !identical(current, _storedSavedIndex)) {
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  /// Called synchronously after verifying both device certificates and
+  /// the signed grant. The ordered writer must recheck the disk generation.
+  void bindSavedLink(IdentityRecord before, VaultSnapshot linked) {
+    final current = _savedIndex;
+    if (_savedLocked) throw SavedRecoveryRequired();
+    if (current == null) return;
+    final me = linked.identity;
+    if (me == null ||
+        me.accountKeyPublicBase64 == null ||
+        me.accountDeviceList == null ||
+        me.deviceId != before.deviceId ||
+        me.signingPublicKeyBase64 != before.signingPublicKeyBase64 ||
+        me.publicKeyBase64 != before.publicKeyBase64 ||
+        me.createdAt.microsecondsSinceEpoch != _savedProfile) {
+      throw SavedRecoveryRequired();
+    }
+    checkSavedLink(before, me.accountId, me.accountKeyPublicBase64!);
+    if (current.matches(me)) return;
+    final marker = linked.savedDeletionMarker;
+    if (marker != null) current.requireMarker(marker);
+    _founderMarker = marker;
+    _joiningSavedFrom = current;
+    _savedIndex = _SavedIndex(
+      _SavedIndex.scope(me), current.lineage, 1, const {}, 2,
+    );
+  }
+
+  bool suppressSaved(IdentityRecord me, String id) {
+    final index = _savedIndex;
+    return _savedLocked ||
+        (index != null &&
+            _savedProfile == me.createdAt.microsecondsSinceEpoch &&
+            index.ids.contains(id) &&
+            index.matches(me));
+  }
+
+  void stageSavedDeletion(
+    IdentityRecord me,
+    Iterable<String> ids, {
+    bool validateOnly = false,
+  }) {
+    if (_savedLocked) throw SavedRecoveryRequired();
+    final index = _savedIndex;
+    if (index == null && !enableSavedDeletionTrial) return;
+    if (index == null ||
+        !index.matches(me) ||
+        _savedProfile != me.createdAt.microsecondsSinceEpoch) {
+      throw SavedRecoveryRequired();
+    }
+    final next = index.add(ids);
+    if (!validateOnly) _savedIndex = next;
+  }
+
+  Future<_SavedFiles> _savedFiles(IdentityRecord me, String owner) async =>
+      _SavedFiles(
+        await _vaultFile(),
+        owner,
+        me.createdAt.microsecondsSinceEpoch,
+        SecretKey(await _readOrCreateVaultKey()),
+      );
+
+  Future<bool> _hasSavedReceipt(File file) async {
+    for (final suffix in ['', '.tmp', '.replace-old']) {
+      if (await File('${file.path}.saved-recovery$suffix').exists()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<VaultSnapshot> _loadSavedIndex(VaultSnapshot snapshot) async {
+    final unverified = _savedLocked;
+    _savedLocked = true;
+    final me = snapshot.identity;
+    final file = await _vaultFile();
+    final marker = snapshot.savedDeletionMarker;
+    final found =
+        unverified ||
+        _savedIndex != null ||
+        _storedSavedIndex != null ||
+        _protectedRestore ||
+        marker != null ||
+        await _hasSavedReceipt(file) ||
+        await Directory('${file.path}.saved').exists() ||
+        await Directory('${file.path}.saved-bound').exists();
+    if (me == null) {
+      if (found) throw SavedRecoveryRequired();
+      _canEnrollSaved = true;
+      _savedLocked = false;
+      _savedIndex = _storedSavedIndex = null;
+      _savedProfile = null;
+      _checkedVaultPath = null;
+      return snapshot;
+    }
+    final owner = _SavedIndex.scope(me);
+    // Unenrolled installations continue to use their existing vault. An
+    // explicit trial opening an old unmarked profile cannot assume an empty
+    // deletion history. Enrollment starts only with a new empty profile.
+    final pending = _savedIndex;
+    _canEnrollSaved = false;
+    try {
+      final files = found ? await _savedFiles(me, owner) : null;
+      final (loaded, repair) = files != null
+          ? await files.resolve(marker)
+          : (null, false);
+      if (loaded == null &&
+          (found || enableSavedDeletionTrial || pending != null)) {
+        throw SavedRecoveryRequired();
+      }
+      var index = loaded;
+      // A live writer remembers a lower bound even if every disk file
+      // was restored together. Check it before repairing *any* replica.
+      // Only clear() releases the live binding. A new process still
+      // needs the independently retained receipt for a declared restore.
+      if (pending != null) {
+        if (loaded == null ||
+            _savedProfile != me.createdAt.microsecondsSinceEpoch) {
+          throw SavedRecoveryRequired();
+        }
+        final committed = _storedSavedIndex;
+        if (committed != null &&
+            !loaded.covers(committed.forProfile(me))) {
+          throw SavedRecoveryRequired();
+        }
+        if (!identical(pending, committed)) {
+          final staged = pending.forProfile(me);
+          if (staged.covers(loaded)) {
+            index = staged;
+          } else if (!loaded.covers(staged)) {
+            throw SavedRecoveryRequired();
+          }
+        }
+      }
+      if (loaded != null) {
+        final current = await files!.verifyReceipt(
+          loaded,
+          me,
+          requireLocal: false,
+          retained: requiredSavedReceipt,
+        );
+        if (repair) await files.persist(loaded);
+        if (!current) await files.publishReceipt(loaded);
+        await _retireFounderIndex(loaded, me);
+      }
+      _founderMarker = null;
+      _joiningSavedFrom = null;
+      _savedIndex = index;
+      _savedProfile = index == null
+          ? null
+          : me.createdAt.microsecondsSinceEpoch;
+      _checkedVaultPath = file.absolute.path;
+      _storedSavedIndex = loaded;
+      _savedLocked = false;
+      return index?.filter(snapshot) ?? snapshot;
+    } catch (e) {
+      _savedLocked = true;
+      if (e is FileSystemException || e is SavedRecoveryRequired) rethrow;
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  _SavedIndex? _indexForWrite(VaultSnapshot snapshot) {
+    if (_savedLocked) throw SavedRecoveryRequired();
+    final me = snapshot.identity;
+    if (me == null) {
+      if (snapshot.savedDeletionMarker != null || _savedIndex != null) {
+        throw SavedRecoveryRequired();
+      }
+      return null;
+    }
+    var index = _savedIndex;
+    if (index != null && _savedProfile != me.createdAt.microsecondsSinceEpoch) {
+      throw SavedRecoveryRequired();
+    }
+    if (index == null &&
+        !_protectedRestore &&
+        enableSavedDeletionTrial &&
+        _canEnrollSaved) {
+      index = _SavedIndex.empty(_SavedIndex.scope(me));
+      _savedIndex = index;
+      _savedProfile = me.createdAt.microsecondsSinceEpoch;
+      _canEnrollSaved = false;
+    }
+    if (index != null && !index.matches(me) && index.upgradesTo(me)) {
+      if (snapshot.savedDeletionMarker != null) {
+        index.requireMarker(snapshot.savedDeletionMarker);
+      }
+      _founderMarker = snapshot.savedDeletionMarker;
+      return _savedIndex = index.forProfile(me);
+    }
+    if ((index == null &&
+            (_protectedRestore ||
+                enableSavedDeletionTrial ||
+                snapshot.savedDeletionMarker != null)) ||
+        (index != null && !index.matches(me))) {
+      throw SavedRecoveryRequired();
+    }
+    if (snapshot.savedDeletionMarker != null &&
+        snapshot.savedDeletionMarker != _founderMarker) {
+      index!.requireMarker(snapshot.savedDeletionMarker);
+    }
+    return index;
+  }
+
+  // Once a signed account is durable, seal its new scope into the old
+  // floor. A pre-upgrade backup must not bypass later signed deletions.
+  // Loading the signed vault completes a crash-interrupted retirement.
+  Future<void> _retireFounderIndex(_SavedIndex index, IdentityRecord me) async {
+    if (me.accountKeyPublicBase64 == null || _retiredFor == index.owner) return;
+    final signed = await _savedFiles(me, index.owner);
+    final joined = await signed.priorJoin(index);
+    if (joined == null && me.accountUpgrade == null) {
+      _retiredFor = index.owner;
+      return;
+    }
+    final old = await _savedFiles(
+      me,
+      joined?.owner ?? _SavedIndex.scope(me, beforeUpgrade: true),
+    );
+    if (await old.floor.exists() ||
+        await old.primary.exists() ||
+        await old.mirror.exists()) {
+      if (await old.floor.exists()) {
+        final (marker, _) = await old.read(
+          old.floor,
+          bound: true,
+          allowV1: false,
+        );
+        if (marker is! String) throw SavedRecoveryRequired();
+        final fields = jsonDecode(marker);
+        if (fields is! List ||
+            fields.length != 6 ||
+            fields[2] != index.lineage) {
+          throw SavedRecoveryRequired();
+        }
+        if (fields[1] == index.owner) {
+          index.requireMarker(marker);
+          _retiredFor = index.owner;
+          return;
+        }
+        if (fields[1] != old.owner) throw SavedRecoveryRequired();
+        joined?.requireMarker(marker);
+      }
+      if (!await signed.verifyReceipt(index, me, requireLocal: false)) {
+        await signed.publishReceipt(index);
+      }
+      // All ids are already durable in the signed set. Leave an explicit
+      // retirement record in both previous slots, even if the old floor
+      // is lost when restoring a backup.
+      final retired = await old.seal([2, 'retired', index.marker]);
+      await old.put(old.mirror, retired);
+      await old.put(old.primary, retired);
+      await old.put(old.floor, await old.seal(index.marker, bound: true));
+    }
+    _retiredFor = index.owner;
+  }
+
+  Future<void> _commitSavedIndex(_SavedIndex index, IdentityRecord me) async {
+    if (_savedLocked) throw SavedRecoveryRequired();
+    final files = await _savedFiles(me, index.owner);
+    final joined = _joiningSavedFrom;
+    if (identical(index, _storedSavedIndex) && joined == null) {
+      // An older live session must not overwrite a newer recorded floor.
+      try {
+        final (bound, _) = await files.read(
+          files.floor,
+          bound: true,
+          allowV1: false,
+        );
+        if (bound != index.marker) throw SavedRecoveryRequired();
+      } catch (_) {
+        throw SavedRecoveryRequired();
+      }
+      return;
+    }
+    final (disk, _) = await files.resolve(null);
+    if ((disk == null && _storedSavedIndex?.owner == index.owner) ||
+        (disk != null && !index.covers(disk))) {
+      throw SavedRecoveryRequired();
+    }
+    if (joined != null && joined.owner != index.owner) {
+      // Out-of-date live writers and interrupted intents take precedence
+      // over a proposed empty link. Never overwrite another lineage.
+      final source = await _savedFiles(me, joined.owner);
+      final (prior, _) = await source.resolve(joined.marker);
+      if (prior?.marker != joined.marker || joined.lineage != index.lineage) {
+        throw SavedRecoveryRequired();
+      }
+      final hint = await files.priorJoin(index);
+      if (hint == null) {
+        await files.put(
+          files.join,
+          await files.seal(['join-v2', joined.owner, joined.marker], bound: true),
+        );
+      } else if (hint.marker != joined.marker) {
+        throw SavedRecoveryRequired();
+      }
+    }
+    final current = await files.verifyReceipt(
+      index,
+      me,
+      requireLocal: _storedSavedIndex != null || _protectedRestore,
+    );
+    final upgrading = joined != null || (_storedSavedIndex?.upgradesTo(me) ?? false);
+    await files.persist(index);
+    if (!current && !upgrading) await files.publishReceipt(index);
+    _storedSavedIndex = index;
+  }
+}

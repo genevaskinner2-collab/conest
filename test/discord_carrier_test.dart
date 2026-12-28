@@ -564,15 +564,17 @@ void main() {
       apiRoot: Uri.parse('http://127.0.0.1:${server.port}/api/v10'),
     );
 
-    test('bots send "Bot <token>", users the bare token', () async {
-      await api('abc', DiscordAuth.bot).call('GET', '/users/@me');
-      await api(
-        'xyz',
-        DiscordAuth.user,
-      ).call('GET', '/channels/1/messages', query: {'limit': '5'});
+    test('only bot authorization can reach the HTTP server', () async {
+      expect(() => api('xyz', DiscordAuth.user), throwsUnsupportedError);
+      expect(seen, isEmpty);
+      final bot = api('abc', DiscordAuth.bot);
+      addTearDown(bot.close);
+      await bot.call('GET', '/users/@me');
+      await bot.call('GET', '/channels/1/messages', query: {'limit': '5'});
+      expect(seen, hasLength(2));
       expect(seen[0]['auth'], 'Bot abc');
       expect(seen[0]['path'], '/api/v10/users/@me');
-      expect(seen[1]['auth'], 'xyz');
+      expect(seen[1]['auth'], 'Bot abc');
       expect(seen[1]['query'], 'limit=5');
     });
 

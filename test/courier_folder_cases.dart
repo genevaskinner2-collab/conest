@@ -113,6 +113,101 @@ void _registerCourierFolders() {
     await tester.pumpAndSettle();
   }
 
+  for (final wide in [false, true]) {
+    testWidgets(
+      'Courier drawer uses one page frame and back action wide=$wide',
+      (tester) async {
+        final controller = await showHome(tester, wide: wide);
+        final destination = find.byKey(const ValueKey('courier-destination'));
+        for (final icon in [
+          Icons.contacts_outlined,
+          Icons.settings_outlined,
+          Icons.group_add_outlined,
+        ]) {
+          await tester.tap(find.byIcon(Icons.menu).first);
+          await tester.pumpAndSettle();
+          final row = find.descendant(
+            of: find.byType(Drawer),
+            matching: find.byIcon(icon),
+          );
+          await tester.scrollUntilVisible(
+            row,
+            140,
+            scrollable: find
+                .descendant(
+                  of: find.byType(Drawer),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(row);
+          await tester.pumpAndSettle();
+          expect(destination, findsOneWidget);
+          final page = find.descendant(
+            of: destination,
+            matching: find.byType(Scaffold),
+          );
+          expect(page, findsOneWidget);
+          final bounds = tester.getRect(page);
+          expect(
+            bounds.width,
+            wide ? (icon == Icons.settings_outlined ? 944 : 576) : 390,
+          );
+          expect(bounds.center.dx, wide ? 600 : 195);
+          expect(
+            find.descendant(of: page, matching: find.byType(AppBar)),
+            findsOneWidget,
+          );
+          expect(find.byType(AlertDialog), findsNothing);
+          if (icon == Icons.group_add_outlined) {
+            final id = controller.contacts.first.deviceId;
+            final member = find.byKey(ValueKey('group-member-$id'));
+            final search = find.byKey(const ValueKey('group-member-search'));
+            final title = find
+                .descendant(of: page, matching: find.byType(TextField))
+                .first;
+            await tester.enterText(title, 'Lunch');
+            await tester.tap(member);
+            await tester.pumpAndSettle();
+            expect(find.text('1 / 15'), findsOneWidget);
+            await tester.tap(find.byKey(ValueKey('group-role-$id')));
+            await tester.pumpAndSettle();
+            final l = l10nOf(tester.element(page));
+            await tester.tap(
+              find.widgetWithText(
+                CheckedPopupMenuItem<GroupMemberRole>,
+                l.roleModerator,
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.enterText(search, 'no match');
+            await tester.pumpAndSettle();
+            expect(member, findsNothing);
+            await tester.enterText(search, 'BOB');
+            await tester.pumpAndSettle();
+            expect(member, findsOneWidget);
+            expect(find.byTooltip(l.roleModerator), findsOneWidget);
+            if (wide) {
+              tester.view.physicalSize = const Size(390, 844);
+              await tester.pumpAndSettle();
+              expect(tester.getSize(page).width, 390);
+              expect(find.text('Lunch'), findsOneWidget);
+              expect(find.byTooltip(l.roleModerator), findsOneWidget);
+            }
+          }
+          await tester.tap(
+            find.descendant(of: page, matching: find.byType(BackButton)),
+          );
+          await tester.pumpAndSettle();
+          expect(destination, findsNothing);
+          expect(list, findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets('Courier folder drawer opens a lazy searchable contact list', (
     tester,
   ) async {

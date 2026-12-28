@@ -7432,4 +7432,44 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => 'بانتظار تسليم الملف';
+
+  @override
+  String get devicesForwardTitle => 'إعادة التوجيه الخاصة';
+
+  @override
+  String get devicesForwardScope =>
+      'يمكن لأجهزتك تمرير الرسائل المباشرة المشفّرة وإيصالاتها نيابة عن بعضها. تبقى الملفات وبيانات الدخول خاصة.';
+
+  @override
+  String get devicesForwardCost =>
+      'تُحتسب إعادة التوجيه من حصة هذا الحساب وقد تستهلك بيانات الهاتف. يرى الجهاز الآخر المستلم وحجم الرسالة.';
+
+  @override
+  String get devicesForwardAccount => 'الحساب على هذا الجهاز';
+
+  @override
+  String get devicesForwardMerge => 'دمج';
+
+  @override
+  String get devicesForwardMergeHint =>
+      'الاحتفاظ بالإعدادات على كلا الجهازين واستخدام ترتيب التسليم المعتاد.';
+
+  @override
+  String get devicesForwardRelayHint =>
+      'تجربة هذا الجهاز المرتبط أولاً عند الحاجة إلى إعادة توجيه رسالة.';
+
+  @override
+  String get devicesForwardReady => 'متاح';
+
+  @override
+  String get devicesForwardFailed =>
+      'تعذر حفظ التغيير. تحقّق من الجهاز والحساب وحاول مجددًا.';
+
+  @override
+  String get devicesForwardStop =>
+      'إيقاف كل عمليات إعادة التوجيه مع هذا الجهاز';
+
+  @override
+  String get devicesForwardStopHint =>
+      'سيؤدي هذا إلى إلغاء الرسائل والإيصالات المُدرجة في قائمة إعادة التوجيه. يمكنك السماح بحساب مجددًا لاحقًا.';
 }

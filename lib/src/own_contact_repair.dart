@@ -1,0 +1,760 @@
+part of 'messenger_controller.dart';
+
+// A separate capability for the contact-only experiment. Never infer this
+// from a link, reachability, the presence of a digest, or a V2 version.
+const _contactTrial = bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL');
+const _contactPull = 'contact_pull_v1';
+const _contactPage = 'contact_page_v1';
+
+/// The displayed identity and its authority are one decision. A dialog that
+/// outlives a reload, a roster change or a revised draft cannot authorize it.
+final class ContactIdentityReview {
+  ContactIdentityReview._(
+    this.contact,
+    this.predecessor,
+    this._owner,
+    this._roster,
+    this._evidence,
+  );
+
+  final ContactRecord contact;
+  final ContactRecord? predecessor;
+  final Object _owner;
+  final Map<String, Object?>? _roster;
+  final String? _evidence;
+}
+
+extension OwnContactRepair on MessengerController {
+  ContactIdentityReview? reviewContactIdentity(ContactRecord displayed) {
+    final owner = _contactApprovalOwner;
+    if (_disposed ||
+        owner == null ||
+        !displayed.pendingVerification ||
+        !identical(displayed, _contactByDeviceId(displayed.deviceId))) {
+      return null;
+    }
+    final prior = displayed.replacesDeviceId;
+    return ContactIdentityReview._(
+      displayed,
+      prior == null ? null : _contactByDeviceId(prior),
+      owner,
+      identity?.accountDeviceList,
+      _snapshot.contactProposals[displayed.deviceId],
+    );
+  }
+
+  Future<void> decideContactIdentity(
+    ContactIdentityReview review, {
+    required bool accept,
+  }) async {
+    final live = reviewContactIdentity(review.contact);
+    if (live == null ||
+        !identical(live._owner, review._owner) ||
+        !identical(live._roster, review._roster) ||
+        !identical(live.predecessor, review.predecessor) ||
+        live._evidence != review._evidence) {
+      throw StateError('The contact changed. Review it again.');
+    }
+    final id = live.contact.deviceId;
+    if (accept) {
+      await confirmContactReplacement(id);
+    } else {
+      await rejectContactReplacement(id);
+    }
+  }
+
+  static const _count = 20;
+  // At most five pages in any 24 h, even across a restart. No timer or
+  // mailbox success moves the offset. The next status retries a lost page.
+  static final _id = RegExp(r'^dev-[0-9a-f]{20}$');
+  static final _ticket = RegExp(r'^pull-[0-9a-f]{20}$');
+  static final _control = RegExp(r'[\x00-\x1f\x7f]');
+
+  static final _hash = RegExp(r'^[0-9a-f]{64}$');
+  static const _slots = 4096;
+
+  String? _mutationBinding(String peer) {
+    final sibling = _contactByDeviceId(peer);
+    if (sibling == null ||
+        !sibling.featureCapabilities.contains(
+          ApplicationCapability.ownContactMutationV1,
+        )) {
+      return null;
+    }
+    final me = identity!;
+    final devices = accountDevices;
+    final pair = [me.deviceId, peer]..sort();
+    final members = <Object?>[me.accountId, me.accountKeyPublicBase64];
+    for (final id in pair) {
+      final cert = devices?.deviceFor(id);
+      if (cert == null) return null;
+      members.add([
+        id,
+        cert.linkedAt.microsecondsSinceEpoch,
+        cert.encryptionKeyBase64,
+        cert.signingKeyBase64,
+      ]);
+    }
+    return _historyStamp(members);
+  }
+
+  String _fingerprint(ContactRecord c) => _historyStamp([
+    c.deviceId,
+    c.accountId,
+    c.pendingVerification ? c.unverifiedPublicKeyBase64 : c.publicKeyBase64,
+    c.signingPublicKeyBase64,
+  ]);
+
+  String? _removalFingerprint(ContactRecord c) {
+    if (!_contactTrial ||
+        identity?.connectivity.ownDeviceSync.allows(SyncCategory.contacts) !=
+            true ||
+        c.isHiddenDevice ||
+        c.isArchived ||
+        c.accountKeysDiffer ||
+        !_id.hasMatch(c.deviceId) ||
+        c.signingPublicKeyBase64?.length != 44 ||
+        (!c.canSendOutbound &&
+            !_snapshot.contactProposals.containsKey(c.deviceId))) {
+      return null;
+    }
+    return _fingerprint(c);
+  }
+
+  // Bind the original draft to its authenticated source. A local change,
+  // even a label or routing edit, turns the draft into protected local data.
+  String _evidence(String peer, String binding, ContactRecord c) =>
+      '$peer/$binding/${_historyStamp([c.toJson()])}';
+
+  ProposalState _classify(
+    String peer,
+    String? binding,
+    String id,
+    String fingerprint,
+    ContactRecord? local,
+  ) {
+    final me = identity!;
+    final evidence = _snapshot.contactProposals[id];
+    if (id == me.deviceId ||
+        accountDevices?.deviceFor(id) != null ||
+        _snapshot.contactRemovalTombstones.containsKey(id) ||
+        evidence?.startsWith('-') == true) {
+      return ProposalState.protected;
+    }
+    if (local == null) return ProposalState.vacant;
+    if (binding == null ||
+        !local.pendingVerification ||
+        local.isArchived ||
+        local.accountKeysDiffer ||
+        local.isHiddenDevice ||
+        local.publicKeyBase64.isNotEmpty ||
+        local.replacesDeviceId != null ||
+        local.transportIdentityVerifiedAt != null ||
+        _fingerprint(local) != fingerprint ||
+        evidence == null ||
+        evidence.length != 154) {
+      return ProposalState.protected;
+    }
+    final source = evidence.substring(0, 24);
+    final original = source == peer ? binding : _mutationBinding(source);
+    if (original == null ||
+        _evidence(source, original, local) != evidence ||
+        (source != peer && !_repairAllowed(source))) {
+      return ProposalState.protected;
+    }
+    if (source == peer) return ProposalState.sameSource;
+    return peer.compareTo(source) < 0
+        ? ProposalState.incomingPreferred
+        : ProposalState.currentPreferred;
+  }
+
+  int _availableContacts(bool mutations) =>
+      min(_slots, _snapshot.contacts.length) +
+      (mutations ? min(_slots, _snapshot.contactRemovalTombstones.length) : 0);
+
+  String? _knownPage(Map<String, dynamic> state, int offset) {
+    final pages = state['pages'];
+    final value = pages is Map ? pages['$offset'] : null;
+    return value is String && _hash.hasMatch(value) ? value : null;
+  }
+
+  void _advertiseOwnCapabilities(ContactRecord peer) {
+    if (!conestActive ||
+        !peer.ownDevice ||
+        _historyOwner(peer.deviceId, account: identity?.accountId) == null) {
+      return;
+    }
+    unawaited(_sendReciprocalContactExchange(
+      peer,
+      recipientKnowsIdentity: true,
+      requestPeerCapabilities: true,
+    ).catchError((Object _) => false));
+  }
+
+  // Pair capabilities are carried by the same authenticated structured
+  // profile that sets or clears the Matrix address on every exchange.
+  // Its bounded timestamp is already persisted across roster changes.
+  SiblingProtocols _siblingProtocols(
+    ContactRecord current,
+    ContactRecord incoming,
+    DateTime at,
+  ) {
+    int flags(ContactRecord contact) {
+      final caps = contact.featureCapabilities;
+      return (caps.contains(ApplicationCapability.ownContactRepairV1)
+              ? ContactCore.repair : 0) |
+          (caps.contains(ApplicationCapability.ownContactMutationV1)
+              ? ContactCore.mutations : 0) |
+          (caps.contains(ApplicationCapability.ownHistoryRequestV1)
+              ? ContactCore.history : 0);
+    }
+    final prior = current.matrixAddressAt;
+    return ContactCore.protocols(
+      flags(current),
+      flags(incoming),
+      prior == null ? 1 : at.compareTo(prior),
+    );
+  }
+
+  ContactRecord _withSiblingProtocols(ContactRecord incoming, int mask) {
+    final caps = incoming.featureCapabilities;
+    const private = {
+      ApplicationCapability.ownContactRepairV1: ContactCore.repair,
+      ApplicationCapability.ownContactMutationV1: ContactCore.mutations,
+      ApplicationCapability.ownHistoryRequestV1: ContactCore.history,
+    };
+    if (private.entries.every((e) => caps.contains(e.key) == (e.value & mask != 0))) {
+      return incoming;
+    }
+    return incoming.copyWith(featureCapabilities: [
+      for (final cap in caps)
+        if (!private.containsKey(cap)) cap,
+      for (final entry in private.entries)
+        if (entry.value & mask != 0) entry.key,
+    ]);
+  }
+
+  void _retireSiblingProtocols(String peer, SiblingProtocols update) {
+    if (update.retireRepair) _retireContactRepairs(peer);
+    if (!_historyIdTrial || !update.retireHistory) return;
+    _retireHistoryRequests(peer: peer);
+    _withdrawSyncControls((entry) {
+      if (entry.kind != PendingAckKind.accountSync ||
+          entry.targetDeviceId != peer ||
+          !(entry.payload?.plaintext.contains('"history_') ?? false)) {
+        return false;
+      }
+      final type = MessengerController._queuedSyncEvent(entry)?['type'];
+      return type == 'history_req' || type == 'history_wait' || type == 'history_page';
+    });
+  }
+
+  // Withdrawing permission retires requests and replies, including those
+  // kept for replay after a session reset. Keep the durable rate debits.
+  void _retireContactRepairs([String? peer]) {
+    final prior = _snapshot.contactRepair;
+    if (prior.isNotEmpty && (peer == null || prior.containsKey(peer))) {
+      _snapshot = _snapshot.copyWith(contactRepair: {
+        for (final entry in prior.entries)
+          entry.key: peer != null && peer != entry.key
+              ? entry.value
+              : {
+                  for (final key in ['scope', 'requestAt', 'sentAt', 'receivedAt'])
+                    if (entry.value.containsKey(key)) key: entry.value[key],
+                  'offset': 0,
+                },
+      });
+    }
+    _withdrawSyncControls((entry) {
+      if (entry.kind != PendingAckKind.accountSync ||
+          (peer != null && entry.targetDeviceId != peer) ||
+          !(entry.payload?.plaintext.contains('"contact_') ?? false)) {
+        return false;
+      }
+      final type = MessengerController._queuedSyncEvent(entry)?['type'];
+      return type == _contactPull || type == _contactPage;
+    });
+  }
+
+  bool _offerContactTrial(ContactRecord c) =>
+      _contactTrial &&
+      c.ownDevice &&
+      identity?.connectivity.ownDeviceSync.allows(SyncCategory.contacts) ==
+          true &&
+      !isOwnDeviceUnconfirmed(c);
+
+  bool _repairAllowed(String peer) {
+    if (!_contactTrial ||
+        _historyInactive ||
+        _contactApprovalOwner == null ||
+        !_historySyncPermission.allowed) {
+      return false;
+    }
+    final c = _contactByDeviceId(peer);
+    return c != null &&
+        c.featureCapabilityVersion >= 1 &&
+        c.featureCapabilities.contains(
+          ApplicationCapability.ownContactRepairV1,
+        ) &&
+        _offerContactTrial(c) &&
+        _historyOwner(peer, account: identity?.accountId) != null;
+  }
+
+  Map<String, dynamic> _repairState(String peer, String scope) {
+    final prior = _snapshot.contactRepair[peer];
+    if (prior != null && prior['scope'] == scope) return prior;
+    // Preference changes invalidate tickets, never the existing rate debit.
+    return {
+      'scope': scope,
+      'offset': 0,
+      if (prior != null)
+        for (final name in ['requestAt', 'sentAt', 'receivedAt'])
+          if (prior[name] is int) name: prior[name],
+    };
+  }
+
+  Future<bool> _persistRepair(
+    String peer,
+    Map<String, dynamic> prior,
+    Map<String, dynamic> next, {
+    List<ContactRecord>? contacts,
+    Map<String, String>? proposals,
+  }) async {
+    final owner = _contactApprovalOwner;
+    final before = _snapshot;
+    final states = <String, Map<String, dynamic>>{
+      for (final entry in before.contactRepair.entries.take(maxAccountDevices))
+        if (accountDevices?.deviceFor(entry.key) != null)
+          entry.key: entry.value,
+      peer: next,
+    };
+    if (states.length > maxAccountDevices) return false;
+    _snapshot = before.copyWith(
+      contactRepair: states,
+      contacts: contacts,
+      contactProposals: proposals,
+    );
+    try {
+      await _saveSnapshotSilently(notify: contacts != null);
+    } catch (_) {
+      if (identical(owner, _contactApprovalOwner) &&
+          identical(_snapshot.contactRepair[peer], next)) {
+        _snapshot = _snapshot.copyWith(
+          contacts: identical(_snapshot.contacts, contacts)
+              ? before.contacts
+              : null,
+          contactProposals: identical(_snapshot.contactProposals, proposals)
+              ? before.contactProposals
+              : null,
+          contactRepair: {..._snapshot.contactRepair, peer: prior},
+        );
+      }
+      rethrow;
+    }
+    return identical(owner, _contactApprovalOwner) &&
+        identical(_snapshot.contactRepair[peer], next) &&
+        _repairAllowed(peer) &&
+        next['scope'] == _historyScope(peer);
+  }
+
+  Future<void> _pullContacts(String peer) async {
+    if (!_repairAllowed(peer)) return;
+    final scope = _historyScope(peer);
+    if (scope == null) return;
+    final state = _repairState(peer, scope);
+    final now = _now().millisecondsSinceEpoch;
+    final binding = _mutationBinding(peer);
+    final offset = ContactCore.cursor(
+      ContactTurn.pull,
+      now,
+      state['requestAt'],
+      state['receivedAt'],
+      state['offset'],
+      binding != null,
+    );
+    if (offset == null) return;
+    final ticket = _randomId('pull');
+    final next = {
+      ...state,
+      'requestAt': now,
+      'ticket': ticket,
+      'offset': offset,
+      'binding': binding,
+    };
+    final known = binding == null ? null : _knownPage(state, offset);
+    if (!await _persistRepair(peer, state, next)) return;
+    _syncToOwnDevices({
+      'type': _contactPull,
+      'binding': ?binding,
+      'known': ?known,
+      'to': peer,
+      'ticket': ticket,
+      'offset': offset,
+      'scope': scope,
+    }, only: peer);
+  }
+
+  List<Map<String, Object?>> _projectContacts(int offset, bool mutations) {
+    final contacts = _snapshot.contacts;
+    final end = min(4096, min(contacts.length, offset + _count));
+    final rows = <Map<String, Object?>>[];
+    for (var i = offset; i < end; i++) {
+      final c = contacts[i];
+      if (!MessengerController._historyContactEligible(c) ||
+          !c.canSendOutbound ||
+          c.accountKeysDiffer ||
+          !_id.hasMatch(c.deviceId) ||
+          c.accountId.length > 160 ||
+          c.alias.length > 128 ||
+          c.displayName.length > 128 ||
+          c.publicKeyBase64.length != 44 ||
+          c.signingPublicKeyBase64?.length != 44) {
+        continue;
+      }
+      rows.add({
+        'id': c.deviceId,
+        'account': c.accountId,
+        'alias': c.alias,
+        'name': c.displayName,
+        'key': c.publicKeyBase64,
+        'signing': c.signingPublicKeyBase64,
+      });
+    }
+    final count = min(_slots, contacts.length);
+    if (mutations && offset + _count > count) {
+      final start = max(0, offset - count);
+      final limit = min(_slots, offset + _count - count);
+      if (start >= limit) return rows;
+      for (final removed
+          in _snapshot.contactRemovalTombstones.values
+              .skip(start)
+              .take(limit - start)) {
+        final mark = removed.repairFingerprint;
+        if (mark != null &&
+            _hash.hasMatch(mark) &&
+            _id.hasMatch(removed.deviceId)) {
+          rows.add({'id': removed.deviceId, 'withdraw': mark});
+        }
+      }
+    }
+    return rows;
+  }
+
+  // Also runs on retry and immediately before handing off an old envelope.
+  bool _currentRepair(Map<String, Object?> event) {
+    final peer = event['to'];
+    final offset = event['offset'];
+    if (peer is! String ||
+        !_repairAllowed(peer) ||
+        offset is! int ||
+        offset < 0 ||
+        offset >= 2 * _slots) {
+      return false;
+    }
+    final scope = _historyScope(peer);
+    if (scope == null || scope != event['scope']) return false;
+    final state = _repairState(peer, scope);
+    final now = _now().millisecondsSinceEpoch;
+    final at = state[event['type'] == _contactPull ? 'requestAt' : 'sentAt'];
+    final binding = event['binding'];
+    if (ContactCore.cursor(
+          ContactTurn.retry, now, at, null, offset, binding != null,
+        ) == null) {
+      return false;
+    }
+    if (binding != null && binding != _mutationBinding(peer)) return false;
+    if (event['type'] == _contactPull) {
+      return binding == state['binding'] &&
+          state['ticket'] == event['ticket'] &&
+          state['offset'] == offset;
+    }
+    if (state['response'] != event['ticket']) return false;
+    final items = _projectContacts(offset, binding != null);
+    final end = offset + _count >= _availableContacts(binding != null);
+    return end == event['end'] &&
+        (binding == null ||
+            event['stamp'] == _historyStamp([binding, offset, end, items])) &&
+        (event['same'] == true ||
+            jsonEncode(items) == jsonEncode(event['items']));
+  }
+
+  Future<void> _receiveContactRepair(
+    String peer,
+    Map<String, dynamic> event,
+    bool Function() current,
+  ) async {
+    if (!_repairAllowed(peer) || event['to'] != identity?.deviceId) return;
+    final offset = event['offset'];
+    final ticket = event['ticket'];
+    final tag = event['binding'];
+    if (tag != null && (tag is! String || tag != _mutationBinding(peer))) {
+      return;
+    }
+    final binding = tag as String?;
+    final scope = _historyScope(peer);
+    if (offset is! int ||
+        offset < 0 ||
+        offset >= (binding == null ? _slots : 2 * _slots) ||
+        offset % _count != 0 ||
+        ticket is! String ||
+        ticket.length != 25 ||
+        !_ticket.hasMatch(ticket) ||
+        scope == null) {
+      return;
+    }
+    final state = _repairState(peer, scope);
+    final now = _now().toUtc();
+    final ms = now.millisecondsSinceEpoch;
+    if (!current()) return;
+    if (event['type'] == _contactPull) {
+      if (ContactCore.cursor(
+            ContactTurn.serve, ms, state['sentAt'], null, offset, binding != null,
+          ) == null) {
+        return;
+      }
+      final next = {...state, 'response': ticket, 'sentAt': ms};
+      if (!await _persistRepair(peer, state, next) || !current()) return;
+      if (binding != null && binding != _mutationBinding(peer)) return;
+      final items = _projectContacts(offset, binding != null);
+      final end = offset + _count >= _availableContacts(binding != null);
+      final stamp = binding == null
+          ? null
+          : _historyStamp([binding, offset, end, items]);
+      final same = stamp != null && event['known'] == stamp;
+      _syncToOwnDevices({
+        'type': _contactPage,
+        'ticket': ticket,
+        'to': peer,
+        'offset': offset,
+        'scope': scope,
+        'binding': ?binding,
+        'stamp': ?stamp,
+        if (same) 'same': true,
+        'items': same ? const [] : items,
+        'end': end,
+      }, only: peer);
+      return;
+    }
+    final rows = event['items'];
+    final requestAt = state['requestAt'];
+    if (rows is! List ||
+        rows.length > _count ||
+        binding != state['binding'] ||
+        event['end'] is! bool ||
+        state['ticket'] != ticket ||
+        state['offset'] != offset ||
+        ContactCore.cursor(
+          ContactTurn.accept,
+          ms,
+          requestAt,
+          state['receivedAt'],
+          offset,
+          binding != null,
+        ) == null) {
+      return;
+    }
+    final me = identity!;
+    final held = _snapshot.contacts;
+    final removals = _snapshot.contactRemovalTombstones;
+    final drafts = _snapshot.contactProposals;
+    final stamp = event['stamp'];
+    final same = event['same'] == true;
+    if (binding != null) {
+      if (stamp is! String || !_hash.hasMatch(stamp)) return;
+      if (same) {
+        if (rows.isNotEmpty || stamp != _knownPage(state, offset)) return;
+      }
+    } else if (same || stamp != null) {
+      return;
+    }
+    if (held.length > _slots) return;
+    final ids = <String>{};
+    final classifications = <ProposalState>[];
+    final prior = <ContactRecord?>[];
+    var withdrawn = 0;
+    bool text(Object? v, int limit) =>
+        v is String &&
+        v.isNotEmpty &&
+        v.length <= limit &&
+        !_control.hasMatch(v);
+    for (final item in rows) {
+      if (item is! Map) return;
+      final id = item['id'];
+      if (id is! String ||
+          id.length != 24 ||
+          !_id.hasMatch(id) ||
+          !ids.add(id)) {
+        return;
+      }
+      final local = _indexedContactByDeviceId(id);
+      prior.add(local);
+      final mark = item['withdraw'];
+      if (mark != null) {
+        if (binding == null ||
+            item.length != 2 ||
+            mark is! String ||
+            !_hash.hasMatch(mark)) {
+          return;
+        }
+        withdrawn |= 1 << classifications.length;
+        classifications.add(_classify(peer, binding, id, mark, local));
+        continue;
+      }
+      final account = item['account'];
+      final key = item['key'];
+      final signing = item['signing'];
+      if (item.length != 6 ||
+          !text(account, 160) ||
+          !text(item['name'], 128) ||
+          !text(item['alias'], 128) ||
+          key is! String ||
+          key.length != 44 ||
+          signing is! String ||
+          signing.length != 44) {
+        return;
+      }
+      try {
+        if (base64Decode(key).length != 32 ||
+            base64Decode(signing).length != 32) {
+          return;
+        }
+      } on FormatException {
+        return;
+      }
+      classifications.add(
+        account == me.accountId
+            ? ProposalState.protected
+            : _classify(
+                peer,
+                binding,
+                id,
+                _historyStamp([id, account, key, signing]),
+                local,
+              ),
+      );
+    }
+    // Validate every row before re-encoding the page for a receipt.
+    if (binding != null &&
+        !same &&
+        stamp != _historyStamp([binding, offset, event['end'], rows])) {
+      return;
+    }
+    if (!_recordReceivedPage(_contactByDeviceId(peer)!, utf8.encode(jsonEncode(event)).length)) return;
+    final decisions = ContactCore.decide(
+      classifications,
+      withdrawn,
+      _slots - held.length,
+    );
+    var saturated = false;
+    final changes = <String, ContactRecord?>{};
+    Map<String, String>? evidence;
+    for (var i = 0; i < decisions.length; i++) {
+      final decision = decisions[i];
+      if (decision == ProposalAction.keep) {
+        if (classifications[i] == ProposalState.vacant) saturated = true;
+        continue;
+      }
+      final item = rows[i] as Map;
+      final id = item['id'] as String;
+      if (decision == ProposalAction.withdraw ||
+          decision == ProposalAction.remember) {
+        if (decision == ProposalAction.withdraw) changes[id] = null;
+        (evidence ??= Map.of(drafts))[id] = '-${item['withdraw']}';
+        continue;
+      }
+      final ContactRecord proposal;
+      if (decision == ProposalAction.revise) {
+        final current = prior[i]!;
+        proposal = current.copyWith(
+          alias: item['alias'] as String,
+          displayName: item['name'] as String,
+        );
+      } else {
+        final key = item['key'] as String;
+        final safety = await _crypto.deriveSafetyNumber([
+          base64Decode(me.publicKeyBase64),
+          base64Decode(key),
+        ]);
+        if (!current()) return;
+        proposal = ContactRecord(
+          deviceId: id,
+          accountId: item['account'] as String,
+          alias: item['alias'] as String,
+          displayName: item['name'] as String,
+          bio: '',
+          relayCapable: false,
+          publicKeyBase64: '',
+          unverifiedPublicKeyBase64: key,
+          signingPublicKeyBase64: item['signing'] as String,
+          routeHints: const [],
+          pendingVerification: true,
+          safetyNumber: safety,
+          trustedAt: now,
+        );
+      }
+      if (binding != null) {
+        final proof = _evidence(peer, binding, proposal);
+        if (decision == ProposalAction.revise && drafts[id] == proof) continue;
+        (evidence ??= Map.of(drafts))[id] = proof;
+      }
+      changes[id] = proposal;
+    }
+    if ((evidence?.length ?? 0) > _slots ||
+        !current() ||
+        !_repairAllowed(peer) ||
+        _historyScope(peer) != scope ||
+        (binding != null && _mutationBinding(peer) != binding) ||
+        !identical(held, _snapshot.contacts) ||
+        !identical(drafts, _snapshot.contactProposals) ||
+        !identical(removals, _snapshot.contactRemovalTombstones) ||
+        !identical(state, _snapshot.contactRepair[peer])) {
+      return;
+    }
+    List<ContactRecord>? contacts;
+    if (changes.isNotEmpty) {
+      contacts = [];
+      for (final c in held) {
+        if (changes.containsKey(c.deviceId)) {
+          final next = changes.remove(c.deviceId);
+          if (next != null) contacts.add(next);
+        } else {
+          contacts.add(c);
+        }
+      }
+      contacts.addAll(changes.values.whereType<ContactRecord>());
+    }
+    final next = {
+      ...state,
+      if (binding != null)
+        'pages': {
+          if (state['pages'] case final Map pages)
+            for (final e in pages.entries.take(410))
+              if (e.key is String &&
+                  e.key != '$offset' &&
+                  (e.key as String).length <= 4 &&
+                  e.value is String &&
+                  _hash.hasMatch(e.value as String))
+                e.key as String: e.value as String,
+          // A full contact book did not apply the entire page. Leave it
+          // eligible for another pass after space is made available.
+          if (!saturated) '$offset': stamp,
+        },
+      'receivedAt': ms,
+      'offset':
+          event['end'] == true ||
+              offset + _count >= (binding == null ? _slots : 2 * _slots)
+          ? 0
+          : offset + _count,
+    }..remove('ticket');
+    await _persistRepair(
+      peer,
+      state,
+      next,
+      contacts: contacts,
+      proposals: evidence,
+    );
+  }
+
+  @visibleForTesting
+  Future<void> pullContactsForTesting(String peer) => _pullContacts(peer);
+}

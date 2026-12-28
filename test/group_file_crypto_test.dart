@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:conest/src/group_file_crypto.dart';
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -72,6 +74,68 @@ void main() {
         expect(
           await verifyGroupFileTransportDigest(sealed.bytes, '$digest '),
           isNull,
+        );
+      },
+    );
+  }
+
+  for (final epoch in [null, 'd' * 32]) {
+    test(
+      'large group frame matches the Dart wire format, epoch=${epoch != null}',
+      () async {
+        final identity = header(epoch: epoch);
+        final plain = Uint8List(4 * 1024 * 1024 + 8196)
+          ..first = 12
+          ..last = 42;
+        final sealed = await sealGroupFileBinary(
+          pairwiseKey: key,
+          header: identity,
+          cleartext: plain,
+        );
+        final frame = sealed.bytes;
+        final end = 8 + ByteData.sublistView(frame).getUint32(4);
+        final aad = Uint8List.sublistView(frame, 0, end);
+        final actualKey = await Hkdf(hmac: Hmac.sha256(), outputLength: 32)
+            .deriveKey(
+              secretKey: SecretKey(key),
+              nonce: const [],
+              info: utf8.encode(
+                epoch == null
+                    ? 'conest.group-file.binary.v1'
+                    : 'conest.group-file.binary.v2',
+              ),
+            );
+        // Independently encode with the original Dart implementation using
+        // the frame nonce, then compare the complete ciphertext and tag.
+        final reference = await Chacha20.poly1305Aead().encrypt(
+          plain,
+          secretKey: actualKey,
+          nonce: Uint8List.sublistView(frame, end, end + 12),
+          aad: aad,
+        );
+        expect(
+          listEquals(
+            reference.cipherText,
+            Uint8List.sublistView(frame, end + 12, frame.length - 16),
+          ),
+          isTrue,
+        );
+        expect(reference.mac.bytes, frame.sublist(frame.length - 16));
+        expect(sealed.hash, crypto.sha256.convert(frame).bytes);
+        final clear = await decryptGroupFileBinary(
+          pairwiseKey: key,
+          expected: identity,
+          frame: frame,
+        );
+        expect(listEquals(clear, plain), isTrue);
+        final bad = Uint8List.fromList(frame)..last ^= 1;
+        await expectLater(
+          decryptGroupFileBinary(
+            pairwiseKey: key,
+            expected: identity,
+            frame: bad,
+          ),
+          throwsA(isA<SecretBoxAuthenticationError>()),
         );
       },
     );

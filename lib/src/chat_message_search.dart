@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'app_locales.dart';
 import 'chat_day_separator.dart';
+import 'history_index.dart';
 import 'models.dart';
 
 Future<ChatMessage?> showChatMessageSearch(
@@ -33,10 +34,15 @@ class ChatMessageSearch extends StatefulWidget {
     super.key,
     required this.messages,
     required this.changes,
+    this.immutableHistory,
     this.loadOlder,
     this.searchRemote,
   });
   final List<ChatMessage> Function() messages;
+
+  /// Identity of the immutable source for [messages]. Mutable caller lists
+  /// and remote projections always perform the complete, yielding scan.
+  final List<ChatMessage>? Function()? immutableHistory;
   final Listenable changes;
   final Future<void> Function()? loadOlder;
   final Future<List<ChatMessage>> Function(String query)? searchRemote;
@@ -53,6 +59,7 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
   bool _scanning = false;
   String? _error;
   List<ChatMessage> _matches = const [];
+  final _refinement = HistoryRefinement();
   List<String> _terms = const [];
   late RegExp _highlightPattern;
   int _searchGeneration = 0;
@@ -71,6 +78,12 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
     if (widget.changes != oldWidget.changes) {
       oldWidget.changes.removeListener(_refresh);
       widget.changes.addListener(_refresh);
+    }
+    if (widget.changes != oldWidget.changes ||
+        widget.immutableHistory != oldWidget.immutableHistory) {
+      _scanGeneration++;
+      _refinement.clear();
+      _matches = const [];
       _refresh();
     }
   }
@@ -78,6 +91,7 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
   @override
   void dispose() {
     _searchDebounce?.cancel();
+    _refinement.clear();
     widget.changes.removeListener(_refresh);
     _focus.dispose();
     _query.dispose();
@@ -104,7 +118,10 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
       _searching = search != null && query.length >= 2;
       _scanning = _terms.isNotEmpty;
     });
-    if (_terms.isEmpty) return;
+    if (_terms.isEmpty) {
+      _refinement.clear();
+      return;
+    }
     _highlightPattern = RegExp(
       _terms.map(RegExp.escape).join('|'),
       caseSensitive: false,
@@ -139,15 +156,35 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
   // histories, cancelling stale work immediately when the query changes.
   Future<void> _scan(List<ChatMessage> retained) async {
     final generation = ++_scanGeneration;
+    final source = widget.searchRemote == null && retained.isEmpty
+        ? widget.immutableHistory?.call()
+        : null;
+    if (widget.immutableHistory != null &&
+        _matches.isNotEmpty &&
+        !_refinement.sameSource(source)) {
+      setState(() {
+        _matches = const [];
+        _scanning = true;
+      });
+    }
     final rows = widget.messages();
+    final prior = _refinement.candidates(source, _terms);
+    List<int>? positions = source == null ? null : [];
     final matches = <ChatMessage>[];
     final extra = {for (final message in retained) message.id: message};
     final budget = Stopwatch()..start();
-    for (var i = rows.length - 1; i >= 0; i--) {
+    final count = prior?.length ?? rows.length;
+    for (var n = 0; n < count; n++) {
+      final i = prior == null ? rows.length - 1 - n : prior[n];
       final message = rows[i];
       if (extra.remove(message.id) != null ||
           _terms.every(_searchable(message).toLowerCase().contains)) {
         matches.add(message);
+        positions?.add(i);
+        if (positions != null &&
+            positions.length > HistoryRefinement.maxMatches) {
+          positions = null;
+        }
       }
       if (budget.elapsedMicroseconds >= 2500) {
         await WidgetsBinding.instance.endOfFrame;
@@ -155,6 +192,7 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
         budget.reset();
       }
     }
+    _refinement.remember(source, _terms, positions);
     setState(() {
       _matches = matches..addAll(extra.values);
       _scanning = false;

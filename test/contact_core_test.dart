@@ -1,0 +1,198 @@
+import 'dart:io';
+import 'package:conest/src/contact_core.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('sibling protocols resolve stale, equal and current exchanges', () {
+    final expected =
+        Platform.environment['CONEST_PROTOCOLS_NATIVE'] ??
+        Platform.environment['CONEST_CONTACT_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeProtocols, expected == '1');
+    for (final invalid in [-1, 8, 256]) {
+      expect(() => ContactCore.protocols(invalid, 0, 1), throwsArgumentError);
+      expect(() => ContactCore.protocols(0, invalid, 0), throwsArgumentError);
+    }
+    for (final order in [-2, 2]) {
+      expect(() => ContactCore.protocols(0, 0, order), throwsArgumentError);
+    }
+    for (var prior = 0; prior <= 7; prior++) {
+      for (var offered = 0; offered <= 7; offered++) {
+        for (final order in [-1, 0, 1]) {
+          var expected = [prior, prior & offered, offered][order + 1];
+          if (expected & 1 == 0) expected &= ~2;
+          final lost = prior & ~expected;
+          final result = ContactCore.protocols(prior, offered, order);
+          expect(result.accepted, expected);
+          expect(result.retireRepair, lost & 3 != 0);
+          expect(result.retireHistory, lost & 4 != 0);
+        }
+      }
+    }
+  });
+
+  test('a sibling exchange resolves both protocols in one call', () {
+    const samples = 100000;
+    var check = 0;
+    for (var i = 0; i < 5000; i++) {
+      ContactCore.protocols(7, i & 7, 1);
+    }
+    final watch = Stopwatch()..start();
+    for (var i = 0; i < samples; i++) {
+      final result = ContactCore.protocols(7, i & 7, 1);
+      if (result.retireHistory) check++;
+      if (result.retireRepair) check++;
+    }
+    watch.stop();
+    expect(check, samples * 5 ~/ 4);
+    // ignore: avoid_print
+    print(
+      'M33_PROTOCOLS native=${ContactCore.nativeProtocols} calls=$samples us=${watch.elapsedMicroseconds}',
+    );
+  });
+
+  test('contact page decisions respect local authority and capacity', () {
+    final expected = Platform.environment['CONEST_CONTACT_NATIVE'];
+    if (expected != null) expect(ContactCore.isNative, expected == '1');
+    const keep = ProposalAction.keep;
+    const add = ProposalAction.propose;
+    const revise = ProposalAction.revise;
+    const withdraw = ProposalAction.withdraw;
+    const remember = ProposalAction.remember;
+    final states = ProposalState.values;
+    expect(ContactCore.decide(states, 0, 1), [keep, add, revise, revise, keep]);
+    expect(ContactCore.decide(states, 0, 0), [
+      keep,
+      keep,
+      revise,
+      revise,
+      keep,
+    ]);
+    expect(ContactCore.decide(states, 31, 0), [
+      keep,
+      remember,
+      withdraw,
+      withdraw,
+      withdraw,
+    ]);
+    expect(ContactCore.decide([], 0, 4096), isEmpty);
+    final full = List.filled(20, ProposalState.vacant);
+    expect(ContactCore.decide(full, 1 << 19, 2), [
+      add,
+      add,
+      ...List.filled(17, keep),
+      remember,
+    ]);
+    for (final (mask, room) in [(-1, 0), (1 << 20, 1), (0, -1), (0, 4097)]) {
+      expect(() => ContactCore.decide(full, mask, room), throwsArgumentError);
+    }
+    expect(
+      () => ContactCore.decide([...full, ProposalState.protected], 0, 1),
+      throwsArgumentError,
+    );
+  });
+
+  test('a complete contact page takes one bounded decision batch', () {
+    final states = List.generate(20, (i) => ProposalState.values[i % 5]);
+    const samples = 20000;
+    var check = 0;
+    for (var i = 0; i < 1000; i++) {
+      ContactCore.decide(states, i, 8);
+    }
+    final timer = Stopwatch()..start();
+    for (var i = 0; i < samples; i++) {
+      check += ContactCore.decide(states, i, 8).last.index;
+    }
+    timer.stop();
+    expect(check, 0);
+    // ignore: avoid_print
+    print(
+      'M33_CONTACT_BATCH native=${ContactCore.isNative} pages=$samples '
+      'rows=${samples * 20} us=${timer.elapsedMicroseconds}',
+    );
+  });
+
+  test(
+    'contact windows survive clock reversal, restart and capability loss',
+    () {
+      final expected = Platform.environment['CONEST_CONTACT_NATIVE'];
+      if (expected != null) expect(ContactCore.nativeCursor, expected == '1');
+      const window = 18000000;
+      for (final age in [-1, 0, 1, window - 1, window, window + 1]) {
+        final now = 100 + age;
+        for (final turn in ContactTurn.values) {
+          final due = turn == ContactTurn.pull || turn == ContactTurn.serve;
+          final valid = due ? age >= window : age >= 0 && age < window;
+          expect(
+            ContactCore.cursor(turn, now, 100, null, 40, false),
+            valid ? 40 : null,
+          );
+        }
+      }
+      for (final invalid in [-1, -2, '0', 0.1, true, 101]) {
+        expect(
+          ContactCore.cursor(ContactTurn.pull, 100, invalid, null, 40, true),
+          isNull,
+        );
+        expect(
+          ContactCore.cursor(ContactTurn.pull, 100, null, invalid, 40, true),
+          isNull,
+        );
+      }
+      expect(
+        ContactCore.cursor(ContactTurn.accept, 100, 90, 85, 20, true),
+        isNull,
+      );
+      expect(
+        ContactCore.cursor(ContactTurn.pull, 100, null, 85, 20, true),
+        isNull,
+      );
+      for (var offset = -20; offset <= 8220; offset += 20) {
+        final valid = offset >= 0 && offset < 8192;
+        expect(
+          ContactCore.cursor(ContactTurn.pull, 0, null, null, offset, false),
+          valid ? (offset < 4096 ? offset : 0) : null,
+        );
+        expect(
+          ContactCore.cursor(ContactTurn.serve, 0, null, null, offset, false),
+          valid && offset < 4096 ? offset : null,
+        );
+        expect(
+          ContactCore.cursor(ContactTurn.retry, 0, 0, null, offset, true),
+          valid ? offset : null,
+        );
+        expect(
+          ContactCore.cursor(ContactTurn.accept, 0, 0, null, offset + 1, true),
+          isNull,
+        );
+      }
+    },
+  );
+
+  test('contact cursor timing across restart boundaries', () {
+    var count = 0;
+    const samples = 100000;
+    for (var i = 0; i < 5000; i++) {
+      ContactCore.cursor(ContactTurn.accept, i, 0, null, 20, true);
+    }
+    final timer = Stopwatch()..start();
+    for (var i = 0; i < samples; i++) {
+      if (ContactCore.cursor(
+            ContactTurn.accept,
+            i,
+            i.isEven ? 0 : null,
+            null,
+            20,
+            true,
+          ) !=
+          null) {
+        count++;
+      }
+    }
+    timer.stop();
+    expect(count, samples ~/ 2);
+    // ignore: avoid_print
+    print(
+      'M33_CONTACT_CURSOR native=${ContactCore.nativeCursor} calls=$samples us=${timer.elapsedMicroseconds}',
+    );
+  });
+}

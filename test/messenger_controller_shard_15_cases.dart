@@ -1370,6 +1370,7 @@ void registerMessengerControllerShard15() {
     },
   );
 
+  _transferPollControllerTests();
   test(
     'transfer polling speeds up only for blocks that come by relay',
     () async {
@@ -1418,6 +1419,7 @@ void registerMessengerControllerShard15() {
     },
   );
 
+  registerForwardBrokerCases();
   group('forwarding through a contact', () {
     test('a message reaches C through B when A cannot reach C', () async {
       final shared = _FakeRelayClient();
@@ -1634,12 +1636,13 @@ void registerMessengerControllerShard15() {
 
         RelayEnvelope inner({
           required String sender,
+          String? account,
           String kind = 'direct_message',
         }) => RelayEnvelope(
           kind: kind,
           messageId: 'inner-${DateTime.now().microsecondsSinceEpoch}',
           conversationId: 'c',
-          senderAccountId: 'a',
+          senderAccountId: account ?? me.accountId,
           senderDeviceId: sender,
           recipientDeviceId: 'dev-someone',
           createdAt: DateTime.now().toUtc(),
@@ -1679,8 +1682,12 @@ void registerMessengerControllerShard15() {
           aliceAtBob.deviceId,
           aliceAtBob.routing.copyWith(carryForContact: true),
         );
-        // Someone else's envelope, and a kind that is never carried.
+        // A different device, a different account on the same device, and
+        // a kind that is never carried must each fail independently.
         await request(inner(sender: 'dev-mallory').toJson());
+        await request(
+          inner(sender: me.deviceId, account: 'acc-mallory').toJson(),
+        );
         await request(
           inner(sender: me.deviceId, kind: 'group_message').toJson(),
         );

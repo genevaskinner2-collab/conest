@@ -31,6 +31,7 @@ class LinkEventSources {
 
   final LinkMonitorLoop? _monitor;
   final StreamSubscription<Object?>? _subscription;
+  Future<void>? _closing;
 
   static LinkEventSources start(void Function(LinkEventSource source) note) {
     LinkMonitorLoop? monitor;
@@ -54,10 +55,8 @@ class LinkEventSources {
     return LinkEventSources._(monitor, subscription);
   }
 
-  Future<void> dispose() async {
-    await _subscription?.cancel();
-    await _monitor?.stop();
-  }
+  Future<void> dispose() => _closing ??=
+      _monitor?.stop() ?? _subscription?.cancel() ?? Future<void>.value();
 
   /// Opens the system page for USB tethering (apps cannot turn it on).
   /// False where there is none.

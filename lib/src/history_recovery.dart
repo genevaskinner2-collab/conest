@@ -1,0 +1,257 @@
+part of 'messenger_controller.dart';
+
+// One optional journal inside the existing encrypted snapshot. A legacy save
+// may discard it. With no journal, a fresh pull must be explicitly initiated.
+// No envelope, message body, bearer credential or timer is serialized.
+extension _HistoryRecovery on MessengerController {
+  String _historyStamp(List<Object?> values) =>
+      dart_crypto.sha256.convert(utf8.encode(jsonEncode(values))).toString();
+
+  String? _historyScope(String peer) {
+    final me = identity;
+    if (me == null) return null;
+    // Capturing a snapshot must not sample a clock or call application
+    // callbacks. Check the live certificate and touch policy on restore.
+    final cert = accountDevices?.deviceFor(peer);
+    if (cert == null || cert.accountId != me.accountId) return null;
+    return _historyStamp([
+      me.accountId,
+      me.accountKeyPublicBase64,
+      me.deviceId,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      peer,
+      cert.linkedAt.microsecondsSinceEpoch,
+      cert.signingKeyBase64,
+      cert.encryptionKeyBase64,
+      me.connectivity.ownDeviceSync.toWire(),
+    ]);
+  }
+
+  String? _historyBinding(String chat) {
+    if (!_ownSyncAllowsHistory(chat)) return null;
+    if (chat == 'saved') return 'saved';
+    if (chat.startsWith('group:')) {
+      final group = _groupById(chat.substring(6));
+      if (group == null || !isActiveInGroup(group)) return null;
+      return _historyStamp([
+        chat,
+        group.ownerDeviceId,
+        group.membershipVersion,
+      ]);
+    }
+    final contact = _contactByDeviceId(chat);
+    if (contact == null ||
+        !MessengerController._historyContactEligible(contact)) {
+      return null;
+    }
+    return _historyStamp([
+      chat,
+      contact.accountId,
+      contact.publicKeyBase64,
+      contact.signingPublicKeyBase64,
+      contact.revivedAt?.microsecondsSinceEpoch,
+    ]);
+  }
+
+  void _captureHistoryRecovery() {
+    if (!_historyModified ||
+        _historyInactive ||
+        _contactApprovalOwner == null) {
+      return;
+    }
+    final records = <Map<String, dynamic>>[];
+    for (final peer in _historyAsked.keys.take(maxAccountDevices)) {
+      final queue = _historyQueue[peer];
+      final slots = _historyAskedAt[peer];
+      if ((slots == null || slots.isEmpty) &&
+          (queue == null || queue.isEmpty)) {
+        continue;
+      }
+      final scope = _historyScope(peer);
+      if (scope == null || scope != _historyScopes[peer]) continue;
+      final requests = <Map<String, Object?>>[];
+      int? sent;
+      if (slots != null) {
+        for (final entry in slots.entries) {
+          final chat = entry.key;
+          final ask = entry.value;
+          final time = ask.sentAt.microsecondsSinceEpoch;
+          sent = sent == null ? time : max(sent, time);
+          final next = ask.prepared;
+          // The checkpoint is part of the very same commit as the rows.
+          // If this snapshot becomes readable, the terminal page is durable.
+          if (next != null && next.cursor == null) continue;
+          if (ask.binding == null || ask.binding != _historyBinding(chat)) {
+            continue;
+          }
+          requests.add({
+            'chat': chat,
+            'subject': ask.binding,
+            if (next == null && !ask.resume) 'rid': ?ask.requestId,
+            'generation': ask.generation,
+            'attempt': next == null ? ask.tries : 1,
+            'at': time,
+            'cursor': ?(next?.cursor ?? ask.cursor),
+            'issue': next != null || ask.resume,
+            'taken': _historyTaken[chat] ?? 0,
+          });
+        }
+      }
+      if (sent == null ||
+          (requests.isEmpty && (queue == null || queue.isEmpty))) {
+        continue;
+      }
+      records.add({
+        'peer': peer,
+        'scope': scope,
+        'at': sent,
+        'active': requests,
+        'waiting': queue?.toList(growable: false) ?? const <String>[],
+      });
+    }
+    _historyModified = false;
+    _snapshot = _snapshot.copyWith(historyRecovery: records);
+  }
+
+  // Parse only the closed v1 shape. Don't revive a deferred permission.
+  void _restoreHistoryRecovery() {
+    if (_historyInactive ||
+        identity == null ||
+        _snapshot.historyRecovery.isEmpty) {
+      return;
+    }
+    final profile = _contactApprovalOwner;
+    final now = _now().toUtc();
+    final permitted = _historySyncPermission.allowed;
+    if (profile == null ||
+        !identical(profile, _contactApprovalOwner) ||
+        _historyInactive) {
+      return;
+    }
+    final shown = _historyChats.toSet();
+    for (final record in _snapshot.historyRecovery.take(maxAccountDevices)) {
+      final peer = record['peer'];
+      final active = record['active'];
+      final waiting = record['waiting'];
+      final at = record['at'];
+      if (peer is! String ||
+          peer.length > 170 ||
+          _historyAsked.containsKey(peer) ||
+          active is! List ||
+          waiting is! List ||
+          at is! int ||
+          active.length > _historyCore.ready(0, active.length) ||
+          waiting.length >
+              _historyCore.admit(active.length, 0, waiting.length)) {
+        continue;
+      }
+      final scope = _historyScope(peer);
+      if (scope == null ||
+          scope != record['scope'] ||
+          _historyOwner(peer, account: identity?.accountId) == null ||
+          !identical(profile, _contactApprovalOwner)) {
+        continue;
+      }
+      Duration? age(int micros) {
+        if (micros < 0 || micros > now.microsecondsSinceEpoch) return null;
+        return Duration(microseconds: now.microsecondsSinceEpoch - micros);
+      }
+
+      final elapsed = age(at);
+      if (elapsed == null ||
+          _historyCore.recover(1, 1, elapsed, true, permitted) ==
+              HistoryAction.cancel) {
+        continue;
+      }
+      final slots = <String, _HistoryAsk>{};
+      for (final entry in active) {
+        if (entry is! Map) continue;
+        final chat = entry['chat'];
+        final request = entry['rid'];
+        if (entry.containsKey('rid') &&
+            (!_validHistoryTag(request) || !_taggedHistory(peer))) {
+          continue;
+        }
+        final generation = entry['generation'];
+        final tries = entry['attempt'];
+        final stamp = entry['at'];
+        final taken = entry['taken'];
+        final raw = entry['cursor'];
+        if (chat is! String ||
+            !shown.contains(chat) ||
+            slots.containsKey(chat) ||
+            generation is! int ||
+            generation < 1 ||
+            generation > 0x1fffffffffffff ||
+            tries is! int ||
+            tries < 1 ||
+            tries > 3 ||
+            stamp is! int ||
+            taken is! int ||
+            taken < 0 ||
+            taken >=
+                (chat == 'saved'
+                    ? MessengerController._historyMaxSaved
+                    : MessengerController._historyMaxPerChat) ||
+            entry['issue'] is! bool ||
+            (entry['issue'] == true && tries != 1)) {
+          continue;
+        }
+        final binding = _historyBinding(chat);
+        final cursor = raw is Map ? _olderHistoryCursor(raw, null) : null;
+        if (raw != null && cursor == null) continue;
+        final since = age(stamp);
+        if (since == null) continue;
+        final decision = _historyCore.recover(
+          generation,
+          tries,
+          since,
+          binding != null && binding == entry['subject'],
+          permitted,
+        );
+        if (decision == HistoryAction.cancel) continue;
+        _historyTaken[chat] = max(_historyTaken[chat] ?? 0, taken);
+        slots[chat] = _HistoryAsk(
+          now.subtract(since),
+          cursor,
+          tries,
+          _historyCore.nextGeneration(),
+          binding,
+          request as String?,
+        )..resume = entry['issue'] == true;
+      }
+      final queue = waiting
+          .whereType<String>()
+          .where((chat) => shown.contains(chat) && !slots.containsKey(chat))
+          .toSet();
+      if (slots.isEmpty && queue.isEmpty) continue;
+      _historyScopes[peer] = scope;
+      _historyAsked[peer] = slots.keys.toSet();
+      _historyAskedAt[peer] = slots;
+      _historyQueue[peer] = queue;
+      _recoveringHistory.add(peer);
+    }
+    _resumeHistoryRecovery();
+  }
+
+  void _resumeHistoryRecovery() {
+    if (_recoveringHistory.isEmpty ||
+        _historyInactive ||
+        _contactApprovalOwner == null ||
+        !_historySyncPermission.allowed) {
+      return;
+    }
+    for (final peer in _recoveringHistory.toList()) {
+      if (!_recoveringHistory.remove(peer)) continue;
+      if (_historyOwner(peer, account: identity?.accountId) == null ||
+          _historyScope(peer) != _historyScopes[peer]) {
+        _retireHistoryRequests(peer: peer);
+        continue;
+      }
+      // A sent request can still be in the encrypted outbox. Preserve its
+      // attempt count and timeout instead of duplicating it on every launch.
+      _checkHistoryAsks(peer);
+    }
+  }
+}

@@ -1969,5 +1969,16 @@
   "setupNostr": "Kirim lewat relai independen tanpa masuk.",
   "setupUnavailable": "Tidak tersedia di perangkat ini",
   "fileCopyUploaded": "Salinan terenkripsi diunggah · Menunggu pengiriman",
-  "fileWaitingDelivery": "Menunggu pengiriman berkas"
+  "fileWaitingDelivery": "Menunggu pengiriman berkas",
+  "devicesForwardTitle": "Penerusan pribadi",
+  "devicesForwardScope": "Perangkat Anda dapat saling meneruskan pesan langsung terenkripsi dan tanda terima. Berkas dan data masuk tetap bersifat pribadi.",
+  "devicesForwardCost": "Penerusan memakai kuota akun ini dan mungkin menggunakan data seluler. Perangkat lain melihat penerima dan ukuran pesan.",
+  "devicesForwardAccount": "Akun di perangkat ini",
+  "devicesForwardMerge": "Gabungkan",
+  "devicesForwardMergeHint": "Pertahankan kedua pengaturan dan gunakan urutan pengiriman biasa.",
+  "devicesForwardRelayHint": "Coba perangkat tertaut ini lebih dulu saat pesan perlu diteruskan.",
+  "devicesForwardReady": "Tersedia",
+  "devicesForwardFailed": "Perubahan gagal disimpan. Periksa perangkat dan akun, lalu coba lagi.",
+  "devicesForwardStop": "Hentikan semua penerusan dengan perangkat ini",
+  "devicesForwardStopHint": "Pesan dan tanda terima dalam antrean penerusan akan dibatalkan. Anda dapat mengizinkan akun lagi nanti."
 }

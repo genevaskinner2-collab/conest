@@ -142,7 +142,9 @@ class TdReaderSupervisor {
 
   Future<void> _start() async {
     try {
-      final handle = await _spawn();
+      // Normalize synchronous factory failures so the shared start
+      // future is installed before the failure clears it for a retry.
+      final handle = await Future<TdReaderHandle>.sync(_spawn);
       _handle = handle;
       unawaited(
         handle.exited.then((_) {
@@ -161,20 +163,28 @@ class TdReaderSupervisor {
 
   /// Stops the reader when no client is left.
   Future<void> stopIfIdle(int clients) {
-    final handle = _handle;
-    if (clients > 0 || handle == null || _stopping != null) {
+    final start = _starting;
+    if (clients > 0 || start == null || _stopping != null) {
       return _stopping ?? Future.value();
     }
     final stopping = _stopping = () async {
+      // The last client can receive its closed update before Isolate.spawn
+      // returns the handle. Hold new readers until that one actually exits.
+      if (_handle == null) {
+        try {
+          await start;
+        } catch (_) {
+          // ensure() reports the factory failure. There is no reader to stop.
+          return;
+        }
+      }
+      final handle = _handle;
+      if (handle == null) return;
       handle.requestStop();
       await handle.exited;
     }();
     return stopping.whenComplete(() {
       _stopping = null;
-      if (identical(_handle, handle)) {
-        _handle = null;
-        _starting = null;
-      }
     });
   }
 }
@@ -229,6 +239,50 @@ class _SharedTdReader {
   }
 }
 
+/// A successful close request acknowledges receipt only. The database
+/// remains owned until authorizationStateClosed, including after logout
+/// or a timeout. Parallel callers share one attempt and may retry later.
+class TdShutdown {
+  TdShutdown({
+    required this.request,
+    required this.onClosed,
+    this.timeout = const Duration(seconds: 15),
+  });
+
+  final Future<void> Function() request;
+  final void Function() onClosed;
+  final Duration timeout;
+  final _confirmation = Completer<void>();
+  Future<void>? _closing;
+  bool _requested = false;
+
+  bool get closed => _confirmation.isCompleted;
+  bool get retiring => _requested || closed;
+
+  void confirm() {
+    if (closed) return;
+    _confirmation.complete();
+    onClosed();
+  }
+
+  Future<void> close() =>
+      _closing ??= _wait().catchError((Object error, StackTrace trace) {
+        _closing = null;
+        Error.throwWithStackTrace(error, trace);
+      });
+
+  Future<void> _wait() async {
+    if (closed) return;
+    _requested = true;
+    try {
+      await request();
+    } on TdError {
+      // Logging out may have already started a close.
+    }
+    await _confirmation.future.timeout(timeout);
+  }
+}
+
 /// The real TDLib through `libtdjson`, built in CI and shipped next to the
 /// app. A shared background isolate blocks in `td_receive`; nothing here
 /// blocks the UI isolate.
@@ -255,14 +309,26 @@ class NativeTdEngine implements TdEngine {
   }
 
   /// Whether libtdjson can be loaded here, without creating a client.
+  static bool supportsJsonApi(bool Function(String name) provides) => const [
+    'td_create_client_id',
+    'td_send',
+    'td_receive',
+    'td_execute',
+  ].every(provides);
+
+  static DynamicLibrary? _load(String path) {
+    try {
+      final library = DynamicLibrary.open(path);
+      if (supportsJsonApi(library.providesSymbol)) return library;
+    } catch (_) {
+      // Try another packaged location.
+    }
+    return null;
+  }
+
   static bool isAvailable() {
     for (final candidate in tdjsonLibraryCandidates()) {
-      try {
-        DynamicLibrary.open(candidate).lookup('td_create_client_id');
-        return true;
-      } catch (_) {
-        // Try the next location.
-      }
+      if (_load(candidate) != null) return true;
     }
     return false;
   }
@@ -270,13 +336,8 @@ class NativeTdEngine implements TdEngine {
   /// Null when libtdjson is not available (tests, builds without it).
   static NativeTdEngine? tryCreate() {
     for (final candidate in tdjsonLibraryCandidates()) {
-      try {
-        final library = DynamicLibrary.open(candidate);
-        library.lookup('td_create_client_id');
-        return NativeTdEngine._(candidate, library);
-      } catch (_) {
-        // Try the next location.
-      }
+      final library = _load(candidate);
+      if (library != null) return NativeTdEngine._(candidate, library);
     }
     return null;
   }
@@ -287,20 +348,27 @@ class NativeTdEngine implements TdEngine {
   final _pending = <String, Completer<Map<String, dynamic>>>{};
   final _updates = StreamController<Map<String, dynamic>>.broadcast();
   final _random = Random.secure();
-  bool _closed = false;
-  final _closedUpdate = Completer<void>();
+  late final _shutdown = TdShutdown(
+    request: () async {
+      await send({'@type': 'close'}, timeout: const Duration(seconds: 10));
+    },
+    onClosed: _finishClose,
+  );
 
   @override
   Stream<Map<String, dynamic>> get updates => _updates.stream;
 
-  /// The reader died: requests in flight will never be answered.
+  /// Losing the only reader also strands an idle chat. Signal the active
+  /// login even when no request happens to be outstanding.
   void _onLost() {
+    const error = TdError(0, 'TDLib reader stopped');
     for (final completer in _pending.values.toList()) {
       if (!completer.isCompleted) {
-        completer.completeError(const TdError(0, 'TDLib reader stopped'));
+        completer.completeError(error);
       }
     }
     _pending.clear();
+    if (!_shutdown.retiring && !_updates.isClosed) _updates.addError(error);
   }
 
   void _onObject(Map<String, dynamic> object) {
@@ -313,8 +381,10 @@ class NativeTdEngine implements TdEngine {
         object['authorization_state'] is Map &&
         (object['authorization_state'] as Map)['@type'] ==
             'authorizationStateClosed' &&
-        !_closedUpdate.isCompleted) {
-      _closedUpdate.complete();
+        !_shutdown.closed) {
+      if (!_updates.isClosed) _updates.add(object);
+      _shutdown.confirm();
+      return;
     }
     if (!_updates.isClosed) _updates.add(object);
   }
@@ -324,17 +394,23 @@ class NativeTdEngine implements TdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
-    if (_closed) throw const TdError(500, 'closed');
+    bool denied() =>
+        _shutdown.closed || (_shutdown.retiring && request['@type'] != 'close');
+    if (denied()) throw const TdError(500, 'closed');
     await _SharedTdReader.ensure(_libraryPath);
+    if (denied()) throw const TdError(500, 'closed');
     final extra = List<int>.generate(
       12,
       (_) => _random.nextInt(256),
     ).map((value) => value.toRadixString(16).padLeft(2, '0')).join();
     final completer = Completer<Map<String, dynamic>>();
-    _pending[extra] = completer;
     final input = jsonEncode({...request, '@extra': extra}).toNativeUtf8();
+    _pending[extra] = completer;
     try {
       _send(_clientId, input);
+    } catch (_) {
+      _pending.remove(extra);
+      rethrow;
     } finally {
       malloc.free(input);
     }
@@ -355,17 +431,9 @@ class NativeTdEngine implements TdEngine {
   }
 
   @override
-  Future<void> close() async {
-    if (_closed) return;
-    try {
-      await send({'@type': 'close'}, timeout: const Duration(seconds: 10));
-      // The client is gone for good only once TDLib says so; its database
-      // is then safe to open again.
-      await _closedUpdate.future.timeout(const Duration(seconds: 15));
-    } catch (_) {
-      // Closing is best effort.
-    }
-    _closed = true;
+  Future<void> close() => _shutdown.close();
+
+  void _finishClose() {
     _SharedTdReader.router.unregister(_clientId);
     unawaited(
       _SharedTdReader.supervisor.stopIfIdle(_SharedTdReader.router.clients),

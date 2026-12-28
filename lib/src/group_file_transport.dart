@@ -19,6 +19,7 @@ class GroupFileTransport {
     required this.sendEncrypted,
     required this.cancelAndDrain,
     required this.authorized,
+    this.sharingPermit,
     this.availablePieces,
     this.readPiece,
     this.timeout = const Duration(seconds: 30),
@@ -37,11 +38,21 @@ class GroupFileTransport {
   sendEncrypted;
   final Future<void> Function(String peer, String operationId) cancelAndDrain;
   final FutureOr<bool> Function(String peer) authorized;
+  final bool Function() Function()? sharingPermit;
   final Future<Set<int>> Function(String peer)? availablePieces;
   final Future<Uint8List?> Function(String peer, int piece)? readPiece;
   final Duration timeout;
   static const int maxQueries = 4;
   late final GroupFileWire _wire;
+
+  // The scheduler knows a provider's advertised routes, not which ones
+  // carried a reply. Keep the actual route proof with the correlated bytes.
+  final _ingress = Expando<bool Function()>();
+  bool pieceAllowed(Uint8List bytes) => _ingress[bytes]?.call() ?? true;
+  // Only an outgoing piece or a nonempty availability list needs a
+  // sharing grant. Keep it local, scoped to this frame's send operation.
+  final _replies = Expando<bool Function()>();
+  bool Function()? replyPermit(Uint8List frame) => _replies[frame];
   final _queries = <String, _AvailabilityRequest>{};
   final _serving = <String>{};
   // Two recipients can each request a four-piece window at once. Queue
@@ -52,20 +63,42 @@ class GroupFileTransport {
   final _sends = <String, String>{};
   final _random = Random.secure();
   bool _closed = false;
+  Future<void>? _closing;
+  Object _fetchTurn = Object();
+  Object _availabilityTurn = Object();
+  int _authorizingQueries = 0;
 
   Future<Uint8List> requestPiece(
     String peer,
     int index,
     int expectedLength,
   ) async {
+    final turn = _fetchTurn;
     await _check(peer);
+    if (!identical(turn, _fetchTurn)) {
+      throw StateError('Group piece request retired.');
+    }
     return _wire.requestPiece(peer, index, expectedLength);
   }
 
+  void interruptPieces({String? peer}) {
+    if (peer == null) _fetchTurn = Object();
+    _wire.interrupt(peer: peer);
+  }
+
   Future<Set<int>> queryAvailability(String peer) async {
-    await _check(peer);
-    if (_queries.length >= maxQueries) {
+    if (_authorizingQueries + _queries.length >= maxQueries) {
       throw StateError('Availability window is full.');
+    }
+    final turn = _availabilityTurn;
+    _authorizingQueries++;
+    try {
+      await _check(peer);
+    } finally {
+      _authorizingQueries--;
+    }
+    if (!identical(turn, _availabilityTurn)) {
+      throw StateError('Group file route changed.');
     }
     final id = List.generate(
       16,
@@ -91,15 +124,21 @@ class GroupFileTransport {
         await cancelAndDrain(peer, id);
       } finally {
         _queries.remove(id);
+        query.drained.complete();
       }
     }
   }
 
   /// Forget unanswered probes from a previous interface. Their existing
   /// finally blocks keep the slots until sends drain. Piece requests continue.
-  bool interruptAvailability() {
+  bool interruptAvailability({String? peer}) {
     var interrupted = false;
+    if (peer == null) {
+      _availabilityTurn = Object();
+      interrupted = _authorizingQueries != 0;
+    }
     for (final query in _queries.values) {
+      if (peer != null && query.peer != peer) continue;
       if (!query.accepting || query.result.isCompleted) continue;
       query.accepting = false;
       query.result.completeError(StateError('Group file route changed.'));
@@ -118,13 +157,25 @@ class GroupFileTransport {
     String peer,
     Map<String, Object?> header, [
     Uint8List? bytes,
+    bool Function()? sharing,
   ]) async {
     await _check(peer);
-    final id = header['requestId']! as String;
-    if (header['type'] == 'availability_request' &&
-        _queries[id]?.accepting != true) {
-      return;
+    if (sharing != null && !sharing()) {
+      if (header['type'] == 'piece') {
+        header = {...header, 'type': 'unavailable'};
+        bytes = null;
+      } else {
+        header = {...header, 'pieces': const <int>[]};
+      }
+      sharing = null;
     }
+    final id = header['requestId']! as String;
+    final type = header['type'];
+    if (type == 'availability_request') {
+      final query = _queries[id];
+      if (query == null || !query.accepting || query.result.isCompleted) return;
+    }
+    if (type == 'piece_request' && !_wire.pending(peer, id)) return;
     final metadata = utf8.encode(
       jsonEncode({
         ...header,
@@ -141,11 +192,15 @@ class GroupFileTransport {
     frame.setRange(4, 4 + metadata.length, metadata);
     if (bytes != null) frame.setRange(4 + metadata.length, frame.length, bytes);
     final key = '$peer:$id';
-    _sends[key] = peer;
+    // Outgoing queries own cancellation in their finally blocks. Only
+    // provider replies need an explicit cancellation from close().
+    final reply = type != 'availability_request' && type != 'piece_request';
+    if (reply) _sends[key] = peer;
+    if (sharing != null) _replies[frame] = sharing;
     try {
       await sendEncrypted(peer, id, frame);
     } finally {
-      _sends.remove(key);
+      if (reply) _sends.remove(key);
     }
   }
 
@@ -154,8 +209,11 @@ class GroupFileTransport {
     String peer,
     Uint8List frame, {
     void Function(Uint8List)? tagPiece,
+    bool Function()? ingressAllowed,
   }) async {
+    final sharing = sharingPermit?.call();
     if (!await authorized(peer) ||
+        ingressAllowed?.call() == false ||
         _closed ||
         frame.length < 4 ||
         frame.length > 4 * 1024 * 1024 + 8196) {
@@ -164,7 +222,9 @@ class GroupFileTransport {
     try {
       final size = ByteData.sublistView(frame).getUint32(0);
       if (size > 8192 || size + 4 > frame.length) return false;
-      final header = jsonDecode(utf8.decode(frame.sublist(4, size + 4)));
+      final header = jsonDecode(
+        utf8.decode(Uint8List.sublistView(frame, 4, size + 4)),
+      );
       if (header is! Map<String, dynamic> ||
           header['version'] != 1 ||
           header['groupId'] != groupId ||
@@ -186,12 +246,14 @@ class GroupFileTransport {
                 requestId: id,
                 piece: piece,
                 bytes: bytes,
-                tagPiece: tagPiece,
+                tagPiece: (bytes) {
+                  if (ingressAllowed != null) _ingress[bytes] = ingressAllowed;
+                  tagPiece?.call(bytes);
+                },
               );
         case 'unavailable':
           if (bytes.isNotEmpty) return false;
-          _wire.unavailable(peer: peer, requestId: id);
-          return true;
+          return _wire.unavailable(peer: peer, requestId: id);
         case 'availability':
           final query = _queries[id];
           final pieces = header['pieces'];
@@ -222,6 +284,7 @@ class GroupFileTransport {
             id,
             header['type'] as String,
             piece is int ? piece : null,
+            sharing,
           );
           _tasks.add(task);
           try {
@@ -245,6 +308,7 @@ class GroupFileTransport {
     String id,
     String type,
     int? piece,
+    bool Function()? sharing,
   ) async {
     if (_serving.length > _window) {
       final ready = Completer<void>();
@@ -253,48 +317,62 @@ class GroupFileTransport {
       if (_closed || !await authorized(peer) || _closed) return;
     }
     if (type == 'availability_request') {
-      final pieces = await availablePieces?.call(peer) ?? <int>{};
+      final pieces = sharing?.call() == false
+          ? <int>{}
+          : await availablePieces?.call(peer) ?? <int>{};
       if (pieces.length > 512 || pieces.any((p) => p < 0 || p >= 512)) {
         throw StateError('Invalid local piece availability.');
       }
       if (!await authorized(peer) || _closed) return;
-      await _send(peer, {
-        'type': 'availability',
-        'requestId': id,
-        'pieces': pieces.toList()..sort(),
-      });
+      await _send(
+        peer,
+        {
+          'type': 'availability',
+          'requestId': id,
+          'pieces': pieces.toList()..sort(),
+        },
+        null,
+        pieces.isEmpty ? null : sharing,
+      );
     } else {
-      final bytes = await readPiece?.call(peer, piece!);
+      final bytes = sharing?.call() == false
+          ? null
+          : await readPiece?.call(peer, piece!);
       if (!await authorized(peer) || _closed) return;
-      await _send(peer, {
-        'type': bytes == null ? 'unavailable' : 'piece',
-        'requestId': id,
-        'piece': piece,
-      }, bytes);
+      await _send(
+        peer,
+        {
+          'type': bytes == null ? 'unavailable' : 'piece',
+          'requestId': id,
+          'piece': piece,
+        },
+        bytes,
+        bytes == null ? null : sharing,
+      );
     }
   }
 
-  Future<void> close() async {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     _closed = true;
-    _wire.close();
+    final wire = _wire.close();
     for (final query in _queries.values) {
       if (!query.result.isCompleted) {
         query.result.completeError(StateError('Group file connection closed.'));
       }
     }
-    await Future.wait(
-      _sends.entries.toList().map(
-        (entry) => cancelAndDrain(
+    await Future.wait([
+      wire,
+      for (final query in _queries.values) query.drained.future,
+      for (final entry in _sends.entries.toList())
+        cancelAndDrain(
           entry.value,
           entry.key.substring(entry.value.length + 1),
         ),
-      ),
-    );
-    // Each task's own failure (often: closed under it) is the receiver's to
-    // report; closing only waits for them to end.
-    await Future.wait(
-      _tasks.toList().map((task) => task.catchError((Object _) {})),
-    );
+      // The receiver reports each answer's own failure.
+      for (final task in _tasks.toList()) task.catchError((Object _) {}),
+    ]);
   }
 }
 
@@ -302,5 +380,6 @@ class _AvailabilityRequest {
   _AvailabilityRequest(this.peer);
   final String peer;
   final result = Completer<Set<int>>();
+  final drained = Completer<void>();
   bool accepting = true;
 }

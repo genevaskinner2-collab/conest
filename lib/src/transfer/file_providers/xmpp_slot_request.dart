@@ -4,8 +4,11 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import '../../storage.dart' show ProviderClaim, ProviderReservations;
 import '../../xmpp/xmpp_xml.dart';
 import 'provider.dart';
+import 'provider_coordinator.dart';
+import 'xmpp_slot_owner.dart';
 
 /// Mock-only. No redirects, retries or credential forwarding. After any wait,
 /// call authorize exactly once immediately before sending, without yielding.
@@ -34,6 +37,35 @@ final class XmppSlotRequest {
     required this.allowsOrigin,
   });
 
+  /// A trial upload must win the existing vault's durable claim before
+  /// requesting its slot. A timeout, restart or newly discovered service
+  /// cannot justify sending a second copy of this object.
+  factory XmppSlotRequest.vault({
+    required ProviderDescriptor descriptor,
+    required ProviderAccess access,
+    required ProviderReservations reservations,
+    required XmppSlotOwner owner,
+    required int Function() nowMs,
+    required bool Function(String origin) allowsOrigin,
+  }) {
+    bool current() =>
+        owner.current && reservations.currentXmpp(owner.jid, owner.resource);
+    return XmppSlotRequest(
+      service: owner.service,
+      advertisedLimit: owner.limit,
+      descriptor: descriptor,
+      nowMs: nowMs,
+      request: owner.request,
+      allowed: (object) =>
+          current() &&
+          access.recipientId == object.recipientId &&
+          access.authenticates(object) &&
+          access.allowsRetention(object) &&
+          current(),
+      allowsOrigin: allowsOrigin,
+    ).._reservations = reservations;
+  }
+
   final String service;
   final int advertisedLimit;
   final ProviderDescriptor descriptor;
@@ -45,6 +77,7 @@ final class XmppSlotRequest {
   final bool Function(ProviderDescriptor) allowed;
   final bool Function(String origin) allowsOrigin;
   bool _started = false;
+  ProviderReservations? _reservations;
   final _stop = Completer<void>();
   bool _uncertain = false;
 
@@ -76,7 +109,9 @@ final class XmppSlotRequest {
     _started = true;
     final length = sealed.length;
     final remaining = descriptor.expiresAtMs - nowMs();
-    if (service.isEmpty ||
+    if (descriptor.providerId != 'xmpp' ||
+        descriptor.groupId != null ||
+        service.isEmpty ||
         service.length > 1024 ||
         service.contains(RegExp(r'[\x00-\x20\x7f]')) ||
         length != descriptor.length ||
@@ -86,10 +121,12 @@ final class XmppSlotRequest {
       return null;
     }
 
-    final deadline = Timer(
-      Duration(milliseconds: remaining.clamp(1, 60000)),
-      cancel,
+    final window = ProviderCoordinator.plan(
+      sealedBytes: length,
+      remainingMs: remaining,
     );
+    if (window == null) return null;
+    final deadline = Timer(Duration(milliseconds: window.timeoutMs), cancel);
     try {
       if (!_active) return null;
       // Never reopen the source or read mutable caller bytes after a wait.
@@ -98,6 +135,19 @@ final class XmppSlotRequest {
           ? _hash(bytes)
           : await _backgroundHash(bytes);
       if (actual != descriptor.digest || !_active) return null;
+      ProviderClaim? claim;
+      if (_reservations case final reservations?) {
+        _uncertain = true;
+        claim = await Future.any<ProviderClaim?>([
+          reservations.claim(
+            descriptor,
+            _stop.future,
+            permitted: () => _active,
+          ),
+          _stop.future.then((_) => null),
+        ]);
+        if (claim == null || !_active) return null;
+      }
       final iq = XmppElement(
         'iq',
         attributes: {'type': 'get', 'to': service},
@@ -188,11 +238,21 @@ final class XmppSlotRequest {
           _stop.future.then((_) => false),
         ]);
         if (!accepted || !granted || !current()) return null;
+        if (claim != null) {
+          final recorded = await Future.any([
+            claim.acknowledge(permitted: current),
+            _stop.future.then((_) => false),
+          ]);
+          if (!recorded || !current()) return null;
+        }
         _uncertain = false;
         return read;
       } finally {
         pending = false;
       }
+    } on StateError {
+      // Stopping the owning XMPP session rejects pending IQs this way.
+      return null;
     } on Exception {
       // Transport failures can contain slot URLs. Do not propagate them.
       return null;

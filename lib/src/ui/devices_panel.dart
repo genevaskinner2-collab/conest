@@ -10,6 +10,7 @@ import '../transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'link_archive_screen.dart';
 import 'linked_history_controls.dart';
 import 'own_sync_status.dart';
+import 'private_holder_dialog.dart';
 import 'route_visibility.dart';
 
 // An open dropdown returns the original item to the latest button callback.
@@ -160,7 +161,7 @@ class DevicesPanel extends StatelessWidget {
               : l10nOf(context).uiUseConestOnMoreThanD2AA6A,
           style: muted,
         ),
-        for (final device in devices)
+        for (final device in devices) ...[
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: Icon(
@@ -208,6 +209,17 @@ class DevicesPanel extends StatelessWidget {
                         : null,
                   ),
           ),
+          if (canaryFeatures && device.deviceId != me?.deviceId)
+            PrivateHolderButton(
+              key: ValueKey((
+                controller.nostrSettingsOwner,
+                ObjectKey(me?.accountDeviceList),
+                device.deviceId,
+              )),
+              controller: controller,
+              deviceId: device.deviceId,
+            ),
+        ],
         if (devices.length > 1 && !controller.mayManageAccountDevices)
           Text(l10nOf(context).uiThisDeviceWasLinkedLess2E5122, style: muted),
         if (devices.length > 1)
@@ -268,8 +280,7 @@ class DevicesPanel extends StatelessWidget {
               selection!,
             ),
           ),
-          if (canaryFeatures)
-            OwnSyncStatusButton(controller),
+          if (canaryFeatures) OwnSyncStatusButton(controller),
           // A press that began before a profile or device-list change
           // must not finish on the switch's replacement callback.
           KeyedSubtree(

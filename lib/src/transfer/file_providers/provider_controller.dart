@@ -1,0 +1,720 @@
+part of '../../messenger_controller.dart';
+
+/// One locally authenticated, revocable alternative for a pending direct
+/// transfer. Never serialized. The journal tracks only verified file blocks.
+final class _RetainedOffer {
+  _RetainedOffer({
+    required this.profile,
+    required this.sender,
+    required this.message,
+    required this.descriptor,
+    required this.source,
+    required this.access,
+    required this.kind,
+  }) : block = BlockSource.retained(descriptor.providerId);
+
+  final Object profile;
+  final ContactRecord sender;
+  final ChatMessage message;
+  final ProviderDescriptor descriptor;
+  final RetainedProviderSource source;
+  final ProviderAccess access;
+  final TransportKind kind;
+  final BlockSource block;
+  final token = Object();
+  ProviderSession? active;
+}
+
+extension RetainedProviderController on MessengerController {
+  // A single paced trial per selected mailbox. The outbound state owns the
+  // lease, including cancellation during source preparation.
+  static final _submitting = Expando<_OutboundAttachmentState>();
+
+  // The saved address is enough for local proof lookup. Commands require
+  // the exact selected channel and a still-attached carrier, even while
+  // an account is being stopped and replaced under the same address.
+  EmailCarrierChannel? get _retainedEmailAccount {
+    const kind = TransportKind.deltaChat;
+    final channel = _emailChannel;
+    return channel != null &&
+            channel.state != EmailCarrierState.stopped &&
+            channel.config.mail == _snapshot._carrierOwner(kind) &&
+            identical(channel, _carrierTransports[kind]?.channel)
+        ? channel
+        : null;
+  }
+
+  bool _retainedContactAllowed(ContactRecord peer) =>
+      !peer.isHiddenDevice &&
+      peer.canSendOutbound &&
+      !peer.accountKeysDiffer &&
+      peer.unverifiedPublicKeyBase64 == null &&
+      peer.accountId.isNotEmpty &&
+      peer.publicKeyBase64.isNotEmpty &&
+      peer.signingPublicKeyBase64?.isNotEmpty == true &&
+      peer.accountRevokedDeviceIds.length <= maxRevokedDevices &&
+      !peer.accountRevokedDeviceIds.contains(peer.deviceId);
+
+  bool _retainedPolicyAllows(ContactRecord peer, TransportKind kind, int size) {
+    final settings = identity?.connectivity;
+    if (settings == null || !conestActive) return false;
+    final policy = peer.routing.effectivePolicy(kind, settings);
+    final content = fileContentClass(size);
+    return (policy == TransportPolicy.automatic ||
+            policy == TransportPolicy.preferred) &&
+        !settings.contentRefusals.refuses(kind, content) &&
+        !peer.routing.contentRefusals.refuses(kind, content) &&
+        !peer.peerContentRefusals.refuses(kind, content);
+  }
+
+  /// The signature refers to one immutable sealed piece. Independently
+  /// bind it to a paired recipient, a current profile and the ordinary
+  /// outgoing file row. Only a digest of this binding enters the vault.
+  ({String scope, String mailbox, ChatMessage message})? _retainedMail(
+    String messageId,
+    ProviderDescriptor descriptor,
+  ) {
+    const kind = TransportKind.deltaChat;
+    final me = identity;
+    if (!_vaultStore.enableProviderReservationTrial ||
+        _disposed ||
+        _contactApprovalOwner == null ||
+        _historyClosing ||
+        me == null ||
+        descriptor.providerId != 'email' ||
+        descriptor.groupId != null ||
+        descriptor.expiresAtMs <= _now().millisecondsSinceEpoch ||
+        messageId.isEmpty) {
+      return null;
+    }
+    final mailbox = _snapshot._carrierOwner(kind);
+    final peer = _contactByDeviceId(descriptor.recipientId);
+    if (mailbox == null ||
+        peer == null ||
+        peer.deviceId == me.deviceId ||
+        !_retainedContactAllowed(peer)) {
+      return null;
+    }
+    final message = _messageById(peer.deviceId, messageId);
+    final file = message?.attachment;
+    if (message == null ||
+        !message.outbound ||
+        message.deleted ||
+        message.untrusted ||
+        message.state == DeliveryState.canceled ||
+        message.senderDeviceId != me.deviceId ||
+        message.recipientDeviceId != peer.deviceId ||
+        message.groupFile != null ||
+        message.groupHistoryEventId != null ||
+        message.groupHistoryClaimed ||
+        file == null ||
+        file.id != descriptor.transferId ||
+        file.protocolVersion != 2 ||
+        file.chunkSize != MessengerController._attachmentChunkSize ||
+        file.chunkCount != 1 ||
+        file.chunkHashes.isNotEmpty ||
+        file.sizeBytes <= 0 ||
+        file.sizeBytes > file.chunkSize ||
+        file.fileHashBase64.length != 44 ||
+        file.encryptionKeyBase64.length != 44 ||
+        file.noncePrefixBase64.length != 24 ||
+        descriptor.length != file.sizeBytes + 16) {
+      return null;
+    }
+    if (!_retainedPolicyAllows(peer, kind, file.sizeBytes)) {
+      return null;
+    }
+    final scope = _historyStamp([
+      'provider-delivery-v1',
+      me.accountId,
+      me.deviceId,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      me.accountKeyPublicBase64,
+      peer.accountId,
+      peer.deviceId,
+      peer.publicKeyBase64,
+      peer.signingPublicKeyBase64,
+      peer.pairingRequestId,
+      peer.revivedAt?.microsecondsSinceEpoch,
+      messageId,
+      file.id,
+      file.fileHashBase64,
+      file.sizeBytes,
+      file.noncePrefixBase64,
+      file.encryptionKeyBase64,
+    ]);
+    return (scope: scope, mailbox: mailbox, message: message);
+  }
+
+  /// A local reconciliation only. A provider acceptance or an uncertain
+  /// handoff is never a recipient receipt. Only the original file's
+  /// verified completion can advance that row to delivered or read.
+  Future<({ProviderClaimState submission, bool recipientConfirmed})?>
+  retainedEmailDelivery({
+    required String messageId,
+    required ProviderDescriptor descriptor,
+    required ProviderAccess access,
+  }) async {
+    final generation = _contactApprovalGeneration;
+    try {
+      bool permitted() =>
+          access.recipientId == descriptor.recipientId &&
+          access.authenticates(descriptor) &&
+          access.allowsRetention(descriptor) &&
+          identical(generation, _contactApprovalGeneration);
+      final target = _retainedMail(messageId, descriptor);
+      if (target == null || !permitted()) return null;
+      final claims = _vaultStore.providerReservationsFor(
+        identity!,
+        target.mailbox,
+      );
+      final window = ProviderCoordinator.plan(
+        sealedBytes: descriptor.length,
+        remainingMs: descriptor.expiresAtMs - _now().millisecondsSinceEpoch,
+      );
+      if (claims == null || window == null) return null;
+      final submission = await claims
+          .inspect(descriptor, scope: target.scope)
+          .timeout(Duration(milliseconds: window.timeoutMs));
+      if (submission == null || !permitted()) return null;
+      final current = _retainedMail(messageId, descriptor);
+      if (current == null ||
+          current.scope != target.scope ||
+          current.mailbox != target.mailbox ||
+          !claims.currentFor(target.mailbox)) {
+        return null;
+      }
+      final state = current.message.state;
+      return (
+        submission: submission,
+        recipientConfirmed:
+            (submission == ProviderClaimState.accepted ||
+                submission == ProviderClaimState.uncertain) &&
+            (state == DeliveryState.delivered || state == DeliveryState.read),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Explicitly submit the existing scheduler's sealed block, using the
+  /// selected account owner's independent signature, pacing and consent.
+  /// Does not advertise a new route, grant delivery or schedule retries.
+  Future<MailSubmission> submitRetainedEmail({
+    required String messageId,
+    required ProviderDescriptor descriptor,
+    required AccountSmtp account,
+    required ProviderAccess access,
+  }) => _submitRetainedEmail(
+    messageId: messageId,
+    descriptor: descriptor,
+    account: account,
+    access: access,
+  );
+
+  Future<MailSubmission> _submitRetainedEmail({
+    required String messageId,
+    required ProviderDescriptor descriptor,
+    required AccountSmtp account,
+    required ProviderAccess access,
+    EncryptedAttachmentBlock? prepared,
+    RetainedEmailAttachment? trial,
+    bool Function()? consent,
+  }) async {
+    final generation = _contactApprovalGeneration;
+    final id = descriptor.transferId;
+    final state = _outboundAttachments[id];
+    final channel = _retainedEmailAccount;
+    if (state == null ||
+        channel == null ||
+        !identical(state.retainedTrial, trial) ||
+        state.servesOwnDevice ||
+        state.lanOnly ||
+        state.requiresLan ||
+        state.messageId != messageId ||
+        state.peerDeviceId != descriptor.recipientId) {
+      return MailSubmission.skipped;
+    }
+    try {
+      final target = _retainedMail(messageId, descriptor);
+      if (target == null ||
+          !target.message.state.awaitsRecipientAck ||
+          (!identical(state.descriptor, target.message.attachment) &&
+              jsonEncode(state.descriptor.toJson()) !=
+                  jsonEncode(target.message.attachment!.toJson()))) {
+        return MailSubmission.skipped;
+      }
+      final claims = _vaultStore.providerReservationsFor(
+        identity!,
+        target.mailbox,
+      );
+      final window = ProviderCoordinator.plan(
+        sealedBytes: descriptor.length,
+        remainingMs: descriptor.expiresAtMs - _now().millisecondsSinceEpoch,
+      );
+      if (claims == null || window == null) return MailSubmission.skipped;
+      late final ProviderSubmission submission;
+      bool current() {
+        if (consent?.call() == false ||
+            !identical(channel, account.incarnation) ||
+            !claims.currentFor(account.mailbox) ||
+            !identical(channel, _retainedEmailAccount) ||
+            channel.config.mail != target.mailbox ||
+            !identical(generation, _contactApprovalGeneration) ||
+            !identical(state, _outboundAttachments[id]) ||
+            !identical(state.retainedTrial, trial) ||
+            !identical(submission, state.retainedSubmission) ||
+            !identical(state, _submitting[channel]) ||
+            !_isActiveOutbound(state.peerDeviceId, id) ||
+            state.paused ||
+            state.peerVerifying) {
+          return false;
+        }
+        final live = _retainedMail(messageId, descriptor);
+        return live != null &&
+            live.scope == target.scope &&
+            live.mailbox == target.mailbox &&
+            live.message.state.awaitsRecipientAck;
+      }
+
+      bool allowed() =>
+          access.recipientId == descriptor.recipientId &&
+          access.authenticates(descriptor) &&
+          access.allowsRetention(descriptor) &&
+          account.permits(descriptor) &&
+          current();
+      submission = ProviderSubmission.vaultEmail(
+        descriptor: descriptor,
+        account: account,
+        reservations: claims,
+        transferScope: target.scope,
+        access: access,
+        active: current,
+        nowMs: () => _now().millisecondsSinceEpoch,
+      );
+      if (state.retainedSubmission != null || _submitting[channel] != null) {
+        return MailSubmission.uncertain;
+      }
+      state.retainedSubmission = submission;
+      _submitting[channel] = state;
+      Future<MailSubmission> issue() async {
+        if (!allowed()) return MailSubmission.skipped;
+        final status = await claims.inspect(descriptor, scope: target.scope);
+        if (status != ProviderClaimState.available) {
+          return MailSubmission.uncertain;
+        }
+        if (!allowed()) return MailSubmission.skipped;
+        final block = prepared ?? await _readOutboundAttachmentBlock(state, 0);
+        if (base64Encode(block.hash) != state.descriptor.fileHashBase64 ||
+            !allowed()) {
+          return MailSubmission.skipped;
+        }
+        return submission.send(block.ciphertext);
+      }
+
+      final timer = Timer(
+        Duration(milliseconds: window.timeoutMs),
+        submission.cancel,
+      );
+      try {
+        return await Future.any([
+          issue(),
+          submission.stopped.then((_) => MailSubmission.uncertain),
+        ]);
+      } finally {
+        timer.cancel();
+        if (identical(state.retainedSubmission, submission)) {
+          state.retainedSubmission = null;
+          if (identical(_submitting[channel], state)) {
+            _submitting[channel] = null;
+          }
+        }
+      }
+    } catch (_) {
+      return MailSubmission.uncertain;
+    }
+  }
+
+  /// Only the independent offer owner can bind a selected account to this
+  /// local transfer. A stored message or URI alone never enables a source.
+  /// The returned cancellation is scoped to this offer, including when a
+  /// later selection has the same provider, attachment and digest.
+  void Function()? offerRetainedProvider({
+    required String senderDeviceId,
+    required String messageId,
+    required ProviderDescriptor descriptor,
+    required RetainedProviderSource source,
+    required ProviderAccess access,
+  }) {
+    if (!_vaultStore.enableProviderReservationTrial ||
+        _disposed ||
+        _contactApprovalOwner == null ||
+        _historyClosing ||
+        !conestActive) {
+      return null;
+    }
+    final kind = switch (descriptor.providerId) {
+      'email' => TransportKind.deltaChat,
+      'xmpp' => TransportKind.xmpp,
+      'matrix' => TransportKind.matrix,
+      _ => null,
+    };
+    final id = descriptor.transferId;
+    final state = _inboundAttachments[id];
+    if (kind == null ||
+        state == null ||
+        state.messageId != messageId ||
+        state.peerDeviceId != senderDeviceId ||
+        _acceptingIncomingAttachmentIds.contains(id)) {
+      return null;
+    }
+    final sender = _contactByDeviceId(senderDeviceId);
+    final message = _messageById(senderDeviceId, messageId);
+    final file = state.descriptor;
+    final advertised = message?.attachment;
+    if (sender == null ||
+        message == null ||
+        advertised == null ||
+        file.protocolVersion != 2 ||
+        file.chunkSize != MessengerController._attachmentChunkSize ||
+        file.chunkCount != 1 ||
+        file.chunkHashes.isNotEmpty ||
+        file.sizeBytes <= 0 ||
+        file.sizeBytes > file.chunkSize ||
+        descriptor.length != file.sizeBytes + 16 ||
+        descriptor.groupId != null ||
+        // The journal and the chat recreate separate objects on restart.
+        // Compare once before binding either of them to the new attempt.
+        (!identical(advertised, file) &&
+            jsonEncode(advertised.toJson()) != jsonEncode(file.toJson()))) {
+      return null;
+    }
+    final previous = state.retainedProvider;
+    final offer = _RetainedOffer(
+      profile: _contactApprovalGeneration,
+      sender: sender,
+      message: message,
+      descriptor: descriptor,
+      source: source,
+      access: access,
+      kind: kind,
+    );
+    try {
+      if (!_retainedAllowed(state, offer) ||
+          access.recipientId != descriptor.recipientId ||
+          !access.authenticates(descriptor) ||
+          !access.allowsRetention(descriptor) ||
+          !_retainedAllowed(state, offer) ||
+          !identical(state.retainedProvider, previous)) {
+        return null;
+      }
+    } catch (_) {
+      return null;
+    }
+    if (previous != null) _removeRetained(state, previous);
+    // Cancellation may synchronously install another selection.
+    if (!_retainedAllowed(state, offer) || state.retainedProvider != null) {
+      return null;
+    }
+    state.retainedProvider = offer;
+    if (state.accepted &&
+        !state.awaitingAcceptance &&
+        state.partialPath != null) {
+      _startInboundRequestWindow(state, sender);
+    }
+    final token = offer.token;
+    return () {
+      final current = _inboundAttachments[id];
+      final held = current?.retainedProvider;
+      if (current == null || held == null || !identical(held.token, token)) {
+        return;
+      }
+      _removeRetained(current, held);
+      _resumePeerAfterRetained(current);
+    };
+  }
+
+  /// Retained storage is separate from carrier envelope traffic. Refusal
+  /// by any of the device, contact or peer layers still vetoes this file.
+  /// Never change carriesBulk or advertise a file route for a chat client.
+  bool _retainedAllowed(_InboundAttachmentState state, _RetainedOffer offer) {
+    final descriptor = offer.descriptor;
+    final me = identity;
+    final file = state.descriptor;
+    final sender = _contactByDeviceId(state.peerDeviceId);
+    if (_disposed ||
+        _contactApprovalOwner == null ||
+        _historyClosing ||
+        !conestActive ||
+        me == null ||
+        !identical(offer.profile, _contactApprovalGeneration) ||
+        !identical(_inboundAttachments[file.id], state) ||
+        state.paused ||
+        state.fromOwnDevice ||
+        state.automaticAdmission ||
+        state.finalizing ||
+        state.recoverCheckpoint ||
+        state.retryFinalCheckpoint ||
+        state.debugTest != null ||
+        state.blobs != null ||
+        state.received.isNotEmpty ||
+        descriptor.recipientId != me.deviceId ||
+        descriptor.expiresAtMs <= _now().millisecondsSinceEpoch ||
+        sender == null ||
+        !_retainedContactAllowed(sender) ||
+        sender.accountId != offer.sender.accountId ||
+        sender.pairingRequestId != offer.sender.pairingRequestId ||
+        sender.revivedAt != offer.sender.revivedAt ||
+        !MessengerController._sameKeys(sender, offer.sender) ||
+        !identical(
+          _messageById(state.chatId, state.messageId),
+          offer.message,
+        )) {
+      return false;
+    }
+    final account = switch (offer.kind) {
+      TransportKind.deltaChat => _retainedEmailAccount,
+      TransportKind.xmpp => _xmppChatClient,
+      TransportKind.matrix => _matrixClient,
+      _ => null,
+    };
+    return account != null &&
+        offer.source.ownedBy(account, descriptor.providerId) &&
+        _retainedPolicyAllows(sender, offer.kind, file.sizeBytes);
+  }
+
+  void _refreshRetainedProvider(_InboundAttachmentState state) {
+    final offer = state.retainedProvider;
+    if (offer == null) return;
+    final allowed = _retainedAllowed(state, offer);
+    if (!identical(offer, state.retainedProvider)) return;
+    if (!allowed ||
+        (offer.active != null && state.sources.inFlightOn(offer.block) == 0) ||
+        (!state.sources.contains(offer.block) &&
+            !state.sources.add(offer.block, preferred: true))) {
+      _removeRetained(state, offer);
+    }
+  }
+
+  void _removeRetained(_InboundAttachmentState state, _RetainedOffer offer) {
+    if (!identical(state.retainedProvider, offer)) return;
+    state.retainedProvider = null;
+    state.requestedInFlight.removeAll(state.sources.remove(offer.block));
+    offer.active?.cancel();
+  }
+
+  /// Withdraw in the settings turn, before any save or restart. Waiting
+  /// for the next provider callback would allow a quick off/on to revive a
+  /// queued command or a source staged before the receiver chose to save.
+  void _reviewRetainedPermissions({
+    String? peerId,
+    TransportKind? detached,
+    bool matrixRefreshed = false,
+  }) {
+    if (!_vaultStore.enableProviderReservationTrial) return;
+    final target = peerId == null ? null : _contactByDeviceId(peerId);
+    bool withdrawn(String id, TransportKind kind, int size) {
+      if (peerId != null && id != peerId) return false;
+      if (detached != null) return kind == detached;
+      final peer = peerId == null ? _contactByDeviceId(id) : target;
+      return peer == null ||
+          !_retainedContactAllowed(peer) ||
+          !_retainedPolicyAllows(peer, kind, size);
+    }
+
+    const mail = TransportKind.deltaChat;
+    if (!matrixRefreshed && (detached == null || detached == mail)) {
+      final reading = RetainedEmailScheduler._verifying[this]?.state;
+      if (reading != null &&
+          withdrawn(reading.peerDeviceId, mail, reading.descriptor.sizeBytes)) {
+        _cancelRetainedVerification(reading);
+      }
+      final selection = RetainedEmailScheduler._selected[this];
+      if (selection != null &&
+          withdrawn(selection._recipient, mail, selection._size)) {
+        selection.cancel();
+      }
+      final channel = _emailChannel;
+      final active = channel == null ? null : _submitting[channel];
+      if (active != null &&
+          withdrawn(active.peerDeviceId, mail, active.descriptor.sizeBytes)) {
+        active.retainedSubmission?.cancel();
+      }
+      final cleanup = RetainedEmailCleanupController._cleaning[this];
+      if (cleanup != null && withdrawn(cleanup._peerId, mail, cleanup._size)) {
+        cleanup.cancel();
+      }
+    }
+
+    // Only selected grants need contact checks. Finish collecting them
+    // before cancelling any session that could invoke an owner callback.
+    final retired = <(_InboundAttachmentState, _RetainedOffer)>[];
+    for (final state in _inboundAttachments.values) {
+      final offer = state.retainedProvider;
+      if (offer == null) continue;
+      if (matrixRefreshed) {
+        // A token refresh may retain the same client session. A new
+        // sign-in with the same account has a different incarnation.
+        final client = _matrixClient;
+        if (offer.kind == TransportKind.matrix &&
+            (client == null || !offer.source.ownedBy(client, 'matrix'))) {
+          retired.add((state, offer));
+        }
+      } else if (withdrawn(
+        state.peerDeviceId,
+        offer.kind,
+        state.descriptor.sizeBytes,
+      )) {
+        retired.add((state, offer));
+      }
+    }
+    for (final (state, offer) in retired) {
+      if (!identical(offer, state.retainedProvider)) continue;
+      _removeRetained(state, offer);
+      if (offer.active != null) {
+        scheduleMicrotask(() => _resumePeerAfterRetained(state));
+      }
+    }
+  }
+
+  /// Profile replacement also retires staged grants awaiting a download
+  /// decision. Pausing one file must leave every other source alone.
+  void _retireRetainedProviders([_InboundAttachmentState? paused]) {
+    if (!_vaultStore.enableProviderReservationTrial) return;
+    _cancelRetainedVerification(paused);
+    if (paused != null) {
+      final offer = paused.retainedProvider;
+      if (offer != null) _removeRetained(paused, offer);
+      return;
+    }
+    RetainedEmailScheduler._selected[this]?.cancel();
+    final channel = _emailChannel;
+    if (channel != null) _submitting[channel]?.retainedSubmission?.cancel();
+    _retireRetainedCleanup();
+    for (final state in _inboundAttachments.values.toList(growable: false)) {
+      final offer = state.retainedProvider;
+      if (offer != null) _removeRetained(state, offer);
+    }
+  }
+
+  void _resumePeerAfterRetained(_InboundAttachmentState state) {
+    if (_disposed ||
+        _contactApprovalOwner == null ||
+        _historyClosing ||
+        !conestActive ||
+        !identical(_inboundAttachments[state.descriptor.id], state) ||
+        state.finalizing ||
+        state.received.isNotEmpty ||
+        state.paused ||
+        state.awaitingAcceptance ||
+        !state.accepted ||
+        state.requestedInFlight.isNotEmpty) {
+      return;
+    }
+    final peer = _contactByDeviceId(state.peerDeviceId);
+    if (peer != null && _retainedContactAllowed(peer)) {
+      _startInboundRequestWindow(state, peer);
+    }
+  }
+
+  Future<void> _fetchRetainedBlock(
+    _InboundAttachmentState state,
+    BlockSource source,
+    int index,
+  ) async {
+    final offer = state.retainedProvider;
+    final lease = state.sources.claimProvider(index, source);
+    if (lease == null) return;
+    if (index != 0 ||
+        offer == null ||
+        offer.block != source ||
+        offer.active != null) {
+      state.requestedInFlight.removeAll(state.sources.remove(source));
+      return;
+    }
+    final id = state.descriptor.id;
+    final session = _transferSessionById(id);
+    final sender = _contactByDeviceId(state.peerDeviceId);
+
+    bool attached() =>
+        lease.current &&
+        identical(state.retainedProvider, offer) &&
+        identical(_inboundAttachments[id], state) &&
+        state.requestedInFlight.contains(index) &&
+        !state.received.contains(index);
+    try {
+      if (sender == null ||
+          session == null ||
+          !identical(session.attachment, state.descriptor) ||
+          !attached() ||
+          !_retainedAllowed(state, offer)) {
+        return;
+      }
+      final message = offer.message;
+      final binding = (
+        sender: sender,
+        message: identical(message.attachment, session.attachment)
+            ? message
+            : message.copyWith(attachment: session.attachment),
+        transfer: session,
+      );
+      DirectProviderTransfer? current(ProviderDescriptor descriptor) =>
+          attached() &&
+              state.accepted &&
+              !state.awaitingAcceptance &&
+              state.partialPath != null &&
+              identical(session, _transferSessionById(id)) &&
+              identical(sender, _contactByDeviceId(state.peerDeviceId)) &&
+              _retainedAllowed(state, offer)
+          ? binding
+          : null;
+
+      final reader = offer.active = ProviderSession.retained(
+        descriptor: offer.descriptor,
+        source: offer.source,
+        access: _DirectProviderAccess(
+          offer.access,
+          binding,
+          current,
+          renewing:
+              session.state == TransferState.reconnecting ||
+              (state.noFileRoute && session.state == TransferState.pending),
+        ),
+        nowMs: () => _now().millisecondsSinceEpoch,
+      );
+      final sealed = await lease.wait(reader.fetch());
+      bool authorized() => attached() && reader.receipt != null && attached();
+      if (sealed == null || !authorized()) return;
+      // The private receipt covers only the sealed object. The ordinary
+      // block worker authenticates it against the original offer, then the
+      // normal partial journal and whole-file verifier own completion.
+      await _handleAttachmentChunkBytes(
+        sender,
+        attachmentId: id,
+        index: index,
+        packedBytes: sealed,
+        expectedHash: base64Decode(state.descriptor.fileHashBase64),
+        via: source,
+        providerCurrent: authorized,
+      );
+    } catch (error) {
+      if (attached()) {
+        appendDebugLog('Provider read failed: ${error.runtimeType}');
+      }
+    } finally {
+      if (identical(state.retainedProvider, offer)) {
+        if (attached()) {
+          // failed() retires this lease before remove() can report the
+          // orphan. Free the inbound slot now unless a peer hedge owns it.
+          state.sources.failed(index, source);
+          if (!state.sources.hasRequest(index)) {
+            state.requestedInFlight.remove(index);
+          }
+        }
+        _removeRetained(state, offer);
+        _resumePeerAfterRetained(state);
+      }
+    }
+  }
+}

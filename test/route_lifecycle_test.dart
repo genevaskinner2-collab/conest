@@ -1,0 +1,403 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:conest/src/transfer/block_sources.dart';
+import 'package:conest/src/transfer/route_lifecycle.dart';
+import 'package:conest/src/transfer/route_striper.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _block = 128 * 1024;
+const _sender = BlockSource.peer('sender');
+const _other = BlockSource.peer('other');
+
+class _Timer implements Timer {
+  _Timer(this.at, this.callback);
+  final int at;
+  final void Function() callback;
+  @override
+  bool isActive = true;
+  @override
+  int tick = 0;
+  @override
+  void cancel() => isActive = false;
+  void fire() {
+    if (!isActive) return;
+    isActive = false;
+    tick++;
+    callback();
+  }
+}
+
+class _Clock {
+  int us = 0;
+  final timers = <_Timer>[];
+  Iterable<_Timer> get pending => timers.where((timer) => timer.isActive);
+  _Timer create(Duration duration, void Function() callback) {
+    final timer = _Timer(us + duration.inMicroseconds, callback);
+    timers.add(timer);
+    return timer;
+  }
+
+  void advance(Duration elapsed) {
+    us += elapsed.inMicroseconds;
+    for (final timer in pending.toList()) {
+      if (timer.at <= us) timer.fire();
+    }
+  }
+
+  Future<bool> send(
+    RouteStriper<String> routes,
+    Future<bool> Function(String) send, {
+    bool Function()? allowed,
+    bool Function()? current,
+  }) => runZoned(
+    () => routes.sendBlock(
+      const ['lan', 'iroh'],
+      bytes: _block,
+      send: send,
+      stillActive: current ?? () => true,
+      hedgesAllowed: allowed ?? () => true,
+      isCancellation: (error) => error is FormatException,
+    ),
+    zoneSpecification: ZoneSpecification(
+      createTimer: (_, _, _, delay, body) => create(delay, body),
+    ),
+  );
+}
+
+void main() {
+  test('M42 native and compatible timers match deployed retry steps', () {
+    final required = Platform.environment['CONEST_ROUTE_LIFECYCLE_NATIVE'];
+    if (required != null) expect(RouteLifecycle.isNative, required == '1');
+    final random = Random(42);
+    const offers = [1, 2, 5, 10, 30, 60, 300];
+    const windows = [30, 30, 60, 120, 300];
+    for (final n in [...List.generate(10, (i) => i), 1 << 20, 1 << 40]) {
+      expect(RouteLifecycle.reconnect(n), Duration(seconds: offers[min(n, 6)]));
+      expect(
+        RouteLifecycle.routeCooldown(n),
+        Duration(seconds: min(300, 5 << min(n, 6))),
+      );
+      for (final block in [1, _block, 1 << 20, 4 << 20]) {
+        for (final slots in [1, 4, 8]) {
+          for (final rate in <double?>[
+            null,
+            -1,
+            0,
+            1,
+            200 * 1024,
+            50 * 1024 * 1024,
+            for (var i = 0; i < 10; i++) random.nextDouble() * 500000,
+          ]) {
+            final speed = rate != null && rate > 0 ? rate : 128 * 1024.0;
+            final wanted = (block * slots * 2 / speed * 1000).round();
+            final floor = windows[min(n, 4)] * 1000;
+            expect(
+              RouteLifecycle.window(
+                attempt: n,
+                blockBytes: block,
+                window: slots,
+                bytesPerSecond: rate,
+              ),
+              Duration(milliseconds: wanted.clamp(floor, 600000)),
+            );
+          }
+        }
+      }
+    }
+    for (final invalid in [double.nan, double.infinity]) {
+      expect(
+        RouteLifecycle.window(
+          attempt: 0,
+          blockBytes: 1 << 20,
+          window: 4,
+          bytesPerSecond: invalid,
+        ),
+        const Duration(seconds: 64),
+      );
+    }
+    expect(
+      RouteLifecycle.window(
+        attempt: 0,
+        blockBytes: 1 << 20,
+        window: 4,
+        bytesPerSecond: double.minPositive,
+      ),
+      const Duration(minutes: 10),
+    );
+  });
+
+  test('M42 a failed window shares one refill and one live hedge timer', () {
+    final clock = _Clock();
+    final wakes = BlockWakeups(elapsedUs: () => clock.us, timer: clock.create);
+    final events = <String>[];
+    for (var i = 0; i < 32; i++) {
+      wakes.requestRefill(() => events.add('refill'));
+    }
+    expect(clock.timers, hasLength(1));
+    final obsolete = clock.pending.single;
+    for (var i = 0; i < 32; i++) {
+      wakes.scheduleHedge(
+        const Duration(seconds: 3),
+        () => events.add('hedge'),
+      );
+    }
+    expect(obsolete.isActive, isFalse);
+    expect(clock.timers, hasLength(2));
+    obsolete.callback();
+    expect(events, isEmpty);
+    clock.advance(const Duration(seconds: 3));
+    expect(events, ['hedge']);
+    expect(clock.pending.single.at, 5000000);
+    clock.advance(const Duration(seconds: 2));
+    expect(events, ['hedge', 'refill']);
+    expect(clock.pending, isEmpty);
+  });
+
+  test('M42 power changes cancel only the hedge and closure retires both', () {
+    final clock = _Clock();
+    final wakes = BlockWakeups(elapsedUs: () => clock.us, timer: clock.create);
+    final events = <String>[];
+    wakes.requestRefill(() => events.add('refill'));
+    wakes.scheduleHedge(const Duration(seconds: 3), () => events.add('hedge'));
+    wakes.scheduleHedge(null, () => events.add('unused'));
+    clock.advance(const Duration(seconds: 5));
+    expect(events, ['refill']);
+    wakes.requestRefill(() {
+      events.add('closing');
+      wakes.clear();
+    });
+    wakes.scheduleHedge(const Duration(seconds: 5), () => events.add('stale'));
+    expect(clock.pending, hasLength(1));
+    clock.advance(const Duration(seconds: 5));
+    expect(events, ['refill', 'closing']);
+    wakes.requestRefill(() => events.add('stale'));
+    final old = clock.pending.single;
+    wakes.clear();
+    wakes.requestRefill(() => events.add('new'));
+    old.callback();
+    clock.advance(const Duration(seconds: 5));
+    expect(events, ['refill', 'closing', 'new']);
+    expect(clock.pending, isEmpty);
+  });
+
+  test('M42 busy arrivals never slide an overdue hedge deadline forward', () {
+    final clock = _Clock();
+    final wakes = BlockWakeups(elapsedUs: () => clock.us, timer: clock.create);
+    var sent = 0;
+    for (var i = 0; i < 10; i++) {
+      wakes.scheduleHedge(const Duration(seconds: 1), () => sent++);
+      clock.advance(const Duration(milliseconds: 100));
+    }
+    expect(sent, 1);
+    expect(clock.timers, hasLength(1));
+    expect(clock.pending, isEmpty);
+  });
+
+  test(
+    'M42 saturated hedges wait for an event instead of one-second polls',
+    () {
+      var now = DateTime.utc(2026);
+      final set = BlockSourceSet(
+        primary: _sender,
+        blockBytes: _block,
+        now: () => now,
+      )..add(_other);
+      for (var i = 0; i < 8; i++) {
+        set.begin(i, _sender);
+      }
+      expect(set.nextHedgeIn(allowed: false), isNull);
+      now = now.add(const Duration(seconds: 3));
+      expect(set.takeHedges(allowed: false), isEmpty);
+      expect(set.striper.isLate(_sender), isFalse);
+      expect(set.takeHedges(), [(0, _other), (1, _other)]);
+      expect(set.nextHedgeIn(), const Duration(minutes: 2));
+      for (var i = 0; i < 90; i++) {
+        now = now.add(const Duration(seconds: 1));
+        expect(set.nextHedgeIn(), Duration(seconds: 119 - i));
+      }
+      set.delivered(0, _other);
+      expect(set.nextHedgeIn(), const Duration(seconds: 1));
+      expect(set.takeHedges(), [(2, _other)]);
+    },
+  );
+
+  test('M42 cooldown expiry releases eligible backups at its boundary', () {
+    var now = DateTime.utc(2026);
+    final set =
+        BlockSourceSet(primary: _sender, blockBytes: _block, now: () => now)
+          ..add(_other)
+          ..begin(1, _sender)
+          ..begin(2, _other)
+          ..begin(3, _other)
+          ..failed(3, _other);
+    now = now.add(const Duration(seconds: 3));
+    expect(set.takeHedges(), [(2, _sender)]);
+    expect(set.nextHedgeIn(), const Duration(seconds: 2));
+    now = now.add(const Duration(seconds: 2));
+    expect(set.takeHedges(), [(1, _other)]);
+    expect(set.nextHedgeIn(), isNull);
+  });
+
+  test(
+    'M42 interface replacement retires sources without lifting bans',
+    () async {
+      const relay = BlockSource.relayBlob('cache');
+      final set = BlockSourceSet(primary: _sender, blockBytes: _block)
+        ..add(_other)
+        ..drop(_other)
+        ..add(relay)
+        ..begin(7, _sender)
+        ..begin(7, relay, hedge: true);
+      final old = set.requestTurn(7, _sender);
+      final provider = set.claimProvider(7, relay)!;
+      final read = Completer<int>();
+      final result = provider.wait(read.future);
+      set.striper.noteLate(_sender);
+      set.resetRoutes();
+      expect(provider.current, isFalse);
+      expect(await result, isNull);
+      expect(set.striper.isLate(_sender), isFalse);
+      expect(set.hasRequests, isFalse);
+      expect(set.add(_other), isFalse);
+      expect(set.contains(relay), isTrue);
+      set.begin(7, _sender);
+      expect(identical(old, set.requestTurn(7, _sender)), isFalse);
+      read.complete(5);
+      await read.future;
+      expect(set.inFlightOn(_sender), 1);
+    },
+  );
+
+  test('M42 delayed failures never renew an old cooldown or new route', () {
+    var now = DateTime.utc(2026);
+    final routes = RouteStriper<String>(now: () => now);
+    final pending = List.generate(4, (_) => routes.begin('lan', _block));
+    routes.failed(pending[0]);
+    now = now.add(const Duration(seconds: 4));
+    routes.failed(pending[1]);
+    expect(routes.nextChangeIn('lan', now), const Duration(seconds: 1));
+    now = now.add(const Duration(seconds: 1));
+    routes.failed(pending[2]);
+    expect(routes.isResting('lan'), isFalse);
+    routes.failed(routes.begin('lan', _block));
+    expect(routes.nextChangeIn('lan', now), const Duration(seconds: 10));
+    routes.resetRoutes();
+    final current = routes.begin('lan', _block);
+    routes.succeeded(pending[3]);
+    expect(routes.inFlightOn('lan'), 1);
+    expect(routes.deliveredWithin('lan', const Duration(minutes: 3)), isFalse);
+    routes.succeeded(current);
+    expect(routes.deliveredWithin('lan', const Duration(minutes: 3)), isTrue);
+    now = now.subtract(const Duration(seconds: 1));
+    expect(routes.deliveredWithin('lan', const Duration(minutes: 3)), isFalse);
+  });
+
+  test(
+    'M42 completed sends leave no timers or stale speculative copies',
+    () async {
+      final clock = _Clock();
+      final routes = RouteStriper<String>();
+      var sent = 0;
+      for (var i = 0; i < 128; i++) {
+        expect(
+          await clock.send(routes, (_) async {
+            sent++;
+            return true;
+          }),
+          isTrue,
+        );
+      }
+      expect(clock.timers, hasLength(128));
+      expect(clock.pending, isEmpty);
+      for (final timer in clock.timers) {
+        timer.callback();
+      }
+      expect(sent, 128);
+    },
+  );
+
+  test('M42 an old primary cannot start a backup on a new interface', () async {
+    final clock = _Clock();
+    final routes = RouteStriper<String>();
+    final primary = Completer<bool>();
+    final sent = <String>[];
+    final result = clock.send(routes, (route) {
+      sent.add(route);
+      return primary.future;
+    });
+    final stale = clock.pending.single;
+    routes.resetRoutes();
+    expect(clock.pending, isEmpty);
+    final fresh = routes.begin('lan', _block);
+    stale.callback();
+    primary.complete(false);
+    expect(await result, isFalse);
+    expect(sent, ['lan']);
+    expect(routes.inFlightOn('lan'), 1);
+    expect(routes.isResting('lan'), isFalse);
+    expect(routes.isLate('lan'), isFalse);
+    routes.cancelled(fresh);
+  });
+
+  test(
+    'M42 a power change inhibits hedges but retains ordinary fallback',
+    () async {
+      final clock = _Clock();
+      final routes = RouteStriper<String>();
+      final primary = Completer<bool>();
+      final sent = <String>[];
+      var allow = true;
+      final result = clock.send(routes, (route) {
+        sent.add(route);
+        return route == 'lan' ? primary.future : Future.value(true);
+      }, allowed: () => allow);
+      allow = false;
+      clock.advance(const Duration(seconds: 3));
+      await Future<void>.value();
+      expect(routes.isLate('lan'), isTrue);
+      expect(sent, ['lan']);
+      primary.complete(false);
+      expect(await result, isTrue);
+      expect(sent, ['lan', 'iroh']);
+      expect(clock.pending, isEmpty);
+    },
+  );
+
+  test(
+    'M42 the first hedge winner resolves while its primary drains',
+    () async {
+      final clock = _Clock();
+      final routes = RouteStriper<String>();
+      final primary = Completer<bool>();
+      final result = clock.send(
+        routes,
+        (route) => route == 'lan' ? primary.future : Future.value(true),
+      );
+      clock.advance(const Duration(seconds: 3));
+      expect(await result, isTrue);
+      expect(routes.inFlightOn('lan'), 1);
+      expect(routes.inFlightOn('iroh'), 0);
+      routes.resetRoutes();
+      primary.complete(false);
+      await primary.future;
+      expect(routes.isResting('lan'), isFalse);
+      expect(clock.pending, isEmpty);
+    },
+  );
+
+  test('M42 synchronous cancellation frees the slot without blame', () async {
+    final clock = _Clock();
+    final routes = RouteStriper<String>();
+    var active = true;
+    final result = clock.send(routes, (route) {
+      active = false;
+      throw const FormatException('cancel');
+    }, current: () => active);
+    expect(await result, isFalse);
+    expect(routes.inFlightOn('lan'), 0);
+    expect(routes.isResting('lan'), isFalse);
+    expect(clock.pending, isEmpty);
+  });
+}

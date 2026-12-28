@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -8,31 +9,86 @@ import 'native_attachment_crypto.dart';
 
 typedef EncryptedAttachmentBlock = ({Uint8List ciphertext, Uint8List hash});
 
+/// Local backpressure. A dropped block can use the normal transfer retry
+/// without recording a corrupt peer or a failed source.
+final class AttachmentBlockBusy extends StateError {
+  AttachmentBlockBusy() : super('Attachment workers are busy.');
+}
+
+typedef _BlockRequest = ({
+  int id,
+  bool encrypt,
+  Uint8List key,
+  Uint8List nonce,
+  Uint8List aad,
+  TransferableTypedData? input,
+  Uint8List? hash,
+  String? blobHash,
+  int sourceId,
+  int outputId,
+  int index,
+  int length,
+});
+
 /// Reuses two worker isolates for bounded blocks. Native FFI is synchronous,
 /// so even the accelerated path must stay off Flutter's rendering isolate.
 class AttachmentBlockWorker {
+  AttachmentBlockWorker({
+    this.useOwnedOutput = const bool.fromEnvironment(
+      'CONEST_ATTACHMENT_OWNED_OUTPUT',
+    ),
+  });
+
+  /// Opt-in private-spool trial. Older libraries and exhausted output
+  /// budgets retain the existing transferable data path.
+  final bool useOwnedOutput;
+  late final _nativeOutputs = useOwnedOutput
+      ? NativeAttachmentCrypto.tryCreate()
+      : null;
+  int _ownedOutputs = 0;
+  int get ownedOutputBlocks => _ownedOutputs;
+
   final _events = ReceivePort();
   final _isolates = <Isolate>[];
   final _ports = <SendPort>[];
-  final _pending = <int, Completer<List<Object?>>>{};
+  final _available = Queue<SendPort>();
+  final _waiting = Queue<Completer<SendPort>>();
+  final _pending =
+      <
+        int,
+        ({
+          SendPort port,
+          Completer<List<Object?>> result,
+          NativeSealedOutput? output,
+        })
+      >{};
   final _ready = Completer<void>();
   Future<void>? _starting;
   bool _closed = false;
   int _sequence = 0;
+  // Includes startup, queued and active calls. Streaming sends retain only
+  // metadata. Other calls retain caller data until a worker becomes free.
+  static const _maxRequests = 128;
+  static const _maxInput = 64 * 1024 * 1024;
+  int _admitted = 0;
+  int _heldInput = 0;
 
   Future<void> _start() async {
     _ready.future.ignore();
     _events.listen((event) {
       if (event is SendPort) {
         _ports.add(event);
+        _available.addLast(event);
         if (_ports.length == 2 && !_ready.isCompleted) _ready.complete();
       } else if (event is List && event.firstOrNull is int) {
         final result = List<Object?>.from(event);
-        final completer = _pending.remove(result[0]);
+        final pending = _pending.remove(result[0]);
+        if (pending == null) return;
+        _release(pending.port);
         if (result[1] is String) {
-          completer?.completeError(StateError(result[1] as String));
+          pending.result.completeError(StateError(result[1] as String));
         } else {
-          completer?.complete(result);
+          pending.result.complete(result);
         }
       } else {
         close();
@@ -59,30 +115,100 @@ class AttachmentBlockWorker {
     }
   }
 
+  Future<SendPort> _waitForPort() {
+    final slot = Completer<SendPort>();
+    _waiting.addLast(slot);
+    return slot.future;
+  }
+
+  void _release(SendPort port) {
+    if (_waiting.isEmpty) {
+      _available.addLast(port);
+    } else {
+      _waiting.removeFirst().complete(port);
+    }
+  }
+
   Future<List<Object?>> _run(
     bool encrypt,
     Uint8List key,
     Uint8List nonce,
     Uint8List aad,
-    Uint8List bytes,
-    Uint8List? hash,
-  ) async {
+    Uint8List? bytes,
+    Uint8List? hash, {
+    String? blobHash,
+    int sourceId = 0,
+    int index = 0,
+    int? sourceLength,
+  }) async {
     if (_closed) throw StateError('Attachment worker closed.');
-    await (_starting ??= _start());
-    if (_closed) throw StateError('Attachment worker closed.');
-    final id = _sequence++;
-    final result = Completer<List<Object?>>();
-    _pending[id] = result;
-    _ports[id % _ports.length].send([
-      id,
-      encrypt,
-      key,
-      nonce,
-      aad,
-      TransferableTypedData.fromList([bytes]),
-      hash,
-    ]);
-    return result.future;
+    final length = sourceLength ?? (bytes!.length - (encrypt ? 0 : 16));
+    if (length <= 0 ||
+        length > 4 * 1024 * 1024 ||
+        key.length != 32 ||
+        nonce.length != 24 ||
+        aad.isEmpty ||
+        aad.length > 4096 ||
+        (!encrypt && hash?.length != 32) ||
+        (blobHash != null && blobHash.length != 64)) {
+      throw StateError('Invalid attachment block.');
+    }
+    final retained = bytes?.length ?? 0;
+    if (_admitted >= _maxRequests || _heldInput + retained > _maxInput) {
+      throw AttachmentBlockBusy();
+    }
+    _admitted++;
+    _heldInput += retained;
+    NativeSealedOutput? output;
+    try {
+      await (_starting ??= _start());
+      if (_closed) throw StateError('Attachment worker closed.');
+      // Let the first free worker take the next request. Only the two active
+      // jobs ever get a second, transferable copy of caller-owned bytes.
+      final port = _available.isEmpty
+          ? await _waitForPort()
+          : _available.removeFirst();
+      if (_closed) throw StateError('Attachment worker closed.');
+      final id = _sequence++;
+      final result = Completer<List<Object?>>();
+      try {
+        if (sourceId != 0) {
+          output = _nativeOutputs?.reserveSealedOutput(length);
+        }
+        final _BlockRequest request = (
+          id: id,
+          encrypt: encrypt,
+          key: key,
+          nonce: nonce,
+          aad: aad,
+          input: bytes == null ? null : TransferableTypedData.fromList([bytes]),
+          hash: hash,
+          blobHash: blobHash,
+          sourceId: sourceId,
+          outputId: output?.id ?? 0,
+          index: index,
+          length: length,
+        );
+        _pending[id] = (port: port, result: result, output: output);
+        port.send(request);
+      } catch (_) {
+        _pending.remove(id);
+        _release(port);
+        rethrow;
+      }
+      final response = await result.future;
+      if (output == null) return response;
+      if (_closed || response[1] != true) {
+        throw StateError('Attachment output unavailable.');
+      }
+      final block = output.take();
+      _ownedOutputs++;
+      return [id, block.ciphertext, block.hash];
+    } finally {
+      output?.close();
+      _admitted--;
+      _heldInput -= retained;
+    }
   }
 
   Future<EncryptedAttachmentBlock> encrypt({
@@ -91,14 +217,39 @@ class AttachmentBlockWorker {
     required Uint8List aad,
     required Uint8List plaintext,
   }) async {
-    final result = await _run(true, key, nonce, aad, plaintext, null);
-    return (
-      ciphertext: (result[1] as TransferableTypedData)
-          .materialize()
-          .asUint8List(),
-      hash: result[2] as Uint8List,
-    );
+    return _encrypted(await _run(true, key, nonce, aad, plaintext, null));
   }
+
+  /// No plaintext crosses the UI isolate for an immutable private spool.
+  Future<EncryptedAttachmentBlock> encryptSource({
+    required NativeAttachmentSource source,
+    required Uint8List key,
+    required Uint8List nonce,
+    required Uint8List aad,
+    required int index,
+    required int length,
+  }) => source.withHandle((id) async {
+    return _encrypted(
+      await _run(
+        true,
+        key,
+        nonce,
+        aad,
+        null,
+        null,
+        sourceId: id,
+        index: index,
+        sourceLength: length,
+      ),
+    );
+  });
+
+  static EncryptedAttachmentBlock _encrypted(List<Object?> result) => (
+    ciphertext: result[1] is Uint8List
+        ? result[1] as Uint8List
+        : (result[1] as TransferableTypedData).materialize().asUint8List(),
+    hash: result[2] as Uint8List,
+  );
 
   Future<Uint8List> decrypt({
     required Uint8List key,
@@ -111,18 +262,63 @@ class AttachmentBlockWorker {
     return (result[1] as TransferableTypedData).materialize().asUint8List();
   }
 
+  /// A relay blob is named by SHA-256 of ciphertext and tag. Check that
+  /// address as well as AEAD and plaintext SHA-256 before returning bytes.
+  Future<Uint8List> decryptRelay({
+    required Uint8List key,
+    required Uint8List nonce,
+    required Uint8List aad,
+    required Uint8List ciphertext,
+    required Uint8List expectedHash,
+    required String expectedBlobHash,
+  }) async {
+    final result = await _run(
+      false,
+      key,
+      nonce,
+      aad,
+      ciphertext,
+      expectedHash,
+      blobHash: expectedBlobHash,
+    );
+    return (result[1] as TransferableTypedData).materialize().asUint8List();
+  }
+
+  /// Exercise onExit independently of normal shutdown.
+  void terminateWorkersForTesting() {
+    for (final isolate in _isolates) {
+      isolate.kill(priority: Isolate.immediate);
+    }
+  }
+
   void close() {
     if (_closed) return;
     _closed = true;
     final error = StateError('Attachment worker closed.');
     if (!_ready.isCompleted && _starting != null) _ready.completeError(error);
+    for (final waiter in _waiting) {
+      waiter.completeError(error);
+    }
+    _waiting.clear();
     for (final pending in _pending.values) {
-      pending.completeError(error);
+      pending.output?.close();
+      pending.result.completeError(error);
     }
     _pending.clear();
-    for (final isolate in _isolates) {
-      isolate.kill(priority: Isolate.immediate);
+    if (_ports.length == 2) {
+      // Finish the one current call and its native buffer cleanup before
+      // exiting. The closed reply port drops any stale completion.
+      for (final port in _ports) {
+        port.send(null);
+      }
+    } else {
+      for (final isolate in _isolates) {
+        isolate.kill(priority: Isolate.immediate);
+      }
     }
+    _ports.clear();
+    _available.clear();
+    _isolates.clear();
     _events.close();
   }
 }
@@ -133,18 +329,66 @@ Future<void> _runBlockWorker(SendPort replies) async {
   final cipher = Xchacha20.poly1305Aead();
   replies.send(requests.sendPort);
   await for (final event in requests) {
-    final request = event as List;
-    final id = request[0] as int;
+    if (event == null) {
+      requests.close();
+      break;
+    }
+    final request = event as _BlockRequest;
+    final id = request.id;
     try {
-      final encrypt = request[1] as bool;
-      final key = request[2] as Uint8List;
-      final nonce = request[3] as Uint8List;
-      final aad = request[4] as Uint8List;
-      final bytes = (request[5] as TransferableTypedData)
-          .materialize()
-          .asUint8List();
-      Uint8List output;
-      Uint8List hash;
+      final encrypt = request.encrypt;
+      final key = request.key;
+      final nonce = request.nonce;
+      final aad = request.aad;
+      final input = request.input?.materialize().asUint8List();
+      final blobHash = _decodeBlobHash(request.blobHash);
+      if (request.outputId != 0) {
+        if (native == null ||
+            request.sourceId == 0 ||
+            !encrypt ||
+            input != null) {
+          throw StateError('Missing native attachment output support.');
+        }
+        native.sealIntoOutput(
+          id: request.outputId,
+          sourceId: request.sourceId,
+          index: request.index,
+          key: key,
+          nonce: nonce,
+          aad: aad,
+        );
+        replies.send([id, true]);
+        continue;
+      }
+      if (native != null && native.supportsInPlaceBlocks) {
+        final result = native.applyWorkerBlock(
+          seal: encrypt,
+          key: key,
+          nonce: nonce,
+          aad: aad,
+          plaintextLength: request.length,
+          input: input,
+          expectedHash: request.hash,
+          expectedBlobHash: blobHash,
+          sourceId: request.sourceId,
+          index: request.index,
+        );
+        replies.send([id, result.output, if (encrypt) result.hash]);
+        continue;
+      }
+      if (input == null || request.sourceId != 0) {
+        throw StateError('Missing native attachment source support.');
+      }
+      final bytes = input;
+      if (blobHash != null) {
+        final actual =
+            native?.hashPiece(bytes) ?? (await Sha256().hash(bytes)).bytes;
+        if (!_sameDigest(actual, blobHash)) {
+          throw const FormatException('Attachment blob digest mismatch.');
+        }
+      }
+      final List<TypedData> output;
+      final Uint8List hash;
       if (encrypt) {
         if (native != null) {
           final result = native.encrypt(
@@ -153,7 +397,7 @@ Future<void> _runBlockWorker(SendPort replies) async {
             aad: aad,
             plaintext: bytes,
           );
-          output = result.ciphertext;
+          output = [result.ciphertext];
           hash = result.plaintextSha256;
         } else {
           final result = await cipher.encrypt(
@@ -162,25 +406,26 @@ Future<void> _runBlockWorker(SendPort replies) async {
             nonce: nonce,
             aad: aad,
           );
-          output = Uint8List.fromList([
-            ...result.cipherText,
-            ...result.mac.bytes,
-          ]);
+          // TransferableTypedData packs the segments into one buffer.
+          // Avoid expanding a 4 MiB block into millions of List<int> slots,
+          // then allocating another complete Uint8List just to send it.
+          output = [_typed(result.cipherText), _typed(result.mac.bytes)];
           hash = Uint8List.fromList((await Sha256().hash(bytes)).bytes);
         }
       } else {
-        hash = request[6] as Uint8List;
+        hash = request.hash!;
         if (native != null) {
-          output = native.decrypt(
+          final plaintext = native.decrypt(
             key: key,
             nonce: nonce,
             aad: aad,
             ciphertext: bytes,
             expectedPlaintextSha256: hash,
           );
+          output = [plaintext];
         } else {
           final tagStart = bytes.length - 16;
-          output = Uint8List.fromList(
+          final plaintext = _typed(
             await cipher.decrypt(
               SecretBox(
                 Uint8List.sublistView(bytes, 0, tagStart),
@@ -191,19 +436,16 @@ Future<void> _runBlockWorker(SendPort replies) async {
               aad: aad,
             ),
           );
-          final actual = (await Sha256().hash(output)).bytes;
-          var difference = actual.length ^ hash.length;
-          for (var i = 0; i < actual.length && i < hash.length; i++) {
-            difference |= actual[i] ^ hash[i];
-          }
-          if (difference != 0) {
+          final actual = (await Sha256().hash(plaintext)).bytes;
+          if (!_sameDigest(actual, hash)) {
             throw const FormatException('Attachment block digest mismatch.');
           }
+          output = [plaintext];
         }
       }
       replies.send([
         id,
-        TransferableTypedData.fromList([output]),
+        TransferableTypedData.fromList(output),
         if (encrypt) hash,
       ]);
     } catch (error) {
@@ -211,3 +453,34 @@ Future<void> _runBlockWorker(SendPort replies) async {
     }
   }
 }
+
+Uint8List? _decodeBlobHash(String? text) {
+  if (text == null) return null;
+  const invalid = FormatException('Invalid attachment blob address.');
+  if (text.length != 64) throw invalid;
+  int digit(int code) {
+    if (code >= 0x30 && code <= 0x39) return code - 0x30;
+    if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+    throw invalid;
+  }
+
+  final bytes = Uint8List(32);
+  for (var i = 0; i < bytes.length; i++) {
+    bytes[i] =
+        (digit(text.codeUnitAt(i * 2)) << 4) |
+        digit(text.codeUnitAt(i * 2 + 1));
+  }
+  return bytes;
+}
+
+bool _sameDigest(List<int> actual, Uint8List expected) {
+  if (actual.length != expected.length) return false;
+  var difference = 0;
+  for (var i = 0; i < actual.length; i++) {
+    difference |= actual[i] ^ expected[i];
+  }
+  return difference == 0;
+}
+
+Uint8List _typed(List<int> bytes) =>
+    bytes is Uint8List ? bytes : Uint8List.fromList(bytes);

@@ -1,0 +1,872 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:conest/src/models.dart';
+import 'package:conest/src/storage.dart';
+import 'package:crypto/crypto.dart' as hashes;
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  late Directory root;
+  late File vault;
+  late File primary;
+  late File mirror;
+  late File floor;
+  late File receipt;
+  late FileVaultKeyProvider keys;
+  late VaultStore store;
+  late VaultSnapshot original;
+  late IdentityRecord me;
+  late List<int> oldVault;
+  late List<int> oldSet;
+
+  VaultStore open({bool trial = false, bool restore = false}) => VaultStore(
+    vaultFileProvider: () async => vault,
+    keyProvider: keys,
+    enableSavedDeletionTrial: trial,
+    requiredSavedReceipt: restore ? receipt : null,
+  );
+
+  Future<void> put(File file, List<int> bytes) async {
+    await file.parent.create(recursive: true);
+    await file.writeAsBytes(bytes, flush: true);
+  }
+
+  Future<void> legacySave(VaultSnapshot image) async {
+    final json = image.toJson()..remove('savedDeletionV2');
+    final box = await Chacha20.poly1305Aead().encrypt(
+      utf8.encode(jsonEncode(json)),
+      secretKey: SecretKey(await keys.readOrCreateKey()),
+      aad: utf8.encode('conest.vault.v1'),
+    );
+    await vault.writeAsString(
+      jsonEncode({
+        'version': 1,
+        'nonceBase64': base64Encode(box.nonce),
+        'ciphertextBase64': base64Encode(box.cipherText),
+        'macBase64': base64Encode(box.mac.bytes),
+      }),
+      flush: true,
+    );
+  }
+
+  Future<void> removeRow([String id = 'forgotten']) async {
+    store.stageSavedDeletion(me, [id]);
+    await store.save(original.copyWith(localeCode: 'en'));
+  }
+
+  final blocked = throwsA(isA<SavedRecoveryRequired>());
+  Future<void> checkRecovery({bool deleted = true}) async {
+    final fresh = open();
+    final image = await fresh.load();
+    final ids = image.conversations.single.messages.map((e) => e.id);
+    expect(ids, deleted ? ['retained'] : ['forgotten', 'retained']);
+    expect(fresh.suppressSaved(me, 'forgotten'), deleted);
+    expect(fresh.suppressSaved(me, 'retained'), isFalse);
+    await fresh.save(image);
+    expect(
+      (await open().load()).conversations.single.messages.map((e) => e.id),
+      ids,
+    );
+  }
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('saved-set-');
+    vault = File('${root.path}/vault');
+    keys = FileVaultKeyProvider(
+      fileProvider: () async => File('${root.path}/key'),
+    );
+    me = IdentityRecord.fromJson({
+      'accountId': 'account',
+      'deviceId': 'device',
+      'displayName': 'Laptop',
+      'createdAt': '2026-01-02T03:04:05Z',
+      'publicKeyBase64': 'key',
+      'privateKeyBase64': '',
+      'safetyNumber': '',
+    });
+    original = VaultSnapshot.empty().copyWith(
+      identity: me,
+      conversations: [
+        ConversationRecord(
+          id: 'self',
+          kind: ConversationKind.direct,
+          peerDeviceId: me.deviceId,
+          messages: [
+            for (final id in ['forgotten', 'retained'])
+              ChatMessage(
+                id: id,
+                conversationId: 'self',
+                senderDeviceId: me.deviceId,
+                recipientDeviceId: me.deviceId,
+                body: id,
+                outbound: true,
+                state: DeliveryState.delivered,
+                createdAt: me.createdAt,
+              ),
+          ],
+        ),
+      ],
+    );
+    store = open(trial: true);
+    await store.load();
+    await store.save(original);
+    oldVault = await vault.readAsBytes();
+    final marker = (await store.load()).savedDeletionMarker!;
+    final scope = (jsonDecode(marker) as List)[1];
+    primary = File('${vault.path}.saved/$scope');
+    mirror = File('${primary.path}.copy');
+    floor = File('${vault.path}.saved-bound/$scope');
+    receipt = File('${vault.path}.saved-recovery');
+    oldSet = await primary.readAsBytes();
+  });
+  tearDown(() async => root.delete(recursive: true));
+
+  test(
+    'stale incoming history cannot put a staged deletion back into the primary',
+    () async {
+      store.stageSavedDeletion(me, ['forgotten']);
+      final first = store.save(original);
+      final second = store.save(original.copyWith(localeCode: 'de'));
+      await Future.wait([first, second]);
+      expect((await open().load()).localeCode, 'de');
+      await checkRecovery();
+      expect(
+        utf8.decode(await primary.readAsBytes(), allowMalformed: true),
+        isNot(contains('forgotten')),
+      );
+    },
+  );
+
+  test(
+    'a reused mutable message list cannot leak a deletion to a legacy reader',
+    () async {
+      await removeRow();
+      final saved = await store.load();
+      final messages = saved.conversations.single.messages.toList();
+      final mutable = saved.copyWith(
+        conversations: [
+          saved.conversations.single.copyWith(messages: messages),
+        ],
+      );
+      await store.save(mutable);
+      messages[0] = original.conversations.single.messages.first;
+      await store.save(mutable);
+      // Inspect the authenticated V1 plaintext without applying the index.
+      final raw = jsonDecode(await vault.readAsString());
+      final clear = await Chacha20.poly1305Aead().decrypt(
+        SecretBox(
+          base64Decode(raw['ciphertextBase64']),
+          nonce: base64Decode(raw['nonceBase64']),
+          mac: Mac(base64Decode(raw['macBase64'])),
+        ),
+        secretKey: SecretKey(await keys.readOrCreateKey()),
+        aad: utf8.encode('conest.vault.v1'),
+      );
+      expect(
+        jsonDecode(utf8.decode(clear))['conversations'].single['messages'],
+        isEmpty,
+      );
+    },
+  );
+
+  for (final item in [
+    'primary',
+    'mirror',
+    'floor',
+    'older primary',
+    'legacy primary',
+    'rotation',
+  ]) {
+    test('a valid matching set repairs $item', () async {
+      await removeRow();
+      switch (item) {
+        case 'primary':
+          await primary.delete();
+        case 'mirror':
+          await mirror.delete();
+        case 'floor':
+          await floor.delete();
+        case 'older primary':
+          await put(vault, oldVault);
+        case 'legacy primary':
+          await legacySave(original);
+        case 'rotation':
+          await put(vault, [0, 1, 2]);
+      }
+      await checkRecovery();
+      expect(await primary.readAsBytes(), await mirror.readAsBytes());
+      expect(await floor.exists(), isTrue);
+    });
+  }
+
+  for (final item in [
+    'missing',
+    'damaged',
+    'stale',
+    'old snapshot and old sets',
+    'corrupt main',
+    'legacy save',
+  ]) {
+    test('refuse $item without a matching recovery generation', () async {
+      await removeRow();
+      switch (item) {
+        case 'missing':
+          await primary.delete();
+          await mirror.delete();
+          await floor.delete();
+        case 'damaged':
+          await put(primary, [1, 2, 3]);
+          await put(mirror, [4, 5, 6]);
+        case 'stale':
+          await put(primary, oldSet);
+          await put(mirror, oldSet);
+        case 'old snapshot and old sets':
+          await put(vault, oldVault);
+          await put(primary, oldSet);
+          await put(mirror, oldSet);
+        case 'corrupt main':
+          await put(vault, [77]);
+          await primary.delete();
+          await mirror.delete();
+        case 'legacy save':
+          await legacySave(original);
+          await primary.delete();
+          await mirror.delete();
+      }
+      final bytes = await vault.readAsBytes();
+      final locked = open();
+      await expectLater(locked.load(), blocked);
+      await expectLater(locked.save(original), blocked);
+      expect(locked.suppressSaved(me, 'anything'), isTrue);
+      expect(await vault.readAsBytes(), orderedEquals(bytes));
+    });
+  }
+
+  for (final point in [
+    'mirror',
+    'floor',
+    'primary',
+    'receipt',
+    'vault',
+    'backup',
+  ]) {
+    test(
+      'failed $point write cannot publish an unprotected omission',
+      () async {
+        final blockedFile = switch (point) {
+          'mirror' => mirror,
+          'floor' => floor,
+          'primary' => primary,
+          'receipt' => receipt,
+          'backup' => File('${vault.path}.bak'),
+          _ => vault,
+        };
+        final stop = await Directory('${blockedFile.path}.tmp').create();
+        await expectLater(removeRow(), throwsA(isA<FileSystemException>()));
+        expect(await vault.readAsBytes(), orderedEquals(oldVault));
+        await stop.delete();
+        await checkRecovery(deleted: point != 'mirror');
+      },
+    );
+  }
+
+  test('flushed intent survives interruption before any rename', () async {
+    final oldFloor = await floor.readAsBytes();
+    await removeRow();
+    final pending = await mirror.readAsBytes();
+    await put(vault, oldVault);
+    await put(floor, oldFloor);
+    await put(primary, oldSet);
+    await put(mirror, oldSet);
+    await put(File('${mirror.path}.tmp'), pending);
+    await checkRecovery();
+  });
+
+  test(
+    'repair keeps the only new intent until another copy is durable',
+    () async {
+      final oldFloor = await floor.readAsBytes();
+      await removeRow();
+      final pending = await mirror.readAsBytes();
+      await put(vault, oldVault);
+      await put(floor, oldFloor);
+      await put(primary, oldSet);
+      await put(mirror, oldSet);
+      final intent = File('${mirror.path}.tmp');
+      await put(intent, pending);
+      final stop = await Directory('${primary.path}.tmp').create();
+      await expectLater(open().load(), throwsA(isA<FileSystemException>()));
+      expect(await intent.readAsBytes(), orderedEquals(pending));
+      await stop.delete();
+      await checkRecovery();
+    },
+  );
+
+  test(
+    'a retired founder snapshot cannot bypass later signed deletions',
+    () async {
+      final signed = me.copyWith(
+        accountKeyPublicBase64: 'signed',
+        accountUpgrade: {'proof': 'upgrade'},
+      );
+      final upgraded = (await store.load()).copyWith(identity: signed);
+      await store.save(upgraded);
+      store.stageSavedDeletion(signed, ['forgotten']);
+      await store.save(upgraded);
+      final restored = open();
+      final image = await restored.load();
+      expect(image.conversations.single.messages.single.id, 'retained');
+      expect(restored.suppressSaved(signed, 'forgotten'), isTrue);
+      await put(vault, oldVault);
+      await expectLater(open().load(), blocked);
+      await floor.delete();
+      await expectLater(open().load(), blocked);
+    },
+  );
+
+  test(
+    'unsupported record formats and excess bytes never truncate the set',
+    () async {
+      expect(
+        () => store.stageSavedDeletion(me, [
+          for (var i = 0; i < 1000; i++) '$i-${'x' * 120}',
+        ]),
+        throwsStateError,
+      );
+      expect(store.suppressSaved(me, 'anything'), isFalse);
+      await removeRow();
+      await put(mirror, [67, 83, 68, 3, 0]);
+      await expectLater(open().load(), blocked);
+    },
+  );
+
+  for (final broken in ['missing', 'corrupt', 'write failure']) {
+    test('backup recovery publishes staged deletion evidence first ($broken)', () async {
+      await store.save(original.copyWith(localeCode: 'en'));
+      store.stageSavedDeletion(me, ['forgotten']);
+      if (broken == 'missing') {
+        await vault.delete();
+      } else {
+        await put(vault, [0, 1, 2]);
+      }
+      final backup = File('${vault.path}.bak');
+      final previous = await backup.readAsBytes();
+      if (broken == 'write failure') {
+        final stop = await Directory('${mirror.path}.tmp').create();
+        await expectLater(store.load(), throwsA(isA<FileSystemException>()));
+        expect(await vault.readAsBytes(), [0, 1, 2]);
+        expect(await backup.readAsBytes(), previous);
+        await stop.delete();
+      }
+      final loaded = await store.load();
+      expect(loaded.conversations.single.messages.single.id, 'retained');
+      expect(await backup.readAsBytes(), previous);
+      final fresh = open(restore: true);
+      final latest = await fresh.load();
+      expect(latest.conversations.single.messages.single.id, 'retained');
+      expect(fresh.suppressSaved(me, 'forgotten'), isTrue);
+      await legacySave(original);
+      await checkRecovery();
+    });
+  }
+
+  test('live Saved recovery remembers a committed generation after disk rollback', () async {
+    final oldFloor = await floor.readAsBytes();
+    final oldReceipt = await receipt.readAsBytes();
+    await removeRow();
+    final fresh = {
+      for (final item in [primary, mirror, floor, receipt, vault])
+        item: await item.readAsBytes(),
+    };
+    await put(vault, oldVault);
+    await put(primary, oldSet);
+    await put(mirror, oldSet);
+    await put(floor, oldFloor);
+    await put(receipt, oldReceipt);
+    // A session which saw the deletion still has an independent witness.
+    await expectLater(store.load(), blocked);
+    await expectLater(store.save(original), blocked);
+    expect(await vault.readAsBytes(), orderedEquals(oldVault));
+    expect(await receipt.readAsBytes(), orderedEquals(oldReceipt));
+    for (final entry in fresh.entries) {
+      await put(entry.key, entry.value);
+    }
+    final image = await store.load();
+    expect(image.conversations.single.messages.single.id, 'retained');
+    expect(store.suppressSaved(me, 'forgotten'), isTrue);
+    await store.save(image);
+    await checkRecovery();
+  });
+
+  test('live Saved recovery keeps a staged deletion but never regresses a committed one', () async {
+    final oldFloor = await floor.readAsBytes();
+    final oldReceipt = await receipt.readAsBytes();
+    await removeRow();
+    store.stageSavedDeletion(me, ['retained']);
+    final loaded = await store.load();
+    expect(loaded.conversations.single.messages, isEmpty);
+    await put(vault, oldVault);
+    await put(primary, oldSet);
+    await put(mirror, oldSet);
+    await put(floor, oldFloor);
+    await put(receipt, oldReceipt);
+    await expectLater(store.load(), blocked);
+    await expectLater(store.save(loaded), blocked);
+  });
+
+  test('live Saved recovery cannot reenroll after every file disappears', () async {
+    await removeRow();
+    final backup = File('${vault.path}.bak');
+    final fresh = {
+      for (final item in [primary, mirror, floor, receipt, vault, backup])
+        item: await item.readAsBytes(),
+    };
+    for (final file in fresh.keys) {
+      await file.delete();
+    }
+    await primary.parent.delete();
+    await floor.parent.delete();
+    await expectLater(store.load(), blocked);
+    await expectLater(store.save(original), blocked);
+    expect(await vault.exists(), isFalse);
+    for (final entry in fresh.entries) {
+      await put(entry.key, entry.value);
+    }
+    expect((await store.load()).conversations.single.messages.single.id, 'retained');
+  });
+
+  test('live Saved recovery accepts a newer cumulative set for the same profile', () async {
+    final reader = open();
+    await reader.load();
+    await removeRow();
+    final current = await reader.load();
+    expect(current.conversations.single.messages.single.id, 'retained');
+    expect(reader.suppressSaved(me, 'forgotten'), isTrue);
+    await reader.save(current);
+    await checkRecovery();
+  });
+
+  test('a failed live recovery stays locked if the evidence disappears', () async {
+    await removeRow();
+    await legacySave(original);
+    final current = {
+      for (final item in [primary, mirror, floor, receipt])
+        item: await item.readAsBytes(),
+    };
+    final observer = open();
+    await primary.delete();
+    await mirror.delete();
+    await expectLater(observer.load(), blocked);
+    await floor.delete();
+    await receipt.delete();
+    await primary.parent.delete();
+    await floor.parent.delete();
+    await expectLater(observer.load(), blocked);
+    await expectLater(observer.save(original), blocked);
+    for (final entry in current.entries) {
+      await put(entry.key, entry.value);
+    }
+    final image = await observer.load();
+    expect(image.conversations.single.messages.single.id, 'retained');
+    expect(observer.suppressSaved(me, 'forgotten'), isTrue);
+  });
+
+  test('a live reader accepts a cumulative founder upgrade only forwards', () async {
+    await removeRow();
+    final observer = open();
+    await observer.load();
+    final earlier = {
+      for (final item in [primary, mirror, floor, receipt, vault])
+        item: await item.readAsBytes(),
+    };
+    final signed = me.copyWith(
+      accountKeyPublicBase64: 'signed',
+      accountUpgrade: {'proof': 'upgrade'},
+    );
+    final upgraded = (await store.load()).copyWith(identity: signed);
+    await store.save(upgraded);
+    store.stageSavedDeletion(signed, ['retained']);
+    await store.save(upgraded);
+    final image = await observer.load();
+    expect(image.conversations.single.messages, isEmpty);
+    for (final entry in earlier.entries) {
+      await put(entry.key, entry.value);
+    }
+    await expectLater(observer.load(), blocked);
+    await expectLater(observer.save(original), blocked);
+  });
+
+  IdentityRecord linkedPhone() => me.copyWith(
+    accountId: 'joined-account',
+    accountKeyPublicBase64: 'signed-on-another-device',
+    accountDeviceList: {'verified': true},
+  );
+
+  for (final stopAt in ['none', 'primary', 'receipt', 'retirement']) {
+    test('first Saved link resumes on the correct side of $stopAt', () async {
+      final linked = linkedPhone();
+      final image = (await store.load()).copyWith(identity: linked);
+      final previous = await receipt.readAsBytes();
+      store.bindSavedLink(me, image);
+      if (stopAt != 'none') {
+        final stop = switch (stopAt) {
+          'primary' => vault,
+          'receipt' => receipt,
+          _ => mirror,
+        };
+        final hold = await Directory('${stop.path}.tmp').create();
+        await expectLater(store.save(image), throwsA(isA<FileSystemException>()));
+        await hold.delete();
+        if (stopAt == 'primary') {
+          expect(await receipt.readAsBytes(), previous);
+          expect(await vault.readAsBytes(), oldVault);
+          final resumed = open();
+          final original = await resumed.load();
+          expect(original.identity!.accountId, me.accountId);
+          resumed.bindSavedLink(me, image);
+          await resumed.save(image);
+        } else if (stopAt == 'receipt') {
+          expect(await receipt.readAsBytes(), previous);
+        }
+      } else {
+        await store.save(image);
+      }
+      final fresh = open();
+      final reopened = await fresh.load();
+      expect(reopened.identity!.accountId, linked.accountId);
+      expect(reopened.conversations.single.messages, hasLength(2));
+      expect(await receipt.readAsBytes(), isNot(orderedEquals(previous)));
+      fresh.stageSavedDeletion(linked, ['forgotten']);
+      await fresh.save(reopened);
+      final again = open(restore: true);
+      final restored = await again.load();
+      expect(restored.conversations.single.messages.single.id, 'retained');
+      expect(again.suppressSaved(linked, 'forgotten'), isTrue);
+      expect(again.suppressSaved(me, 'forgotten'), isFalse);
+      await put(vault, oldVault);
+      await put(receipt, previous);
+      await expectLater(open().load(), blocked);
+    });
+  }
+
+  test('a first link cannot inherit staged, durable or intervening removals', () async {
+    final stale = open();
+    final linked = linkedPhone();
+    final image = (await stale.load()).copyWith(identity: linked);
+    stale.bindSavedLink(me, image);
+    store.stageSavedDeletion(me, ['forgotten']);
+    expect(() => store.bindSavedLink(me, image), throwsA(isA<SavedRecoveryRequired>()));
+    await store.save(original);
+    expect(() => store.bindSavedLink(me, image), throwsA(isA<SavedRecoveryRequired>()));
+    final latest = await vault.readAsBytes();
+    await expectLater(stale.save(image), blocked);
+    expect(await vault.readAsBytes(), latest);
+    await checkRecovery();
+  });
+
+  test('a first link requires unchanged installation keys and profile', () async {
+    final linked = linkedPhone();
+    for (final change in [
+      {'deviceId': 'other'},
+      {'publicKeyBase64': 'other-key'},
+      {'createdAt': '2026-03-01T00:00:00Z'},
+    ]) {
+      final other = IdentityRecord.fromJson({...linked.toJson(), ...change});
+      expect(
+        () => store.bindSavedLink(me, original.copyWith(identity: other)),
+        throwsA(isA<SavedRecoveryRequired>()),
+      );
+    }
+    await expectLater(store.save(original.copyWith(identity: linked)), blocked);
+    await checkRecovery(deleted: false);
+  });
+
+  test('a failed primary followed by an old deletion blocks a first-link retry', () async {
+    final joining = open();
+    final pending = (await joining.load()).copyWith(identity: linkedPhone());
+    joining.bindSavedLink(me, pending);
+    final stop = await Directory('${vault.path}.tmp').create();
+    await expectLater(joining.save(pending), throwsA(isA<FileSystemException>()));
+    await stop.delete();
+    await removeRow();
+    final latest = await vault.readAsBytes();
+    await expectLater(joining.save(pending), blocked);
+    expect(await vault.readAsBytes(), latest);
+    await checkRecovery();
+  });
+
+  test('signed replacements cannot pass as a first link, even when empty', () async {
+    final linked = linkedPhone();
+    final image = original.copyWith(identity: linked);
+    store.bindSavedLink(me, image);
+    await store.save(image);
+    store.checkSavedLink(linked, linked.accountId, linked.accountKeyPublicBase64!);
+    expect(
+      () => store.checkSavedLink(linked, 'another', 'another-key'),
+      throwsA(isA<SavedRecoveryRequired>()),
+    );
+    final latest = await open().load();
+    expect(latest.identity!.accountId, linked.accountId);
+  });
+
+  test('a stale second writer cannot discard a newer generation', () async {
+    final older = open();
+    final image = await older.load();
+    await removeRow();
+    older.stageSavedDeletion(me, ['retained']);
+    await expectLater(older.save(image), blocked);
+    await checkRecovery();
+  });
+
+  test(
+    'replacing account or device keys cannot inherit or overwrite evidence',
+    () async {
+      await removeRow();
+      for (final change in [
+        {'accountId': 'another'},
+        {'deviceId': 'other'},
+        {'publicKeyBase64': 'other-key'},
+        {'accountKeyPublic': 'replacement'},
+      ]) {
+        final replacement = IdentityRecord.fromJson({
+          ...me.toJson(),
+          ...change,
+        });
+        expect(store.suppressSaved(replacement, 'forgotten'), isFalse);
+        await expectLater(
+          store.save(original.copyWith(identity: replacement)),
+          blocked,
+        );
+      }
+      await checkRecovery();
+    },
+  );
+
+  test(
+    'same key and profile cannot import a different vault lineage',
+    () async {
+      await removeRow();
+      final held = await vault.readAsBytes();
+      await primary.delete();
+      await mirror.delete();
+      await floor.delete();
+      await vault.delete();
+      await File('${vault.path}.bak').delete();
+      await expectLater(open().load(), blocked);
+      await primary.parent.delete();
+      await floor.parent.delete();
+      await receipt.delete();
+      final another = open(trial: true);
+      await another.load();
+      await another.save(original);
+      await put(vault, held);
+      await expectLater(open().load(), blocked);
+    },
+  );
+
+  test('legacy V1 keeps every id and interrupted migration resumes', () async {
+    final owner = hashes.sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([
+              me.deviceId,
+              me.publicKeyBase64,
+              me.signingPublicKeyBase64,
+              me.accountId,
+              me.accountKeyPublicBase64,
+            ]),
+          ),
+        )
+        .toString();
+    final box = await Chacha20.poly1305Aead().encrypt(
+      utf8.encode(jsonEncode(['forgotten'])),
+      secretKey: SecretKey(await keys.readOrCreateKey()),
+      aad: utf8.encode('conest.saved.local.v1/$owner'),
+    );
+    await legacySave(original);
+    await receipt.delete();
+    await put(primary, box.concatenation());
+    await mirror.delete();
+    await floor.delete();
+    final stop = await Directory('${floor.path}.tmp').create();
+    await expectLater(open().load(), throwsA(isA<FileSystemException>()));
+    await stop.delete();
+    await checkRecovery();
+    expect(await floor.exists(), isTrue);
+  });
+
+  test(
+    'an unmarked existing profile must never implicitly enroll empty',
+    () async {
+      await legacySave(original);
+      await primary.delete();
+      await mirror.delete();
+      await floor.delete();
+      await expectLater(open(trial: true).load(), blocked);
+      await expectLater(open().load(), blocked);
+      await primary.parent.delete();
+      await floor.parent.delete();
+      await expectLater(open().load(), blocked);
+      await expectLater(open().save(original), blocked);
+      await receipt.delete();
+      await expectLater(open(restore: true).load(), blocked);
+      // Without any local enrollment evidence the ordinary legacy open
+      // is indistinguishable from a never-enrolled installation.
+      expect((await open().load()).identity?.deviceId, me.deviceId);
+    },
+  );
+
+  test(
+    'a fresh or stale store cannot write over an enrolled profile',
+    () async {
+      final stale = open();
+      final earlier = await stale.load();
+      await removeRow();
+      await expectLater(open().save(original), blocked);
+      await expectLater(stale.save(earlier), blocked);
+      final other = IdentityRecord.fromJson({
+        ...me.toJson(),
+        'createdAt': '2026-03-04T00:00:00Z',
+      });
+      await expectLater(
+        store.save(original.copyWith(identity: other)),
+        blocked,
+      );
+      expect(store.suppressSaved(other, 'forgotten'), isFalse);
+      await checkRecovery();
+    },
+  );
+
+  for (final problem in [
+    'missing',
+    'damaged',
+    'set',
+    'floor',
+    'other lineage',
+  ]) {
+    test('protected restore rejects invalid receipt ($problem)', () async {
+      await removeRow();
+      final current = await receipt.readAsBytes();
+      await legacySave(original);
+      final unchanged = await vault.readAsBytes();
+      switch (problem) {
+        case 'missing':
+          await receipt.delete();
+        case 'damaged':
+          await put(receipt, [...current]..last ^= 1);
+        case 'floor':
+          await put(receipt, await floor.readAsBytes());
+        case 'set':
+          await put(receipt, await primary.readAsBytes());
+        case 'other lineage':
+          final other = VaultStore(
+            vaultFileProvider: () async => File('${root.path}/other'),
+            keyProvider: keys,
+            enableSavedDeletionTrial: true,
+          );
+          await other.load();
+          await other.save(original);
+          await put(
+            receipt,
+            await File('${root.path}/other.saved-recovery').readAsBytes(),
+          );
+      }
+      final locked = open(restore: true);
+      await expectLater(locked.load(), blocked);
+      await expectLater(locked.save(original), blocked);
+      expect(locked.suppressSaved(me, 'anything'), isTrue);
+      expect(await vault.readAsBytes(), orderedEquals(unchanged));
+      await put(receipt, current);
+      final restored = await locked.load();
+      expect(restored.conversations.single.messages.single.id, 'retained');
+      expect(locked.suppressSaved(me, 'forgotten'), isTrue);
+    });
+  }
+
+  test(
+    'a separately retained receipt stops rollback of all vault copies',
+    () async {
+      final earlierReceipt = await receipt.readAsBytes();
+      final earlierFloor = await floor.readAsBytes();
+      await removeRow();
+      final latest = await primary.readAsBytes();
+      final retained = await receipt.copy('${root.path}/retained');
+      final locked = VaultStore(
+        vaultFileProvider: () async => vault,
+        keyProvider: keys,
+        requiredSavedReceipt: retained,
+      );
+      await legacySave(original);
+      await put(receipt, earlierReceipt);
+      await put(floor, earlierFloor);
+      await put(primary, oldSet);
+      await put(mirror, oldSet);
+      await expectLater(locked.load(), blocked);
+      await expectLater(locked.save(original), blocked);
+      expect(await receipt.readAsBytes(), earlierReceipt);
+      expect(await primary.readAsBytes(), oldSet);
+      await put(primary, latest);
+      await put(mirror, latest);
+      await receipt.delete();
+      final verified = await locked.load();
+      expect(verified.conversations.single.messages.single.id, 'retained');
+      expect(await receipt.exists(), isTrue);
+      await checkRecovery();
+    },
+  );
+
+  test('replacement cannot hide a newer pending receipt', () async {
+    final initial = await receipt.readAsBytes();
+    final previous = await floor.readAsBytes();
+    await removeRow();
+    final current = await receipt.readAsBytes();
+    await put(receipt, initial);
+    await put(File('${receipt.path}.tmp'), current);
+    await put(floor, previous);
+    await put(primary, oldSet);
+    await put(mirror, oldSet);
+    await put(vault, oldVault);
+    await expectLater(open().load(), blocked);
+    expect(await File('${receipt.path}.tmp').readAsBytes(), current);
+  });
+
+  test('a protected restore cannot initialize an empty profile', () async {
+    await store.clear();
+    final locked = open(trial: true, restore: true);
+    await expectLater(locked.load(), blocked);
+    await expectLater(locked.save(original), blocked);
+    expect(await vault.exists(), isFalse);
+  });
+
+  test(
+    'an exact rollback of every local copy cannot be identified locally',
+    () async {
+      final oldFloor = await floor.readAsBytes();
+      final oldReceipt = await receipt.readAsBytes();
+      await removeRow();
+      await put(vault, oldVault);
+      await put(primary, oldSet);
+      await put(mirror, oldSet);
+      await put(floor, oldFloor);
+      await expectLater(open().load(), blocked);
+      await expectLater(open(restore: true).load(), blocked);
+      await put(receipt, oldReceipt);
+      await checkRecovery(deleted: false);
+    },
+  );
+
+  test(
+    'clear removes the vault and both protected records before reuse',
+    () async {
+      await removeRow();
+      await store.clear();
+      for (final path in [primary, mirror, floor, receipt, vault]) {
+        expect(await path.exists(), isFalse);
+      }
+      await store.save(original);
+      await checkRecovery(deleted: false);
+    },
+  );
+}

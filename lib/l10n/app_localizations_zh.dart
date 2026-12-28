@@ -6976,4 +6976,37 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => '等待文件送达';
+
+  @override
+  String get devicesForwardTitle => '私密转发';
+
+  @override
+  String get devicesForwardScope => '你的设备可以相互转发加密私信和回执，不会共享文件或登录信息。';
+
+  @override
+  String get devicesForwardCost => '转发会占用此账号的额度，也可能消耗移动数据。另一台设备可以看到收件人和消息大小。';
+
+  @override
+  String get devicesForwardAccount => '本机账号';
+
+  @override
+  String get devicesForwardMerge => '合并';
+
+  @override
+  String get devicesForwardMergeHint => '保留两台设备的设置，按通常顺序投递。';
+
+  @override
+  String get devicesForwardRelayHint => '消息需要转发时，优先尝试这台已关联的设备。';
+
+  @override
+  String get devicesForwardReady => '可用';
+
+  @override
+  String get devicesForwardFailed => '无法保存更改。请检查设备和账号，然后重试。';
+
+  @override
+  String get devicesForwardStop => '停止与此设备之间的所有转发';
+
+  @override
+  String get devicesForwardStopHint => '这会取消排队转发的消息和回执。你可以稍后重新允许某个账号转发。';
 }

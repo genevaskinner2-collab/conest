@@ -19,6 +19,13 @@ abstract interface class MatrixNativeApi {
   Stream<Map<String, dynamic>> get events;
 }
 
+/// A library-backed client has a process-wide event queue. A service
+/// borrows a private connection to it for exactly one local profile.
+abstract interface class MatrixProfileApi implements MatrixNativeApi {
+  MatrixProfileApi forProfile();
+  void dispose();
+}
+
 class MatrixRoom {
   MatrixRoom({
     required this.roomId,
@@ -82,22 +89,23 @@ class MatrixClientService extends ChangeNotifier {
     required Future<({String path, String passphrase})> Function() store,
     required Future<void> Function(Map<String, dynamic>? session) onSession,
     void Function(Map<String, dynamic> event)? onToDevice,
-  }) : _api = api,
+  }) : _api = api is MatrixProfileApi ? api.forProfile() : api,
        _store = store,
        _onSession = onSession,
        _onToDevice = onToDevice {
-    _events = api.events.listen(_handleEvent);
+    _events = _api.events.listen(_handleEvent);
   }
 
-  final MatrixNativeApi _api;
+  MatrixNativeApi _api;
   final Future<({String path, String passphrase})> Function() _store;
   final Future<void> Function(Map<String, dynamic>? session) _onSession;
   final void Function(Map<String, dynamic> event)? _onToDevice;
-  late final StreamSubscription<Map<String, dynamic>> _events;
+  late StreamSubscription<Map<String, dynamic>> _events;
 
   MatrixClientState _state = MatrixClientState.signedOut;
   Map<String, dynamic>? _session;
   Object? _sessionIncarnation;
+  Object? _accountChange;
   Object? _revocationTurn;
   int _roomRequestSequence = 0;
   String? _lastError;
@@ -108,6 +116,8 @@ class MatrixClientService extends ChangeNotifier {
   final Set<String> _exhausted = {};
   Timer? _roomRefresh;
   MatrixOAuthLoopback? _browserSignIn;
+  Object? _browserOwner;
+  Object? _browserCancelled;
   final _verification = StreamController<Map<String, dynamic>>.broadcast();
 
   /// Interactive verification: `verification_request` (another session asks
@@ -164,15 +174,55 @@ class MatrixClientService extends ChangeNotifier {
 
   bool hasOlder(String roomId) => !_exhausted.contains(roomId);
 
+  // An interrupted login might already have installed a native client.
+  // Give the next attempt a fresh queue reader even if it is cancelled
+  // before ever sending a command of its own.
+  void _retirePendingConnection() {
+    if (_api case final MatrixProfileApi api) {
+      unawaited(_events.cancel());
+      api.dispose();
+      _api = api.forProfile();
+      _events = _api.events.listen(_handleEvent);
+    }
+  }
+
+  /// Called before resolving a new homeserver. A previous sign-in cannot
+  /// publish its session during discovery or after a cancelled replacement.
+  void supersedePendingSignIn() {
+    if (_disposed || _state != MatrixClientState.signingIn) return;
+    _accountChange = Object();
+    _sessionIncarnation = null;
+    _browserSignIn?.cancel();
+    _retirePendingConnection();
+    _setState(
+      _session == null ? MatrixClientState.signedOut : MatrixClientState.error,
+    );
+  }
+
+  Object _beginLogin() {
+    if (_disposed) throw StateError('Matrix is closed.');
+    if (_state == MatrixClientState.signingIn) _retirePendingConnection();
+    final owner = _accountChange = Object();
+    _browserSignIn?.cancel();
+    _revocationTurn = null;
+    _sessionIncarnation = null;
+    _roomRefresh?.cancel();
+    _setState(MatrixClientState.signingIn);
+    return owner;
+  }
+
+  bool _owns(Object owner) => !_disposed && identical(_accountChange, owner);
+
   Future<void> signInWithPassword({
     required String homeserver,
     required String user,
     required String password,
     String? deviceId,
   }) async {
-    _setState(MatrixClientState.signingIn);
+    final owner = _beginLogin();
     try {
       final store = await _store();
+      if (!_owns(owner)) return;
       final session = await _api.request('login_password', {
         'storePath': store.path,
         'passphrase': store.passphrase,
@@ -181,8 +231,9 @@ class MatrixClientService extends ChangeNotifier {
         'password': password,
         'deviceId': ?deviceId,
       });
-      await _started(session);
+      if (_owns(owner)) await _started(owner, session);
     } catch (error) {
+      if (!_owns(owner)) return;
       _fail(error);
       rethrow;
     }
@@ -198,12 +249,23 @@ class MatrixClientService extends ChangeNotifier {
     String? deviceId,
     Duration timeout = const Duration(minutes: 10),
   }) async {
-    _browserSignIn?.cancel();
-    _setState(MatrixClientState.signingIn);
-    final loopback = await MatrixOAuthLoopback.bind();
-    _browserSignIn = loopback;
+    final owner = _beginLogin();
+    _browserOwner = owner;
+    bool current() {
+      if (!_owns(owner)) return false;
+      if (identical(_browserCancelled, owner)) {
+        throw StateError('The browser sign-in was cancelled.');
+      }
+      return true;
+    }
+
+    MatrixOAuthLoopback? loopback;
     try {
+      loopback = await MatrixOAuthLoopback.bind();
+      if (!current()) return;
+      _browserSignIn = loopback;
       final store = await _store();
+      if (!current()) return;
       final started = await _api.request('oauth_start', {
         'storePath': store.path,
         'passphrase': store.passphrase,
@@ -211,6 +273,7 @@ class MatrixClientService extends ChangeNotifier {
         'redirectUri': loopback.redirectUri.toString(),
         'deviceId': ?deviceId,
       });
+      if (!current()) return;
       final url = Uri.parse(started['url'] as String);
       loopback.expectStateOf(url);
       await openUrl(url);
@@ -219,47 +282,71 @@ class MatrixClientService extends ChangeNotifier {
         onTimeout: () =>
             throw TimeoutException('The browser sign-in timed out.'),
       );
+      if (!current()) return;
       final session = await _api.request('oauth_finish', {
         'callbackUrl': callback.toString(),
       });
-      await _started(session);
+      if (!current()) return;
+      _browserOwner = null;
+      await _started(owner, session);
     } catch (error) {
-      unawaited(
-        _api
-            .request('oauth_abort')
-            .catchError((Object _) => <String, dynamic>{}),
-      );
+      if (!_owns(owner)) return;
+      if (_api is! MatrixProfileApi || !identical(_browserCancelled, owner)) {
+        unawaited(
+          _api
+              .request('oauth_abort')
+              .catchError((Object _) => <String, dynamic>{}),
+        );
+      }
+      if (identical(_browserCancelled, owner)) {
+        final cancelled = StateError('The browser sign-in was cancelled.');
+        _fail(cancelled);
+        throw cancelled;
+      }
       _fail(error);
       rethrow;
     } finally {
+      if (identical(_browserOwner, owner)) _browserOwner = null;
+      if (identical(_browserCancelled, owner)) _browserCancelled = null;
       if (identical(_browserSignIn, loopback)) _browserSignIn = null;
-      unawaited(loopback.close());
+      unawaited(loopback?.close());
     }
   }
 
   /// Stops waiting for the browser.
-  void cancelBrowserSignIn() => _browserSignIn?.cancel();
+  void cancelBrowserSignIn() {
+    final owner = _browserOwner;
+    if (owner == null || !_owns(owner) || identical(_browserCancelled, owner)) {
+      return;
+    }
+    _browserCancelled = owner;
+    _browserSignIn?.cancel();
+    _retirePendingConnection();
+  }
 
-  bool get browserSignInPending => _browserSignIn != null;
+  bool get browserSignInPending =>
+      _browserOwner != null && identical(_browserOwner, _accountChange);
 
   /// Resumes a stored session (startup, or migrating the carrier's device).
   Future<void> restore(Map<String, dynamic> session) async {
-    _setState(MatrixClientState.signingIn);
+    final owner = _beginLogin();
     try {
       final store = await _store();
+      if (!_owns(owner)) return;
       final restored = await _api.request('restore', {
         'storePath': store.path,
         'passphrase': store.passphrase,
         'session': session,
       });
-      await _started(restored);
+      if (_owns(owner)) await _started(owner, restored);
     } catch (error) {
+      if (!_owns(owner)) return;
       _fail(error);
       rethrow;
     }
   }
 
-  Future<void> _started(Map<String, dynamic> session) async {
+  Future<void> _started(Object owner, Map<String, dynamic> session) async {
     // A successful new login must not expose the preceding account's rooms.
     _clearLocal();
     final incarnation = Object();
@@ -267,19 +354,19 @@ class MatrixClientService extends ChangeNotifier {
     _session = session;
     try {
       await _onSession(session);
-      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       await _api.request('start_sync');
     } catch (_) {
-      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       rethrow;
     }
-    if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+    if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
     _lastError = null;
     _setState(MatrixClientState.ready);
     try {
       await refreshRooms();
     } catch (_) {
-      if (_disposed || !identical(_sessionIncarnation, incarnation)) return;
+      if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       rethrow;
     }
   }
@@ -288,7 +375,11 @@ class MatrixClientService extends ChangeNotifier {
   /// server cannot be reached the session is kept (it is still valid there)
   /// and the error is thrown; [force] drops it locally regardless.
   Future<void> signOut({bool force = false}) async {
+    if (_disposed) return;
+    final owner = _accountChange = Object();
+    _browserSignIn?.cancel();
     final store = await _store();
+    if (!_owns(owner)) return;
     final root = {'storePath': store.path};
     if (force) {
       await _api.request('forget', root).catchError((Object _) => _none);
@@ -296,6 +387,7 @@ class MatrixClientService extends ChangeNotifier {
       try {
         await _api.request('logout', root);
       } catch (error) {
+        if (!_owns(owner)) return;
         final text = '$error';
         if (text.contains('M_UNKNOWN_TOKEN')) {
           // Already revoked: nothing left to do on the server.
@@ -309,6 +401,7 @@ class MatrixClientService extends ChangeNotifier {
             'passphrase': store.passphrase,
             'session': _session,
           });
+          if (!_owns(owner)) return;
           await _api.request('logout', root);
         } else {
           _lastError = text;
@@ -317,8 +410,10 @@ class MatrixClientService extends ChangeNotifier {
         }
       }
     }
+    if (!_owns(owner)) return;
     _clearLocal();
     await _onSession(null);
+    if (!_owns(owner)) return;
     _setState(MatrixClientState.signedOut);
   }
 
@@ -701,6 +796,9 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   void _handleEvent(Map<String, dynamic> event) {
+    if (_disposed || (_accountChange != null && _sessionIncarnation == null)) {
+      return;
+    }
     switch (event['type']) {
       case 'sync':
         _lastError = null;
@@ -792,12 +890,14 @@ class MatrixClientService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _sessionIncarnation = null;
-    _revocationTurn = null;
-    _roomRequestSequence++;
+    _accountChange = null;
+    _clearLocal();
+    _state = MatrixClientState.signedOut;
+    _lastError = null;
     _roomRefresh?.cancel();
     _browserSignIn?.cancel();
     unawaited(_events.cancel());
+    if (_api case final MatrixProfileApi api) api.dispose();
     unawaited(_verification.close());
     super.dispose();
   }

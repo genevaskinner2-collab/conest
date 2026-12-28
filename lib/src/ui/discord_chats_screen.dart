@@ -6,6 +6,7 @@ import '../app_locales.dart';
 import '../discord/discord_client.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
+import 'courier_chat.dart';
 import 'route_visibility.dart';
 
 String discordChannelTitle(DcChannel channel) => switch (channel.kind) {
@@ -703,7 +704,6 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = l10nOf(context);
-    final theme = Theme.of(context);
     final client = _client;
     if (client == null) {
       return Scaffold(
@@ -721,13 +721,19 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
         ? null
         : TextButton(onPressed: _reload, child: Text(reloadLabel));
     return Scaffold(
-      appBar: AppBar(title: Text(discordChannelTitle(widget.channel))),
+      appBar: courierRoomHeader(
+        context,
+        network: 'Discord',
+        seed: 'discord:${widget.channel.id}',
+        title: discordChannelTitle(widget.channel),
+      ),
       body: Column(
         children: [
           if (messages.isNotEmpty && reload != null) reload,
           Expanded(
             child: ListView.builder(
               reverse: true,
+              padding: courierHistoryInsets,
               itemCount: messages.length + 1,
               itemBuilder: (context, index) {
                 if (messages.isEmpty) {
@@ -763,73 +769,43 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                 }
                 final message = messages[index];
                 final mine = message.authorId == client.selfId;
-                return Align(
-                  alignment: mine
-                      ? AlignmentDirectional.centerEnd
-                      : AlignmentDirectional.centerStart,
-                  child: GestureDetector(
-                    onLongPress: () => _menu(message),
-                    child: Container(
-                      key: ValueKey('discord-message-${message.id}'),
-                      margin: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 3,
-                      ),
-                      padding: const EdgeInsets.all(10),
-                      constraints: const BoxConstraints(maxWidth: 520),
-                      decoration: BoxDecoration(
-                        color: mine
-                            ? theme.colorScheme.primaryContainer
-                            : theme.colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (!mine)
-                            Text(
-                              message.author,
-                              style: theme.textTheme.labelSmall,
-                            ),
-                          if (message.text.isNotEmpty)
-                            SelectableText(message.text),
-                          for (final file in message.attachments)
-                            TextButton(
-                              onPressed: () {
-                                if (!_active ||
-                                    !client
-                                        .messagesOf(widget.channel.id)
-                                        .contains(message)) {
-                                  return;
-                                }
-                                widget.controller.openExternalUrl(
-                                  Uri.parse(file.url),
-                                );
-                              },
-                              child: Text(file.name.isEmpty ? '…' : file.name),
-                            ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (message.reactions.isNotEmpty)
-                                Text(
-                                  message.reactions.entries
-                                      .map((e) => '${e.key} ${e.value}')
-                                      .join('  '),
-                                ),
-                              if (message.edited)
-                                Padding(
-                                  padding: const EdgeInsets.only(left: 6),
-                                  child: Text(
-                                    l10n.xmppEdited,
-                                    style: theme.textTheme.labelSmall,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
+                return CourierRoomBubble(
+                  contentKey: ValueKey((message.id, message.text)),
+                  bubbleKey: ValueKey('discord-message-${message.id}'),
+                  outgoing: mine,
+                  time: message.at,
+                  previousTime: index + 1 < messages.length
+                      ? messages[index + 1].at
+                      : null,
+                  sender: mine ? null : message.author,
+                  onMenu: () => _menu(message),
+                  trailing: [if (message.edited) Text(l10n.xmppEdited)],
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (message.text.isNotEmpty) Text(message.text),
+                      for (final file in message.attachments)
+                        TextButton(
+                          onPressed: () {
+                            if (!_active ||
+                                !client
+                                    .messagesOf(widget.channel.id)
+                                    .contains(message)) {
+                              return;
+                            }
+                            widget.controller.openExternalUrl(
+                              Uri.parse(file.url),
+                            );
+                          },
+                          child: Text(file.name.isEmpty ? '…' : file.name),
+                        ),
+                      if (message.reactions.isNotEmpty)
+                        Text(
+                          message.reactions.entries
+                              .map((e) => '${e.key} ${e.value}')
+                              .join('  '),
+                        ),
+                    ],
                   ),
                 );
               },
@@ -853,30 +829,13 @@ class _DiscordChannelScreenState extends State<DiscordChannelScreen> {
                 }),
               ),
             ),
-          SafeArea(
-            child: Row(
-              children: [
-                const SizedBox(width: 12),
-                Expanded(
-                  child: TextField(
-                    key: const ValueKey('discord-composer'),
-                    controller: _text,
-                    onChanged: (_) => _draft = Object(),
-                    minLines: 1,
-                    maxLines: 5,
-                    decoration: InputDecoration(
-                      hintText: l10n.xmppMessageHint,
-                      border: InputBorder.none,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  key: const ValueKey('discord-send'),
-                  onPressed: _sending ? null : _send,
-                  icon: const Icon(Icons.send),
-                ),
-              ],
-            ),
+          CourierComposer(
+            controller: _text,
+            onSend: _sending ? null : _send,
+            fieldKey: const ValueKey('discord-composer'),
+            sendKey: const ValueKey('discord-send'),
+            hint: l10n.xmppMessageHint,
+            onChanged: (_) => _draft = Object(),
           ),
         ],
       ),

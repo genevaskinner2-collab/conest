@@ -10,6 +10,13 @@ class ChatTimeline {
 
   final MessengerController _controller;
   final ConversationRecord _chat;
+  // Only direct and Saved histories with an owned backing list can reuse
+  // search ordinals. Filtering and timestamp ordering are pure for them.
+  List<ChatMessage>? get immutableHistory =>
+      _chat.kind == ConversationKind.direct && _hasImmutableHistory(_chat)
+      ? _chat.messages
+      : null;
+
   // The list preview can prove that filtering and sorting would be no-ops.
   // Its weak key is the entire immutable conversation, including read marks.
   late final _preview = _controller._chatPreviews[_chat];

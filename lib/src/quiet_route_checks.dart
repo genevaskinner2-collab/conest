@@ -1,0 +1,96 @@
+import 'dart:async';
+
+/// One background route scan at a time. Interface transitions invalidate
+/// the old scan immediately. A burst owns one trailing timer and at most
+/// one pending scan while the previous asynchronous check unwinds.
+final class QuietRouteChecks {
+  QuietRouteChecks({required this.allowed, required this.run});
+
+  final bool Function() allowed;
+  final Future<void> Function(String reason, bool Function() current) run;
+
+  static const _settle = Duration(seconds: 5);
+  static const _interval = Duration(minutes: 30);
+  static const _cooldown = Duration(minutes: 10);
+  static const maxContacts = 5;
+
+  Timer? _timer;
+  Object _generation = Object();
+  Object? _active;
+  String? _pending;
+  DateTime? _lastPeriodic;
+  final _checkedAt = <String, DateTime>{};
+
+  Set<String> get checked => _checkedAt.keys.toSet();
+
+  bool due(String deviceId, DateTime now) {
+    final last = _checkedAt[deviceId];
+    return last == null || now.difference(last) >= _cooldown;
+  }
+
+  bool claim(String deviceId, DateTime now) {
+    if (!due(deviceId, now)) return false;
+    _checkedAt[deviceId] = now;
+    return true;
+  }
+
+  void forget(String deviceId) => _checkedAt.remove(deviceId);
+
+  /// Driven by existing upkeep. Idle devices acquire no new periodic timer.
+  void periodic(DateTime now) {
+    final last = _lastPeriodic;
+    if (last == null || now.isBefore(last)) {
+      _lastPeriodic = now;
+      return;
+    }
+    if (now.difference(last) < _interval) return;
+    _lastPeriodic = now;
+    if (_timer != null || _pending != null) return;
+    unawaited(_request('periodic'));
+  }
+
+  void networkChanged(String label, {required bool offline}) {
+    cancel();
+    if (offline) return;
+    _timer = Timer(_settle, () {
+      _timer = null;
+      unawaited(_request('network change ($label)'));
+    });
+  }
+
+  Future<void> _request(String reason) async {
+    if (!allowed()) return;
+    if (_active != null) {
+      _pending = reason;
+      return;
+    }
+    final turn = _active = _generation;
+    bool current() => identical(turn, _generation) && allowed();
+    try {
+      await run(reason, current);
+    } finally {
+      if (identical(turn, _active)) {
+        _active = null;
+        final pending = _pending;
+        _pending = null;
+        if (pending != null) unawaited(_request(pending));
+      }
+    }
+  }
+
+  void cancel() {
+    _generation = Object();
+    _timer?.cancel();
+    _timer = null;
+    _pending = null;
+  }
+
+  /// A different profile starts with its own cooldowns and cannot be held
+  /// up by a call belonging to the former profile.
+  void reset() {
+    cancel();
+    _active = null;
+    _lastPeriodic = null;
+    _checkedAt.clear();
+  }
+}

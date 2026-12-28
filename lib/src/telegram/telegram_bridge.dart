@@ -92,7 +92,16 @@ Map<String, Object?>? bridgeEventFor({
   required String from,
   required TelegramBridgeSettings settings,
 }) {
-  if (!settings.relays(chat)) return null;
+  if (!settings.relays(chat) ||
+      message.chatId != chat.id ||
+      chat.kind == TgChatKind.secret ||
+      chat.kind == TgChatKind.other ||
+      chat.id == 0 ||
+      message.id <= 0 ||
+      message.scheduled ||
+      message.sendState != TgSendState.sent) {
+    return null;
+  }
   final content = message.content;
   if (content.kind == TgContentKind.deleted) return null;
   var text = content.text;
@@ -137,6 +146,15 @@ class BridgedMessage {
   final String text;
   final DateTime at;
   final bool outgoing;
+
+  // Telegram timestamps have second precision. The message id breaks
+  // ties deterministically even across deliveries from multiple devices.
+  static int _compare(BridgedMessage a, BridgedMessage b) {
+    final time = a.at.compareTo(b.at);
+    if (time != 0) return time;
+    final length = a.id.length.compareTo(b.id.length);
+    return length == 0 ? a.id.compareTo(b.id) : length;
+  }
 }
 
 class BridgedChat {
@@ -145,14 +163,53 @@ class BridgedChat {
     required this.title,
     this.saved = false,
     List<BridgedMessage>? messages,
-    this.unread = 0,
-  }) : messages = messages ?? [];
+    int unread = 0,
+  }) : messages = messages ?? [] {
+    this.unread = unread;
+  }
 
   final String id;
   String title;
   bool saved;
   final List<BridgedMessage> messages;
-  int unread;
+  final _unread = <String>{};
+  bool _outOfOrder = false;
+  int get unread => _unread.length;
+
+  // Legacy saves contain the count alone. Only retained incoming rows
+  // can be unread. A local read clears all of them at once.
+  set unread(int count) {
+    _unread.clear();
+    _outOfOrder = false;
+    if (count <= 0) return;
+    for (final row in messages.reversed) {
+      if (!row.outgoing) _unread.add(row.id);
+      if (_unread.length == count) break;
+    }
+  }
+
+  bool _insert(BridgedMessage row) {
+    final full = messages.length >= TelegramBridgeInbox.maxMessagesPerChat;
+    if (full && BridgedMessage._compare(row, messages.first) <= 0) return false;
+    if (messages.any((m) => m.id == row.id)) return false;
+    var low = 0;
+    var high = messages.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      if (BridgedMessage._compare(messages[mid], row) < 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if (!row.outgoing) {
+      _unread.add(row.id);
+      if (low < messages.length) _outOfOrder = true;
+    }
+    messages.insert(low, row);
+    if (full) _unread.remove(messages.removeAt(0).id);
+    return true;
+  }
 }
 
 /// Messages relayed from the account's other devices, kept bounded and
@@ -187,15 +244,9 @@ class TelegramBridgeInbox {
       if (chats.length >= maxChats) return false;
       chat = chats[chatId] = BridgedChat(id: chatId, title: '');
     }
-    if (chat.messages.any((m) => m.id == id)) return false;
-    final title = event['title'];
-    if (title is String && title.isNotEmpty) {
-      chat.title = tdText(title, maxTelegramNameChars);
-    }
-    chat.saved = event['saved'] == true;
     final outgoing = event['out'] == true;
     final now = DateTime.now().toUtc();
-    chat.messages.add(
+    final added = chat._insert(
       BridgedMessage(
         id: id,
         from: tdText(event['from'], 100),
@@ -205,11 +256,14 @@ class TelegramBridgeInbox {
         outgoing: outgoing,
       ),
     );
-    chat.messages.sort((a, b) => a.at.compareTo(b.at));
-    while (chat.messages.length > maxMessagesPerChat) {
-      chat.messages.removeAt(0);
+    if (!added) return false;
+    if (chat.messages.last.id == id) {
+      final title = event['title'];
+      if (title is String && title.isNotEmpty) {
+        chat.title = tdText(title, maxTelegramNameChars);
+      }
+      chat.saved = event['saved'] == true;
     }
-    if (!outgoing) chat.unread++;
     return true;
   }
 
@@ -221,6 +275,8 @@ class TelegramBridgeInbox {
           'title': chat.title,
           'saved': chat.saved,
           'unread': chat.unread,
+          if (chat._outOfOrder && chat.unread > 0)
+            'unreadIds': chat._unread.toList(),
           'messages': [
             for (final m in chat.messages)
               {
@@ -246,13 +302,14 @@ class TelegramBridgeInbox {
         id: raw['id'] as String,
         title: tdText(raw['title'], maxTelegramNameChars),
         saved: raw['saved'] == true,
-        unread: raw['unread'] is int ? raw['unread'] as int : 0,
       );
+      final ids = <String>{};
       for (final m in (raw['messages'] as List).take(maxMessagesPerChat)) {
         if (m is! Map ||
             m['id'] is! String ||
             m['text'] is! String ||
-            DateTime.tryParse('${m['at']}') == null) {
+            DateTime.tryParse('${m['at']}') == null ||
+            !ids.add(m['id'] as String)) {
           continue;
         }
         chat.messages.add(
@@ -264,6 +321,19 @@ class TelegramBridgeInbox {
             outgoing: m['out'] == true,
           ),
         );
+      }
+      chat.messages.sort(BridgedMessage._compare);
+      final unreadIds = raw['unreadIds'];
+      if (unreadIds is List) {
+        final pending = unreadIds.take(maxMessagesPerChat).toSet();
+        chat._outOfOrder = true;
+        for (final row in chat.messages) {
+          if (!row.outgoing && pending.contains(row.id)) {
+            chat._unread.add(row.id);
+          }
+        }
+      } else {
+        chat.unread = raw['unread'] is int ? raw['unread'] as int : 0;
       }
       inbox.chats[chat.id] = chat;
     }
@@ -303,6 +373,23 @@ class TelegramBridgeBatcher {
   Timer? _scheduled;
 
   int get pending => _items.length;
+
+  /// Withdraw an edited or permanently deleted row before handoff.
+  void withdraw(int chatId, int messageId) {
+    if (_items.isEmpty) return;
+    final chat = '$chatId';
+    final id = '$messageId';
+    _items.removeWhere((item) {
+      final event = item.event;
+      if (event['chat'] != chat || event['id'] != id) return false;
+      _chars -= (event['text'] as String? ?? '').length + 300;
+      return true;
+    });
+    if (_items.isEmpty) {
+      _scheduled?.cancel();
+      _scheduled = null;
+    }
+  }
 
   void add(
     Map<String, Object?> event, {

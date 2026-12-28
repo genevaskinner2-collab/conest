@@ -45,7 +45,8 @@ final class XmppSlotRead {
     if (_started || _stop.isCompleted) return null;
     _started = true;
     final remaining = descriptor.expiresAtMs - nowMs();
-    if (slot.scheme != 'https' ||
+    if (descriptor.providerId != 'xmpp' ||
+        slot.scheme != 'https' ||
         slot.host.isEmpty ||
         slot.userInfo.isNotEmpty ||
         slot.hasFragment ||
@@ -72,6 +73,9 @@ final class XmppSlotRead {
         _stop.future.then((_) => null),
       ]);
       return bytes != null && authorized() ? bytes : null;
+    } on StateError {
+      // A retired client may reject a pending open or a late body read.
+      return null;
     } on Exception {
       // Transport failures may contain private slot addresses.
       return null;

@@ -256,6 +256,67 @@ void main() {
     },
   );
 
+  test('signed chain lookup never bridges a gap or accepts another id', () async {
+    final a = <GroupHistoryEvent>[];
+    for (var i = 1; i <= 8; i++) {
+      a.add(await event(sequence: i, previous: a.lastOrNull));
+    }
+    final foreign = await event(author: 'bob');
+    final fork = await event(sequence: 4, previous: a[2], payload: {'text': 'fork'});
+    var journal = await open();
+    Future<bool> onChain(GroupHistoryEvent candidate, {int? anchor, int? seq}) =>
+        journal.onSignedChain(
+          author: 'alice',
+          anchor: a.last.eventId,
+          anchorSequence: anchor ?? 8,
+          candidate: candidate.eventId,
+          sequence: seq ?? candidate.sequence,
+        );
+    Future<String?> missing() =>
+        journal.firstMissingPredecessor('alice', a.last.eventId);
+    try {
+      expect(await missing(), a.last.eventId);
+      expect(await onChain(a.first), isFalse);
+      for (final item in [foreign, a[7], a[5], a[4], a[0], a[2], a[1]]) {
+        await journal.append(item);
+      }
+      expect(await missing(), a[6].eventId);
+      expect(await onChain(a[6]), isTrue);
+      expect(await onChain(a[5]), isFalse);
+      expect(await onChain(a[0]), isFalse);
+      await journal.append(a[6]);
+      expect(await missing(), a[3].eventId);
+      expect(await onChain(a[3]), isTrue);
+      expect(await onChain(fork), isFalse);
+      expect(await onChain(a[3], anchor: 9), isFalse);
+      expect(await onChain(a[3], seq: 2), isFalse);
+      expect(await onChain(a[2]), isFalse);
+      expect(await journal.firstMissingPredecessor('bob', a[7].eventId), isNull);
+      await expectLater(journal.append(fork), throwsStateError);
+      expect(await missing(), a[3].eventId);
+      expect(await journal.rangesForAuthor('alice', afterSequence: 1), [
+        (start: 2, end: 3), (start: 5, end: 8),
+      ]);
+      await journal.close();
+      journal = await open();
+      expect(await missing(), a[3].eventId);
+      expect(await journal.append(a[3]), isTrue);
+      expect(await journal.append(a[3]), isFalse);
+      await journal.close();
+      journal = await open();
+      expect(await missing(), isNull);
+      for (final item in a) {
+        expect(await onChain(item), isTrue);
+      }
+      expect(await onChain(foreign), isFalse);
+      expect(await onChain(fork), isFalse);
+      expect(await journal.rangesForAuthor('alice'), [(start: 1, end: 8)]);
+      expect(await journal.rangesForAuthor('alice', afterSequence: 8), isEmpty);
+    } finally {
+      await journal.close();
+    }
+  });
+
   test('inventory gaps and page anchors survive late older history', () async {
     final a1 = await event();
     final a2 = await event(sequence: 2, previous: a1);

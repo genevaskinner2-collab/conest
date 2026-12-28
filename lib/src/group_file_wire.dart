@@ -23,6 +23,16 @@ class GroupFileWire {
   final _random = Random.secure();
   bool _closed = false;
 
+  /// Authorization may have awaited disk after the request timed out.
+  bool pending(String peer, String id) {
+    final request = _pending[id];
+    return !_closed &&
+        request != null &&
+        request.peer == peer &&
+        request.accepting &&
+        !request.result.isCompleted;
+  }
+
   Future<Uint8List> requestPiece(
     String peer,
     int index,
@@ -70,6 +80,7 @@ class GroupFileWire {
         await cancel(peer, id);
       } finally {
         _pending.remove(id);
+        request.drained.complete();
       }
     }
   }
@@ -102,26 +113,29 @@ class GroupFileWire {
     return true;
   }
 
-  void unavailable({required String peer, required String requestId}) {
-    final request = _pending[requestId];
-    if (request != null &&
-        request.peer == peer &&
-        !request.result.isCompleted) {
-      request.result.completeError(
-        StateError('Waiting for someone with this file.'),
-      );
+  bool unavailable({required String peer, required String requestId}) {
+    if (!pending(peer, requestId)) return false;
+    _pending[requestId]!.result.completeError(
+      StateError('Waiting for someone with this file.'),
+    );
+    return true;
+  }
+
+  /// Complete only the active requests. Their existing finally blocks own
+  /// cancellation and keep the window occupied until it has drained.
+  void interrupt({String? peer}) {
+    for (final request in _pending.values) {
+      if (peer != null && request.peer != peer) continue;
+      if (!request.accepting || request.result.isCompleted) continue;
+      request.accepting = false;
+      request.result.completeError(StateError('Group piece request retired.'));
     }
   }
 
-  void close() {
+  Future<void> close() async {
     _closed = true;
-    for (final request in _pending.values) {
-      if (!request.result.isCompleted) {
-        request.result.completeError(
-          StateError('Group file connection closed.'),
-        );
-      }
-    }
+    interrupt();
+    await Future.wait(_pending.values.map((request) => request.drained.future));
   }
 }
 
@@ -131,5 +145,6 @@ class _PieceRequest {
   final int index;
   final int length;
   final result = Completer<Uint8List>();
+  final drained = Completer<void>();
   bool accepting = true;
 }

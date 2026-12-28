@@ -1,0 +1,229 @@
+import 'dart:ffi';
+
+import 'matrix_native.dart' show conestNativeLibraryCandidates;
+
+typedef _Native =
+    Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
+typedef _Step = int Function(int, int, int, int, int, int, int);
+
+enum HistoryAction {
+  ignore,
+  advance,
+  complete,
+  persistNext,
+  persistLast,
+  retry,
+  cancel,
+}
+
+_Step? _load() {
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    // An older library has no history entry point. Never mix libraries.
+    if (!library.providesSymbol('conest_history_step_v1')) return null;
+    final step = library.lookupFunction<_Native, _Step>(
+      'conest_history_step_v1',
+      isLeaf: true,
+    );
+    if (step(0, 0, 0, 0, 0, 0, 0) != 1) {
+      throw StateError('History ABI mismatch');
+    }
+    return step;
+  }
+  return null;
+}
+
+/// One backend per isolate. Commands carry scalars only. All I/O runs on
+/// the asynchronous side of the boundary, with no native lock across await.
+class HistoryCore {
+  static final _Step? _native = _load();
+  static bool get isNative => _native != null;
+  int commands = 0;
+  int prepared = 0;
+  int acknowledged = 0;
+  int _serial = 0;
+  int get generation => _serial;
+  bool canReply(int generation, int dispatch) =>
+      _step(11, generation, 0, 0, dispatch) == 1;
+
+  int _step(
+    int op,
+    int a,
+    int b, [
+    int c = 0,
+    int d = 0,
+    int e = 0,
+    int f = 0,
+  ]) {
+    commands++;
+    final answer = (_native ?? _legacy)(op, a, b, c, d, e, f);
+    if (answer < 0) throw StateError('History command rejected');
+    return answer;
+  }
+
+  int nextGeneration() => _serial = _step(1, _serial, 0);
+  int admit(int active, int waiting, int count) =>
+      _step(2, active, waiting, count);
+  int ready(int active, int waiting) => _step(3, active, waiting);
+  int waitCapacity(int total, int peer) => _step(4, total, peer);
+  bool before(DateTime time, DateTime bound, int order) =>
+      _step(
+        5,
+        time.microsecondsSinceEpoch,
+        bound.microsecondsSinceEpoch,
+        order,
+      ) !=
+      0;
+  HistoryAction timeout(int generation, int tries, bool due, bool allowed) =>
+      HistoryAction.values[_step(
+        6,
+        generation,
+        tries,
+        0,
+        due ? 1 : 0,
+        allowed ? 1 : 0,
+      )];
+  HistoryAction prepare({
+    required int generation,
+    required int tries,
+    required int pending,
+    required int rows,
+    required int taken,
+    required bool saved,
+    required bool crossed,
+    required bool more,
+    required bool terminal,
+    required bool changed,
+  }) {
+    prepared++;
+    return HistoryAction.values[_step(
+      7,
+      generation,
+      tries,
+      pending,
+      rows,
+      taken,
+      (saved ? 1 : 0) |
+          (crossed ? 2 : 0) |
+          (more ? 4 : 0) |
+          (terminal ? 8 : 0) |
+          (changed ? 16 : 0),
+    )];
+  }
+
+  /// A whole authenticated bundle shares one writer transaction. Resolve
+  /// each receipt against live state *after* the exact write succeeds.
+  Future<void> commit<T>(
+    Iterable<T> pages,
+    Future<bool> Function() write,
+    void Function(T) acknowledge,
+  ) async {
+    if (await write()) {
+      for (final page in pages) {
+        acknowledge(page);
+      }
+    }
+  }
+
+  HistoryAction persisted(
+    int generation,
+    int pending,
+    int expected,
+    int marker,
+    bool current,
+    bool last,
+  ) {
+    acknowledged++;
+    return HistoryAction.values[_step(
+      8,
+      generation,
+      0,
+      pending,
+      expected,
+      marker,
+      (current ? 1 : 0) | (last ? 2 : 0),
+    )];
+  }
+
+  HistoryAction recover(
+    int generation,
+    int tries,
+    Duration age,
+    bool current,
+    bool allowed,
+  ) {
+    if (age.isNegative) return HistoryAction.cancel;
+    final action =
+        HistoryAction.values[_step(
+          9,
+          generation,
+          tries,
+          0,
+          age.inMilliseconds,
+          current ? 1 : 0,
+          allowed ? 1 : 0,
+        )];
+    if (action != HistoryAction.cancel && generation > _serial) {
+      _serial = generation;
+    }
+    return action;
+  }
+
+  bool lateReply(int active, int waiting, bool first, bool eligible) =>
+      _step(10, active, waiting, first ? 1 : 0, eligible ? 1 : 0) != 0;
+}
+
+// Compatibility implementation for builds without the V1 entry point.
+// Only selected when loading the library. A rejected command never falls back.
+int _legacy(int op, int a, int b, int c, int d, int e, int f) {
+  switch (op) {
+    case 1:
+      return a + 1;
+    case 2:
+      return (256 - a - b).clamp(0, c);
+    case 3:
+      return (4 - a).clamp(0, b);
+    case 4:
+      return (64 - a).clamp(0, (8 - b).clamp(0, 8));
+    case 5:
+      return a < b || (a == b && c < 0) ? 1 : 0;
+    case 6:
+      return e == 0
+          ? 6
+          : d == 0
+          ? 0
+          : b < 3
+          ? 5
+          : 6;
+    case 7:
+      final full = e >= ((f & 1) != 0 ? 5000 : 500);
+      final dirty = c != 0 || (f & 16) != 0;
+      if ((f & 2) != 0 || d > 100) return full && !dirty ? 6 : 0;
+      if (full || (f & 8) != 0) return dirty ? 4 : 2;
+      if ((f & 4) != 0) return dirty ? 3 : 1;
+      return 0;
+    case 8:
+      return a != d || c == 0 || c != e || (f & 1) == 0
+          ? 0
+          : (f & 2) != 0
+          ? 2
+          : 1;
+    case 9:
+      return a < 1 || b < 1 || b > 3 || d >= 86400000 || e == 0
+          ? 6
+          : f == 0
+          ? 0
+          : 5;
+    case 10:
+      return a == 0 && b == 0 && c != 0 && d != 0 ? 1 : 0;
+    case 11:
+      return a > 0 && a <= d ? 1 : 0;
+    default:
+      return -1;
+  }
+}

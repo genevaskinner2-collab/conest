@@ -5,11 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'discord_api.dart';
 import 'discord_client.dart';
 
-/// Owns the opt-in Discord client: the user's own account token, kept in
-/// the vault, used only for the client and never for the carrier.
-///
-/// Using a user token is against Discord's terms and the account may be
-/// banned. Turning it on needs the user to accept that, once, in words.
+/// Keeps legacy chat settings dormant. Only an injected offline directory
+/// can supply the chat model. The real API is reserved for bot transports.
 class DiscordService extends ChangeNotifier {
   DiscordService({
     required this.network,
@@ -27,13 +24,19 @@ class DiscordService extends ChangeNotifier {
 
   DiscordClient? get client => _client;
 
-  /// The user accepted the warning and turned the client on.
-  bool get enabled =>
-      readAccount()?['enabled'] == true && readAccount()?['accepted'] == true;
+  bool get supported => network.offlinePreview != null;
 
-  /// Turns the client on with [token], after [acceptedRisk]: the user read
-  /// that this is against Discord's terms and may get the account banned.
+  bool get enabled =>
+      supported &&
+      readAccount()?['enabled'] == true &&
+      readAccount()?['accepted'] == true;
+
+  /// Legacy acceptance never grants network access.
   Future<void> enable(String token, {required bool acceptedRisk}) async {
+    final preview = network.offlinePreview;
+    if (preview == null) {
+      throw UnsupportedError('Discord personal-account access is unavailable.');
+    }
     if (!acceptedRisk) {
       throw StateError(
         'Accept that this is against Discord\'s terms and may get your '
@@ -46,7 +49,7 @@ class DiscordService extends ChangeNotifier {
     }
     await stop();
     final client = DiscordClient(
-      api: network.api(trimmed, DiscordAuth.user),
+      api: preview(trimmed),
       pollInterval: network.pollInterval + const Duration(seconds: 2),
       log: log,
     );
@@ -61,8 +64,10 @@ class DiscordService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Starts the saved client, if the user turned it on.
+  /// Never read an old credential to start a personal account.
   Future<void> start() async {
+    final preview = network.offlinePreview;
+    if (preview == null) return;
     final account = readAccount();
     final token = account?['token'];
     if (_client != null ||
@@ -72,14 +77,14 @@ class DiscordService extends ChangeNotifier {
       return;
     }
     final client = DiscordClient(
-      api: network.api(token, DiscordAuth.user),
+      api: preview(token),
       pollInterval: network.pollInterval + const Duration(seconds: 2),
       log: log,
     );
     try {
       await client.start();
     } catch (error) {
-      log?.call('Discord client: start failed: $error');
+      log?.call('Discord preview failed (${error.runtimeType}).');
       client.dispose();
       return;
     }

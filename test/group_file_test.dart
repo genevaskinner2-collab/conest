@@ -372,6 +372,35 @@ void main() {
   );
 
   test(
+    'large group pieces stay immutable and detect damage before serving',
+    () async {
+      final root = await Directory.systemTemp.createTemp('group-piece-');
+      addTearDown(() => root.delete(recursive: true));
+      final bytes = Uint8List(512 * 1024 + 3)..[1] = 97;
+      final file = await File('${root.path}/source').writeAsBytes(bytes);
+      final manifest = await hashGroupFile(
+        path: file.path,
+        fileName: 'data.bin',
+        mimeType: 'application/octet-stream',
+      );
+      expect(manifest.pieceHashes.single, sha256.convert(bytes).toString());
+      final store = GroupFileStore(root: root, manifest: manifest);
+      final write = store.writePiece(0, bytes);
+      bytes[1] = 98;
+      await write;
+      expect((await store.readPiece(0))![1], 97);
+      final destination = await store.assemble();
+      expect((await destination.readAsBytes())[1], 97);
+      await expectLater(store.writePiece(0, bytes), throwsFormatException);
+      await File('${store.directory.path}/0.piece').writeAsBytes(bytes);
+      expect(await store.readPiece(0), isNull);
+      expect(await store.recover(), isEmpty);
+      await expectLater(store.assemble(), throwsStateError);
+      expect((await destination.readAsBytes())[1], 97);
+    },
+  );
+
+  test(
     'one-pass file hashing verifies pieces and detects changed content',
     () async {
       final root = await Directory.systemTemp.createTemp('group-file-');

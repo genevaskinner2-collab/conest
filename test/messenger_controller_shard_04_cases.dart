@@ -37,6 +37,7 @@ class _GroupPublicationVault extends _MemoryVaultStore {
 }
 
 void registerMessengerControllerShard04() {
+  _registerM29RelayFilesCases();
   const idleCases = [
     'direct',
     'lan',

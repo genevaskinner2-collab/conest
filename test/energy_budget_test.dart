@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:conest/src/energy_policy.dart';
 import 'package:conest/src/models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,8 +15,205 @@ class _Source implements PowerStateSource {
   Future<PowerState> read() async => state;
 }
 
+class _RetrySource implements PowerStateSource {
+  int reads = 0;
+  final ready = Completer<PowerState>();
+
+  @override
+  Future<PowerState> read() {
+    if (++reads == 1) throw StateError('unavailable');
+    return ready.future;
+  }
+}
+
 void main() {
   const net = NetworkCostClass.unmetered;
+
+  test(
+    'M42 a failed synchronous power read can retry and share one read',
+    () async {
+      final source = _RetrySource();
+      var now = DateTime.utc(2026, 9);
+      final policy = EnergyPolicy(
+        source: source,
+        now: () => now,
+        isPhone: false,
+      );
+      await policy.refresh();
+      expect(source.reads, 1);
+      expect(policy.modeFor(net), EnergyMode.limited);
+      now = now.subtract(const Duration(minutes: 5));
+      final a = policy.refresh();
+      final b = policy.refresh(force: true);
+      expect(b, same(a));
+      source.ready.complete(const PowerState(hasBattery: false));
+      await Future.wait([a, b]);
+      expect(source.reads, 2);
+      expect(policy.modeFor(net), EnergyMode.unconstrained);
+    },
+  );
+
+  test('M42 saver crossings rearm policy once per actual transition', () async {
+    final source = _Source();
+    final policy = EnergyPolicy(source: source, isPhone: false);
+    await policy.refresh();
+    final seen = <EnergyMode>[];
+    policy.onPowerChanged = () => seen.add(policy.modeFor(net));
+    for (final (percent, saver) in [
+      (20, false),
+      (19, false),
+      (18, false),
+      (20, true),
+      (20, false),
+      (21, false),
+      (21, true),
+    ]) {
+      source.state = PowerState(
+        hasBattery: true,
+        charging: false,
+        batteryPercent: percent,
+        batterySaver: saver,
+      );
+      await policy.refresh(force: true);
+    }
+    expect(seen, [EnergyMode.saver, EnergyMode.limited, EnergyMode.saver]);
+  });
+
+  test(
+    'M42 all power events preserve settings, fanout and quiet limits',
+    () async {
+      final expected = Platform.environment['CONEST_ENERGY_NATIVE'];
+      if (expected != null) expect(EnergyPolicy.isNative, expected == '1');
+      const flags = [null, true, false];
+      final source = _Source();
+      var cases = 0;
+      for (final phone in [true, false]) {
+        final policy = EnergyPolicy(source: source, isPhone: phone);
+        for (final battery in flags) {
+          for (final charging in flags) {
+            for (final percent in [null, 19, 20, 100]) {
+              for (final saver in [false, true]) {
+                source.state = PowerState(
+                  hasBattery: battery,
+                  charging: charging,
+                  batteryPercent: percent,
+                  batterySaver: saver,
+                );
+                await policy.refresh(force: true);
+                for (final setting in EnergyBudgetSetting.values) {
+                  policy.setting = setting;
+                  final effective = setting != EnergyBudgetSetting.automatic
+                      ? setting
+                      : phone || (battery == true && charging == false)
+                      ? EnergyBudgetSetting.cold
+                      : EnergyBudgetSetting.balanced;
+                  expect(policy.effectiveSetting, effective);
+                  for (final cost in NetworkCostClass.values) {
+                    final expensive =
+                        cost == NetworkCostClass.metered ||
+                        cost == NetworkCostClass.roaming;
+                    var mode = EnergyPolicy.modeOf(source.state, cost);
+                    if (effective == EnergyBudgetSetting.fast &&
+                        mode == EnergyMode.limited &&
+                        !expensive) {
+                      mode = EnergyMode.unconstrained;
+                    }
+                    final budget = mode == EnergyMode.saver
+                        ? EnergyBudget.saver
+                        : effective == EnergyBudgetSetting.cold
+                        ? EnergyBudget.cold
+                        : mode == EnergyMode.unconstrained
+                        ? EnergyBudget.full
+                        : effective == EnergyBudgetSetting.eco
+                        ? EnergyBudget.eco
+                        : EnergyBudget.reduced;
+                    final quiet =
+                        mode != EnergyMode.saver &&
+                        cost != NetworkCostClass.offline;
+                    expect(policy.modeFor(cost), mode);
+                    expect(policy.budgetFor(cost), same(budget));
+                    expect(policy.quietAllowed(cost, foreground: true), quiet);
+                    expect(
+                      policy.quietAllowed(cost, foreground: false),
+                      quiet && cost != NetworkCostClass.metered,
+                    );
+                    expect(
+                      policy.periodicAllowed(cost),
+                      quiet && mode == EnergyMode.unconstrained,
+                    );
+                    expect(
+                      policy.fanoutFor(cost, copiesAllowed: false),
+                      isA<SingleRouteFanout>(),
+                    );
+                    final fanout = policy.fanoutFor(cost, copiesAllowed: true);
+                    final group = policy.fanoutFor(
+                      cost,
+                      copiesAllowed: true,
+                      groupSize: 9,
+                    );
+                    if (budget.maxExtraCopies == 0) {
+                      expect(fanout, isA<SingleRouteFanout>());
+                      expect(group, isA<SingleRouteFanout>());
+                    } else {
+                      expect(
+                        fanout,
+                        mode == EnergyMode.unconstrained
+                            ? isA<AllRoutesFanout>()
+                            : isA<EscalatingFanout>(),
+                      );
+                      expect(group, isA<EscalatingFanout>());
+                    }
+                    cases++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      expect(cases, 2880);
+    },
+  );
+
+  test('M42 policy reads between power or setting events', () async {
+    final source = _Source();
+    final policy = EnergyPolicy(source: source, isPhone: false);
+    await policy.refresh();
+    int measure() {
+      var weight = 0;
+      for (final setting in EnergyBudgetSetting.values) {
+        policy.setting = setting;
+        for (var i = 0; i < 256; i++) {
+          final cost = NetworkCostClass.values[i & 3];
+          weight += policy.budgetFor(cost).pollFactor;
+          if (policy.quietAllowed(cost, foreground: false)) weight++;
+          if (policy.fanoutFor(cost, copiesAllowed: true)
+              is SingleRouteFanout) {
+            weight++;
+          }
+        }
+      }
+      return weight;
+    }
+
+    final first = measure();
+    for (var i = 0; i < 10; i++) {
+      measure();
+    }
+    var total = 0;
+    const rounds = 100;
+    final timer = Stopwatch()..start();
+    for (var i = 0; i < rounds; i++) {
+      total += measure();
+    }
+    timer.stop();
+    expect(total, rounds * first);
+    // ignore: avoid_print
+    print(
+      'M42_ENERGY native=${EnergyPolicy.isNative} events=${rounds * 5} '
+      'decisions=${rounds * 5 * 256} us=${timer.elapsedMicroseconds}',
+    );
+  });
 
   Future<EnergyPolicy> policy(
     _Source source,
@@ -64,10 +264,7 @@ void main() {
     final source = _Source();
     final fast = await policy(source, EnergyBudgetSetting.fast);
     expect(fast.modeFor(net), EnergyMode.unconstrained);
-    for (final costly in [
-      NetworkCostClass.metered,
-      NetworkCostClass.roaming,
-    ]) {
+    for (final costly in [NetworkCostClass.metered, NetworkCostClass.roaming]) {
       expect(fast.modeFor(costly), EnergyMode.limited, reason: costly.name);
       expect(fast.budgetFor(costly).pollFactor, greaterThan(1));
     }

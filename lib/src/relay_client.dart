@@ -12,11 +12,13 @@ import 'crypto_service.dart';
 import 'isolated_lab_pairing.dart' show IsolatedLabOrder;
 import 'models.dart';
 import 'native_ed25519.dart';
+import 'net/relay_subscription.dart';
 import 'relay_v2/borrowed_tls.dart';
 import 'relay_v2/noise_nk.dart';
 import 'relay_v2/session.dart';
 import 'relay_v2/udp_seal.dart';
 import 'relay_v2/websocket_channel.dart';
+import 'transfer/file_providers/relay_blob_reply.dart';
 
 part 'isolated_relay_contacts.dart';
 
@@ -156,7 +158,7 @@ class RelayClient {
   };
 
   /// The most a blob part carries (the relay's limit).
-  static const int blobPartBytes = 192 * 1024;
+  static const int blobPartBytes = RelayBlobReply.partBytes;
 
   /// Requests that read or acknowledge a mailbox (its owner's to make).
   static const Set<String> _ownedActions = {
@@ -584,8 +586,7 @@ class RelayClient {
       },
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
-    final have = result.body['have'];
-    return {if (have is List) ...have.whereType<String>()};
+    return RelayBlobReply.matching(result.body['have'], hashes);
   }
 
   /// Uploads [bytes] as a blob named by [hash] (its SHA-256, lowercase
@@ -646,8 +647,7 @@ class RelayClient {
       request: {'action': 'blob_delete', 'hashes': hashes},
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
-    final busy = result.body['busy'];
-    return {if (busy is List) ...busy.whereType<String>()};
+    return RelayBlobReply.matching(result.body['busy'], hashes);
   }
 
   /// The blob named by [hash], [size] bytes (the caller checks them).
@@ -664,8 +664,10 @@ class RelayClient {
     if (size <= 0 || size > 4 * 1024 * 1024) {
       throw ArgumentError('A blob is at most 4 MiB.');
     }
-    final out = BytesBuilder(copy: false);
-    while (out.length < size) {
+    // Ordinary 128 KiB sealed pieces need only the decoder's one buffer.
+    final out = size > blobPartBytes ? Uint8List(size) : null;
+    var offset = 0;
+    while (offset < size) {
       final result = await _sendRequest(
         host: host,
         port: port,
@@ -674,23 +676,18 @@ class RelayClient {
         request: {
           'action': 'blob_get',
           'hash': hash,
-          'offset': out.length,
-          'len': min(blobPartBytes, size - out.length),
+          'offset': offset,
+          'len': min(blobPartBytes, size - offset),
           'secret': secret,
         },
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
-      final data = result.body['data'];
-      if (data is! String || data.length > blobPartBytes * 2) {
-        throw StateError('The relay sent no blob data.');
-      }
-      final part = base64Decode(data);
-      if (part.isEmpty || out.length + part.length > size) {
-        throw StateError('The relay sent a blob of the wrong size.');
-      }
-      out.add(part);
+      final part = RelayBlobReply.part(result.body, size: size, offset: offset);
+      if (out == null) return part;
+      out.setRange(offset, offset + part.length, part);
+      offset += part.length;
     }
-    return out.takeBytes();
+    return out!;
   }
 
   Future<List<RelayEnvelope>> fetchEnvelopes({
@@ -1132,88 +1129,56 @@ class RelayClient {
     Duration heartbeat = const Duration(seconds: 30),
     String? expectedIdentityPublicKeyBase64,
   }) {
-    late final StreamController<RelayFetchBatch> controller;
-    StreamSubscription<Map<String, dynamic>>? inner;
-    Timer? beat;
-    controller = StreamController<RelayFetchBatch>(
-      // A slow consumer pauses the subscription instead of piling batches up.
-      onPause: () => inner?.pause(),
-      onResume: () => inner?.resume(),
-      onListen: () async {
-        try {
-          if (!supportsSubscribe(
-            host: host,
-            port: port,
-            protocol: protocol,
-            expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-          )) {
-            throw StateError('Relay does not take subscriptions.');
-          }
-          final endpoint = _validateEndpoint(host: host, port: port);
-          final known = _knownSessions(
-            endpoint.host,
-            endpoint.port,
-            expectedIdentityPublicKeyBase64!,
-          )!;
-          final session = await _sessionFor(
-            endpoint.host,
-            endpoint.port,
-            known,
+    return relaySubscription<RelayFetchBatch>(
+      heartbeat: heartbeat,
+      pulse: const RelayFetchBatch(envelopes: []),
+      open: (current) async {
+        if (!supportsSubscribe(
+          host: host,
+          port: port,
+          protocol: protocol,
+          expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+        )) {
+          throw StateError('Relay does not take subscriptions.');
+        }
+        final endpoint = _validateEndpoint(host: host, port: port);
+        final known = _knownSessions(
+          endpoint.host,
+          endpoint.port,
+          expectedIdentityPublicKeyBase64!,
+        )!;
+        final session = await _sessionFor(
+          endpoint.host,
+          endpoint.port,
+          known,
+          timeout,
+        );
+        if (!current()) return null;
+        if (known.mailboxAuth) {
+          await _proveMailbox(
+            session,
+            recipientDeviceId,
+            expectedIdentityPublicKeyBase64,
             timeout,
           );
-          if (known.mailboxAuth) {
-            await _proveMailbox(
-              session,
-              recipientDeviceId,
-              expectedIdentityPublicKeyBase64,
-              timeout,
-            );
-          }
-          if (controller.isClosed) return;
-          inner = session
-              .subscribe({
-                'action': 'subscribe',
-                'mailboxes': [recipientDeviceId],
-                'limit': limit.clamp(1, 128),
-                'lease_ms': leaseFor.inMilliseconds,
-              })
-              .listen(
-                (event) {
-                  if (event['subscribed'] != null) {
-                    controller.add(const RelayFetchBatch(envelopes: []));
-                    return;
-                  }
-                  controller.add(
-                    RelayFetchBatch(
-                      envelopes: _decodeEnvelopes(event),
-                      leaseId: event['lease_id'] as String?,
-                    ),
-                  );
-                },
-                onError: controller.addError,
-                onDone: () {
-                  beat?.cancel();
-                  unawaited(controller.close());
-                },
-              );
-          beat = Timer.periodic(heartbeat, (_) {
-            if (!controller.isClosed) {
-              controller.add(const RelayFetchBatch(envelopes: []));
-            }
-          });
-        } catch (error) {
-          if (!controller.isClosed) {
-            controller.addError(error);
-            unawaited(controller.close());
-          }
+          if (!current()) return null;
         }
-      },
-      onCancel: () async {
-        beat?.cancel();
-        await inner?.cancel();
+        return session.subscribe({
+          'action': 'subscribe',
+          'mailboxes': [recipientDeviceId],
+          'limit': limit.clamp(1, 128),
+          'lease_ms': leaseFor.inMilliseconds,
+        }).map((event) {
+          if (event['subscribed'] != null) {
+            return const RelayFetchBatch(envelopes: []);
+          }
+          return RelayFetchBatch(
+            envelopes: _decodeEnvelopes(event),
+            leaseId: event['lease_id'] as String?,
+          );
+        });
       },
     );
-    return controller.stream;
   }
 
   RelayV2Info? _knownSessions(String host, int port, String identity) {

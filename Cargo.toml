@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "native/conest_core",
   "native/conest_native",
   "native/conest_relay",
   "native/conest_relay_supervisor",

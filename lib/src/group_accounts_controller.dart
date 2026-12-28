@@ -50,7 +50,7 @@ final class GroupDeviceReview {
 extension GroupAccountsController on MessengerController {
   static const int _maxListsPerMessage = 16;
   static const int _maxCutoffsPerMessage = 64;
-  static const Duration _newAdminDeviceDelay = Duration(hours: 24);
+  static const _newAdminDeviceDelay = GroupAuthorityCore.adminProjectionDelay;
 
   /// Tests shorten the wait before the owner's app writes a record.
   @visibleForTesting
@@ -77,18 +77,32 @@ extension GroupAccountsController on MessengerController {
   /// Verified lists only enter a view: those stored are checked again
   /// against the key the group's signed record holds for the account.
   Future<void> _rebuildDeviceListViews() async {
-    for (final group in List.of(_snapshot.groups)) {
+    final pins = _pinnedLists;
+    final targets = <String, Map<String, List<DeviceListView>>>{};
+    for (final group in _snapshot.groups) {
       if (group.memberAccounts.isEmpty) continue;
       final view = _viewOf(group.groupId);
       for (final entry in group.memberAccounts) {
-        for (final digest in _pinnedLists.digests.take(512).toList()) {
-          final list = _pinnedLists.get(digest);
-          if (list == null || list.accountId != entry.accountId) continue;
-          if (!_pinnedLists.isVerified(digest, entry.accountKeyBase64)) {
-            if (!await list.verify(entry.accountKeyBase64)) continue;
-            _pinnedLists.markVerified(digest, entry.accountKeyBase64);
-          }
-          view.offerVerified(list, accountKey: entry.accountKeyBase64);
+        final keys = targets.putIfAbsent(entry.accountId, () => {});
+        keys.putIfAbsent(entry.accountKeyBase64, () => []).add(view);
+      }
+    }
+    // One pass over retained evidence. A global prefix can hide the newest
+    // revocation behind unrelated groups' older records on restart.
+    for (final digest in pins.digests.toList(growable: false)) {
+      final list = pins.get(digest);
+      if (list == null) continue;
+      final keys = targets[list.accountId];
+      if (keys == null) continue;
+      for (final MapEntry(key: key, value: views) in keys.entries) {
+        if (!pins.isVerified(digest, key)) {
+          final verified = await list.verify(key);
+          if (_disposed || !identical(pins, _pinnedLists)) return;
+          if (!verified) continue;
+          pins.markVerified(digest, key);
+        }
+        for (final view in views) {
+          view.offerVerified(list, accountKey: key);
         }
       }
     }
@@ -214,6 +228,7 @@ extension GroupAccountsController on MessengerController {
         for (final cert in view.effectiveCerts(
           entry,
           confirmNewDevices: signed.confirmNewDevices,
+          pins: _pinnedLists,
         )) {
           _deviceFirstSeenStore.putIfAbsent(
             '${signed.groupId}|${cert.deviceId}',
@@ -748,6 +763,7 @@ extension GroupAccountsController on MessengerController {
       }
     }
     _scheduleOwnerWriter(group.groupId);
+    _scheduleDeputy(group.groupId);
   }
 
   // ---- Joining a group that already has account members ----------------
@@ -960,6 +976,107 @@ extension GroupAccountsController on MessengerController {
     _announceOwnDeviceList(onlyGroup: group.groupId);
   }
 
+  /// A link is not a group admission. Once this account is in the signed
+  /// membership, its devices obtain content through authenticated group
+  /// history. Device-only memberships keep their legacy mirror path.
+  bool _hasGroupAccount(GroupRecord group) {
+    final me = identity;
+    return me != null &&
+        group.memberAccounts.any((entry) => entry.accountId == me.accountId);
+  }
+
+  bool _allowGroupGrant(GroupRecord group, String target) {
+    if (group.localRemovedAt != null ||
+        group.isDissolved ||
+        group.removedDeviceIds.contains(target)) {
+      return false;
+    }
+    if (!_hasGroupAccount(group)) return true;
+    final profile = group.memberProfileFor(target);
+    final cert = accountDevices?.deviceFor(target);
+    return profile != null &&
+        cert != null &&
+        group.hasActiveMember(target) &&
+        profile.accountId == identity?.accountId &&
+        cert.accountId == profile.accountId &&
+        cert.encryptionKeyBase64 == profile.publicKeyBase64 &&
+        cert.signingKeyBase64 == profile.signingPublicKeyBase64 &&
+        (cert.irohEndpointId ?? signingKeyHex(cert.signingKeyBase64)) ==
+            profile.irohEndpointId;
+  }
+
+  /// The authenticated link grant contains our verified account list.
+  /// Resolve an automatic sibling against that list in isolation, before
+  /// the group has a local journal or any of its historical lists.
+  /// Confirmation requires the exact approval pin, just as on a live join.
+  bool _allowAccountLinkGrant(GroupRecord incoming) {
+    final me = identity;
+    final own = accountDevices;
+    if (me == null ||
+        own == null ||
+        own.accountId != me.accountId ||
+        own.revoked.containsKey(me.deviceId)) {
+      return false;
+    }
+    final entry = incoming.memberAccounts
+        .where((e) => e.accountId == me.accountId)
+        .firstOrNull;
+    final cert = own.deviceFor(me.deviceId);
+    if (entry == null ||
+        entry.accountKeyBase64 != me.accountKeyPublicBase64 ||
+        entry.listVersion > own.version ||
+        (entry.listVersion == own.version &&
+            deviceListDigest(own) != entry.listDigest) ||
+        entry.excludedDeviceIds.contains(me.deviceId) ||
+        cert == null ||
+        _deviceIdentityConflicts(me.deviceId, cert)) {
+      return false;
+    }
+    if (incoming.confirmNewDevices &&
+        (!entry.approvedDeviceIds.contains(me.deviceId) ||
+            !_pinnedLists.isVerified(entry.listDigest, entry.accountKeyBase64) ||
+            !matchesGroupDevicePin(
+              cert,
+              _pinnedLists.pinnedListFor(entry)?.deviceFor(me.deviceId),
+            ))) {
+      return false;
+    }
+    final isolated = DeviceListView(groupId: incoming.groupId)
+      ..offerVerified(own, accountKey: entry.accountKeyBase64);
+    final resolved = resolveGroup(
+      incoming.signedView,
+      isolated,
+      pinnedLists: _pinnedLists,
+    );
+    return _allowGroupGrant(resolved.group, me.deviceId);
+  }
+
+  bool _allowGroupMirror(GroupRecord group, String target) =>
+      group.localRemovedAt == null &&
+      !_hasGroupAccount(group) &&
+      !group.hasActiveMember(target) &&
+      !group.removedDeviceIds.contains(target);
+
+  /// A raw account page has no admission checkpoints or author proof.
+  /// Never let that page replace a signed group pull. This also applies
+  /// to an older request or a queued page after a membership change.
+  bool _allowDelegatedHistory(String chat, {String? peer}) {
+    if (!chat.startsWith('group:')) return true;
+    final group = _groupById(chat.substring(6));
+    if (group == null ||
+        group.localRemovedAt != null ||
+        _hasGroupAccount(group) ||
+        !isActiveInGroup(group)) {
+      return false;
+    }
+    if (peer == null) return true;
+    if (group.removedDeviceIds.contains(peer)) return false;
+    if (group.hasActiveMember(identity!.deviceId)) {
+      return !group.hasActiveMember(peer);
+    }
+    return group.mirroredVia == peer;
+  }
+
   // ---- Passing events on between the devices of an account ---------------
 
   static const int _maxPokeIds = 16;
@@ -974,11 +1091,21 @@ extension GroupAccountsController on MessengerController {
 
   void setPassOnStepForTesting(Duration step) => _passOnStep = step;
 
+  @visibleForTesting
+  bool needsGroupCatchUpForTesting(String groupId, String peer) =>
+      _catchUpNeeded.contains(jsonEncode([groupId, peer]));
+
   /// The other effective devices of this device's own member account.
   List<String> _siblingsInGroup(GroupRecord group) {
     final me = _snapshot.identity;
     if (me == null ||
-        !group.memberAccounts.any((e) => e.accountId == me.accountId)) {
+        group.localRemovedAt != null ||
+        !group.hasActiveMember(me.deviceId) ||
+        !group.memberAccounts.any(
+          (e) =>
+              e.accountId == me.accountId &&
+              e.accountKeyBase64 == me.accountKeyPublicBase64,
+        )) {
       return const [];
     }
     return [
@@ -1008,43 +1135,83 @@ extension GroupAccountsController on MessengerController {
     final own = event.authorAccountId == me.accountId;
     final delay = own
         ? _haveDelay
-        : _passOnStep * _passOnPlace(groupId, group, event);
+        : _rankedPassOnDelay(groupId, siblings, event);
     for (final sibling in siblings) {
-      final key = '$groupId|$sibling';
+      if (event.authorDeviceId == sibling) continue;
+      final key = jsonEncode([groupId, sibling]);
       final queue = _passOnQueue[key];
-      if (queue == null && _passOnQueue.length >= _maxPassOnQueues) {
-        _catchUpNeeded.add(key);
+      if (queue == null &&
+          _passOnTimers.length >= _maxPassOnQueues &&
+          !_passOnTimers.containsKey(key)) {
+        _markGroupCatchUp(key);
         continue;
       }
       final ids = queue ?? (_passOnQueue[key] = <String>{});
       if (ids.length >= _maxPokeIds) {
         // More than a poke carries: the sibling is asked to catch up.
-        _catchUpNeeded.add(key);
+        _markGroupCatchUp(key);
       } else {
         ids.add(event.eventId);
       }
-      _passOnTimers[key]?.cancel();
-      _passOnTimers[key] = Timer(delay + _haveDelay, () => _flushPassOn(key));
+      // A stream of imports must not keep restarting the first wait.
+      _passOnTimers[key] ??= Timer(delay + _haveDelay, () => _flushPassOn(key));
     }
     // Tell the siblings this device has what it was told of, so they do not
     // poke it.
     if (!own) _queueHave(groupId, siblings, event.eventId);
   }
 
-  /// This device's place among the account's devices for passing on an event
-  /// of someone else: 0 for the best placed. Uses reach (who heard the
-  /// author lately) and the same ranking as the gateway.
-  int _passOnPlace(String groupId, GroupRecord group, GroupHistoryEvent event) {
-    final me = _snapshot.identity;
-    if (me == null) return 0;
+  /// Rank devices by who heard the author lately. Hearing a sibling
+  /// ourselves says nothing about that sibling hearing the author.
+  Duration _rankedPassOnDelay(
+    String groupId,
+    List<String> siblings,
+    GroupHistoryEvent event,
+  ) {
+    final me = _requireIdentity();
     final now = _now().toUtc();
     final scores = <String, RouteScore>{
-      me.deviceId: _routeScoreFor(me.deviceId, now),
-      for (final id in _siblingsInGroup(group)) id: _routeScoreFor(id, now),
+      me.deviceId: _routeScoreFor(event.authorDeviceId, now),
     };
+    for (final sibling in siblings) {
+      final report = _syncContactsAllowed ? _ownReach[sibling] : null;
+      final heard = report?.$2[event.authorDeviceId];
+      final elapsed = report == null ? null : now.difference(report.$1);
+      scores[sibling] = RouteScore(
+        heardAgo: heard == null || elapsed == null || elapsed.isNegative
+            ? null
+            : elapsed + Duration(seconds: heard),
+      );
+    }
     final ranked = rankGateways('$groupId|${event.authorDeviceId}', scores);
-    final index = ranked.indexOf(me.deviceId);
-    return index < 0 ? ranked.length : index;
+    final delay = passOnDelay(me.deviceId, ranked, step: _passOnStep);
+    return _passOnStep == Duration.zero ? delay : delay + _receivedSyncDelay;
+  }
+
+  void _markGroupCatchUp(String key) {
+    if (_catchUpNeeded.contains(key)) return;
+    if (_catchUpNeeded.length >= _maxPassOnQueues) {
+      _catchUpNeeded.remove(_catchUpNeeded.first);
+    }
+    _catchUpNeeded.add(key);
+  }
+
+  /// One coalesced retry after a fresh reach report, even when no newer
+  /// event ever arrives. No transport wait on the inbound path.
+  void _resumeGroupPassOn(String peer) {
+    if (_disposed || _catchUpNeeded.isEmpty) return;
+    for (final key in _catchUpNeeded) {
+      if (_passOnTimers.length >= _maxPassOnQueues) break;
+      if ((jsonDecode(key) as List).last == peer) {
+        _passOnTimers[key] ??= Timer(Duration.zero, () => _flushPassOn(key));
+      }
+    }
+  }
+
+  bool _isCurrentSibling(String groupId, String peer) {
+    if (_disposed) return false;
+    final group = _groupById(groupId);
+    return group != null && _siblingsInGroup(group).contains(peer);
   }
 
   RouteScore _routeScoreFor(String deviceId, DateTime now) {
@@ -1061,11 +1228,14 @@ extension GroupAccountsController on MessengerController {
 
   void _queueHave(String groupId, List<String> siblings, String eventId) {
     for (final sibling in siblings) {
-      final key = '$groupId|$sibling';
+      final key = jsonEncode([groupId, sibling]);
+      if (_haveQueue.length >= _maxPassOnQueues &&
+          !_haveQueue.containsKey(key)) {
+        continue;
+      }
       final pending = _haveQueue.putIfAbsent(key, () => <String>{});
       if (pending.length < _maxPokeIds) pending.add(eventId);
-      _haveTimers[key]?.cancel();
-      _haveTimers[key] = Timer(_haveDelay, () => _flushHave(key));
+      _haveTimers[key] ??= Timer(_haveDelay, () => _flushHave(key));
     }
   }
 
@@ -1073,7 +1243,8 @@ extension GroupAccountsController on MessengerController {
     _haveTimers.remove(key);
     final ids = _haveQueue.remove(key);
     if (_disposed || ids == null || ids.isEmpty) return;
-    final parts = key.split('|');
+    final parts = (jsonDecode(key) as List).cast<String>();
+    if (!_isCurrentSibling(parts.first, parts.last)) return;
     try {
       await _groupHistory.send(parts.first, parts.last, {
         'version': 1,
@@ -1091,17 +1262,16 @@ extension GroupAccountsController on MessengerController {
     final ids = _passOnQueue.remove(key);
     final catchUp = _catchUpNeeded.remove(key);
     if (_disposed) return;
-    final parts = key.split('|');
+    final parts = (jsonDecode(key) as List).cast<String>();
     final groupId = parts.first;
     final sibling = parts.last;
-    final group = _groupById(groupId);
-    if (group == null || !group.hasActiveMember(sibling)) return;
-    final theyHave = _haveFrom[key] ?? const <String>{};
+    final theyHave = _haveFrom.remove(key) ?? const <String>{};
+    if (!_isCurrentSibling(groupId, sibling)) return;
+    final session = _contactApprovalOwner;
     final wanted = [
       for (final id in ids ?? const <String>{})
         if (!theyHave.contains(id)) id,
     ];
-    _haveFrom.remove(key);
     if (wanted.isEmpty && !catchUp) return;
     try {
       await _groupHistory.send(groupId, sibling, {
@@ -1111,9 +1281,10 @@ extension GroupAccountsController on MessengerController {
         if (!catchUp) 'ids': wanted,
       });
     } catch (_) {
-      // Dropped: the sibling is asked to catch up the next time it can be
-      // reached (no timer: the next event for it, or its own start).
-      _catchUpNeeded.add(key);
+      if (identical(session, _contactApprovalOwner) &&
+          _isCurrentSibling(groupId, sibling)) {
+        _markGroupCatchUp(key);
+      }
     }
   }
 
@@ -1123,10 +1294,8 @@ extension GroupAccountsController on MessengerController {
     ContactRecord sender,
     Map<String, dynamic> message,
   ) async {
-    final me = _snapshot.identity;
-    if (me == null ||
-        group.memberProfileFor(sender.deviceId)?.accountId != me.accountId ||
-        !group.memberAccounts.any((e) => e.accountId == me.accountId)) {
+    if (sender.accountId != identity?.accountId ||
+        !_isCurrentSibling(group.groupId, sender.deviceId)) {
       return;
     }
     final type = message['type'];
@@ -1136,7 +1305,7 @@ extension GroupAccountsController on MessengerController {
         for (final id in raw.take(_maxPokeIds))
           if (id is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(id)) id,
     ];
-    final key = '${group.groupId}|${sender.deviceId}';
+    final key = jsonEncode([group.groupId, sender.deviceId]);
     switch (type) {
       case 'have':
         if (_haveFrom.length >= _maxPassOnQueues &&
@@ -1149,7 +1318,15 @@ extension GroupAccountsController on MessengerController {
         }
       case 'poke':
         if (ids.isEmpty) return;
+        final session = _contactApprovalOwner;
         final retained = await _groupHistory.retainedIdsOf(group.groupId, ids);
+        if (!identical(session, _contactApprovalOwner) ||
+            !_isCurrentSibling(group.groupId, sender.deviceId)) {
+          return;
+        }
+        for (final id in retained) {
+          _queueHave(group.groupId, [sender.deviceId], id);
+        }
         if (ids.every(retained.contains)) return;
         _scheduleGroupHistorySync(
           group.groupId,
@@ -1167,6 +1344,50 @@ extension GroupAccountsController on MessengerController {
 
   // ---- The gateway of an account (slow routes) ---------------------------
 
+  /// An ACK belongs to a specific pair of active devices. Re-read the
+  /// resolved group at the caller after any wait, including decryption.
+  bool _groupReceiptCurrent(GroupRecord group, ContactRecord contact) {
+    final me = identity;
+    if (me == null ||
+        _disposed ||
+        !conestActive ||
+        group.isDissolved ||
+        group.localRemovedAt != null ||
+        !group.hasActiveMember(me.deviceId) ||
+        !group.hasActiveMember(contact.deviceId)) {
+      return false;
+    }
+    final current = _groupMemberContact(group, contact.deviceId);
+    if (current == null ||
+        current.pendingVerification ||
+        current.replacedByDeviceId != null ||
+        current.accountId != contact.accountId ||
+        !MessengerController._sameKeys(current, contact)) {
+      return false;
+    }
+    // A direct contact's replacement keys cannot stand in for the
+    // device covered by the signed membership, even under the same id.
+    final profile = group.memberProfileFor(contact.deviceId);
+    if (profile == null) return group.memberAccounts.isEmpty;
+    return profile.publicKeyBase64 == contact.publicKeyBase64 &&
+        (profile.signingPublicKeyBase64 == null ||
+            profile.signingPublicKeyBase64 == contact.signingPublicKeyBase64) &&
+        (group.accountOf(contact.deviceId) == null ||
+            profile.accountId == contact.accountId);
+  }
+
+  /// A live envelope may claim a journal position before the signed row
+  /// is present. Until then every device still needs its own live copy.
+  bool _accountReadSignedGroupText(
+    GroupRecord group,
+    String deviceId,
+    ChatMessage message,
+  ) =>
+      message.groupHistoryEventId != null &&
+      !message.groupHistoryClaimed &&
+      message.groupFile == null &&
+      accountHasRead(group, deviceId, message.recipientStates);
+
   /// Whether a group message to [contact] waits for another device of the
   /// same member account: on routes that are not free, one device per account
   /// (the gateway, elected by reach) gets the message and passes it on; a
@@ -1177,6 +1398,13 @@ extension GroupAccountsController on MessengerController {
     ContactRecord contact,
     ChatMessage message,
   ) {
+    if (_accountReadSignedGroupText(group, contact.deviceId, message)) {
+      return true;
+    }
+    // A live-only message cannot be recovered through a journal poke.
+    if (message.groupHistoryEventId == null || message.groupHistoryClaimed) {
+      return false;
+    }
     final entry = group.accountOf(contact.deviceId);
     if (entry == null) return false;
     final devices = [
@@ -1212,9 +1440,20 @@ extension GroupAccountsController on MessengerController {
     if (_disposed ||
         me == null ||
         group == null ||
+        group.localRemovedAt != null ||
+        group.isDissolved ||
         group.ownerDeviceId == me.deviceId ||
         !group.memberDeviceIds.contains(me.deviceId) ||
         !group.memberAccounts.any((e) => e.accountId == me.accountId)) {
+      return;
+    }
+    final revoked = _deviceListViews[groupId]?.revoked(me.accountId);
+    if (revoked == null ||
+        !group.memberProfiles.any(
+          (profile) =>
+              profile.accountId == me.accountId &&
+              revoked.contains(profile.deviceId),
+        )) {
       return;
     }
     if (_groupDeputyTimers.containsKey(groupId)) return;
@@ -1231,79 +1470,65 @@ extension GroupAccountsController on MessengerController {
 
   Future<void> _runDeputy(String groupId) async {
     final me = _snapshot.identity;
+    final session = _contactApprovalOwner;
     final group = _groupById(groupId);
-    if (me == null ||
+    if (_disposed ||
+        session == null ||
+        me == null ||
         group == null ||
         group.localRemovedAt != null ||
         group.isDissolved ||
         group.ownerDeviceId == me.deviceId ||
-        await _groupHistory.isBehind(groupId)) {
+        !group.hasActiveMember(me.deviceId)) {
       return;
     }
-    final signed = group.signedView;
+    final history = _groupHistory;
+    final view = _viewOf(groupId);
+    final epoch = view.epoch;
+    bool sameClaim() =>
+        !_disposed &&
+        identical(session, _contactApprovalOwner) &&
+        identical(me, identity) &&
+        identical(history, _groupHistoryService) &&
+        identical(view, _deviceListViews[groupId]) &&
+        view.epoch == epoch;
+    final head = await history.currentMembership(groupId);
+    if (head == null ||
+        !sameClaim() ||
+        !identical(group, _groupById(groupId))) {
+      return;
+    }
+    // A profile announcement can change locally displayed capabilities.
+    // Elect from the signed projection, exactly as the validator will.
+    final signed = head.group;
     final entry = signed.memberAccounts
         .where((e) => e.accountId == me.accountId)
         .firstOrNull;
-    final view = _viewOf(groupId);
     final current = view.current(me.accountId);
     if (entry == null ||
         current == null ||
-        view.factsFor(entry).compromised ||
-        !signed.memberDeviceIds.contains(me.deviceId) ||
-        !signed.activeMemberDeviceIds.every(
-          (id) =>
-              signed
-                  .memberProfileFor(id)
-                  ?.featureCapabilities
-                  .contains(ApplicationCapability.groupAccountsV1) ==
-              true,
-        )) {
+        signed.membershipVersion != group.membershipVersion ||
+        entry.accountKeyBase64 != me.accountKeyPublicBase64 ||
+        current.version <= entry.listVersion ||
+        !view.canPinCurrent(entry, _pinnedLists) ||
+        // Older validators require a deputy to preserve all approvals.
+        // When an approved device left its list only the owner can re-pin.
+        entry.approvedDeviceIds.any((id) => current.deviceFor(id) == null)) {
       return;
     }
-    final revoked = view.revoked(me.accountId);
-    if (revoked.contains(me.deviceId)) return;
-    final mine = {
-      for (final p in signed.memberProfiles)
-        if (p.accountId == me.accountId && signed.hasActiveMember(p.deviceId))
-          p.deviceId,
-    };
-    final ownerRevoked =
-        entry.role == GroupAccountRole.owner &&
-        revoked.contains(signed.ownerDeviceId);
-    final drop = mine.intersection(revoked);
-    if (drop.isEmpty) return;
+    final deputy = GroupAuthorityCore.deputy(
+      signed,
+      entry,
+      view.revoked(me.accountId),
+    );
+    if (deputy == null || deputy.signer != me.deviceId) return;
+    // GroupRecord always includes its owner in memberDeviceIds. Transfer
+    // ownership first so removing the old owner cannot put it straight back.
+    final base = deputy.handoff
+        ? signed.copyWith(ownerDeviceId: me.deviceId)
+        : signed;
     final digest = _pinnedLists.put(current);
-    final now = _now().toUtc();
-    GroupRecord next;
-    if (ownerRevoked) {
-      final eligible = [
-        for (final id in mine)
-          if (id != signed.ownerDeviceId &&
-              signed.roleFor(id) == GroupMemberRole.admin &&
-              !revoked.contains(id) &&
-              !entry.excludedDeviceIds.contains(id))
-            id,
-      ]..sort();
-      if (eligible.isEmpty || eligible.first != me.deviceId) return;
-      next = _withoutDevices(signed, drop).copyWith(
-        ownerDeviceId: me.deviceId,
-        adminDeviceIds: [
-          for (final id in signed.adminDeviceIds)
-            if (id != me.deviceId && !drop.contains(id)) id,
-        ],
-      );
-    } else {
-      // One writer per account (the validator enforces it): the smallest
-      // projected device that is neither revoked nor the owner device. Two
-      // siblings signing alike would fork the group for good.
-      final designated = [
-        for (final id in mine)
-          if (id != signed.ownerDeviceId && !revoked.contains(id)) id,
-      ]..sort();
-      if (designated.isEmpty || designated.first != me.deviceId) return;
-      next = _withoutDevices(signed, drop);
-    }
-    next = next.copyWith(
+    final next = _withoutDevices(base, deputy.removed).copyWith(
       memberAccounts: [
         for (final held in signed.memberAccounts)
           held.accountId == entry.accountId
@@ -1311,26 +1536,32 @@ extension GroupAccountsController on MessengerController {
               : held,
       ],
       membershipVersion: signed.membershipVersion + 1,
-      updatedAt: now,
+      updatedAt: _now().toUtc(),
     );
-    // Read the head again right before signing: a record that arrived
-    // meanwhile (the owner's, a sibling's) makes this one a fork.
-    final head = await _groupHistory.currentMembership(groupId);
-    if (head == null ||
-        head.group.membershipVersion != signed.membershipVersion ||
-        _groupById(groupId)?.membershipVersion != signed.membershipVersion) {
-      return;
+    void validateDecision(String id) {
+      if (id != head.id ||
+          !sameClaim() ||
+          !identical(group, _groupById(groupId)) ||
+          !identical(current, view.current(me.accountId))) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
     }
+
     _persistPinnedLists();
-    await _commitGroupChange(next);
+    final stored = await _commitGroupChange(
+      next,
+      validateDecision: validateDecision,
+    );
+    _persistPinnedLists();
     await _persist('Updated the devices of ${next.title}.');
+    if (!sameClaim() || !identical(_groupById(groupId), stored)) return;
     await _sendGroupMembershipUpdate(
-      _groupById(groupId)!,
+      stored,
       targetDeviceIds: {
         ...next.activeMemberDeviceIds,
         ...signed.activeMemberDeviceIds,
       }.where((id) => id != me.deviceId).toList(),
-      reason: ownerRevoked ? 'transfer_ownership' : 'devices',
+      reason: deputy.handoff ? 'transfer_ownership' : 'devices',
     );
   }
 
@@ -1472,6 +1703,7 @@ extension GroupAccountsController on MessengerController {
   void _rearmOwnerWriters() {
     for (final group in _snapshot.groups) {
       _scheduleOwnerWriter(group.groupId);
+      _scheduleDeputy(group.groupId);
     }
   }
 
@@ -1543,6 +1775,7 @@ extension GroupAccountsController on MessengerController {
     if (me == null ||
         group == null ||
         group.ownerDeviceId != me.deviceId ||
+        !group.hasActiveMember(me.deviceId) ||
         group.localRemovedAt != null ||
         group.isDissolved) {
       return;
@@ -1717,6 +1950,11 @@ extension GroupAccountsController on MessengerController {
         continue;
       }
       final pinned = _pinnedLists.get(entry.listDigest);
+      if (signed.memberAccounts.contains(entry) &&
+          !view.canPinCurrent(entry, _pinnedLists)) {
+        entries.add(updated);
+        continue;
+      }
       // A list that names a device another member holds is not pinned: the
       // record would be refused. The claimant is ignored by the view.
       final taken = _claimedDevices(next, exceptAccountId: entry.accountId);
@@ -1728,18 +1966,17 @@ extension GroupAccountsController on MessengerController {
         for (final c in view.effectiveCerts(
           entry,
           confirmNewDevices: next.confirmNewDevices,
+          pins: _pinnedLists,
         ))
           c.deviceId: c,
       };
+      final active = next.activeMemberDeviceIds.toSet();
       final projectedIds = {
         for (final p in next.memberProfiles)
           if (p.accountId == entry.accountId &&
-              next.hasActiveMember(p.deviceId))
+              active.contains(p.deviceId))
             p.deviceId,
       };
-      final drop = projectedIds.difference(effective.keys.toSet())
-        ..remove(next.ownerDeviceId);
-      final add = <DeviceCert>[];
       final delayed =
           signed.confirmNewDevices && entry.role != GroupAccountRole.member;
       if (delayed) {
@@ -1758,46 +1995,41 @@ extension GroupAccountsController on MessengerController {
           continue;
         }
       }
-      for (final cert in effective.values) {
-        if (projectedIds.contains(cert.deviceId)) continue;
-        if (entry.role == GroupAccountRole.member) {
-          add.add(cert);
-          continue;
-        }
-        // A new device of an admin account reads and posts at once; the
-        // admin projection follows 24 hours after this app first saw it.
-        final first = _deviceFirstSeen['$groupId|${cert.deviceId}'];
-        final due = first?.add(_newAdminDeviceDelay);
-        if (due != null && !due.isAfter(now)) {
-          add.add(cert);
-        } else if (due != null) {
-          wakeAt = wakeAt == null || due.isBefore(wakeAt) ? due : wakeAt;
-        }
+      // An elevated role waits a full day even when the certificate
+      // already permits ordinary messages or was pinned during that wait.
+      final plan = GroupAuthorityCore.ownerProjection(
+        groupSize: active.length,
+        ownerId: next.ownerDeviceId,
+        projected: projectedIds,
+        effective: effective.keys.toList(growable: false),
+        role: entry.role,
+        newerList: current.version > entry.listVersion,
+        newRevocations: view.revoked(entry.accountId).any(
+          (id) => pinned?.revoked.containsKey(id) != true,
+        ),
+        now: now,
+        firstSeen: (id) => _deviceFirstSeen['$groupId|$id'],
+      );
+      if (plan == null) return;
+      final due = plan.wakeAt;
+      if (due != null && (wakeAt == null || due.isBefore(wakeAt))) {
+        wakeAt = due;
       }
-      final newRevocations = view
-          .revoked(entry.accountId)
-          .difference(pinned?.revoked.keys.toSet() ?? const <String>{});
-      // Also when the list was pinned meanwhile (the 24 hour wake of a new
-      // admin device falls due after its list was already pinned).
-      final needsPin =
-          drop.isNotEmpty || add.isNotEmpty || newRevocations.isNotEmpty;
-      if (!needsPin) {
+      if (!plan.pin) {
         entries.add(updated);
         continue;
       }
       // Revocation and compromise are read again at signing time.
-      if (drop.isNotEmpty) next = _withoutDevices(next, drop);
-      final room = 16 - next.activeMemberDeviceIds.length;
-      final added = add.take(room < 0 ? 0 : room).toList();
-      if (added.isNotEmpty) {
+      if (plan.removed.isNotEmpty) next = _withoutDevices(next, plan.removed);
+      if (plan.added.isNotEmpty) {
         final profiles = [
-          for (final cert in added)
+          for (final id in plan.added)
             ?profileFromCert(
-              cert,
-              announced: _siblingAnnounces[groupId]?[cert.deviceId],
+              effective[id]!,
+              announced: _siblingAnnounces[groupId]?[id],
             ),
         ];
-        if (delayed) {
+        if (entry.role != GroupAccountRole.member) {
           for (final profile in profiles) {
             final device = profile.deviceId;
             promotions.add((
@@ -1971,7 +2203,7 @@ extension GroupAccountsController on MessengerController {
     final taken = <String>{
       for (final id in signed.memberDeviceIds)
         if (!ownProjected.contains(id)) id,
-      signed.ownerDeviceId,
+      if (!ownProjected.contains(signed.ownerDeviceId)) signed.ownerDeviceId,
       ...signed.removedDeviceIds,
     };
     for (final other in signed.memberAccounts) {
@@ -2083,6 +2315,7 @@ extension GroupAccountsController on MessengerController {
     if (_disposed ||
         owner == null ||
         signed.memberDeviceIds.contains(deviceId) ||
+        !view.canPinCurrent(entry, _pinnedLists) ||
         _deviceIdentityConflicts(deviceId, cert) ||
         _groupAccountKeyConflicts(entry)) {
       throw StateError('The pending device changed. Refresh the group.');
@@ -2273,14 +2506,15 @@ extension GroupAccountsController on MessengerController {
       stored,
       targetDeviceIds: [
         ...next.activeMemberDeviceIds.where((id) => id != me.deviceId),
-        deviceId,
+        if (delayed) deviceId,
       ],
       reason: 'devices',
     );
   }
 
-  /// The owner turns device confirmation on or off. Turning it on approves
-  /// every device that is effective now.
+  /// Enabling confirmation approves every current device. Disabling it
+  /// must not silently approve any outstanding requests. Both actions are
+  /// bound to the exact membership and verified lists the owner saw.
   Future<void> setConfirmNewDevices(String groupId, bool on) async {
     final me = _requireIdentity();
     final group = _requireGroup(groupId);
@@ -2290,22 +2524,63 @@ extension GroupAccountsController on MessengerController {
     if (group.confirmNewDevices == on) return;
     final signed = group.signedView;
     final view = _viewOf(groupId);
+    final history = _groupHistory;
+    final session = _contactApprovalOwner;
+    final epoch = view.epoch;
+    bool sameClaim() =>
+        !_disposed &&
+        session != null &&
+        identical(session, _contactApprovalOwner) &&
+        identical(history, _groupHistoryService) &&
+        identical(identity, me) &&
+        identical(view, _deviceListViews[groupId]) &&
+        view.epoch == epoch;
+    void checkLists() {
+      if (!sameClaim() ||
+          !identical(group, _groupById(groupId)) ||
+          group.localRemovedAt != null ||
+          !group.hasActiveMember(me.deviceId)) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
+      for (final entry in signed.memberAccounts) {
+        if (!view.canPinCurrent(entry, _pinnedLists) ||
+            _groupAccountKeyConflicts(entry) ||
+            view.current(entry.accountId)!.devices.any(
+              (cert) => _deviceIdentityConflicts(cert.deviceId, cert),
+            )) {
+          throw StateError('The account devices changed. Refresh the group.');
+        }
+        if (!on && view.pendingCerts(entry).isNotEmpty) {
+          throw StateError('Review pending devices before turning off approval.');
+        }
+      }
+    }
+
+    checkLists();
+    final head = signed.memberAccounts.isEmpty
+        ? null
+        : await history.reviewMembershipHead(group);
+    void validateDecision(String? currentHead) {
+      if (head == null || head != currentHead) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
+      checkLists();
+    }
+
+    if (signed.memberAccounts.isNotEmpty) validateDecision(head);
     final entries = <GroupAccountMember>[];
     for (final entry in signed.memberAccounts) {
-      final current = view.current(entry.accountId);
-      if (!on || current == null) {
-        entries.add(entry.copyWith(approvedDeviceIds: const []));
-        continue;
-      }
+      final current = view.current(entry.accountId)!;
       entries.add(
         entry.copyWith(
           listVersion: current.version,
           listDigest: _pinnedLists.put(current),
           approvedDeviceIds: [
-            for (final cert in current.devices)
-              if (!view.revoked(entry.accountId).contains(cert.deviceId) &&
-                  !entry.excludedDeviceIds.contains(cert.deviceId))
-                cert.deviceId,
+            if (on)
+              for (final cert in current.devices)
+                if (!view.revoked(entry.accountId).contains(cert.deviceId) &&
+                    !entry.excludedDeviceIds.contains(cert.deviceId))
+                  cert.deviceId,
           ],
         ),
       );
@@ -2319,10 +2594,15 @@ extension GroupAccountsController on MessengerController {
       updatedAt: _now(),
     );
     _persistPinnedLists();
-    await _commitGroupChange(next);
+    final stored = await _commitGroupChange(
+      next,
+      validateDecision: head == null ? null : validateDecision,
+    );
+    if (head != null) _persistPinnedLists();
     await _persist('Changed device confirmation in ${next.title}.');
+    if (!sameClaim() || !identical(_groupById(groupId), stored)) return;
     await _sendGroupMembershipUpdate(
-      _groupById(groupId)!,
+      stored,
       targetDeviceIds: next.activeMemberDeviceIds
           .where((id) => id != me.deviceId)
           .toList(growable: false),

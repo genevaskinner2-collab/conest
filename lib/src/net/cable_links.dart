@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart'
     show ValueNotifier, listEquals, visibleForTesting;
 
+import '../local_relay_node.dart' show isLanDiscoveryAddress;
 import '../models.dart';
 import 'iroh_hint_book.dart';
 import 'link_interfaces.dart';
@@ -62,7 +63,9 @@ class RawPingSocket implements PingSocket {
 
   @override
   void send(List<int> bytes, String address, int port) {
-    _socket.send(bytes, InternetAddress(address), port);
+    if (_socket.send(bytes, InternetAddress(address), port) != bytes.length) {
+      throw const SocketException('Cable ping was not handed to the socket.');
+    }
   }
 
   @override
@@ -140,6 +143,8 @@ class CableLinks {
     bool Function()? enabled,
     this.onConfirmed,
     this.onDropped,
+    this.onFilePortWithdrawn,
+    this.onProbeRetired,
     this.networkChanged,
     this.log,
     bool androidFallback = false,
@@ -185,6 +190,13 @@ class CableLinks {
   /// Entries went with their link.
   final void Function(List<LinkEntry> removed)? onDropped;
 
+  /// The relay is still reachable but its authenticated reply no longer
+  /// offers the previously selected file endpoint.
+  final void Function(LinkEntry entry, int oldPort)? onFilePortWithdrawn;
+
+  /// Release the route-update correlation for a probe retired locally.
+  final void Function(String probeId, String deviceId)? onProbeRetired;
+
   /// A link that mattered vanished: Iroh should look at its paths again.
   final Future<void> Function()? networkChanged;
   final void Function(String message)? log;
@@ -203,6 +215,7 @@ class CableLinks {
   static const Duration _probeLife = Duration(seconds: 60);
   static const Duration _freshFor = Duration(minutes: 10);
   static const int _maxProbes = 4;
+  static const int _maxProbeHistory = 128;
 
   // Independent turns: a relist supersedes an earlier listing but the same
   // interface can continue to receive answers until its ping window closes.
@@ -221,14 +234,17 @@ class CableLinks {
   }
 
   final Map<int, String> _pingedAddresses = {};
+  final Map<int, LinkInterface> _binding = {};
   final Map<int, PingSocket> _openPings = {};
   final Map<int, StreamSubscription<PingDatagram>> _pingSubscriptions = {};
   final Map<int, Timer> _pingTimers = {};
   final Map<String, _PendingProbe> _pending = {};
+  final _linkProofs = Expando<LinkPorts>();
   final _probedAt = <(int, String, String), DateTime>{};
 
   /// Entries that found no room for their probe: asked when a place frees.
-  final List<LinkEntry> _waiting = [];
+  final _waiting = <({LinkEntry entry, DateTime? confirmedAt})>[];
+  Timer? _drainTimer;
   bool _draining = false;
   static const int _maxWaiting = 8;
   DateTime? _lastPingNowAt;
@@ -287,8 +303,10 @@ class CableLinks {
     final removed = table.dropMissingLinks(retained);
     _pingedAddresses.removeWhere((index, _) => !retained.contains(index));
     if (retained.length < previous.length) {
-      _pending.removeWhere((_, probe) => !retained.contains(probe.link.index));
-      _waiting.removeWhere((entry) => !retained.contains(entry.ifIndex));
+      _binding.removeWhere((index, _) => !retained.contains(index));
+      _retireProbes((probe) => !retained.contains(probe.link.index));
+      _waiting.removeWhere((row) => !retained.contains(row.entry.ifIndex));
+      if (_waiting.isEmpty) _cancelDrainTimer();
       _probedAt.removeWhere((key, _) => !retained.contains(key.$1));
       _evictedPingAt.removeWhere((index, _) => !retained.contains(index));
       for (final entry in removed) {
@@ -323,7 +341,9 @@ class CableLinks {
     if (_disposed || !_enabled()) return;
     final now = _now();
     final last = _lastPingNowAt;
-    if (last != null && now.difference(last) < _pingNowGap) return;
+    if (last != null && !last.isAfter(now) && now.difference(last) < _pingNowGap) {
+      return;
+    }
     _lastPingNowAt = now;
     if (_links.isEmpty) {
       await onLinksChanged();
@@ -341,13 +361,22 @@ class CableLinks {
         identical(owner, _lifetime) &&
         identical(link, _links[link.index]) &&
         _enabled();
-    if (!active() || _openPings.containsKey(link.index)) return;
+    if (!active() ||
+        _openPings.containsKey(link.index) ||
+        identical(_binding[link.index], link)) {
+      return;
+    }
+    _binding[link.index] = link;
     final PingSocket socket;
     try {
       socket = await _pingSockets(link.v4.first);
     } catch (error) {
+      if (!active()) return;
+      _pingedAddresses.remove(link.index);
       log?.call('Ping on ${link.name} not sent: $error');
       return;
+    } finally {
+      if (identical(_binding[link.index], link)) _binding.remove(link.index);
     }
     if (!active() || _openPings.containsKey(link.index)) {
       if (!identical(_openPings[link.index], socket)) socket.close();
@@ -355,21 +384,24 @@ class CableLinks {
     }
     _openPings[link.index] = socket;
     bool current() => active() && identical(_openPings[link.index], socket);
-    _pingSubscriptions[link.index] = socket.datagrams.listen((datagram) {
-      if (!current()) return;
-      try {
-        _feedBeacon(
-          Datagram(datagram.$1, InternetAddress(datagram.$2), datagram.$3),
-          link.index,
-        );
-      } catch (_) {
-        // A datagram that cannot be read is dropped like any beacon junk.
-      }
-    }, onError: (_) {});
-    _pingTimers[link.index] = Timer(_pingListens, () {
-      if (identical(_openPings[link.index], socket)) _closePing(link.index);
-    });
+    var sent = false;
     try {
+      _pingSubscriptions[link.index] = socket.datagrams.listen((datagram) {
+        if (!current()) return;
+        try {
+          _feedBeacon(
+            Datagram(datagram.$1, InternetAddress(datagram.$2), datagram.$3),
+            link.index,
+          );
+        } catch (_) {
+          // A datagram that cannot be read is dropped like any beacon junk.
+        }
+      }, onError: (_) {});
+      _pingTimers[link.index] = Timer(_pingListens, () {
+        if (!identical(_openPings[link.index], socket)) return;
+        if (!sent) _pingedAddresses.remove(link.index);
+        _closePing(link.index);
+      });
       socket.broadcastEnabled = true;
       final payloads = await _buildPing();
       for (final target in _broadcastTargets(link)) {
@@ -377,12 +409,22 @@ class CableLinks {
           if (!current()) return;
           try {
             socket.send(bytes, target, _beaconPort);
+            sent = true;
           } catch (_) {
             // Best effort, like every beacon.
           }
         }
       }
+      // The local relay can still be starting. An empty payload or an
+      // entirely failed send must not suppress the next real link event.
+      if (!sent && current()) {
+        _pingedAddresses.remove(link.index);
+        _closePing(link.index);
+      }
     } catch (error) {
+      if (!current()) return;
+      _pingedAddresses.remove(link.index);
+      _closePing(link.index);
       log?.call('Ping on ${link.name} not sent: $error');
     }
   }
@@ -432,23 +474,33 @@ class CableLinks {
     if (InternetAddress.tryParse(address)?.type != InternetAddressType.IPv4) {
       return false;
     }
-    final link =
-        (ifIndex == null ? null : _links[ifIndex]) ?? _linkFor(address);
+    if (!isLanDiscoveryAddress(address)) return false;
+    // A reply from a retired ping socket cannot move to another interface
+    // just because that interface happens to have the same subnet.
+    final link = ifIndex == null ? _linkFor(address) : _links[ifIndex];
     if (link == null) {
       _requestRelist();
       return false;
     }
     if (link.v4.contains(address)) return false;
     if (link.kind != LinkKind.cable && !isLinkScopedHost(address)) return false;
+    final dropped = <LinkEntry>[];
     final entry = table.observe(
       deviceId: deviceId,
       ifIndex: link.index,
       ifName: link.name,
       address: address,
       relayPort: relayPort,
+      dropped: dropped,
     );
+    if (dropped.isNotEmpty) _retireRoutes(dropped);
     if (entry == null) return false;
-    if (!entry.confirmed) _probe(entry);
+    final confirmed = entry.confirmedAt;
+    if (confirmed == null ||
+        confirmed.isAfter(entry.seenAt) ||
+        entry.seenAt.difference(confirmed) > _freshFor) {
+      _probe(entry);
+    }
     revision.value++;
     return true;
   }
@@ -460,23 +512,59 @@ class CableLinks {
 
   /// Whether [address] is a confirmed address of [deviceId].
   bool isConfirmedAddress(String deviceId, String address) =>
+      !_disposed &&
+      _enabled() &&
+      _isKnownDevice(deviceId) &&
       table.confirmedAddress(deviceId, address) != null;
+
+  /// The direct port in the authenticated answer that proved this address.
+  /// Older in-process callers can supply the peer's current port separately.
+  /// Such a port alone is insufficient to fail over to a different link.
+  LinkPorts? filePortsFor(LinkEntry entry) {
+    if (_disposed ||
+        !_enabled() ||
+        !_isKnownDevice(entry.deviceId) ||
+        !entry.confirmed ||
+        !identical(
+          table.confirmedAddress(entry.deviceId, entry.address),
+          entry,
+        )) {
+      return null;
+    }
+    final age = _now().difference(entry.confirmedAt!);
+    if (age.isNegative || age > _freshFor) return null;
+    return _linkProofs[entry] ?? hints.portsFor(entry.deviceId);
+  }
+
+  /// Only the freshest surviving interface proof can replace a lost file
+  /// endpoint. A later unauthenticated beacon cannot affect this ordering.
+  LinkEntry? replacementFileEntry(String deviceId) {
+    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return null;
+    LinkEntry? best;
+    for (final entry in table.confirmedFor(deviceId)) {
+      final link = _links[entry.ifIndex];
+      if (link == null ||
+          !link.pingable ||
+          link.name != entry.ifName ||
+          _linkProofs[entry]?.direct == null ||
+          filePortsFor(entry)?.direct == null) {
+        continue;
+      }
+      if (best == null || entry.confirmedAt!.isAfter(best.confirmedAt!)) {
+        best = entry;
+      }
+    }
+    return best;
+  }
 
   /// Whether this file endpoint still matches a recent peer proof on a
   /// listed cable interface and the peer's authenticated file port.
   bool isFreshFileEndpoint(String deviceId, String address, int port) {
-    if (_disposed ||
-        !_enabled() ||
-        table.isEmpty ||
-        hints.portsFor(deviceId)?.direct != port) {
-      return false;
-    }
+    if (_disposed || !_enabled() || table.isEmpty) return false;
+    // Two interfaces can have different ports. Only the exact challenge
+    // response proves an interface; a peer-wide hint can belong elsewhere.
     final entry = table.confirmedAddress(deviceId, address);
-    if (entry == null) return false;
-    final age = _now().difference(entry.confirmedAt!);
-    if (age.isNegative || age > _freshFor) {
-      return false;
-    }
+    if (entry == null || filePortsFor(entry)?.direct != port) return false;
     final link = _links[entry.ifIndex];
     return link != null &&
         link.kind == LinkKind.cable &&
@@ -507,14 +595,67 @@ class CableLinks {
   void _requestRelist() {
     final now = _now();
     final last = _lastRelistAt;
-    if (last != null && now.difference(last) < _relistGap) return;
+    if (last != null && !last.isAfter(now) && now.difference(last) < _relistGap) {
+      return;
+    }
     _lastRelistAt = now;
     watcher.note(LinkEventSource.manual);
   }
 
+  void _retireProbes(bool Function(_PendingProbe probe) retire) {
+    for (final id in _pending.keys.toList()) {
+      final probe = _pending[id];
+      if (probe == null || !retire(probe)) continue;
+      _pending.remove(id);
+      onProbeRetired?.call(id, probe.entry.deviceId);
+    }
+  }
+
   void _expirePending() {
+    if (_pending.isEmpty) return;
     final now = _now();
-    _pending.removeWhere((_, probe) => now.difference(probe.at) > _probeLife);
+    _retireProbes((probe) {
+      final age = now.difference(probe.at);
+      return age.isNegative || age >= _probeLife;
+    });
+  }
+
+  /// Check again at the actual transport handoff after invite sealing.
+  bool probeCurrent(String probeId, String deviceId, PeerEndpoint route) {
+    if (!awaitingReply(probeId, deviceId)) return false;
+    final pending = _pending[probeId];
+    return pending != null &&
+        pending.entry.address == route.host &&
+        pending.relayPort == route.port &&
+        route.kind == PeerRouteKind.lan &&
+        route.protocol == PeerRouteProtocol.tcp;
+  }
+
+  /// Validate the lifetime of an authenticated answer before using its
+  /// endpoint fields. Old and duplicate replies are not a fresh port hint.
+  bool awaitingReply(String probeId, String deviceId) {
+    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return false;
+    _expirePending();
+    final pending = _pending[probeId];
+    return pending != null &&
+        pending.entry.deviceId == deviceId &&
+        table.matchesProbe(pending.entry, pending.relayPort) &&
+        identical(pending.link, _links[pending.link.index]);
+  }
+
+  void _cancelDrainTimer() {
+    _drainTimer?.cancel();
+    _drainTimer = null;
+  }
+
+  void _scheduleDrain() {
+    if (_drainTimer != null || _waiting.isEmpty || _pending.isEmpty) return;
+    final wakeAt = _pending.values.first.at.add(_probeLife);
+    final delay = wakeAt.difference(_now());
+    _drainTimer = Timer(delay.isNegative ? Duration.zero : delay, () {
+      _drainTimer = null;
+      _drainWaiting();
+    });
   }
 
   void _probe(LinkEntry entry) {
@@ -527,15 +668,33 @@ class CableLinks {
     _expirePending();
     final key = (entry.ifIndex, entry.deviceId, entry.address);
     final last = _probedAt[key];
-    if (last != null && now.difference(last) < _probeGap) return;
+    if (last != null &&
+        !last.isAfter(now) &&
+        now.difference(last) < _probeGap) {
+      return;
+    }
+    // Probes may be renewed at 30 s but their replies are valid for 60 s.
+    // A replacement owns the only proof for this endpoint. Retire the
+    // previous correlation before considering the shared four-slot limit.
+    _retireProbes((probe) =>
+        identical(probe.link, link) &&
+        probe.entry.deviceId == entry.deviceId &&
+        probe.entry.address == entry.address);
+    if (!identical(owner, _lifetime) || !_enabled() || _disposed) return;
     if (_pending.length >= _maxProbes) {
       // No room now: asked when an answer, a failure or an expiry makes some.
-      final queued = _waiting.any(
-        (other) =>
-            other.deviceId == entry.deviceId && other.address == entry.address,
-      );
-      if (!queued && _waiting.length < _maxWaiting) _waiting.add(entry);
+      final queued = _waiting.any((other) => identical(other.entry, entry));
+      if (!queued && _waiting.length < _maxWaiting) {
+        _waiting.add((entry: entry, confirmedAt: entry.confirmedAt));
+        _scheduleDrain();
+      }
       return;
+    }
+    if (last == null && _probedAt.length >= _maxProbeHistory) {
+      _probedAt.removeWhere(
+        (_, at) => at.isAfter(now) || now.difference(at) >= _probeGap,
+      );
+      if (_probedAt.length >= _maxProbeHistory) return;
     }
     final id = _newProbeId();
     if (!_isKnownDevice(entry.deviceId) ||
@@ -546,19 +705,17 @@ class CableLinks {
       return;
     }
     _probedAt[key] = now;
-    if (_probedAt.length > 64) {
-      _probedAt.removeWhere((_, at) => now.difference(at) > _probeLife);
-    }
     final pending = _PendingProbe(entry, now, link);
     _pending[id] = pending;
     void failed() {
       if (!identical(_pending[id], pending)) return;
       _pending.remove(id);
+      onProbeRetired?.call(id, entry.deviceId);
       _drainWaiting();
     }
 
     unawaited(
-      _sendProbe(entry, id).then((sent) {
+      Future<bool>.sync(() => _sendProbe(entry, id)).then((sent) {
         if (!sent) failed();
       }, onError: (Object _) => failed()),
     );
@@ -567,26 +724,31 @@ class CableLinks {
   /// Asks the entries that waited for a place, while there is one. An entry
   /// that expired or was confirmed meanwhile is skipped.
   void _drainWaiting() {
-    if (_draining || _disposed) return;
+    if (_draining || _disposed || !_enabled()) return;
     _draining = true;
     try {
       _expirePending();
       while (_waiting.isNotEmpty && _pending.length < _maxProbes) {
-        final entry = _waiting.removeAt(0);
-        final live = table
-            .unconfirmedFor(entry.deviceId)
-            .any((other) => other.address == entry.address);
-        if (live) _probe(entry);
+        final row = _waiting.removeAt(0);
+        if (table.contains(row.entry) &&
+            row.confirmedAt == row.entry.confirmedAt) {
+          _probe(row.entry);
+        }
       }
     } finally {
       _draining = false;
+      if (_waiting.isEmpty) {
+        _cancelDrainTimer();
+      } else {
+        _scheduleDrain();
+      }
     }
   }
 
   /// The authenticated answer to probe [probeId] came from [deviceId]:
   /// the entry it was sent to is real. False for an unknown probe or
   /// another sender.
-  bool onProbeReply(String probeId, String deviceId) {
+  bool onProbeReply(String probeId, String deviceId, {LinkPorts? replyPorts}) {
     if (_disposed) return false;
     _expirePending();
     final pending = _pending[probeId];
@@ -594,9 +756,11 @@ class CableLinks {
     final owner = _lifetime;
     _pending.remove(probeId);
     _drainWaiting();
+    final dropped = <LinkEntry>[];
     final entry = table.confirmProbe(
       pending.entry,
       pending.relayPort,
+      dropped: dropped,
       current: () =>
           _isKnownDevice(deviceId) &&
           _enabled() &&
@@ -605,18 +769,31 @@ class CableLinks {
           identical(_links[pending.link.index], pending.link),
     );
     if (entry == null) return false;
+    final oldPort = _linkProofs[entry]?.direct;
+    _linkProofs[entry] = replyPorts;
+    if (dropped.isNotEmpty) _retireRoutes(dropped);
+    if (_disposed || !identical(owner, _lifetime)) return false;
+    if (oldPort != null && replyPorts != null && replyPorts.direct == null) {
+      onFilePortWithdrawn?.call(entry, oldPort);
+      if (_disposed || !identical(owner, _lifetime)) return false;
+    }
     onConfirmed?.call(entry);
+    if (_disposed || !identical(owner, _lifetime)) return false;
     revision.value++;
     return true;
   }
 
   /// Relay routes to [deviceId] over confirmed links (never unconfirmed).
   List<PeerEndpoint> candidateRoutes(String deviceId) =>
-      table.candidateRoutes(deviceId);
+      _disposed || !_enabled() || !_isKnownDevice(deviceId)
+          ? const []
+          : table.candidateRoutes(deviceId);
 
   /// Where to answer a cable probe: every entry held for [deviceId].
   List<PeerEndpoint> replyRoutes(String deviceId) =>
-      table.replyRoutes(deviceId);
+      _disposed || !_enabled() || !_isKnownDevice(deviceId)
+          ? const []
+          : table.replyRoutes(deviceId);
 
   /// Confirmed hosts with a sign of life in the last 10 minutes: a beacon, a
   /// delivery over them, or [healthyAt] (when the route last answered a
@@ -625,14 +802,27 @@ class CableLinks {
     String deviceId, {
     DateTime? Function(PeerEndpoint route)? healthyAt,
   }) {
+    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return const [];
     final now = _now();
     final fresh = <FreshHost>[];
     for (final entry in table.confirmedFor(deviceId)) {
       var at = entry.seenAt;
       final healthy = healthyAt?.call(entry.route);
-      if (healthy != null && healthy.isAfter(at)) at = healthy;
-      if (now.difference(at) <= _freshFor) {
-        fresh.add(FreshHost(entry.address, at));
+      // Discard a clock-skewed health check before comparing evidence.
+      // It cannot refresh a stale cable or hide a valid authenticated reply.
+      if (healthy != null && !healthy.isAfter(now) && healthy.isAfter(at)) {
+        at = healthy;
+      }
+      final age = now.difference(at);
+      if (!age.isNegative && age <= _freshFor) {
+        // A separate cable may have proved a different Iroh port more
+        // recently. Keep this address paired with its own reply.
+        final proof = entry.confirmedAt;
+        final recent = proof != null &&
+            !proof.isAfter(now) &&
+            now.difference(proof) <= IrohHintBook.portsTtl;
+        fresh.add(FreshHost(entry.address, at,
+            iroh4: recent ? _linkProofs[entry]?.iroh4 : null));
       }
     }
     return fresh;
@@ -642,6 +832,18 @@ class CableLinks {
 
   final Map<String, int> _failures = {};
   final Map<int, DateTime> _evictedPingAt = {};
+
+  /// Eviction, reassigned leases and bounded table replacement retire the
+  /// old file endpoint and outstanding reprobes just as an unplug does.
+  void _retireRoutes(List<LinkEntry> removed) {
+    for (final entry in removed) {
+      _failures.remove('${entry.address}:${entry.relayPort}');
+    }
+    _retireProbes((probe) => removed.contains(probe.entry));
+    _waiting.removeWhere((row) => removed.contains(row.entry));
+    _drainWaiting();
+    onDropped?.call(removed);
+  }
 
   /// How a delivery or health check over [route] went. A confirmed entry
   /// whose route fails three times in a row is dropped (a beacon or a new
@@ -674,13 +876,15 @@ class CableLinks {
       if (gone != null) removed.add(gone);
     }
     if (removed.isEmpty) return;
-    onDropped?.call(removed);
+    _retireRoutes(removed);
+    if (_disposed || !_enabled()) return;
     final now = _now();
     for (final ifIndex in removed.map((entry) => entry.ifIndex).toSet()) {
       final link = _links[ifIndex];
       final last = _evictedPingAt[ifIndex];
       if (link == null || !link.pingable) continue;
-      if (last != null && now.difference(last) < const Duration(seconds: 30)) {
+      if (last != null && !last.isAfter(now) &&
+          now.difference(last) < _probeGap) {
         continue;
       }
       _evictedPingAt[ifIndex] = now;
@@ -708,10 +912,13 @@ class CableLinks {
         },
       ),
     ];
+    final proved = {for (final host in fresh) host.host};
     for (final route in lanHints) {
+      if (proved.contains(route.host)) continue;
       final health = healthOf(route);
       if (health == null ||
           !health.available ||
+          health.checkedAt.isAfter(now) ||
           now.difference(health.checkedAt) > _freshFor) {
         continue;
       }
@@ -726,20 +933,39 @@ class CableLinks {
 
   /// The ports a contact told us in an encrypted route update.
   void notePorts(String deviceId, Object? json) {
+    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return;
     final ports = LinkPorts.tryParse(json);
     if (ports != null) hints.notePorts(deviceId, ports);
   }
 
-  /// Forgets everything learned (a vault reset), and keeps working.
-  void reset() {
+  void forgetDevice(String deviceId) {
+    if (_disposed) return;
+    final removed = table.forgetDevice(deviceId);
+    hints.forgetDevice(deviceId);
+    _retireProbes((probe) => probe.entry.deviceId == deviceId);
+    _waiting.removeWhere((row) => row.entry.deviceId == deviceId);
+    _probedAt.removeWhere((key, _) => key.$2 == deviceId);
+    for (final entry in removed) {
+      _failures.remove('${entry.address}:${entry.relayPort}');
+    }
+    _drainWaiting();
+    if (removed.isEmpty) return;
+    onDropped?.call(removed);
+    if (!_disposed) revision.value++;
+  }
+
+  void _clear() {
     _lifetime = Object();
     _listing = null;
+    _links = {};
+    _binding.clear();
+    _cancelDrainTimer();
     for (final index in _openPings.keys.toList()) {
       _closePing(index);
     }
     table.clear();
     hints.clear();
-    _pending.clear();
+    _retireProbes((_) => true);
     _waiting.clear();
     _probedAt.clear();
     _failures.clear();
@@ -747,21 +973,23 @@ class CableLinks {
     _pingedAddresses.clear();
     _lastPingNowAt = null;
     _lastRelistAt = null;
-    revision.value++;
+  }
+
+  /// Forgets everything learned (a vault reset), and keeps working.
+  void reset() {
+    if (_disposed) return;
+    watcher.cancelPending();
+    final removed = confirmedEntries;
+    _clear();
+    if (removed.isNotEmpty) onDropped?.call(removed);
+    if (!_disposed) revision.value++;
   }
 
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
-    _listing = null;
     watcher.dispose();
-    for (final index in _openPings.keys.toList()) {
-      _closePing(index);
-    }
-    table.clear();
-    hints.clear();
-    _pending.clear();
-    _waiting.clear();
-    _probedAt.clear();
+    _clear();
     revision.dispose();
   }
 }

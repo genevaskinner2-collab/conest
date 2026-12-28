@@ -83,6 +83,15 @@ enum ApplicationCapability {
   /// instead of resending the same bytes, so a receiver need not reset its
   /// session over a late copy.
   freshRetriesV1,
+
+  /// Bounded, opt-in contact proposals between confirmed siblings.
+  ownContactRepairV1,
+
+  /// Scoped revisions and withdrawals of unverified contact proposals.
+  ownContactMutationV1,
+
+  /// Echo a per-request token on every history page and deferral.
+  ownHistoryRequestV1,
 }
 
 /// Upper bound on an advertised capability list. Newer builds may advertise

@@ -10,6 +10,42 @@ GlobalConnectivityPreferences _withSharedDownloadPreset(
   automaticDownloads: local.automaticDownloads,
 );
 
+/// A restored profile can carry per-setting stamps without a complete
+/// legacy bundle timestamp. A new bundle must sort after every known edit.
+HybridClock _nextSettingsClock({
+  required GlobalConnectivityPreferences before,
+  required Iterable<String> sharedKeys,
+  required String deviceId,
+  required int now,
+}) {
+  final previous = before.settingsChangedAt?.millisecondsSinceEpoch;
+  var lastSeen = HybridClock.fromPeer(
+    milliseconds: previous,
+    deviceId: deviceId,
+    nowMilliseconds: now,
+  );
+  for (final key in sharedKeys) {
+    final clock = HybridClock.parse(before.settingsClocks[key]);
+    if (clock == null ||
+        (lastSeen != null && clock.milliseconds <= lastSeen.milliseconds)) {
+      continue;
+    }
+    // A clock correction can put a previously accepted edit outside the
+    // peer skew limit. Only trust it there when the saved bundle agrees.
+    // Ignore an unadvanceable outlier, as with legacy vault recovery.
+    if (clock.milliseconds > now + HybridClock.maxAhead.inMilliseconds &&
+        (clock.milliseconds != previous || !clock.canAdvance)) {
+      continue;
+    }
+    lastSeen = clock;
+  }
+  return HybridClock.next(
+    nowMilliseconds: now,
+    deviceId: deviceId,
+    lastSeen: lastSeen,
+  );
+}
+
 /// The legacy event has one timestamp for the three shared settings.
 /// Its author is the authenticated device, never a field from the payload.
 extension OwnDeviceSettingsController on MessengerController {
@@ -24,12 +60,16 @@ extension OwnDeviceSettingsController on MessengerController {
     _settingsShareEpoch++;
     // A session reset can replay accepted controls for 30 minutes. Never
     // restore an earlier opt-in after settings sharing has been turned off.
+    _withdrawSyncControls(_isQueuedSettingsBundle);
+  }
+
+  void _withdrawSyncControls(bool Function(PendingAckDelivery) matches) {
     for (final recent in _recentControls.values) {
-      recent.removeWhere((item) => _isQueuedSettingsBundle(item.$1));
+      recent.removeWhere((item) => matches(item.$1));
     }
     final pending = _snapshot.pendingAckDeliveries;
     final retained = pending.where((entry) {
-      if (!_isQueuedSettingsBundle(entry)) return true;
+      if (!matches(entry)) return true;
       _invalidateSyncEntry(entry);
       return false;
     }).toList();
@@ -51,32 +91,20 @@ extension OwnDeviceSettingsController on MessengerController {
     GlobalConnectivityPreferences after,
   ) {
     final me = _requireIdentity();
+    final generation = _contactApprovalGeneration;
     final now = _now().millisecondsSinceEpoch;
-    final previous = before.settingsChangedAt?.millisecondsSinceEpoch;
-    final keys = MessengerController._sharedSettingsOf(after).keys;
-    var lastSeen = HybridClock.fromPeer(
-      milliseconds: previous,
-      deviceId: me.deviceId,
-      nowMilliseconds: now,
-    );
-    // A clock correction, or one local edit at the peer skew limit, can
-    // put an already accepted revision beyond that limit after a restart.
-    // Only carry it forward if a stored shared key confirms the stamp.
-    if (lastSeen == null && previous != null) {
-      for (final key in keys) {
-        final clock = HybridClock.parse(before.settingsClocks[key]);
-        if (clock != null &&
-            clock.milliseconds == previous &&
-            clock.canAdvance) {
-          lastSeen = clock;
-          break;
-        }
-      }
+    if (_disposed ||
+        !identical(generation, _contactApprovalGeneration) ||
+        !identical(me, identity) ||
+        !identical(before, me.connectivity)) {
+      throw StateError('Settings changed. Please retry the update.');
     }
-    final revision = HybridClock.next(
-      nowMilliseconds: now,
+    final keys = MessengerController._sharedSettingsOf(after).keys;
+    final revision = _nextSettingsClock(
+      before: before,
+      sharedKeys: keys,
       deviceId: me.deviceId,
-      lastSeen: lastSeen,
+      now: now,
     );
     // A legacy peer receives the entire bundle, even for a single toggle.
     return after.copyWith(
@@ -173,7 +201,8 @@ extension OwnDeviceSettingsController on MessengerController {
       fromOwnDevice: true,
     );
     if (!currentLink()) return;
-    if (limitLifted && identity?.connectivity.irohTransferLimitEnabled == false) {
+    if (limitLifted &&
+        identity?.connectivity.irohTransferLimitEnabled == false) {
       _resumeTransfersAfterIrohLimitLifted();
       if (!currentLink()) return;
     }

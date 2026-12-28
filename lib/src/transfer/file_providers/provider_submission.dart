@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import '../../email/carrier_mail.dart' show isPlausibleMailAddress;
+import '../../storage.dart' show ProviderClaim, ProviderReservations;
 import 'email_object_io.dart';
 import 'provider.dart';
+import 'provider_coordinator.dart';
 
 /// One disabled, direct-only submission of a sealed piece. The transfer owner
 /// supplies the intended recipient independently of the signed offer. Group
@@ -12,6 +15,29 @@ import 'provider.dart';
 /// Acceptance is a provider handoff only. No result grants authority to
 /// retry, issue a delivery receipt or delete a remote copy.
 final class ProviderSubmission {
+  /// The trial transfer owner supplies a selected session and a handle
+  /// bound to the same committed profile. No route is enabled by opening it.
+  factory ProviderSubmission.vaultEmail({
+    required ProviderDescriptor descriptor,
+    required AccountSmtp account,
+    required ProviderReservations reservations,
+    required ProviderAccess access,
+    required int Function() nowMs,
+    String? transferScope,
+    bool Function()? active,
+  }) => ProviderSubmission.email(
+    descriptor: descriptor,
+    smtp: _ReservedSmtp(
+      account,
+      reservations,
+      descriptor.binding,
+      transferScope,
+      active,
+    ),
+    access: access,
+    nowMs: nowMs,
+  );
+
   ProviderSubmission.email({
     required ProviderDescriptor descriptor,
     required ObjectSmtp smtp,
@@ -31,6 +57,9 @@ final class ProviderSubmission {
   final _stop = Completer<void>();
   EmailObjectIo? _active;
   bool _started = false;
+
+  /// A file owner can also withdraw admission while its source is opening.
+  Future<void> get stopped => _stop.future;
 
   bool _allowed() =>
       !_stop.isCompleted &&
@@ -64,8 +93,12 @@ final class ProviderSubmission {
       }
       final remaining = _descriptor.expiresAtMs - _nowMs();
       if (_stop.isCompleted) return MailSubmission.uncertain;
-      if (remaining <= 0) return MailSubmission.skipped;
-      timer = Timer(Duration(milliseconds: remaining.clamp(1, 60000)), cancel);
+      final window = ProviderCoordinator.plan(
+        sealedBytes: _descriptor.length,
+        remainingMs: remaining,
+      );
+      if (window == null) return MailSubmission.skipped;
+      timer = Timer(Duration(milliseconds: window.timeoutMs), cancel);
       final io = _active = EmailObjectIo(
         _descriptor.length,
         _descriptor.digest,
@@ -78,9 +111,19 @@ final class ProviderSubmission {
         _stop.future.then((_) => MailSubmission.uncertain),
       ]);
       if (_stop.isCompleted) return MailSubmission.uncertain;
-      if (result == MailSubmission.accepted &&
-          (!_smtp.permits(_descriptor) || !_allowed())) {
-        return MailSubmission.uncertain;
+      if (result == MailSubmission.accepted) {
+        bool current() =>
+            _allowed() && _smtp.permits(_descriptor) && _allowed();
+        if (!current()) return MailSubmission.uncertain;
+        if (_smtp case _ReservedSmtp smtp) {
+          final claim = smtp.claim;
+          if (claim == null) return MailSubmission.uncertain;
+          final recorded = await Future.any([
+            claim.acknowledge(permitted: current),
+            _stop.future.then((_) => false),
+          ]);
+          if (!recorded || !current()) return MailSubmission.uncertain;
+        }
       }
       return result;
     } catch (_) {
@@ -90,4 +133,64 @@ final class ProviderSubmission {
       _active = null;
     }
   }
+}
+
+final class _ReservedSmtp implements ObjectSmtp {
+  _ReservedSmtp(
+    this.account,
+    this.reservations,
+    this.binding,
+    this.scope,
+    this.active,
+  ) : incarnation = account.incarnation;
+
+  final AccountSmtp account;
+  final ProviderReservations reservations;
+  final String binding;
+  final String? scope;
+  final bool Function()? active;
+  ProviderClaim? claim;
+
+  @override
+  final Object incarnation;
+
+  bool get _current {
+    final mailbox = account.mailbox;
+    return identical(incarnation, account.incarnation) &&
+        reservations.currentFor(mailbox) &&
+        isPlausibleMailAddress(mailbox.toLowerCase()) &&
+        (active == null || active!());
+  }
+
+  @override
+  bool permits(ProviderDescriptor descriptor) =>
+      descriptor.binding == binding &&
+      _current &&
+      account.permits(descriptor) &&
+      _current;
+
+  @override
+  Future<bool> reserve(
+    ProviderDescriptor descriptor,
+    Future<void> cancelled,
+  ) async {
+    claim = await reservations.claim(
+      descriptor,
+      cancelled,
+      permitted: () => permits(descriptor),
+      scope: scope,
+    );
+    return claim != null;
+  }
+
+  @override
+  Future<Uint8List> encode(Uint8List sealed, Future<void> cancelled) =>
+      account.encode(sealed, cancelled);
+
+  @override
+  Future<void> submit(
+    Uint8List message,
+    Future<void> cancelled, {
+    required bool Function() authorize,
+  }) => account.submit(message, cancelled, authorize: authorize);
 }

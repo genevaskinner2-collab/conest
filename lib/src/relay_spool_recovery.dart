@@ -283,12 +283,11 @@ extension _RelaySpoolRecovery on MessengerController {
                 expectedIdentityPublicKeyBase64: pins[relay.routeKey] as String,
               );
               check();
-              if (!authorized(relay) ||
-                  bytes.length != size + 16 ||
-                  blobHashOf(bytes) != announcement.blobHashes[index]) {
+              if (!authorized(relay) || bytes.length != size + 16) {
                 throw const FormatException('Invalid relay block.');
               }
-              final block = await _attachmentBlockWorker.decrypt(
+              final block = await _attachmentBlockWorker.decryptRelay(
+                expectedBlobHash: announcement.blobHashes[index],
                 key: fileKey,
                 nonce: Uint8List.fromList(
                   _attachmentBlockNonce(descriptor, index),
@@ -305,6 +304,8 @@ extension _RelaySpoolRecovery on MessengerController {
               used.add(relay);
               plain = block;
               break;
+            } on AttachmentBlockBusy {
+              rethrow;
             } catch (_) {
               sources.remove(relay);
             }
@@ -369,6 +370,9 @@ extension _RelaySpoolRecovery on MessengerController {
         _enqueueOutbound(contact, id);
         _pumpOutboundQueue(contact);
       }
+    } on AttachmentBlockBusy {
+      // Leave the pending session and the source list intact for retry.
+      return;
     } catch (_) {
       if (current()) {
         _setTransferSessionState(

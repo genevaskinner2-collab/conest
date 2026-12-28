@@ -5,6 +5,8 @@
 /// off.
 library;
 
+import 'policy_core.dart';
+
 /// How a device syncs as a whole. `custom` is what any edit of a category
 /// makes of a preset. Persisted by name: append only.
 enum OwnDeviceSyncMode { full, contactsOnly, independent, custom }
@@ -82,6 +84,21 @@ class OwnDeviceSyncPrefs {
     OwnDeviceSyncMode.custom => legacy,
   };
 
+  late final int _limits = _encodeLimits();
+
+  int _encodeLimits() {
+    var result = 0;
+    for (final category in SyncCategory.values) {
+      final days = switch (amount(category)) {
+        SyncAmount.off => 0,
+        SyncAmount.recent => windowDays,
+        SyncAmount.all => 255,
+      };
+      result |= days << (category.index * 8);
+    }
+    return result;
+  }
+
   SyncAmount amount(SyncCategory category) =>
       categories[category] ?? SyncAmount.off;
 
@@ -136,7 +153,14 @@ class OwnDeviceSyncPrefs {
 
   /// What goes in the vault: null when it is the default, so a vault that
   /// never chose reads and writes as before.
-  Map<String, Object?>? toJson() => this == legacy ? null : toWire();
+  Map<String, Object?>? toJson() => legacyDefaults ? null : toWire();
+
+  // An explicit choice of metadata only can have the same category
+  // values as an absent field. Never turn it into an implicit live copy.
+  bool get legacyDefaults => identical(this, legacy);
+
+  /// Bound outbound pages by the limits of deployed peers.
+  late final OwnDeviceScope legacyScope = OwnDeviceScope(mine: this);
 
   /// What goes to the other devices (`prefs`).
   Map<String, Object?> toWire() => {
@@ -181,6 +205,7 @@ class OwnDeviceSyncPrefs {
   bool operator ==(Object other) =>
       other is OwnDeviceSyncPrefs &&
       other.mode == mode &&
+      other.legacyDefaults == legacyDefaults &&
       other.windowDays == windowDays &&
       other.mobileData == mobileData &&
       SyncCategory.values.every(
@@ -190,6 +215,7 @@ class OwnDeviceSyncPrefs {
   @override
   int get hashCode => Object.hash(
     mode,
+    legacyDefaults,
     windowDays,
     mobileData,
     Object.hashAll([for (final c in SyncCategory.values) amount(c)]),
@@ -206,29 +232,20 @@ class OwnDeviceScope {
   final OwnDeviceSyncPrefs mine;
   final OwnDeviceSyncPrefs theirs;
 
-  SyncAmount amount(SyncCategory category) {
-    final a = mine.amount(category);
-    final b = theirs.amount(category);
-    return a.index <= b.index ? a : b;
-  }
+  late final int _limits = SyncPolicyCore.intersect(mine._limits, theirs._limits);
+  int _days(SyncCategory category) => (_limits >> (category.index * 8)) & 255;
 
-  bool allows(SyncCategory category) => amount(category) != SyncAmount.off;
+  SyncAmount amount(SyncCategory category) => switch (_days(category)) {
+    0 => SyncAmount.off,
+    255 => SyncAmount.all,
+    _ => SyncAmount.recent,
+  };
 
-  /// How far back [category] goes: none at all (zero) when off, no limit
-  /// (null) when all on both sides, otherwise the shorter window of the
-  /// sides that have one.
+  bool allows(SyncCategory category) => _days(category) != 0;
+
+  /// Zero disables the category. A null duration has no age limit.
   Duration? windowFor(SyncCategory category) {
-    switch (amount(category)) {
-      case SyncAmount.off:
-        return Duration.zero;
-      case SyncAmount.all:
-        return null;
-      case SyncAmount.recent:
-        final days = [
-          if (mine.amount(category) == SyncAmount.recent) mine.windowDays,
-          if (theirs.amount(category) == SyncAmount.recent) theirs.windowDays,
-        ];
-        return Duration(days: days.reduce((a, b) => a < b ? a : b));
-    }
+    final days = _days(category);
+    return days == 255 ? null : Duration(days: days);
   }
 }

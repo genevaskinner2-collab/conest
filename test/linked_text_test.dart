@@ -134,6 +134,35 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
     });
 
+    testWidgets('link taps never show the outer message menu', (tester) async {
+      const text = 'see https://example.com/now';
+      final opened = <Uri>[];
+      var menus = 0;
+      var holds = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GestureDetector(
+              onTap: () => menus++,
+              onDoubleTap: () {},
+              onLongPress: () => holds++,
+              child: LinkedText(text, openUrl: (uri) async => opened.add(uri)),
+            ),
+          ),
+        ),
+      );
+      final location = linkAt(tester, text, 'https://');
+      await tester.tapAt(location);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(opened, [Uri.parse('https://example.com/now')]);
+      expect(menus, 0);
+      await tester.longPressAt(location);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(holds, 1);
+      expect(opened, hasLength(1));
+      expect(menus, 0);
+    });
+
     testWidgets('dragging across a link selects, it does not open', (
       tester,
     ) async {

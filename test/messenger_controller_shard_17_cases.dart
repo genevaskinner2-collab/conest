@@ -969,141 +969,36 @@ void registerMessengerControllerShard17() {
       timeout: const Timeout(Duration(seconds: 30)),
     );
 
-    test(
-      'certification matrix transfers 5–2000 MiB over real LAN HTTP',
-      () async {
-        final previousHttpOverrides = HttpOverrides.current;
-        HttpOverrides.global = null;
-        addTearDown(() => HttpOverrides.global = previousHttpOverrides);
-        final host = await _realPrivateLanHost();
-        final matrixRoot = Directory(
-          p.join(
-            Directory.current.path,
-            'build',
-            'lan-cert-${DateTime.now().microsecondsSinceEpoch}',
-          ),
+    if (Platform.environment['CONEST_RUN_LAN_GROUP_MATRIX'] == '1') {
+      for (final mib in [1, 30]) {
+        test(
+          'real LAN group transfers ($mib MiB, two recipients)',
+          () => _runLanGroupMatrix(mib),
+          timeout: const Timeout(Duration(minutes: 3)),
         );
-        final aliceRoot = Directory(p.join(matrixRoot.path, 'alice'));
-        final bobRoot = Directory(p.join(matrixRoot.path, 'bob'));
-        await aliceRoot.create(recursive: true);
-        await bobRoot.create(recursive: true);
-        addTearDown(() {
-          try {
-            matrixRoot.deleteSync(recursive: true);
-          } catch (_) {}
-        });
-        final aliceChannel = HttpLanDirectChannel();
-        final bobChannel = HttpLanDirectChannel();
-        final relayClient = _FakeRelayClient();
-        final alice = await _createController(
-          relayClient: relayClient,
-          displayName: 'Alice',
-          lanAddresses: <String>[host],
-          lanDirectChannel: aliceChannel,
-          localRelayNode: _EphemeralLocalRelayNode(),
-          attachmentRootProvider: () async => aliceRoot,
-        );
-        final bob = await _createController(
-          relayClient: relayClient,
-          displayName: 'Bob',
-          lanAddresses: <String>[host],
-          lanDirectChannel: bobChannel,
-          localRelayNode: _EphemeralLocalRelayNode(),
-          attachmentRootProvider: () async => bobRoot,
-        );
-        addTearDown(alice.dispose);
-        addTearDown(bob.dispose);
-        addTearDown(aliceChannel.stop);
-        addTearDown(bobChannel.stop);
-        await _pairControllers(alice, bob);
+      }
+    }
 
-        final configuredSizes =
-            Platform.environment['CONEST_LAN_MATRIX_SIZES']
-                ?.split(',')
-                .map((value) => int.tryParse(value.trim()))
-                .whereType<int>()
-                .where(MessengerController.debugLanTestSizesMiB.contains)
-                .toList(growable: false) ??
-            MessengerController.debugLanTestSizesMiB;
-        expect(configuredSizes, isNotEmpty);
-        for (final sizeMiB in configuredSizes) {
-          final sentChunksBefore =
-              aliceChannel.successfulAttachmentChunkPutCount;
-          final receivedChunksBefore = bobChannel.acceptedAttachmentChunkCount;
-          await alice.runLanAttachmentDiagnostic(
-            contact: alice.contacts.single,
-            sizeMiB: sizeMiB,
-          );
-          final fileName = 'conest-lan-test-${sizeMiB}MiB.bin';
-          ChatMessage? received;
-          for (var step = 0; step < 36000; step++) {
-            if (step % 20 == 0) {
-              await bob.pollNow();
-              await alice.pollNow();
-            }
-            received = bob
-                .messagesFor(bob.contacts.single.deviceId)
-                .where((message) => message.attachment?.fileName == fileName)
-                .firstOrNull;
-            if (received != null &&
-                bob.attachmentAwaitingAcceptance(received.attachment!.id)) {
-              await bob.acceptIncomingAttachment(received.attachment!.id);
-            }
-            if (received?.state == DeliveryState.delivered &&
-                bob.attachmentAvailableLocally(received!.attachment!.id)) {
-              break;
-            }
-            await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
-
-          expect(received, isNotNull, reason: '$sizeMiB MiB offer missing');
-          final attachmentId = received!.attachment!.id;
-          expect(
-            received.state,
-            DeliveryState.delivered,
-            reason:
-                '$sizeMiB MiB: ${bob.inboundTransferDebugForTesting(attachmentId)}',
-          );
-          expect(received.attachment!.sizeBytes, sizeMiB * 1024 * 1024);
-          final cachePath = await bob.attachmentCachePathFor(attachmentId);
-          expect(cachePath, isNotNull);
-          expect(await File(cachePath!).length(), sizeMiB * 1024 * 1024);
-          expect(
-            aliceChannel.successfulAttachmentChunkPutCount - sentChunksBefore,
-            greaterThanOrEqualTo(received.attachment!.effectiveChunkCount),
-          );
-          expect(
-            bobChannel.acceptedAttachmentChunkCount - receivedChunksBefore,
-            greaterThanOrEqualTo(received.attachment!.effectiveChunkCount),
-          );
-          expect(
-            relayClient.storedEnvelopes.where(
-              (envelope) => envelope.kind == 'attachment_chunk',
-            ),
-            isEmpty,
-            reason: '$sizeMiB MiB payload used a relay',
-          );
-          TransferSnapshot? senderSnapshot;
-          for (var step = 0; step < 1500; step++) {
-            senderSnapshot = alice.transferSnapshotFor(attachmentId);
-            if (senderSnapshot?.phase == TransferPhase.completed) break;
-            await alice.pollNow();
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-          }
-          expect(
-            senderSnapshot?.phase,
-            TransferPhase.completed,
-            reason: '$sizeMiB MiB sender did not process attachment completion',
-          );
-          await bob.evictAttachment(attachmentId);
-          await alice.evictAttachment(attachmentId);
-        }
-      },
-      skip: Platform.environment['CONEST_RUN_LAN_SIZE_MATRIX'] == '1'
-          ? false
-          : 'Set CONEST_RUN_LAN_SIZE_MATRIX=1 for the multi-gigabyte certification.',
-      timeout: const Timeout(Duration(minutes: 45)),
-    );
+    const matrixName = 'certification matrix transfers over real LAN HTTP';
+    if (Platform.environment['CONEST_RUN_LAN_SIZE_MATRIX'] == '1') {
+      test('$matrixName (large-file admission)', _testLanMatrixAdmission);
+      final sizes = lanMatrixSizes(
+        Platform.environment['CONEST_LAN_MATRIX_SIZES'],
+      );
+      for (final bytes in sizes) {
+        test(
+          '$matrixName ($bytes bytes)',
+          () => _runLanMatrixSize(bytes),
+          timeout: const Timeout(Duration(minutes: 45)),
+        );
+      }
+    } else {
+      test(
+        matrixName,
+        () {},
+        skip: 'Set CONEST_RUN_LAN_SIZE_MATRIX=1 for LAN certification.',
+      );
+    }
 
     test(
       'a single LAN block reports verification once before completion',
@@ -1188,6 +1083,70 @@ void registerMessengerControllerShard17() {
       },
     );
 
+    test('a short final LAN block can arrive before the first block', () async {
+      final relay = _FakeRelayClient();
+      final first = Completer<void>();
+      final source = _InProcessLanDirectChannel(host: '192.168.54.10')
+        ..beforeBlockPut = (block) async {
+          if (block.index == 0) await first.future;
+        };
+      final target = _InProcessLanDirectChannel(host: '192.168.54.11');
+      addTearDown(source.stop);
+      addTearDown(target.stop);
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        lanAddresses: [source.host],
+        lanDirectChannel: source,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        lanAddresses: [target.host],
+        lanDirectChannel: target,
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      const tail = 71;
+      final bytes = Uint8List(4 * 1024 * 1024 + tail)..last = 123;
+      await alice.sendAttachmentSource(
+        contact: alice.contacts.single,
+        source: StagedAttachment(
+          id: 'tail',
+          fileName: 'tail.bin',
+          mimeType: 'application/octet-stream',
+          bytes: bytes,
+          sizeBytes: bytes.length,
+        ),
+        forceLanOnly: true,
+      );
+      final id = alice
+          .messagesFor(bob.identity!.deviceId)
+          .singleWhere((m) => m.attachment != null)
+          .attachment!
+          .id;
+      try {
+        for (var i = 0; i < 200; i++) {
+          await bob.pollNow();
+          if (bob.attachmentAwaitingAcceptance(id)) {
+            await bob.acceptIncomingAttachment(id);
+          }
+          if ((bob.attachmentTransferProgress(id) ?? 0) > 0) break;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(bob.attachmentTransferProgress(id), tail / bytes.length);
+        expect(bob.attachmentAvailableLocally(id), isFalse);
+      } finally {
+        first.complete();
+      }
+      for (var i = 0; i < 200 && !bob.attachmentAvailableLocally(id); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(target.acceptedBlocks, 2);
+      expect(bob.attachmentBytesFor(id)?.last, 123);
+    });
+
     test(
       'a failed last file checkpoint retries locally on the original backoff',
       () async {
@@ -1235,27 +1194,23 @@ void registerMessengerControllerShard17() {
           blockBytes: descriptor.chunkSize,
           window: 4,
         );
+        // The sender's stall timer can have exactly the same adaptive
+        // deadline. Observe every receiver retry, including wrong delays.
         final callbacks = <Timer, void Function()>{};
-        await runZoned(
-          () async {
-            for (var i = 0; i < 100 && vault.saves == 0; i++) {
-              await bob.pollNow();
-              if (bob.attachmentAwaitingAcceptance(id)) {
-                await bob.acceptIncomingAttachment(id);
-              }
-              await Future<void>.delayed(const Duration(milliseconds: 20));
-            }
-          },
-          zoneSpecification: ZoneSpecification(
-            createTimer: (self, parent, zone, duration, callback) {
-              final timer = parent.createTimer(zone, duration, callback);
-              if (duration == retry) {
-                callbacks[timer] = zone.bindCallback(callback);
-              }
-              return timer;
-            },
-          ),
-        );
+        final delays = <Timer, Duration>{};
+        bob.inboundRetryTimerForTesting = (duration, callback) {
+          final timer = Timer(duration, callback);
+          callbacks[timer] = callback;
+          delays[timer] = duration;
+          return timer;
+        };
+        for (var i = 0; i < 100 && vault.saves == 0; i++) {
+          await bob.pollNow();
+          if (bob.attachmentAwaitingAcceptance(id)) {
+            await bob.acceptIncomingAttachment(id);
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
         expect(vault.saves, greaterThan(0));
         expect(bobChannel.acceptedBlocks, 1);
         expect(bob.attachmentAvailableLocally(id), isFalse);
@@ -1266,6 +1221,7 @@ void registerMessengerControllerShard17() {
         void fireRetry() {
           final active = callbacks.entries.where((t) => t.key.isActive).toList();
           expect(active.length, 1);
+          expect(delays[active.single.key], retry);
           active.single.key.cancel();
           active.single.value();
         }
@@ -2417,4 +2373,250 @@ class _HeldSyncAdapter extends _KeepingAdapter {
     if (envelope.id != heldId || !afterHandoff) envelope.beforeHandoff?.call();
     return super.sendEnvelope(peer: peer, route: route, envelope: envelope);
   }
+}
+
+Future<void> _testLanMatrixAdmission() async {
+  final relay = _FakeRelayClient();
+  final alice = await _createController(
+    relayClient: relay,
+    displayName: 'Alice',
+    storageCapacityProvider: (_) async =>
+        const StorageCapacity(freeBytes: 0, totalBytes: 1 << 34),
+  );
+  addTearDown(alice.dispose);
+  final bob = await _createController(relayClient: relay, displayName: 'Bob');
+  addTearDown(bob.dispose);
+  await _pairControllers(alice, bob);
+  final peer = alice.contacts.single;
+  Future<void> attempt(int bytes, {bool lanOnly = true}) =>
+      alice.sendAttachmentSource(
+        contact: peer,
+        forceLanOnly: lanOnly,
+        randomizeFileName: false,
+        source: StagedAttachment(
+          id: 'admission',
+          fileName: 'conest-lan-test-$bytes.bin',
+          filePath: 'never-created.bin',
+          mimeType: 'application/x-conest-transfer-test',
+          sizeBytes: bytes,
+        ),
+      );
+  const boundary = 1 << 32;
+  await expectLater(attempt(boundary), throwsArgumentError);
+  expect(
+    () => alice.allowLargeLanFixtureForTesting(peer, boundary + 1),
+    throwsStateError,
+  );
+  for (final size in [4000000000, boundary]) {
+    alice.allowLargeLanFixtureForTesting(peer, size);
+    bob.allowLargeLanFixtureForTesting(bob.contacts.single, size);
+    await expectLater(attempt(size, lanOnly: false), throwsArgumentError);
+    await expectLater(attempt(size - 1), throwsArgumentError);
+    // Exact match passes admission, then hits the normal storage check.
+    await expectLater(attempt(size), throwsA(isA<AttachmentSpoolException>()));
+  }
+  expect(alice.effectiveMaxAttachmentSizeFor(peer), 1 << 31);
+}
+
+Future<void> _runLanMatrixSize(int sizeBytes) async {
+  final previousHttpOverrides = HttpOverrides.current;
+  HttpOverrides.global = null;
+  addTearDown(() => HttpOverrides.global = previousHttpOverrides);
+  final host = await _realPrivateLanHost();
+  final root = Directory(
+    Platform.environment['CONEST_LAN_MATRIX_ROOT'] ?? Directory.systemTemp.path,
+  );
+  final matrixRoot = await root.absolute.createTemp('conest-lan-cert-');
+  addTearDown(() async {
+    await matrixRoot.delete(recursive: true);
+    expect(await matrixRoot.exists(), isFalse);
+  });
+  checkLanMatrixSpace(await lanMatrixCapacity(matrixRoot.path), sizeBytes);
+
+  final relay = _FakeRelayClient();
+  Future<MessengerController> member(
+    String name,
+    HttpLanDirectChannel channel,
+  ) async {
+    final files = await Directory(p.join(matrixRoot.path, name)).create();
+    addTearDown(channel.stop);
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: name,
+      lanAddresses: <String>[host],
+      lanDirectChannel: channel,
+      localRelayNode: _EphemeralLocalRelayNode(),
+      attachmentRootProvider: () async => files,
+      storageCapacityProvider: lanMatrixCapacity,
+    );
+    addTearDown(controller.dispose);
+    return controller;
+  }
+
+  final sender = HttpLanDirectChannel();
+  final receiver = HttpLanDirectChannel();
+  final alice = await member('Alice', sender);
+  final bob = await member('Bob', receiver);
+  await _pairControllers(alice, bob);
+  final peer = alice.contacts.single;
+  final other = bob.contacts.single;
+  final name = 'conest-lan-test-$sizeBytes.bin';
+  final file = File(p.join(matrixRoot.path, name));
+  final source = StagedAttachment(
+    id: 'matrix-$sizeBytes',
+    fileName: name,
+    mimeType: 'application/x-conest-transfer-test',
+    sizeBytes: sizeBytes,
+    filePath: file.path,
+  );
+  if (sizeBytes > MessengerController.maxLanAttachmentSizeBytes) {
+    // The test grant is specific to one signed peer and exact byte count.
+    // Even in this process, normal sends must still enforce the shipping cap.
+    alice.allowLargeLanFixtureForTesting(peer, sizeBytes);
+    bob.allowLargeLanFixtureForTesting(other, sizeBytes);
+    await expectLater(
+      alice.sendAttachmentSource(contact: peer, source: source),
+      throwsArgumentError,
+    );
+  }
+  final setup = Stopwatch()..start();
+  await writeLanMatrixFixture(file, sizeBytes);
+  setup.stop();
+  final watch = Stopwatch()..start();
+  await alice.sendAttachmentSource(
+    contact: peer,
+    source: source,
+    randomizeFileName: false,
+    forceLanOnly: true,
+  );
+  final stagedUs = watch.elapsedMicroseconds;
+  await file.delete(); // The entire transfer must use the immutable spool.
+  final sent = alice
+      .messagesFor(peer.deviceId)
+      .singleWhere((message) => message.attachment?.fileName == name)
+      .attachment!;
+  final id = sent.id;
+  var nextProgress = 15;
+  int? deliveredUs;
+  var pollControls = true;
+  var changed = Completer<void>();
+  void wake() {
+    if (!changed.isCompleted) changed.complete();
+  }
+
+  // The fake control mailbox has no long poll. Drain it on arrival,
+  // otherwise wait for real controller events without adding a polling
+  // delay to the sender's completion receipt.
+  relay.onEnqueued = () {
+    pollControls = true;
+    wake();
+  };
+  alice.addListener(wake);
+  bob.addListener(wake);
+  try {
+    while (true) {
+      if (pollControls) {
+        pollControls = false;
+        await Future.wait([bob.pollNow(), alice.pollNow()]);
+      }
+      final message = bob.messageForAttachment(id);
+      if (message != null && bob.attachmentAwaitingAcceptance(id)) {
+        await bob.acceptIncomingAttachment(id);
+        expect(
+          bob.attachmentAwaitingAcceptance(id),
+          isFalse,
+          reason: bob.transferSnapshotFor(id)?.error,
+        );
+        continue;
+      }
+      final outbound = alice.transferSnapshotFor(id);
+      final inbound = bob.transferSnapshotFor(id);
+      for (final snapshot in [outbound, inbound]) {
+        if (snapshot?.phase == TransferPhase.failed ||
+            snapshot?.phase == TransferPhase.unavailable ||
+            snapshot?.phase == TransferPhase.canceled) {
+          fail(
+            'LAN matrix $sizeBytes bytes: ${snapshot?.phase} ${snapshot?.error}',
+          );
+        }
+      }
+      if (message?.state == DeliveryState.delivered &&
+          bob.attachmentAvailableLocally(id)) {
+        deliveredUs ??= watch.elapsedMicroseconds;
+        if (outbound?.phase == TransferPhase.completed) break;
+      }
+      if ((message == null &&
+              watch.elapsedMicroseconds - stagedUs > 30000000) ||
+          watch.elapsed > const Duration(minutes: 35) ||
+          (deliveredUs != null &&
+              watch.elapsedMicroseconds - deliveredUs > 30000000)) {
+        fail(
+          'LAN matrix $sizeBytes bytes timed out. Sender ${outbound?.phase}, '
+          'receiver ${bob.inboundTransferDebugForTesting(id)}',
+        );
+      }
+      if (watch.elapsed.inSeconds >= nextProgress) {
+        nextProgress += 15;
+        final progress = jsonEncode({
+          'bytes': sizeBytes,
+          'elapsed_s': watch.elapsed.inSeconds,
+          'received_bytes': inbound?.bytesTransferred,
+          'phase': inbound?.phase.name,
+        });
+        stdout.writeln('LAN_PROGRESS $progress');
+      }
+      await changed.future.timeout(
+        const Duration(seconds: 1),
+        onTimeout: () {
+          pollControls = true;
+        },
+      );
+      changed = Completer<void>();
+    }
+  } finally {
+    alice.removeListener(wake);
+    bob.removeListener(wake);
+    relay.onEnqueued = null;
+  }
+  watch.stop();
+  final received = bob.messageForAttachment(id)!.attachment!;
+  expect(received.sizeBytes, sizeBytes);
+  expect(received.fileHashBase64, sent.fileHashBase64);
+  expect(
+    sender.successfulAttachmentChunkPutCount,
+    greaterThanOrEqualTo(received.effectiveChunkCount),
+  );
+  expect(
+    receiver.acceptedAttachmentChunkCount,
+    greaterThanOrEqualTo(received.effectiveChunkCount),
+  );
+  expect(
+    relay.storedEnvelopes.where((e) => e.kind == 'attachment_chunk'),
+    isEmpty,
+    reason: 'LAN matrix payload used a relay',
+  );
+  expect(relay.blobSecretsSeen, isEmpty);
+  final cachePath = await bob.attachmentCachePathFor(id);
+  expect(cachePath, isNotNull);
+  final verification = Stopwatch()..start();
+  await verifyLanMatrixFixture(File(cachePath!), sizeBytes);
+  verification.stop();
+  await bob.evictAttachment(id);
+  await alice.evictAttachment(id);
+  final result = jsonEncode({
+    'bytes': sizeBytes,
+    'fixture_us': setup.elapsedMicroseconds,
+    'staged_us': stagedUs,
+    'delivered_us': deliveredUs,
+    'completed_us': watch.elapsedMicroseconds,
+    'end_to_end_mib_s':
+        sizeBytes * 1000000 / watch.elapsedMicroseconds / (1 << 20),
+    'verify_us': verification.elapsedMicroseconds,
+    'http_blocks': receiver.acceptedAttachmentChunkCount,
+    'native_crypto':
+        alice.nativeAttachmentCryptoAvailable &&
+        bob.nativeAttachmentCryptoAvailable,
+    'content_verified': true,
+  });
+  stdout.writeln('LAN_MATRIX $result');
 }

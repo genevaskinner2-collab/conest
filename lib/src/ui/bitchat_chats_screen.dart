@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 
 import '../bitchat_chats.dart';
 import '../messenger_controller.dart';
-import 'composer_keys.dart';
 import 'link_cleaning.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 
 /// Chats with bitchat users nearby: the mesh chat everyone in range shares
@@ -269,8 +269,11 @@ class _BitchatChatScreenState extends State<_BitchatChatScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.title),
+      appBar: courierRoomHeader(
+        context,
+        title: widget.title,
+        network: 'bitchat',
+        seed: 'bitchat:${widget.chatKey}',
         actions: [
           if (!_mesh)
             IconButton(
@@ -316,57 +319,39 @@ class _BitchatChatScreenState extends State<_BitchatChatScreen> {
                           const <BitchatChatMessage>[];
                 return ListView.builder(
                   reverse: true,
-                  padding: const EdgeInsets.all(12),
+                  padding: courierHistoryInsets,
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
                     final message = messages[messages.length - 1 - index];
-                    return Align(
-                      alignment: message.outgoing
-                          ? AlignmentDirectional.centerEnd
-                          : AlignmentDirectional.centerStart,
-                      child: Card(
-                        color: message.outgoing
-                            ? theme.colorScheme.primaryContainer
-                            : null,
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (_mesh && !message.outgoing)
-                                // The id's start tells people with the same
-                                // name apart, as bitchat shows it.
-                                Text(
-                                  "${(message.nickname)}#${(message.peerId.substring(0, 4))}",
-                                  style: theme.textTheme.labelMedium,
-                                ),
-                              LinkedText(
-                                message.text,
-                                openUrl: widget.controller.openExternalUrl,
-                              ),
-                              Text(
-                                [
-                                  TimeOfDay.fromDateTime(
-                                    message.at.toLocal(),
-                                  ).format(context),
-                                  if (message.outgoing && !_mesh)
-                                    switch (message.state) {
-                                      BitchatMessageState.sent => l10nOf(
-                                        context,
-                                      ).uiSent27E770,
-                                      BitchatMessageState.delivered => l10nOf(
-                                        context,
-                                      ).uiDeliveredF81891,
-                                      BitchatMessageState.read => l10nOf(
-                                        context,
-                                      ).uiReadA7AFDD,
-                                    },
-                                ].join(' · '),
-                                style: theme.textTheme.labelSmall,
-                              ),
-                            ],
-                          ),
-                        ),
+                    final position = messages.length - 1 - index;
+                    return CourierRoomBubble(
+                      key: ObjectKey(message),
+                      outgoing: message.outgoing,
+                      sender: _mesh && !message.outgoing
+                          ? '${message.nickname}#${message.peerId.substring(0, 4)}'
+                          : null,
+                      time: message.at,
+                      previousTime: position == 0
+                          ? null
+                          : messages[position - 1].at,
+                      plainText: message.text.length <= 2048,
+                      trailing: [
+                        if (message.outgoing && !_mesh)
+                          Text(switch (message.state) {
+                            BitchatMessageState.sent => l10nOf(
+                              context,
+                            ).uiSent27E770,
+                            BitchatMessageState.delivered => l10nOf(
+                              context,
+                            ).uiDeliveredF81891,
+                            BitchatMessageState.read => l10nOf(
+                              context,
+                            ).uiReadA7AFDD,
+                          }),
+                      ],
+                      child: LinkedText(
+                        message.text,
+                        openUrl: widget.controller.openExternalUrl,
                       ),
                     );
                   },
@@ -382,41 +367,14 @@ class _BitchatChatScreenState extends State<_BitchatChatScreen> {
                 style: TextStyle(color: theme.colorScheme.error),
               ),
             ),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: ComposerKeys(
-                      controller: _composer,
-                      onSend: _send,
-                      child: TextField(
-                        key: const ValueKey('bitchat-composer'),
-                        controller: _composer,
-                        enabled: widget.controller.bitchatReachable,
-                        minLines: 1,
-                        maxLines: 4,
-                        decoration: InputDecoration(
-                          hintText: widget.controller.bitchatReachable
-                              ? l10nOf(context).uiMessage68F414
-                              : l10nOf(context).uiHiddenTurnOnReachableBy0103C9,
-                        ),
-                        onSubmitted: (_) => _send(),
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: l10nOf(context).composerSend,
-                    icon: const Icon(Icons.send),
-                    onPressed: widget.controller.bitchatReachable
-                        ? _send
-                        : null,
-                  ),
-                ],
-              ),
-            ),
+          CourierComposer(
+            controller: _composer,
+            onSend: widget.controller.bitchatReachable ? _send : null,
+            fieldKey: const ValueKey('bitchat-composer'),
+            enabled: widget.controller.bitchatReachable,
+            hint: widget.controller.bitchatReachable
+                ? l10nOf(context).uiMessage68F414
+                : l10nOf(context).uiHiddenTurnOnReachableBy0103C9,
           ),
         ],
       ),

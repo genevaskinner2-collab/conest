@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import '../path_stats.dart';
+import 'route_lifecycle.dart';
 
 /// Shares a file's blocks between the routes to one peer (LAN, Iroh…) in
 /// proportion to what each delivers: each block goes to the route whose
@@ -24,15 +27,27 @@ class RouteStriper<R> {
   final int maxHedgesInFlight;
 
   static const _defaultPrior = 1024.0 * 1024; // 1 MB/s until measured.
-  static const _restAfterFailure = Duration(seconds: 5);
-  static const _maxRest = Duration(minutes: 5);
   static const _lateFor = Duration(minutes: 2);
   static const _minHedgeDelay = Duration(seconds: 3);
 
   final Map<R, _RouteState> _routes = {};
+  final Set<Timer> _deadlines = {};
+  Object _turn = Object();
   int _sentBytes = 0;
   int _hedgedBytes = 0;
   int _hedgesInFlight = 0;
+
+  /// A new interface cannot inherit LAN proof, a failed probe, or a stale
+  /// completion. The file's cumulative byte budget still applies.
+  void resetRoutes() {
+    _turn = Object();
+    for (final deadline in _deadlines) {
+      deadline.cancel();
+    }
+    _deadlines.clear();
+    _routes.clear();
+    _hedgesInFlight = 0;
+  }
 
   _RouteState _state(R route) => _routes.putIfAbsent(
     route,
@@ -47,6 +62,10 @@ class RouteStriper<R> {
 
   /// Measured speed of [route] (bytes a second, smoothed).
   double speedOf(R route) => _state(route).bytesPerSecond;
+
+  /// Outstanding leases, including speculative copies. A cancelled lease
+  /// frees its slot without being treated as a delivery or a failure.
+  int inFlightOn(R route) => _routes[route]?.inFlight ?? 0;
 
   /// [available] routes, best first for the next block: resting routes
   /// last, then by speed shared with the blocks already in flight on it.
@@ -102,7 +121,23 @@ class RouteStriper<R> {
   /// Whether [route] delivered a block in the last [within].
   bool deliveredWithin(R route, Duration within) {
     final at = _state(route).lastSuccessAt;
-    return at != null && _now().difference(at) <= within;
+    if (at == null) return false;
+    final age = _now().difference(at);
+    return !age.isNegative && age <= within;
+  }
+
+  /// Earliest instant at which route preference can change without a new
+  /// request, response or interface event.
+  Duration? nextChangeIn(R route, DateTime now) {
+    final state = _routes[route];
+    final late = state?.lateUntil;
+    final rest = state?.restingUntil;
+    final lateIn = late != null && late.isAfter(now)
+        ? late.difference(now)
+        : null;
+    if (rest == null || !rest.isAfter(now)) return lateIn;
+    final restIn = rest.difference(now);
+    return lateIn == null || restIn < lateIn ? restIn : lateIn;
   }
 
   /// Whether [route] failed lately and is resting.
@@ -125,7 +160,14 @@ class RouteStriper<R> {
       _hedgesInFlight++;
       if (!probing) _hedgedBytes += bytes;
     }
-    return StripeLease._(route, bytes, _now(), hedge);
+    return StripeLease._(
+      route,
+      bytes,
+      _now(),
+      hedge,
+      _turn,
+      state.failureRound,
+    );
   }
 
   /// The block arrived: its time feeds [route]'s speed.
@@ -145,6 +187,7 @@ class RouteStriper<R> {
           0,
           state.blockSeconds.length > 32 ? state.blockSeconds.length - 32 : 0,
         );
+      state.cachedDelay = null;
     }
     if (!(seconds > 0 && lease.bytes > 0)) {
       state.stats.recordSuccess(_now());
@@ -160,13 +203,13 @@ class RouteStriper<R> {
     final state = _state(lease.route);
     // Blocks that were already in flight when it began resting do not
     // make it rest longer.
-    final already = state.stats.coolingAt(_now());
-    final streak = state.stats.failureStreak + (already ? 0 : 1);
-    final rest = _restAfterFailure * (1 << (streak - 1).clamp(0, 6));
+    if (lease._failureRound != state.failureRound) return;
+    final now = _now();
+    if (state.stats.coolingAt(now)) return;
+    state.failureRound++;
     state.stats.recordFailure(
-      _now(),
-      cooldown: rest > _maxRest ? _maxRest : rest,
-      grow: !already,
+      now,
+      cooldown: RouteLifecycle.routeCooldown(state.stats.failureStreak),
     );
   }
 
@@ -186,7 +229,7 @@ class RouteStriper<R> {
   }
 
   bool _end(StripeLease<R> lease) {
-    if (lease._ended) return false;
+    if (lease._ended || !identical(lease._turn, _turn)) return false;
     lease._ended = true;
     final state = _state(lease.route);
     if (state.inFlight > 0) state.inFlight--;
@@ -198,11 +241,14 @@ class RouteStriper<R> {
   /// it too: twice the slow end (90th percentile) of its recent blocks, at
   /// least 3 s.
   Duration hedgeDelay(R route) {
-    final times = List<double>.of(_state(route).blockSeconds)..sort();
+    final state = _state(route);
+    final cached = state.cachedDelay;
+    if (cached != null) return cached;
+    final times = List<double>.of(state.blockSeconds)..sort();
     if (times.isEmpty) return _minHedgeDelay;
     final p90 = times[((times.length - 1) * 0.9).round()];
     final delay = Duration(microseconds: (p90 * 2 * 1e6).round());
-    return delay > _minHedgeDelay ? delay : _minHedgeDelay;
+    return state.cachedDelay = delay > _minHedgeDelay ? delay : _minHedgeDelay;
   }
 
   /// Whether a block of [bytes] may be sent once more on another route. A
@@ -211,14 +257,114 @@ class RouteStriper<R> {
   bool mayHedge(int bytes, {bool probing = false}) =>
       _hedgesInFlight < maxHedgesInFlight &&
       (probing || _hedgedBytes + bytes <= (_sentBytes + bytes) * maxHedgeShare);
+
+  /// A completed primary owns no outstanding timer. A change of interface
+  /// cancels every pending deadline, leaving the already-started handoff
+  /// free to finish without mutating measurements on the new interface.
+  Future<bool?> _waitForPrimary(Future<bool> primary, Duration delay) {
+    final outcome = Completer<bool?>();
+    late final Timer timer;
+    timer = Timer(delay, () {
+      if (_deadlines.remove(timer)) outcome.complete(null);
+    });
+    _deadlines.add(timer);
+    primary.then((ok) {
+      if (outcome.isCompleted) return;
+      if (_deadlines.remove(timer)) timer.cancel();
+      outcome.complete(ok);
+    });
+    return outcome.future;
+  }
+
+  /// One primary, then the next route on failure. When allowed, start a
+  /// second handoff after a slow primary and count only the first winner.
+  Future<bool> sendBlock(
+    Iterable<R> available, {
+    required int bytes,
+    required Future<bool> Function(R route) send,
+    required bool Function() stillActive,
+    required bool Function() hedgesAllowed,
+    required bool Function(Object error) isCancellation,
+  }) async {
+    final turn = _turn;
+    bool current() => identical(turn, _turn) && stillActive();
+    Future<bool> attempt(
+      R route, {
+      bool hedge = false,
+      bool probe = false,
+    }) async {
+      final lease = begin(route, bytes, hedge: hedge, probing: probe);
+      try {
+        final ok = await send(route);
+        if (!current()) {
+          cancelled(lease);
+        } else if (ok) {
+          succeeded(lease);
+        } else {
+          failed(lease);
+        }
+        return ok;
+      } catch (error) {
+        if (isCancellation(error) || !current()) {
+          cancelled(lease);
+        } else {
+          failed(lease);
+        }
+        return false;
+      }
+    }
+
+    final routes = order(available);
+    for (var i = 0; i < routes.length; i++) {
+      if (!current()) return false;
+      final route = routes[i];
+      final probing = unmeasured(route);
+      final primary = attempt(route);
+      if (i + 1 == routes.length || !current()) return primary;
+      final outcome = await _waitForPrimary(primary, hedgeDelay(route));
+      if (outcome == true) return true;
+      if (outcome == false) continue;
+      if (!current()) return primary;
+      // Even if hedging is disabled, a late LAN may release relay fallback.
+      noteLate(route);
+      final backup = routes[i + 1];
+      final probe = probing || unmeasured(backup);
+      if (!hedgesAllowed() || !mayHedge(bytes, probing: probe)) {
+        if (await primary) return true;
+        continue;
+      }
+      final hedge = attempt(backup, hedge: true, probe: probe);
+      final winner = Completer<bool>();
+      var left = 2;
+      void finished(bool ok) {
+        left--;
+        if (!winner.isCompleted && (ok || left == 0)) winner.complete(ok);
+      }
+
+      primary.then(finished);
+      hedge.then(finished);
+      if (await winner.future) return true;
+      i++;
+    }
+    return false;
+  }
 }
 
 class StripeLease<R> {
-  StripeLease._(this.route, this.bytes, this.startedAt, this.hedge);
+  StripeLease._(
+    this.route,
+    this.bytes,
+    this.startedAt,
+    this.hedge,
+    this._turn,
+    this._failureRound,
+  );
   final R route;
   final int bytes;
   final DateTime startedAt;
   final bool hedge;
+  final Object _turn;
+  final int _failureRound;
   bool _ended = false;
 }
 
@@ -230,6 +376,8 @@ class _RouteState {
   DateTime? get lastSuccessAt => stats.lastSuccessAt;
   DateTime? get restingUntil => stats.cooldownUntil;
   int inFlight = 0;
+  int failureRound = 0;
   DateTime? lateUntil;
   final List<double> blockSeconds = [];
+  Duration? cachedDelay;
 }

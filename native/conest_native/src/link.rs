@@ -44,6 +44,9 @@ impl LinkMonitorCore {
     /// The links may have changed.
     pub fn notify_change(&self) {
         if let Ok(mut state) = self.state.lock() {
+            if state.stopped {
+                return;
+            }
             state.generation = state.generation.wrapping_add(1).max(1);
         }
         self.changed.notify_all();
@@ -52,6 +55,9 @@ impl LinkMonitorCore {
     /// Ends the monitor: every wait returns at once, and later ones too.
     pub fn stop(&self) {
         if let Ok(mut state) = self.state.lock() {
+            if state.stopped {
+                return;
+            }
             state.stopped = true;
         }
         self.changed.notify_all();
@@ -70,14 +76,25 @@ impl LinkMonitorCore {
         let Ok(guard) = self.state.lock() else {
             return (seen, true);
         };
-        match self
-            .changed
-            .wait_timeout_while(guard, timeout, |state| {
-                state.generation == seen && !state.stopped
-            }) {
+        match self.changed.wait_timeout_while(guard, timeout, |state| {
+            state.generation == seen && !state.stopped
+        }) {
             Ok((state, _)) => (state.generation, state.stopped),
             Err(_) => (seen, true),
         }
+    }
+}
+
+/// A feed can end before a platform watcher starts, on a closed stream or
+/// during runtime teardown. A waiter must not keep timing out forever after
+/// the last source of changes has gone.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+struct LinkFeed(Arc<LinkMonitorCore>);
+
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+impl Drop for LinkFeed {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -102,7 +119,7 @@ impl LinkMonitor {
         let monitor = Self::idle();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let core = Arc::clone(&monitor.core);
+            let source = LinkFeed(Arc::clone(&monitor.core));
             let task = runtime.spawn(async move {
                 use n0_watcher::Watcher as _;
                 let Ok(netmon) = netwatch::netmon::Monitor::new().await else {
@@ -110,7 +127,7 @@ impl LinkMonitor {
                 };
                 let mut watcher = netmon.interface_state();
                 while watcher.updated().await.is_ok() {
-                    core.notify_change();
+                    source.0.notify_change();
                 }
             });
             if let Ok(mut feed) = monitor.feed.lock() {
@@ -230,5 +247,21 @@ mod tests {
         }
         core.notify_change();
         assert_eq!(core.generation(), 1);
+    }
+
+    #[test]
+    fn losing_the_feed_wakes_waiters_and_late_changes_have_no_effect() {
+        let core = LinkMonitorCore::new();
+        let feed = LinkFeed(Arc::clone(&core));
+        let seen = core.generation();
+        let waiter = {
+            let core = Arc::clone(&core);
+            thread::spawn(move || core.wait(seen, MAX_WAIT))
+        };
+        drop(feed);
+        core.notify_change();
+        core.stop();
+        assert_eq!(waiter.join().unwrap(), (seen, true));
+        assert_eq!(core.wait(seen, MAX_WAIT), (seen, true));
     }
 }

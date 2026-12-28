@@ -101,11 +101,12 @@ class LocalRelayNode {
   StreamSubscription<RawSocketEvent>? _udpSubscription;
   int? _port;
 
-  // Direct HTTP traffic shares the existing LAN port. The destination is
-  // always our own bounded attachment server, never a caller-selected host.
-  int? attachmentHttpPort;
+  // Keep the 32 shared connections that used to take 64 sockets with
+  // the loopback proxy. Both ports now use the same HTTP parser and limits.
+  static const int _maxSharedConnections = 32;
+  Future<void> Function(Socket, Stream<Uint8List>)? onAttachmentSocket;
   int? get attachmentIngressPort =>
-      attachmentHttpPort == null ? null : _server?.port;
+      onAttachmentSocket == null ? null : _server?.port;
   final Set<Socket> _attachmentSockets = {};
 
   bool get isRunning => _server != null || _udpSocket != null;
@@ -125,29 +126,37 @@ class LocalRelayNode {
     return next;
   }
 
+  /// Port zero requests one ephemeral port shared by both protocols. Keep
+  /// the TCP reservation until the UDP socket has acquired the same port.
   Future<void> start(int port) => _serialized(() async {
-    if (_server != null && _port == port) {
+    if (_server != null && (_port == port || port == 0)) return;
+    await _stopNow();
+    for (var attempt = 0; ; attempt++) {
+      final server = await ServerSocket.bind(InternetAddress.anyIPv4, port);
+      try {
+        _udpSocket = await RawDatagramSocket.bind(
+          InternetAddress.anyIPv4,
+          server.port,
+          reuseAddress: port != 0,
+        );
+      } catch (error) {
+        await server.close();
+        // TCP and UDP have independent port allocators. Retry only an
+        // ephemeral collision. Never change a requested fixed port.
+        if (port == 0 &&
+            attempt < 7 &&
+            error is SocketException &&
+            const {48, 98, 10048}.contains(error.osError?.errorCode)) {
+          continue;
+        }
+        rethrow;
+      }
+      _server = server;
+      _port = server.port;
+      unawaited(_acceptLoop(server));
+      _listenUdp(_udpSocket!);
       return;
     }
-    await _stopNow();
-    ServerSocket? server;
-    try {
-      server = await ServerSocket.bind(InternetAddress.anyIPv4, port);
-      final udpSocket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        port,
-      );
-      _server = server;
-      _udpSocket = udpSocket;
-    } catch (_) {
-      // Never left half bound: a TCP socket without its UDP twin would
-      // block every later start on this port.
-      await server?.close();
-      rethrow;
-    }
-    _port = port;
-    unawaited(_acceptLoop(_server!));
-    _listenUdp(_udpSocket!);
   });
 
   void _listenUdp(RawDatagramSocket socket) {
@@ -208,7 +217,7 @@ class LocalRelayNode {
 
   Future<void> _handleClient(Socket socket) async {
     var isHttp = false;
-    final input = StreamIterator<List<int>>(socket);
+    final input = StreamIterator<Uint8List>(socket);
     try {
       final prefix = BytesBuilder(copy: false);
       while (prefix.length < 4) {
@@ -231,14 +240,22 @@ class LocalRelayNode {
         await _serveSession(socket, incoming, await keys);
         return;
       }
-      final directPort = attachmentHttpPort;
-      if (directPort != null &&
+      final accept = onAttachmentSocket;
+      if (accept != null &&
           initial.length >= 4 &&
           initial[0] == 80 &&
           initial[1] == 85 &&
           initial[2] == 84 &&
           initial[3] == 32) {
-        await _forwardAttachmentHttp(socket, incoming, directPort);
+        if (_attachmentSockets.length >= _maxSharedConnections) return;
+        _attachmentSockets.add(socket);
+        try {
+          await accept(socket, incoming);
+        } catch (_) {
+          // A disconnected HTTP peer must never get a relay protocol error.
+        } finally {
+          _attachmentSockets.remove(socket);
+        }
         return;
       }
       final wireRequest = await _readWireRequest(incoming);
@@ -279,43 +296,13 @@ class LocalRelayNode {
     }
   }
 
-  Stream<List<int>> _remainingInput(
-    List<int> first,
-    StreamIterator<List<int>> input,
+  Stream<Uint8List> _remainingInput(
+    Uint8List first,
+    StreamIterator<Uint8List> input,
   ) async* {
     if (first.isNotEmpty) yield first;
     while (await input.moveNext()) {
       yield input.current;
-    }
-  }
-
-  Future<void> _forwardAttachmentHttp(
-    Socket client,
-    Stream<List<int>> incoming,
-    int port,
-  ) async {
-    if (_attachmentSockets.length >= 64) return;
-    _attachmentSockets.add(client);
-    Socket? destination;
-    try {
-      destination = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        port,
-        timeout: const Duration(seconds: 2),
-      );
-      _attachmentSockets.add(destination);
-      final target = destination;
-      await Future.wait([
-        target.addStream(incoming).whenComplete(target.close),
-        client.addStream(target).whenComplete(client.close),
-      ], eagerError: true);
-    } catch (_) {
-      // A closed peer or bounded HTTP rejection simply ends this connection.
-    } finally {
-      destination?.destroy();
-      client.destroy();
-      _attachmentSockets.remove(destination);
-      _attachmentSockets.remove(client);
     }
   }
 

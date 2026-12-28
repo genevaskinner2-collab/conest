@@ -418,27 +418,31 @@ class GroupHistoryCoordinator {
           (entry) =>
               entry.admission == null && !history.holdsAccount(entry.accountId),
         );
-    final departedMembers = parents.isEmpty
+    final departedMembers = parents.isEmpty || needsAdmissionBoundary
         ? const <String>{}
         : {
             ...history.activeInSomeHead.difference(
               snapshot.activeMemberDeviceIds.toSet(),
             ),
-            // Every author of an account that left, projected or not.
-            for (final held in history.headGroups)
-              ...await _authorsOfDepartedAccounts(replica, held, snapshot),
+            ...history.departingSiblings(snapshot),
           };
+    final accountDeparture = parents.isEmpty || needsAdmissionBoundary
+        ? null
+        : history.accountDepartureFilter(snapshot);
     // Admission and departure fences use signed author-sequence checkpoints,
     // never wall clocks. New admissions need a boundary for every author;
     // removals need at least the departing author's last retained event.
-    if (needsAdmissionBoundary) {
+    if (needsAdmissionBoundary || accountDeparture != null) {
       String? afterAuthor;
       while (true) {
         final authors = await replica.journal.authors(after: afterAuthor);
         if (authors.isEmpty) break;
         for (final author in authors) {
           final head = await replica.journal.authorHead(author);
-          if (head != null) {
+          if (head != null &&
+              (needsAdmissionBoundary ||
+                  departedMembers.contains(author) ||
+                  accountDeparture!(head.authorAccountId, author))) {
             checkpoints[author] = GroupHistoryCheckpoint(
               sequence: head.sequence,
               eventId: head.eventId,
@@ -629,35 +633,6 @@ class GroupHistoryCoordinator {
     return result;
   });
 
-  Future<Set<String>> _authorsOfDepartedAccounts(
-    GroupHistoryReplica replica,
-    GroupRecord before,
-    GroupRecord after,
-  ) async {
-    final gone = {
-      for (final entry in before.memberAccounts)
-        if (!after.memberAccounts.any(
-          (held) => held.accountId == entry.accountId,
-        ))
-          entry.accountId,
-    };
-    if (gone.isEmpty) return const {};
-    final result = <String>{};
-    String? cursor;
-    while (true) {
-      final authors = await replica.journal.authors(after: cursor);
-      if (authors.isEmpty) break;
-      for (final author in authors) {
-        final head = await replica.journal.authorHead(author);
-        if (head != null && gone.contains(head.authorAccountId)) {
-          result.add(author);
-        }
-      }
-      cursor = authors.last;
-    }
-    return result;
-  }
-
   /// [seenLamport]: the highest place this device has seen in the group
   /// from live messages not yet in its journal; the new event goes after
   /// it, so a reply orders after what it answers.
@@ -796,7 +771,7 @@ class GroupHistoryCoordinator {
   ) =>
       // An account that left since still counts for what it did before.
       _accountIdsOf(snapshot).contains(original.authorAccountId) ||
-          replica.membership
+          replica
               .accountIdsAt(original.membershipId)
               .contains(original.authorAccountId)
       ? replica.journal.targetMutations(original.eventId)
@@ -830,11 +805,10 @@ class GroupHistoryCoordinator {
     GroupHistoryEvent original,
     Iterable<GroupHistoryEvent> mutations,
   ) {
-    final history = replica.membership;
     return GroupMessageProjection.reduce(
       original,
       mutations,
-      accountIdsAt: (event) => history.accountIdsAt(event.membershipId),
+      accountIdsAt: (event) => replica.accountIdsAt(event.membershipId),
     );
   }
 
@@ -976,7 +950,11 @@ class GroupHistoryCoordinator {
     List<String> passTo = const [],
     // Sent because another member asked (it cannot reach [peer]).
     bool asked = false,
-  }) => send(id, peer, {
+    // An explicit publication can use a durable delivery route without
+    // changing ordinary online-only notices or their on-wire meaning.
+    Future<void> Function(String groupId, String peer, Map<String, Object?> payload)?
+    sendVia,
+  }) => (sendVia ?? send)(id, peer, {
     'version': 1,
     'groupId': id,
     'type': 'changed',
@@ -1041,8 +1019,10 @@ class GroupHistoryCoordinator {
             !snapshot.hasActiveMember(peer)) {
           throw StateError('Group history is not available to this peer.');
         }
-        await prepareMembership(snapshot);
         final replica = await _replica(id);
+        // A missing retained list forbids signing. The authenticated pull
+        // itself is how we recover that list after an interrupted save.
+        if (!replica.behind) await prepareMembership(snapshot);
         final count = await replica.pullFrom(
           _wire(id).remote(peer),
           carrierDeviceId: peer,
@@ -1137,25 +1117,30 @@ class GroupHistoryCoordinator {
     GroupHistoryEvent original, {
     bool requireMutation = false,
   }) async {
+    if (_closed) return;
+    final view = viewFor?.call(id);
+    final current = replica.projectionAuthority(view);
+    if (current == null) return;
     final mutations = await _mutationsFor(replica, group(id), original);
     if (requireMutation && mutations.isEmpty) return;
-    if (!await replica.membership.canReceive(
-      original,
-      recipientDeviceId: identity().deviceId,
-    )) {
-      return;
-    }
+    if (!await replica.canProject(original)) return;
     final permitted = <GroupHistoryEvent>[];
     for (final mutation in mutations) {
-      if (await replica.membership.canReceive(
-        mutation,
-        recipientDeviceId: identity().deviceId,
-      )) {
+      if (await replica.canProject(mutation)) {
         permitted.add(mutation);
       }
     }
-    // Recheck local removal after asynchronous journal/authorization reads.
-    if (_closed || group(id).localRemovedAt != null) return;
+    if (_closed ||
+        !current() ||
+        !identical(viewFor?.call(id), view) ||
+        identity().deviceId != replica.localDeviceId) {
+      return;
+    }
+    final latest = group(id);
+    if (latest.localRemovedAt != null ||
+        !latest.hasActiveMember(replica.localDeviceId)) {
+      return;
+    }
     final projection = _reduce(replica, original, permitted);
     if (projection != null) {
       onMessage(id, projection);

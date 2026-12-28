@@ -1,0 +1,251 @@
+import 'dart:ffi';
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+
+import 'native_library.dart' show conestNativeLibraryCandidates;
+
+typedef _OrderNative = Int32 Function(Pointer<Int64>, Pointer<Uint32>, UintPtr);
+typedef _OrderDart = int Function(Pointer<Int64>, Pointer<Uint32>, int);
+
+const _excluded = -0x8000000000000000;
+const _ties = 1 << 29;
+final _native = _load();
+
+_OrderDart? _load() {
+  const symbol = 'conest_history_order_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(symbol)) return null;
+    final call = library.lookupFunction<_OrderNative, _OrderDart>(symbol);
+    final timestamps = calloc<Int64>(4);
+    final ordinals = calloc<Uint32>(4);
+    try {
+      timestamps.asTypedList(4).setAll(0, [1, _excluded, 5, 1]);
+      if (call(timestamps, ordinals, 4) != (_ties | 3) ||
+          ordinals[0] != 2 ||
+          ordinals[1] != 0 ||
+          ordinals[2] != 3) {
+        throw StateError('History order ABI mismatch.');
+      }
+    } finally {
+      calloc.free(ordinals);
+      calloc.free(timestamps);
+    }
+    return call;
+  }
+  return null;
+}
+
+final class _Projection<T extends Object> {
+  _Projection(List<T> rows, this.order, this.floor, this.ties)
+    : owner = WeakReference(rows);
+
+  final WeakReference<List<T>> owner;
+  final Uint32List order;
+  final int? floor;
+  // A set byte joins this row to the following equal-time row until sorted.
+  final Uint8List? ties;
+
+  // Only an ordinal, never a peer, id or timestamp. Several peers may
+  // consume the same source, so each request must prove its own cursor.
+  int lookahead = 0;
+}
+
+/// Bounded, per-controller order for direct, Saved and group history pages.
+/// Only immutable facts belong in [timestamp]. Null excludes a row from both
+/// digests and pages. Membership, preferences, windows and cursors stay live.
+final class HistoryOrder<T extends Object> {
+  HistoryOrder({
+    required this.timestamp,
+    required this.id,
+    this.enabled = const bool.fromEnvironment(
+      'CONEST_HISTORY_ORDER',
+      defaultValue: true,
+    ),
+  });
+
+  final int? Function(T) timestamp;
+  final String Function(T) id;
+  final bool enabled;
+  static const _minRows = 512;
+  static const _maxRows = 100000;
+  static const _maxSources = 8;
+  static bool get isNative => _native != null;
+
+  // Eight 100,000-entry arrays of at most five bytes per row. No per-row
+  // timestamps, ids, bodies or strong conversation references survive a call.
+  final _sources = <_Projection<T>>[];
+
+  void clear() => _sources.clear();
+
+  _Projection<T> _projection(List<T> rows, int? oldest) {
+    for (var i = _sources.length - 1; i >= 0; i--) {
+      final item = _sources[i];
+      final source = item.owner.target;
+      if (source == null) {
+        _sources.removeAt(i);
+      } else if (identical(source, rows)) {
+        // A wider permission or an earlier clock needs the older rows too.
+        final floor = item.floor;
+        if (floor != null && (oldest == null || oldest < floor)) {
+          _sources.removeAt(i);
+          break;
+        }
+        if (i != _sources.length - 1) _sources.add(_sources.removeAt(i));
+        return item;
+      }
+    }
+    final item = _build(rows, oldest);
+    if (_sources.length == _maxSources) _sources.removeAt(0);
+    _sources.add(item);
+    return item;
+  }
+
+  // Only an equal-time run touched by a page or its cursor needs ids.
+  // Resolve the entire run once, even when the cursor lands in its middle.
+  // String.compareTo preserves UTF-16 order. For duplicate (time, id) keys
+  // the original first occurrence wins.
+  void _resolve(List<T> rows, _Projection<T> index, int position) {
+    final ties = index.ties;
+    if (ties == null) return;
+    final order = index.order;
+    var start = position;
+    while (start > 0 && ties[start - 1] != 0) {
+      start--;
+    }
+    var end = position + 1;
+    while (ties[end - 1] != 0) {
+      end++;
+    }
+    if (end > start + 1) {
+      Uint32List.sublistView(order, start, end).sort((left, right) {
+        final byId = id(rows[right]).compareTo(id(rows[left]));
+        return byId != 0 ? byId : left.compareTo(right);
+      });
+      ties.fillRange(start, end, 0);
+    }
+  }
+
+  int _after(
+    List<T> rows,
+    _Projection<T> index,
+    int low,
+    int before,
+    String key,
+  ) {
+    final order = index.order;
+    var high = order.length;
+    while (low < high) {
+      final middle = (low + high) >> 1;
+      final time = timestamp(rows[order[middle]])!;
+      if (time == before) _resolve(rows, index, middle);
+      if (time > before ||
+          (time == before && id(rows[order[middle]]).compareTo(key) >= 0)) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  }
+
+  _Projection<T> _build(List<T> rows, int? oldest) {
+    final n = rows.length;
+    final times = calloc<Int64>(n);
+    final ordinals = calloc<Uint32>(n);
+    try {
+      final values = times.asTypedList(n);
+      var eligible = 0;
+      for (var i = 0; i < n; i++) {
+        final at = timestamp(rows[i]);
+        if (at == null || (oldest != null && at <= oldest)) {
+          values[i] = _excluded;
+        } else {
+          eligible++;
+          values[i] = at;
+        }
+      }
+      final reply = _native!(times, ordinals, n);
+      if ((reply & ~_ties) != eligible) {
+        throw StateError('Invalid native history projection.');
+      }
+      final order = Uint32List.fromList(ordinals.asTypedList(eligible));
+      Uint8List? ties;
+      if ((reply & _ties) != 0) {
+        ties = Uint8List(eligible);
+        for (var i = 1; i < eligible; i++) {
+          if (values[order[i - 1]] == values[order[i]]) ties[i - 1] = 1;
+        }
+      }
+      return _Projection(rows, order, oldest, ties);
+    } finally {
+      calloc.free(ordinals);
+      calloc.free(times);
+    }
+  }
+
+  /// Newest eligible rows strictly older than the cursor and strictly
+  /// newer than [oldest]. The page caller requests one extra row to decide
+  /// whether to continue. Digests truncate before deduplicating ids.
+  /// Null selects the caller's existing compatibility path.
+  List<T>? select(
+    List<T> rows, {
+    required bool immutable,
+    required int limit,
+    required bool distinct,
+    int? oldest,
+    int? before,
+    String beforeId = '',
+  }) {
+    if (!enabled ||
+        !immutable ||
+        rows.length < _minRows ||
+        rows.length > _maxRows ||
+        limit <= 0 ||
+        limit > 512 ||
+        !isNative) {
+      return null;
+    }
+    final index = _projection(rows, oldest);
+    final order = index.order;
+    var low = 0;
+    if (before != null) {
+      final next = index.lookahead;
+      if (next != 0) {
+        final last = rows[order[next - 1]];
+        if (timestamp(last) == before && id(last) == beforeId) {
+          low = next;
+        }
+      }
+      // Partial pages, concurrent readers and delayed retries can all
+      // supply a different cursor. Seek the exact exclusive boundary.
+      if (low == 0) low = _after(rows, index, 0, before, beforeId);
+    }
+    final page = <T>[];
+    int? previous;
+    for (var i = low; i < order.length && page.length < limit; i++) {
+      final time = timestamp(rows[order[i]])!;
+      if (oldest != null && time <= oldest) break;
+      _resolve(rows, index, i);
+      final row = rows[order[i]];
+      if (distinct && previous == time && id(row) == id(page.last)) {
+        // A malformed snapshot can contain thousands of the same key.
+        // Skip the entire run, retaining the original first occurrence.
+        i = _after(rows, index, i + 1, time, id(row)) - 1;
+        continue;
+      }
+      page.add(row);
+      previous = time;
+      // The final distinct candidate is the caller's lookahead. Its
+      // predecessor is guaranteed to have the previous distinct key.
+      if (distinct && page.length == limit && limit > 1) index.lookahead = i;
+    }
+    return page;
+  }
+}

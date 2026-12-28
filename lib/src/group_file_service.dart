@@ -20,6 +20,7 @@ class GroupFileService {
     required this.authorizeEvent,
     required this.authorizePeer,
     this.authorizeWrite,
+    this.authorizeRecipient,
     required this.receiveAllowed,
     this.automaticDownloadAllowed,
     required this.loadPreferences,
@@ -38,6 +39,14 @@ class GroupFileService {
   /// Rechecks both the local recipient and provider for a downloaded piece.
   final Future<bool Function()?> Function(GroupHistoryEvent event, String peer)?
   authorizeWrite;
+
+  /// Capture the signed local admission, plus [peer]'s independent grant
+  /// when supplied. A null result withholds publication until a fresh wake.
+  final Future<bool Function()?> Function(
+    GroupHistoryEvent event,
+    String? peer,
+  )?
+  authorizeRecipient;
 
   /// Current route, reachability, receive settings and storage policy.
   final bool Function(GroupHistoryEvent event, String peer, bool lan)
@@ -130,9 +139,11 @@ class GroupFileSession {
       root: Directory('${_service.root.path}/${event.eventId}'),
       manifest: manifest,
     );
+    final signed = _service.authorizeRecipient != null;
     provider = GroupFileProvider(
       store: store,
       authorize: _authorize,
+      authorizeRecipient: signed ? _recipientPermit : null,
       sharing: _preferences.sharing,
       persistSharing: (sharing) => _save(sharing: sharing),
     );
@@ -143,6 +154,11 @@ class GroupFileSession {
           _service.sendEncrypted(event, peer, id, frame),
       cancelAndDrain: (peer, id) => _service.cancelAndDrain(event, peer, id),
       authorized: _authorize,
+      sharingPermit: () {
+        final cache = _cache;
+        final sharing = provider.sharingPermit();
+        return () => _live(cache) && sharing();
+      },
       availablePieces: provider.availability,
       readPiece: provider.readPiece,
       // A 4 MiB piece by relay is some 32 envelopes, each stored and then
@@ -167,9 +183,13 @@ class GroupFileSession {
                   manifest.automaticallyDownload(lan: lan))) &&
           _service.receiveAllowed(event, peer, lan),
       authorize: _authorize,
-      authorizeWrite: authorizeWrite == null
-          ? null
-          : (peer) => authorizeWrite(event, peer),
+      pieceAllowed: transport.pieceAllowed,
+      authorizeWrite: authorizeWrite != null
+          ? (peer) => authorizeWrite(event, peer)
+          : signed
+          ? _recipientPermit
+          : null,
+      authorizeCompletion: () => _recipientPermit(null),
       onChanged: _changed,
       onVerified: (piece, bytes) =>
           _service.onVerified?.call(event.eventId, piece, bytes),
@@ -192,14 +212,57 @@ class GroupFileSession {
   bool _pauseRequested = false;
   bool _closed = false;
   int _pauseGeneration = 0;
+  final _providerTurns = <String, Object>{};
+  Object _cache = Object();
+  Future<File>? _seeding;
+  Future<void>? _evicting;
+  Future<void>? _closing;
+
+  // Concurrent windows can ask about one recipient at the same time.
+  // Coalesce only outstanding reads. Never retain a completed proof.
+  final _permits = <String?, Future<bool Function()?>>{};
+  bool _live(Object cache) =>
+      !_closed &&
+      !_service._closed &&
+      _evicting == null &&
+      identical(_cache, cache);
+
+  Future<bool Function()?> _recipientPermit(String? peer) {
+    final existing = _permits[peer];
+    if (existing != null) return existing;
+    if (peer != null && _permits.length >= 16) return Future.value();
+    late final Future<bool Function()?> result;
+    result = _captureRecipient(peer, _cache).whenComplete(() {
+      if (identical(_permits[peer], result)) _permits.remove(peer);
+    });
+    return _permits[peer] = result;
+  }
+
+  Future<bool Function()?> _captureRecipient(String? peer, Object cache) async {
+    if (!_live(cache)) return null;
+    final capture = _service.authorizeRecipient;
+    if (capture == null) {
+      if (peer != null || !await _service.authorizeEvent(event)) return null;
+      return () => _live(cache);
+    }
+    final current = await capture(event, peer);
+    if (current == null || !_live(cache)) return null;
+    return () => _live(cache) && current();
+  }
 
   Future<bool> _authorize(String peer) async =>
       !_closed &&
+      !_service._closed &&
+      _evicting == null &&
       await _service.authorizeEvent(event) &&
       await _service.authorizePeer(event, peer) &&
-      !_closed;
+      !_closed &&
+      !_service._closed &&
+      _evicting == null;
 
-  void _changed() => _service.onChanged?.call(event.eventId);
+  void _changed() {
+    if (!_closed && !_service._closed) _service.onChanged?.call(event.eventId);
+  }
 
   Future<void> _save({
     bool? accepted,
@@ -207,6 +270,9 @@ class GroupFileSession {
     bool? sharing,
     bool? reserveOverride,
   }) {
+    if (_closed || _service._closed) {
+      return Future.error(StateError('Group file service is closed.'));
+    }
     final result = _settings.then((_) async {
       final next = _preferences.copyWith(
         accepted: accepted ?? _preferences.accepted,
@@ -232,6 +298,9 @@ class GroupFileSession {
     if (paused) {
       _pauseRequested = true;
       download.pause();
+      _providerTurns.clear();
+      transport.interruptAvailability();
+      transport.interruptPieces();
     }
     await _save(paused: paused);
     if (generation != _pauseGeneration) return;
@@ -245,9 +314,13 @@ class GroupFileSession {
   }
 
   /// Remove local pieces without removing the signed group attachment event.
-  Future<void> evict() async {
-    await download.evict();
-    _changed();
+  Future<void> evict() {
+    _cache = Object();
+    _permits.clear();
+    _providerTurns.clear();
+    transport.interruptAvailability();
+    transport.interruptPieces();
+    return _evicting ??= download.evict().whenComplete(() => _evicting = null);
   }
 
   /// Supply authenticated discovery advertisements only. Authorization is
@@ -257,19 +330,44 @@ class GroupFileSession {
     Iterable<int> pieces, {
     required bool lan,
   }) async {
-    final owned = pieces.toList(growable: false);
-    if (!await _authorize(peer)) {
+    if (_closed || _service._closed || _evicting != null) return;
+    final turn = _providerTurns[peer] = Object();
+    try {
+      await _updateProvider(peer, pieces.toList(growable: false), lan, turn);
+    } finally {
+      if (identical(turn, _providerTurns[peer])) _providerTurns.remove(peer);
+    }
+  }
+
+  Future<void> _updateProvider(
+    String peer,
+    Iterable<int> pieces,
+    bool lan,
+    Object turn,
+  ) async {
+    final authorized = await _authorize(peer);
+    if (!identical(turn, _providerTurns[peer])) return;
+    if (!authorized) {
       removeProvider(peer);
       return;
     }
-    download.scheduler.updateProvider(peer, owned, lan: lan);
+    download.scheduler.updateProvider(peer, pieces, lan: lan);
     await wake();
   }
 
   Future<void> discoverProvider(String peer, {required bool lan}) async {
-    if (!await _authorize(peer)) return;
-    final pieces = await transport.queryAvailability(peer);
-    await updateProvider(peer, pieces, lan: lan);
+    if (_closed || _service._closed || _evicting != null) return;
+    final turn = _providerTurns[peer] = Object();
+    try {
+      if (!await _authorize(peer) || !identical(turn, _providerTurns[peer])) {
+        return;
+      }
+      final pieces = await transport.queryAvailability(peer);
+      if (!identical(turn, _providerTurns[peer])) return;
+      await _updateProvider(peer, pieces, lan, turn);
+    } finally {
+      if (identical(turn, _providerTurns[peer])) _providerTurns.remove(peer);
+    }
   }
 
   final _probes = <String, Future<void>>{};
@@ -318,8 +416,25 @@ class GroupFileSession {
 
   /// Import an app-owned staged copy; each piece and the complete file are
   /// verified against the signed manifest before reporting completion.
-  Future<File> seedExisting(String path) async {
-    if (_closed || !await _service.authorizeEvent(event)) {
+  Future<File> seedExisting(String path) {
+    if (_seeding != null || _evicting != null) {
+      return Future.error(StateError('Group file cache is busy.'));
+    }
+    return _seeding = _seedExisting(
+      path,
+      _cache,
+    ).whenComplete(() => _seeding = null);
+  }
+
+  Future<File> _seedExisting(String path, Object cache) async {
+    final signed = _service.authorizeRecipient != null;
+    final proof = signed ? await _recipientPermit(null) : null;
+    bool current() => _live(cache) && (!signed || proof?.call() == true);
+    Future<bool> authorized() async =>
+        current() &&
+        (signed || await _service.authorizeEvent(event)) &&
+        current();
+    if (!await authorized()) {
       throw StateError('Group attachment is not authorized.');
     }
     final input = await File(path).open();
@@ -329,26 +444,40 @@ class GroupFileSession {
       }
       for (var piece = 0; piece < manifest.pieceHashes.length; piece++) {
         final bytes = await input.read(manifest.lengthOf(piece));
-        if (_closed || !await _service.authorizeEvent(event)) {
+        if (!await authorized()) {
           throw StateError('Group attachment is not authorized.');
         }
-        await store.writePiece(piece, bytes);
+        await store.writePiece(piece, bytes, stillWanted: current);
+      }
+      if (await input.length() != manifest.sizeBytes) {
+        throw const FormatException('Group file size mismatch.');
       }
     } finally {
       await input.close();
     }
-    if (!await download.recoverLocal(seeded: true)) {
+    if (!await authorized() ||
+        !await download.recoverLocal(seeded: true) ||
+        !current()) {
       throw download.lastError ?? StateError('Group file assembly failed.');
     }
     return download.completedFile!;
   }
 
-  void removeProvider(String peer) => download.scheduler.removeProvider(peer);
+  void removeProvider(String peer) {
+    _providerTurns.remove(peer);
+    download.scheduler.removeProvider(peer);
+    transport.interruptAvailability(peer: peer);
+    transport.interruptPieces(peer: peer);
+  }
 
   /// Invoke after discovery, route, membership or storage policy changes.
   /// Remember wakeups arriving during an active batch to avoid lost resumes.
   Future<void> wake() {
-    if (_closed || _pauseRequested || _preferences.paused) {
+    if (_closed ||
+        _service._closed ||
+        _evicting != null ||
+        _pauseRequested ||
+        _preferences.paused) {
       return Future.value();
     }
     _wakeRequested = true;
@@ -365,11 +494,22 @@ class GroupFileSession {
     }
   }
 
-  Future<void> close() async {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     _closed = true;
+    _cache = Object();
+    _permits.clear();
+    _providerTurns.clear();
     download.pause();
-    await transport.close();
-    await _waking;
-    await _settings;
+    await Future.wait<void>([
+      transport.close(),
+      ..._probes.values,
+      ?_waking,
+      ?_evicting,
+      if (_seeding case final seed?)
+        seed.then<void>((_) {}, onError: (Object _) {}),
+      _settings,
+    ]);
   }
 }

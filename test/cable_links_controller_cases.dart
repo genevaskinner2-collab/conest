@@ -697,6 +697,156 @@ void _cableLinkControllerTests() {
       expect(alice.peerLanDirectEndpointForTesting(bobId)!.host, '10.9.9.9');
     });
 
+    const usbA = RawInterface(
+      name: 'usb0',
+      index: 7,
+      addresses: ['192.168.42.1'],
+    );
+    const usbB = RawInterface(
+      name: 'usb1',
+      index: 8,
+      addresses: ['192.168.43.1'],
+    );
+
+    void proveUsb(RawInterface link, String host, int? port) {
+      final links = alice.cableLinks!;
+      expect(
+        links.observeBeacon(
+          deviceId: bobId,
+          address: host,
+          relayPort: bob.identity!.localRelayPort,
+          ifIndex: link.index,
+        ),
+        isTrue,
+      );
+      links.notePorts(bobId, {
+        'iroh4': 41234,
+        'direct': ?port,
+        if (port != null) 'binary': 1,
+      });
+      expect(
+        links.onProbeReply(
+          links.pendingProbeIdsForTesting.single,
+          bobId,
+          replyPorts: links.hints.portsFor(bobId)!,
+        ),
+        isTrue,
+      );
+    }
+
+    for (final survivor in ['fresh', 'no file port', 'expired']) {
+      test('unplug with a second USB proof ($survivor)', () async {
+        await rig(bobAnswers: false);
+        final links = alice.cableLinks!;
+        aliceInterfaces.interfaces = const [usbA, usbB];
+        await links.onLinksChanged();
+        proveUsb(usbA, '192.168.42.2', 6767);
+        proveUsb(
+          usbB,
+          '192.168.43.2',
+          survivor == 'no file port' ? null : 6868,
+        );
+        final selected = alice.peerLanDirectEndpointForTesting(bobId)!;
+        expect(selected.host, '192.168.42.2');
+        expect(selected.port, 6767);
+        expect(links.isFreshFileEndpoint(bobId, selected.host, 6767), isTrue);
+        // A later peer-wide port must never be attached to a different
+        // address without proof from that interface.
+        links.notePorts(bobId, {'direct': 6969, 'binary': 1});
+        if (survivor == 'expired') {
+          aliceClockOffset = const Duration(minutes: 11);
+        }
+        aliceInterfaces.interfaces = const [usbB];
+        await links.onLinksChanged();
+        expect(links.isConfirmedAddress(bobId, selected.host), isFalse);
+        final current = alice.peerLanDirectEndpointForTesting(bobId);
+        if (survivor != 'fresh') {
+          expect(current, isNull);
+          return;
+        }
+        expect(current!.host, '192.168.43.2');
+        expect(current.port, 6868);
+        expect(current.binaryBlockVersion, 1);
+        expect(links.isFreshFileEndpoint(bobId, current.host, 6868), isTrue);
+        alice.cachePeerLanDirectHintForTesting(bobId, {
+          'senderLanDirectPort': 7000,
+          'senderLanAddresses': ['10.0.0.2'],
+        });
+        expect(alice.peerLanDirectEndpointForTesting(bobId), same(current));
+      });
+    }
+
+    test('renewing a selected cable keeps the live endpoint', () async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [usbA];
+      await links.onLinksChanged();
+      proveUsb(usbA, '192.168.42.2', 6767);
+      final before = alice.peerLanDirectEndpointForTesting(bobId)!;
+      aliceClockOffset = const Duration(seconds: 31);
+      links.reprobeConfirmed();
+      expect(
+        links.onProbeReply(
+          links.pendingProbeIdsForTesting.single,
+          bobId,
+          replyPorts: links.hints.portsFor(bobId)!,
+        ),
+        isTrue,
+      );
+      expect(alice.peerLanDirectEndpointForTesting(bobId), same(before));
+    });
+
+    test('withdrawing a USB file port selects a survivor', () async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [usbA, usbB];
+      await links.onLinksChanged();
+      proveUsb(usbA, '192.168.42.2', 6767);
+      aliceClockOffset = const Duration(seconds: 20);
+      proveUsb(usbB, '192.168.43.2', 6868);
+      expect(alice.peerLanDirectEndpointForTesting(bobId)?.port, 6767);
+      aliceClockOffset = const Duration(seconds: 31);
+      links.reprobeConfirmed();
+      links.notePorts(bobId, {'iroh4': 41234});
+      expect(
+        links.onProbeReply(
+          links.pendingProbeIdsForTesting.single,
+          bobId,
+          replyPorts: links.hints.portsFor(bobId)!,
+        ),
+        isTrue,
+      );
+      final selected = alice.peerLanDirectEndpointForTesting(bobId)!;
+      expect(selected.host, '192.168.43.2');
+      expect(selected.port, 6868);
+      expect(links.isConfirmedAddress(bobId, '192.168.42.2'), isTrue);
+      expect(links.isFreshFileEndpoint(bobId, '192.168.42.2', 6767), isFalse);
+    });
+
+    test('a fresh USB proof can move the selected file port', () async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [usbA];
+      await links.onLinksChanged();
+      proveUsb(usbA, '192.168.42.2', 6767);
+      aliceClockOffset = const Duration(seconds: 31);
+      links.reprobeConfirmed();
+      links.notePorts(bobId, {'direct': 6868, 'binary': 1});
+      expect(
+        links.onProbeReply(
+          links.pendingProbeIdsForTesting.single,
+          bobId,
+          replyPorts: links.hints.portsFor(bobId)!,
+        ),
+        isTrue,
+      );
+      final current = alice.peerLanDirectEndpointForTesting(bobId)!;
+      expect(current.host, '192.168.42.2');
+      expect(current.port, 6868);
+      expect(links.isFreshFileEndpoint(bobId, current.host, 6767), isFalse);
+      expect(links.isFreshFileEndpoint(bobId, current.host, 6868), isTrue);
+    });
+
     Future<void> testPrivateUsbHint({String? proofChange}) async {
       await rig(bobAnswers: false);
       final links = alice.cableLinks!;

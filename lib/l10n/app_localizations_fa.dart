@@ -7320,4 +7320,43 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get fileWaitingDelivery => 'در انتظار تحویل فایل';
+
+  @override
+  String get devicesForwardTitle => 'ارسال خصوصی';
+
+  @override
+  String get devicesForwardScope =>
+      'دستگاه‌هایتان می‌توانند پیام‌های مستقیم رمزگذاری‌شده و رسیدها را برای هم ارسال کنند. فایل‌ها و اطلاعات ورود خصوصی می‌مانند.';
+
+  @override
+  String get devicesForwardCost =>
+      'ارسال از سهمیهٔ این حساب مصرف می‌کند و ممکن است از اینترنت همراه استفاده کند. دستگاه دیگر گیرنده و اندازهٔ پیام را می‌بیند.';
+
+  @override
+  String get devicesForwardAccount => 'حساب روی این دستگاه';
+
+  @override
+  String get devicesForwardMerge => 'ادغام';
+
+  @override
+  String get devicesForwardMergeHint =>
+      'تنظیمات هر دو دستگاه و ترتیب عادی تحویل را حفظ کنید.';
+
+  @override
+  String get devicesForwardRelayHint =>
+      'هنگام نیاز به ارسال، ابتدا این دستگاه پیوندشده را امتحان کنید.';
+
+  @override
+  String get devicesForwardReady => 'در دسترس';
+
+  @override
+  String get devicesForwardFailed =>
+      'تغییر ذخیره نشد. دستگاه و حساب را بررسی کنید و دوباره تلاش کنید.';
+
+  @override
+  String get devicesForwardStop => 'توقف همهٔ ارسال‌ها با این دستگاه';
+
+  @override
+  String get devicesForwardStopHint =>
+      'پیام‌ها و رسیدهای در صف ارسال لغو می‌شوند. بعداً می‌توانید دوباره به حسابی اجازه بدهید.';
 }

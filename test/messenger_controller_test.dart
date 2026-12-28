@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:collection' show ListBase, UnmodifiableListView;
 import 'dart:convert';
+import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:math';
 
 import 'file_privacy_controller_cases.dart';
 import 'bitchat_hidden_controller_cases.dart';
 
+import 'package:crypto/crypto.dart' as hashes;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride, listEquals;
@@ -25,6 +27,7 @@ import 'package:conest/src/ui/automatic_download_settings.dart';
 import 'package:conest/src/ui/localized_labels.dart' show deliveryStateLabel;
 import 'package:conest/src/group_account_member.dart';
 import 'support/group_accounts_fixture.dart';
+import 'support/lan_size_matrix.dart';
 import 'support/synthetic_opus.dart';
 import 'package:conest/main.dart' as app;
 import 'package:conest/l10n/app_localizations.dart';
@@ -81,6 +84,10 @@ import 'support/fake_call_network.dart' show FakeCallMedia;
 import 'package:conest/src/group_file_download.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/group_history_journal.dart';
+import 'package:conest/src/group_membership_history.dart'
+    show GroupMembershipImport, GroupMembershipRecord;
+import 'support/legacy_group_membership_history.dart'
+    show LegacyGroupMembershipHistory, legacyShapeCheck;
 import 'package:conest/src/iroh_ffi_bridge.dart';
 import 'package:conest/src/net/cable_links.dart';
 import 'package:conest/src/net/link_interfaces.dart';
@@ -115,6 +122,7 @@ import 'package:conest/src/automatic_downloads.dart';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/network_history.dart';
 import 'package:conest/src/native_attachment_crypto.dart';
+import 'package:conest/src/vault_envelope.dart';
 import 'package:conest/src/nostr/event.dart';
 import 'package:conest/src/nostr/relay.dart';
 import 'package:conest/src/nostr_carrier.dart';
@@ -184,7 +192,15 @@ import 'package:conest/src/ui/xmpp_chats_screen.dart';
 import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/ui/seal_avatar.dart';
+import 'package:conest/src/matrix_media.dart';
+import 'package:conest/src/attachment_block_worker.dart';
+import 'package:conest/src/transfer/file_providers/email_cleanup.dart';
+import 'package:conest/src/transfer/file_providers/email_object_io.dart'
+    show AccountSmtp, MailSubmission, ObjectImap;
+import 'package:conest/src/transfer/file_providers/provider.dart';
+import 'package:conest/src/transfer/file_providers/provider_session.dart';
 
+part 'forward_broker_cases.dart';
 part 'g9_nostr_receipt_cases.dart';
 part 'g9_receipt_recovery_cases.dart';
 part 'g9_nostr_timeout_cases.dart';
@@ -196,6 +212,8 @@ part 'courier_folder_cases.dart';
 part 'large_history_benchmark_cases.dart';
 part 'xmpp_controller_cases.dart';
 part 'telegram_controller_cases.dart';
+part 'provider_controller_cases.dart';
+part 'retained_email_cleanup_cases.dart';
 part 'discord_controller_cases.dart';
 part 'cable_links_controller_cases.dart';
 part 'beam_note_controller_cases.dart';
@@ -204,12 +222,17 @@ part 'messenger_controller_shard_01_cases.dart';
 part 'messenger_controller_shard_02_cases.dart';
 part 'messenger_controller_shard_03_cases.dart';
 part 'messenger_controller_shard_04_cases.dart';
+part 'm29_relay_files_cases.dart';
+part 'relay_poll_controller_cases.dart';
+part 'transfer_poll_controller_cases.dart';
 part 'messenger_controller_shard_05_cases.dart';
 part 'messenger_controller_shard_06_cases.dart';
 part 'messenger_controller_shard_07_cases.dart';
 part 'messenger_controller_shard_08_cases.dart';
 part 'messenger_controller_shard_09_cases.dart';
 part 'messenger_controller_shard_10_cases.dart';
+part 'attachment_checkpoint_controller_cases.dart';
+part 'attachment_hedge_controller_cases.dart';
 part 'messenger_controller_shard_11_cases.dart';
 part 'messenger_controller_shard_12_cases.dart';
 part 'messenger_controller_shard_13_cases.dart';
@@ -217,6 +240,7 @@ part 'messenger_controller_shard_14_cases.dart';
 part 'messenger_controller_shard_15_cases.dart';
 part 'messenger_controller_shard_16_cases.dart';
 part 'messenger_controller_shard_17_cases.dart';
+part 'lan_group_matrix_cases.dart';
 
 final _unreachableXmppNetwork = XmppNetwork(
   connector: (host, port, {required tls, alpn}) =>
@@ -508,11 +532,7 @@ class _FailingVaultStore extends _MemoryVaultStore {
 class _EphemeralLocalRelayNode extends LocalRelayNode {
   @override
   Future<void> start(int port) async {
-    if (isRunning) return;
-    final reservation = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
-    final availablePort = reservation.port;
-    await reservation.close();
-    await super.start(availablePort);
+    await super.start(0);
   }
 }
 
@@ -764,6 +784,7 @@ class _FakeRelayClient extends RelayClient {
   /// fail).
   Duration Function(RelayEnvelope envelope)? storeDelayFor;
   Future<void>? Function(RelayEnvelope envelope)? storeGateFor;
+  void Function()? onEnqueued;
   final List<String> storeAttempts = <String>[];
 
   /// Strict addressing for LAN hosts (private and link-local IPv4): a store
@@ -1128,6 +1149,7 @@ class _FakeRelayClient extends RelayClient {
       );
     }
     queue.add(envelope);
+    onEnqueued?.call();
     return true;
   }
 
@@ -1700,6 +1722,7 @@ class _InProcessIrohNetwork {
   final bridges = <String, _InProcessIrohBridge>{};
   final envelopes = <RelayEnvelope>[];
   final groupFileHeaders = <GroupFileBinaryHeader>[];
+  void Function(int bytes)? onGroupFileFrame;
   bool Function((String, String) path)? dropFirstGroupProbeForTesting;
 
   /// 1:1 file blocks carried (binary Iroh ranges).
@@ -1893,6 +1916,7 @@ class _InProcessIrohBridge implements NativeIrohDatagramBridge {
     }
     if (range != null && !directBlock) {
       network.groupFileHeaders.add(peekGroupFileBinary(range.bytes));
+      network.onGroupFileFrame?.call(range.bytes.length);
     }
     if (range == null) {
       final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;

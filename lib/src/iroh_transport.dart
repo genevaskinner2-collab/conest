@@ -222,11 +222,14 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     required bool relayEnabled,
     this.relayUrls = const [],
     this.expectedEndpointId,
+    DateTime Function()? now,
   }) : _bridge = bridge,
+       _now = now ?? DateTime.now,
        _secretKeySeed = Uint8List.fromList(secretKeySeed),
        _relayEnabled = relayEnabled;
 
   final NativeIrohBridge _bridge;
+  final DateTime Function() _now;
 
   /// Keeps the bridge polling quickly while a call is on.
   void holdFastPolling(bool hold) {
@@ -246,13 +249,80 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   StreamSubscription<IrohBridgeInbound>? _inboundSubscription;
   StreamSubscription<IrohBridgeDatagram>? _datagramSubscription;
   IrohBridgeStatus? _status;
-  final Map<String, TransportPathKind> _lastPathByEndpoint = {};
+  Object _lifetime = Object();
+  Object _interface = Object();
+  Future<void>? _starting;
+  Future<void>? _stopping;
+  Completer<void>? _refresh;
+  static const _maxPaths = 512;
+  static const _freshFor = Duration(minutes: 10);
+  final _lastPathByEndpoint = <String, (TransportPathKind, DateTime)>{};
 
-  /// After a network change: Iroh re-probes its paths instead of reusing
-  /// connections bound to the old interface.
-  Future<void> networkChanged() async {
+  void _remember(String endpoint, TransportPathKind path, DateTime at) {
+    _lastPathByEndpoint.remove(endpoint);
+    _lastPathByEndpoint[endpoint] = (path, at);
+    if (_lastPathByEndpoint.length > _maxPaths) {
+      _lastPathByEndpoint.remove(_lastPathByEndpoint.keys.first);
+    }
+  }
+
+  TransportPathKind? _lastPath(String endpoint) {
+    final last = _lastPathByEndpoint[endpoint];
+    if (last == null) return null;
+    final age = _now().difference(last.$2);
+    if (!age.isNegative && age <= _freshFor) return last.$1;
+    _lastPathByEndpoint.remove(endpoint);
+    return null;
+  }
+
+  /// Invalidate route hints immediately. A burst while native is busy
+  /// requires just one catch-up call on the latest interface.
+  Future<void> networkChanged() {
+    _interface = Object();
+    _lastPathByEndpoint.clear();
+    final current = _refresh;
+    if (current != null) return current.future;
+    if (_stopping != null || (_status == null && _starting == null)) {
+      return Future.value();
+    }
     if (_bridge case final NativeIrohNetworkAware aware) {
-      await aware.networkChanged();
+      final done = _refresh = Completer<void>();
+      unawaited(_refreshRoutes(aware, done));
+      return done.future;
+    }
+    return Future.value();
+  }
+
+  /// Link callbacks don't wait for a native refresh. Share its completion
+  /// handler as well, even when both OS event sources report a transition.
+  void noteNetworkChange(void Function(Object error) onError) {
+    final joining = _refresh != null;
+    final pending = networkChanged();
+    if (!joining) unawaited(pending.catchError(onError));
+  }
+
+  Future<void> _refreshRoutes(
+    NativeIrohNetworkAware bridge,
+    Completer<void> done,
+  ) async {
+    try {
+      if (_status == null) await _starting;
+      while (identical(_refresh, done) && _status != null) {
+        final turn = _interface;
+        try {
+          await bridge.networkChanged();
+        } catch (_) {
+          if (identical(turn, _interface)) rethrow;
+        }
+        if (identical(turn, _interface)) break;
+      }
+    } catch (error, stack) {
+      if (identical(_refresh, done)) done.completeError(error, stack);
+    } finally {
+      if (identical(_refresh, done)) {
+        _refresh = null;
+        if (!done.isCompleted) done.complete();
+      }
     }
   }
 
@@ -281,37 +351,70 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
   Stream<IrohMediaDatagram> get inboundCallDatagrams => _callDatagrams.stream;
 
   @override
-  Future<void> start() async {
-    if (_status != null) return;
+  Future<void> start() {
+    final closing = _stopping;
+    final turn = _lifetime;
+    if (closing != null) {
+      return closing.then((_) async {
+        if (identical(_lifetime, turn)) await start();
+      });
+    }
+    if (_status != null) return Future.value();
+    return _starting ??= _open(turn).whenComplete(() => _starting = null);
+  }
+
+  Future<void> _open(Object turn) async {
     final status = await _bridge.start(
       secretKeySeed: _secretKeySeed,
       relayEnabled: _relayEnabled,
       relayUrls: relayUrls,
     );
+    if (!identical(_lifetime, turn)) {
+      await _bridge.close();
+      return;
+    }
     if (expectedEndpointId != null && status.endpointId != expectedEndpointId) {
       await _bridge.close();
       throw StateError(
         'Native Iroh endpoint identity does not match the pinned installation key.',
       );
     }
+    try {
+      _listen(turn);
+    } catch (_) {
+      await _releaseBridge();
+      rethrow;
+    }
+    if (!identical(_lifetime, turn)) {
+      await _releaseBridge();
+      return;
+    }
     _status = status;
+  }
+
+  void _listen(Object turn) {
     _inboundSubscription = _bridge.inbound.listen((event) {
+      if (!identical(_lifetime, turn)) return;
       final path = event.relayed
           ? TransportPathKind.relayed
           : TransportPathKind.direct;
-      _lastPathByEndpoint[event.senderEndpointId] = path;
+      final now = _now().toUtc();
+      _remember(event.senderEndpointId, path, now);
       _inbound.add(
         TransportInboundEnvelope(
           transport: TransportKind.iroh,
           path: path,
           senderTransportIdentity: event.senderEndpointId,
           bytes: event.bytes,
-          receivedAt: DateTime.now().toUtc(),
+          receivedAt: now,
         ),
       );
+    }, onError: (Object error, StackTrace stack) {
+      if (identical(_lifetime, turn)) _inbound.addError(error, stack);
     });
     if (_bridge case final NativeIrohDatagramBridge datagramBridge) {
       _datagramSubscription = datagramBridge.datagrams.listen((event) {
+        if (!identical(_lifetime, turn)) return;
         _callDatagrams.add(
           IrohMediaDatagram(
             senderEndpointId: event.senderEndpointId,
@@ -319,21 +422,52 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
             path: event.relayed
                 ? TransportPathKind.relayed
                 : TransportPathKind.direct,
-            receivedAt: DateTime.now().toUtc(),
+            receivedAt: _now().toUtc(),
           ),
         );
+      }, onError: (Object error, StackTrace stack) {
+        if (identical(_lifetime, turn)) _callDatagrams.addError(error, stack);
       });
     }
   }
 
   @override
-  Future<void> stop() async {
-    await _inboundSubscription?.cancel();
-    _inboundSubscription = null;
-    await _datagramSubscription?.cancel();
-    _datagramSubscription = null;
-    if (_status != null) await _bridge.close();
+  Future<void> stop() {
+    _lifetime = Object();
+    final closing = _stopping;
+    if (closing != null) return closing;
+    _interface = Object();
+    _lastPathByEndpoint.clear();
+    final refresh = _refresh;
+    _refresh = null;
+    refresh?.complete();
+    final active = _status != null;
     _status = null;
+    _datagramTail = Future<void>.value();
+    _datagramsQueued = 0;
+    return _stopping ??= _close(active).whenComplete(() => _stopping = null);
+  }
+
+  Future<void> _close(bool active) async {
+    // An interrupted startup closes its own native handle before a
+    // subsequent start can use the bridge again.
+    await _starting?.catchError((Object _) {});
+    if (active) await _releaseBridge();
+  }
+
+  Future<void> _releaseBridge() async {
+    final inbound = _inboundSubscription;
+    final datagrams = _datagramSubscription;
+    _inboundSubscription = null;
+    _datagramSubscription = null;
+    try {
+      await Future.wait([
+        if (inbound != null) inbound.cancel(),
+        if (datagrams != null) datagrams.cancel(),
+      ]);
+    } finally {
+      await _bridge.close();
+    }
   }
 
   Future<void> _datagramTail = Future<void>.value();
@@ -348,6 +482,8 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     Future<T> Function() job,
     bool Function()? stillWanted,
   ) {
+    final session = _lifetime;
+    final network = _interface;
     if (_datagramsQueued >= _maxQueuedDatagrams) {
       return Future<T>.error(StateError('Iroh media sends backed up.'));
     }
@@ -356,7 +492,9 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     final result = _datagramTail
         .then((_) {
           // A mute or hangup can overtake a packet waiting its turn.
-          if (stillWanted?.call() == false) {
+          if (!identical(session, _lifetime) ||
+              !identical(network, _interface) ||
+              stillWanted?.call() == false) {
             throw const TransportSendCancelled('Call frame retired.');
           }
           // Late audio is worse than lost audio.
@@ -366,7 +504,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
           return job();
         })
         .whenComplete(() {
-          _datagramsQueued--;
+          if (identical(session, _lifetime)) _datagramsQueued--;
         });
     _datagramTail = result.then<void>((_) {}, onError: (Object _) {});
     return result;
@@ -401,6 +539,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     if (bridge is! NativeIrohDatagramBridge) {
       throw StateError('Native Iroh datagrams are unavailable.');
     }
+    final turn = _interface;
     final receipt = await bridge.sendDatagram(
       remoteEndpointId: endpoint,
       bytes: bytes,
@@ -423,14 +562,17 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       trust: TransportTrustState.pinnedTransport,
       detail: endpoint,
     );
-    _lastPathByEndpoint[endpoint] = path;
-    _pathChanges.add(candidate);
+    final now = _now().toUtc();
+    if (receipt.accepted && identical(turn, _interface)) {
+      _remember(endpoint, path, now);
+      _pathChanges.add(candidate);
+    }
     return DeliveryReceipt(
       state: receipt.accepted
           ? DeliveryReceiptState.deliveredToPeer
           : DeliveryReceiptState.failed,
       route: candidate,
-      at: DateTime.now().toUtc(),
+      at: now,
       detail: 'Unreliable Iroh media datagram queued.',
     );
   }
@@ -448,7 +590,7 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     // can recover after LAN/NAT changes or after relay use is switched off.
     final lastPath = !_relayEnabled || !peer.allowRelay
         ? TransportPathKind.direct
-        : _lastPathByEndpoint[endpoint] ?? TransportPathKind.direct;
+        : _lastPath(endpoint) ?? TransportPathKind.direct;
     return [
       RouteCandidate(
         transport: TransportKind.iroh,
@@ -474,24 +616,48 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
     if (!peer.identityPinned || endpoint == null || endpoint.isEmpty) {
       throw StateError('Iroh transport identity is not pinned.');
     }
+    final session = _lifetime;
+    final hintTurn = _interface;
+    void active() {
+      if (_status == null || !identical(session, _lifetime)) {
+        throw const TransportSendCancelled('Iroh endpoint retired.');
+      }
+    }
+
+    active();
     IrohBridgeReceipt result;
     // No wait for a turn here: sealed (if it is not yet) right before the
     // send.
     final wire = await envelope.sealedBytes();
+    active();
     envelope.beforeHandoff?.call();
+    active();
+    var turn = _interface;
     try {
+      final hints = identical(turn, hintTurn)
+          ? peer.directAddresses
+          : const <String>[];
       final hintedAttempt = _bridge.sendEnvelope(
         remoteEndpointId: endpoint,
         bytes: wire,
         allowRelay: peer.allowRelay,
-        directAddresses: peer.directAddresses,
+        directAddresses: hints,
       );
-      result = await (peer.directAddresses.isEmpty
+      result = await (hints.isEmpty
           ? hintedAttempt
           : hintedAttempt.timeout(_irohDirectHintAttemptTimeout));
+    } on TransportSendCancelled {
+      rethrow;
     } catch (error) {
+      active();
       if (mayRetry != null && !mayRetry()) rethrow;
+      // The first attempt may have waited for its full deadline. Use
+      // the envelope's existing cache to refresh a replaced seal only.
+      final retry = envelope.seal == null ? wire : await envelope.sealedBytes();
+      active();
       envelope.beforeHandoff?.call();
+      active();
+      turn = _interface;
       // A network handoff can leave signed direct hints stale, and endpoint
       // discovery itself can briefly race a relay/NAT update. Retry once
       // without hints so built-in discovery/relay fallback can select the
@@ -501,11 +667,14 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       try {
         result = await _bridge.sendEnvelope(
           remoteEndpointId: endpoint,
-          bytes: wire,
+          bytes: retry,
           allowRelay: peer.allowRelay,
           directAddresses: const <String>[],
         );
+      } on TransportSendCancelled {
+        rethrow;
       } catch (_) {
+        active();
         Error.throwWithStackTrace(error, StackTrace.current);
       }
     }
@@ -519,7 +688,6 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
         (!_relayEnabled || !peer.allowRelay)) {
       throw StateError('Iroh relay use is disabled for this contact.');
     }
-    _lastPathByEndpoint[endpoint] = path;
     final actualRoute = RouteCandidate(
       transport: TransportKind.iroh,
       path: path,
@@ -528,13 +696,19 @@ class IrohTransportAdapter implements IrohCallMediaAdapter {
       trust: TransportTrustState.pinnedTransport,
       detail: endpoint,
     );
-    _pathChanges.add(actualRoute);
+    // A verified handoff can finish after a replacement. Preserve its
+    // receipt without publishing an obsolete path on the new interface.
+    final now = _now().toUtc();
+    if (result.accepted && identical(turn, _interface)) {
+      _remember(endpoint, path, now);
+      _pathChanges.add(actualRoute);
+    }
     return DeliveryReceipt(
       state: result.accepted
           ? DeliveryReceiptState.deliveredToPeer
           : DeliveryReceiptState.failed,
       route: actualRoute,
-      at: DateTime.now().toUtc(),
+      at: now,
       detail: result.accepted ? 'Peer acknowledged Iroh stream.' : 'Rejected.',
     );
   }

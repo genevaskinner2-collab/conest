@@ -6,8 +6,9 @@ import 'limits/network_limiter.dart';
 import 'path_stats.dart';
 import 'transport_models.dart';
 
-/// Compatibility identity for the one existing local adapter of each kind.
-/// This does not register additional instances or persist account metadata.
+part 'own_mesh/holder_instances.dart';
+
+/// Existing per-kind configurations retain a stable local identity.
 typedef TransportInstanceKey = (TransportKind, String);
 
 final List<TransportInstanceKey> _defaultInstances = List.unmodifiable([
@@ -277,15 +278,19 @@ class TransportRegistration {
 }
 
 /// One registry send. Queued carrier calls also see retirement through
-/// the same wait probe, without retaining the adapter or registry.
+/// the same wait probe. Only private carrier sends pin a holder grant.
 final class TransportAttempt extends LimiterWaitProbe {
-  TransportAttempt._(this._registration);
+  TransportAttempt._(this._registration, this._holder);
 
   final TransportRegistration _registration;
+  final HolderTurn? _holder;
   bool _watched = false;
 
   @override
-  bool get abandoned => _registration._retired || super.abandoned;
+  bool get abandoned =>
+      _registration._retired ||
+      super.abandoned ||
+      (_holder != null && !_holder.current);
 
   @override
   Object? get queueCancellation => _watched && abandoned
@@ -319,6 +324,9 @@ class TransportRegistry {
 
   final Map<TransportKind, TransportAdapter> _adapters;
   final Map<TransportKind, TransportRegistration> _registrations = {};
+  Map<TransportInstanceKey, _HeldAccount>? _heldAccounts;
+  int _holderTurn = 0;
+  Object _holderScope = Object();
 
   // Discovery and ordered fallback can span account replacement. Even the
   // same adapter object may be registered again with another account.
@@ -375,32 +383,42 @@ class TransportRegistry {
   Iterable<TransportAdapter> get adapters => _adapters.values;
   TransportAdapter? adapterFor(TransportKind kind) => _adapters[kind];
 
-  /// Only the current legacy/default instance is wired in this registry.
+  /// Private instance bindings require an exact key. Legacy discovery,
+  /// startup and public route selection continue to see only the defaults.
   TransportAdapter? adapterForInstance(TransportInstanceKey instance) =>
       instance == defaultTransportInstance(instance.$1)
       ? _adapters[instance.$1]
-      : null;
+      : _heldAccounts?[instance]?.adapter;
 
   TransportRegistration? registrationFor(TransportInstanceKey instance) {
-    if (instance != defaultTransportInstance(instance.$1)) return null;
+    if (instance != defaultTransportInstance(instance.$1)) {
+      return _heldAccounts?[instance]?.registration;
+    }
     return _registrations[instance.$1];
   }
 
   /// Valid only for this registry and the exact still-current registration.
   TransportAdapter? adapterForRegistration(TransportRegistration registration) {
-    final kind = registration.instance.$1;
-    if (!identical(_registrations[kind], registration)) return null;
+    if (!identical(registrationFor(registration.instance), registration)) {
+      return null;
+    }
     return adapterForInstance(registration.instance);
   }
 
   /// Remove only the observed adapter binding, even across a registry stop.
   bool unregisterBinding(TransportRegistration registration, TransportAdapter expected) {
-    final current = _registrations[registration.instance.$1];
+    final current = registrationFor(registration.instance);
     if (current == null || !identical(current._binding, registration._binding) ||
         !identical(adapterForInstance(registration.instance), expected)) {
       return false;
     }
-    unregister(registration.instance.$1);
+    final instance = registration.instance;
+    if (instance == defaultTransportInstance(instance.$1)) {
+      unregister(registration.instance.$1);
+    } else {
+      _holderTurn++;
+      _heldAccounts!.remove(registration.instance)!.registration._retired = true;
+    }
     return true;
   }
 
@@ -408,6 +426,7 @@ class TransportRegistry {
   /// Matrix after sign-in). The caller starts it.
   void register(TransportAdapter adapter) {
     final kind = adapter.kind;
+    _retireHeldAccounts(kind);
     _registrations[kind]?._retired = true;
     _adapters[kind] = adapter;
     _registrations[kind] = TransportRegistration._(defaultTransportInstance(kind));
@@ -415,12 +434,14 @@ class TransportRegistry {
   }
 
   TransportAdapter? unregister(TransportKind kind) {
+    _retireHeldAccounts(kind);
     _registrations.remove(kind)?._retired = true;
     return _adapters.remove(kind);
   }
 
   Future<void> start() => Future.wait(_adapters.values.map((a) => a.start()));
   Future<void> stop() {
+    _retireHeldAccounts();
     final stopped = ++_generation;
     for (final kind in _adapters.keys) {
       _registeredAt[kind] = stopped;
@@ -519,6 +540,9 @@ class TransportRegistry {
     required TransportPeer peer,
     required TransportEnvelope envelope,
     required Map<TransportKind, TransportPolicy> policies,
+    // For an already sealed private request only. An absent carrier in a
+    // supplied map is ineligible, even if a new account has just appeared.
+    Map<TransportKind, HolderTurn>? holderCarriers,
     // A fresh Iroh connection includes discovery/NAT traversal (the native
     // dial alone permits ten seconds). The adapter may first discard a stale
     // direct hint and retry endpoint-only, so thirty seconds can cut off the
@@ -532,6 +556,20 @@ class TransportRegistry {
     bool Function()? stillWanted,
   }) async {
     final discovery = _generation;
+    if (holderCarriers != null) {
+      holderCarriers = Map.unmodifiable(holderCarriers);
+      policies = {
+        ...policies,
+        for (final kind in TransportKind.values)
+          if (kind.isCarrier &&
+              (!identical(
+                    holderCarriers[kind]?.registration,
+                    _registrations[kind],
+                  ) ||
+                  !(holderCarriers[kind]?.current ?? false)))
+            kind: TransportPolicy.disabled,
+      };
+    }
     final routes = [
       for (final route in await routesFor(peer, policies: policies))
         if (!skipRouteIds.contains(route.routeId)) route,
@@ -544,6 +582,16 @@ class TransportRegistry {
       if (instance != defaultTransportInstance(route.transport)) continue;
       final registration = registrationFor(instance);
       if (registration == null) continue;
+      final holder = holderCarriers == null || !route.transport.isCarrier
+          ? null
+          : holderCarriers[route.transport];
+      if (holderCarriers != null &&
+          route.transport.isCarrier &&
+          (holder == null ||
+              !identical(holder.registration, registration) ||
+              !holder.current)) {
+        continue;
+      }
       final adapter = adapterForRegistration(registration);
       if (adapter == null || !_current(route.transport, discovery)) continue;
       if (stillWanted != null && !stillWanted()) {
@@ -558,9 +606,10 @@ class TransportRegistry {
       };
       final queued = turns != null && turns.projectedWait > Duration.zero;
       // Raised by the limiter while THIS send waits for its turn.
-      final waiting = TransportAttempt._(registration);
+      final waiting = TransportAttempt._(registration, holder);
       // The caller's stillWanted hook can synchronously retire this route.
       if (!_current(route.transport, discovery) ||
+          (holder != null && !holder._claimCarrier()) ||
           !identical(adapterForRegistration(registration), adapter)) {
         continue;
       }

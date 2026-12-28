@@ -1969,5 +1969,16 @@
   "setupNostr": "通过独立中继发送，无需登录。",
   "setupUnavailable": "此设备不可用",
   "fileCopyUploaded": "加密副本已上传 · 等待送达",
-  "fileWaitingDelivery": "等待文件送达"
+  "fileWaitingDelivery": "等待文件送达",
+  "devicesForwardTitle": "私密转发",
+  "devicesForwardScope": "你的设备可以相互转发加密私信和回执，不会共享文件或登录信息。",
+  "devicesForwardCost": "转发会占用此账号的额度，也可能消耗移动数据。另一台设备可以看到收件人和消息大小。",
+  "devicesForwardAccount": "本机账号",
+  "devicesForwardMerge": "合并",
+  "devicesForwardMergeHint": "保留两台设备的设置，按通常顺序投递。",
+  "devicesForwardRelayHint": "消息需要转发时，优先尝试这台已关联的设备。",
+  "devicesForwardReady": "可用",
+  "devicesForwardFailed": "无法保存更改。请检查设备和账号，然后重试。",
+  "devicesForwardStop": "停止与此设备之间的所有转发",
+  "devicesForwardStopHint": "这会取消排队转发的消息和回执。你可以稍后重新允许某个账号转发。"
 }

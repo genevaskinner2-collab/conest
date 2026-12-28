@@ -14,6 +14,8 @@ enum GroupFileDownloadState {
   failed,
 }
 
+typedef _GroupAssembly = ({File file, FileStat stat, bool Function() current});
+
 /// One bounded download session. The transport callback must return only after
 /// releasing its request resources, including on timeout/cancellation. Policy
 /// combines current membership, explicit acceptance, route limits and storage.
@@ -24,6 +26,8 @@ class GroupFileDownload {
     required this.allowed,
     required this.authorize,
     this.authorizeWrite,
+    this.authorizeCompletion,
+    this.pieceAllowed,
     this.onChanged,
     this.onVerified,
     Duration? hedgeMinDelay,
@@ -41,6 +45,11 @@ class GroupFileDownload {
   /// When provided this is the post-fetch authorization. Its proof remains
   /// usable synchronously across disk queueing, verification and flush.
   final Future<bool Function()?> Function(String peer)? authorizeWrite;
+
+  /// The local recipient's live admission across assembly and publication.
+  /// A completed download may have used several independent providers.
+  final Future<bool Function()?> Function()? authorizeCompletion;
+  final bool Function(Uint8List bytes)? pieceAllowed;
   final void Function()? onChanged;
   final void Function(int piece, Uint8List bytes)? onVerified;
   GroupFileDownloadState state = GroupFileDownloadState.checking;
@@ -48,11 +57,23 @@ class GroupFileDownload {
   File? completedFile;
   FileStat? _assembledStat;
   Future<void>? _running;
+  Future<void>? _resumeAfter;
+  Future<void>? _evicting;
+  Object _turn = Object();
+  Object? _runningTurn;
   bool _recovered = false;
   bool _recovering = false;
   bool _paused = false;
+  bool Function()? _confirming;
 
   int get verifiedBytes => scheduler.verifiedBytes;
+
+  /// Available only while notifying the owner of verified completion.
+  /// Avoid keeping a history view or a receipt grant in the file cache.
+  bool get confirmingRecipient =>
+      state == GroupFileDownloadState.complete &&
+      completedFile != null &&
+      (_confirming?.call() ?? false);
 
   /// Surface a storage/policy failure without discarding verified partial
   /// pieces. The caller can change policy and resume the same session.
@@ -63,6 +84,7 @@ class GroupFileDownload {
   }
 
   void pause() {
+    _turn = Object();
     _paused = true;
     state = GroupFileDownloadState.paused;
     onChanged?.call();
@@ -71,38 +93,50 @@ class GroupFileDownload {
   /// Caller invokes again when a provider appears or accepted policy changes.
   /// Simultaneous wakeups share one pump, preserving the four-request cap.
   Future<void> resume() {
+    final eviction = _evicting;
+    if (eviction != null) return eviction;
     _paused = false;
     final active = _running;
-    // A local recovery holds the slot: download once it is done.
-    if (active != null && _recovering) {
-      return active.then((_) async {
-        // Unless paused or evicted meanwhile.
-        if (!_paused && state != GroupFileDownloadState.complete) {
-          await resume();
-        }
-      });
+    if (active != null) {
+      if (!_recovering && identical(_runningTurn, _turn)) return active;
+      // One trailing wake, even if a provider sent several advertisements
+      // while an old request was draining.
+      return _resumeAfter ??= active.then(
+        (_) {
+          _resumeAfter = null;
+          if (!_paused && state != GroupFileDownloadState.complete) {
+            return resume();
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          _resumeAfter = null;
+          Error.throwWithStackTrace(error, stack);
+        },
+      );
     }
-    if (active != null) return active;
-    final result = _resume();
-    _running = result;
-    return result.whenComplete(() => _running = null);
+    _runningTurn = _turn;
+    return _running = _resume(_turn).whenComplete(() => _running = null);
   }
 
-  Future<void> _resume() async {
+  Future<void> _resume(Object turn) async {
     // A late availability reply can wake a finished session. Check the
     // published copy once per wake, never while rendering progress.
     final file = completedFile;
     if (file != null) {
+      final publish = state != GroupFileDownloadState.complete;
+      final proof = publish ? await _completionPermit() : null;
+      if (!identical(turn, _turn)) return;
       final stat = await file.stat();
-      if (_paused) return;
+      if (!identical(turn, _turn)) return;
       if (stat.type == FileSystemEntityType.file &&
           stat.size == store.manifest.sizeBytes &&
           stat.modified == _assembledStat?.modified &&
           stat.changed == _assembledStat?.changed) {
-        if (state != GroupFileDownloadState.complete) {
-          state = GroupFileDownloadState.complete;
-          lastError = null;
-          onChanged?.call();
+        if (publish) {
+          _publish(
+            turn,
+            proof == null ? null : (file: file, stat: stat, current: proof),
+          );
         }
         return;
       }
@@ -115,18 +149,66 @@ class GroupFileDownload {
       state = GroupFileDownloadState.checking;
       onChanged?.call();
     }
-    await _pump();
+    await _pump(turn);
   }
 
-  Future<void> _assemble() async {
-    final file = await store.assemble();
+  Future<bool Function()?> _completionPermit() async {
+    final capture = authorizeCompletion;
+    if (capture == null) return () => true;
+    return capture();
+  }
+
+  Future<_GroupAssembly?> _assemble(Object turn) async {
+    final proof = await _completionPermit();
+    if (proof == null || !proof() || !identical(turn, _turn)) return null;
+    final File file;
+    try {
+      file = await store.assemble();
+    } on MissingGroupPiece catch (error) {
+      scheduler.discardVerified(error.index);
+      rethrow;
+    }
+    if (!identical(turn, _turn) || !proof()) return null;
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file ||
         stat.size != store.manifest.sizeBytes) {
       throw StateError('Assembled group file is missing or incomplete.');
     }
-    _assembledStat = stat;
-    completedFile = file;
+    return (file: file, stat: stat, current: proof);
+  }
+
+  // The final proof check and owner notification share one synchronous
+  // turn. A changed grant leaves verified pieces for a later authorized
+  // resume, even when the private assembled copy is already on disk.
+  void _publish(Object turn, _GroupAssembly? result, {bool seeded = false}) {
+    if (!identical(turn, _turn)) return;
+    if (result == null || !result.current()) {
+      if (!identical(turn, _turn)) return;
+      completedFile = null;
+      _assembledStat = null;
+      state = _paused
+          ? GroupFileDownloadState.paused
+          : GroupFileDownloadState.waiting;
+      onChanged?.call();
+      return;
+    }
+    if (!identical(turn, _turn)) return;
+    if (seeded) {
+      scheduler.restoreVerified(
+        Iterable<int>.generate(store.manifest.pieceHashes.length),
+      );
+      _recovered = true;
+    }
+    _assembledStat = result.stat;
+    completedFile = result.file;
+    state = GroupFileDownloadState.complete;
+    lastError = null;
+    _confirming = result.current;
+    try {
+      onChanged?.call();
+    } finally {
+      _confirming = null;
+    }
   }
 
   /// Reads back the pieces already verified on disk, without asking anyone:
@@ -134,46 +216,46 @@ class GroupFileDownload {
   /// restart) completes here. After seeding every piece, go straight to
   /// assembly, which itself verifies every piece and the final file.
   Future<bool> recoverLocal({bool seeded = false}) async {
+    if (_evicting != null) return false;
+    final turn = _turn;
     final active = _running;
     if (active != null) {
       await active;
+      if (!identical(turn, _turn)) return false;
       if (seeded) return recoverLocal(seeded: true);
       return state == GroupFileDownloadState.complete;
     }
     // Holds the same slot as the pump, so the two never overlap.
     _recovering = true;
-    final result = _recoverLocal(seeded: seeded);
-    _running = result;
-    await result.whenComplete(() {
-      _running = null;
-      _recovering = false;
-    });
+    _runningTurn = turn;
+    final result = _running = _recoverLocal(turn, seeded: seeded).whenComplete(
+      () {
+        _running = null;
+        _recovering = false;
+      },
+    );
+    await result;
     return state == GroupFileDownloadState.complete;
   }
 
-  Future<void> _recoverLocal({required bool seeded}) async {
+  Future<void> _recoverLocal(Object turn, {required bool seeded}) async {
     try {
       if (!seeded && !_recovered) {
-        scheduler.restoreVerified(await store.recover());
+        final verified = await store.recover();
+        if (!identical(turn, _turn)) return;
+        scheduler.restoreVerified(verified);
         _recovered = true;
       }
       if (seeded ||
           (scheduler.complete && state != GroupFileDownloadState.complete)) {
-        await _assemble();
-        if (seeded) {
-          scheduler.restoreVerified(
-            Iterable<int>.generate(store.manifest.pieceHashes.length),
-          );
-          _recovered = true;
-        }
-        state = GroupFileDownloadState.complete;
-        lastError = null;
-        onChanged?.call();
+        if (seeded) _recovered = false;
+        _publish(turn, await _assemble(turn), seeded: seeded);
       } else if (state == GroupFileDownloadState.checking) {
         state = GroupFileDownloadState.waiting;
         onChanged?.call();
       }
     } catch (error) {
+      if (!identical(turn, _turn)) return;
       lastError = error;
       state = GroupFileDownloadState.failed;
       onChanged?.call();
@@ -182,10 +264,18 @@ class GroupFileDownload {
 
   /// Stop current requests and remove this device's verified cache. The
   /// conversation metadata is deliberately preserved by the caller.
-  Future<void> evict() async {
-    _paused = true;
-    state = GroupFileDownloadState.paused;
-    onChanged?.call();
+  Future<void> evict() {
+    final active = _evicting;
+    if (active != null) return active;
+    final done = Completer<void>();
+    _evicting = done.future;
+    done.complete(_evict().whenComplete(() => _evicting = null));
+    return done.future;
+  }
+
+  Future<void> _evict() async {
+    pause();
+    final turn = _turn;
     final running = _running;
     if (running != null) {
       try {
@@ -200,21 +290,48 @@ class GroupFileDownload {
     _assembledStat = null;
     lastError = null;
     _recovered = true;
-    _paused = false;
-    state = GroupFileDownloadState.waiting;
+    if (identical(turn, _turn)) {
+      _paused = false;
+      state = GroupFileDownloadState.waiting;
+    }
     onChanged?.call();
   }
 
-  Future<void> _pump() async {
+  Future<void> _pump(Object turn) async {
+    bool current() => !_paused && identical(turn, _turn);
+    var notified = false;
     try {
       if (!_recovered) {
-        scheduler.restoreVerified(await store.recover());
+        final verified = await store.recover();
+        if (!current()) return;
+        scheduler.restoreVerified(verified);
         _recovered = true;
       }
-      while (!_paused && !scheduler.complete) {
+      var retried = false;
+      while (current()) {
+        if (scheduler.complete) {
+          try {
+            _publish(turn, await _assemble(turn));
+            notified = true;
+          } on MissingGroupPiece {
+            // Retry a lost range in this turn, but never spin on a cache
+            // being deleted or damaged repeatedly.
+            if (retried) rethrow;
+            retried = true;
+            final retained = await store.recover();
+            if (!current()) return;
+            for (final piece in scheduler.verifiedPieces) {
+              if (!retained.contains(piece)) scheduler.discardVerified(piece);
+            }
+            scheduler.restoreVerified(retained);
+            continue;
+          }
+          return;
+        }
         final requests = scheduler.reserve(
           DateTime.now().toUtc(),
           allowed: allowed,
+          window: _window - _fetching,
         );
         if (requests.isEmpty) {
           state = GroupFileDownloadState.waiting;
@@ -225,19 +342,17 @@ class GroupFileDownload {
         onChanged?.call();
         // Await the full bounded batch before reserving replacements. A timeout
         // must not accumulate unbounded, still-live transport operations.
-        await Future.wait(requests.map(_receiveHedged));
-      }
-      if (!_paused && scheduler.complete) {
-        await _assemble();
-        state = GroupFileDownloadState.complete;
-        lastError = null;
+        await Future.wait(
+          requests.map((request) => _receiveHedged(request, turn)),
+        );
       }
     } catch (error) {
+      if (!current()) return;
       lastError = error;
       state = GroupFileDownloadState.failed;
     } finally {
       if (_paused) state = GroupFileDownloadState.paused;
-      onChanged?.call();
+      if (!notified) onChanged?.call();
       // Requests that lost to another provider end before the session does.
       await Future.wait(_stragglers.toList());
     }
@@ -248,7 +363,7 @@ class GroupFileDownload {
   /// piece is done, or both requests are over. A request that lost the race
   /// is not waited for here but by the pump when it ends, so no transport
   /// operation outlives the download (at most [_maxStragglers] run on).
-  Future<void> _receiveHedged(GroupPieceRequest request) {
+  Future<void> _receiveHedged(GroupPieceRequest request, Object turn) {
     final settled = Completer<void>();
     var primaryDone = false;
     var secondDone = true;
@@ -266,7 +381,7 @@ class GroupFileDownload {
       }
     }
 
-    final primary = _receive(request);
+    final primary = _receive(request, turn);
     live.add(primary);
     primary.whenComplete(() {
       primaryDone = true;
@@ -277,7 +392,9 @@ class GroupFileDownload {
     });
     timer = Timer(scheduler.hedgeDelayFor(request), () {
       if (_paused ||
+          !identical(turn, _turn) ||
           settled.isCompleted ||
+          _fetching >= _window ||
           _stragglers.length >= _maxStragglers) {
         return;
       }
@@ -288,7 +405,7 @@ class GroupFileDownload {
       );
       if (hedge == null) return;
       secondDone = false;
-      final second = _receive(hedge);
+      final second = _receive(hedge, turn);
       live.add(second);
       second.whenComplete(() {
         secondDone = true;
@@ -301,11 +418,13 @@ class GroupFileDownload {
 
   final Set<Future<void>> _stragglers = {};
   static const int _maxStragglers = 2;
+  static const int _window = 4;
+  int _fetching = 0;
 
-  Future<void> _receive(GroupPieceRequest request) async {
+  Future<void> _receive(GroupPieceRequest request, Object turn) async {
     var paused = false;
     bool wanted() {
-      if (_paused) paused = true;
+      if (_paused || !identical(turn, _turn)) paused = true;
       return !paused && scheduler.stillAllowed(request, allowed);
     }
 
@@ -318,12 +437,21 @@ class GroupFileDownload {
     }
 
     try {
-      if (!wanted() || !await authorize(request.peer) || !wanted()) {
-        retire();
-        return;
+      // The wire has four slots including a hedge or a losing request
+      // awaiting cancellation. A full local window is no provider failure.
+      _fetching++;
+      final Uint8List bytes;
+      try {
+        if (!wanted() || !await authorize(request.peer) || !wanted()) {
+          retire();
+          return;
+        }
+        bytes = await fetch(request);
+      } finally {
+        _fetching--;
       }
-      final bytes = await fetch(request);
-      if (!wanted()) {
+      bool admitted() => wanted() && (pieceAllowed?.call(bytes) ?? true);
+      if (!admitted()) {
         retire();
         return;
       }
@@ -335,25 +463,30 @@ class GroupFileDownload {
           retire();
           return;
         }
-        current = () => wanted() && proof();
+        current = () => admitted() && proof();
       } else {
         if (!await authorize(request.peer)) {
           retire();
           return;
         }
-        current = wanted;
+        current = admitted;
       }
       if (!current()) {
         retire();
         return;
       }
       await store.writePiece(request.piece, bytes, stillWanted: current);
+      if (!current()) {
+        retire();
+        return;
+      }
       if (scheduler.markDurable(request)) {
         onVerified?.call(request.piece, bytes);
       }
       onChanged?.call();
     } catch (error) {
-      if (!paused) lastError = error;
+      if (!identical(turn, _turn)) paused = true;
+      if (!paused && scheduler.isCurrent(request)) lastError = error;
       retire();
     }
   }

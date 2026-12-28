@@ -12,6 +12,7 @@ import 'package:ffi/ffi.dart';
 
 import 'energy_budget_setting.dart';
 import 'models.dart';
+import 'native_library.dart' show conestNativeLibraryCandidates;
 
 export 'energy_budget_setting.dart';
 
@@ -137,6 +138,33 @@ class EscalatingFanout extends MessageFanout {
   final Duration interval;
 }
 
+typedef _PlanNative = Int64 Function(Uint32);
+typedef _PlanDart = int Function(int);
+
+_PlanDart? _loadEnergyPlan() {
+  const symbol = 'conest_energy_plan_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    // Keep an older library on the compatible local policy.
+    if (!library.providesSymbol(symbol)) return null;
+    final plan = library.lookupFunction<_PlanNative, _PlanDart>(
+      symbol,
+      isLeaf: true,
+    );
+    const unknown = (0x25 << 32) | (0x1a5 << 22) | (0xa5 << 12) | (0x1a5 << 2);
+    if (plan(0) != unknown || plan(7) != -1) {
+      throw StateError('Energy plan ABI mismatch');
+    }
+    return plan;
+  }
+  return null;
+}
+
 class EnergyPolicy {
   EnergyPolicy({
     PowerStateSource? source,
@@ -187,22 +215,35 @@ class EnergyPolicy {
   PowerState _power = PowerState.unknown;
   DateTime? _readAt;
   Future<void>? _reading;
+  static final _nativePlan = _loadEnergyPlan();
+  static bool get isNative => _nativePlan != null;
+  EnergyBudgetSetting? _plannedSetting;
+  int _plan = 0;
 
   PowerState get power => _power;
 
   /// Reads the power state again when the last reading is old.
   Future<void> refresh({bool force = false}) {
     final readAt = _readAt;
-    if (!force && readAt != null && _now().difference(readAt) < _refreshEvery) {
-      return Future<void>.value();
+    if (!force && readAt != null) {
+      final elapsed = _now().difference(readAt);
+      if (!elapsed.isNegative && elapsed < _refreshEvery) {
+        return Future<void>.value();
+      }
     }
     return _reading ??= () async {
       try {
         final before = _power;
-        _power = await _source.read().timeout(const Duration(seconds: 2));
-        // Plugged in or out: Automatic may change what it is.
+        _power = await Future<PowerState>.sync(
+          _source.read,
+        ).timeout(const Duration(seconds: 2));
+        _plannedSetting = null;
+        // A saver transition can change the transfer budget even when
+        // neither the power source nor the network changed.
         if (before.charging != _power.charging ||
-            before.hasBattery != _power.hasBattery) {
+            before.hasBattery != _power.hasBattery ||
+            modeOf(before, NetworkCostClass.unmetered) !=
+                modeOf(_power, NetworkCostClass.unmetered)) {
           onPowerChanged?.call();
         }
       } catch (_) {
@@ -214,53 +255,102 @@ class EnergyPolicy {
     }();
   }
 
-  /// The setting as it applies now: Automatic is cold on phones and on
-  /// laptops running on battery, balanced on mains power. A policy that
-  /// answers a fixed mode (tests) never goes cold by itself.
-  EnergyBudgetSetting get effectiveSetting {
+  /// A setting or power event builds all four network plans together.
+  /// Ordinary message sends only read the cached plan for their network.
+  int get _plans {
     final chosen = setting;
-    if (chosen != EnergyBudgetSetting.automatic) return chosen;
-    if (_fixedMode != null) return EnergyBudgetSetting.balanced;
-    if (_isPhone) return EnergyBudgetSetting.cold;
-    final onBattery = _power.hasBattery == true && _power.charging == false;
-    return onBattery ? EnergyBudgetSetting.cold : EnergyBudgetSetting.balanced;
+    if (_plannedSetting == chosen) return _plan;
+    final native = _nativePlan;
+    if (native == null) {
+      _plan = _compatiblePlans(chosen);
+    } else {
+      int bit(bool? value) => value == null ? 0 : (value ? 2 : 1);
+      final percent = _power.batteryPercent;
+      final flags =
+          chosen.index |
+          (((_fixedMode?.index ?? -1) + 1) << 3) |
+          (_isPhone ? 32 : 0) |
+          (bit(_power.hasBattery) << 6) |
+          (bit(_power.charging) << 8) |
+          (_power.batterySaver ? 1024 : 0) |
+          (percent == null ? 0 : ((percent.clamp(0, 100) + 1) << 11));
+      _plan = native(flags);
+      if (_plan < 0 || _plan >> 42 != 0) {
+        throw StateError('Invalid energy plan');
+      }
+    }
+    _plannedSetting = chosen;
+    return _plan;
   }
+
+  int _planFor(NetworkCostClass network) =>
+      (_plans >> (2 + 10 * network.index)) & 1023;
+
+  EnergyBudgetSetting get effectiveSetting =>
+      EnergyBudgetSetting.values[_plans & 3];
 
   /// Whether cold mode applies now.
   bool get isCold => effectiveSetting == EnergyBudgetSetting.cold;
 
-  EnergyMode modeFor(NetworkCostClass network) {
-    final fixed = _fixedMode;
-    final mode = fixed ?? modeOf(_power, network);
-    // Fast treats battery like mains; battery saver still wins, and a
-    // metered or roaming network stays limited.
-    if (effectiveSetting == EnergyBudgetSetting.fast &&
-        mode == EnergyMode.limited &&
-        network != NetworkCostClass.metered &&
-        network != NetworkCostClass.roaming) {
-      return EnergyMode.unconstrained;
-    }
-    return mode;
-  }
+  EnergyMode modeFor(NetworkCostClass network) =>
+      EnergyMode.values[_planFor(network) & 3];
 
-  /// What may be spent now. Eco restrains every state but mains power
-  /// (charging, or a desktop without a battery, on an unmetered network):
-  /// more only while charging.
+  static const _budgets = [
+    EnergyBudget.full,
+    EnergyBudget.reduced,
+    EnergyBudget.eco,
+    EnergyBudget.cold,
+    EnergyBudget.saver,
+  ];
+
   EnergyBudget budgetFor(NetworkCostClass network) =>
-      // Battery saver is the strictest of all.
-      isCold && modeFor(network) != EnergyMode.saver
-      ? EnergyBudget.cold
-      : _warmBudgetFor(network);
+      _budgets[(_planFor(network) >> 2) & 7];
 
-  EnergyBudget _warmBudgetFor(NetworkCostClass network) =>
-      switch (modeFor(network)) {
-        EnergyMode.saver => EnergyBudget.saver,
-        EnergyMode.limited =>
-          effectiveSetting == EnergyBudgetSetting.eco
-              ? EnergyBudget.eco
-              : EnergyBudget.reduced,
-        EnergyMode.unconstrained => EnergyBudget.full,
+  bool quietAllowed(NetworkCostClass network, {required bool foreground}) =>
+      (_planFor(network) & (foreground ? 128 : 256)) != 0;
+
+  bool periodicAllowed(NetworkCostClass network) =>
+      (_planFor(network) & 512) != 0;
+
+  /// The same plan for installations with no energy ABI. Automatic is cold
+  /// on phones and laptops running on battery, balanced on mains power.
+  int _compatiblePlans(EnergyBudgetSetting chosen) {
+    final battery = _power.hasBattery == true && _power.charging == false;
+    final effective = chosen != EnergyBudgetSetting.automatic
+        ? chosen
+        : _fixedMode == null && (_isPhone || battery)
+        ? EnergyBudgetSetting.cold
+        : EnergyBudgetSetting.balanced;
+    var plans = effective.index;
+    for (final network in NetworkCostClass.values) {
+      var mode = _fixedMode ?? modeOf(_power, network);
+      if (effective == EnergyBudgetSetting.fast &&
+          mode == EnergyMode.limited &&
+          network != NetworkCostClass.metered &&
+          network != NetworkCostClass.roaming) {
+        mode = EnergyMode.unconstrained;
+      }
+      final budget = switch ((mode, effective)) {
+        (EnergyMode.saver, _) => 4,
+        (_, EnergyBudgetSetting.cold) => 3,
+        (EnergyMode.limited, EnergyBudgetSetting.eco) => 2,
+        (EnergyMode.limited, _) => 1,
+        (EnergyMode.unconstrained, _) => 0,
       };
+      final fanout = budget == 0 ? 2 : (budget == 1 ? 1 : 0);
+      final quiet =
+          mode != EnergyMode.saver && network != NetworkCostClass.offline;
+      final plan =
+          mode.index |
+          (budget << 2) |
+          (fanout << 5) |
+          (quiet ? 128 : 0) |
+          (quiet && network != NetworkCostClass.metered ? 256 : 0) |
+          (quiet && mode == EnergyMode.unconstrained ? 512 : 0);
+      plans |= plan << (2 + 10 * network.index);
+    }
+    return plans;
+  }
 
   /// The mode for a power reading and a network.
   static EnergyMode modeOf(PowerState power, NetworkCostClass network) {
@@ -288,16 +378,14 @@ class EnergyPolicy {
     required bool copiesAllowed,
     int? groupSize,
   }) {
-    if (!copiesAllowed || budgetFor(network).maxExtraCopies == 0) {
-      return const SingleRouteFanout();
-    }
-    return switch (modeFor(network)) {
-      EnergyMode.saver => const SingleRouteFanout(),
-      EnergyMode.limited => EscalatingFanout(escalateInterval),
-      EnergyMode.unconstrained =>
+    if (!copiesAllowed) return const SingleRouteFanout();
+    return switch ((_planFor(network) >> 5) & 3) {
+      1 => EscalatingFanout(escalateInterval),
+      2 =>
         groupSize != null && groupSize > maxGroupAllAtOnce
             ? EscalatingFanout(escalateInterval)
             : const AllRoutesFanout(),
+      _ => const SingleRouteFanout(),
     };
   }
 }

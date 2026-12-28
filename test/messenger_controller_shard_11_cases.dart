@@ -1742,6 +1742,7 @@ void registerMessengerControllerShard11() {
     });
   });
 
+  _relayPollControllerTests();
   group('Watching relays', () {
     Future<Set<String>> watchedHosts(EnergyMode mode) async {
       final relay = _FakeRelayClient();

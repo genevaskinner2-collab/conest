@@ -5,8 +5,8 @@ import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
 
-/// The opt-in Discord client in Settings → Connectivity. Turning it on
-/// first shows the warning that it is against Discord's terms.
+/// Only the offline preview has a client panel. Production bot setup
+/// remains in the separate carrier panel.
 class DiscordClientPanel extends StatefulWidget {
   const DiscordClientPanel({super.key, required this.controller});
 
@@ -60,6 +60,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       false;
 
   Future<void> _enable() async {
+    if (!widget.controller.discord.supported) return;
     final l10n = l10nOf(context);
     if (_token.text.trim().isEmpty) {
       setState(() => _error = l10n.discordTokenHelp);
@@ -86,6 +87,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
     final service = widget.controller.discord;
+    if (!service.supported) return const SizedBox.shrink();
     final client = service.client;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

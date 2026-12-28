@@ -50,13 +50,13 @@ class LinkWatcher {
 
   Timer? _debounceTimer;
   Timer? _fallbackTimer;
-  bool _running = false;
+  Object? _running;
   bool _rerun = false;
   bool _disposed = false;
   bool _eventsWorking = false;
   bool _foreground = false;
   bool _pageOpen = false;
-  bool _enabled = false;
+  bool? _enabled;
 
   /// Whether an event only the broadcasts raise has come in this run.
   bool get eventsWorking => _eventsWorking;
@@ -68,6 +68,11 @@ class LinkWatcher {
         source == LinkEventSource.androidTether) {
       _eventsWorking = true;
       _syncFallback();
+    }
+    if (_enabled == false) return;
+    if (_running != null) {
+      _rerun = true;
+      return;
     }
     // The first event of a burst starts the wait; the rest join it.
     _debounceTimer ??= Timer(debounce, _fire);
@@ -86,7 +91,17 @@ class LinkWatcher {
   /// LAN is on and Conest is not asleep (cold mode, dormant).
   void setEnabled(bool value) {
     _enabled = value;
+    if (!value) cancelPending();
     _syncFallback();
+  }
+
+  /// A reset retires even an in-flight listing. A new profile can list
+  /// immediately without waiting for the old platform call to finish.
+  void cancelPending() {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    _running = null;
+    _rerun = false;
   }
 
   void _syncFallback() {
@@ -95,7 +110,7 @@ class LinkWatcher {
         !_eventsWorking &&
         _foreground &&
         _pageOpen &&
-        _enabled &&
+        _enabled == true &&
         !_disposed;
     if (!wanted) {
       _fallbackTimer?.cancel();
@@ -110,23 +125,19 @@ class LinkWatcher {
 
   void _fire() {
     _debounceTimer = null;
-    if (_disposed) return;
-    if (_running) {
-      _rerun = true;
-      return;
-    }
+    if (_disposed || _enabled == false) return;
     unawaited(_run());
   }
 
   Future<void> _run() async {
-    _running = true;
+    final turn = _running = Object();
     try {
       await _onChanged();
     } catch (error) {
-      _onError?.call(error);
-    } finally {
-      _running = false;
+      if (identical(turn, _running)) _onError?.call(error);
     }
+    if (!identical(turn, _running)) return;
+    _running = null;
     if (_rerun && !_disposed) {
       _rerun = false;
       _debounceTimer ??= Timer(debounce, _fire);
@@ -135,8 +146,7 @@ class LinkWatcher {
 
   void dispose() {
     _disposed = true;
-    _debounceTimer?.cancel();
-    _debounceTimer = null;
+    cancelPending();
     _fallbackTimer?.cancel();
     _fallbackTimer = null;
   }

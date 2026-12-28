@@ -1483,6 +1483,47 @@ void registerMessengerControllerShard09() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    test('M29 link cancellation during initial account creation retires the scan', () async {
+      final (alice, bob, phone) = await make3(['Alice', 'Bob', 'Phone']);
+      expect(alice.hasAccount, isFalse);
+      final qr = await phone.startLinkAsNewDevice();
+      final scan = alice.startLinkFromQrCode(qr);
+      alice.cancelLink();
+      await scan;
+      expect(alice.linkState, LinkState.none);
+      expect(alice.linkCode, isNull);
+      expect(alice.accountDevices!.devices, hasLength(1));
+      await link(alice, bob, []);
+      expect(alice.accountDevices!.deviceFor(phone.identity!.deviceId), isNull);
+      expect(bob.identity!.accountId, alice.identity!.accountId);
+    });
+
+    test('M29 link keeps a local preference edited during grant verification', () async {
+      final (alice, bob, phone, _) = await withData();
+      final old = phone.identity!.connectivity.storageReserveEnabled;
+      phone.linkApplyPauseForTesting = () async {
+        await phone.updateGlobalConnectivity(
+          phone.identity!.connectivity.copyWith(storageReserveEnabled: !old),
+        );
+      };
+      await link(alice, phone, [bob]);
+      expect(phone.identity!.connectivity.storageReserveEnabled, !old);
+      expect(phone.identity!.accountId, alice.identity!.accountId);
+    });
+
+    test('M29 link reload retires both the grant and the outstanding choice', () async {
+      final (alice, bob, phone, _) = await withData();
+      final account = phone.identity!.accountId;
+      await toTheChoice(alice, phone, [bob]);
+      await alice.initialize();
+      await phone.initialize();
+      expect(alice.linkState, LinkState.none);
+      expect(phone.linkState, LinkState.none);
+      await expectLater(phone.completeLink(const LinkChoice()), throwsStateError);
+      expect(phone.identity!.accountId, account);
+      expect(alice.accountDevices!.deviceFor(phone.identity!.deviceId), isNull);
+    });
+
     test('cancelling at the choice changes neither side', () async {
       final (alice, bob, phone, _) = await withData();
       final phoneAccount = phone.identity!.accountId;

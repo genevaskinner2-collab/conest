@@ -4,6 +4,9 @@ import 'src/ui/bulk_selection_monitor.dart';
 import 'src/group_file_download.dart' show GroupFileDownloadState;
 import 'src/ui/bulk_attachment_state.dart';
 import 'src/ui/bubble_selection_area.dart';
+import 'src/ui/chat_range_selection.dart';
+import 'src/ui/courier_chat.dart';
+import 'src/ui/courier_provider_pane.dart';
 import 'src/ui/circumvention_settings.dart';
 import 'src/ui/energy_budget_setting_tile.dart';
 import 'src/ui/horizontal_chip_row.dart';
@@ -140,6 +143,7 @@ import 'src/ui/tor_carrier_panel.dart';
 import 'src/ui/discord_carrier_panel.dart';
 import 'src/ui/discord_client_panel.dart';
 import 'src/ui/telegram_carrier_panel.dart';
+import 'src/ui/telegram_chats_screen.dart' show openTelegramNotification;
 import 'src/ui/telegram_client_panel.dart';
 import 'src/ui/xmpp_carrier_panel.dart';
 import 'src/ui/xmpp_chats_screen.dart';
@@ -2162,6 +2166,11 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _selectedContactId;
   String? _selectedGroupId;
   bool _lanLobbySelected = false;
+  ({
+    String seed,
+    GlobalKey<NavigatorState> key,
+    ValueChanged<BuildContext> open,
+  })? _provider;
   bool _detailsPaneOpen = false;
   bool _callScreenMinimized = false;
   String? _callScreenSessionId;
@@ -2249,6 +2258,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _openNotifiedChat(String conversationId) {
     if (!mounted) return;
+    if (openTelegramNotification(
+      context,
+      widget.controller,
+      conversationId,
+      canaryFeatures: widget.buildInfo.canaryFeatures,
+    )) {
+      return;
+    }
     final chat = widget.controller.chatForNotification(conversationId);
     if (chat?.contact case final contact?) _selectHomeContact(contact);
     if (chat?.group case final group?) _selectHomeGroup(group);
@@ -2376,6 +2393,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void didUpdateWidget(covariant HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _provider = null;
       oldWidget.controller.removeListener(_handleControllerChanged);
       oldWidget.controller.conversationRevision.removeListener(
         _handleConversationRevision,
@@ -2475,6 +2493,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void _selectHomeContact(ContactRecord contact) {
     setState(() {
       if (_selectedContactId != contact.deviceId) _replyTarget = null;
+      _provider = null;
       _lanLobbySelected = false;
       _selectedGroupId = null;
       _selectedContactId = contact.deviceId;
@@ -2485,6 +2504,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void _selectHomeGroup(GroupRecord group) {
     setState(() {
       if (_selectedGroupId != group.groupId) _replyTarget = null;
+      _provider = null;
       _lanLobbySelected = false;
       _selectedContactId = null;
       _selectedGroupId = group.groupId;
@@ -2492,15 +2512,50 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  void _selectProvider(NetworkChat chat) {
+    final seed = '${chat.network}:${chat.id}';
+    if (_provider?.seed == seed) return;
+    setState(() {
+      _selectedContactId = null;
+      _selectedGroupId = null;
+      _lanLobbySelected = false;
+      _replyTarget = null;
+      _detailsPaneOpen = false;
+      _provider = (
+        seed: seed,
+        key: GlobalKey<NavigatorState>(),
+        open: chat.open,
+      );
+    });
+  }
+
   void _selectHomeLanLobby() {
     setState(() {
       _selectedContactId = null;
       _selectedGroupId = null;
+      _provider = null;
       _lanLobbySelected = true;
       _detailsPaneOpen = false;
       _replyTarget = null;
     });
     unawaited(widget.controller.markLanLobbyRead());
+  }
+
+  Future<T?> _openDestination<T>({
+    required WidgetBuilder builder,
+    bool form = false,
+    bool split = false,
+  }) {
+    if (widget.themeController.shell == ConestShell.courier) {
+      return openCourierPage<T>(
+        context: context,
+        backgroundColor: widget.palette.panel,
+        split: split,
+        builder: builder,
+      );
+    }
+    if (form) return showDialog<T>(context: context, builder: builder);
+    return Navigator.of(context).push<T>(MaterialPageRoute<T>(builder: builder));
   }
 
   Future<void> _showInvite() async {
@@ -2509,13 +2564,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) {
         return;
       }
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (context) => InviteScreen(
-            controller: widget.controller,
-            invite: invite,
-            palette: widget.palette,
-          ),
+      await _openDestination<void>(
+        builder: (context) => InviteScreen(
+          controller: widget.controller,
+          invite: invite,
+          palette: widget.palette,
         ),
       );
     } catch (error) {
@@ -2526,19 +2579,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _showBeam() async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (context) => BeamHubScreen(
-          controller: widget.controller,
-          palette: widget.palette,
-        ),
+    await _openDestination<void>(
+      builder: (context) => BeamHubScreen(
+        controller: widget.controller,
+        palette: widget.palette,
       ),
     );
   }
 
   Future<void> _showAddContact() async {
-    final added = await showDialog<ContactRecord>(
-      context: context,
+    final added = await _openDestination<ContactRecord>(
+      form: true,
       builder: (context) => AddContactDialog(
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
@@ -2549,14 +2600,15 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedContactId = added.deviceId;
       _selectedGroupId = null;
+      _provider = null;
       _lanLobbySelected = false;
       _replyTarget = null;
     });
   }
 
   Future<void> _showCreateGroup() async {
-    final created = await showDialog<GroupRecord>(
-      context: context,
+    final created = await _openDestination<GroupRecord>(
+      form: true,
       builder: (context) => CreateGroupDialog(
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
@@ -2569,6 +2621,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedContactId = null;
       _selectedGroupId = created.groupId;
+      _provider = null;
       _lanLobbySelected = false;
       _replyTarget = null;
     });
@@ -2587,13 +2640,14 @@ class _HomeScreenState extends State<HomeScreen> {
         if (_selectedGroupId != group.groupId) _replyTarget = null;
         _selectedGroupId = group.groupId;
         _selectedContactId = null;
+        _provider = null;
         _lanLobbySelected = false;
         _detailsPaneOpen = !_detailsPaneOpen;
       });
       return;
     }
-    await showDialog<void>(
-      context: context,
+    await _openDestination<void>(
+      form: true,
       builder: (context) => GroupDetailsDialog(
         canaryFeatures: widget.buildInfo.canaryFeatures,
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
@@ -2617,8 +2671,9 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _showSettings() async {
-    await showDialog<void>(
-      context: context,
+    await _openDestination<void>(
+      form: true,
+      split: true,
       builder: (context) => SettingsDialog(
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
@@ -2646,12 +2701,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _showTransfers() async {
-    final peerDeviceId = await Navigator.of(context).push<String>(
-      MaterialPageRoute<String>(
-        builder: (context) => _TransfersScreen(
-          controller: widget.controller,
-          palette: widget.palette,
-        ),
+    final peerDeviceId = await _openDestination<String>(
+      builder: (context) => _TransfersScreen(
+        controller: widget.controller,
+        palette: widget.palette,
       ),
     );
     if (!mounted || peerDeviceId == null) return;
@@ -2685,13 +2738,14 @@ class _HomeScreenState extends State<HomeScreen> {
         if (_selectedContactId != contact.deviceId) _replyTarget = null;
         _selectedContactId = contact.deviceId;
         _selectedGroupId = null;
+        _provider = null;
         _lanLobbySelected = false;
         _detailsPaneOpen = !_detailsPaneOpen;
       });
       return;
     }
-    await showDialog<void>(
-      context: context,
+    await _openDestination<void>(
+      form: true,
       builder: (context) => ContactProfileDialog(
         fullscreenOnMobile: widget.themeController.shell == ConestShell.courier,
         controller: widget.controller,
@@ -3486,6 +3540,9 @@ class _HomeScreenState extends State<HomeScreen> {
     final selectedGroup = _selectedGroup;
     final lanLobbySelected =
         _lanLobbySelected && selectedContact == null && selectedGroup == null;
+    final provider = widget.themeController.shell == ConestShell.courier
+        ? _provider
+        : null;
     final activeCall = widget.controller.voiceCallService?.active;
     if (activeCall == null) {
       _callScreenSessionId = null;
@@ -3590,6 +3647,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               PopScope(
                 canPop: visibleCall == null &&
+                    provider == null &&
                     selectedContact == null &&
                     selectedGroup == null &&
                     !lanLobbySelected,
@@ -3597,6 +3655,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   if (didPop) return;
                   if (visibleCall != null) {
                     _minimizeOrDismissCall(visibleCall);
+                    return;
+                  }
+                  if (provider != null) {
+                    final navigator = provider.key.currentState;
+                    if (navigator != null && navigator.canPop()) {
+                      unawaited(navigator.maybePop());
+                    } else {
+                      setState(() => _provider = null);
+                    }
                     return;
                   }
                   final selection = _selectionBarKey.currentWidget;
@@ -3710,84 +3777,93 @@ class _HomeScreenState extends State<HomeScreen> {
                           onSend: _sendLanLobbyMessage,
                         );
                       }
+                      final sidebar = SizedBox(
+                        width: isWide
+                            ? (resizableSidebar ? sidebarWidth + folderRailWidth : 380.0)
+                            : constraints.maxWidth,
+                        // Shell selector — Garrison (Discord rail) and
+                        // Courier (Telegram list) are alternate home
+                        // presentations; all reuse the chat panels below.
+                        child: switch (widget.themeController.shell) {
+                          ConestShell.courier => _CourierHome(
+                            key: _courierKey,
+                            selectedProvider: provider?.seed,
+                            onProviderSelected: _selectProvider,
+                            controller: widget.controller,
+                            palette: palette,
+                            canaryFeatures: widget.buildInfo.canaryFeatures,
+                            wide: isWide,
+                            selectedContactId: _selectedContactId,
+                            selectedGroupId: _selectedGroupId,
+                            lanLobbySelected: lanLobbySelected,
+                            onContactSelected: _selectHomeContact,
+                            onGroupSelected: _selectHomeGroup,
+                            onLanLobbySelected: _selectHomeLanLobby,
+                            onAddContact: _showAddContact,
+                            onCreateGroup: _showCreateGroup,
+                            onShowTransfers: _showTransfers,
+                            onShowDebug:
+                                widget.buildInfo.channel ==
+                                    UpdateChannel.debug
+                                ? _showDebugMenu
+                                : null,
+                            onShowSettings: _showSettings,
+                            onShowInvite: _showInvite,
+                            onShowBeam: _showBeam,
+                          ),
+                          ConestShell.garrison => _GarrisonHome(
+                            controller: widget.controller,
+                            palette: palette,
+                            selectedContactId: _selectedContactId,
+                            selectedGroupId: _selectedGroupId,
+                            lanLobbySelected: lanLobbySelected,
+                            onContactSelected: _selectHomeContact,
+                            onGroupSelected: _selectHomeGroup,
+                            onGroupDetails: _showGroupDetails,
+                            onLanLobbySelected: _selectHomeLanLobby,
+                            onAddContact: _showAddContact,
+                            onCreateGroup: _showCreateGroup,
+                            onShowSettings: _showSettings,
+                            onShowInvite: _showInvite,
+                            onShowBeam: _showBeam,
+                          ),
+                          ConestShell.signature => _Sidebar(
+                            controller: widget.controller,
+                            palette: palette,
+                            homeLayout: widget.themeController.homeLayout,
+                            selectedContactId: _selectedContactId,
+                            selectedGroupId: _selectedGroupId,
+                            lanLobbySelected: lanLobbySelected,
+                            onAddContact: _showAddContact,
+                            onCreateGroup: _showCreateGroup,
+                            onLanLobbySelected: _selectHomeLanLobby,
+                            onGroupSelected: _selectHomeGroup,
+                            onGroupDetails: _showGroupDetails,
+                            onContactSelected: _selectHomeContact,
+                            onContactProfile: _showContactProfile,
+                            // Automatic file battle tests can mutate large
+                            // amounts of app-owned storage, so expose them
+                            // only in the isolated debug channel.
+                            onShowDebug:
+                                widget.buildInfo.channel ==
+                                    UpdateChannel.debug
+                                ? _showDebugMenu
+                                : null,
+                            onPoll: widget.controller.pollNow,
+                            onShowSettings: _showSettings,
+                            onShowInvite: _showInvite,
+                            onShowBeam: _showBeam,
+                          ),
+                        },
+                      );
                       final home = Row(
                         children: [
-                          SizedBox(
-                            width: isWide
-                                ? (resizableSidebar ? sidebarWidth + folderRailWidth : 380.0)
-                                : constraints.maxWidth,
-                            // Shell selector — Garrison (Discord rail) and
-                            // Courier (Telegram list) are alternate home
-                            // presentations; all reuse the chat panels below.
-                            child: switch (widget.themeController.shell) {
-                              ConestShell.courier => _CourierHome(
-                                key: _courierKey,
-                                controller: widget.controller,
-                                palette: palette,
-                                canaryFeatures: widget.buildInfo.canaryFeatures,
-                                wide: isWide,
-                                selectedContactId: _selectedContactId,
-                                selectedGroupId: _selectedGroupId,
-                                lanLobbySelected: lanLobbySelected,
-                                onContactSelected: _selectHomeContact,
-                                onGroupSelected: _selectHomeGroup,
-                                onLanLobbySelected: _selectHomeLanLobby,
-                                onAddContact: _showAddContact,
-                                onCreateGroup: _showCreateGroup,
-                                onShowTransfers: _showTransfers,
-                                onShowDebug:
-                                    widget.buildInfo.channel ==
-                                        UpdateChannel.debug
-                                    ? _showDebugMenu
-                                    : null,
-                                onShowSettings: _showSettings,
-                                onShowInvite: _showInvite,
-                                onShowBeam: _showBeam,
-                              ),
-                              ConestShell.garrison => _GarrisonHome(
-                                controller: widget.controller,
-                                palette: palette,
-                                selectedContactId: _selectedContactId,
-                                selectedGroupId: _selectedGroupId,
-                                lanLobbySelected: lanLobbySelected,
-                                onContactSelected: _selectHomeContact,
-                                onGroupSelected: _selectHomeGroup,
-                                onGroupDetails: _showGroupDetails,
-                                onLanLobbySelected: _selectHomeLanLobby,
-                                onAddContact: _showAddContact,
-                                onCreateGroup: _showCreateGroup,
-                                onShowSettings: _showSettings,
-                                onShowInvite: _showInvite,
-                                onShowBeam: _showBeam,
-                              ),
-                              ConestShell.signature => _Sidebar(
-                                controller: widget.controller,
-                                palette: palette,
-                                homeLayout: widget.themeController.homeLayout,
-                                selectedContactId: _selectedContactId,
-                                selectedGroupId: _selectedGroupId,
-                                lanLobbySelected: lanLobbySelected,
-                                onAddContact: _showAddContact,
-                                onCreateGroup: _showCreateGroup,
-                                onLanLobbySelected: _selectHomeLanLobby,
-                                onGroupSelected: _selectHomeGroup,
-                                onGroupDetails: _showGroupDetails,
-                                onContactSelected: _selectHomeContact,
-                                onContactProfile: _showContactProfile,
-                                // Automatic file battle tests can mutate large
-                                // amounts of app-owned storage, so expose them
-                                // only in the isolated debug channel.
-                                onShowDebug:
-                                    widget.buildInfo.channel ==
-                                        UpdateChannel.debug
-                                    ? _showDebugMenu
-                                    : null,
-                                onPoll: widget.controller.pollNow,
-                                onShowSettings: _showSettings,
-                                onShowInvite: _showInvite,
-                                onShowBeam: _showBeam,
-                              ),
-                            },
+                          // Preserve the sidebar's provider session if a desktop
+                          // window narrows while a conversation is open.
+                          Visibility(
+                            visible: isWide || provider == null,
+                            maintainState: true,
+                            child: sidebar,
                           ),
                           if (resizableSidebar)
                             ConversationSidebarDivider(
@@ -3807,7 +3883,19 @@ class _HomeScreenState extends State<HomeScreen> {
                                 _saveSidebarWidth();
                               },
                             ),
-                          if (isWide)
+                          if (provider != null)
+                            Expanded(
+                              child: CourierProviderPane(
+                                navigatorKey: provider.key,
+                                open: provider.open,
+                                onClose: () {
+                                  if (_provider?.key == provider.key) {
+                                    setState(() => _provider = null);
+                                  }
+                                },
+                              ),
+                            )
+                          else if (isWide)
                             Expanded(
                               child: lanLobbySelected
                                   ? _LanLobbyPanel(
@@ -3943,7 +4031,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       }
                       // Standard mode on a phone: chats, calls and settings
                       // as tabs, as the popular messengers have them.
-                      if (isWide ||
+                      if (isWide || provider != null ||
                           widget.controller.userMode != UserMode.normal) {
                         return reachable;
                       }
@@ -4573,6 +4661,8 @@ class _PasteMediaIntent extends Intent {
 class _CourierHome extends StatefulWidget {
   const _CourierHome({
     super.key,
+    required this.selectedProvider,
+    required this.onProviderSelected,
     required this.controller,
     required this.palette,
     required this.canaryFeatures,
@@ -4596,6 +4686,8 @@ class _CourierHome extends StatefulWidget {
   final ConestPalette palette;
   final bool canaryFeatures;
   final bool wide;
+  final String? selectedProvider;
+  final ValueChanged<NetworkChat> onProviderSelected;
   final String? selectedContactId;
   final String? selectedGroupId;
   final bool lanLobbySelected;
@@ -4755,21 +4847,21 @@ class _CourierHomeState extends State<_CourierHome> {
   final _searchFocus = FocusNode();
   final _scaffold = GlobalKey<ScaffoldState>();
 
-  Future<void> _showRequests() => Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (_) => _ContactRequestsScreen(
-        controller: widget.controller,
-        palette: widget.palette,
-      ),
+  Future<void> _showRequests() => openCourierPage<void>(
+    context: context,
+    backgroundColor: widget.palette.panel,
+    builder: (_) => _ContactRequestsScreen(
+      controller: widget.controller,
+      palette: widget.palette,
     ),
   );
 
-  Future<void> _showScheduledMessages() => Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (_) => _ScheduledMessagesScreen(
-        controller: widget.controller,
-        palette: widget.palette,
-      ),
+  Future<void> _showScheduledMessages() => openCourierPage<void>(
+    context: context,
+    backgroundColor: widget.palette.panel,
+    builder: (_) => _ScheduledMessagesScreen(
+      controller: widget.controller,
+      palette: widget.palette,
     ),
   );
 
@@ -5069,13 +5161,14 @@ class _CourierHomeState extends State<_CourierHome> {
     }
   }
 
-  Future<void> _newChat() async {
-    final action = await Navigator.of(context).push<Object>(
-      MaterialPageRoute(
-        builder: (_) => _CourierNewChatScreen(
-          controller: widget.controller,
-          palette: widget.palette,
-        ),
+  Future<void> _newChat({bool contacts = false}) async {
+    final action = await openCourierPage<Object>(
+      context: context,
+      backgroundColor: widget.palette.panel,
+      builder: (_) => _CourierNewChatScreen(
+        contacts: contacts,
+        controller: widget.controller,
+        palette: widget.palette,
       ),
     );
     if (!mounted) return;
@@ -5395,7 +5488,11 @@ class _CourierHomeState extends State<_CourierHome> {
               l.uiNewGroupF9850C,
               widget.onCreateGroup,
             ),
-            action(Icons.contacts_outlined, l.uiContactsB0DD61, _newChat),
+            action(
+              Icons.contacts_outlined,
+              l.uiContactsB0DD61,
+              () => _newChat(contacts: true),
+            ),
             action(
               Icons.person_add_alt_1_outlined,
               l.uiContactRequests082691,
@@ -5621,11 +5718,17 @@ class _CourierHomeState extends State<_CourierHome> {
             preview: null,
             at: chat.at,
             unread: chat.unread,
-            selected: false,
+            selected: widget.selectedProvider == '${source.id}:${chat.id}',
             isGroup: chat.isGroup,
             network: (label: source.label, chat: chat),
             group: null,
-            onTap: () => chat.open(context),
+            onTap: () {
+              if (widget.wide) {
+                widget.onProviderSelected(chat);
+              } else {
+                chat.open(context);
+              }
+            },
           ));
         }
       }
@@ -6089,8 +6192,27 @@ class _CourierHomeState extends State<_CourierHome> {
 }
 
 /// Contact picker shared by the drawer and the floating compose action.
+List<(String, ContactRecord)> _contactChoices(MessengerController controller) =>
+    [for (final c in controller.contacts) (c.alias.toLowerCase(), c)]
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+
+Widget _contactChoiceAvatar(
+  MessengerController controller,
+  ContactRecord contact,
+  ConestPalette palette,
+) => chatAvatar(
+  avatar: deltaListAvatar(controller, contact.deviceId),
+  seed: contact.deviceId,
+  label: contact.alias,
+  palette: palette,
+  size: 44,
+);
+
 class _CourierNewChatScreen extends StatefulWidget {
+  final bool contacts;
+
   const _CourierNewChatScreen({
+    required this.contacts,
     required this.controller,
     required this.palette,
   });
@@ -6117,7 +6239,9 @@ class _CourierNewChatScreenState extends State<_CourierNewChatScreen> {
     return Scaffold(
       backgroundColor: palette.panel,
       appBar: AppBar(
-        title: Text(l.uiNewMessage1ED2E7),
+        title: Text(
+          widget.contacts ? l.uiContactsB0DD61 : l.uiNewMessage1ED2E7,
+        ),
         backgroundColor: palette.panelStrong,
         foregroundColor: palette.ink,
         surfaceTintColor: Colors.transparent,
@@ -6131,10 +6255,7 @@ class _CourierNewChatScreenState extends State<_CourierNewChatScreen> {
               listenable: widget.controller,
               builder: (context, _) {
                 // Keep sorting out of the search and row build paths.
-                final contacts = [
-                  for (final contact in widget.controller.contacts)
-                    (contact.alias.toLowerCase(), contact),
-                ]..sort((a, b) => a.$1.compareTo(b.$1));
+                final contacts = _contactChoices(widget.controller);
                 return StatefulBuilder(
                   builder: (context, updateSearch) =>
                       _contactList(context, contacts, updateSearch),
@@ -6233,26 +6354,26 @@ class _CourierNewChatScreenState extends State<_CourierNewChatScreen> {
               );
               return ListTile(
                 key: ValueKey(contact.deviceId),
-                leading: chatAvatar(
-                  avatar: deltaListAvatar(widget.controller, contact.deviceId),
-                  seed: contact.deviceId,
-                  label: contact.alias,
-                  palette: palette,
-                  size: 44,
+                leading: _contactChoiceAvatar(
+                  widget.controller,
+                  contact,
+                  palette,
                 ),
                 title: Text(
                   contact.alias,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                subtitle: Text(
-                  reachabilityLabel(context, state),
-                  style: TextStyle(
-                    color: state == ContactReachabilityState.online
-                        ? palette.primaryInk
-                        : palette.inkSoft,
-                  ),
-                ),
+                subtitle: state == ContactReachabilityState.unknown
+                    ? null
+                    : Text(
+                        reachabilityLabel(context, state),
+                        style: TextStyle(
+                          color: state == ContactReachabilityState.online
+                              ? palette.primaryInk
+                              : palette.inkSoft,
+                        ),
+                      ),
                 onTap: () => Navigator.pop(context, contact),
               );
             },
@@ -6267,6 +6388,7 @@ class _CourierNewChatScreenState extends State<_CourierNewChatScreen> {
 
 /// The Saved messages entry pinned above every chat list; it opens like a
 /// contact (this device itself).
+
 Widget _savedMessagesRow(
   MessengerController controller,
   ConestPalette palette, {
@@ -7843,6 +7965,10 @@ class CreateGroupDialog extends StatefulWidget {
 
 class _CreateGroupDialogState extends State<CreateGroupDialog> {
   final _titleController = TextEditingController();
+  final _search = TextEditingController();
+  // Sort once for this picker. Creation resolves IDs against current contacts.
+  late final _choices = _contactChoices(widget.controller);
+  late var _matches = _choices;
   final Set<String> _selectedDeviceIds = <String>{};
   final Map<String, GroupMemberRole> _selectedRoles =
       <String, GroupMemberRole>{};
@@ -7851,6 +7977,7 @@ class _CreateGroupDialogState extends State<CreateGroupDialog> {
   @override
   void dispose() {
     _titleController.dispose();
+    _search.dispose();
     super.dispose();
   }
 
@@ -7886,91 +8013,167 @@ class _CreateGroupDialogState extends State<CreateGroupDialog> {
     }
   }
 
+  void _filter(String value) {
+    final query = value.trim().toLowerCase();
+    setState(() {
+      _matches = query.isEmpty
+          ? _choices
+          : _choices.where((row) => row.$1.contains(query)).toList();
+    });
+  }
+
+  Widget _member(ContactRecord contact) {
+    final l = l10nOf(context);
+    final id = contact.deviceId;
+    final selected = _selectedDeviceIds.contains(id);
+    final enabled = !_creating && (selected || _selectedDeviceIds.length < 15);
+    final palette = widget.palette;
+    final roles = {
+      GroupMemberRole.member: l.roleMember,
+      GroupMemberRole.moderator: l.roleModerator,
+      GroupMemberRole.admin: l.roleAdmin,
+    };
+    void toggle() => setState(() {
+      if (selected) {
+        _selectedDeviceIds.remove(id);
+        _selectedRoles.remove(id);
+      } else {
+        _selectedDeviceIds.add(id);
+        _selectedRoles[id] = GroupMemberRole.member;
+      }
+    });
+    final role = _selectedRoles[id];
+    final safety = contact.shortSafetyNumber;
+    return ListTile(
+      key: ValueKey('group-member-$id'),
+      contentPadding: EdgeInsets.zero,
+      leading: _contactChoiceAvatar(widget.controller, contact, palette),
+      title: Text(contact.alias, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: safety.isEmpty && role == null
+          ? null
+          : Text(
+              [
+                if (role != null) roles[role],
+                if (safety.isNotEmpty) safety,
+              ].join(' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+      selected: selected,
+      selectedColor: palette.primaryInk,
+      enabled: enabled,
+      onTap: enabled ? toggle : null,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (role != null)
+            PopupMenuButton<GroupMemberRole>(
+              key: ValueKey('group-role-$id'),
+              enabled: !_creating,
+              tooltip: roles[role],
+              initialValue: role,
+              icon: const Icon(Icons.manage_accounts_outlined),
+              onSelected: (value) => setState(() => _selectedRoles[id] = value),
+              itemBuilder: (_) => [
+                for (final choice in roles.entries)
+                  CheckedPopupMenuItem(
+                    value: choice.key,
+                    checked: choice.key == role,
+                    child: Text(choice.value),
+                  ),
+              ],
+            ),
+          Checkbox(
+            shape: const CircleBorder(),
+            value: selected,
+            onChanged: enabled ? (_) => toggle() : null,
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final contacts = widget.controller.contacts;
+    final l = l10nOf(context);
     final canCreate =
         _titleController.text.trim().isNotEmpty &&
         _selectedDeviceIds.isNotEmpty &&
         !_creating;
     return AdaptiveChatDialog(
       fullscreenOnMobile: widget.fullscreenOnMobile,
-      title: Text(l10nOf(context).groupCreate),
+      title: Text(l.groupCreate),
       content: SizedBox(
         width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _titleController,
-              autofocus: true,
-              decoration: InputDecoration(
-                labelText: l10nOf(context).groupTitle,
-              ),
-              onChanged: (_) => setState(() {}),
-            ),
-            const SizedBox(height: 12),
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
+        child: CustomScrollView(
+          key: const ValueKey('group-member-list'),
+          shrinkWrap: !inCourierPage(context),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverToBoxAdapter(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  for (final contact in contacts)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: Checkbox(
-                        value: _selectedDeviceIds.contains(contact.deviceId),
-                        onChanged:
-                            _selectedDeviceIds.length >= 15 &&
-                                !_selectedDeviceIds.contains(contact.deviceId)
-                            ? null
-                            : (value) {
-                                setState(() {
-                                  if (value == true) {
-                                    _selectedDeviceIds.add(contact.deviceId);
-                                    _selectedRoles[contact.deviceId] =
-                                        GroupMemberRole.member;
-                                  } else {
-                                    _selectedDeviceIds.remove(contact.deviceId);
-                                    _selectedRoles.remove(contact.deviceId);
-                                  }
-                                });
-                              },
-                      ),
-                      title: Text(contact.alias),
-                      subtitle: Text(contact.shortSafetyNumber),
-                      trailing: _selectedDeviceIds.contains(contact.deviceId)
-                          ? DropdownButton<GroupMemberRole>(
-                              value:
-                                  _selectedRoles[contact.deviceId] ??
-                                  GroupMemberRole.member,
-                              onChanged: (role) {
-                                if (role == null) {
-                                  return;
-                                }
-                                setState(() {
-                                  _selectedRoles[contact.deviceId] = role;
-                                });
-                              },
-                              items: [
-                                DropdownMenuItem(
-                                  value: GroupMemberRole.member,
-                                  child: Text(l10nOf(context).roleMember),
-                                ),
-                                DropdownMenuItem(
-                                  value: GroupMemberRole.moderator,
-                                  child: Text(l10nOf(context).roleModerator),
-                                ),
-                                DropdownMenuItem(
-                                  value: GroupMemberRole.admin,
-                                  child: Text(l10nOf(context).roleAdmin),
-                                ),
-                              ],
-                            )
-                          : null,
+                  TextField(
+                    controller: _titleController,
+                    textInputAction: TextInputAction.next,
+                    decoration: InputDecoration(labelText: l.groupTitle),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: const ValueKey('group-member-search'),
+                    controller: _search,
+                    onChanged: _filter,
+                    textInputAction: TextInputAction.search,
+                    decoration: courierSearchDecoration(
+                      context,
+                      widget.palette,
+                      hint: l.searchContacts,
+                      clear: _search.text.isEmpty
+                          ? null
+                          : () {
+                              _search.clear();
+                              _filter('');
+                            },
                     ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            l.uiMembers1CB449,
+                            style: TextStyle(
+                              color: widget.palette.primaryInk,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '${_selectedDeviceIds.length} / 15',
+                          style: TextStyle(color: widget.palette.inkSoft),
+                        ),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
+            if (_matches.isEmpty)
+              SliverToBoxAdapter(
+                child: Text(
+                  _choices.isEmpty
+                      ? l.uiAddAContactToStart165431
+                      : l.uiNoContactsFound816015,
+                ),
+              )
+            else
+              SliverList.builder(
+                itemCount: _matches.length,
+                itemBuilder: (_, index) => _member(_matches[index].$2),
+              ),
           ],
         ),
       ),
@@ -9212,26 +9415,6 @@ Future<void> _forwardFile(
   }
 }
 
-InputDecoration _chatComposerDecoration({
-  required bool courier,
-  required ConestPalette palette,
-  required String hintText,
-  int? hintMaxLines,
-}) {
-  if (!courier) return InputDecoration(hintText: hintText);
-  return InputDecoration(
-    hintText: hintText,
-    hintMaxLines: hintMaxLines,
-    contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
-    filled: false,
-    hintStyle: TextStyle(color: palette.inkSoft, letterSpacing: 0),
-    border: InputBorder.none,
-    enabledBorder: InputBorder.none,
-    disabledBorder: InputBorder.none,
-    focusedBorder: InputBorder.none,
-  );
-}
-
 class _TelegramChatHeader extends StatelessWidget {
   const _TelegramChatHeader({
     required this.palette,
@@ -9265,130 +9448,75 @@ class _TelegramChatHeader extends StatelessWidget {
   final VoidCallback? onSchedule;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: onBack == null ? palette.panel : palette.panelStrong,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 60),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Row(
-        children: [
-          if (onBack != null)
-            IconButton(
-              tooltip: l10nOf(context).actionBack,
-              onPressed: onBack,
-              color: palette.ink,
-              icon: const Icon(Icons.arrow_back),
-            ),
-          SizedBox(width: onBack == null ? 16 : 4),
-          Expanded(
-            child: InkWell(
-              onTap: onDetails,
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 40,
-                    height: 40,
-                    child: chatAvatar(
-                      avatar: avatar,
-                      seed: seed,
-                      palette: palette,
-                      size: 40,
-                      label: title,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                fontWeight: FontWeight.w600,
-                                color: palette.ink,
-                              ),
-                        ),
-                        if (subtitle.isNotEmpty)
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(
-                                  color: online ? palette.primaryInk : palette.inkSoft,
-                                  fontSize: 13,
-                                  letterSpacing: 0,
-                                ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: l10nOf(context).uiSearchMessagesABEA65,
-            onPressed: onSearch,
-            color: palette.ink,
-            icon: const Icon(Icons.search),
-          ),
-          if (onCall != null)
-            IconButton(
-              tooltip: l10nOf(context).uiStartVoiceCallExperimental6DE320,
-              onPressed: onCall,
-              color: palette.ink,
-              icon: const Icon(Icons.call_outlined),
-            ),
-          PopupMenuButton<String>(
-            tooltip: l10nOf(context).uiChatOptionsA40D0F,
-            iconColor: palette.ink,
-            icon: const Icon(Icons.more_vert),
-            onSelected: (action) {
-              switch (action) {
-                case 'details': onDetails();
-                case 'connection': onConnectionDetails?.call();
-                case 'routing': onRouting?.call();
-                case 'schedule': onSchedule?.call();
-                case 'older': onLoadOlder?.call();
-              }
-            },
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                value: 'details',
-                child: Text(l10nOf(context).uiChatDetails15DAEC),
-              ),
-              if (onSchedule != null)
-                PopupMenuItem(
-                  value: 'schedule',
-                  child: Text(l10nOf(context).composerSchedule),
-                ),
-              if (onLoadOlder != null)
-                PopupMenuItem(
-                  value: 'older',
-                  child: Text(l10nOf(context).uiLoadOlderMessages07471F),
-                ),
-              if (onRouting != null)
-                PopupMenuItem(
-                  value: 'routing',
-                  child: Text(l10nOf(context).uiTransportPolicy088D79),
-                ),
-              if (onConnectionDetails != null)
-                PopupMenuItem(
-                  value: 'connection',
-                  child: Text(l10nOf(context).uiConnectionDetailsAB30A5),
-                ),
-            ],
-          ),
-        ],
-        ),
+  Widget build(BuildContext context) => CourierChatHeader(
+    palette: palette,
+    title: title,
+    subtitle: subtitle,
+    seed: seed,
+    online: online,
+    avatar: avatar,
+    onDetails: onDetails,
+    onBack: onBack,
+    actions: [
+      IconButton(
+        tooltip: l10nOf(context).uiSearchMessagesABEA65,
+        onPressed: onSearch,
+        color: palette.ink,
+        icon: const Icon(Icons.search),
       ),
-    ),
+      if (onCall != null)
+        IconButton(
+          tooltip: l10nOf(context).uiStartVoiceCallExperimental6DE320,
+          onPressed: onCall,
+          color: palette.ink,
+          icon: const Icon(Icons.call_outlined),
+        ),
+      PopupMenuButton<String>(
+        tooltip: l10nOf(context).uiChatOptionsA40D0F,
+        iconColor: palette.ink,
+        icon: const Icon(Icons.more_vert),
+        onSelected: (action) {
+          switch (action) {
+            case 'details':
+              onDetails();
+            case 'connection':
+              onConnectionDetails?.call();
+            case 'routing':
+              onRouting?.call();
+            case 'schedule':
+              onSchedule?.call();
+            case 'older':
+              onLoadOlder?.call();
+          }
+        },
+        itemBuilder: (_) => [
+          PopupMenuItem(
+            value: 'details',
+            child: Text(l10nOf(context).uiChatDetails15DAEC),
+          ),
+          if (onSchedule != null)
+            PopupMenuItem(
+              value: 'schedule',
+              child: Text(l10nOf(context).composerSchedule),
+            ),
+          if (onLoadOlder != null)
+            PopupMenuItem(
+              value: 'older',
+              child: Text(l10nOf(context).uiLoadOlderMessages07471F),
+            ),
+          if (onRouting != null)
+            PopupMenuItem(
+              value: 'routing',
+              child: Text(l10nOf(context).uiTransportPolicy088D79),
+            ),
+          if (onConnectionDetails != null)
+            PopupMenuItem(
+              value: 'connection',
+              child: Text(l10nOf(context).uiConnectionDetailsAB30A5),
+            ),
+        ],
+      ),
+    ],
   );
 }
 
@@ -9843,20 +9971,26 @@ class _VoiceComposerPanel extends StatelessWidget {
 mixin _ChatSelection<T extends StatefulWidget> on State<T> {
   MessengerController get controller;
   ConestPalette get palette;
-  final _selectedMessageIds = <String>{};
+
+  /// Text selected in a message, for "Copy selected text".
+  String? _selectedTextMessageId;
+  String _selectedText = '';
+  final _selection = MessageSelection();
   final _selectionKeyboardFocus = FocusNode(skipTraversal: true);
   final _bulkExports = BulkExportTracker();
   bool _monitorBulk = false;
   List<ChatMessage> _monitorMessages = const [];
   int _selectionRevision = 0;
   bool _forwarding = false;
-  bool get _selectionMode => _selectedMessageIds.isNotEmpty;
+  bool get _selectionMode => _selection.ids.isNotEmpty;
 
   void _resetSelection() {
     _selectionRevision++;
     _monitorBulk = false;
     _monitorMessages = const [];
-    _selectedMessageIds.clear();
+    _selection.clear();
+    _selectedTextMessageId = null;
+    _selectedText = '';
     _bulkExports.clear();
   }
 
@@ -9864,6 +9998,10 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
     final wasSelecting = _selectionMode;
     setState(() {
       edit();
+      if (!_desktopPointer && !_selection.ids.contains(_selectedTextMessageId)) {
+        _selectedTextMessageId = null;
+        _selectedText = '';
+      }
       _selectionRevision++;
       _monitorBulk = false;
       _monitorMessages = const [];
@@ -9875,8 +10013,8 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
   }
 
   void _toggleMessageSelection(ChatMessage message) => _editSelection(() {
-    if (!_selectedMessageIds.remove(message.id)) {
-      _selectedMessageIds.add(message.id);
+    if (!_selection.remove(message.id)) {
+      _selection.add(message);
     }
   });
 
@@ -9887,15 +10025,15 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
       return false;
     }
     if (_desktopPointer && keyboard.isShiftPressed && _selectionMode) {
-      final anchor = _selectedMessageIds.last;
+      final anchor = _selection.ids.last;
       final start = timeline.indexWhere((message) => message.id == anchor);
       if (start >= 0) {
         final step = start < index ? 1 : -1;
         _editSelection(() {
           for (var i = start; i != index; i += step) {
-            _selectedMessageIds.add(timeline[i].id);
+            _selection.add(timeline[i]);
           }
-          _selectedMessageIds.add(timeline[index].id);
+          _selection.add(timeline[index]);
         });
         return true;
       }
@@ -9906,10 +10044,10 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
 
   void _toggleAlbumSelection(List<ChatMessage> album) => _editSelection(() {
     final ids = album.map((message) => message.id);
-    if (_selectedMessageIds.containsAll(ids)) {
-      _selectedMessageIds.removeAll(ids);
+    if (_selection.ids.containsAll(ids)) {
+      ids.forEach(_selection.remove);
     } else {
-      _selectedMessageIds.addAll(ids);
+      album.forEach(_selection.add);
     }
   });
 
@@ -9918,7 +10056,7 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
   }
 
   List<ChatMessage> _selectedMessagesInOrder(List<ChatMessage> all) =>
-      all.where((m) => _selectedMessageIds.contains(m.id)).toList();
+      all.where((m) => _selection.ids.contains(m.id)).toList();
 
   Future<void> _forwardSelection(List<ChatMessage> messages) async {
     if (_forwarding || !_selectionMode) return;
@@ -9939,7 +10077,7 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
         stillCurrent: current,
         onComplete: (sent) {
           if (current() && sent.isNotEmpty) {
-            _editSelection(() => _selectedMessageIds.removeAll(sent));
+            _editSelection(() => sent.forEach(_selection.remove));
           }
         },
       );
@@ -10031,11 +10169,6 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
   Timer? _flashTimer;
 
   static const Duration _replyFlashDuration = Duration(milliseconds: 320);
-
-
-  /// Text selected in a message, for "Copy selected text".
-  String? _selectedTextMessageId;
-  String _selectedText = '';
 
   @override
   MessengerController get controller => widget.controller;
@@ -10363,24 +10496,18 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     });
   }
 
-  bool _canSaveSelected(List<ChatMessage> all) => _selectedMessagesInOrder(all)
-      .any((message) => message.groupFile != null ||
-          (message.attachment != null && controller.attachmentAvailableLocally(message.attachment!.id)));
+  bool get _canSaveSelected => _selection.hasGroupFiles ||
+      _selection.attachments.any(controller.attachmentAvailableLocally);
 
-  bool _canDeleteSelected(List<ChatMessage> all) {
-    final selected = _selectedMessagesInOrder(all);
-    return selected.isNotEmpty &&
-        selected.every(
-          (message) =>
-              message.outbound &&
-              !message.hasAttachment &&
-              message.groupFile == null,
-        );
-  }
+  bool get _canDeleteSelected => _selection.allOutbound &&
+      _selection.attachments.isEmpty && !_selection.hasGroupFiles;
 
   Future<void> _deleteSelected(List<ChatMessage> all) async {
     final selected = _selectedMessagesInOrder(all);
-    if (selected.isEmpty) return;
+    if (selected.isEmpty || selected.any((m) =>
+        !m.outbound || m.hasAttachment || m.groupFile != null)) {
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -10544,8 +10671,6 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     if (oldWidget.group.groupId != widget.group.groupId ||
         !identical(oldWidget.controller, widget.controller)) {
       _resetSelection();
-      _selectedText = '';
-      _selectedTextMessageId = null;
       _historyCursor = null;
       _loadingHistory = false;
       _historyExhausted = false;
@@ -10704,14 +10829,15 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
         controller.groupMemberLabel(senderId);
   }
 
-  Widget _buildAlbumBubble(BuildContext context, List<ChatMessage> members) {
+  Widget _buildAlbumBubble(BuildContext context, List<ChatMessage> members, int firstIndex) {
     if (members.isEmpty) return const SizedBox.shrink();
     final allSelected = members.every(
-      (m) => _selectedMessageIds.contains(m.id),
+      (m) => _selection.ids.contains(m.id),
     );
     // Keyed by the newest member, so the read sweep sees the album.
     return _AlbumBubble(
       key: _rows.register(members.last),
+      firstIndex: firstIndex,
       members: members,
       conversationGroupId: group.groupId,
       courier: widget.telegramLayout,
@@ -10731,7 +10857,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
               group.groupId == chatId,
         );
       },
-      selectedIds: _selectedMessageIds,
+      selectedIds: _selection.ids,
       onToggleMember: _toggleMessageSelection,
       onToggleSelection: _toggleAlbumSelection,
     );
@@ -10762,7 +10888,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
     final joinNext = widget.telegramLayout &&
         index + 1 < timeline.length &&
         _joinsMessages(message, timeline[index + 1], _anchoredFirstUnreadId);
-    final selected = _selectedMessageIds.contains(message.id);
+    final selected = _selection.ids.contains(message.id);
     final flashing = _flashingMessageId == message.id;
     final courier = widget.telegramLayout;
     final baseColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
@@ -10805,7 +10931,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
       },
       onSecondaryTapDown: (_) =>
           _messageActionKey(message.id).currentState?.showButtonMenu(),
-      onLongPress: () => _toggleMessageSelection(message),
+      onLongPress: _desktopPointer ? () => _toggleMessageSelection(message) : null,
       onDoubleTap: _selectionMode
           ? null
           : () {
@@ -10834,7 +10960,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
             bottom: widget.telegramLayout ? (joinNext ? 2 : 7) : 12,
           ),
           padding: widget.telegramLayout
-              ? const EdgeInsetsDirectional.fromSTEB(11, 6, 9, 6)
+              ? courierBubbleInsets
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: (!courier && outbound && !selected && !flashing)
@@ -10878,6 +11004,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         )),
           ),
           child: _MessageLayout(
+            selecting: _selectionMode,
             courier: courier,
             plainText: message.body.length <= 2048 &&
                 !message.hasAttachment && !message.hasReplyPreview &&
@@ -10898,6 +11025,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                     ),
                   ),
             content: BubbleSelectionArea(
+                enabled: _desktopPointer || selected,
+                onSelectedTap: selected && !_desktopPointer
+                    ? () => _toggleMessageSelection(message)
+                    : null,
                 outbound: outbound && !courier,
                 palette: palette,
                 onSelectionChanged: (content) {
@@ -11683,14 +11814,14 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
               _MessageSelectionBar(
                 key: context.findAncestorStateOfType<_HomeScreenState>()?._selectionBarKey,
                 palette: palette,
-                count: _selectedMessageIds.length,
+                count: _selection.ids.length,
                 onCancel: _clearMessageSelection,
                 onCopy: () => _copySelectedMessagesText(messages),
                 onForward: _forwarding ? null : () => _forwardSelection(messages),
-                onSave: _canSaveSelected(messages)
+                onSave: _canSaveSelected
                     ? () => _bulkSaveSelected(messages)
                     : null,
-                onDelete: _canDeleteSelected(messages)
+                onDelete: _canDeleteSelected
                     ? () => _deleteSelected(messages)
                     : null,
               ),
@@ -11708,14 +11839,14 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
                   late final unreadCount = timeline.unreadCount;
-                  final history = StableScrollbar(
+                  final list = StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
                       reverse: true,
                       controller: _scrollController,
                       padding: widget.telegramLayout
-                          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+                          ? courierHistoryInsets
                           : const EdgeInsets.all(18),
                       itemCount:
                           rowCount +
@@ -11749,14 +11880,22 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         if (_isAlbumContinuation(messages, chronoIndex)) {
                           return const SizedBox.shrink();
                         }
-                        final messageBubble =
+                        final bubbleContent =
                             _isAlbumAnchor(messages, chronoIndex)
                             ? _buildAlbumBubble(
                                 context,
                                 _collectAlbumFrom(messages, chronoIndex),
+                                chronoIndex,
                               )
                             : _buildMessageBubble(
                                 context, messages, chronoIndex, timeline.isUnread(message),
+                              );
+                        final messageBubble = _desktopPointer
+                            ? bubbleContent
+                            : MessageRangeTarget(
+                                index: chronoIndex,
+                                length: bubbleContent is _AlbumBubble ? bubbleContent.members.length : 1,
+                                child: bubbleContent,
                               );
                         final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
@@ -11822,6 +11961,16 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                       },
                     ),
                   );
+                  final history = _desktopPointer
+                      ? list
+                      : ChatRangeSelection(
+                          key: ValueKey((controller, group.groupId)),
+                          messages: messages,
+                          scroll: _scrollController,
+                          selected: _selection,
+                          onEdit: _editSelection,
+                          child: list,
+                        );
                   return widget.telegramLayout
                       ? _ChatHistory(
                           scroll: _scrollController,
@@ -11834,7 +11983,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
             ),
             Container(
               padding: widget.telegramLayout
-                  ? const EdgeInsets.symmetric(horizontal: 4, vertical: 3)
+                  ? courierComposerInsets
                   : const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: widget.telegramLayout ? palette.panel : null,
@@ -11961,7 +12110,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                               minLines: 1,
                               maxLines: 5,
                               enabled: canSend,
-                              decoration: _chatComposerDecoration(
+                              decoration: chatComposerDecoration(
                                 courier: widget.telegramLayout,
                                 palette: palette,
                                 hintMaxLines: widget.telegramLayout && canSend ? 1 : null,
@@ -12398,11 +12547,6 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
 
   static const Duration _replyFlashDuration = Duration(milliseconds: 320);
 
-
-  /// Text selected in a message, for "Copy selected text".
-  String? _selectedTextMessageId;
-  String _selectedText = '';
-
   @override
   MessengerController get controller => widget.controller;
   @override
@@ -12630,6 +12774,8 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
       context,
       ChatMessageSearch(
         messages: () => ChatTimeline(owner, conversationId).messages,
+        immutableHistory: () =>
+            ChatTimeline(owner, conversationId).immutableHistory,
         changes: owner.conversationRevision,
       ),
     );
@@ -12676,14 +12822,9 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     });
   }
 
-  bool _canDeleteSelected(List<ChatMessage> all) {
-    final selected = _selectedMessagesInOrder(all);
-    if (selected.isEmpty) return false;
-    return selected.every((m) => m.outbound);
-  }
+  bool get _canDeleteSelected => _selection.allOutbound;
 
-  bool _canSaveSelected(List<ChatMessage> all) =>
-      _selectedMessagesInOrder(all).any((m) => m.attachment != null);
+  bool get _canSaveSelected => _selection.attachments.isNotEmpty;
 
   Future<void> _copySelectedMessagesText(List<ChatMessage> all) async {
     final selected = _selectedMessagesInOrder(all);
@@ -12712,7 +12853,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
 
   Future<void> _deleteSelected(List<ChatMessage> all) async {
     final selected = _selectedMessagesInOrder(all);
-    if (selected.isEmpty) return;
+    if (selected.isEmpty || selected.any((m) => !m.outbound)) return;
     for (final m in selected) {
       try {
         await controller.deleteMessage(contact: contact, messageId: m.id);
@@ -12808,8 +12949,6 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     if (oldWidget.contact.deviceId != widget.contact.deviceId ||
         !identical(oldWidget.controller, widget.controller)) {
       _resetSelection();
-      _selectedText = '';
-      _selectedTextMessageId = null;
       _rows.clear();
       _searchGeneration++;
       _didInitialPosition = false;
@@ -12967,14 +13106,15 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     return message.replySenderDisplayName ?? 'Message';
   }
 
-  Widget _buildAlbumBubble(BuildContext context, List<ChatMessage> members) {
+  Widget _buildAlbumBubble(BuildContext context, List<ChatMessage> members, int firstIndex) {
     if (members.isEmpty) return const SizedBox.shrink();
     final allSelected = members.every(
-      (m) => _selectedMessageIds.contains(m.id),
+      (m) => _selection.ids.contains(m.id),
     );
     // Keyed by the newest member, so the read sweep sees the album.
     return _AlbumBubble(
       key: _rows.register(members.last),
+      firstIndex: firstIndex,
       members: members,
       conversationPeerDeviceId: contact.deviceId,
       courier: widget.telegramLayout,
@@ -12994,7 +13134,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               contact.deviceId == chatId,
         );
       },
-      selectedIds: _selectedMessageIds,
+      selectedIds: _selection.ids,
       onToggleMember: _toggleMessageSelection,
       onDeleteAttachment: (message) => _deleteMessage(context, message),
       onToggleSelection: _toggleAlbumSelection,
@@ -13016,7 +13156,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
     final joinNext = widget.telegramLayout &&
         index + 1 < timeline.length &&
         _joinsMessages(message, timeline[index + 1], _anchoredFirstUnreadId);
-    final selected = _selectedMessageIds.contains(message.id);
+    final selected = _selection.ids.contains(message.id);
     final flashing = _flashingMessageId == message.id;
     final courier = widget.telegramLayout;
     final baseColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
@@ -13073,7 +13213,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
       },
       onSecondaryTapDown: (_) =>
           _messageActionKey(message.id).currentState?.showButtonMenu(),
-      onLongPress: () => _toggleMessageSelection(message),
+      onLongPress: _desktopPointer ? () => _toggleMessageSelection(message) : null,
       onDoubleTap: _selectionMode
           ? null
           : () async {
@@ -13106,7 +13246,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
             bottom: widget.telegramLayout ? (joinNext ? 2 : 7) : 12,
           ),
           padding: widget.telegramLayout
-              ? const EdgeInsetsDirectional.fromSTEB(11, 6, 9, 6)
+              ? courierBubbleInsets
               : const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: useSelfGradient
@@ -13148,12 +13288,17 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         )),
           ),
           child: _MessageLayout(
+            selecting: _selectionMode,
             courier: courier,
             plainText: message.body.length <= 2048 &&
                 !message.hasAttachment && !message.hasReplyPreview &&
                 message.groupFile == null && message.poll == null &&
                 message.reactions.isEmpty && message.linkPreview == null,
             content: BubbleSelectionArea(
+                enabled: _desktopPointer || selected,
+                onSelectedTap: selected && !_desktopPointer
+                    ? () => _toggleMessageSelection(message)
+                    : null,
                 outbound: outbound && !courier,
                 palette: palette,
                 onSelectionChanged: (content) {
@@ -13883,14 +14028,14 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               _MessageSelectionBar(
                 key: context.findAncestorStateOfType<_HomeScreenState>()?._selectionBarKey,
                 palette: palette,
-                count: _selectedMessageIds.length,
+                count: _selection.ids.length,
                 onCancel: _clearMessageSelection,
                 onCopy: () => _copySelectedMessagesText(messages),
                 onForward: _forwarding ? null : () => _forwardSelection(messages),
-                onSave: _canSaveSelected(messages)
+                onSave: _canSaveSelected
                     ? () => _bulkSaveSelected(messages)
                     : null,
-                onDelete: _canDeleteSelected(messages)
+                onDelete: _canDeleteSelected
                     ? () => _deleteSelected(messages)
                     : null,
               ),
@@ -13908,14 +14053,14 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                 builder: (context) {
                   final anchor = _anchoredFirstUnreadId;
                   late final unreadCount = timeline.unreadCount;
-                  final history = StableScrollbar(
+                  final list = StableScrollbar(
                     controller: _scrollController,
                     child: ListView.builder(
                       key: _messageListKey,
                       reverse: true,
                       controller: _scrollController,
                       padding: widget.telegramLayout
-                          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+                          ? courierHistoryInsets
                           : const EdgeInsets.all(18),
                       itemCount: messages.length,
                       itemBuilder: (context, index) {
@@ -13924,14 +14069,22 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                         if (_isAlbumContinuation(messages, chronoIndex)) {
                           return const SizedBox.shrink();
                         }
-                        final messageBubble =
+                        final bubbleContent =
                             _isAlbumAnchor(messages, chronoIndex)
                             ? _buildAlbumBubble(
                                 context,
                                 _collectAlbumFrom(messages, chronoIndex),
+                                chronoIndex,
                               )
                             : _buildMessageBubble(
                                 context, messages, chronoIndex, timeline.isUnread(message),
+                              );
+                        final messageBubble = _desktopPointer
+                            ? bubbleContent
+                            : MessageRangeTarget(
+                                index: chronoIndex,
+                                length: bubbleContent is _AlbumBubble ? bubbleContent.members.length : 1,
+                                child: bubbleContent,
                               );
                         final swipeBubble = widget.telegramLayout
                             ? SwipeToReply(
@@ -13997,6 +14150,16 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                       },
                     ),
                   );
+                  final history = _desktopPointer
+                      ? list
+                      : ChatRangeSelection(
+                          key: ValueKey((controller, contact.deviceId)),
+                          messages: messages,
+                          scroll: _scrollController,
+                          selected: _selection,
+                          onEdit: _editSelection,
+                          child: list,
+                        );
                   return widget.telegramLayout
                       ? _ChatHistory(
                           scroll: _scrollController,
@@ -14015,7 +14178,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
               ),
             Container(
               padding: widget.telegramLayout
-                  ? const EdgeInsets.symmetric(horizontal: 4, vertical: 3)
+                  ? courierComposerInsets
                   : const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: widget.telegramLayout ? palette.panel : null,
@@ -14115,7 +14278,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                               minLines: 1,
                               maxLines: 5,
                               enabled: contact.canComposeOutbound,
-                              decoration: _chatComposerDecoration(
+                              decoration: chatComposerDecoration(
                                 courier: widget.telegramLayout,
                                 palette: palette,
                                 hintMaxLines: widget.telegramLayout && contact.canSendOutbound ? 1 : null,
@@ -14427,196 +14590,106 @@ class _LanLobbyPanel extends StatelessWidget {
         unawaited(controller.markLanLobbyRead());
       });
     }
-    return Padding(
-      padding: const EdgeInsets.all(18),
-      child: Card(
-        elevation: 0,
-        color: palette.paperStrong,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(28),
-          side: BorderSide(color: palette.stroke),
-        ),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
-              child: Row(
-                children: [
-                  if (onBack != null)
-                    IconButton(
-                      onPressed: onBack,
-                      icon: const Icon(Icons.arrow_back),
-                    ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10nOf(context).uiLANLobbyC16DC8,
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          l10nOf(context).uiFreeForAllLocalChatBC90D2,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: palette.inkSoft),
-                        ),
-                      ],
-                    ),
-                  ),
-                  _StatusChip(
-                    label: l10nOf(context).uiLANOnly94945D,
-                    palette: palette,
-                    icon: Icons.lan_outlined,
-                  ),
-                ],
-              ),
+    final labels = l10nOf(context);
+    return Material(
+      color: palette.appBackground,
+      child: Column(
+        children: [
+          CourierChatHeader(
+            palette: palette,
+            title: labels.uiLANLobbyC16DC8,
+            subtitle: labels.uiFreeForAllLocalChat5485CC,
+            seed: 'lan:lobby',
+            avatar: ColoredBox(
+              color: palette.primary.withValues(alpha: .15),
+              child: Icon(Icons.forum_outlined, color: palette.primaryInk),
             ),
-            const Divider(height: 1),
-            Expanded(
-              child: messages.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
+            onBack: onBack,
+            actions: [
+              IconButton(
+                tooltip: labels.uiLANOnly94945D,
+                icon: const Icon(Icons.info_outline),
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title: Text(labels.uiLANOnly94945D),
+                    content: Text(labels.uiFreeForAllLocalChatBC90D2),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
                         child: Text(
-                          l10nOf(context).uiNoLANLobbyMessagesYetBCDC4B,
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(color: palette.inkSoft),
+                          MaterialLocalizations.of(context).closeButtonLabel,
                         ),
                       ),
-                    )
-                  : ListView.builder(
-                      reverse: true,
-                      padding: const EdgeInsets.all(18),
-                      itemCount: messages.length,
-                      itemBuilder: (context, index) {
-                        final message = messages[messages.length - index - 1];
-                        final outbound = message.outbound;
-                        final unread = controller.isUnreadLanLobbyMessage(
-                          message,
-                        );
-                        final sender =
-                            message.senderDisplayName ??
-                            (outbound ? 'You' : message.senderDeviceId);
-                        return Align(
-                          alignment: outbound
-                              ? AlignmentDirectional.centerEnd
-                              : AlignmentDirectional.centerStart,
-                          child: Container(
-                            constraints: const BoxConstraints(maxWidth: 560),
-                            margin: const EdgeInsets.only(bottom: 12),
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: outbound
-                                  ? palette.outboundBubble
-                                  : palette.inboundBubble,
-                              borderRadius: BorderRadius.circular(18),
-                              border: Border.all(
-                                color: outbound
-                                    ? palette.outboundBubble
-                                    : unread
-                                    ? palette.unread.withValues(alpha: 0.55)
-                                    : palette.stroke,
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Expanded(
+            child: messages.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        labels.uiNoLANLobbyMessagesYetBCDC4B,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: palette.inkSoft,
+                        ),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    reverse: true,
+                    padding: courierHistoryInsets,
+                    itemCount: messages.length,
+                    itemBuilder: (context, index) {
+                      final position = messages.length - 1 - index;
+                      final message = messages[position];
+                      final unread =
+                          !message.outbound &&
+                          controller.isUnreadLanLobbyMessage(message);
+                      return CourierRoomBubble(
+                        key: ObjectKey(message),
+                        palette: palette,
+                        outgoing: message.outbound,
+                        unread: unread,
+                        sender: message.outbound
+                            ? null
+                            : labels.uiValueUntrusted519A32(
+                                message.senderDisplayName ??
+                                    message.senderDeviceId,
                               ),
+                        time: message.createdAt,
+                        previousTime: position == 0
+                            ? null
+                            : messages[position - 1].createdAt,
+                        plainText: message.body.length <= 2048,
+                        trailing: [
+                          if (unread)
+                            Text(
+                              labels.uiNewC2A6B0,
+                              style: TextStyle(color: palette.unread),
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  outbound
-                                      ? l10nOf(context).uiYou905CB3
-                                      : l10nOf(context).uiValueUntrusted519A32(
-                                          (sender).toString(),
-                                        ),
-                                  style: Theme.of(context).textTheme.labelSmall
-                                      ?.copyWith(
-                                        color: outbound
-                                            ? palette.outboundMeta
-                                            : palette.inboundMeta,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                ),
-                                const SizedBox(height: 6),
-                                LinkedText(
-                                  message.body,
-                                  openUrl: controller.openExternalUrl,
-                                  style: Theme.of(context).textTheme.bodyLarge
-                                      ?.copyWith(
-                                        color: outbound
-                                            ? palette.outboundText
-                                            : palette.inboundText,
-                                        height: 1.35,
-                                      ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  formatTimestamp(message.createdAt),
-                                  style: Theme.of(context).textTheme.labelSmall
-                                      ?.copyWith(
-                                        color: outbound
-                                            ? palette.outboundMeta
-                                            : palette.inboundMeta,
-                                      ),
-                                ),
-                                if (!outbound && unread) ...[
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    l10nOf(context).uiNewC2A6B0,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(
-                                          color: palette.unread,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-            ),
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                border: Border(top: BorderSide(color: palette.stroke)),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: ComposerKeys(
-                      controller: composerController,
-                      onSend: onSend,
-                      child: TextField(
-                        controller: composerController,
-                        minLines: 1,
-                        maxLines: 5,
-                        decoration: InputDecoration(
-                          hintText: l10nOf(
-                            context,
-                          ).uiWriteToNearbyLANUsers291142,
+                        ],
+                        child: LinkedText(
+                          message.body,
+                          openUrl: controller.openExternalUrl,
                         ),
-                        onSubmitted: (_) => onSend(),
-                      ),
-                    ),
+                      );
+                    },
                   ),
-                  const SizedBox(width: 12),
-                  FilledButton.icon(
-                    onPressed: onSend,
-                    icon: const Icon(Icons.campaign_outlined),
-                    label: Text(l10nOf(context).uiBroadcast77CA3F),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+          ),
+          CourierComposer(
+            palette: palette,
+            controller: composerController,
+            onSend: onSend,
+            hint: labels.uiWriteToNearbyLANUsers291142,
+            sendTooltip: labels.uiBroadcast77CA3F,
+          ),
+        ],
       ),
     );
   }
@@ -15479,28 +15552,33 @@ class _InviteScreenState extends State<InviteScreen> {
   Widget build(BuildContext context) {
     final pairingSnapshot = currentPairingCodeSnapshotForPayload(_codePayload);
     final palette = widget.palette;
+    final page = inCourierPage(context);
     return Scaffold(
+      appBar: page
+          ? AppBar(title: Text(l10nOf(context).uiShareInviteDBCC1E))
+          : null,
       body: DecoratedBox(
-        decoration: BoxDecoration(gradient: palette.appGradient),
+        decoration: BoxDecoration(gradient: page ? null : palette.appGradient),
         child: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: EdgeInsets.all(page ? 16 : 24),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 680),
                 child: Card(
                   elevation: 0,
-                  color: palette.paperStrong,
-                  shape: RoundedRectangleBorder(
+                  margin: page ? EdgeInsets.zero : null,
+                  color: page ? palette.panel : palette.paperStrong,
+                  shape: page ? const RoundedRectangleBorder() : RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(28),
                     side: BorderSide(color: palette.stroke),
                   ),
                   child: Padding(
-                    padding: const EdgeInsets.all(22),
+                    padding: page ? EdgeInsets.zero : const EdgeInsets.all(22),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
-                        Row(
+                        if (!page) Row(
                           children: [
                             Expanded(
                               child: Text(
@@ -15516,7 +15594,7 @@ class _InviteScreenState extends State<InviteScreen> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 14),
+                        if (!page) const SizedBox(height: 14),
                         _ConnectivityOfflineBanner(
                           controller: widget.controller,
                           palette: palette,
@@ -16027,12 +16105,13 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
   @override
   Widget build(BuildContext context) {
     final palette = widget.palette;
+    final page = inCourierPage(context);
     return Scaffold(
       appBar: AppBar(title: Text(l10nOf(context).uiConestBeamE98B77)),
       body: DecoratedBox(
-        decoration: BoxDecoration(gradient: palette.appGradient),
+        decoration: BoxDecoration(gradient: page ? null : palette.appGradient),
         child: ListView(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(page ? 16 : 20),
           children: [
             if (widget.controller.allowBeamNotes) ...[
               _BeamActionCard(
@@ -16046,9 +16125,14 @@ class _BeamHubScreenState extends State<BeamHubScreen> {
             ],
             Text(
               l10nOf(context).uiCloseUpTransferE6BA46,
-              style: Theme.of(
-                context,
-              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+              style: page
+                  ? Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: palette.primaryInk,
+                      fontWeight: FontWeight.w600,
+                    )
+                  : Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
             ),
             const SizedBox(height: 8),
             Text(
@@ -16123,19 +16207,23 @@ class _BeamActionCard extends StatelessWidget {
   final bool warning;
 
   @override
-  Widget build(BuildContext context) => Card(
-    color: palette.paperStrong,
-    child: ListTile(
+  Widget build(BuildContext context) {
+    final page = inCourierPage(context);
+    final row = ListTile(
+      contentPadding: page ? EdgeInsets.zero : null,
       onTap: onTap,
       leading: Icon(
         icon,
-        color: warning ? Theme.of(context).colorScheme.error : palette.primary,
+        color: warning
+            ? Theme.of(context).colorScheme.error
+            : page ? palette.primaryInk : palette.primary,
       ),
       title: Text(title),
       subtitle: Text(detail),
-      trailing: const Icon(Icons.chevron_right),
-    ),
-  );
+      trailing: page ? null : const Icon(Icons.chevron_right),
+    );
+    return page ? row : Card(color: palette.paperStrong, child: row);
+  }
 }
 
 class BeamSenderScreen extends StatefulWidget {
@@ -18666,7 +18754,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
               ),
       ),
       actions: [
-        if (!fullscreen || !classic) TextButton(
+        if (!inCourierPage(context) && (!fullscreen || !classic)) TextButton(
           onPressed: _busy ? null : () => Navigator.of(context).pop(),
           child: Text(l10nOf(context).actionClose),
         ),
@@ -19135,22 +19223,34 @@ class _PendingVerificationBanner extends StatelessWidget {
   final ContactRecord contact;
 
   Future<void> _confirm(BuildContext context) async {
-    final predecessor = contact.replacesDeviceId != null
-        ? controller.contactByDeviceId(contact.replacesDeviceId!)
-        : null;
+    final review = controller.reviewContactIdentity(contact);
+    if (review == null) return;
+    final predecessor = review.predecessor;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: Text(l10nOf(context).uiConfirmIdentityReplacement0219C5),
-        content: Text(
-          predecessor == null
-              ? l10nOf(context).uiTrustValueAsAFresh7BF87F(
-                  (contact.alias).toString(),
-                  (contact.displayName).toString(),
-                )
-              : l10nOf(
-                  context,
-                ).uiTrustThisAsAReinstallCBA4CC((predecessor.alias).toString()),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                predecessor == null
+                    ? l10nOf(context).uiTrustValueAsAFresh7BF87F(
+                        contact.alias,
+                        contact.displayName,
+                      )
+                    : l10nOf(context).uiTrustThisAsAReinstallCBA4CC(
+                        predecessor.alias,
+                      ),
+              ),
+              const SizedBox(height: 12),
+              Text(l10nOf(context).uiVerifyThePersonAndCompare738F28),
+              const SizedBox(height: 8),
+              SelectableText(contact.safetyNumber, textDirection: TextDirection.ltr),
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -19164,9 +19264,9 @@ class _PendingVerificationBanner extends StatelessWidget {
         ],
       ),
     );
-    if (accepted != true) return;
+    if (accepted != true || !context.mounted) return;
     try {
-      await controller.confirmContactReplacement(contact.deviceId);
+      await controller.decideContactIdentity(review, accept: true);
     } catch (error) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -19180,6 +19280,8 @@ class _PendingVerificationBanner extends StatelessWidget {
   }
 
   Future<void> _reject(BuildContext context) async {
+    final review = controller.reviewContactIdentity(contact);
+    if (review == null) return;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -19205,9 +19307,9 @@ class _PendingVerificationBanner extends StatelessWidget {
         ],
       ),
     );
-    if (accepted != true) return;
+    if (accepted != true || !context.mounted) return;
     try {
-      await controller.rejectContactReplacement(contact.deviceId);
+      await controller.decideContactIdentity(review, accept: false);
     } catch (error) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -21879,6 +21981,7 @@ Future<String?> bulkSaveAttachments(
 /// Save / Copy actions stay one-tile-deep.
 class _AlbumBubble extends StatelessWidget {
   const _AlbumBubble({
+    required this.firstIndex,
     this.conversationGroupId,
     this.conversationPeerDeviceId,
     this.courier = false,
@@ -21898,6 +22001,7 @@ class _AlbumBubble extends StatelessWidget {
     this.onToggleMember,
   });
 
+  final int firstIndex;
   final List<ChatMessage> members;
   final String? conversationGroupId;
   final String? conversationPeerDeviceId;
@@ -22002,7 +22106,8 @@ class _AlbumBubble extends StatelessWidget {
 
   /// One file of the album: selectable on its own (long-press, or a tap
   /// while selecting) with its own right-click menu.
-  Widget _albumItem(BuildContext context, ChatMessage m) {
+  Widget _albumItem(BuildContext context, int index) {
+    final m = members[index];
     final row = _AttachmentRow(
       descriptor: m.attachment!,
       conversationGroupId: conversationGroupId,
@@ -22020,36 +22125,43 @@ class _AlbumBubble extends StatelessWidget {
           : () => onDeleteAttachment!(m),
     );
     final toggle = onToggleMember;
-    final Widget item = selectionMode && toggle != null
-        ? GestureDetector(
-            key: ValueKey('album-item-${m.id}'),
-            behavior: HitTestBehavior.opaque,
-            onTap: () => toggle(m),
-            // While selecting, a tap selects instead of opening the file.
-            child: AbsorbPointer(child: row),
-          )
-        : GestureDetector(
-            key: ValueKey('album-item-${m.id}'),
-            // On desktops holding the album itself is for its text: the
-            // row beside it selects.
-            onLongPress: toggle == null || _desktopPointer
-                ? null
-                : () => toggle(m),
-            onSecondaryTapUp: (details) =>
-                _showMemberMenu(context, details.globalPosition, m, row),
-            child: row,
-          );
-    if (!selectedIds.contains(m.id)) return item;
-    return Stack(
-      children: [
-        Positioned.fill(child: item),
-        PositionedDirectional(
-          top: 4,
-          end: 4,
-          child: Icon(Icons.check_circle, color: palette.primary, size: 22),
-        ),
-      ],
+    final checked = selectedIds.contains(m.id);
+    final tile = GestureDetector(
+      key: ValueKey('album-item-${m.id}'),
+      behavior: HitTestBehavior.opaque,
+      onTap: selectionMode && toggle != null ? () => toggle(m) : null,
+      onSecondaryTapUp: (details) =>
+          _showMemberMenu(context, details.globalPosition, m, row),
+      child: selectionMode
+          ? Semantics(
+              selected: checked,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  AbsorbPointer(child: row),
+                  if (checked)
+                    ColoredBox(color: palette.primary.withValues(alpha: .18)),
+                  PositionedDirectional(
+                    top: 5,
+                    end: 5,
+                    child: CircleAvatar(
+                      radius: 12,
+                      backgroundColor: checked ? palette.primary : Colors.black54,
+                      child: Icon(
+                        checked ? Icons.check_rounded : Icons.radio_button_unchecked,
+                        color: checked ? palette.onPrimary : Colors.white,
+                        size: 20,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : TooltipVisibility(visible: _desktopPointer, child: row),
     );
+    return _desktopPointer
+        ? tile
+        : MessageRangeTarget(index: firstIndex + index, child: tile);
   }
 
   @override
@@ -22069,23 +22181,27 @@ class _AlbumBubble extends StatelessWidget {
     );
     final bubbleColor = outbound ? palette.sentFill(courier) : palette.inboundBubble;
     final useSelfGradient = !courier && outbound && !selected;
+    Future<void> showAlbumMenu(TapUpDetails details) async => _onAlbumMenu(
+      await showMenu<String>(
+        context: context,
+        position: _menuAt(context, details.globalPosition),
+        items: _albumMenuItems(context, anyInFlight),
+      ),
+    );
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: selectionMode && onToggleSelection != null
           ? () => onToggleSelection!(members)
           : null,
-      onLongPress: onToggleSelection != null
+      onTapUp: _desktopPointer || selectionMode
+          ? null
+          : showAlbumMenu,
+      onLongPress: _desktopPointer && onToggleSelection != null
           ? () => onToggleSelection!(members)
           : null,
       onSecondaryTapUp: albumId == null || albumId.isEmpty
           ? null
-          : (details) async => _onAlbumMenu(
-              await showMenu<String>(
-                context: context,
-                position: _menuAt(context, details.globalPosition),
-                items: _albumMenuItems(context, anyInFlight),
-              ),
-            ),
+          : showAlbumMenu,
       child: _BubbleAlign(
         selecting: selectionMode,
         alignment: outbound
@@ -22120,22 +22236,28 @@ class _AlbumBubble extends StatelessWidget {
                     crossAxisSpacing: 4,
                     childAspectRatio: 1.0,
                     children: [
-                      for (final m in members)
-                        if (m.attachment != null) _albumItem(context, m),
+                      for (var i = 0; i < members.length; i++)
+                        if (members[i].attachment != null) _albumItem(context, i),
                     ],
                   ),
                   if (caption.trim().isNotEmpty) ...[
                     const SizedBox(height: 8),
-                    Text(
-                      caption,
-                      style: TextStyle(
-                        color: outbound
-                            ? palette.sentText(courier)
-                            : palette.inboundText,
+                    BubbleSelectionArea(
+                      enabled: !_desktopPointer && selectedIds.contains(members.first.id),
+                      outbound: outbound && !courier,
+                      palette: palette,
+                      onSelectedTap: () => onToggleSelection?.call(members),
+                      child: Text(
+                        caption,
+                        style: TextStyle(
+                          color: outbound
+                              ? palette.sentText(courier)
+                              : palette.inboundText,
+                        ),
                       ),
                     ),
                   ],
-                  if (anyFailed) ...[
+                  if (anyFailed && !selectionMode) ...[
                     const SizedBox(height: 6),
                     InkWell(
                       onTap: () {
@@ -22161,7 +22283,7 @@ class _AlbumBubble extends StatelessWidget {
                   ],
                 ],
               ),
-              if (albumId != null && albumId.isNotEmpty)
+              if (!selectionMode && albumId != null && albumId.isNotEmpty)
                 PositionedDirectional(
                   end: 0,
                   top: 0,
@@ -22643,7 +22765,11 @@ class _TransferManagerTile extends StatelessWidget {
         snapshot.phase.isActive ||
         snapshot.phase == TransferPhase.paused ||
         snapshot.phase == TransferPhase.awaitingApproval;
+    final page = inCourierPage(context);
     return Card(
+      elevation: page ? 0 : null,
+      margin: page ? EdgeInsets.zero : null,
+      color: page ? Theme.of(context).scaffoldBackgroundColor : null,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () {
@@ -25429,7 +25555,7 @@ class _ConversationEditorState extends State<_ConversationEditor> {
                       minLines: 1,
                       maxLines: 6,
                       controller: _text,
-                      decoration: _chatComposerDecoration(
+                      decoration: chatComposerDecoration(
                         courier: true,
                         palette: widget.palette,
                         hintText: labels.uiMessage68F414,
@@ -25562,20 +25688,6 @@ class _ChatHistoryState extends State<_ChatHistory> {
   );
 }
 
-extension _ConversationColors on ConestPalette {
-  Color sentFill(bool courier) => courier
-      ? Color.alphaBlend(primary.withValues(alpha: isLight ? .19 : .16), panel)
-      : outboundBubble;
-
-  Color sentText(bool courier) => courier ? ink : outboundText;
-
-  Color sentMeta(bool courier) => !courier
-      ? outboundMeta
-      : usingDynamicColor
-      ? ink.withValues(alpha: .82)
-      : primaryInk;
-}
-
 /// Keep the day and first-unread boundaries visible even within a run.
 bool _joinsMessages(ChatMessage previous, ChatMessage next, String? unread) {
   if (next.id == unread ||
@@ -25593,6 +25705,7 @@ bool _joinsMessages(ChatMessage previous, ChatMessage next, String? unread) {
 
 class _MessageLayout extends StatelessWidget {
   const _MessageLayout({
+    required this.selecting,
     required this.courier,
     required this.plainText,
     required this.content,
@@ -25600,6 +25713,7 @@ class _MessageLayout extends StatelessWidget {
     this.sender,
   });
 
+  final bool selecting;
   final bool courier;
   final bool plainText;
   final Widget content;
@@ -25610,15 +25724,16 @@ class _MessageLayout extends StatelessWidget {
   Widget build(BuildContext context) {
     // Let Flutter wrap the time and receipt together when the text, preview
     // or a larger accessibility font needs the whole line.
+    final receipt = selecting ? AbsorbPointer(child: metadata) : metadata;
     final body = courier
         ? BubbleWithReceipt(
             content: content,
-            receipt: metadata,
+            receipt: receipt,
             plainText: plainText,
           )
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [content, const SizedBox(height: 8), metadata],
+            children: [content, const SizedBox(height: 8), receipt],
           );
     if (sender == null) return body;
     return Column(
@@ -25649,14 +25764,11 @@ class _ComposerAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final send = IconButton.filled(
-      tooltip: l10nOf(context).composerSend,
-      style: IconButton.styleFrom(
-        backgroundColor: palette.primary,
-        foregroundColor: palette.onPrimary,
-      ),
+    final send = courierSendButton(
+      context,
+      palette: palette,
+      icon: Icons.send_rounded,
       onPressed: onSend,
-      icon: const Icon(Icons.send_rounded, size: 22),
     );
     final textAction = ValueListenableBuilder<TextEditingValue>(
       valueListenable: draft,
@@ -25966,6 +26078,7 @@ class _BubbleAlign extends StatelessWidget {
     return Semantics(
       selected: selected,
       child: AbsorbPointer(
+        absorbing: _desktopPointer || !selected!,
         child: Row(
           children: [
             Padding(

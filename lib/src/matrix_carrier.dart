@@ -130,7 +130,8 @@ final class _MatrixRoute extends RouteCandidate {
 /// Store-and-forward route through the user's Matrix account: Conest
 /// envelopes are sealed, chunked and sent as to-device messages to the
 /// peer's Conest-specific Matrix device, and read back from `/sync`.
-class MatrixTransportAdapter implements TransportAdapter, RateLimited {
+class MatrixTransportAdapter
+    implements TransportAdapter, RateLimited, HolderTransport {
   MatrixTransportAdapter({
     required MatrixCarrierSealer sealer,
     MatrixClient Function(MatrixSession session)? clientFactory,
@@ -213,6 +214,12 @@ class MatrixTransportAdapter implements TransportAdapter, RateLimited {
   );
 
   MatrixSession? get session => _client?.session ?? _externalSession;
+
+  @override
+  HolderConnection? get holderConnection {
+    final owner = _started ? _activeOwner : null;
+    return owner == null ? null : (generation: _generation, owner: owner);
+  }
 
   MatrixCarrierStatus get status => MatrixCarrierStatus(
     signedIn: session != null,

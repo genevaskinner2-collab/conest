@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
+import '../sync/policy_core.dart';
+
 /// How fast this device syncs with the account's other devices. Persisted
 /// by name: append only.
 enum SyncSpeed {
@@ -141,6 +143,52 @@ class OwnDeviceSyncPolicy {
   /// Only individual live events can skip background and battery limits.
   /// File bytes also require an unmetered connection.
   SyncPermission permitFor(SyncTraffic traffic, SyncConditions now) {
+    final low = now.batteryPercent != null &&
+        now.batteryPercent! < lowBatteryPercent;
+    final plan = SyncPolicyCore.resources(
+      speed.index |
+          (fastConfirmed ? 4 : 0) |
+          (now.cold ? 8 : 0) |
+          (now.foreground ? 16 : 0) |
+          (now.charging ? 32 : 0) |
+          (now.metered ? 64 : 0) |
+          (low ? 128 : 0) |
+          (now.batterySaver ? 256 : 0),
+    );
+    if (plan == null) return _compatPermission(traffic, now);
+    final decision = (plan >> (traffic.index * 4)) & 15;
+    return switch (decision) {
+      0 || 1 when traffic == SyncTraffic.live =>
+        SyncPermission(allowed: true, maxPaths: steadyPaths, speed: speed),
+      0 => _steady(null),
+      1 => const SyncPermission(
+        allowed: true,
+        maxPaths: 8,
+        speed: SyncSpeed.fast,
+      ),
+      2 => SyncPermission(
+        allowed: false,
+        limit: SyncLimit.paused,
+        hold: traffic == SyncTraffic.live,
+        speed: SyncSpeed.paused,
+      ),
+      3 || 4 || 5 => SyncPermission(
+        allowed: false,
+        speed: speed,
+        limit: switch (decision) {
+          3 => SyncLimit.cold,
+          4 => SyncLimit.lowBattery,
+          _ => SyncLimit.batterySaver,
+        },
+      ),
+      6 => _steady(SyncLimit.fastUnconfirmed),
+      7 => _steady(SyncLimit.fastMetered),
+      8 => const SyncPermission(allowed: false, limit: SyncLimit.filesMetered),
+      _ => throw StateError('Unknown sync decision'),
+    };
+  }
+
+  SyncPermission _compatPermission(SyncTraffic traffic, SyncConditions now) {
     if (traffic == SyncTraffic.live) {
       if (speed == SyncSpeed.paused) {
         return const SyncPermission(

@@ -1,0 +1,418 @@
+//! Linked-device pull scheduling. The caller supplies one authenticated peer
+//! and stores the returned state in its encrypted snapshot. No I/O or clocks.
+
+pub const ACTIVE: usize = 4;
+pub const CHATS: usize = 256;
+pub const ATTEMPTS: u32 = 3;
+pub const PAGE_ROWS: usize = 50;
+pub const SAVED_ROWS: usize = 5000;
+pub const DIRECT_ROWS: usize = 500;
+
+/// FIFO positions, scoped to one device. The opaque chat keys remain with
+/// the caller. A blocked head can never take more than one of four slots.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Queue {
+    pub active: usize,
+    pub waiting: usize,
+}
+
+impl Queue {
+    pub fn admit(self, incoming: usize) -> usize {
+        CHATS
+            .saturating_sub(self.active.saturating_add(self.waiting))
+            .min(incoming)
+    }
+
+    pub fn ready(self) -> usize {
+        ACTIVE.saturating_sub(self.active).min(self.waiting)
+    }
+
+    pub fn deferred_capacity(total: usize, peer: usize) -> usize {
+        64usize
+            .saturating_sub(total)
+            .min(8usize.saturating_sub(peer))
+    }
+
+    pub fn late_reply(self, single_first: bool, eligible: bool) -> bool {
+        single_first && eligible && self.active == 0 && self.waiting == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub generation: u64,
+    pub attempt: u32,
+    pub pending: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Ignore,
+    Advance,
+    Complete,
+    PersistNext,
+    PersistLast,
+    Retry,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub rows: usize,
+    pub taken: usize,
+    pub saved: bool,
+    pub crossed: bool,
+    pub valid_more: bool,
+    pub terminal: bool,
+    pub changed: bool,
+}
+
+impl Request {
+    /// Persist the original request, never a speculative next cursor.
+    /// On restart, reissue only under the same authorization and scope.
+    pub fn recover(self, age_ms: i64, current: bool, permitted: bool) -> Action {
+        if !current
+            || !(0..86_400_000).contains(&age_ms)
+            || !(1..=ATTEMPTS).contains(&self.attempt)
+            || self.generation == 0
+        {
+            Action::Cancel
+        } else if !permitted {
+            Action::Ignore
+        } else {
+            Action::Retry
+        }
+    }
+
+    pub fn next_generation(self) -> Option<u64> {
+        self.generation
+            .checked_add(1)
+            .filter(|v| *v <= i64::MAX as u64)
+    }
+
+    pub fn timeout(self, due: bool, eligible: bool) -> Action {
+        if !eligible {
+            Action::Cancel
+        } else if !due {
+            Action::Ignore
+        } else if self.attempt < ATTEMPTS {
+            Action::Retry
+        } else {
+            Action::Cancel
+        }
+    }
+
+    pub fn prepare(self, page: Page) -> Action {
+        let cap = if page.saved { SAVED_ROWS } else { DIRECT_ROWS };
+        let exhausted = page.taken >= cap;
+        let dirty = self.pending != 0 || page.changed;
+        if page.crossed || page.rows > 2 * PAGE_ROWS {
+            return if exhausted && !dirty {
+                Action::Cancel
+            } else {
+                Action::Ignore
+            };
+        }
+        if exhausted || page.terminal {
+            if dirty {
+                Action::PersistLast
+            } else {
+                Action::Complete
+            }
+        } else if page.valid_more {
+            if dirty {
+                Action::PersistNext
+            } else {
+                Action::Advance
+            }
+        } else {
+            Action::Ignore
+        }
+    }
+
+    /// The envelope was already in flight before a newer local request.
+    /// No legacy payload can have been a reply to that newer generation.
+    pub fn can_reply(self, at_dispatch: u64) -> bool {
+        self.generation != 0 && self.generation <= at_dispatch
+    }
+
+    pub fn persisted(self, generation: u64, marker: u64, current: bool, last: bool) -> Action {
+        if !current || self.pending == 0 || self.pending != marker || generation != self.generation
+        {
+            Action::Ignore
+        } else if last {
+            Action::Complete
+        } else {
+            Action::Advance
+        }
+    }
+}
+
+/// Compare the original wire time and UTF-16 id order before clamping time.
+pub fn before(timestamp: i64, bound: i64, id_order: i64) -> bool {
+    timestamp < bound || (timestamp == bound && id_order < 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const R: Request = Request {
+        generation: 7,
+        attempt: 1,
+        pending: 42,
+    };
+    const P: Page = Page {
+        rows: 1,
+        taken: 20,
+        saved: true,
+        crossed: false,
+        valid_more: false,
+        terminal: true,
+        changed: false,
+    };
+    #[test]
+    fn replay_of_failed_terminal_still_requires_exact_write() {
+        let q = Queue {
+            active: 4,
+            waiting: 1,
+        };
+        assert_eq!(q.ready(), 0);
+        assert_eq!(R.prepare(P), Action::PersistLast);
+        for (generation, marker, allowed) in [(6, 42, true), (7, 41, true), (7, 42, false)] {
+            assert_eq!(
+                R.persisted(generation, marker, allowed, true),
+                Action::Ignore
+            );
+        }
+        assert_eq!(R.persisted(7, 42, true, true), Action::Complete);
+        assert_eq!(Queue { active: 3, ..q }.ready(), 1);
+    }
+    #[test]
+    fn fifo_is_bounded_and_timed_out_work_yields() {
+        let q = Queue {
+            active: 3,
+            waiting: 252,
+        };
+        assert_eq!(q.admit(1000), 1);
+        assert_eq!(q.ready(), 1);
+        assert!(!q.late_reply(true, true));
+        assert!(Queue::default().late_reply(true, true));
+        assert_eq!(Queue::deferred_capacity(64, 0), 0);
+        assert_eq!(Queue::deferred_capacity(60, 7), 1);
+        assert_eq!(R.timeout(false, true), Action::Ignore);
+        assert_eq!(R.timeout(true, true), Action::Retry);
+        assert_eq!(R.timeout(false, false), Action::Cancel);
+        assert_eq!(
+            Request { attempt: 3, ..R }.timeout(true, true),
+            Action::Cancel
+        );
+        assert_eq!(R.next_generation(), Some(8));
+        assert!(!R.can_reply(6));
+        assert!(R.can_reply(7));
+        assert!(R.can_reply(9));
+    }
+    #[test]
+    fn recovery_needs_a_current_durable_request() {
+        assert_eq!(R.recover(1, true, true), Action::Retry);
+        assert_eq!(R.recover(1, true, false), Action::Ignore);
+        assert_eq!(R.recover(1, false, true), Action::Cancel);
+        assert_eq!(R.recover(86_400_000, true, true), Action::Cancel);
+        assert_eq!(R.recover(-1, true, true), Action::Cancel);
+    }
+    #[test]
+    fn strict_order_and_limits() {
+        assert!(!before(10, 10, 0));
+        assert!(!before(11, 10, -1));
+        assert!(before(10, 10, -1));
+        assert!(before(9, 10, 1));
+        assert_eq!(R.prepare(Page { crossed: true, ..P }), Action::Ignore);
+        let clean = Request { pending: 0, ..R };
+        let next = Page {
+            terminal: false,
+            valid_more: true,
+            ..P
+        };
+        assert_eq!(clean.prepare(next), Action::Advance);
+        assert_eq!(R.prepare(next), Action::PersistNext);
+        assert_eq!(
+            R.prepare(Page {
+                taken: 5000,
+                ..next
+            }),
+            Action::PersistLast
+        );
+        assert_eq!(
+            clean.prepare(Page {
+                taken: 500,
+                saved: false,
+                ..next
+            }),
+            Action::Complete
+        );
+        assert_eq!(R.prepare(Page { rows: 101, ..next }), Action::Ignore);
+    }
+}
+
+/// Serving is limited separately from the byte budget. One call plans a
+/// bounded batch of chats. The encrypted journal retains ascending UTC
+/// microseconds. A clock correction cannot make a newer debit expire first.
+pub const HOURLY_PAGES: u64 = 300;
+const HOUR_US: u64 = 3_600_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    ExpireThrough(u64),
+    Offer { pages: u8, retry_seconds: u16 },
+}
+
+pub fn service(now: u64, oldest: u64, used: u64, limit: u64, requested: u64) -> Option<Service> {
+    if used > HOURLY_PAGES || limit > HOURLY_PAGES || !(1..=32).contains(&requested) {
+        return None;
+    }
+    let age = now.saturating_sub(oldest);
+    if used != 0 && age >= HOUR_US {
+        return Some(Service::ExpireThrough(now - HOUR_US));
+    }
+    let pages = requested.min(limit.saturating_sub(used));
+    let seconds = if used == 0 && pages == 0 {
+        60
+    } else if used == 0 {
+        3600
+    } else {
+        (HOUR_US - age).div_ceil(1_000_000).max(10)
+    };
+    Some(Service::Offer {
+        pages: pages as u8,
+        retry_seconds: seconds as u16,
+    })
+}
+
+#[cfg(test)]
+mod serving_tests {
+    use super::*;
+    #[test]
+    fn exact_boundary_rollback_zero_and_partial_burst() {
+        let offer = |pages, retry_seconds| {
+            Some(Service::Offer {
+                pages,
+                retry_seconds,
+            })
+        };
+        assert_eq!(service(0, 0, 0, 0, 2), offer(0, 60));
+        assert_eq!(service(0, 0, 0, 300, 32), offer(32, 3600));
+        assert_eq!(service(100_000_001, 0, 298, 300, 7), offer(2, 3500));
+        assert_eq!(service(0, 1, 300, 300, 1), offer(0, 3600));
+        assert_eq!(service(HOUR_US - 1, 0, 300, 300, 1), offer(0, 10));
+        assert_eq!(
+            service(HOUR_US + 5, 5, 300, 300, 1),
+            Some(Service::ExpireThrough(5))
+        );
+        assert_eq!(service(0, 0, 301, 300, 1), None);
+        assert_eq!(service(0, 0, 0, 301, 1), None);
+        assert_eq!(service(0, 0, 0, 300, 33), None);
+    }
+}
+
+/// One ordinary pull window, including requests restored from a checkpoint.
+/// A committed next cursor issues immediately without charging a retry.
+/// Other requests retain their original age even if a sibling slot changed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PullSlot {
+    pub age_us: u64,
+    pub attempt: u32,
+    pub eligible: bool,
+    pub issue: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PullAction {
+    #[default]
+    Wait,
+    Retry,
+    Cancel,
+    Issue,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PullPlan {
+    pub actions: [PullAction; ACTIVE],
+    /// Earliest remaining deadline. New sends arm their own normal timeout.
+    pub wake_us: Option<u64>,
+}
+
+pub const MAX_PULL_TIMEOUT_US: u64 = 86_400_000_000;
+
+pub fn pull_window(slots: &[PullSlot], timeout_us: u64) -> Option<PullPlan> {
+    if slots.len() > ACTIVE || !(1..=MAX_PULL_TIMEOUT_US).contains(&timeout_us) {
+        return None;
+    }
+    let mut result = PullPlan::default();
+    for (index, slot) in slots.iter().enumerate() {
+        if !(1..=ATTEMPTS).contains(&slot.attempt) || (slot.issue && slot.attempt != 1) {
+            return None;
+        }
+        let action = if !slot.eligible {
+            PullAction::Cancel
+        } else if slot.issue {
+            PullAction::Issue
+        } else if slot.age_us < timeout_us {
+            let left = timeout_us - slot.age_us;
+            result.wake_us = Some(result.wake_us.map_or(left, |old| old.min(left)));
+            PullAction::Wait
+        } else if slot.attempt < ATTEMPTS {
+            PullAction::Retry
+        } else {
+            PullAction::Cancel
+        };
+        result.actions[index] = action;
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::{PullAction::*, *};
+
+    fn sent(age_us: u64, attempt: u32) -> PullSlot {
+        PullSlot {
+            age_us,
+            attempt,
+            eligible: true,
+            issue: false,
+        }
+    }
+
+    #[test]
+    fn one_dispatch_preserves_deadlines_and_retires_exhausted_slots() {
+        let plan = pull_window(&[sent(10, 2), sent(2, 1), sent(9, 3), sent(10, 3)], 10).unwrap();
+        assert_eq!(plan.actions, [Retry, Wait, Wait, Cancel]);
+        assert_eq!(plan.wake_us, Some(1));
+        assert_eq!(pull_window(&[], 10).unwrap().wake_us, None);
+    }
+
+    #[test]
+    fn committed_cursor_does_not_inherit_the_previous_timeout_or_permission() {
+        let next = PullSlot {
+            issue: true,
+            ..sent(2, 1)
+        };
+        let stale = PullSlot {
+            eligible: false,
+            ..next
+        };
+        let plan = pull_window(&[next, stale, sent(u64::MAX, 1)], 10).unwrap();
+        assert_eq!(plan.actions, [Issue, Cancel, Retry, Wait]);
+        assert_eq!(plan.wake_us, None);
+        assert!(pull_window(&[PullSlot { attempt: 2, ..next }], 10).is_none());
+    }
+
+    #[test]
+    fn invalid_window_has_no_partial_effects() {
+        for attempt in [0, ATTEMPTS + 1] {
+            assert!(pull_window(&[sent(10, 2), sent(9, attempt)], 10).is_none());
+        }
+        assert!(pull_window(&[sent(0, 1); ACTIVE + 1], 10).is_none());
+        assert!(pull_window(&[], 0).is_none());
+        assert!(pull_window(&[], MAX_PULL_TIMEOUT_US + 1).is_none());
+    }
+}

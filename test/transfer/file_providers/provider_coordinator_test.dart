@@ -1,0 +1,298 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:conest/src/transfer/block_sources.dart';
+import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
+import 'package:conest/src/transfer/file_providers/relay_blob_reply.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  const blockBytes = 128 * 1024;
+  const peer = BlockSource.peer('peer');
+  const relay = BlockSource.relayBlob('relay');
+  const other = BlockSource.relayBlob('other');
+
+  BlockSourceSet sources({int bytes = blockBytes}) =>
+      BlockSourceSet(primary: peer, blockBytes: bytes)
+        ..add(relay)
+        ..add(other);
+
+  test('M53 all claim facts preserve the exact owner and slot bounds', () {
+    final mode = Platform.environment['CONEST_PROVIDER_CLAIM_NATIVE'] ??
+        Platform.environment['CONEST_PROVIDER_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeClaims, mode == '1');
+    // Independent table of valid input records, including v1 exact-only
+    // reservations. Corrupt combinations cannot change durable evidence.
+    for (var facts = 0; facts < 32; facts++) {
+      for (var event = 0; event < 3; event++) {
+        for (var free = 0; free <= 4; free++) {
+          final action = ProviderCoordinator.claimAction(
+            exact: facts & 1 != 0,
+            related: facts & 2 != 0,
+            accepted: facts & 4 != 0,
+            scoped: facts & 8 != 0,
+            ownerMatches: facts & 16 != 0,
+            free: free,
+            reserve: event == 1,
+            confirm: event == 2,
+          );
+          final expected = switch (facts) {
+            0 || 8 when event == 0 => ProviderClaimAction.available,
+            0 || 8 when event == 1 && free >= (facts == 0 ? 2 : 3) =>
+              ProviderClaimAction.appendClaim,
+            1 || 3 || 25 || 27 when event != 2 => ProviderClaimAction.uncertain,
+            3 || 27 when event == 2 && free > 0 =>
+              ProviderClaimAction.appendAcceptance,
+            7 || 31 => ProviderClaimAction.accepted,
+            2 || 9 || 10 || 11 || 15 => ProviderClaimAction.otherBinding,
+            _ => ProviderClaimAction.blocked,
+          };
+          expect(
+            action,
+            expected,
+            reason: 'facts=$facts event=$event free=$free',
+          );
+        }
+      }
+    }
+  });
+
+  test('M53 loads the requested provider backend and bounds sealed pieces', () {
+    final mode = Platform.environment['CONEST_PROVIDER_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.isNative, mode == '1');
+    ProviderWindow? plan(int bytes, int ttl, int slots) =>
+        ProviderCoordinator.plan(
+          sealedBytes: bytes,
+          remainingMs: ttl,
+          slots: slots,
+        );
+    expect(plan(blockBytes + 16, 90000, 10), (pieces: 8, timeoutMs: 60000));
+    expect(plan(1048576 + 16, 10000, 8), (pieces: 3, timeoutMs: 10000));
+    expect(plan(4 << 20, 1, 8), (pieces: 1, timeoutMs: 1));
+    expect(plan(1, 1, 1), (pieces: 1, timeoutMs: 1));
+    for (final (bytes, ttl, slots) in [
+      (0, 1000, 8),
+      (-1, 1000, 8),
+      ((4 << 20) + 1, 1000, 8),
+      (1, 0, 1),
+      (1, -1, 1),
+      (1, 1, 0),
+      (1, 1, -1),
+    ]) {
+      expect(plan(bytes, ttl, slots), isNull);
+    }
+  });
+
+  test(
+    'M53 content-addressed PUT backoff matches the deployed retry limit',
+    () {
+      Duration? retry(int attempts, [int seconds = 60]) =>
+          ProviderCoordinator.retryBlob(attempts, Duration(seconds: seconds));
+      expect(
+        [for (var index = 0; index <= 5; index++) retry(index)?.inSeconds],
+        [null, 60, 120, 240, 480, null],
+      );
+      expect(retry(-1), isNull);
+      expect(retry(1, -1), isNull);
+      expect(retry(4, 5000), const Duration(minutes: 10));
+    },
+  );
+
+  test(
+    'M53 relay sources share a sealed-byte window and leave peer capacity',
+    () {
+      final set = sources(bytes: 1048576);
+      set.begin(0, relay);
+      set.begin(1, other);
+      set.begin(2, relay);
+      expect(set.choose(3), peer);
+      set.delivered(0, relay);
+      set.begin(3, peer);
+      expect(set.choose(3), anyOf(relay, other));
+      final oversize = sources(bytes: 4 << 20)..begin(0, peer);
+      expect(oversize.choose(0), isNull);
+    },
+  );
+
+  test('M53 a provider must own one live scheduler request before reading', () {
+    final set = sources();
+    expect(set.claimProvider(0, relay), isNull);
+    set.begin(0, peer);
+    set.begin(0, relay, hedge: true);
+    expect(set.claimProvider(0, peer), isNull);
+    expect(set.claimProvider(1, relay), isNull);
+    expect(set.claimProvider(0, other), isNull);
+    final lease = set.claimProvider(0, relay)!;
+    expect(lease.current, isTrue);
+    expect(set.claimProvider(0, relay), isNull);
+    expect(set.delivered(0, peer), isTrue);
+    expect(lease.current, isFalse);
+    expect(set.deliveredBy(relay), 0);
+    expect(set.striper.isResting(relay), isFalse);
+  });
+
+  for (final reason in [
+    'pause',
+    'timeout',
+    'drop',
+    'failure',
+    'prune',
+    'remove',
+    'peer wins',
+  ]) {
+    test(
+      'M53 $reason retires a stalled provider and rejects late callbacks',
+      () async {
+        final set = sources()..begin(7, relay);
+        final lease = set.claimProvider(7, relay)!;
+        final response = Completer<int>();
+        final result = lease.wait(response.future);
+        switch (reason) {
+          case 'pause':
+            expect(set.cancelProviders(), [7]);
+            expect(set.cancelProviders(), isEmpty);
+          case 'timeout':
+            set.timedOut();
+          case 'drop':
+            expect(set.drop(relay), [7]);
+          case 'failure':
+            set.failed(7, relay);
+          case 'prune':
+            set.reconcile({});
+          case 'remove':
+            expect(set.remove(relay), [7]);
+          case 'peer wins':
+            set.begin(7, peer, hedge: true);
+            set.delivered(7, peer);
+        }
+        expect(lease.current, isFalse);
+        expect(set.hasRequest(7), isFalse);
+        expect(await result.timeout(const Duration(seconds: 1)), isNull);
+        if (reason == 'drop') {
+          expect(set.add(relay), isFalse);
+          response.complete(1);
+          return;
+        }
+        if (!set.contains(relay)) expect(set.add(relay), isTrue);
+        set.begin(7, relay);
+        final replacement = set.claimProvider(7, relay)!;
+        response.completeError(StateError('stale'));
+        await Future<void>.delayed(Duration.zero);
+        expect(lease.current, isFalse);
+        expect(replacement.current, isTrue);
+        expect(set.deliveredBy(relay), 0);
+        expect(await replacement.wait(Future.value(2)), 2);
+        expect(set.delivered(7, relay), isTrue);
+        expect(replacement.current, isFalse);
+        expect(set.deliveredBy(relay), 1);
+      },
+    );
+  }
+
+  test('M53 retiring all providers preserves outstanding peer hedges', () {
+    final set = sources()
+      ..begin(0, peer)
+      ..begin(0, relay, hedge: true)
+      ..begin(1, other)
+      ..begin(2, relay)
+      ..begin(2, other, hedge: true);
+    final leases = [
+      set.claimProvider(0, relay)!,
+      set.claimProvider(1, other)!,
+      set.claimProvider(2, relay)!,
+      set.claimProvider(2, other)!,
+    ];
+    expect(set.cancelProviders(), unorderedEquals([1, 2]));
+    expect(leases.every((l) => !l.current), isTrue);
+    expect(set.inFlightOn(peer), 1);
+    expect(set.hasRequest(0), isTrue);
+    expect(set.delivered(0, peer), isTrue);
+    expect(set.hasRequests, isFalse);
+    expect(set.striper.isResting(relay), isFalse);
+    expect(set.striper.isResting(other), isFalse);
+  });
+
+  test('M53 decodes the deployed full range and the last short range', () {
+    const cap = RelayBlobReply.partBytes;
+    final bytes = Uint8List(cap)..last = 55;
+    final full = RelayBlobReply.part(
+      {'offset': 0, 'size': cap + 1, 'data': base64Encode(bytes)},
+      size: cap + 1,
+      offset: 0,
+    );
+    expect(full, bytes);
+    expect(
+      RelayBlobReply.part(
+        {'offset': cap, 'size': cap + 1, 'data': 'Ew=='},
+        size: cap + 1,
+        offset: cap,
+      ),
+      [19],
+    );
+  });
+
+  test('M53 refuses misplaced, trickled and oversized blob ranges', () {
+    for (final change in [
+      {'size': 2},
+      {'size': 3.0},
+      {'size': null},
+      {'offset': 1},
+      {'offset': 0.0},
+      {'offset': null},
+      {'data': ''},
+      {'data': 'Ew=='},
+      {'data': 'AQIDBA=='},
+      {'data': null},
+    ]) {
+      expect(
+        () => RelayBlobReply.part(
+          {'offset': 0, 'size': 3, 'data': 'AQID', ...change},
+          size: 3,
+          offset: 0,
+        ),
+        throwsStateError,
+      );
+    }
+  });
+
+  test('M53 a relay cannot add a cleanup target to the next batch', () {
+    final first = 'a' * 64;
+    final other = 'b' * 64;
+    final unrelated = 'c' * 64;
+    final sent = [first, other];
+    expect(RelayBlobReply.matching([unrelated, first, first], sent), {first});
+    expect(RelayBlobReply.matching(List.filled(65, first), sent), isEmpty);
+    expect(RelayBlobReply.matching(null, sent), isEmpty);
+    expect(RelayBlobReply.matching(['x', 1, other], sent), {other});
+  });
+
+  test('M53 complete transfer windows use one plan per file', () {
+    var count = 0;
+    const samples = 20000;
+    for (var i = 0; i < 1000; i++) {
+      ProviderCoordinator.plan(
+        sealedBytes: blockBytes + 16,
+        remainingMs: 60000,
+        slots: 8,
+      );
+    }
+    final timer = Stopwatch()..start();
+    for (var i = 0; i < samples; i++) {
+      final plan = ProviderCoordinator.plan(
+        sealedBytes: blockBytes + 16,
+        remainingMs: 90000 - i,
+        slots: 8,
+      )!;
+      count += plan.pieces;
+    }
+    timer.stop();
+    expect(count, samples * 8);
+    // ignore: avoid_print
+    print(
+      'M53_PROVIDER_PLAN native=${ProviderCoordinator.isNative} '
+      'offers=$samples us=${timer.elapsedMicroseconds}',
+    );
+  });
+}

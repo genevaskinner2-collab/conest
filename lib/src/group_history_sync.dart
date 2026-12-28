@@ -97,6 +97,10 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   /// meanwhile.
   List<String> missingLists;
   bool get behind => missingLists.isNotEmpty;
+  String? _restoreAfter;
+  // The vault's list store spans all groups. Only evidence already named
+  // by a durable signed record of this group may travel with its history.
+  final _retainedDigests = <String>{};
 
   final GroupHistoryJournal journal;
   final String localDeviceId;
@@ -105,6 +109,30 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   GroupMembershipHistory get membership => _membership.fork();
 
   bool hasCurrentHead(String id) => _membership.current?.id == id;
+
+  /// A projection may span several journal reads. Keep one authority for
+  /// the original and its mutations, including changes to the live view
+  /// that do not append a new membership record.
+  bool Function()? projectionAuthority(DeviceListView? expected) {
+    final history = _membership;
+    final epoch = history.view?.epoch;
+    if (behind ||
+        !identical(history.view, expected) ||
+        !history.isActiveOrSibling(localDeviceId)) {
+      return null;
+    }
+    return () =>
+        !behind &&
+        identical(history, _membership) &&
+        epoch == history.view?.epoch;
+  }
+
+  Future<bool> canProject(GroupHistoryEvent event) => behind
+      ? Future.value(false)
+      : _membership.canReceive(event, recipientDeviceId: localDeviceId);
+
+  Set<String> accountIdsAt(String membershipId) =>
+      _membership.accountIdsAt(membershipId);
 
   /// See [GroupMembershipHistory.admittedByRevokedAuthors] (cached).
   Future<Set<String>> admittedByRevoked() =>
@@ -120,15 +148,21 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     Future<void> Function()? beforeAppend,
     void Function(GroupHistoryEvent event)? onImported,
   }) async {
-    final walker = _ChainWalker(journal);
     final membership = GroupMembershipHistory(
       groupId: groupId,
       trustedOwner: trustedOwner,
       lists: lists,
       view: view,
-      chainAdmits: walker.admits,
+      chainAdmits: (event, cutoff) => journal.onSignedChain(
+        author: event.authorDeviceId,
+        anchor: cutoff.eventId,
+        anchorSequence: cutoff.sequence,
+        candidate: event.eventId,
+        sequence: event.sequence,
+      ),
     );
     String? cursor;
+    final retained = <String>{};
     var missing = const <String>[];
     scan:
     while (true) {
@@ -148,8 +182,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
             'Journal is missing a membership dependency.',
           );
         }
+        for (final entry in record.group.memberAccounts) {
+          retained.add(entry.listDigest);
+        }
+        cursor = proof.eventId;
       }
-      cursor = page.last.eventId;
     }
     return GroupHistoryReplica._(
       journal,
@@ -158,7 +195,9 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       beforeAppend: beforeAppend,
       onImported: onImported,
       missingLists: missing,
-    );
+    )
+      .._restoreAfter = missing.isEmpty ? null : cursor
+      .._retainedDigests.addAll(retained);
   }
 
   /// Device lists the record named by digest are fetched with the proofs
@@ -192,6 +231,9 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       validateDecision?.call();
       await journal.append(proof);
       _membership = candidate;
+      for (final entry in record.group.memberAccounts) {
+        _retainedDigests.add(entry.listDigest);
+      }
     }
     return result;
   });
@@ -202,11 +244,12 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     GroupHistoryEvent event, {
     required String carrierDeviceId,
   }) => _serialize(() async {
-    if (!await _membership.canForward(
-      event,
-      carrierDeviceId: carrierDeviceId,
-      recipientDeviceId: localDeviceId,
-    )) {
+    if (behind ||
+        !await _membership.canForward(
+          event,
+          carrierDeviceId: carrierDeviceId,
+          recipientDeviceId: localDeviceId,
+        )) {
       throw const FormatException('Unauthorized group history event.');
     }
     final added = await journal.append(event);
@@ -216,7 +259,8 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
 
   void _requirePeer(String peer) {
     final head = _membership.current;
-    if (head == null ||
+    if (behind ||
+        head == null ||
         !_membership.isActiveOrSibling(peer) ||
         !_membership.isActiveOrSibling(localDeviceId)) {
       throw StateError(
@@ -232,13 +276,15 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   }) async {
     // During a fork, existing peers common to every head may exchange the
     // signed control records needed for resolution; ordinary history stays shut.
-    if (!_membership.activeInEveryHead(requesterDeviceId) ||
-        !_membership.activeInEveryHead(localDeviceId)) {
+    final history = _membership;
+    final epoch = history.view?.epoch;
+    if (behind ||
+        !history.activeInEveryHead(requesterDeviceId) ||
+        !history.activeInEveryHead(localDeviceId)) {
       throw StateError('Unauthorized membership history request.');
     }
-    final heads = _membership.heads;
     final page = await journal.readMembershipPage(afterEventId: afterEventId);
-    if (heads.join(',') != _membership.heads.join(',')) {
+    if (!identical(history, _membership) || epoch != history.view?.epoch) {
       throw StateError('Membership changed during history request.');
     }
     return page;
@@ -249,7 +295,8 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     String requesterDeviceId,
     List<String> digests,
   ) async {
-    if (digests.isEmpty ||
+    if (behind ||
+        digests.isEmpty ||
         digests.length > 16 ||
         !_membership.activeInEveryHead(requesterDeviceId) ||
         !_membership.activeInEveryHead(localDeviceId)) {
@@ -257,7 +304,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     }
     return [
       for (final digest in digests.toSet())
-        ?_membership.lists.get(digest),
+        if (_retainedDigests.contains(digest)) ?_membership.lists.get(digest),
     ];
   }
 
@@ -405,22 +452,33 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<int> _backfillChains(
     GroupHistoryExchange peer,
     String carrierDeviceId,
+    int budget,
   ) async {
     var imported = 0;
-    var budget = 1024;
-    for (final target in _membership.chainTargets().entries) {
-      final author = target.key;
-      var wanted = target.value.eventId;
-      while (budget > 0) {
-        final held = await journal.readEvents([wanted]);
-        if (held.isNotEmpty) {
-          final previous = held.single.previousEventId;
-          if (previous == null) break;
-          wanted = previous;
-          budget--;
-          continue;
+    final earlier = <(String, String)>{};
+    final latest = _membership.chainTargets(
+      earlier: (author, eventId) {
+        if (earlier.length < budget) earlier.add((author, eventId));
+      },
+    );
+    final anchors = latest.entries.map((e) => (e.key, e.value.eventId));
+    final visited = <(String, String)>{};
+    final current = _pageAuthority();
+    for (final (author, anchor) in anchors.followedBy(earlier)) {
+      var wanted = anchor;
+      // A long durable suffix must not exhaust the next pull's budget.
+      // Charge only the missing predecessor at its exact signed boundary.
+      while (visited.length < budget) {
+        final missing = await journal.firstMissingPredecessor(author, wanted);
+        if (!current()) {
+          throw StateError('Membership changed during history recovery.');
         }
+        if (missing == null || !visited.add((author, missing))) break;
+        wanted = missing;
         final received = await peer.events(localDeviceId, [wanted]);
+        if (!current()) {
+          throw StateError('Membership changed during history recovery.');
+        }
         if (received.length != 1 ||
             received.single.eventId != wanted ||
             received.single.authorDeviceId != author) {
@@ -437,13 +495,48 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
           // Not on the chain after all: leave it, the inventory decides.
           break;
         }
-        budget--;
         final previous = received.single.previousEventId;
         if (previous == null) break;
         wanted = previous;
       }
+      if (visited.length >= budget) break;
     }
     return imported;
+  }
+
+  /// Replay the local suffix that could not be verified at restore. A
+  /// peer can be older than us or resume at a saved inventory cursor.
+  /// Neither an empty page nor its cursor proves this suffix was repaired.
+  Future<int> _recoverRetained(GroupHistoryExchange peer, int budget) async {
+    var pages = 0;
+    while (behind) {
+      if (++pages > budget) {
+        throw StateError('History exchange work budget reached; resume later.');
+      }
+      final start = _restoreAfter;
+      final page = await journal.readMembershipPage(afterEventId: start);
+      if (!behind || _restoreAfter != start) continue;
+      if (page.isEmpty) {
+        missingLists = const [];
+        _restoreAfter = null;
+        break;
+      }
+      for (final proof in page) {
+        final cursor = _restoreAfter;
+        if (_membership.record(proof.eventId) == null) {
+          await _fetchLists(peer, proof);
+          final result = await importMembership(proof);
+          if (result == GroupMembershipImport.missingDeviceLists ||
+              result == GroupMembershipImport.missingParents) {
+            throw const FormatException('Peer omitted a retained dependency.');
+          }
+        }
+        // A parallel catch-up can have moved past this proof already.
+        if (!behind || cursor != _restoreAfter) break;
+        _restoreAfter = proof.eventId;
+      }
+    }
+    return pages;
   }
 
   /// Returns the number of newly durable ordinary events. Batches can be
@@ -456,15 +549,16 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     if (maxPages < 1 || maxPages > 4096) {
       throw ArgumentError('Invalid sync work budget.');
     }
+    var pages = behind ? await _recoverRetained(peer, maxPages) : 0;
     final progress = await journal.syncProgress(carrierDeviceId);
-    var membershipComplete =
-        progress['phase'] == 'inventory' &&
-        progress['head'] == _membership.current?.id;
-    String? membershipCursor = progress['membershipAfter'] is String
-        ? progress['membershipAfter'] as String
-        : null;
+    final sameHead = progress['head'] == _membership.current?.id;
+    var membershipComplete = sameHead && progress['phase'] == 'inventory';
+    String? membershipCursor =
+        sameHead && progress['membershipAfter'] is String
+            ? progress['membershipAfter'] as String
+            : null;
     GroupSyncCursor? cursor;
-    if (progress['head'] == _membership.current?.id &&
+    if (sameHead &&
         progress['author'] is String &&
         progress['sequence'] is int) {
       final sequence = progress['sequence'] as int;
@@ -483,7 +577,6 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       'sequence': cursor?.afterSequence,
     });
     final beforeHead = _membership.current?.id;
-    var pages = 0;
     while (!membershipComplete) {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
@@ -518,12 +611,14 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       await saveProgress();
     }
     membershipCursor = null;
-    // Every retained record imports again: the lists were fetched.
-    missingLists = const [];
     if (beforeHead != _membership.current?.id) cursor = null;
     await saveProgress();
     _requirePeer(carrierDeviceId);
-    var imported = await _backfillChains(peer, carrierDeviceId);
+    var imported = await _backfillChains(
+      peer,
+      carrierDeviceId,
+      (maxPages * groupSyncPageSize).clamp(1, 1024),
+    );
     do {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
@@ -596,52 +691,4 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     await journal.saveSyncProgress(carrierDeviceId, {});
     return imported;
   }
-}
-
-/// Walks a revoked author's chain back from its cutoff event through the
-/// journal, so that an event counts only if the cutoff event reaches it by
-/// `previousEventId` (a sequence number below the cutoff is not enough).
-class _ChainWalker {
-  _ChainWalker(this.journal);
-
-  final GroupHistoryJournal journal;
-  final _walks = <String, _Walk>{};
-  static const int _maxWalks = 64;
-
-  Future<bool> admits(
-    GroupHistoryEvent event,
-    GroupHistoryCheckpoint cutoff,
-  ) async {
-    final key = '${event.authorDeviceId}|${cutoff.eventId}';
-    var walk = _walks[key];
-    if (walk == null) {
-      while (_walks.length >= _maxWalks) {
-        _walks.remove(_walks.keys.first);
-      }
-      walk = _walks[key] = _Walk(cutoff.eventId);
-    }
-    var steps = 0;
-    while (!walk.ids.contains(event.eventId) &&
-        walk.next != null &&
-        steps++ < 4096) {
-      final held = await journal.readEvents([walk.next!]);
-      if (held.isEmpty ||
-          held.single.authorDeviceId != event.authorDeviceId) {
-        break;
-      }
-      final previous = held.single.previousEventId;
-      walk.next = previous;
-      if (previous != null) walk.ids.add(previous);
-    }
-    return walk.ids.contains(event.eventId);
-  }
-}
-
-class _Walk {
-  _Walk(String cutoffEventId) : next = cutoffEventId {
-    ids.add(cutoffEventId);
-  }
-
-  final ids = <String>{};
-  String? next;
 }

@@ -27,13 +27,6 @@ Uint8List _hex(String text) => Uint8List.fromList([
 String _toHex(List<int> bytes) =>
     bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 
-Future<int> _freePort() async {
-  final probe = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
-  final port = probe.port;
-  await probe.close();
-  return port;
-}
-
 RelayEnvelope _envelope(String id, {String recipient = 'dev-b'}) =>
     RelayEnvelope(
       protocolVersion: 1,
@@ -52,8 +45,8 @@ Future<(LocalRelayNode, int, String)> _startRelay({List<int>? seed}) async {
   final node = LocalRelayNode(
     identitySeed: seed ?? List<int>.generate(32, (index) => index + 1),
   );
-  final port = await _freePort();
-  await node.start(port);
+  await node.start(0);
+  final port = node.port!;
   addTearDown(node.stop);
   final health = await const RelayClient().inspectHealth(
     host: '127.0.0.1',
@@ -422,8 +415,8 @@ void main() {
 
     test('a relay without sessions keeps v1', () async {
       final node = LocalRelayNode();
-      final port = await _freePort();
-      await node.start(port);
+      await node.start(0);
+      final port = node.port!;
       addTearDown(node.stop);
       const client = RelayClient();
       // Unpinned, unsigned: v1 as before.

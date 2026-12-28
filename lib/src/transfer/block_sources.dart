@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'block_schedule.dart';
+import 'file_providers/provider_coordinator.dart';
 import 'route_striper.dart';
 
 /// How a source delivers blocks. Not persisted (a source only lives as long
@@ -9,6 +13,9 @@ enum SourceRoute {
 
   /// A relay that holds the encrypted blocks as blobs (M27 tier 2).
   relayBlob,
+
+  /// A locally selected, independently authorized retained object.
+  retained,
 }
 
 /// One place a file's blocks can be fetched from: a device and the way its
@@ -18,6 +25,8 @@ class BlockSource {
   const BlockSource.peer(String deviceId) : this(SourceRoute.peer, deviceId);
   const BlockSource.relayBlob(String relayId)
     : this(SourceRoute.relayBlob, relayId);
+  const BlockSource.retained(String providerId)
+    : this(SourceRoute.retained, providerId);
 
   final SourceRoute route;
 
@@ -52,6 +61,7 @@ class BlockSourceSet {
     DateTime Function()? now,
     this.maxSources = 4,
     this.windowPerSource = 8,
+    this.useNativePlanner = true,
     Map<BlockSource, double> priorBytesPerSecond = const {},
   }) : _now = now ?? DateTime.now,
        striper = RouteStriper<BlockSource>(
@@ -76,12 +86,22 @@ class BlockSourceSet {
   /// At most this many blocks asked of one source at a time.
   final int windowPerSource;
 
+  final bool useNativePlanner;
   final RouteStriper<BlockSource> striper;
 
   final List<BlockSource> _sources = [];
   final Set<BlockSource> _dropped = {};
   final Map<int, List<_Request>> _requests = {};
   final Map<BlockSource, int> _delivered = {};
+  int _revision = 0;
+
+  // The V2 tag is carried inside the sealed provider object. Peer-only
+  // windows never need a provider lookup. Reuse this plan across retries.
+  late final _providerWindow = ProviderCoordinator.plan(
+    sealedBytes: blockBytes + 16,
+    remainingMs: 60000,
+    slots: windowPerSource,
+  );
 
   static const Duration _minHedgeTick = Duration(seconds: 1);
 
@@ -97,25 +117,81 @@ class BlockSourceSet {
   int deliveredBy(BlockSource source) => _delivered[source] ?? 0;
 
   /// Blocks asked of [source] and not delivered yet.
-  int inFlightOn(BlockSource source) {
-    var count = 0;
-    for (final requests in _requests.values) {
-      for (final request in requests) {
-        if (request.source == source) count++;
-      }
-    }
-    return count;
-  }
+  int inFlightOn(BlockSource source) => striper.inFlightOn(source);
 
   /// Whether any block is asked and not delivered.
   bool get hasRequests => _requests.isNotEmpty;
+  bool hasRequest(int index) => _requests.containsKey(index);
+
+  /// A connectivity change retires even an in-progress provider read,
+  /// without dropping an authorized source or forgetting a corruption ban.
+  void resetRoutes() {
+    reconcile(const {});
+    _revision++;
+    striper.resetRoutes();
+  }
+
+  /// Identity of this exact send attempt. A route change may reissue the
+  /// same index to the same source before an old send completes.
+  Object? requestTurn(int index, BlockSource source) {
+    for (final request in _requests[index] ?? const <_Request>[]) {
+      if (request.source == source) return request;
+    }
+    return null;
+  }
+
+  /// Withdraw exactly one attempt without charging a failure. Only the
+  /// caller that retires the last live turn may free the shared index.
+  /// A delayed authorization result can outlive a reissue to the same peer.
+  bool cancelRequest(int index, BlockSource source, Object? turn) {
+    final requests = _requests[index];
+    if (turn is! _Request ||
+        turn.source != source ||
+        requests == null ||
+        !requests.remove(turn)) {
+      return false;
+    }
+    _revision++;
+    turn.provider?._retire();
+    striper.cancelled(turn.lease);
+    if (requests.isNotEmpty) return false;
+    _requests.remove(index);
+    return true;
+  }
+
+  /// One claim on the exact in-flight lease. Retiring a lease closes
+  /// outstanding callbacks even if the same source and index are reissued.
+  ProviderLease? claimProvider(int index, BlockSource source) {
+    if (source.route == SourceRoute.peer || !contains(source)) return null;
+    for (final request in _requests[index] ?? const <_Request>[]) {
+      if (request.source != source || request.provider != null) continue;
+      final window = _providerWindow;
+      if (window == null) return null;
+      return request.provider = ProviderLease._(window.timeoutMs);
+    }
+    return null;
+  }
+
+  /// Pause, replace the offer or close the file. Preserve peer requests
+  /// and return only indices that now have no outstanding hedge.
+  List<int> cancelProviders() => [
+    for (final source in _sources)
+      if (source.route != SourceRoute.peer) ..._release(source),
+  ];
 
   /// Takes [source] in, unless it is one already, was dropped for this
   /// file, or there are enough. True when added.
-  bool add(BlockSource source) {
+  bool add(BlockSource source, {bool preferred = false}) {
     if (_sources.contains(source) || _dropped.contains(source)) return false;
     if (_sources.length >= maxSources) return false;
-    _sources.add(source);
+    _revision++;
+    // An explicit grant breaks an initial tie. Measured speed, cooldown,
+    // shared windows and hedge budgets still control later choices.
+    if (preferred) {
+      _sources.insert(0, source);
+    } else {
+      _sources.add(source);
+    }
     return true;
   }
 
@@ -139,10 +215,12 @@ class BlockSourceSet {
   }
 
   List<int> _release(BlockSource source) {
+    _revision++;
     final orphaned = <int>[];
     for (final index in _requests.keys.toList()) {
       final requests = _requests[index]!;
       for (final request in requests.where((r) => r.source == source)) {
+        request.provider?._retire();
         striper.cancelled(request.lease);
       }
       requests.removeWhere((r) => r.source == source);
@@ -158,12 +236,112 @@ class BlockSourceSet {
   /// (the caller keeps that set; whatever left it without being delivered
   /// is cancelled here, without blame).
   void reconcile(Set<int> stillAsked) {
-    for (final index in _requests.keys.toList()) {
-      if (stillAsked.contains(index)) continue;
+    List<int>? retired;
+    for (final index in _requests.keys) {
+      if (!stillAsked.contains(index)) (retired ??= []).add(index);
+    }
+    if (retired == null) return;
+    _revision++;
+    for (final index in retired) {
       for (final request in _requests.remove(index)!) {
+        request.provider?._retire();
         striper.cancelled(request.lease);
       }
     }
+  }
+
+  /// Plan fresh requests for one synchronous top-up. The caller still checks
+  /// each target and begins each request individually. If a delegate cancels,
+  /// removes or replaces a source during dispatch, discard the unstarted
+  /// choices. A hedge always uses the live, index-specific [choose] path.
+  BlockSource? Function(int) planWindow() {
+    final count = _sources.length;
+    if (!useNativePlanner ||
+        count < 2 ||
+        count > 4 ||
+        windowPerSource < 1 ||
+        windowPerSource > 8 ||
+        !BlockSchedule.isNative) {
+      return choose;
+    }
+    var peers = 0;
+    var providers = 0;
+    var providerLimit = 0;
+    var rows = 0;
+    for (var i = 0; i < count; i++) {
+      final source = _sources[i];
+      final load = inFlightOn(source);
+      if (load > windowPerSource) return choose;
+      var row = load;
+      if (source.route == SourceRoute.peer) {
+        peers += windowPerSource - load;
+      } else {
+        row |= 128;
+        providers += load;
+        providerLimit = _providerWindow?.pieces ?? 0;
+      }
+      rows |= row << (8 * i);
+    }
+    // Steady state usually frees just one slot. Avoid a boundary crossing
+    // then and on full windows, including every provider's shared budget.
+    if (peers + providerLimit - providers < 2) return choose;
+    for (var i = 0; i < count; i++) {
+      final source = _sources[i];
+      var flags = striper.unmeasured(source) ? 0 : 16;
+      if (striper.isResting(source)) flags |= 32;
+      if (striper.isLate(source)) flags |= 64;
+      rows |= flags << (8 * i);
+    }
+    var picks = BlockSchedule.refill(
+      rows,
+      count,
+      windowPerSource,
+      providerLimit,
+      striper.speedOf(_sources[0]),
+      striper.speedOf(_sources[1]),
+      count > 2 ? striper.speedOf(_sources[2]) : 0,
+      count > 3 ? striper.speedOf(_sources[3]) : 0,
+    );
+    if (picks <= 0) return choose;
+    var expected = _revision;
+    int? previous;
+    BlockSource? selected;
+    return (int index) {
+      if (picks == 0) return choose(index);
+      final last = previous == null ? null : _requests[previous];
+      final ordinal = (picks & 7) - 1;
+      if (_revision != expected ||
+          hasRequest(index) ||
+          (previous != null &&
+              (last == null ||
+                  last.length != 1 ||
+                  last.single.hedge ||
+                  last.single.source != selected)) ||
+          ordinal < 0 ||
+          ordinal >= count) {
+        picks = 0;
+        return choose(index);
+      }
+      final source = _sources[ordinal];
+      // Recheck the hard limits even if a loaded library were to return
+      // an invalid preference. The Dart caller still owns each real lease.
+      final row = rows >> (8 * ordinal);
+      final load = row & 15;
+      final provider = source.route != SourceRoute.peer;
+      if (load >= windowPerSource ||
+          (load != 0 && row & 32 != 0) ||
+          (provider && providers >= providerLimit)) {
+        picks = 0;
+        return choose(index);
+      }
+      rows += 1 << (8 * ordinal);
+      if (provider) providers++;
+      picks >>= 3;
+      expected++;
+      previous = index;
+      selected = source;
+      return source;
+    };
   }
 
   /// The source the next request for [index] goes to: the best of those
@@ -171,22 +349,33 @@ class BlockSourceSet {
   /// are used only when no other works, and then one block at a time.
   /// Null when every source is full (or none is left).
   BlockSource? choose(int index) {
-    final asked = {
-      for (final request in _requests[index] ?? const <_Request>[])
-        request.source,
-    };
-    final counts = <BlockSource, int>{};
-    for (final requests in _requests.values) {
-      for (final request in requests) {
-        counts[request.source] = (counts[request.source] ?? 0) + 1;
+    final asked = _requests[index];
+    var providerRequests = 0;
+    for (final source in _sources) {
+      if (source.route != SourceRoute.peer) {
+        providerRequests += inFlightOn(source);
       }
     }
-    final withRoom = [
-      for (final source in _sources)
-        if (!asked.contains(source) && (counts[source] ?? 0) < windowPerSource)
-          source,
-    ];
-    if (withRoom.isEmpty) return null;
+    BlockSource? first;
+    List<BlockSource>? multiple;
+    for (final source in _sources) {
+      if (inFlightOn(source) >= windowPerSource ||
+          (source.route != SourceRoute.peer &&
+              providerRequests >= (_providerWindow?.pieces ?? 0)) ||
+          asked?.any((r) => r.source == source) == true) {
+        continue;
+      }
+      if (first == null) {
+        first = source;
+      } else {
+        (multiple ??= [first]).add(source);
+      }
+    }
+    if (first == null) return null;
+    final withRoom = multiple;
+    if (withRoom == null) {
+      return inFlightOn(first) == 0 || !striper.isResting(first) ? first : null;
+    }
     final resting = withRoom.where(striper.isResting).toList();
     var working = withRoom.where((s) => !striper.isResting(s)).toList();
     // A source whose blocks were late is left alone while another works
@@ -196,7 +385,7 @@ class BlockSourceSet {
     if (working.isNotEmpty) return striper.order(working).first;
     // Only sources that failed lately: one block at a time, to find out
     // whether they are back.
-    final idle = resting.where((s) => (counts[s] ?? 0) == 0).toList();
+    final idle = resting.where((s) => inFlightOn(s) == 0).toList();
     return idle.isEmpty ? null : striper.order(idle).first;
   }
 
@@ -204,6 +393,7 @@ class BlockSourceSet {
   void begin(int index, BlockSource source, {bool hedge = false}) {
     final requests = _requests.putIfAbsent(index, () => []);
     if (requests.any((r) => r.source == source)) return;
+    _revision++;
     final probing = striper.unmeasured(source);
     requests.add(
       _Request(
@@ -219,9 +409,11 @@ class BlockSourceSet {
   /// for it are cancelled without blame. Returns whether it had been asked
   /// of [source].
   bool delivered(int index, BlockSource source) {
+    _revision++;
     final requests = _requests.remove(index);
     var asked = false;
     for (final request in requests ?? const <_Request>[]) {
+      request.provider?._retire();
       if (request.source == source) {
         asked = true;
         striper.succeeded(request.lease);
@@ -241,7 +433,9 @@ class BlockSourceSet {
   void failed(int index, BlockSource source) {
     final requests = _requests[index];
     if (requests == null) return;
+    _revision++;
     for (final request in requests.where((r) => r.source == source).toList()) {
+      request.provider?._retire();
       striper.failed(request.lease);
       requests.remove(request);
     }
@@ -251,18 +445,19 @@ class BlockSourceSet {
   /// Nothing arrived in time: every asked block counts as failed on its
   /// source, and all are forgotten (to be asked again).
   void timedOut() {
+    _revision++;
     for (final requests in _requests.values) {
       for (final request in requests) {
+        request.provider?._retire();
         striper.failed(request.lease);
       }
     }
     _requests.clear();
   }
 
-  /// [source] served a bad block for [index]. It is dropped for this file
-  /// unless it is the only source left (then it is asked again, as before
-  /// there were several). Returns the indices to be asked again (the bad
-  /// one included) when dropped; empty when kept.
+  /// A bad secondary source is dropped for this file. Return only indices
+  /// that have lost their last request. An empty result can mean a healthy
+  /// hedge survived the drop. The primary or sole source rests instead.
   List<int> corrupt(int index, BlockSource source) {
     if (!_sources.contains(source)) return const [];
     // The sender is never dropped (it rests instead): a wrong block may
@@ -271,34 +466,65 @@ class BlockSourceSet {
       failed(index, source);
       return const [];
     }
-    final released = drop(source);
-    return {...released, index}.toList();
+    return drop(source);
   }
 
   /// How long until a block asked of one source only is late enough to be
   /// asked of a second too; null when nothing can be hedged.
-  Duration? nextHedgeIn() {
-    if (_sources.length < 2) return null;
+  Duration? nextHedgeIn({bool allowed = true}) {
+    if (!allowed || _sources.length < 2) return null;
     final now = _now();
     Duration? soonest;
-    for (final requests in _requests.values) {
+    Set<BlockSource>? blocked;
+    for (final entry in _requests.entries) {
+      final requests = entry.value;
       if (requests.length != 1 || requests.single.hedge) continue;
       final request = requests.single;
-      final due = request.at.add(striper.hedgeDelay(request.source));
-      final wait = due.difference(now);
-      // Never a busy timer: requests that cannot be hedged now (budget)
-      // are looked at again after a pause.
+      final source = request.source;
+      if (blocked?.contains(source) == true) continue;
+      final wait = striper.hedgeDelay(source) - now.difference(request.at);
+      if (wait <= Duration.zero && striper.isLate(source)) {
+        // The slow source has already been marked. The next delivery,
+        // retry, route change or cooldown expiry can make room. Rechecking
+        // the same full window once a second cannot.
+        if (_backup(entry.key, source) == null) {
+          (blocked ??= {}).add(source);
+          continue;
+        }
+      }
       final clamped = wait < _minHedgeTick ? _minHedgeTick : wait;
       if (soonest == null || clamped < soonest) soonest = clamped;
+      if (soonest == _minHedgeTick) return soonest;
+    }
+    if (blocked != null) {
+      for (final source in _sources) {
+        final change = striper.nextChangeIn(source, now);
+        if (change != null && (soonest == null || change < soonest)) {
+          soonest = change < _minHedgeTick ? _minHedgeTick : change;
+        }
+      }
     }
     return soonest;
+  }
+
+  BlockSource? _backup(int index, BlockSource primary) {
+    if (!striper.mayHedge(blockBytes, probing: true)) return null;
+    final backup = choose(index);
+    if (backup == null ||
+        !striper.mayHedge(
+          blockBytes,
+          probing: striper.unmeasured(primary) || striper.unmeasured(backup),
+        )) {
+      return null;
+    }
+    return backup;
   }
 
   /// Blocks that are late on their only source, each paired with the
   /// second source it is now also asked of (the asks are recorded; the
   /// caller sends them), within the hedging budget.
-  List<(int, BlockSource)> takeHedges() {
-    if (_sources.length < 2) return const [];
+  List<(int, BlockSource)> takeHedges({bool allowed = true}) {
+    if (!allowed || _sources.length < 2) return const [];
     final now = _now();
     final due = <int>[];
     for (final entry in _requests.entries) {
@@ -310,18 +536,13 @@ class BlockSourceSet {
       }
     }
     due.sort();
+    if (due.isNotEmpty) _revision++;
     final taken = <(int, BlockSource)>[];
     for (final index in due) {
       final primary = _requests[index]!.single.source;
       striper.noteLate(primary);
-      final backup = choose(index);
+      final backup = _backup(index, primary);
       if (backup == null) continue;
-      if (!striper.mayHedge(
-        blockBytes,
-        probing: striper.unmeasured(primary) || striper.unmeasured(backup),
-      )) {
-        continue;
-      }
       begin(index, backup, hedge: true);
       taken.add((index, backup));
     }
@@ -331,10 +552,29 @@ class BlockSourceSet {
 
 class _Request {
   _Request(this.source, this.lease, this.at, this.hedge);
+  ProviderLease? provider;
   final BlockSource source;
   final StripeLease<BlockSource> lease;
   final DateTime at;
   final bool hedge;
+}
+
+/// Lifetime of a provider read, including decryption and the partial write.
+/// The request table is the only owner allowed to retire a lease.
+final class ProviderLease {
+  ProviderLease._(this._timeoutMs);
+  final int _timeoutMs;
+  final _stop = Completer<void>();
+  bool get current => !_stop.isCompleted;
+
+  void _retire() {
+    if (current) _stop.complete();
+  }
+
+  Future<T?> wait<T>(Future<T> read) => Future.any<T?>([
+    read,
+    _stop.future.then<T?>((_) => null),
+  ]).timeout(Duration(milliseconds: _timeoutMs));
 }
 
 /// Which of the account's other devices said they hold which file (bounded:

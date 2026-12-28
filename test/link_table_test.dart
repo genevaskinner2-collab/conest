@@ -33,6 +33,27 @@ void main() {
       );
 
   group('unconfirmed entries', () {
+    test('a second interface cannot renew or move a pending proof', () {
+      const host = '169.254.1.2';
+      final entry = observe('dev-a', host)!;
+      final original = entry.seenAt;
+      now = now.add(const Duration(seconds: 10));
+      expect(observe('dev-a', host, ifIndex: 9, relayPort: 7700), isNull);
+      expect(entry.seenAt, original);
+      expect(entry.relayPort, 7667);
+      expect(table.matchesProbe(entry, 7667), isTrue);
+      observe('dev-a', host, relayPort: 7701);
+      expect(table.matchesProbe(entry, 7667), isFalse);
+      table.evict('dev-a', host);
+      expect(table.matchesProbe(entry, 7667), isFalse);
+    });
+
+    test('clock reversal retires future-dated candidates', () {
+      final entry = observe('dev-a', '169.254.1.2')!;
+      now = now.subtract(const Duration(seconds: 1));
+      expect(table.contains(entry), isFalse);
+    });
+
     test('are listed apart and never as confirmed', () {
       observe('dev-a', '169.254.1.2');
       expect(table.confirmedFor('dev-a'), isEmpty);

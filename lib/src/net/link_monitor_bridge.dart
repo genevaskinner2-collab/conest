@@ -29,15 +29,20 @@ class LinkMonitorLoop {
     required Future<int> Function(int handle, int seen) wait,
     required void Function(int handle) stop,
     required void Function() onChange,
+    Future<void> Function()? closeWaiter,
+    this.initialGeneration = 0,
   }) : _start = start,
        _wait = wait,
        _stop = stop,
+       _closeWaiter = closeWaiter,
        _onChange = onChange;
 
   final int Function() _start;
   final Future<int> Function(int handle, int seen) _wait;
   final void Function(int handle) _stop;
   final void Function() _onChange;
+  final Future<void> Function()? _closeWaiter;
+  final int initialGeneration;
 
   int _handle = 0;
   bool _running = false;
@@ -53,33 +58,109 @@ class LinkMonitorLoop {
   }
 
   Future<void> _run(int handle) async {
-    var seen = 0;
-    while (!_stopped) {
-      final generation = await _wait(handle, seen);
-      if (_stopped || generation == 0) break;
-      // The first generation is the state at the start, not a change.
-      if (seen != 0 && generation != seen) _onChange();
-      seen = generation;
+    var seen = initialGeneration;
+    try {
+      while (!_stopped) {
+        final int generation;
+        try {
+          generation = await _wait(handle, seen);
+        } catch (_) {
+          // A failed helper must release its native monitor as well.
+          break;
+        }
+        if (_stopped || generation == 0) break;
+        if (seen != 0 && generation != seen) _onChange();
+        seen = generation;
+      }
+    } finally {
+      _release();
+      await _closeWaiter?.call();
     }
   }
 
-  /// Ends the loop. Safe to call twice.
-  Future<void> stop() async {
+  void _release() {
     if (_stopped) return;
     _stopped = true;
     final handle = _handle;
+    _handle = 0;
     if (handle != 0) _stop(handle);
-    await _loop;
+  }
+
+  /// Every caller waits for the same in-flight native wait to unwind.
+  Future<void> stop() {
+    _release();
+    return _loop ?? Future<void>.value();
+  }
+}
+
+/// One helper per active monitor. A request at a time bounds the receive
+/// queue while the UI is paused. Idle timeouts stay in the helper.
+class _NativeWaiter {
+  _NativeWaiter(this._libraryPath);
+
+  final String _libraryPath;
+  late final _events = ReceivePort();
+  late final _messages = StreamIterator<Object?>(_events);
+  SendPort? _commands;
+
+  Future<int> wait(int handle, int seen) async {
+    if (_commands == null) {
+      await Isolate.spawn(
+        _watchLinks,
+        (_libraryPath, handle, _events.sendPort),
+        onExit: _events.sendPort,
+        onError: _events.sendPort,
+        debugName: 'Conest link monitor',
+      );
+      if (!await _messages.moveNext()) return 0;
+      final port = _messages.current;
+      if (port is! SendPort) return 0;
+      _commands = port;
+    }
+    _commands!.send(seen);
+    if (!await _messages.moveNext()) return 0;
+    final generation = _messages.current;
+    return generation is int ? generation : 0;
+  }
+
+  Future<void> close() async {
+    _commands?.send(null);
+    _events.close();
+    await _messages.cancel();
+  }
+}
+
+Future<void> _watchLinks((String, int, SendPort) args) async {
+  final (path, handle, events) = args;
+  final library = DynamicLibrary.open(path);
+  final wait = library.lookupFunction<_WaitNative, _WaitDart>(
+    'conest_link_monitor_wait',
+  );
+  final commands = ReceivePort();
+  try {
+    events.send(commands.sendPort);
+    await for (final seen in commands) {
+      if (seen is! int) break;
+      int generation;
+      do {
+        generation = wait(handle, seen, linkMonitorWaitMs);
+      } while (generation != 0 && generation == seen);
+      events.send(generation);
+      if (generation == 0) break;
+    }
+  } finally {
+    commands.close();
   }
 }
 
 /// The native `conest_link_monitor_*` functions of `conest_native`
 /// (Linux and Windows), waited on from a helper isolate.
 class NativeLinkMonitor {
-  NativeLinkMonitor._(this._libraryPath, this._startNative);
+  NativeLinkMonitor._(this._libraryPath, this._startNative, this._stopNative);
 
   final String _libraryPath;
   final int Function() _startNative;
+  final void Function(int) _stopNative;
 
   /// Null where the library has no monitor (Android, an older library).
   static NativeLinkMonitor? tryCreate() {
@@ -93,10 +174,10 @@ class NativeLinkMonitor {
         library.lookupFunction<_WaitNative, _WaitDart>(
           'conest_link_monitor_wait',
         );
-        library.lookupFunction<_StopNative, _StopDart>(
+        final stop = library.lookupFunction<_StopNative, _StopDart>(
           'conest_link_monitor_stop',
         );
-        return NativeLinkMonitor._(candidate, start);
+        return NativeLinkMonitor._(candidate, start, stop);
       } catch (_) {
         // The next place; without the library the other sources still work.
       }
@@ -106,22 +187,14 @@ class NativeLinkMonitor {
 
   /// A loop reporting every change of the system's interfaces to [onChange].
   LinkMonitorLoop loop(void Function() onChange) {
-    final path = _libraryPath;
+    final waiter = _NativeWaiter(_libraryPath);
     return LinkMonitorLoop(
       start: _startNative,
-      wait: (handle, seen) => Isolate.run(() {
-        final library = DynamicLibrary.open(path);
-        final wait = library.lookupFunction<_WaitNative, _WaitDart>(
-          'conest_link_monitor_wait',
-        );
-        return wait(handle, seen, linkMonitorWaitMs);
-      }),
-      stop: (handle) {
-        final library = DynamicLibrary.open(path);
-        library.lookupFunction<_StopNative, _StopDart>(
-          'conest_link_monitor_stop',
-        )(handle);
-      },
+      // Rust starts at one. Changes during isolate startup count too.
+      initialGeneration: 1,
+      wait: waiter.wait,
+      closeWaiter: waiter.close,
+      stop: _stopNative,
       onChange: onChange,
     );
   }

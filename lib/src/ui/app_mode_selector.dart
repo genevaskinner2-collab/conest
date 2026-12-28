@@ -39,7 +39,7 @@ class AppModeSelector extends StatelessWidget {
     if (controller.matrixAvailable) AppMode.matrixOnly,
     AppMode.xmppOnly,
     if (controller.telegram.supported) AppMode.telegramOnly,
-    AppMode.discordOnly,
+    if (controller.discord.supported) AppMode.discordOnly,
   ];
 
   static String label(BuildContext context, AppMode mode) => switch (mode) {
@@ -78,7 +78,12 @@ class AppModeSelector extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 6),
-        Text(describe(mode), style: Theme.of(context).textTheme.bodySmall),
+        Text(
+          mode == AppMode.discordOnly && !controller.discord.supported
+              ? l10nOf(context).setupUnavailable
+              : describe(mode),
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
       ],
     );
   }

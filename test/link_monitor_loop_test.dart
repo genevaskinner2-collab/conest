@@ -147,7 +147,55 @@ void main() {
     final waitsThen = native.waits;
     await settle();
     expect(native.waits, waitsThen);
+    expect(native.stops, 1);
     await loop.stop();
+    expect(native.stops, 1);
+  });
+
+  test('a change during helper startup is reported once', () async {
+    final monitor = LinkMonitorLoop(
+      start: native.start,
+      wait: native.wait,
+      stop: native.stop,
+      initialGeneration: 1,
+      onChange: () => events.add('change'),
+    );
+    native.change();
+    monitor.start();
+    await settle();
+    expect(events, ['change']);
+    expect(native.waitsRunning, 1);
+    await monitor.stop();
+  });
+
+  test('failed wait releases once and every stop waits for cleanup', () async {
+    final closeStarted = Completer<void>();
+    final allowClose = Completer<void>();
+    final monitor = LinkMonitorLoop(
+      start: native.start,
+      wait: (_, _) => Future.error(StateError('worker exited')),
+      stop: native.stop,
+      onChange: () => events.add('change'),
+      closeWaiter: () {
+        closeStarted.complete();
+        return allowClose.future;
+      },
+    );
+    monitor.start();
+    await closeStarted.future;
+    expect(native.stops, 1);
+    final first = monitor.stop();
+    final second = monitor.stop();
+    expect(second, same(first));
+    var exited = false;
+    unawaited(second.then((_) => exited = true));
+    await settle();
+    expect(exited, isFalse);
+    allowClose.complete();
+    await first;
+    expect(exited, isTrue);
+    expect(native.stops, 1);
+    expect(events, isEmpty);
   });
 
   test('starting twice runs one loop', () async {

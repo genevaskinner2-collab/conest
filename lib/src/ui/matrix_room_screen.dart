@@ -15,9 +15,9 @@ import '../matrix_timeline.dart';
 import '../chat/matrix_message_actions.dart';
 import '../chat/message_action.dart';
 import 'matrix_verification_dialog.dart';
-import 'composer_keys.dart';
 import '../platform_bridge.dart';
 import 'link_cleaning.dart';
+import 'courier_chat.dart';
 import 'linked_text.dart';
 import 'route_visibility.dart';
 
@@ -591,7 +591,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
   Widget build(BuildContext context) {
     final palette = widget.palette;
     if (!_currentView) {
-      return Scaffold(body: Center(child: Text(l10nOf(context).uiUnavailable2C9C1F)));
+      return Scaffold(
+        body: Center(child: Text(l10nOf(context).uiUnavailable2C9C1F)),
+      );
     }
     final room = _client.room(widget.roomId);
     final items = _displayRows(
@@ -603,31 +605,22 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
     if (allContainingRoutesCurrent(context)) _scheduleRead();
     return Scaffold(
       backgroundColor: palette.appBackground,
-      appBar: AppBar(
-        backgroundColor: palette.panel,
-        title: Row(
-          children: [
-            Flexible(
-              child: Text(
-                room?.name ?? widget.roomId,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            const SizedBox(width: 8),
-            _MatrixBadge(palette: palette),
-            if (room?.encrypted == true) ...[
-              const SizedBox(width: 6),
-              Tooltip(
+      appBar: courierRoomHeader(
+        context,
+        palette: palette,
+        title: room?.name ?? widget.roomId,
+        seed: 'matrix:${widget.roomId}',
+        network: l10nOf(context).uiMatrix58947E,
+        badge: room?.encrypted == true
+            ? Tooltip(
                 message: l10nOf(context).uiEndToEndEncryptedMatrix9E4418,
                 child: Icon(
                   Icons.lock_outline,
                   size: 16,
                   color: palette.success,
                 ),
-              ),
-            ],
-          ],
-        ),
+              )
+            : null,
         actions: [
           if (_partner != null)
             _partnerState?.verified == true
@@ -686,7 +679,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
               child: ListView.builder(
                 controller: _scroll,
                 reverse: true,
-                padding: const EdgeInsets.symmetric(vertical: 8),
+                padding: courierHistoryInsets,
                 itemCount: items.length + 1,
                 itemBuilder: (context, index) {
                   if (index == items.length) {
@@ -713,8 +706,16 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
                         : summary;
                   }
                   final item = row.single;
+                  final previousIndex = items.length - 2 - index;
                   final bubble = _MatrixBubble(
-                    key: ValueKey((_viewGeneration, item, item.contentRevision)),
+                    previousTime: previousIndex < 0
+                        ? null
+                        : items[previousIndex].last.timestamp,
+                    key: ValueKey((
+                      _viewGeneration,
+                      item,
+                      item.contentRevision,
+                    )),
                     roomId: widget.roomId,
                     item: item,
                     mine: item.sender == _client.userId,
@@ -777,49 +778,19 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen> with WidgetsBinding
               ),
             ),
           if (room?.invited != true)
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-                child: Row(
-                  children: [
-                    IconButton(
-                      tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                      onPressed: _sending ? null : _attach,
-                      icon: const Icon(Icons.attach_file),
-                    ),
-                    Expanded(
-                      child: ComposerKeys(
-                        controller: _composer,
-                        onSend: _send,
-                        child: TextField(
-                          controller: _composer,
-                          minLines: 1,
-                          maxLines: 6,
-                          textInputAction: TextInputAction.send,
-                          onSubmitted: (_) => _send(),
-                          decoration: InputDecoration(
-                            hintText: l10nOf(context).uiMessage68F414,
-                            border: OutlineInputBorder(),
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: l10nOf(context).composerSend,
-                      onPressed: _sending ? null : _send,
-                      icon: _sending
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : Icon(Icons.send, color: palette.primary),
-                    ),
-                  ],
+            CourierComposer(
+              controller: _composer,
+              onSend: _send,
+              palette: palette,
+              leading: [
+                IconButton(
+                  tooltip: l10nOf(context).uiAttachAFileAE85E4,
+                  onPressed: _sending ? null : _attach,
+                  icon: const Icon(Icons.attach_file),
                 ),
-              ),
+              ],
+              busy: _sending,
+              textInputAction: TextInputAction.send,
             ),
         ],
       ),
@@ -929,28 +900,6 @@ String? _mimeFor(String name) {
   }[extension];
 }
 
-class _MatrixBadge extends StatelessWidget {
-  const _MatrixBadge({required this.palette});
-  final ConestPalette palette;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-    decoration: BoxDecoration(
-      color: palette.secondary.withValues(alpha: 0.18),
-      borderRadius: BorderRadius.circular(6),
-    ),
-    child: Text(
-      l10nOf(context).uiMatrix58947E,
-      style: TextStyle(
-        fontSize: 11,
-        fontWeight: FontWeight.w600,
-        color: palette.secondary,
-      ),
-    ),
-  );
-}
-
 class _InviteBanner extends StatelessWidget {
   const _InviteBanner({
     required this.palette,
@@ -988,6 +937,7 @@ class _MatrixBubble extends StatelessWidget {
     super.key,
     required this.roomId,
     required this.item,
+    required this.previousTime,
     required this.mine,
     required this.quoted,
     required this.client,
@@ -998,6 +948,7 @@ class _MatrixBubble extends StatelessWidget {
 
   final String roomId;
   final MatrixTimelineItem item;
+  final DateTime? previousTime;
   final bool mine;
   final MatrixTimelineItem? quoted;
   final MatrixClientService client;
@@ -1007,104 +958,73 @@ class _MatrixBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final background = mine ? palette.outboundBubble : palette.inboundBubble;
-    final foreground = mine ? palette.outboundText : palette.inboundText;
-    final meta = mine ? palette.outboundMeta : palette.inboundMeta;
-    final time = TimeOfDay.fromDateTime(item.timestamp.toLocal());
-    return Align(
-      alignment: mine
-          ? AlignmentDirectional.centerEnd
-          : AlignmentDirectional.centerStart,
-      child: GestureDetector(
-        onLongPress: onLongPress,
-        onSecondaryTap: onLongPress,
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 520),
-          margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-          decoration: BoxDecoration(
-            color: background,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (!mine)
-                Text(
-                  _shortName(item.sender),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: palette.secondary,
-                  ),
+    final foreground = mine ? palette.sentText(true) : palette.inboundText;
+    final meta = mine ? palette.sentMeta(true) : palette.inboundMeta;
+    return CourierRoomBubble(
+      contentKey: ValueKey((item.eventId, item.kind, item.body)),
+      palette: palette,
+      outgoing: mine,
+      sender: mine ? null : _shortName(item.sender),
+      time: item.timestamp,
+      previousTime: previousTime,
+      onMenu: onLongPress,
+      plainText:
+          quoted == null &&
+          item.kind == MatrixItemKind.text &&
+          item.body.length <= 2048 &&
+          item.reactions.isEmpty,
+      trailing: [if (item.edited) Text(l10nOf(context).uiEdited0E3C32)],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (quoted != null)
+            Container(
+              margin: const EdgeInsets.only(top: 4, bottom: 4),
+              padding: const EdgeInsetsDirectional.only(start: 8),
+              decoration: BoxDecoration(
+                border: BorderDirectional(
+                  start: BorderSide(color: palette.primary, width: 3),
                 ),
-              if (quoted != null)
-                Container(
-                  margin: const EdgeInsets.only(top: 4, bottom: 4),
-                  padding: const EdgeInsetsDirectional.only(start: 8),
-                  decoration: BoxDecoration(
-                    border: BorderDirectional(
-                      start: BorderSide(color: palette.primary, width: 3),
-                    ),
-                  ),
-                  child: Text(
-                    "${(_shortName(quoted!.sender))}: ${(_preview(quoted!))}",
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: meta),
-                  ),
-                ),
-              _content(context, foreground, meta),
-              const SizedBox(height: 2),
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              ),
+              child: Text(
+                "${(_shortName(quoted!.sender))}: ${(_preview(quoted!))}",
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: meta),
+              ),
+            ),
+          _content(context, foreground, meta),
+          if (item.reactions.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Wrap(
+                spacing: 4,
+                runSpacing: 4,
                 children: [
-                  if (item.edited)
-                    Text(
-                      l10nOf(context).uiEdited0E3C32,
-                      style: TextStyle(fontSize: 10, color: meta),
+                  for (final entry in item.reactions.entries)
+                    InkWell(
+                      onTap: entry.value.contains(client.userId)
+                          ? null
+                          : () => onReact(entry.key),
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: entry.value.contains(client.userId)
+                              ? palette.primary.withValues(alpha: 0.25)
+                              : palette.chipBackground,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text("${(entry.key)} ${(entry.value.length)}"),
+                      ),
                     ),
-                  Text(
-                    time.format(context),
-                    style: TextStyle(fontSize: 10, color: meta),
-                  ),
                 ],
               ),
-              if (item.reactions.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Wrap(
-                    spacing: 4,
-                    runSpacing: 4,
-                    children: [
-                      for (final entry in item.reactions.entries)
-                        InkWell(
-                          onTap: entry.value.contains(client.userId)
-                              ? null
-                              : () => onReact(entry.key),
-                          borderRadius: BorderRadius.circular(10),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: entry.value.contains(client.userId)
-                                  ? palette.primary.withValues(alpha: 0.25)
-                                  : palette.chipBackground,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              "${(entry.key)} ${(entry.value.length)}",
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
+            ),
+        ],
       ),
     );
   }
@@ -1130,7 +1050,7 @@ class _MatrixBubble extends StatelessWidget {
           color: foreground,
         );
       case MatrixItemKind.emote:
-        return SelectableText(
+        return Text(
           '* ${_shortName(item.sender)} ${item.body}',
           style: TextStyle(color: foreground, fontStyle: FontStyle.italic),
         );
@@ -1142,12 +1062,10 @@ class _MatrixBubble extends StatelessWidget {
           style: TextStyle(color: meta),
         );
       default:
-        return SelectionArea(
-          child: LinkedText(
-            item.body,
-            openUrl: PlatformBridge.openUrl,
-            style: TextStyle(color: foreground),
-          ),
+        return LinkedText(
+          item.body,
+          openUrl: PlatformBridge.openUrl,
+          style: TextStyle(color: foreground),
         );
     }
   }
@@ -1219,7 +1137,8 @@ class _MatrixFileState extends State<_MatrixFile> {
     setState(() => _busy = true);
     try {
       final target = await media.save(
-        () async => await getDownloadsDirectory() ??
+        () async =>
+            await getDownloadsDirectory() ??
             await getApplicationDocumentsDirectory(),
         visible: visible,
       );

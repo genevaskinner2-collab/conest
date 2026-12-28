@@ -2055,7 +2055,13 @@ void registerMessengerControllerShard06() {
 
       // Confirm replacement promotes the unverified key, lifts the block,
       // AND archives the predecessor.
-      await alice.confirmContactReplacement('dev-bob-2');
+      final decision = alice.reviewContactIdentity(newBob)!;
+      expect(decision.predecessor?.deviceId, 'dev-bob');
+      await alice.decideContactIdentity(decision, accept: true);
+      await expectLater(
+        alice.decideContactIdentity(decision, accept: false),
+        throwsStateError,
+      );
       final refreshed = alice.contactByDeviceId('dev-bob-2');
       expect(refreshed!.pendingVerification, isFalse);
       // The block is lifted; delivery still waits for the new device to

@@ -781,6 +781,91 @@ void _groupAccountsControllerTests() {
     );
 
     test(
+      'M29 an offline linked owner is succeeded by its projected admin',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(deputyDelay: const Duration(days: 1));
+        final id = t.groupId;
+        final phone = t.phone.identity!.deviceId;
+        final desk = t.bob.identity!.deviceId;
+        final alice = t.alice.identity!.deviceId;
+        final carol = t.carol.identity!.deviceId;
+        final peers = [t.alice, t.bob, t.carol];
+        // The account founder cannot itself be revoked. Seed a signed
+        // transfer to its linked phone, then leave that phone offline.
+        final endpoint = t.phone.identity!.irohEndpointId!;
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
+        for (final peer in peers) {
+          final other = peer.identity!.irohEndpointId!;
+          t.network.blockedPairs
+            ..add((other, endpoint))
+            ..add((endpoint, other));
+        }
+        final signed = (await t.alice.currentSignedGroupForTesting(id))!;
+        expect(signed.memberDeviceIds, contains(phone));
+        final delegated = await t.alice.commitGroupChangeForTesting(
+          signed.copyWith(
+            ownerDeviceId: phone,
+            adminDeviceIds: [desk],
+            memberAccounts: [
+              signed.memberAccounts.single.copyWith(role: GroupAccountRole.owner),
+            ],
+            membershipVersion: signed.membershipVersion + 1,
+            updatedAt: DateTime.now().toUtc(),
+          ),
+        );
+        for (final peer in [t.bob, t.carol]) {
+          await peer.synchronizeGroupHistory(
+            groupId: id,
+            peerDeviceId: alice,
+            passOn: false,
+          );
+          expect(peer.groups.single.ownerDeviceId, phone);
+          expect(peer.groups.single.roleFor(desk), GroupMemberRole.admin);
+        }
+        await t.bob.revokeAccountDevice(phone);
+        await settle(
+          peers,
+          until: () => !t.bob.groups.single.hasActiveMember(phone),
+        );
+        expect(t.bob.groups.single.hasActiveMember(phone), isFalse);
+        expect(t.bob.groups.single.ownerDeviceId, phone);
+        await t.bob.runDeputyForTesting(id);
+        await settle(
+          peers,
+          until: () => peers.every((p) => p.groups.single.ownerDeviceId == desk),
+          rounds: 150,
+        );
+        for (final peer in peers) {
+          final head = (await peer.currentSignedGroupForTesting(id))!;
+          expect(head.membershipVersion, delegated.membershipVersion + 1);
+          expect(head.ownerDeviceId, desk);
+          expect(head.activeMemberDeviceIds, unorderedEquals([desk, alice, carol]));
+          expect(head.adminDeviceIds, isEmpty);
+          expect(head.memberAccounts.single.role, GroupAccountRole.owner);
+          expect(head.memberProfileFor(phone), isNull);
+          expect(await peer.hasMembershipConflictForTesting(id), isFalse);
+        }
+        await t.bob.setGroupMemberRole(
+          groupId: id,
+          memberDeviceId: carol,
+          role: GroupMemberRole.moderator,
+        );
+        await settle(
+          peers,
+          until: () => peers.every(
+            (p) => p.groups.single.roleFor(carol) == GroupMemberRole.moderator,
+          ),
+          rounds: 100,
+        );
+        for (final peer in peers) {
+          expect(peer.groups.single.roleFor(carol), GroupMemberRole.moderator);
+          expect(peer.groups.single.hasActiveMember(phone), isFalse);
+        }
+      },
+    );
+
+    test(
       'a sibling pins the revocation of its own account when the owner is '
       'away',
       timeout: const Timeout(Duration(minutes: 3)),
@@ -1396,6 +1481,432 @@ void _groupAccountsControllerTests() {
         await settle(all, until: () => got(t.bob) && got(t.phone), rounds: 300);
         expect(got(t.bob), isTrue);
         expect(got(t.phone), isTrue);
+        final carol = t.carol.identity!.deviceId;
+        final recipients = {t.bob.identity!.deviceId, t.phone.identity!.deviceId};
+        final live = {
+          for (final envelope in [
+            ...t.network.envelopes,
+            ...t.relay.storedEnvelopes,
+          ])
+            if (envelope.senderDeviceId == carol &&
+                envelope.kind == 'group_message' &&
+                recipients.contains(envelope.recipientDeviceId))
+              envelope.recipientDeviceId,
+        };
+        expect(live, hasLength(1));
+        for (final peer in [t.bob, t.phone]) {
+          final row = peer.messagesForGroup(t.groupId)
+              .singleWhere((m) => m.body == 'via gateway');
+          expect(row.groupHistoryEventId, isNotNull);
+          if (!live.contains(peer.identity!.deviceId)) {
+            expect(row.groupHistoryClaimed, isFalse);
+          }
+        }
+      },
+    );
+
+    test(
+      'M29 a signed sibling history import acknowledges the author without a retry',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone();
+        final id = t.groupId;
+        final desk = t.bob.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        final author = t.carol.identity!.deviceId;
+        // The phone can only get the event from its sibling's journal.
+        t.network.holdEnvelope = (envelope) async =>
+            envelope.recipientDeviceId == phone &&
+            (envelope.senderDeviceId != desk ||
+                envelope.kind != 'group_history');
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
+        const body = 'received through a sibling';
+        await t.carol.sendGroupMessage(groupId: id, body: body);
+        await t.bob.synchronizeGroupHistory(
+          groupId: id,
+          peerDeviceId: author,
+          passOn: false,
+        );
+        await t.phone.synchronizeGroupHistory(
+          groupId: id,
+          peerDeviceId: desk,
+          passOn: false,
+        );
+        final imported = t.phone.messagesForGroup(id).singleWhere(
+          (m) => m.body == body,
+        );
+        expect(imported.groupHistoryClaimed, isFalse);
+        expect(imported.groupHistoryEventId, isNotNull);
+        await t.phone.settleReceiptsForTesting();
+        await t.carol.pollNow();
+        ChatMessage sent() =>
+            t.carol.messagesForGroup(id).singleWhere((m) => m.body == body);
+        await _waitForIroh(
+          () => sent().recipientStates[phone] == DeliveryState.delivered,
+          reason: 'the passive import never sent its own receipt',
+        );
+        expect(sent().groupHistoryEventId, imported.groupHistoryEventId);
+        expect(
+          [...t.network.envelopes, ...t.relay.storedEnvelopes].where(
+            (e) =>
+                e.kind == 'ack' &&
+                e.senderDeviceId == phone &&
+                e.recipientDeviceId == author &&
+                e.acknowledgedMessageId == imported.id,
+          ),
+          isNotEmpty,
+        );
+      },
+    );
+
+    test(
+      'M29 a signed read stops the offline sibling retry only for the read text',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone();
+        final id = t.groupId;
+        final phone = t.phone.identity!.deviceId;
+        final desk = t.bob.identity!.deviceId;
+        final author = t.carol.identity!.deviceId;
+        final peers = [t.carol, t.bob, t.alice];
+        t.carol.setGatewayGraceForTesting(Duration.zero, allSlow: true);
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
+        // A transport accepting an envelope for the offline phone is
+        // not a device receipt. Withhold every copy and history reply.
+        t.network.holdEnvelope = (e) async => e.recipientDeviceId == phone;
+        ChatMessage sent(String body) =>
+            t.carol.messagesForGroup(id).singleWhere((m) => m.body == body);
+        for (final body in ['seen', 'unread']) {
+          await t.carol.sendGroupMessage(groupId: id, body: body);
+          await settle(
+            peers,
+            until: () => sent(body).recipientStates[desk] == DeliveryState.delivered,
+          );
+          expect(sent(body).recipientStates[desk], DeliveryState.delivered);
+          expect(sent(body).recipientStates[phone]!.awaitsRecipientAck, isTrue);
+          expect(sent(body).groupHistoryClaimed, isFalse);
+          expect(sent(body).groupHistoryEventId, isNotNull);
+        }
+        final first = t.bob.messagesForGroup(id).singleWhere((m) => m.body == 'seen');
+        await t.bob.markGroupReadThroughMessage(id, first);
+        await settle(
+          peers,
+          until: () => sent('seen').recipientStates[desk] == DeliveryState.read,
+        );
+        expect(sent('seen').recipientStates[desk], DeliveryState.read);
+        expect(sent('unread').recipientStates[desk], DeliveryState.delivered);
+        expect(sent('seen').recipientStates[phone]!.awaitsRecipientAck, isTrue);
+        final attempts = <String>{};
+        t.network.holdEnvelope = (e) async {
+          if (e.recipientDeviceId != phone) return false;
+          if (e.kind == 'group_message' && e.senderDeviceId == author) {
+            attempts.add(e.messageId);
+          }
+          return true;
+        };
+        await t.carol.retryUnacknowledgedMessagesNow();
+        expect(attempts, {sent('unread').id});
+      },
+    );
+
+    test(
+      'M29 revocation during decryption invalidates a signed read receipt',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(deputyDelay: const Duration(days: 1));
+        t.alice.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        t.carol.setGatewayGraceForTesting(Duration.zero, allSlow: true);
+        final id = t.groupId;
+        final phone = t.phone.identity!.deviceId;
+        final desk = t.bob.identity!.deviceId;
+        final author = t.carol.identity!.deviceId;
+        const body = 'previously delivered';
+        await t.carol.sendGroupMessage(groupId: id, body: body);
+        ChatMessage sent() =>
+            t.carol.messagesForGroup(id).singleWhere((m) => m.body == body);
+        await settle(
+          [t.alice, t.bob, t.carol, t.phone],
+          until: () => sent().recipientStates[phone] == DeliveryState.delivered,
+        );
+        expect(sent().recipientStates[phone], DeliveryState.delivered);
+        final received = t.phone.messagesForGroup(id).singleWhere(
+          (m) => m.body == body,
+        );
+        final held = <RelayEnvelope>[];
+        bool capture(RelayEnvelope e) {
+          if (e.kind != 'ack' ||
+              e.senderDeviceId != phone ||
+              e.recipientDeviceId != author ||
+              e.acknowledgedMessageId != received.id ||
+              !e.messageId.startsWith('read-')) {
+            return false;
+          }
+          held.add(e);
+          return true;
+        }
+        t.network.holdEnvelope = (e) async => capture(e);
+        t.relay.shouldFailStore = (_, _, _, _, e) => capture(e);
+        await t.phone.markGroupReadThroughMessage(id, received);
+        await t.phone.settleReceiptsForTesting();
+        expect(held, isNotEmpty);
+        final read = held.first;
+        var intercepted = false;
+        t.carol.afterGroupReceiptDecryptionForTesting = (e) async {
+          if (e.messageId != read.messageId) return;
+          intercepted = true;
+          expect(t.carol.groups.single.hasActiveMember(phone), isTrue);
+          await t.bob.revokeAccountDevice(phone);
+          await t.carol.handleGroupDevicesForTesting(id, desk, {
+            'lists': [t.bob.accountDevices!.toJson()],
+          });
+          expect(t.carol.groups.single.hasActiveMember(phone), isFalse);
+        };
+        await t.carol.processEnvelopesForTesting(
+          [read],
+          route: MessageRoute.irohDirect,
+          failOnProcessingError: true,
+        );
+        expect(intercepted, isTrue);
+        expect(t.carol.groups.single.memberDeviceIds, contains(phone));
+        expect(t.carol.groups.single.hasActiveMember(phone), isFalse);
+        expect(sent().recipientStates[phone], DeliveryState.delivered);
+        expect(sent().recipientReadAt.containsKey(phone), isFalse);
+      },
+    );
+
+    test(
+      'M29 a dropped sibling poke recovers on reach without a new message',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone();
+        final id = t.groupId;
+        final desk = t.bob.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        final endpoint = t.phone.identity!.irohEndpointId!;
+        final laptop = t.bob.identity!.irohEndpointId!;
+        final peers = [t.alice, t.bob, t.carol, t.phone];
+        final author = t.carol.identity!.deviceId;
+        t.bob.setPassOnStepForTesting(Duration.zero);
+        t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
+        for (final peer in [t.alice, t.bob, t.carol]) {
+          final other = peer.identity!.irohEndpointId!;
+          t.network.blockedPairs
+            ..add((other, endpoint))
+            ..add((endpoint, other));
+        }
+        const body = 'from the retained journal';
+        await t.carol.sendGroupMessage(groupId: id, body: body);
+        await t.bob.synchronizeGroupHistory(groupId: id, peerDeviceId: author, passOn: false);
+        bool pending() => t.bob.needsGroupCatchUpForTesting(id, phone);
+        await settle(peers, until: pending, rounds: 100);
+        expect(pending(), isTrue);
+        expect(t.phone.messagesForGroup(id).where((m) => m.body == body), isEmpty);
+        // Only the sibling link returns. The author and the owner are
+        // still unavailable, and a live copy cannot supply the message.
+        t.network.blockedPairs
+          ..remove((laptop, endpoint))
+          ..remove((endpoint, laptop));
+        t.network.holdEnvelope = (envelope) async =>
+            envelope.recipientDeviceId == phone && envelope.kind == 'group_message';
+        await t.phone.sendAccountSyncForTesting(desk, {
+          'type': 'reach',
+          'heard': <String, int>{},
+        });
+        await settle(
+          peers,
+          until: () => !pending() && t.phone.messagesForGroup(id).any(
+            (m) => m.body == body && m.groupHistoryClaimed == false,
+          ),
+          rounds: 250,
+        );
+        expect(pending(), isFalse);
+        final row = t.phone.messagesForGroup(id).singleWhere((m) => m.body == body);
+        expect(row.senderDeviceId, author);
+        expect(row.groupHistoryClaimed, isFalse);
+        expect(row.groupHistoryEventId, t.carol.messagesForGroup(id)
+            .singleWhere((m) => m.body == body).groupHistoryEventId);
+        await t.phone.synchronizeGroupHistory(groupId: id, peerDeviceId: desk);
+        expect(t.phone.messagesForGroup(id).where((m) => m.body == body), hasLength(1));
+      },
+    );
+
+    test(
+      'M29 relay-only group files reach a linked phone until its revocation',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(deputyDelay: const Duration(days: 1));
+        final peers = [t.alice, t.bob, t.carol, t.phone];
+        final phone = t.phone.identity!.deviceId;
+        final desk = t.bob.identity!.deviceId;
+        final relay = t.relay;
+        final groupId = t.groupId;
+        bool ready() => peers.every((peer) {
+          final group = peer.groups.single;
+          final linked = group.memberProfileFor(phone);
+          return group.memberDeviceIds.contains(phone) &&
+              linked != null &&
+              linked.featureCapabilities.contains(
+                ApplicationCapability.groupFileRelayV1,
+              ) &&
+              linked.routeHints.any((hint) => hint.host == 'relay.example');
+        });
+        await settle(peers, until: ready, rounds: 80);
+        expect(
+          ready(),
+          isTrue,
+          reason: [
+            for (final peer in peers)
+              (
+                peer.identity!.displayName,
+                peer.identity!.internetRelayHost,
+                peer.groups.single.memberDeviceIds.contains(phone),
+                peer.groups.single.memberProfileFor(phone)?.routeHints.map(
+                  (hint) => hint.host,
+                ),
+                peer.groups.single.memberProfileFor(phone)?.featureCapabilities,
+              ),
+          ].toString(),
+        );
+        for (final peer in peers) {
+          expect(peer.groups.single.hasActiveMember(phone), isTrue);
+          await peer.updateGlobalConnectivity(
+            const GlobalConnectivityPreferences(
+              lanEnabled: false,
+              cableLinksEnabled: false,
+              irohRelayEnabled: false,
+              transportPolicies: {
+                TransportKind.conestRelay: TransportPolicy.automatic,
+              },
+            ),
+          );
+        }
+        // Linking uses the in-process direct network. Disable it completely
+        // before publication so a stale route cannot satisfy this check.
+        t.network.bridges.clear();
+        t.network.groupFileHeaders.clear();
+        relay.reachableAddresses = {};
+        relay.strictLeases = true;
+        final routes = <String>{};
+        relay.shouldFailStore = (host, port, protocol, recipient, envelope) {
+          if (envelope.kind == 'group_file_part') routes.add(host);
+          return host != 'relay.example';
+        };
+        final root = _tempDirRemovedAfterTest('m29-relay-');
+        final bytes = Uint8List(300 * 1024 + 17);
+        for (var i = 0; i < bytes.length; i++) {
+          bytes[i] = (i * 31 + 9) & 255;
+        }
+        Future<String> send(String name) async {
+          final file = await File('${root.path}/$name').writeAsBytes(bytes);
+          return t.alice.publishGroupFile(
+            groupId: groupId,
+            path: file.path,
+            fileName: name,
+            mimeType: 'application/octet-stream',
+          );
+        }
+
+        Future<void> check(MessengerController peer, String event) async {
+          expect(
+            peer.groupFileVerifiedBytes(event),
+            bytes.length,
+            reason: [
+              for (final side in peers)
+                (
+                  side.identity!.displayName,
+                  side.groupFileSession(event) != null,
+                  side.groupFileDownloadState(event),
+                  side.groupFileError(event)?.runtimeType,
+                  relay.storedEnvelopes.where(
+                    (e) => e.recipientDeviceId == side.identity!.deviceId &&
+                        e.kind == 'group_history',
+                  ).length,
+                  relay.storedEnvelopes.where(
+                    (e) => e.recipientDeviceId == side.identity!.deviceId &&
+                        e.kind == 'group_file_part',
+                  ).length,
+                  routes,
+                ),
+            ].toString(),
+          );
+          final path = peer.groupFilePathFor(event)!;
+          expect(listEquals(await File(path).readAsBytes(), bytes), isTrue);
+        }
+
+        bool done(MessengerController peer, String event) =>
+            peer.groupFileDownloadState(event) == GroupFileDownloadState.complete;
+        Iterable<RelayEnvelope> parts(String recipient) =>
+            relay.storedEnvelopes.where(
+              (e) =>
+                  e.kind == 'group_file_part' &&
+                  e.recipientDeviceId == recipient &&
+                  e.conversationId == groupId,
+            );
+        final first = await send('before.bin');
+        await settle(
+          peers,
+          until: () => done(t.phone, first) && done(t.bob, first),
+          rounds: 250,
+        );
+        await check(t.phone, first);
+        await check(t.bob, first);
+        expect(parts(phone).length, greaterThan(1));
+        expect(routes, {'relay.example'});
+        expect(t.network.groupFileHeaders, isEmpty);
+        await t.bob.revokeAccountDevice(phone);
+        await settle(
+          peers,
+          until: () => [t.alice, t.bob, t.carol].every(
+            (peer) => !peer.groups.single.memberDeviceIds.contains(phone),
+          ),
+          rounds: 200,
+        );
+        for (final peer in [t.alice, t.bob, t.carol]) {
+          final head = await peer.currentSignedGroupForTesting(groupId);
+          expect(head!.hasActiveMember(phone), isFalse);
+          expect(head.hasActiveMember(desk), isTrue);
+        }
+        relay.storedEnvelopes.clear();
+        bytes[0] ^= 0xff;
+        final second = await send('after.bin');
+        await settle(
+          peers,
+          until: () => done(t.bob, second) && done(t.carol, second),
+          rounds: 250,
+        );
+        await check(t.bob, second);
+        await check(t.carol, second);
+        expect(parts(desk).length, greaterThan(1));
+        expect(parts(phone), isEmpty);
+        expect(t.phone.groupFileSession(second), isNull);
+        expect(
+          t.phone.messagesForGroup(groupId).where((m) => m.id == second),
+          isEmpty,
+        );
+        // A healthy member still receives manifests while declining all
+        // relay file blocks. The other recipient proves the same relay is up.
+        await t.bob.updateGlobalConnectivity(
+          t.bob.identity!.connectivity.copyWith(
+            contentRefusals: const ContentRefusals({
+              TransportKind.conestRelay: {ContentClass.fileSmall},
+            }),
+          ),
+        );
+        bytes[1] ^= 0xff;
+        final third = await send('declined.bin');
+        await settle(
+          peers,
+          until: () =>
+              t.bob.groupFileSession(third) != null && done(t.carol, third),
+          rounds: 250,
+        );
+        await check(t.carol, third);
+        final declined = t.bob.groupFileSession(third)!;
+        expect(declined.download.allowed(t.alice.identity!.deviceId, false), isFalse);
+        expect(t.bob.groupFileVerifiedBytes(third), 0);
+        expect(t.bob.groupFilePathFor(third), isNull);
+        expect(routes, {'relay.example'});
+        expect(t.network.groupFileHeaders, isEmpty);
       },
     );
 
@@ -1738,6 +2249,51 @@ void _groupAccountsControllerTests() {
     });
 
     test(
+      'M29 a pending or excluded phone cannot read group mirrors or pages',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(confirmFirst: true);
+        final id = t.groupId;
+        final chat = 'group:$id';
+        final phone = t.phone.identity!.deviceId;
+        final desk = t.bob.identity!.deviceId;
+        final peers = [t.alice, t.bob, t.carol, t.phone];
+        Future<void> check(String body) async {
+          expect(t.phone.groups.where((g) => g.groupId == id), isEmpty);
+          expect(t.bob.chatDigestsForTesting().containsKey(chat), isFalse);
+          await t.carol.sendGroupMessage(groupId: id, body: body);
+          await settle(
+            peers,
+            until: () => t.bob.messagesForGroup(id).any((m) => m.body == body),
+            rounds: 100,
+          );
+          expect(t.bob.messagesForGroup(id).where((m) => m.body == body), hasLength(1));
+          final served = t.bob.historyPagesServedForTesting(phone);
+          await t.phone.sendAccountSyncForTesting(desk, {
+            'type': 'history_req',
+            'chats': [{'chat': chat}],
+          });
+          await settle(peers, rounds: 6);
+          expect(t.bob.historyPagesServedForTesting(phone), served);
+          expect(t.bob.queuedSyncForTesting('group_message', phone), 0);
+          expect(t.bob.queuedSyncForTesting('group_state', phone), 0);
+          expect(t.bob.queuedSyncEventsForTesting('history_page', phone)
+              .where((e) => e['chat'] == chat), isEmpty);
+          expect(t.phone.groups.where((g) => g.groupId == id), isEmpty);
+        }
+        await check('before approval');
+        await t.alice.decideAccountDevice(groupId: id, deviceId: phone, approve: false);
+        await settle(
+          peers,
+          until: () => t.bob.groups.single.memberAccounts.single.excludedDeviceIds.contains(phone),
+          rounds: 100,
+        );
+        expect(t.bob.groups.single.memberAccounts.single.excludedDeviceIds, contains(phone));
+        await check('after exclusion');
+      },
+    );
+
+    test(
       'in a group that confirms new devices a new device waits, and an admin '
       'decides',
       timeout: const Timeout(Duration(minutes: 3)),
@@ -1774,10 +2330,12 @@ void _groupAccountsControllerTests() {
           all,
           until: () =>
               of(t.carol).hasActiveMember(phoneId) &&
+              t.phone.groups.any((g) => g.groupId == t.groupId) &&
               of(t.phone).memberDeviceIds.contains(phoneId),
           rounds: 200,
         );
         expect(of(t.carol).hasActiveMember(phoneId), isTrue);
+        expect(of(t.phone).hasActiveMember(phoneId), isTrue);
         expect(of(t.alice).memberDeviceIds, contains(phoneId));
         expect(
           of(t.alice).memberAccounts.single.approvedDeviceIds,
@@ -2044,6 +2602,73 @@ void _groupAccountsControllerTests() {
       });
     }
 
+    for (final scenario in [
+      'switch off with pending phone',
+      'switch on after key change',
+      'switch on after lost revocation',
+      'review after lost revocation',
+      'review after key change',
+    ]) {
+      test('confirmation snapshot: $scenario', () async {
+        final review = scenario.startsWith('review');
+        final off = scenario.startsWith('switch off');
+        final t = await joinedPhone(
+          confirmFirst: review || off,
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        final owner = t.alice;
+        final bob = t.bob.identity!;
+        final phone = t.phone.identity!.deviceId;
+        final keys = AccountKeys(
+          publicKeyBase64: bob.accountKeyPublicBase64!,
+          privateKeyBase64: bob.accountKeyPrivateBase64!,
+        );
+        final old = t.bob.accountDevices!;
+        final before = await owner.currentSignedGroupForTesting(t.groupId);
+        Future<void> offer(int step, {bool revoke = false}) async {
+          final next = await AccountDeviceList.issue(
+            account: keys,
+            accountId: bob.accountId,
+            version: old.version + step,
+            devices: [
+              for (final cert in old.devices)
+                if (cert.deviceId == phone && scenario.endsWith('key change'))
+                  await impostorCert(keys, bob.accountId, phone)
+                else
+                  cert,
+            ],
+            revoked: {if (revoke) 'retired': old.issuedAt},
+            issuedAt: old.issuedAt,
+          );
+          await owner.handleGroupDevicesForTesting(t.groupId, bob.deviceId, {
+            'lists': [next.toJson()],
+          });
+        }
+
+        if (scenario.endsWith('lost revocation')) {
+          await offer(1, revoke: true);
+        }
+        if (!off) await offer(2);
+        if (review || off) {
+          expect(
+            owner.groupAccountStatus(t.groupId)!.pendingDeviceIds,
+            contains(phone),
+          );
+        }
+        await expectLater(
+          review
+              ? owner.reviewAccountDevice(groupId: t.groupId, deviceId: phone)
+              : owner.setConfirmNewDevices(t.groupId, !off),
+          throwsStateError,
+        );
+        final after = await owner.currentSignedGroupForTesting(t.groupId);
+        expect(after!.membershipVersion, before!.membershipVersion);
+        expect(after.confirmNewDevices, before.confirmNewDevices);
+        expect(owner.groups.single.hasActiveMember(phone), !(review || off));
+      });
+    }
+
     for (final replaceCert in [false, true]) {
       test(
         'a review cannot decide after list replacement cert=$replaceCert',
@@ -2131,6 +2756,94 @@ void _groupAccountsControllerTests() {
         timeout: const Timeout(Duration(minutes: 2)),
       );
     }
+
+    test(
+      'M29 offline restart retains a revocation beyond 512 older lists',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(
+          deputyDelay: const Duration(days: 1),
+          aliceVault: vault,
+          manageOwner: false,
+        );
+        var owner = t.alice;
+        addTearDown(() => owner.dispose());
+        owner.setOwnerWriterDelayForTesting(const Duration(days: 1));
+        final phone = t.phone.identity!.deviceId;
+        final bob = t.bob.identity!.deviceId;
+        expect(owner.groups.single.hasActiveMember(phone), isTrue);
+        await t.bob.revokeAccountDevice(phone);
+        await owner.handleGroupDevicesForTesting(t.groupId, bob, {
+          'lists': [t.bob.accountDevices!.toJson()],
+        });
+        expect(owner.groups.single.hasActiveMember(phone), isFalse);
+        expect(owner.groups.single.memberDeviceIds, contains(phone));
+        await owner.flushPendingChanges();
+        owner.dispose();
+        await vault.closeGroupHistory();
+        final unrelated = await TestAccount.create('unrelated');
+        final older = <Map<String, dynamic>>[
+          for (var i = 1; i <= 512; i++)
+            {'list': (await unrelated.list(i, [])).toJson(), 'pinned': true},
+        ];
+        vault._snapshot = vault._snapshot.copyWith(
+          pinnedDeviceLists: [...older, ...vault._snapshot.pinnedDeviceLists],
+        );
+        owner = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: vault,
+          createIdentity: false,
+        );
+        expect(owner.groups.single.hasActiveMember(phone), isFalse);
+        expect(owner.groups.single.hasActiveMember(bob), isTrue);
+        expect(owner.groups.single.memberDeviceIds, contains(phone));
+      },
+    );
+
+    test(
+      'M29 a revocation overtakes enabling device confirmation',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final vault = _DelayedVaultStore();
+        final t = await joinedPhone(
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+          aliceVault: vault,
+        );
+        final owner = t.alice;
+        final phone = t.phone.identity!.deviceId;
+        final before = await owner.currentSignedGroupForTesting(t.groupId);
+        expect(owner.groups.single.hasActiveMember(phone), isTrue);
+        await owner.flushPendingChanges();
+        final started = vault.writeStarted = Completer<void>();
+        final release = vault.releaseWrite = Completer<void>();
+        final refused = expectLater(
+          owner.setConfirmNewDevices(t.groupId, true),
+          throwsStateError,
+        );
+        Future<void>? changed;
+        try {
+          await started.future.timeout(const Duration(seconds: 5));
+          await t.bob.revokeAccountDevice(phone);
+          changed = owner.handleGroupDevicesForTesting(
+            t.groupId,
+            t.bob.identity!.deviceId,
+            {'lists': [t.bob.accountDevices!.toJson()]},
+          );
+          await _waitForIroh(() => !owner.groups.single.hasActiveMember(phone));
+        } finally {
+          release.complete();
+        }
+        await changed;
+        await refused;
+        final after = await owner.currentSignedGroupForTesting(t.groupId);
+        expect(after!.membershipVersion, before!.membershipVersion);
+        expect(after.confirmNewDevices, isFalse);
+        expect(after.memberAccounts.single.approvedDeviceIds, isEmpty);
+      },
+    );
 
     for (final (approve, change) in [
       (false, 'revocation'),

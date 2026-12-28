@@ -430,12 +430,12 @@ class DeviceListView {
       _accounts[list.accountId] = state = _AccountState();
     }
     state.key = accountKey;
+    if (identical(state.current, list)) return false;
     for (final cert in list.devices) {
       if (state.certs.length < 256 || state.certs.containsKey(cert.deviceId)) {
         state.certs.putIfAbsent(cert.deviceId, () => cert);
       }
     }
-    final digest = deviceListDigest(list);
     var changed = false;
     final facts = state.facts.withList(list);
     if (!identical(facts, state.facts)) {
@@ -446,11 +446,16 @@ class DeviceListView {
     if (current == null ||
         list.version > current.version ||
         (list.version == current.version &&
-            digest.compareTo(deviceListDigest(current)) < 0)) {
+            deviceListDigest(list).compareTo(deviceListDigest(current)) < 0)) {
       state.current = list;
       changed = true;
     }
-    if (changed) epoch++;
+    if (changed) {
+      state.cutoffs.removeWhere(
+        (_, cutoff) => !state.canVouch(cutoff.signerDeviceId),
+      );
+      epoch++;
+    }
     return changed;
   }
 
@@ -477,6 +482,37 @@ class DeviceListView {
         state.current != null;
   }
 
+  /// A local writer must not pin a replacement identity or forget a
+  /// revocation that arrived in another verified list. These checks are
+  /// deliberately separate from signed-record import, which sees only
+  /// evidence in the DAG and must not depend on local arrival order.
+  bool canPinCurrent(GroupAccountMember entry, PinnedListStore pins) {
+    final state = _accounts[entry.accountId];
+    final current = state?.current;
+    final pinned = pins.pinnedListFor(entry);
+    if (state == null ||
+        state.key != entry.accountKeyBase64 ||
+        current == null ||
+        pinned == null ||
+        current.version < pinned.version ||
+        (current.version == pinned.version &&
+            !identical(current, pinned) &&
+            deviceListDigest(current) != entry.listDigest) ||
+        state.facts.compromised ||
+        !state.facts.revoked.every(current.revoked.containsKey) ||
+        !pinned.revoked.keys.every(current.revoked.containsKey)) {
+      return false;
+    }
+    for (final cert in current.devices) {
+      final old = pinned.deviceFor(cert.deviceId);
+      if (!matchesGroupDevicePin(cert, state.certs[cert.deviceId]) ||
+          (old != null && !matchesGroupDevicePin(cert, old))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// The facts about the account [entry] admits: none when the lists seen
   /// were checked against another key than the signed record holds.
   AccountFacts factsFor(GroupAccountMember entry) {
@@ -498,23 +534,42 @@ class DeviceListView {
   List<DeviceCert> effectiveCerts(
     GroupAccountMember entry, {
     required bool confirmNewDevices,
+    PinnedListStore? pins,
   }) {
     final state = _accounts[entry.accountId];
-    final list = state?.current;
-    if (list == null ||
+    final local = state?.current;
+    if (local == null ||
         state!.key != entry.accountKeyBase64 ||
         state.facts.compromised) {
       return const [];
     }
-    return [
-      for (final cert in list.devices)
-        if (cert.accountId == entry.accountId &&
-            !state.facts.revoked.contains(cert.deviceId) &&
-            !entry.excludedDeviceIds.contains(cert.deviceId) &&
-            (!confirmNewDevices ||
-                entry.approvedDeviceIds.contains(cert.deviceId)))
-          cert,
-    ];
+    final effective = <DeviceCert>[];
+    // At restart the signed head can move before its verified lists are
+    // absorbed into the live view. A stale list must not undo an omission.
+    final pinned = pins?.pinnedListFor(entry);
+    final list = pinned != null && pinned.version > local.version ? pinned : local;
+    for (final cert in list.devices) {
+      final id = cert.deviceId;
+      if (cert.accountId != entry.accountId ||
+          state.facts.revoked.contains(id) ||
+          (pinned?.revoked.containsKey(id) ?? false) ||
+          entry.excludedDeviceIds.contains(id)) {
+        continue;
+      }
+      if (confirmNewDevices) {
+        // The resolver and the journal require an exact live-to-pin match.
+        if (entry.approvedDeviceIds.contains(id)) effective.add(cert);
+        continue;
+      }
+      // The newest list controls presence. A new key under an existing
+      // device ID cannot replace the signed or previously verified identity.
+      // Keep using that identity until removal, without applying changed
+      // routes or names from the replacement certificate.
+      final known = pinned?.deviceFor(id) ?? state.certs[id];
+      if (known == null) continue;
+      effective.add(matchesGroupDevicePin(cert, known) ? cert : known);
+    }
+    return effective;
   }
 
   /// Devices listed but waiting for approval (confirm mode).
@@ -544,7 +599,7 @@ class DeviceListView {
     final list = state?.current;
     if (list == null ||
         !state!.facts.revoked.contains(cutoff.deviceId) ||
-        state.facts.revoked.contains(cutoff.signerDeviceId)) {
+        !state.canVouch(cutoff.signerDeviceId)) {
       return false;
     }
     final signer = list.deviceFor(cutoff.signerDeviceId);
@@ -553,7 +608,10 @@ class DeviceListView {
           publicKey: base64Decode(signer.signingKeyBase64),
           message: cutoff.signingBytes,
           signature: base64Decode(cutoff.signatureBase64),
-        )) {
+        ) ||
+        !identical(state, _accounts[cutoff.accountId]) ||
+        !identical(list, state.current) ||
+        !state.canVouch(cutoff.signerDeviceId)) {
       return false;
     }
     final known = state.cutoffs[cutoff.deviceId];
@@ -592,11 +650,20 @@ class _AccountState {
   AccountDeviceList? current;
   AccountFacts facts = AccountFacts.empty;
   final cutoffs = <String, AccountCutoff>{};
+
+  bool canVouch(String deviceId) {
+    final cert = current?.deviceFor(deviceId);
+    return cert != null &&
+        !facts.compromised &&
+        !facts.revoked.contains(deviceId) &&
+        matchesGroupDevicePin(cert, certs[deviceId]);
+  }
 }
 
 /// Same identity fields as membership validation. Names and link times
 /// may change without replacing the device that was approved.
 bool matchesGroupDevicePin(DeviceCert current, DeviceCert? pinned) =>
+    identical(current, pinned) ||
     pinned != null &&
     current.deviceId == pinned.deviceId &&
     current.accountId == pinned.accountId &&
@@ -744,6 +811,7 @@ GroupResolution resolveGroup(
     final effective = view.effectiveCerts(
       entry,
       confirmNewDevices: signed.confirmNewDevices,
+      pins: pinnedLists,
     );
     final effectiveIds = {for (final cert in effective) cert.deviceId};
     // Projected devices of this account that stopped being effective.

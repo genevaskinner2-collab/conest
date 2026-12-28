@@ -1,0 +1,174 @@
+/// An index over the controller's immutable lists. Lookups return ordinals
+/// into the supplied list, never a message retained from an older snapshot.
+/// A mutable list (including a view over a caller's list) must always scan.
+final class HistoryIndex<T extends Object> {
+  HistoryIndex(this._id);
+
+  static const _minRows = 64;
+  static const _maxHistories = 8;
+  static const _maxEntries = 131072;
+  static const _step = 512;
+
+  final String Function(T) _id;
+  final _owners = <WeakReference<List<T>>>[];
+  Expando<_FirstRows> _tables = Expando();
+
+  void clear() {
+    _owners.clear();
+    _tables = Expando();
+  }
+
+  void _track(List<T> rows, _FirstRows table) {
+    _tables[rows] = table;
+    _owners.add(WeakReference(rows));
+    // Account for future growth up to each list's full length. The only
+    // active history may itself exceed the cap, enforced again on insertion.
+    var total = 0;
+    var count = 0;
+    for (var i = _owners.length - 1; i >= 0; i--) {
+      final owner = _owners[i].target;
+      if (owner == null || _tables[owner] == null) {
+        _owners.removeAt(i);
+      } else if (count >= _maxHistories ||
+          (count != 0 && total + owner.length > _maxEntries)) {
+        _tables[owner] = null;
+        _owners.removeAt(i);
+      } else {
+        total += owner.length;
+        count++;
+      }
+    }
+  }
+
+  int indexOf(List<T> rows, String id, {required bool immutable}) {
+    if (!immutable || rows.length < _minRows) {
+      for (var i = 0; i < rows.length; i++) {
+        if (_id(rows[i]) == id) return i;
+      }
+      return -1;
+    }
+    var table = _tables[rows];
+    if (table == null) {
+      table = _FirstRows();
+      _track(rows, table);
+    }
+    final cached = table.first[id];
+    if (cached != null) return cached;
+    // Large histories can exceed the index budget. A repeated lookup of
+    // their newest message should still avoid another full scan.
+    if (table.last >= 0 && _id(rows[table.last]) == id) return table.last;
+
+    // Warm a small prefix first. Sustained distinct lookups justify a
+    // larger, still bounded step. A hit beyond the prefix is usable at once.
+    final step = table.through < 4 * _step ? _step : 16 * _step;
+    final end = (table.through + step).clamp(0, rows.length);
+    while (table.through < end && table.first.length < _maxEntries) {
+      final i = table.through++;
+      final key = _id(rows[i]);
+      table.first[key] ??= i;
+      if (key == id) return i;
+    }
+    for (var i = table.through; i < rows.length; i++) {
+      final key = _id(rows[i]);
+      if (key != id) continue;
+      if (table.first.length < _maxEntries) {
+        table.first[key] = i;
+      } else {
+        table.last = i;
+      }
+      return i;
+    }
+    return -1;
+  }
+
+  /// The controller has proved a pure append into its new immutable list.
+  /// Detach the old table so rolling the snapshot back cannot see new ids.
+  void appended(List<T> previous, List<T> next) {
+    if (next.length != previous.length + 1) return;
+    final table = _tables[previous];
+    if (table == null) return;
+    _tables[previous] = null;
+    _track(next, table);
+  }
+}
+
+final class _FirstRows {
+  final first = <String, int>{};
+  int through = 0;
+  int last = -1;
+}
+
+/// One pair of integer totals per live immutable list. Delivery changes
+/// replace that list. Unrelated receipts, profile settings and poll timer
+/// reschedules need no further history scan.
+final class HistoryDeliveryCounts<T extends Object> {
+  HistoryDeliveryCounts({required this.pending, required this.awaiting});
+
+  final bool Function(T) pending;
+  final bool Function(T) awaiting;
+  Expando<({int pending, int awaiting})> _counts = Expando();
+
+  void clear() => _counts = Expando();
+
+  ({int pending, int awaiting}) forRows(
+    List<T> rows, {
+    required bool immutable,
+  }) {
+    if (rows.isEmpty) return (pending: 0, awaiting: 0);
+    if (immutable) {
+      final known = _counts[rows];
+      if (known != null) return known;
+    }
+    var pendingCount = 0;
+    var awaitingCount = 0;
+    for (final row in rows) {
+      if (pending(row)) pendingCount++;
+      if (awaiting(row)) awaitingCount++;
+    }
+    final result = (pending: pendingCount, awaiting: awaitingCount);
+    if (immutable) _counts[rows] = result;
+    return result;
+  }
+}
+
+/// One completed local search in the open dialog. Only row numbers survive
+/// between queries. The caller supplies the identity of the immutable source
+/// that determines the entire ordered, visible timeline.
+final class HistoryRefinement {
+  static const maxMatches = 4096;
+  WeakReference<List<Object>>? _source;
+  List<String> _terms = const [];
+  List<int>? _matches;
+
+  void clear() {
+    _source = null;
+    _terms = const [];
+    _matches = null;
+  }
+
+  bool sameSource(List<Object>? source) =>
+      source != null && identical(source, _source?.target);
+
+  List<int>? candidates(List<Object>? source, List<String> terms) {
+    if (!sameSource(source)) return null;
+    // Search is the conjunction of case-folded substring checks. Every
+    // previous term must be implied by at least one current term.
+    for (final old in _terms) {
+      if (!terms.any((term) => term.contains(old))) return null;
+    }
+    return _matches;
+  }
+
+  void remember(List<Object>? source, List<String> terms, List<int>? matches) {
+    if (source == null ||
+        terms.isEmpty ||
+        matches == null ||
+        matches.length > maxMatches) {
+      clear();
+      return;
+    }
+    _source = WeakReference(source);
+    _terms = List.unmodifiable(terms);
+    _matches = List.unmodifiable(matches);
+  }
+}

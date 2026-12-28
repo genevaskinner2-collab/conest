@@ -47,7 +47,7 @@ void main() {
 
   DiscordClient client() {
     final c = DiscordClient(
-      api: hub.network.api(me.token, DiscordAuth.user),
+      api: hub.preview(me.token),
       pollInterval: const Duration(milliseconds: 20),
     );
     addTearDown(c.dispose);
@@ -138,7 +138,7 @@ void main() {
 
   test('a bot token is not a user account', () async {
     final bot = hub.addBot('b');
-    final c = DiscordClient(api: hub.network.api(bot.token, DiscordAuth.user));
+    final c = DiscordClient(api: hub.preview(bot.token));
     addTearDown(c.dispose);
     // The fake refuses the mismatch like Discord does.
     await expectLater(c.start(), throwsA(isA<DiscordException>()));
@@ -191,7 +191,7 @@ void main() {
   test('a stopped Discord watch cannot rejoin a reopened channel', () async {
     final delays = <Completer<void>>[];
     final c = DiscordClient(
-      api: hub.network.api(me.token, DiscordAuth.user),
+      api: hub.preview(me.token),
       wait: (_) {
         final gate = Completer<void>();
         delays.add(gate);
@@ -232,7 +232,7 @@ void main() {
     final suspended = Completer<void>();
     final gate = Completer<void>();
     final c = DiscordClient(
-      api: hub.network.api(me.token, DiscordAuth.user),
+      api: hub.preview(me.token),
       wait: (_) => suspended.future,
     );
     addTearDown(() {

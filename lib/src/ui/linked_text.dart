@@ -150,9 +150,31 @@ class LinkedText extends StatefulWidget {
 
 class _LinkedTextState extends State<LinkedText> {
   final _textKey = GlobalKey();
+  final _taps = <FoundLink, TapGestureRecognizer>{};
   FoundLink? _pressed;
+  Duration _pressedWhen = Duration.zero;
   Offset _pressedAt = Offset.zero;
   (FoundLink, DateTime)? _lastOpened;
+
+  @override
+  void didUpdateWidget(LinkedText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _clearTaps();
+  }
+
+  void _clearTaps() {
+    _pressed = null;
+    for (final tap in _taps.values) {
+      tap.dispose();
+    }
+    _taps.clear();
+  }
+
+  @override
+  void dispose() {
+    _clearTaps();
+    super.dispose();
+  }
 
   /// The link under [position] (global), if the pointer is on its text.
   FoundLink? _linkAt(Offset position, List<FoundLink> links) {
@@ -215,6 +237,16 @@ class _LinkedTextState extends State<LinkedText> {
         TextSpan(
           text: text.substring(link.start, link.end),
           style: linkStyle,
+          // Claim the link in the gesture arena so a tap cannot also
+          // open the surrounding message menu. Semantics invokes onTap.
+          recognizer: _taps.putIfAbsent(
+            link,
+            () => TapGestureRecognizer(preAcceptSlopTolerance: 8)
+              ..onTapCancel = () {
+                _pressed = null;
+              }
+              ..onTap = () => _open(link),
+          ),
           mouseCursor: SystemMouseCursors.click,
         ),
       );
@@ -227,12 +259,17 @@ class _LinkedTextState extends State<LinkedText> {
             ? _linkAt(event.position, links)
             : null;
         _pressedAt = event.position;
+        _pressedWhen = event.timeStamp;
+      },
+      onPointerMove: (event) {
+        if ((event.position - _pressedAt).distance > 8) _pressed = null;
       },
       onPointerUp: (event) {
         final link = _pressed;
         _pressed = null;
         // A drag (selecting text) opens nothing.
         if (link == null ||
+            event.timeStamp - _pressedWhen >= kLongPressTimeout ||
             (event.position - _pressedAt).distance > 8 ||
             _linkAt(event.position, links) != link) {
           return;

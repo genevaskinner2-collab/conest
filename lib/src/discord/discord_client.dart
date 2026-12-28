@@ -126,12 +126,8 @@ class _ChannelWatch {
   int listeners = 0;
 }
 
-/// A Discord client with the user's own account token, the way third-party
-/// clients work (and against Discord's terms, which the user has been told).
-/// It is slow and quiet on purpose: it asks Discord for things when the
-/// user opens a screen or a channel, polls only the channel that is open,
-/// and never sends, edits, deletes or reacts unless the user does that. It
-/// never joins servers, sends friend requests or does anything by itself.
+/// The offline Discord chat model. Its source is deliberately separate
+/// from the authenticated bot transport.
 class DiscordClient extends ChangeNotifier {
   DiscordClient({
     required this.api,
@@ -140,7 +136,7 @@ class DiscordClient extends ChangeNotifier {
     this.log,
   }) : _wait = wait ?? Future<void>.delayed;
 
-  final DiscordApi api;
+  final DiscordOfflineApi api;
   final Duration pollInterval;
   final Future<void> Function(Duration delay) _wait;
   final void Function(String line)? log;

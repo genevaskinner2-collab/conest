@@ -8,12 +8,14 @@ class GroupFileProvider {
   GroupFileProvider({
     required this.store,
     required this.authorize,
+    this.authorizeRecipient,
     required this.persistSharing,
     required bool sharing,
   }) : _sharing = sharing;
 
   final GroupFileStore store;
   final Future<bool> Function(String peer) authorize;
+  final Future<bool Function()?> Function(String peer)? authorizeRecipient;
   final Future<void> Function(bool sharing) persistSharing;
   bool _sharing;
   int _generation = 0;
@@ -22,6 +24,23 @@ class GroupFileProvider {
   Future<void> _settings = Future.value();
 
   bool get sharing => _sharing;
+
+  /// Carry this through queuing, disk reads and encryption. Re-enabling
+  /// sharing later must never revive an already withdrawn reply.
+  bool Function() sharingPermit() {
+    final generation = _generation;
+    return () => _sharing && generation == _generation;
+  }
+
+  Future<bool Function()?> _permit(String peer) async {
+    final shared = sharingPermit();
+    if (!shared() || !await authorize(peer) || !shared()) return null;
+    final capture = authorizeRecipient;
+    if (capture == null) return shared;
+    final current = await capture(peer);
+    if (current == null) return null;
+    return () => shared() && current() && shared();
+  }
 
   /// Disables immediately, including requests already awaiting disk reads.
   /// Enabling waits for persistence so a failed save cannot silently enable it.
@@ -37,8 +56,8 @@ class GroupFileProvider {
   }
 
   Future<Set<int>> availability(String peer) async {
-    final generation = _generation;
-    if (!_sharing || !await authorize(peer)) return {};
+    final permit = await _permit(peer);
+    if (permit == null || !permit()) return {};
     final checking = _checking ??= store.recover();
     Set<int> pieces;
     try {
@@ -46,7 +65,8 @@ class GroupFileProvider {
     } finally {
       if (identical(_checking, checking)) _checking = null;
     }
-    if (!_sharing || generation != _generation || !await authorize(peer)) {
+    if ((authorizeRecipient == null && (!permit() || !await authorize(peer))) ||
+        !permit()) {
       return {};
     }
     return Set.unmodifiable(pieces);
@@ -55,12 +75,14 @@ class GroupFileProvider {
   Future<Uint8List?> readPiece(String peer, int index) async {
     store.manifest.lengthOf(index);
     if (_reading >= 4) throw StateError('Group file provider is busy.');
-    final generation = _generation;
     _reading++;
     try {
-      if (!_sharing || !await authorize(peer)) return null;
+      final permit = await _permit(peer);
+      if (permit == null || !permit()) return null;
       final bytes = await store.readPiece(index);
-      if (!_sharing || generation != _generation || !await authorize(peer)) {
+      if ((authorizeRecipient == null &&
+              (!permit() || !await authorize(peer))) ||
+          !permit()) {
         return null;
       }
       return bytes;
