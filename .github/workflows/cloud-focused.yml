@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: M33 completed cache availability across vault reopen at 4c6f181879
+run-name: M33 linked holder replies for intact, short and absent cache at 4c6f181879
 on:
   push:
     branches: [checks/cloud-focused]
@@ -57,7 +57,7 @@ jobs:
           git init --bare --quiet "$graph"
           git -C "$graph" fetch --no-tags --quiet --filter=tree:0 https://github.com/glitch-228/conest.git '+refs/heads/*:refs/remotes/upstream/*'
           git -C "$graph" for-each-ref --format='%(refname:short) %(objectname)' --contains="$BASE" refs/remotes/upstream
-      - name: Check intact, short and absent completed copies after reopen
+      - name: Check file discovery and serving agreement over linked queries
         run: |
           set -euo pipefail
           shard=test/messenger_controller_shard_09_cases.dart
@@ -117,7 +117,6 @@ jobs:
                 final tablet = await make('Tablet');
                 await link(alice,tablet,[phone,bob]);
                 final alternate = tablet.identity!.deviceId;
-                final secondary = BlockSource.peer(alternate);
                 await tablet.updateGlobalConnectivity(tablet.identity!.connectivity.copyWith(autoDownloadPreset: AutoDownloadPreset.custom));
                 final device = phone.identity!.deviceId;
                 final peer = bob.identity!.deviceId;
@@ -132,23 +131,15 @@ jobs:
                 }, reason: 'link did not settle');
                 await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast:true);
                 expect(phone.ownDeviceSyncPolicy.fastConfirmed,isTrue);
-                final route = (phone.identity!.irohEndpointId!,alice.identity!.irohEndpointId!);
-                final secondRoute = (tablet.identity!.irohEndpointId!,route.$2);
-                final before = <int>[];
-                final after = <int>{};
-                var reopened = false;
-                network.onAttachmentRangeAttempt = (range,_) {
-                  if (!reopened) {
-                    if (range.offset != 0 || before.isNotEmpty) { network.droppedPairs.add(route); }
-                    network.droppedPairs.add(secondRoute);
-                  }
+                final target = tablet.identity!.irohEndpointId!;
+                final origin = phone.identity!.irohEndpointId!;
+                final holder = alice.identity!.irohEndpointId!;
+                final blockedRanges = [(origin,target),(holder,target)];
+                network.onAttachmentRangeAttempt = (_,_) {
+                  network.droppedPairs.addAll(blockedRanges);
                 };
-                network.onAttachmentRange = (path,range,dropped) async {
-                  network.droppedPairs.remove(route);
-                  network.droppedPairs.remove(secondRoute);
-                  if (dropped) return;
-                  if (!reopened && path == route) { before.add(range.offset); }
-                  if (reopened && path == secondRoute) { after.add(range.offset); }
+                network.onAttachmentRange = (_,_,_) async {
+                  network.droppedPairs.removeAll(blockedRanges);
                 };
                 const length = 100000000;
                 int sample(int i) => ((i * 131) ^ (i >> 7) ^ (i >> 19)) & 255;
@@ -179,80 +170,21 @@ jobs:
                 }, timeout:const Duration(seconds: 30), reason:'linked attachment did not arrive');
                 final id = found!;
                 if (alice.attachmentAwaitingAcceptance(id)) { await alice.acceptIncomingAttachment(id); }
-                final descriptor = alice.messageForAttachment(id)!.attachment!;
-                final chunk = descriptor.chunkSize;
-                stdout.writeln('recovery=$scenario chunk=$chunk parts=${descriptor.effectiveChunkCount}');
                 await _waitForIroh(() {
                   poll();
-                  return alice.attachmentTransferProgress(id)==chunk/length;
-                }, timeout:const Duration(seconds:30),reason:'no sequential first block');
-                expect(before,[0]);
-                await _waitForIroh(() { poll(); return tablet.blockSourcesForTesting(id) != null; }, reason:'tablet did not receive offer', timeout:const Duration(seconds:20));
-                if (tablet.attachmentAwaitingAcceptance(id)) { await tablet.acceptIncomingAttachment(id); }
+                  return tablet.blockSourcesForTesting(id) != null;
+                },reason:'no pending tablet offer',timeout:const Duration(seconds:30));
+                final sources = tablet.blockSourcesForTesting(id)!;
+                final source = BlockSource.peer(self);
+                expect(sources.contains(BlockSource.peer(device)),isTrue);
                 await _waitForIroh(() {
                   poll();
-                  return tablet.attachmentAvailableLocally(id) &&
-                      alice.blockSourcesForTesting(id)!.contains(secondary);
-                },timeout:const Duration(seconds:45),reason:'alternate holder did not become available');
-                await tablet.setOwnDeviceSyncSpeed(SyncSpeed.fast,confirmFast:true);
-                expect(tablet.ownDeviceSyncPolicy.fastConfirmed,isTrue);
-                await Future<void>.delayed(const Duration(seconds:3));
-                final progress = alice.attachmentTransferProgress(id)!;
-                expect(progress,allOf(greaterThan(0),lessThan(1)));
-                expect(alice.attachmentAvailableLocally(id),isFalse);
-                expect(await alice.attachmentCachePathFor(id),isNull);
-                await stop();
-                disk = open();
-                final saved = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
-                final offsets = saved.completedChunks.map((i) => i*chunk).toSet();
-                expect(offsets,isNotEmpty);
-                expect(saved.completedChunks,[0]);
-                expect(saved.chatDeviceId,peer);
-                expect(saved.pausedByMe,isFalse);
-                expect(saved.bytesTransferred,offsets.fold<int>(0,(n,o) => n + min(chunk,length-o)));
-                expect(progress,saved.bytesTransferred / length);
-                final partial = File(p.join(root.path,'attachments',saved.relativePath));
-                expect(await partial.length(),length);
-                stdout.writeln('recovery=$scenario checkpoint=${saved.bytesTransferred} blocks=${offsets.length} beforeRestartMs=${elapsed.elapsedMilliseconds}');
-                await disk.closeGroupHistory();
-                disk = open();
-                reopened = true;
-                network.blockedPairs.addAll([route,(route.$2,route.$1)]);
+                  return alice.attachmentAvailableLocally(id) && sources.contains(source);
+                },reason:'tablet never learned the first completed copy',timeout:const Duration(seconds:60));
+                expect(tablet.attachmentAvailableLocally(id),isFalse);
+                network.blockedPairs.addAll([(origin,target),(target,origin),(origin,holder),(holder,origin)]);
                 relay.shouldFailStore = (_,_,_,to,envelope) =>
-                    (to == device && envelope.senderDeviceId == self) ||
-                    (to == self && envelope.senderDeviceId == device);
-                var queries = 0;
-                tablet.afterOwnSyncDecryptionForTesting = (type) async {
-                  if (type == 'have_q') { queries++; }
-                };
-                await start();
-                expect(alice.identity!.deviceId,self);
-                expect(alice.identity!.irohEndpointId,route.$2);
-                expect(alice.attachmentAvailableLocally(id),isFalse);
-                expect(alice.attachmentTransferProgress(id),progress);
-                expect(alice.pauseStateFor(id)?.pausedByMe,isFalse);
-                final sources = alice.blockSourcesForTesting(id)!;
-                await _waitForIroh(() { poll(); return sources.contains(secondary); },timeout:const Duration(seconds:15), reason:'no alternate after automatic reopen');
-                expect(queries,greaterThan(0));
-                var last = progress;
-                try {
-                  await _waitForIroh(() {
-                    poll();
-                    final value = alice.attachmentTransferProgress(id);
-                    if (value != null) {
-                      expect(value,inInclusiveRange(last,1.0));
-                      last = value;
-                    }
-                    return alice.attachmentAvailableLocally(id);
-                  }, timeout:const Duration(seconds:60), reason:'transfer did not finish');
-                } finally {
-                  stdout.writeln('recovery=$scenario progress=$last postRestart=${after.length} repeated=${offsets.intersection(after).length} ms=${elapsed.elapsedMilliseconds}');
-                }
-                expect(sources.deliveredBy(secondary),descriptor.effectiveChunkCount-1);
-                expect(after,contains(chunk));
-                expect(offsets.intersection(after),isEmpty);
-                expect(offsets.union(after),hasLength(descriptor.effectiveChunkCount));
-                expect(alice.attachmentTransferProgress(id),isNull);
+                    to == device || envelope.senderDeviceId == device;
                 final file = File((await alice.attachmentCachePathFor(id))!);
                 var pos = 0;
                 await for (final block in file.openRead()) {
@@ -262,7 +194,6 @@ jobs:
                   }
                 }
                 expect(pos,length);
-                expect(await partial.exists(),isFalse);
                 await stop();
                 disk = open();
                 expect((await disk.load()).transferSessions.where((s) => s.id == id),isEmpty);
@@ -271,39 +202,55 @@ jobs:
                 await start();
                 expect(alice.attachmentAvailableLocally(id),isTrue);
                 expect(await alice.attachmentCachePathFor(id),file.path);
-                stdout.writeln('recovery=$scenario verified bytes=$pos blocks=${descriptor.effectiveChunkCount} ms=${elapsed.elapsedMilliseconds}');
+                stdout.writeln('recovery=$scenario verified bytes=$pos ms=${elapsed.elapsedMilliseconds}');
                 expect(p.isWithin(p.join(root.path,'attachments','cache'),file.path),isTrue);
                 Future<bool> inspect(String label, int? size) async {
-                  final snapshot = alice.transferSnapshotFor(id)!;
-                  final local = alice.attachmentAvailableLocally(id);
-                  final path = await alice.attachmentCachePathFor(id);
-                  final usable = await alice.ownDeviceServesForTesting(alternate,id);
+                  expect(alice.identity!.deviceId,self);
+                  expect(identical(sources,tablet.blockSourcesForTesting(id)),isTrue);
+                  expect(tablet.attachmentAvailableLocally(id),isFalse);
                   final actual = await file.exists() ? await file.length() : null;
-                  stdout.writeln('recovery=cache state=$label size=$actual local=$local path=${path != null} serves=$usable phase=${snapshot.phase.name} reported=${snapshot.bytesTransferred}');
                   expect(actual,size);
-                  expect(snapshot.totalBytes,length);
-                  expect(usable,label=='intact');
-                  if (path != null) { expect(path,file.path); }
-                  if (label=='intact') {
-                    expect(local,isTrue);
-                    expect(path,isNotNull);
-                    expect(snapshot.bytesTransferred,length);
+                  final local = alice.attachmentAvailableLocally(id);
+                  var requests = 0;
+                  var replies = 0;
+                  alice.afterOwnSyncDecryptionForTesting = (type) async {
+                    if (type=='have_q') { requests++; }
+                  };
+                  tablet.afterOwnSyncDecryptionForTesting = (type) async {
+                    if (type=='have') { replies++; }
+                  };
+                  tablet.askForOtherSourcesForTesting(id,forgetDevice:self);
+                  expect(sources.contains(source),isFalse);
+                  await _waitForIroh(() { poll(); return requests>0; },
+                    timeout:const Duration(seconds:10),reason:'query not received for $label');
+                  final window = Stopwatch()..start();
+                  while (window.elapsed<const Duration(seconds:3)) {
+                    poll();
+                    await Future<void>.delayed(const Duration(milliseconds:50));
                   }
-                  return !local && path==null && snapshot.bytesTransferred==0;
+                  final learned = sources.contains(source);
+                  final usable = await alice.ownDeviceServesForTesting(alternate,id);
+                  stdout.writeln('holder=$label size=$actual local=$local queries=$requests replies=$replies learned=$learned serves=$usable');
+                  expect(identical(sources,tablet.blockSourcesForTesting(id)),isTrue);
+                  expect(requests,1);
+                  expect(replies,learned ? 1 : 0);
+                  expect(usable,label=='intact');
+                  expect(tablet.attachmentAvailableLocally(id),isFalse);
+                  return learned;
                 }
-                await inspect('intact',length);
+                expect(await inspect('intact',length),isTrue);
                 await stop();
                 final handle = await file.open(mode:FileMode.append);
                 try { await handle.truncate(length-1); } finally { await handle.close(); }
                 disk = open();
                 await start();
-                final shortHidden = await inspect('short',length-1);
+                final shortAdvertised = await inspect('short',length-1);
                 await stop();
                 if (await file.exists()) { await file.delete(); }
                 disk = open();
                 await start();
-                expect(await inspect('missing',null),isTrue);
-                expect(shortHidden,isTrue,reason:'short completed cache still exposed after restart');
+                expect(await inspect('missing',null),isFalse);
+                expect(shortAdvertised,isFalse,reason:'truncated cache advertised to linked device');
               }, timeout: const Timeout(Duration(minutes: 4)));
           }
           DART
@@ -339,13 +286,13 @@ jobs:
             grep -Fq '+0 -1: Some tests failed.' "$result"
             test "$(grep -Fc '[E]' "$result")" -eq 1
             grep -Fq 'durable linked transfer cache consistency [E]' "$result"
-            grep -Fq 'short completed cache still exposed after restart' "$result"
-            grep -Fq 'state=short size=99999999 local=true path=true serves=false phase=completed reported=100000000' "$result"
+            grep -Fq 'truncated cache advertised to linked device' "$result"
+            grep -Fq 'holder=short size=99999999 local=true queries=1 replies=1 learned=true serves=false' "$result"
             if grep -Eq 'Exception:|Error:' "$result"; then exit 1; fi
           fi
           grep -Fq 'recovery=cache verified bytes=100000000' "$result"
-          grep -Fq 'state=intact size=100000000 local=true path=true serves=true' "$result"
-          grep -Fq 'state=missing size=null local=false path=false serves=false' "$result"
+          grep -Fq 'holder=intact size=100000000 local=true queries=1 replies=1 learned=true serves=true' "$result"
+          grep -Fq 'holder=missing size=null local=false queries=1 replies=0 learned=false serves=false' "$result"
       - name: Check tracked files and lockfiles
         if: ${{ !cancelled() }}
         run: |
