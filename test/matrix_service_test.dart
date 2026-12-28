@@ -494,6 +494,37 @@ void main() {
     expect(api.last('messages'), isNot(contains('from')));
   });
 
+  test('empty Matrix pages keep earlier messages reachable', () async {
+    api
+      ..respond('messages', {'events': [], 'end': 'p1'})
+      ..respond('messages', {'events': [], 'end': 'p2'})
+      ..respond('messages', {
+        'events': [_message(r'$1', 'earlier', 1)],
+      });
+    await startRoom();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.last('messages')['limit'], 10);
+    expect(service.hasOlder('!r:x'), isTrue);
+    expect(await service.loadOlder('!r:x'), isTrue);
+    expect(api.last('messages')['from'], 'p1');
+    expect(service.timeline('!r:x').isEmpty, isTrue);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.last('messages')['from'], 'p2');
+    expect(service.timeline('!r:x').items.single.body, 'earlier');
+    expect(api.ops.where((op) => op == 'messages'), hasLength(3));
+  });
+
+  test('a repeated Matrix page token stops further requests', () async {
+    api.respond('messages', {'events': [], 'end': 'same'});
+    await startRoom();
+    await Future<void>.delayed(Duration.zero);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.last('messages')['from'], 'same');
+    expect(service.hasOlder('!r:x'), isFalse);
+    expect(await service.loadOlder('!r:x'), isFalse);
+    expect(api.ops.where((op) => op == 'messages'), hasLength(2));
+  });
+
   test('history paging stops at the start of the room', () async {
     api
       ..respond('messages', {
