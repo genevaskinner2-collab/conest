@@ -155,6 +155,34 @@ fn context_window(
     (visible & (1 << focus) != 0).then_some((visible, focus))
 }
 
+/// A read-only recovery turn. States 1..=3 are a pending request, pending
+/// during an outage and pending after restoration. States 4..=5 are a
+/// transient failure before or during an outage. State 6 consumes one
+/// recovery and the caller returns to idle. There is no timer or replay.
+pub fn recovery(state: u8, event: u8, elapsed_ms: u32) -> u8 {
+    if state > 5 {
+        return 0;
+    }
+    match (state, event) {
+        (_, 1) => 1,     // new request
+        (_, 2) => 2,     // new request while offline
+        (1 | 3, 3) => 2, // network unavailable
+        (4, 3) => 5,
+        (2, 4) => 3, // network restored before the pending answer
+        (5, 4) | (3, 5) => {
+            if elapsed_ms >= 30_000 {
+                6
+            } else {
+                4
+            }
+        }
+        (2, 5) => 5, // transient failure while offline
+        (1, 5) => 4,
+        (_, 3..=5) => state,
+        _ => 0,
+    }
+}
+
 pub const MAX_CHATS: usize = 3000;
 pub const FILE_CHATS: usize = MAX_CHATS + 8;
 
@@ -448,7 +476,7 @@ pub fn posting(defaults: u8, role: u8, personal: u8, channel: bool, publisher: b
 }
 
 /// Bit 8 permits video notes independently of regular videos and voice notes.
-/// Bit 9 permits forwarding a poll, separate from answering one.
+/// Bit 9 permits posting a poll, separate from answering one.
 /// Reject unknown bits before considering publisher overrides.
 pub fn posting_v2(defaults: u16, role: u8, personal: u16, channel: bool, publisher: bool) -> u16 {
     const ALL: u16 = 0x3ff;
@@ -469,6 +497,51 @@ pub fn posting_v2(defaults: u16, role: u8, personal: u16, channel: bool, publish
     } else {
         candidate
     }
+}
+
+/// UTF-16 question and at most ten answers, each prefixed by its unit
+/// length. Count Unicode scalars, never split emoji, and validate the
+/// complete post-filter payload against the current TDLib answer limit.
+pub const MAX_POLL_INPUT: usize = 1 + 2 * 255 + 10 * (1 + 2 * 100);
+
+pub fn poll_create(mut words: &[u16], limit: usize) -> bool {
+    if words.len() > MAX_POLL_INPUT || limit < 2 {
+        return false;
+    }
+    let mut fields: [&[u16]; 11] = [&[]; 11];
+    let mut count = 0;
+    while let Some((&size, rest)) = words.split_first() {
+        if count > limit || count == fields.len() {
+            return false;
+        }
+        let Some((field, tail)) = rest.split_at_checked(usize::from(size)) else {
+            return false;
+        };
+        let maximum = if count == 0 { 255 } else { 100 };
+        if field.is_empty()
+            || field.len() > maximum * 2
+            || count > 1 && fields[1..count].contains(&field)
+        {
+            return false;
+        }
+        let mut content = false;
+        for (i, result) in char::decode_utf16(field.iter().copied()).enumerate() {
+            let Ok(c) = result else {
+                return false;
+            };
+            if i >= maximum || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                return false;
+            }
+            content |= !c.is_whitespace();
+        }
+        if !content {
+            return false;
+        }
+        fields[count] = field;
+        count += 1;
+        words = tail;
+    }
+    count >= 3
 }
 
 /// Validate TDLib's complete display permutation before mapping a vote to
@@ -830,6 +903,43 @@ impl<'a> NoticeReplay<'a> {
 }
 
 pub const MAX_PHOTO_SIZES: usize = 16;
+const MAX_PHOTO_BYTES: i64 = 20 * 1024 * 1024;
+
+/// Confirm the exact media slot in an independent history window.
+/// Rows contain chat, message, sender, creation and edit seconds, media
+/// kind with outgoing bit 2, TDLib file identifier and advertised bytes.
+/// Paths and message text remain in the login that received the rows.
+pub fn history_media(expected: &[i64; 8], fresh: &[i64; 8]) -> bool {
+    history_media_checked(expected, fresh, false)
+}
+
+/// Extend the same history slot validation to voice notes and audio files.
+pub fn history_media_v2(expected: &[i64; 8], fresh: &[i64; 8]) -> bool {
+    history_media_checked(expected, fresh, true)
+}
+
+fn history_media_checked(expected: &[i64; 8], fresh: &[i64; 8], audio: bool) -> bool {
+    if expected != fresh {
+        return false;
+    }
+    let &[chat, message, sender, date, edit, kind, file, size] = fresh;
+    let limit = match kind {
+        1 | 5 => MAX_PHOTO_BYTES,
+        2 | 3 | 6 | 7 => 256 * 1024 * 1024,
+        8 | 12 if audio => 64 * 1024 * 1024,
+        9 | 13 if audio => 256 * 1024 * 1024,
+        _ => return false,
+    };
+    chat != 0
+        && (-MAX_USER..=MAX_USER).contains(&chat)
+        && (1..=MAX_USER).contains(&message)
+        && sender != 0
+        && (-MAX_USER..=MAX_USER).contains(&sender)
+        && (1..=i32::MAX as i64).contains(&date)
+        && (edit == 0 || (date..=i32::MAX as i64).contains(&edit))
+        && (1..=i32::MAX as i64).contains(&file)
+        && (1..=limit).contains(&size)
+}
 
 /// Select by pixel area, breaking ties by bytes then TDLib order. Dimensions
 /// are both zero on legacy rows without geometry. Bound size and geometry
@@ -842,7 +952,7 @@ pub fn photo(rows: &[[i64; 4]]) -> Option<usize> {
         .enumerate()
         .filter_map(|(index, &[id, bytes, width, height])| {
             if !(1..=i32::MAX as i64).contains(&id)
-                || !(0..=20 * 1024 * 1024).contains(&bytes)
+                || !(0..=MAX_PHOTO_BYTES).contains(&bytes)
                 || !(0..=16384).contains(&width)
                 || !(0..=16384).contains(&height)
                 || (width == 0) != (height == 0)
@@ -2048,6 +2158,103 @@ mod dialog_tests {
         assert_eq!(unread_context(-5, 42, &rows), None);
     }
 
+    #[test]
+    fn history_media_pins_every_numeric_field_and_rejects_unknown_file_sizes() {
+        let row = [-5, 10, 3, 1790000000, 0, 1, 7, 20 * 1024 * 1024];
+        assert!(history_media(&row, &row));
+        for i in 0..row.len() {
+            let mut changed = row;
+            changed[i] += 1;
+            assert!(!history_media(&row, &changed));
+        }
+        for (index, value) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, -1),
+            (4, 1),
+            (5, 8),
+            (6, 0),
+            (7, 0),
+            (7, 20 * 1024 * 1024 + 1),
+        ] {
+            let mut invalid = row;
+            invalid[index] = value;
+            assert!(!history_media(&invalid, &invalid));
+        }
+        let mut video = row;
+        video[5] = 7;
+        video[7] = 256 * 1024 * 1024;
+        assert!(history_media(&video, &video));
+        video[7] += 1;
+        assert!(!history_media(&video, &video));
+    }
+
+    #[test]
+    fn history_audio_rejects_mixed_kinds_and_oversized_downloads() {
+        for (kind, mib) in [(8, 64), (12, 64), (9, 256), (13, 256)] {
+            let mut row = [-5, 10, 3, 1790000000, 0, kind, 7, mib * 1024 * 1024];
+            assert!(!history_media(&row, &row));
+            assert!(history_media_v2(&row, &row));
+            let mut changed = row;
+            changed[5] ^= 1;
+            assert!(!history_media_v2(&row, &changed));
+            changed[5] = 10;
+            assert!(!history_media_v2(&changed, &changed));
+            row[7] += 1;
+            assert!(!history_media_v2(&row, &row));
+        }
+    }
+
+    #[test]
+    fn recovery_needs_both_a_transient_failure_and_a_full_network_edge() {
+        for events in [
+            vec![1, 5, 3, 4],
+            vec![2, 4, 5],
+            vec![1, 3, 5, 4],
+            vec![1, 3, 4, 5],
+        ] {
+            let run = |age| {
+                events
+                    .iter()
+                    .fold(0, |state, &event| recovery(state, event, age))
+            };
+            assert_eq!(run(30_000), 6);
+            assert_eq!(run(29_999), 4);
+        }
+        assert_eq!(recovery(4, 4, 30_000), 4);
+        assert_eq!(recovery(3, 3, 30_000), 2);
+        assert_eq!(recovery(0, 4, 30_000), 0);
+        assert_eq!(recovery(5, 1, 30_000), 1);
+        assert_eq!(recovery(6, 4, 30_000), 0);
+        assert_eq!(recovery(5, 6, 30_000), 0);
+    }
+
+    #[test]
+    fn poll_creation_is_bounded_after_text_filters_and_honors_the_server_limit() {
+        fn pack(fields: &[&str]) -> Vec<u16> {
+            let mut words = vec![];
+            for field in fields {
+                words.push(field.encode_utf16().count() as u16);
+                words.extend(field.encode_utf16());
+            }
+            words
+        }
+        assert!(poll_create(&pack(&["🌙", "🌊", "🪶"]), 2));
+        assert!(poll_create(
+            &pack(&[&"🌙".repeat(255), &"🌊".repeat(100), "B"]),
+            2
+        ));
+        assert!(!poll_create(&pack(&[&"🌙".repeat(256), "A", "B"]), 2));
+        assert!(!poll_create(&pack(&["Q", &"🌙".repeat(101), "B"]), 2));
+        assert!(!poll_create(&pack(&["Q", "A", "B", "C"]), 2));
+        assert!(!poll_create(&pack(&["Q", "A"]), 10));
+        assert!(!poll_create(&pack(&["Q", "A", "A"]), 10));
+        assert!(!poll_create(&pack(&["Q", " ", "B"]), 10));
+        assert!(!poll_create(&pack(&["Q", "A", "B\nC"]), 10));
+        assert!(!poll_create(&[1, 81, 1, 65, 1, 0xd800], 10));
+        assert!(!poll_create(&[1, 81, 1, 65, 1, 66, 2], 10));
+    }
     #[test]
     fn voting_validates_option_order_visibility_and_prior_responses() {
         let options = [[2, 0], [0, 0], [1, 0]];

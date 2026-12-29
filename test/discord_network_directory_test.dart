@@ -58,6 +58,8 @@ class _Connection extends Fake
           'user': {'id': userId},
           'roles': [],
           'communication_disabled_until': '2099-01-01T10:00:00Z',
+          if (guildId == '53') 'flags': (1 << 3) | (1 << 7),
+          if (guildId == '54') 'avatar': '0123456789abcdef0123456789abcdef',
         },
         expected: userId,
         guildId: guildId,
@@ -114,6 +116,35 @@ class _ReturningAccount extends _Connection
       includeConnections: false,
     );
   }
+}
+
+class _PendingGrant extends _Connection implements DiscordLoginContinuation {
+  @override
+  final pending = DiscordPendingLogin(
+    '42',
+    'person',
+    const Duration(seconds: 6),
+  );
+  int requests = 0;
+  bool closed = false;
+  @override
+  Future<DiscordDirectory> authorize(
+    String applicationId,
+    DiscordBrowser open, {
+    required bool includeConnections,
+  }) async => throw DiscordSignInError.unavailable;
+  @override
+  Future<DiscordDirectory> complete(DiscordPendingLogin review) {
+    requests++;
+    return super.authorize(
+      '100000000000000001',
+      (_) async {},
+      includeConnections: false,
+    );
+  }
+
+  @override
+  void close() => closed = true;
 }
 
 class _Expired extends _ReturningAccount {
@@ -246,6 +277,63 @@ void main() {
   );
 
   testWidgets(
+    'verified Discord profile waits for explicit retry and disappears at expiry',
+    (tester) async {
+      final api = _PendingGrant();
+      final controller = _Controller(null, () => api);
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) => DiscordOAuthPanel(
+                  controller: controller,
+                  visible: () => true,
+                  review: (_) async => false,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final retry = find.byKey(const ValueKey('discord-oauth-complete'));
+      expect(accounts.signedIn, isFalse);
+      expect(DiscordChatSource(controller).chats(), isEmpty);
+      if (!DiscordDirectory.features.completeSignIn) {
+        expect(retry, findsNothing);
+        return;
+      }
+      final stale = tester.widget<FilledButton>(retry).onPressed!;
+      expect(find.text('Continue as @person'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 7));
+      await tester.pumpAndSettle();
+      expect(retry, findsNothing);
+      expect(find.text('Continue as @person'), findsNothing);
+      stale();
+      await tester.pumpAndSettle();
+      expect(api.requests, 0);
+      expect(api.closed, isTrue);
+      expect(accounts.signedIn, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
     'a refused saved login offers reviewed browser recovery for the same account',
     (tester) async {
       final stored = <String, Object?>{
@@ -320,6 +408,102 @@ void main() {
       expect(accounts.saved.length, 2);
       expect(find.textContaining('synthetic-'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  testWidgets(
+    'closing Discord removes shortcuts and keeps resume separate from local sign-out',
+    (tester) async {
+      Map<String, Object?>? saved = {
+        'version': 1,
+        'accounts': [
+          {
+            'id': '43',
+            'application': '100000000000000002',
+            'username': 'other',
+            'connections': false,
+            'refresh': 'synthetic-grant',
+          },
+        ],
+      };
+      var reviews = 0;
+      final controller = _Controller(
+        DiscordSessionStore(
+          read: () => saved,
+          write: (value, current) async {
+            if (current()) saved = value;
+          },
+        ),
+      );
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      await accounts.current.resume(
+        accounts.current.selection,
+        accounts.saved.single,
+        acceptedRisk: true,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) => DiscordOAuthPanel(
+                  controller: controller,
+                  review: (_) async {
+                    reviews++;
+                    return true;
+                  },
+                  visible: () => true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final source = DiscordChatSource(controller);
+      final old = source.chats().single;
+      final close = find.byKey(const ValueKey('discord-oauth-close-session'));
+      final stale = tester.widget<OutlinedButton>(close).onPressed!;
+      await tester.ensureVisible(close);
+      await tester.pumpAndSettle();
+      await tester.tap(close);
+      await tester.pumpAndSettle();
+      expect(source.chats(), isEmpty);
+      expect(saved, isNotNull);
+      final resume = find.text('Resume @other');
+      await tester.ensureVisible(resume);
+      await tester.pumpAndSettle();
+      await tester.tap(resume);
+      await tester.pumpAndSettle();
+      expect(reviews, 1);
+      expect(source.chats(), hasLength(1));
+      stale();
+      old.open(tester.element(close));
+      await tester.pumpAndSettle();
+      expect(find.text('Maple'), findsNothing);
+      final signOut = tester
+          .widget<OutlinedButton>(
+            find.byKey(const ValueKey('discord-oauth-sign-out')),
+          )
+          .onPressed!;
+      source.chats().single.open(tester.element(close));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Maple'));
+      await tester.pumpAndSettle();
+      expect(find.text('My membership'), findsOneWidget);
+      signOut();
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      expect(source.chats(), isEmpty);
+      expect(find.text('Maple'), findsNothing);
+      expect(find.text('Load server icon'), findsNothing);
+      expect(find.text('This account is no longer available.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
   );
@@ -446,13 +630,23 @@ void main() {
       final icon = tester
           .widget<TextButton>(find.byKey(const ValueKey('discord-server-icon')))
           .onPressed!;
+      final member = find.byKey(const ValueKey('discord-member-avatar'));
+      expect(
+        member,
+        DiscordDirectory.features.memberAvatar ? findsOneWidget : findsNothing,
+      );
+      final oldPhoto = DiscordDirectory.features.memberAvatar
+          ? tester.widget<TextButton>(member).onPressed
+          : null;
       accounts.add(account.selection);
       stale();
       icon();
+      oldPhoto?.call();
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('Load server icon'), findsNothing);
       expect(find.text('Load profile photo'), findsNothing);
+      expect(find.text('Load server profile photo'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     skip: !DiscordDirectory.available,
@@ -841,6 +1035,17 @@ void main() {
         expect(find.text('Ban members'), findsNothing);
       } else {
         expect(find.text('My server permissions'), findsNothing);
+      }
+      final onboarding = find.text('Finish onboarding in Discord.');
+      if (DiscordDirectory.features.membershipStatus) {
+        expect(onboarding, findsOneWidget);
+        expect(find.textContaining('AutoMod blocked'), findsOneWidget);
+        expect(
+          find.textContaining('suspended during the timeout'),
+          findsOneWidget,
+        );
+      } else {
+        expect(onboarding, findsNothing);
       }
       expect(row.matches('manage channels'), isFalse);
       await tester.pumpWidget(const SizedBox.shrink());

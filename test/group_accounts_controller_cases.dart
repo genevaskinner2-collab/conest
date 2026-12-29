@@ -484,6 +484,96 @@ void _groupAccountsControllerTests() {
       },
     );
 
+    // A linked but still unprojected phone has no feature flags until its
+    // own announcement arrives. Supply that event before exercising retries.
+    Future<void> phoneReadyForAnnouncements(
+      MessengerController bob,
+      String id,
+      String phone,
+    ) async {
+      final profile = bob.groups.single.memberProfileFor(phone)!;
+      const feature = ApplicationCapability.groupAccountsV1;
+      if (!profile.featureCapabilities.contains(feature)) {
+        await bob.handleGroupDevicesForTesting(id, phone, {
+          'announce': profile
+              .copyWith(
+                featureCapabilities: [...profile.featureCapabilities, feature],
+                featureCapabilityVersion: 1,
+              )
+              .toJson(),
+        });
+      }
+      expect(
+        bob.groups.single.memberProfileFor(phone)?.featureCapabilities,
+        contains(feature),
+      );
+      await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+    }
+
+    test(
+      'M29 offline announcements resume with only the latest recipients',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        final bob = t.bob;
+        final id = t.groupId;
+        final others = [t.alice.identity!.deviceId, t.carol.identity!.deviceId];
+        final phone = t.phone.identity!.deviceId;
+        await phoneReadyForAnnouncements(bob, id, phone);
+        bob.onConnectivityChanged(interfaceLabel: 'none');
+        var offlineSends = 0;
+        await bob.announceDeviceListForTesting(id, (_, _) async {
+          offlineSends++;
+        });
+        expect(offlineSends, 0);
+        expect(
+          bob.waitingForDeviceListForTesting(id),
+          unorderedEquals([...others, phone]),
+        );
+        await bob.revokeAccountDevice(phone);
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        expect(bob.waitingForDeviceListForTesting(id), unorderedEquals(others));
+        bob.onConnectivityChanged(interfaceLabel: 'wifi');
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        expect(bob.waitingForDeviceListForTesting(id), isEmpty);
+        final peers = [t.alice, t.carol];
+        bool updated() =>
+            peers.every((peer) => !peer.groups.single.hasActiveMember(phone));
+        await settle(peers, until: updated, rounds: 100);
+        expect(updated(), isTrue);
+      },
+    );
+
+    test(
+      'M29 a reconnect during a failed announcement retries only that peer once',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(ownerWrites: false);
+        final bob = t.bob;
+        final id = t.groupId;
+        final interrupted = t.alice.identity!.deviceId;
+        final refused = t.carol.identity!.deviceId;
+        final healthy = t.phone.identity!.deviceId;
+        await phoneReadyForAnnouncements(bob, id, healthy);
+        final attempts = <String, int>{};
+        await bob.announceDeviceListForTesting(id, (peer, _) async {
+          attempts[peer] = (attempts[peer] ?? 0) + 1;
+          if (peer == interrupted) {
+            if (attempts[peer] == 1) {
+              bob.onConnectivityChanged(interfaceLabel: 'wifi');
+            }
+            throw TimeoutException('Unavailable');
+          }
+          if (peer == refused) throw NoAllowedRouteException('Disabled');
+        });
+        expect(attempts, {interrupted: 2, refused: 1, healthy: 1});
+        expect(bob.waitingForDeviceListForTesting(id), isEmpty);
+      },
+    );
+
     test(
       'M29 a newer signed revocation supersedes a busy announcement',
       timeout: const Timeout(Duration(minutes: 3)),
@@ -1731,6 +1821,85 @@ void _groupAccountsControllerTests() {
       });
     }
 
+    test('M29 a live text arriving during a scan gets a fresh pull', () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      Future<MessengerController> member(String name) async {
+        final c = await _createController(
+          relayClient: relay,
+          displayName: name,
+          internetRelayHost: null,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(c.dispose);
+        await c.updateGlobalConnectivity(_irohOnlyConnectivity);
+        c.groupHistoryTimerForTesting = (_, run) =>
+            Timer(const Duration(hours: 1), run);
+        return c;
+      }
+
+      final alice = await member('Alice');
+      final bob = await member('Bob');
+      await _pairControllers(alice, bob);
+      final scheduled = <Future<void> Function()>[];
+      bob.groupHistoryTimerForTesting = (_, run) {
+        final timer = Timer(const Duration(hours: 1), run);
+        scheduled.add(() {
+          timer.cancel();
+          return run();
+        });
+        return timer;
+      };
+      final group = await alice.createGroup(
+        title: 'Overlap',
+        members: [alice.contacts.single],
+      );
+      await _waitForIroh(() => scheduled.isNotEmpty);
+      await scheduled.removeAt(0)();
+      final author = alice.identity!;
+      final recipient = bob.identity!;
+      Future<int> scan() => bob.synchronizeGroupHistory(
+        groupId: group.groupId,
+        peerDeviceId: author.deviceId,
+        passOn: false,
+      );
+      // Measure one complete empty scan. Hold the final reply of the
+      // identical next scan after its inventory has already been prepared.
+      final held = Completer<RelayEnvelope>();
+      var replies = 0;
+      int? holdAt;
+      network.holdEnvelope = (envelope) async {
+        if (envelope.kind == 'group_history' &&
+            envelope.senderDeviceId == author.deviceId &&
+            envelope.recipientDeviceId == recipient.deviceId &&
+            ++replies == holdAt) {
+          held.complete(envelope);
+          return true;
+        }
+        return false;
+      };
+      expect(await scan(), 0);
+      expect(replies, greaterThan(0));
+      holdAt = replies;
+      replies = 0;
+      final earlier = scan();
+      final response = await held.future.timeout(const Duration(seconds: 10));
+      const text = 'after the scan';
+      await alice.sendGroupMessage(groupId: group.groupId, body: text);
+      await _waitForIroh(() => scheduled.isNotEmpty);
+      ChatMessage row(MessengerController c) =>
+          c.messagesForGroup(group.groupId).singleWhere((m) => m.body == text);
+      expect(row(bob).groupHistoryClaimed, isTrue);
+      final followUp = scheduled.single();
+      network.inject(recipient, author.irohEndpointId!, response);
+      expect(await earlier, 0);
+      await followUp;
+      final event = row(alice).verifiedGroupHistoryEventId;
+      expect(event, isNotNull);
+      expect(row(bob).verifiedGroupHistoryEventId, event);
+      expect(replies, greaterThan(holdAt));
+    });
+
     test(
       'on slow routes one device of an account gets a message and passes it '
       'on to the other',
@@ -1738,6 +1907,17 @@ void _groupAccountsControllerTests() {
       () async {
         final t = await joinedPhone();
         final all = [t.alice, t.bob, t.carol, t.phone];
+        final phone = t.phone.identity!.deviceId;
+        // A projected sibling may become visible before the signed member
+        // list has reached the sender and the chosen gateway.
+        bool projected() => all.every((peer) {
+          final group = peer.groups.single;
+          return group.memberDeviceIds.contains(phone) &&
+              group.membershipVersion ==
+                  t.alice.groups.single.membershipVersion;
+        });
+        if (!projected()) await settle(all, until: projected);
+        expect(projected(), isTrue);
         t.carol.setGatewayGraceForTesting(
           const Duration(days: 1),
           allSlow: true,
@@ -2044,60 +2224,106 @@ void _groupAccountsControllerTests() {
       },
     );
 
-    test(
-      'M29 a dropped sibling poke recovers on reach without a new message',
-      timeout: const Timeout(Duration(minutes: 3)),
-      () async {
-        final t = await joinedPhone();
-        final id = t.groupId;
-        final desk = t.bob.identity!.deviceId;
-        final phone = t.phone.identity!.deviceId;
-        final endpoint = t.phone.identity!.irohEndpointId!;
-        final laptop = t.bob.identity!.irohEndpointId!;
-        final peers = [t.alice, t.bob, t.carol, t.phone];
-        final author = t.carol.identity!.deviceId;
-        t.bob.setPassOnStepForTesting(Duration.zero);
-        t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
-        for (final peer in [t.alice, t.bob, t.carol]) {
-          final other = peer.identity!.irohEndpointId!;
-          t.network.blockedPairs
-            ..add((other, endpoint))
-            ..add((endpoint, other));
-        }
-        const body = 'from the retained journal';
-        await t.carol.sendGroupMessage(groupId: id, body: body);
-        await t.bob.synchronizeGroupHistory(groupId: id, peerDeviceId: author, passOn: false);
-        bool pending() => t.bob.needsGroupCatchUpForTesting(id, phone);
-        await settle(peers, until: pending, rounds: 100);
-        expect(pending(), isTrue);
-        expect(t.phone.messagesForGroup(id).where((m) => m.body == body), isEmpty);
-        // Only the sibling link returns. The author and the owner are
-        // still unavailable, and a live copy cannot supply the message.
+    Future<void> recoverDroppedPoke({required bool reconnect}) async {
+      final t = await joinedPhone();
+      final id = t.groupId;
+      final desk = t.bob.identity!.deviceId;
+      final phone = t.phone.identity!.deviceId;
+      final endpoint = t.phone.identity!.irohEndpointId!;
+      final laptop = t.bob.identity!.irohEndpointId!;
+      final peers = [t.alice, t.bob, t.carol, t.phone];
+      final author = t.carol.identity!.deviceId;
+      t.bob.setPassOnStepForTesting(Duration.zero);
+      if (reconnect) {
+        final prefs = t.bob.identity!.connectivity;
+        await t.bob.updateGlobalConnectivity(
+          prefs.copyWith(
+            ownDeviceSync: prefs.ownDeviceSync.withCategory(
+              SyncCategory.contacts,
+              SyncAmount.off,
+            ),
+          ),
+        );
+      }
+      t.relay.shouldFailStore = (_, _, _, target, _) => target == phone;
+      for (final peer in [t.alice, t.bob, t.carol]) {
+        final other = peer.identity!.irohEndpointId!;
         t.network.blockedPairs
-          ..remove((laptop, endpoint))
-          ..remove((endpoint, laptop));
-        t.network.holdEnvelope = (envelope) async =>
-            envelope.recipientDeviceId == phone && envelope.kind == 'group_message';
+          ..add((other, endpoint))
+          ..add((endpoint, other));
+      }
+      const body = 'from the retained journal';
+      await t.carol.sendGroupMessage(groupId: id, body: body);
+      await t.bob.synchronizeGroupHistory(
+        groupId: id,
+        peerDeviceId: author,
+        passOn: false,
+      );
+      bool pending() => t.bob.needsGroupCatchUpForTesting(id, phone);
+      await settle(peers, until: pending, rounds: 100);
+      expect(pending(), isTrue);
+      expect(
+        t.phone.messagesForGroup(id).where((m) => m.body == body),
+        isEmpty,
+      );
+      // Only the sibling link returns. The author and the owner are
+      // still unavailable, and a live copy cannot supply the message.
+      t.network.blockedPairs
+        ..remove((laptop, endpoint))
+        ..remove((endpoint, laptop));
+      t.network.holdEnvelope = (envelope) async =>
+          envelope.recipientDeviceId == phone &&
+          envelope.kind == 'group_message';
+      if (reconnect) {
+        t.bob.onConnectivityChanged(interfaceLabel: 'none');
+        await Future<void>.delayed(Duration.zero);
+        expect(pending(), isTrue);
+        t.bob.onConnectivityChanged(interfaceLabel: 'wifi');
+      } else {
         await t.phone.sendAccountSyncForTesting(desk, {
           'type': 'reach',
           'heard': <String, int>{},
         });
-        await settle(
-          peers,
-          until: () => !pending() && t.phone.messagesForGroup(id).any(
-            (m) => m.body == body && m.groupHistoryClaimed == false,
-          ),
-          rounds: 250,
-        );
-        expect(pending(), isFalse);
-        final row = t.phone.messagesForGroup(id).singleWhere((m) => m.body == body);
-        expect(row.senderDeviceId, author);
-        expect(row.groupHistoryClaimed, isFalse);
-        expect(row.groupHistoryEventId, t.carol.messagesForGroup(id)
-            .singleWhere((m) => m.body == body).groupHistoryEventId);
-        await t.phone.synchronizeGroupHistory(groupId: id, peerDeviceId: desk);
-        expect(t.phone.messagesForGroup(id).where((m) => m.body == body), hasLength(1));
-      },
+      }
+      await settle(
+        peers,
+        until: () =>
+            !pending() &&
+            t.phone
+                .messagesForGroup(id)
+                .any((m) => m.body == body && m.groupHistoryClaimed == false),
+        rounds: 250,
+      );
+      expect(pending(), isFalse);
+      final row = t.phone
+          .messagesForGroup(id)
+          .singleWhere((m) => m.body == body);
+      expect(row.senderDeviceId, author);
+      expect(row.groupHistoryClaimed, isFalse);
+      expect(
+        row.groupHistoryEventId,
+        t.carol
+            .messagesForGroup(id)
+            .singleWhere((m) => m.body == body)
+            .groupHistoryEventId,
+      );
+      await t.phone.synchronizeGroupHistory(groupId: id, peerDeviceId: desk);
+      expect(
+        t.phone.messagesForGroup(id).where((m) => m.body == body),
+        hasLength(1),
+      );
+    }
+
+    test(
+      'M29 a dropped sibling poke recovers on reach without a new message',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => recoverDroppedPoke(reconnect: false),
+    );
+
+    test(
+      'M29 a dropped sibling poke recovers on reconnect with contacts off',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () => recoverDroppedPoke(reconnect: true),
     );
 
     test(

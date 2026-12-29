@@ -16,6 +16,7 @@ part 'matrix_draft.dart';
 part 'matrix_notifications.dart';
 part 'matrix_roster.dart';
 part 'matrix_recent.dart';
+part 'matrix_typing_share.dart';
 
 /// What [MatrixClientService] needs from the native client; tests supply a
 /// fake.
@@ -473,6 +474,7 @@ class MatrixClientService extends ChangeNotifier {
   final Future<void> Function(String id)? dismissNotification;
   bool _notificationSupport = false;
   bool _roomAlerts = false;
+  bool _shareTyping = false;
   Object? _notificationChange;
   Object? _notificationStop;
   _MatrixNotifications? _notices;
@@ -899,6 +901,7 @@ class MatrixClientService extends ChangeNotifier {
       _threads = _messageCommands && started['threads'] == 1;
       _notificationSupport = started['notifications'] == 1;
       _roomAlerts = started['roomAlerts'] == 1;
+      _shareTyping = started['shareTyping'] == 1;
       if (supportsNotifications) _notices = _MatrixNotifications(this);
       _directHandoffs = started['directHandoffs'] == 1;
       _reviewedLeave = started['reviewedLeave'] == 1;
@@ -1003,6 +1006,7 @@ class MatrixClientService extends ChangeNotifier {
     _notices = null;
     _notificationSupport = false;
     _roomAlerts = false;
+    _shareTyping = false;
     _notificationStop = null;
     _notificationChange = null;
     _roomRefresh?.cancel();

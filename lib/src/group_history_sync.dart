@@ -20,7 +20,7 @@ final class GroupHistoryWorkBudget extends StateError {
   final int imported;
 }
 
-typedef _TextProof = ({
+typedef _ForwardProof = ({
   GroupHistoryEvent event,
   bool Function(String recipient) allows,
 });
@@ -463,40 +463,46 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
 
   // Only concurrent deliveries share decryption and signature verification.
   // Never reuse a result across attempts, even if the journal is unchanged.
-  final _textProofs =
-      <(GroupMembershipHistory, int?, String), Future<_TextProof?>>{};
+  final _forwardProofs =
+      <
+        (GroupMembershipHistory, int?, GroupEventKind, String),
+        Future<_ForwardProof?>
+      >{};
 
-  Future<_TextProof?> _textProof(
+  Future<_ForwardProof?> _forwardProof(
     GroupMembershipHistory history,
+    GroupEventKind kind,
     String eventId,
   ) {
-    final key = (history, history.view?.epoch, eventId);
-    final existing = _textProofs[key];
+    final key = (history, history.view?.epoch, kind, eventId);
+    final existing = _forwardProofs[key];
     if (existing != null) return existing;
     final current = membershipGuard();
 
-    Future<_TextProof?> verify() async {
+    Future<_ForwardProof?> verify() async {
       final rows = await journal.readEvents([eventId]);
       if (!current() || rows.length != 1) return null;
       final event = rows.single;
+      final outgoing = kind == GroupEventKind.message;
       if (event.eventId != eventId ||
-          event.kind != GroupEventKind.message ||
-          event.authorDeviceId != localDeviceId) {
+          event.groupId != history.groupId ||
+          event.kind != kind ||
+          (outgoing && event.authorDeviceId != localDeviceId)) {
         return null;
       }
       final allows = await history.forwardingAuthority(
         event,
         carrierDeviceId: localDeviceId,
-        originalGrant: true,
+        originalGrant: outgoing,
       );
       return allows != null && current()
           ? (event: event, allows: allows)
           : null;
     }
 
-    if (_textProofs.length >= 32) return verify();
-    return _textProofs[key] = verify().whenComplete(() {
-      _textProofs.remove(key);
+    if (_forwardProofs.length >= 32) return verify();
+    return _forwardProofs[key] = verify().whenComplete(() {
+      _forwardProofs.remove(key);
     });
   }
 
@@ -529,7 +535,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         return null;
       }
     } else {
-      final proof = await _textProof(history, eventId);
+      final proof = await _forwardProof(
+        history,
+        GroupEventKind.message,
+        eventId,
+      );
       if (!current() || proof == null) return null;
       final event = proof.event;
       if (event.payload['messageId'] != message.id ||
@@ -544,6 +554,36 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       }
     }
     return current() ? current : null;
+  }
+
+  /// The signature and carrier check can be shared by concurrent reads.
+  /// Each recipient still needs its own current admission. A file can be
+  /// served by a member other than the original author.
+  Future<({GroupHistoryEvent event, bool Function() current})?>
+  storedFileAuthority(
+    String eventId,
+    String recipient,
+    DeviceListView? expectedView, {
+    required bool requireLocal,
+  }) async {
+    final history = _membership;
+    if (behind || !identical(history.view, expectedView)) return null;
+    final current = membershipGuard();
+    final proof = await _forwardProof(
+      history,
+      GroupEventKind.attachment,
+      eventId,
+    );
+    if (proof == null ||
+        !current() ||
+        (requireLocal &&
+            recipient != localDeviceId &&
+            !proof.allows(localDeviceId)) ||
+        !proof.allows(recipient) ||
+        !current()) {
+      return null;
+    }
+    return (event: proof.event, current: current);
   }
 
   /// Keep the exact signed history used by canForward across later waits.

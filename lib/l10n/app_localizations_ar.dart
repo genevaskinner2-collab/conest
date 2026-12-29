@@ -9,11 +9,29 @@ class AppLocalizationsAr extends AppLocalizations {
   AppLocalizationsAr([String locale = 'ar']) : super(locale);
 
   @override
+  String get savedRecoveryExport => 'حفظ إيصال الاسترداد';
+
+  @override
+  String get savedRecoveryExportHelp =>
+      'يستعيد هذا الملف المشفّر سجل الحذف في الرسائل المحفوظة. لا يحتوي على رسائل أو مفاتيح. احتفظ به منفصلًا عن النسخة الاحتياطية المطابقة للملف الشخصي. احفظ إيصالًا جديدًا بعد كل حذف.';
+
+  @override
+  String get savedRecoverySaved => 'تم حفظ إيصال الاسترداد.';
+
+  @override
+  String get savedRecoveryExportFailed =>
+      'تعذّر حفظ إيصال تم التحقق منه. اختر ملفًا جديدًا خارج مجلد الملف الشخصي ثم أعد المحاولة.';
+
+  @override
+  String get savedRecoveryExportChanged =>
+      'تغيّر الملف الشخصي أثناء التصدير. احفظ إيصال استرداد جديدًا.';
+
+  @override
   String get savedRecoveryLocked => 'الخزنة مقفلة';
 
   @override
   String get savedRecoveryInstructions =>
-      'تعذّر على Conest التحقق مما حذفته من الرسائل المحفوظة. استعد الخزنة وملفات الاسترداد المطابقة لها، ثم اختر أحدث إيصال استرداد احتفظت به بشكل منفصل.';
+      'تعذّر على Conest التحقق مما حذفته من الرسائل المحفوظة. استعد النسخة الاحتياطية المطابقة للملف الشخصي ثم اختر أحدث إيصال استرداد احتفظت به بشكل منفصل. تتطلب الإيصالات القديمة أيضًا ملفات الاسترداد الأصلية.';
 
   @override
   String get savedRecoveryChoose => 'اختيار إيصال الاسترداد';
@@ -6655,6 +6673,14 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'التنزيلات';
+
+  @override
+  String get telegramPollGuidance =>
+      'أضف من إجابتين إلى 10 إجابات مختلفة، بحد أقصى 100 حرف لكل إجابة. يمكن لكل شخص اختيار إجابة واحدة.';
+
+  @override
+  String get telegramPollUnconfirmed =>
+      'لم يتم تأكيد الإرسال. تحقق من المحادثة قبل الإرسال مجددًا.';
 
   @override
   String get telegramAnonymousPoll => 'استطلاع مجهول الهوية';

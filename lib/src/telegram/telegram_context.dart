@@ -24,6 +24,7 @@ final class TelegramMessageContext {
   TelegramClient get client => history.client;
   TgChat get chat => history.chat;
   VoidCallback? onRetired;
+  late final media = TelegramHistoryMedia._(this);
   List<TgMessage> _rows = const [];
   int _focus = 0;
   bool _before = true;
@@ -153,6 +154,8 @@ final class TelegramMessageContext {
       history.close();
     }
     _rows = const [];
+    media._replace(_rows);
+    media.dispose();
     final notify = onRetired;
     onRetired = null;
     notify?.call();
@@ -165,7 +168,9 @@ final class TelegramMessageContext {
     bool? towardsOlder,
   }) async {
     bool active() => current && stillCurrent();
-    if (!active() || client._earlierPending || history._busy) return false;
+    if (!active() || client._earlierPending || history._busy || media.busy) {
+      return false;
+    }
     final expected = switch (towardsOlder) {
       true when older => _rows.last,
       false when newer => _rows.first,
@@ -240,6 +245,7 @@ final class TelegramMessageContext {
         _after = true;
         _focus = next.indexOf(target);
         _rows = List.unmodifiable(next);
+        media._replace(_rows);
       }
       return true;
     } catch (_) {

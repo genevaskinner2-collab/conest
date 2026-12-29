@@ -25,6 +25,79 @@ void main() {
     totalPending: total,
   );
 
+  test(
+    'M45 ingress keeps endpoint and total consumption across clock corrections',
+    () {
+      final mode = Platform.environment['CONEST_MESH_INGRESS_NATIVE'];
+      if (mode != null) expect(MeshOwner.isIngressNative, mode == '1');
+      var tick = 17;
+      final ledger = ForwardIngress(elapsedMicros: () => tick);
+      final before = tomorrow.subtract(const Duration(microseconds: 1));
+      expect(ledger.take('peer-0', before), isTrue);
+      for (var peer = 0; peer < 10; peer++) {
+        final id = 'peer-$peer';
+        for (var i = peer == 0 ? 1 : 0; i < 60; i++) {
+          expect(ledger.take(id, i.isEven ? tomorrow : today), isTrue);
+        }
+        expect(ledger.take(id, today), isFalse);
+        expect(ledger.take(id, tomorrow), isFalse);
+      }
+      expect(ledger.take('other', tomorrow), isFalse);
+      tick++;
+      for (var i = 0; i < 60; i++) {
+        expect(ledger.take('peer-0', today), isTrue);
+      }
+      expect(ledger.take('peer-0', before), isFalse);
+      // A clock source restart or duplicate boundary must not refill again.
+      tick = 0;
+      expect(ledger.take('peer-0', today), isFalse);
+      tick = 17;
+      expect(ledger.take('other', today), isFalse);
+      tick = 18;
+      expect(ledger.take('peer-0', tomorrow), isFalse);
+      expect(ledger.take('other', today), isTrue);
+      tick += Duration.microsecondsPerMinute - 1;
+      expect(ledger.take('peer-0', tomorrow), isFalse);
+      tick++;
+      expect(ledger.take('peer-0', today), isTrue);
+    },
+  );
+
+  test(
+    'M45 holder admission checks both directions against current membership',
+    () {
+      final mode = Platform.environment['CONEST_MESH_PEER_NATIVE'];
+      if (mode != null) expect(MeshOwner.isPeerNative, mode == '1');
+      for (final side in ForwardSide.values) {
+        for (var flags = 0; flags < 1024; flags++) {
+          final allowed = MeshOwner.forwardAllowed(
+            side,
+            known: flags & 1 != 0,
+            active: flags & 2 != 0,
+            sibling: flags & 4 != 0,
+            listed: flags & 8 != 0,
+            revoked: flags & 16 != 0,
+            removed: flags & 32 != 0,
+            currentLink: flags & 64 != 0,
+            localConfirmed: flags & 128 != 0,
+            sharing: flags & 256 != 0,
+            consent: flags & 512 != 0,
+          );
+          final hint = flags & (1 | 4 | 8 | 16 | 32) == 0;
+          final ordinary = flags & 31 == 3;
+          final member = flags & (31 | 64) == 79;
+          final private = member && flags & (128 | 256) == 384;
+          final optedIn = flags & 512 != 0;
+          expect(allowed, switch (side) {
+            ForwardSide.destination => hint || ordinary || member,
+            ForwardSide.request => (ordinary && optedIn) || private,
+            ForwardSide.reply => (ordinary || private) && optedIn,
+          });
+        }
+      }
+    },
+  );
+
   test('M45 forwarding counts persist per sender across UTC rollover', () {
     final mode = Platform.environment['CONEST_MESH_FORWARD_NATIVE'];
     if (mode != null) expect(MeshOwner.isForwardNative, mode == '1');

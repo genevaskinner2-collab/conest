@@ -331,6 +331,38 @@ class _SavedIndex {
 // contain the same cumulative set. The small independent floor and the
 // encrypted vault contain a minimum generation and exact-set commitment.
 // A legacy vault rewrite can drop only the latter. No clock decides order.
+/// Only encrypted records cross the export boundary. An open picker must
+/// not publish a stale deletion set after a profile change or another edit.
+final class SavedRecoveryExport {
+  SavedRecoveryExport._(this.bytes, this._profile, this._current);
+
+  final Uint8List bytes;
+  final Directory _profile;
+  final bool Function() _current;
+
+  bool get current => _current();
+
+  /// Desktop pickers choose a destination. Reserve a new file, regardless
+  /// of whether the native picker offered to replace an existing one.
+  Future<void> saveNew(File destination) async {
+    if (!current) throw SavedRecoveryRequired();
+    final parent = Directory(await destination.parent.resolveSymbolicLinks());
+    for (var dir = parent; ; dir = dir.parent) {
+      if (await FileSystemEntity.identical(dir.path, _profile.path)) {
+        throw SavedRecoveryRequired();
+      }
+      if (dir.path == dir.parent.path) break;
+    }
+    if (!current) throw SavedRecoveryRequired();
+    await destination.create(exclusive: true);
+    if (!current) throw SavedRecoveryRequired();
+    await destination.writeAsBytes(bytes, flush: true);
+    if (!current) throw SavedRecoveryRequired();
+  }
+}
+
+typedef _SavedProof = ({String marker, _SavedIndex? set});
+
 class _SavedFiles {
   _SavedFiles(this.file, this.owner, this.profile, this.key, {this.onMarker});
   final void Function(String)? onMarker;
@@ -456,39 +488,91 @@ class _SavedFiles {
     return before;
   }
 
+  // CSR1 frames a separately sealed V2 receipt and its exact V2 set.
+  // Both roles authenticate owner and profile. The receipt commits the
+  // ordered set, generation and lineage. No vault or keys are included.
+  static const _package = [67, 83, 82, 1];
+  static const _limit = 6 + 512 + _SavedIndex.maxBytes + 512;
+
+  Future<Uint8List> package(_SavedIndex index) async {
+    final proof = await seal(index.marker, bound: true, recovery: true);
+    final set = await seal(index.body);
+    if (proof.length > 512 || set.length > _SavedIndex.maxBytes + 512) {
+      throw SavedRecoveryRequired();
+    }
+    final result = Uint8List(6 + proof.length + set.length)
+      ..setAll(0, _package)
+      ..[4] = proof.length >> 8
+      ..[5] = proof.length & 255
+      ..setAll(6, proof)
+      ..setAll(6 + proof.length, set);
+    return result.asUnmodifiableView();
+  }
+
+  Future<_SavedProof> readRetained(File retained) async {
+    if (!await retained.exists()) throw SavedRecoveryRequired();
+    // A file from the active receipt rotation rolls back with this vault.
+    // Resolve aliases before any repair can replace a local witness.
+    final external = File(await retained.resolveSymbolicLinks());
+    for (final suffix in ['', '.tmp', '.replace-old']) {
+      final local = File('${receipt.path}$suffix');
+      if (await local.exists() &&
+          await FileSystemEntity.identical(
+            external.path,
+            await local.resolveSymbolicLinks(),
+          )) {
+        throw SavedRecoveryRequired();
+      }
+    }
+    final input = await external.open();
+    final Uint8List bytes;
+    try {
+      final length = await input.length();
+      if (length > _limit) throw SavedRecoveryRequired();
+      bytes = await input.read(length + 1);
+      if (bytes.length != length) throw SavedRecoveryRequired();
+    } finally {
+      await input.close();
+    }
+    Uint8List proof = bytes;
+    _SavedIndex? set;
+    if (bytes.length >= 6 && listEquals(bytes.sublist(0, 4), _package)) {
+      final size = bytes[4] << 8 | bytes[5];
+      final split = 6 + size;
+      if (size > 512 || split >= bytes.length ||
+          bytes.length - split > _SavedIndex.maxBytes + 512) {
+        throw SavedRecoveryRequired();
+      }
+      proof = Uint8List.sublistView(bytes, 6, split);
+      final (body, _) = await _decrypt(
+        Uint8List.sublistView(bytes, split), bound: false, allowV1: false,
+      );
+      set = _SavedIndex.decode(owner, jsonDecode(utf8.decode(body)), legacy: false);
+    }
+    if (proof.length > 512) throw SavedRecoveryRequired();
+    final (clear, _) = await _decrypt(
+      proof, bound: true, allowV1: false, recovery: true,
+    );
+    final expected = jsonDecode(utf8.decode(clear));
+    if (expected is! String || (set != null && set.marker != expected)) {
+      throw SavedRecoveryRequired();
+    }
+    return (marker: expected, set: set);
+  }
+
+  bool _needExactReceipt = false;
+
   Future<bool> verifyReceipt(
     _SavedIndex index,
     IdentityRecord me, {
     required bool requireLocal,
-    File? retained,
+    String? retained,
   }) async {
     if (retained != null) {
-      // Validate the independently retained lower bound before repairing
-      // any local copies. Only a cumulative extension may be newer.
-      if (!await retained.exists()) throw SavedRecoveryRequired();
-      // A file from the active receipt rotation rolls back with this vault.
-      // Resolve aliases before any repair can replace a local witness.
-      final external = File(await retained.resolveSymbolicLinks());
-      for (final suffix in ['', '.tmp', '.replace-old']) {
-        final local = File('${receipt.path}$suffix');
-        if (await local.exists() &&
-            await FileSystemEntity.identical(
-              external.path,
-              await local.resolveSymbolicLinks(),
-            )) {
-          throw SavedRecoveryRequired();
-        }
-      }
-      final (expected, _) = await read(
-        external,
-        bound: true,
-        allowV1: false,
-        recovery: true,
-      );
-      index.requireMarker(expected, onAhead: onMarker);
-      // The local receipt or replica repair can still fail below. An
-      // already matched independent proof remains binding on the retry.
-      onMarker?.call(expected as String);
+      index.requireMarker(retained, onAhead: onMarker);
+      // A receipt-only anchor must be independently present here before
+      // any selected lineage can bind future attempts in this session.
+      if (!_needExactReceipt) onMarker?.call(retained);
     }
     var current = false;
     var pending = false;
@@ -537,6 +621,10 @@ class _SavedFiles {
       }
     }
     if (!found && requireLocal) throw SavedRecoveryRequired();
+    if (_needExactReceipt) {
+      if (!current || retained == null) throw SavedRecoveryRequired();
+      onMarker?.call(retained);
+    }
     return current && !pending;
   }
 
@@ -599,6 +687,7 @@ class _SavedFiles {
     String? marker, {
     _SavedIndex? committed,
     List<String>? observed,
+    _SavedIndex? supplement,
   }) async {
     final slots = List.filled(10, SavedEvidence.missing);
     final sets = <int, _SavedIndex>{};
@@ -665,6 +754,16 @@ class _SavedFiles {
         }
       }
     }
+    var paired = SavedSupplement.none;
+    if (supplement != null) {
+      if (newest == null || supplement.generation >= newest.generation) {
+        newest = supplement;
+        paired = SavedSupplement.current;
+      } else {
+        if (!newest.covers(supplement)) throw SavedRecoveryRequired();
+        paired = SavedSupplement.older;
+      }
+    }
     if (newest == null) {
       if (markers.isNotEmpty) throw SavedRecoveryRequired();
     } else {
@@ -684,7 +783,8 @@ class _SavedFiles {
             : SavedEvidence.older;
       }
     }
-    final plan = SavedReplicaPlan.resolve(slots);
+    final plan = SavedReplicaPlan.resolve(slots, supplement: paired);
+    _needExactReceipt = plan == SavedRecovery.verifyLocalReceipt;
     _primaryFirst = plan == SavedRecovery.primaryFirst;
     switch (plan) {
       case SavedRecovery.lock:
@@ -695,6 +795,11 @@ class _SavedFiles {
       case SavedRecovery.migrate:
         if (newest != null || legacy == null) throw SavedRecoveryRequired();
         return (legacy, true);
+      case SavedRecovery.verifyLocalReceipt:
+        if (newest == null || paired != SavedSupplement.current) {
+          throw SavedRecoveryRequired();
+        }
+        return (newest, true);
       case SavedRecovery.intact:
       case SavedRecovery.primaryFirst:
       case SavedRecovery.mirrorFirst:
@@ -781,6 +886,48 @@ extension SavedDeletionStore on VaultStore {
   /// Preserve it, but only replay when no deletion needs enforcement.
   bool get canReplayOpaqueSync =>
       !_savedLocked && (_savedIndex?.ids.isEmpty ?? true);
+
+  bool hasSavedRecovery(IdentityRecord me) =>
+      !_snapshotsClosed &&
+      _clearing == null &&
+      !_savedLocked &&
+      _joiningSavedFrom == null &&
+      _savedProfile == me.createdAt.microsecondsSinceEpoch &&
+      (_savedIndex?.matches(me) ?? false);
+
+  Future<SavedRecoveryExport> exportSavedRecovery(
+    IdentityRecord me, {
+    bool Function()? active,
+  }) => _ordered(() async {
+    final index = _savedIndex;
+    bool current() =>
+        (active == null || active()) &&
+        hasSavedRecovery(me) &&
+        identical(index, _savedIndex) &&
+        identical(index, _storedSavedIndex);
+    if (index == null || !current()) throw SavedRecoveryRequired();
+    final files = await _savedFiles(me, index.owner);
+    if (_checkedVaultPath != files.file.absolute.path ||
+        !await files.file.exists() || !current()) {
+      throw SavedRecoveryRequired();
+    }
+    // Validation only. Never publish or repair a replica on export.
+    try {
+      final (disk, repair) = await files.resolve(null, committed: index);
+      if (repair || disk?.marker != index.marker ||
+          !await files.verifyReceipt(index, me, requireLocal: true)) {
+        if (disk != null && disk.covers(index)) files.onMarker?.call(disk.marker);
+        throw SavedRecoveryRequired();
+      }
+      await _checkedFounder(index, me, files);
+    } catch (_) {
+      _savedLocked = true;
+      throw SavedRecoveryRequired();
+    }
+    final bytes = await files.package(index);
+    if (!current()) throw SavedRecoveryRequired();
+    return SavedRecoveryExport._(bytes, files.file.parent, current);
+  });
 
   bool suppressSaved(IdentityRecord me, String id) {
     final index = _savedIndex;
@@ -894,8 +1041,19 @@ extension SavedDeletionStore on VaultStore {
     final observed = <String>[?marker];
     try {
       files = found ? await _savedFiles(me, owner) : null;
+      _SavedProof? proof;
+      if (requiredSavedReceipt case final retained?) {
+        try {
+          proof = await files!.readRetained(retained);
+        } catch (_) {
+          // A malformed selection must not hide a newer authenticated
+          // local body from the lower bound retained across picker retries.
+          await files?.resolve(marker, observed: observed);
+          rethrow;
+        }
+      }
       final (loaded, repair) = files != null
-          ? await files.resolve(marker, observed: observed)
+          ? await files.resolve(marker, observed: observed, supplement: proof?.set)
           : (null, false);
       if (loaded == null &&
           (found || enableSavedDeletionTrial || pending != null)) {
@@ -938,7 +1096,7 @@ extension SavedDeletionStore on VaultStore {
           loaded,
           me,
           requireLocal: false,
-          retained: requiredSavedReceipt,
+          retained: proof?.marker,
         );
         _retiredFor = null;
         final predecessor = await _checkedFounder(loaded, me, files);

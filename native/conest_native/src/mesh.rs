@@ -64,6 +64,49 @@ pub extern "C" fn conest_mesh_owner_v1(flags: i64, choice: i64) -> i64 {
     }
 }
 
+/// Direction and facts about a single locally verified account membership.
+/// Returns -2 for unknown facts or directions.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_peer_v1(flags: i64, direction: i64) -> i64 {
+    use conest_core::mesh::{ForwardPeer, ForwardSide};
+    if !(0..=1023).contains(&flags) {
+        return -2;
+    }
+    let side = match direction {
+        0 => ForwardSide::Destination,
+        1 => ForwardSide::Request,
+        2 => ForwardSide::Reply,
+        _ => return -2,
+    };
+    let peer = ForwardPeer {
+        known: flags & 1 != 0,
+        active: flags & 2 != 0,
+        sibling: flags & 4 != 0,
+        listed: flags & 8 != 0,
+        revoked: flags & 16 != 0,
+        removed: flags & 32 != 0,
+        current_link: flags & 64 != 0,
+        local_confirmed: flags & 128 != 0,
+        sharing: flags & 256 != 0,
+        consent: flags & 512 != 0,
+    };
+    i64::from(peer.allows(side))
+}
+
+/// Return the accepted monotonic minute or -1. Only counters and an
+/// initial UTC phase are needed here. Endpoint identifiers stay local.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_ingress_v1(
+    origin: i64,
+    tick: i64,
+    phase: i64,
+    prior: i64,
+    total: i64,
+    endpoint: i64,
+) -> i64 {
+    conest_core::mesh::ingress_window(origin, tick, phase, prior, total, endpoint).unwrap_or(-1)
+}
+
 /// Previously enabled, disabled, inherited and same-link flags. Returns
 /// the retained queue scope or -2 on inconsistent claims.
 #[unsafe(no_mangle)]
@@ -285,6 +328,29 @@ pub unsafe extern "C" fn conest_mesh_window_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_abi_distinguishes_ordinary_and_private_consent() {
+        let allows = conest_mesh_peer_v1;
+        assert_eq!(allows(515, 1), 1);
+        assert_eq!(allows(523, 1), 0);
+        assert_eq!(allows(463, 1), 1);
+        assert_eq!(allows(463, 2), 0);
+        assert_eq!(allows(975, 2), 1);
+        assert_eq!(allows(1024, 0), -2);
+        assert_eq!(allows(1, -1), -2);
+        assert_eq!(allows(0, 3), -2);
+    }
+
+    #[test]
+    fn ingress_abi_never_truncates_counts_or_uses_negative_elapsed_time() {
+        let admit = conest_mesh_ingress_v1;
+        assert_eq!(admit(0, 0, 0, 0, 599, 59), 0);
+        assert_eq!(admit(0, 60_000_000, 0, 0, 600, 60), 1);
+        assert_eq!(admit(4, 3, 0, 0, 20, 2), -1);
+        assert_eq!(admit(0, 0, 0, 0, 1 << 32, 0), -1);
+        assert_eq!(admit(0, 0, 0, 0, 600, 1 << 32), -1);
+    }
 
     #[test]
     fn withdrawal_abi_rejects_ambiguous_permissions() {

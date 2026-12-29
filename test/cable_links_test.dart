@@ -78,6 +78,7 @@ class Rig {
       },
       enabled: () => enabled,
       isKnownDevice: knownDevices.contains,
+      contactAuthority: (id) => contactProofs[id] ?? id,
       groupAuthority: (id) => groupProofs[id],
       feedBeacon: (datagram, ifIndex) {
         beaconsFed++;
@@ -133,6 +134,7 @@ class Rig {
   void Function()? beforeId;
   void Function()? beforeClock;
   final groupProofs = <String, Object>{};
+  final contactProofs = <String, Object>{};
   final probes = <(String, String, String)>[];
   final confirmed = <LinkEntry>[];
   final dropped = <LinkEntry>[];
@@ -286,6 +288,77 @@ void main() {
   }
 
   group('cable discovery lifetime', () {
+    testWidgets('a mounted USB file renews once before its proof expires', (
+      tester,
+    ) async {
+      const peer = 'dev-peer';
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      rig.now = rig.now.add(const Duration(milliseconds: 83));
+      bool confirm(int port) => rig.links.onProbeReply(
+        rig.probes.last.$3,
+        peer,
+        replyPorts: LinkPorts(direct: port, binary: 1),
+      );
+      expect(confirm(6767), isTrue);
+      final entry = rig.confirmed.single;
+      final route = rig.links.candidateRoutes(peer).first;
+      expect(rig.links.probeElapsed(entry), const Duration(milliseconds: 83));
+      rig.now = rig.now.add(const Duration(minutes: 9));
+      for (var i = 0; i < 50; i++) {
+        expect(rig.links.filePortsFor(entry, mounted: true)?.direct, 6767);
+      }
+      await settle(tester);
+      expect(rig.probes, hasLength(2));
+      rig.now = rig.now.add(const Duration(minutes: 1, microseconds: 1));
+      expect(rig.links.filePortsFor(entry, mounted: true), isNull);
+      expect(CableLinks.routeCurrent(rig.links, route, peer), isTrue);
+      await settle(tester);
+      expect(rig.probes, hasLength(3));
+      expect(confirm(6770), isTrue);
+      expect(rig.links.filePortsFor(entry, mounted: true)?.direct, 6770);
+      expect(rig.links.probeElapsed(entry), isNull);
+      rig.links.dispose();
+    });
+
+    testWidgets('a re-pair retires the old challenge and queued cable store', (
+      tester,
+    ) async {
+      const peer = 'dev-peer';
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(
+        rig.links.onProbeReply(
+          rig.probes.single.$3,
+          peer,
+          replyPorts: const LinkPorts(direct: 6767),
+        ),
+        isTrue,
+      );
+      final entry = rig.confirmed.single;
+      final route = rig.links.candidateRoutes(peer).last;
+      expect(CableLinks.routeCurrent(rig.links, route, peer), isTrue);
+      expect(CableLinks.routeCurrent(rig.links, route, 'other'), isFalse);
+      expect(CableLinks.routeCurrent(null, route, peer), isFalse);
+      final replacement = Rig();
+      expect(CableLinks.routeCurrent(replacement.links, route, peer), isFalse);
+      expect(CableLinks.routeCurrent(null, entry.route, peer), isTrue);
+      replacement.links.dispose();
+      rig.now = rig.now.add(const Duration(seconds: 31));
+      rig.links.reprobeConfirmed();
+      final pending = rig.probes.last.$3;
+      expect(rig.links.awaitingReply(pending, peer), isTrue);
+      rig.contactProofs[peer] = Object();
+      expect(rig.links.awaitingReply(pending, peer), isFalse);
+      expect(rig.links.onProbeReply(pending, peer), isFalse);
+      expect(CableLinks.routeCurrent(rig.links, route, peer), isFalse);
+      expect(rig.links.candidateRoutes(peer), isEmpty);
+      expect(rig.links.filePortsFor(entry, mounted: true), isNull);
+      expect(rig.links.replacementFileEntry(peer), isNull);
+      expect(rig.links.freshHostsFor(peer), isEmpty);
+      rig.links.dispose();
+    });
+
     testWidgets('disabled IPv6 changes preserve the live USB file proof', (
       tester,
     ) async {
@@ -878,6 +951,7 @@ void main() {
       );
       expect(confirm(), isTrue);
       final entry = rig.confirmed.single;
+      final queued = rig.links.candidateRoutes(peer).first;
       rig.now = rig.now.add(const Duration(minutes: 9));
       for (var i = 0; i < 50; i++) {
         expect(rig.links.candidateRoutes(peer), hasLength(2));
@@ -896,6 +970,7 @@ void main() {
         isTrue,
       );
       expect(rig.links.candidateRoutes(peer), isEmpty);
+      expect(CableLinks.routeCurrent(rig.links, queued, peer), isFalse);
       expect(rig.links.isConfirmedAddress(peer, entry.address), isFalse);
       expect(rig.links.filePortsFor(entry), isNull);
       expect(rig.links.freshHostsFor(peer, healthyAt: (_) => rig.now), isEmpty);

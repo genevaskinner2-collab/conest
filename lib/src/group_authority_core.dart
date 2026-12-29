@@ -21,6 +21,8 @@ typedef GroupOwnerProjection = ({
 typedef _Native =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Decide = int Function(int, int, int, int, int, int, int);
+typedef _DeliveryNative = Int32 Function(Int32);
+typedef _Delivery = int Function(int);
 typedef _OwnerNative = Int64 Function(Pointer<Int64>, UintPtr);
 typedef _Owner = int Function(Pointer<Int64>, int);
 typedef _Electorate = ({
@@ -37,6 +39,7 @@ typedef _Authority = ({
   _Decide? change,
   _Decide? admission,
   _Decide admin,
+  _Delivery? delivery,
   _Owner? owner,
   _SignedAccounts? signed,
   _Decide? accountChange,
@@ -122,11 +125,25 @@ _Authority? _load() {
             admission(15, 1, 2, 4, 12, 4, 2) != 0)) {
       throw StateError('Group device admission ABI mismatch');
     }
+    const deliverySymbol = 'conest_group_delivery_v1';
+    final delivery = library.providesSymbol(deliverySymbol)
+        ? library.lookupFunction<_DeliveryNative, _Delivery>(
+            deliverySymbol,
+            isLeaf: true,
+          )
+        : null;
+    if (delivery != null &&
+        (delivery(41) != 0x808 ||
+            delivery(71) != 0x704 ||
+            delivery(128) != -1)) {
+      throw StateError('Group delivery ABI mismatch');
+    }
     return (
       elect: elect,
       change: change,
       admission: admission,
       admin: admin,
+      delivery: delivery,
       owner: _loadOwner(library),
       signed: _loadSignedAccounts(library),
       accountChange: _loadAccountChange(library),
@@ -149,6 +166,54 @@ class GroupAuthorityCore {
   static const adminProjectionDelay = Duration(hours: 24);
   static const _unknown = -0x8000000000000000;
   static const _maxTime = 8640000000000000000;
+
+  static bool get isDeliveryNative => _native?.delivery != null;
+
+  // Explicit ABI values are independent of DeliveryState declaration order.
+  static int deliveryBit(DeliveryState? state) => switch (state) {
+    null => 0,
+    DeliveryState.pending => 1,
+    DeliveryState.local => 2,
+    DeliveryState.relayed => 4,
+    DeliveryState.delivered => 8,
+    DeliveryState.read => 16,
+    DeliveryState.canceled => 32,
+    DeliveryState.failed => 64,
+  };
+
+  /// Distinct receipt states of one account. No device count or ordering
+  /// limit applies to old conversations or projected siblings.
+  static ({DeliveryState? best, int gateways}) accountDelivery(int states) {
+    if (states < 0 || states > 127) throw RangeError.range(states, 0, 127);
+    final native = _native?.delivery;
+    final int result;
+    if (native != null) {
+      result = native(states);
+    } else {
+      // Older libraries lack the per-account delivery decision.
+      final confirmed = states & (8 | 16);
+      final gateways = confirmed != 0 ? confirmed : states & (1 | 2 | 4);
+      var best = 0;
+      for (final bit in const [16, 8, 4, 2, 1, 64, 32]) {
+        if (states & bit == 0) continue;
+        best = bit;
+        break;
+      }
+      result = best | (gateways << 8);
+    }
+    final best = switch (result & 255) {
+      0 => null,
+      1 => DeliveryState.pending,
+      2 => DeliveryState.local,
+      4 => DeliveryState.relayed,
+      8 => DeliveryState.delivered,
+      16 => DeliveryState.read,
+      32 => DeliveryState.canceled,
+      64 => DeliveryState.failed,
+      _ => throw StateError('Invalid account delivery state'),
+    };
+    return (best: best, gateways: result >> 8);
+  }
 
   /// One command per verified account, after all approval and pin checks.
   /// Existing devices are numbered within this account's signed projection.

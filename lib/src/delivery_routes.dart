@@ -9,6 +9,7 @@ import 'route_health_tracker.dart';
 typedef _ProbeRank = int Function(Pointer<Int64>, int, int, Pointer<Uint16>);
 typedef _RelayRank = int Function(Pointer<Uint32>, int, Pointer<Uint16>);
 typedef _RelayRefusal = int Function(int, int);
+typedef _AdapterPass = int Function(int, int, int, int, int);
 
 typedef _RankNative =
     Int32 Function(Pointer<Int64>, UintPtr, Int64, Uint8, Pointer<Uint16>);
@@ -30,6 +31,9 @@ final class _DeliveryBuffer implements Finalizable {
 
   final _ProbeRank? probe;
   final _ProbeRank? aliases;
+  final int Function(int)? deliveryPass;
+  final _AdapterPass? adapters;
+  final int Function(int)? paths;
 
   _DeliveryBuffer(
     this.rank,
@@ -37,6 +41,9 @@ final class _DeliveryBuffer implements Finalizable {
     this.refusal,
     this.probe,
     this.aliases,
+    this.deliveryPass,
+    this.adapters,
+    this.paths,
   ) {
     _release.attach(this, rows.cast());
     _release.attach(this, result.cast());
@@ -60,6 +67,9 @@ final class _DeliveryBuffer implements Finalizable {
       const refusal = 'conest_relay_refusal_v1';
       const probe = 'conest_probe_order_v1';
       const aliases = 'conest_relay_aliases_v1';
+      const pass = 'conest_delivery_pass_v1';
+      const admission = 'conest_adapter_pass_v1';
+      const paths = 'conest_delivery_paths_v1';
       final buffer = _DeliveryBuffer(
         call,
         library.providesSymbol(relay)
@@ -90,6 +100,26 @@ final class _DeliveryBuffer implements Finalizable {
                 ),
                 _ProbeRank
               >(aliases, isLeaf: true)
+            : null,
+        library.providesSymbol(pass)
+            ? library
+                  .lookupFunction<Uint64 Function(Uint32), int Function(int)>(
+                    pass,
+                    isLeaf: true,
+                  )
+            : null,
+        library.providesSymbol(admission)
+            ? library.lookupFunction<
+                Uint32 Function(Uint32, Uint32, Uint32, Uint32, Uint32),
+                _AdapterPass
+              >(admission, isLeaf: true)
+            : null,
+        library.providesSymbol(paths)
+            ? library
+                  .lookupFunction<Uint32 Function(Uint32), int Function(int)>(
+                    paths,
+                    isLeaf: true,
+                  )
             : null,
       );
       for (var i = 0; i < 2 * stride; i++) {
@@ -153,6 +183,198 @@ final class _DeliveryBuffer implements Finalizable {
 /// caller. Preserves discovery order for local routes and explicit online
 /// preference, including current cable proofs and relay score ties.
 abstract final class DeliveryRoutes {
+  static bool get nativePaths => _native?.paths != null;
+
+  static DeliveryPaths paths(
+    GlobalConnectivityPreferences device,
+    ContactRoutingPreferences contact, {
+    Map<TransportKind, TransportPolicy> policies = const {},
+    Set<PeerRouteKind> skip = const {},
+    bool allowRelay = true,
+  }) {
+    final local = policies[TransportKind.lan] ?? TransportPolicy.disabled;
+    final online =
+        policies[TransportKind.conestRelay] ?? TransportPolicy.disabled;
+    final select = _native?.paths;
+    if (select != null) {
+      final bits =
+          (device.lanEnabled ? 1 : 0) |
+          (contact.lanEnabled ? 2 : 0) |
+          (device.onlineEnabled ? 4 : 0) |
+          (contact.onlineEnabled ? 8 : 0) |
+          (local.index << 4) |
+          (online.index << 6) |
+          (skip.contains(PeerRouteKind.lan) ? 256 : 0) |
+          (skip.contains(PeerRouteKind.directInternet) ? 512 : 0) |
+          (skip.contains(PeerRouteKind.relay) ? 1024 : 0) |
+          (allowRelay ? 2048 : 0) |
+          (device.irohRelayEnabled ? 4096 : 0) |
+          (contact.irohRelayEnabled ? 8192 : 0);
+      return DeliveryPaths._(select(bits));
+    }
+    final lan = device.lanEnabled && contact.lanEnabled;
+    final net = device.onlineEnabled && contact.onlineEnabled;
+    bool permits(TransportPolicy policy) =>
+        policy == TransportPolicy.automatic ||
+        policy == TransportPolicy.preferred;
+    var active = (lan ? 1 : 0) | (net ? 6 : 0);
+    if (lan && permits(local) && !skip.contains(PeerRouteKind.lan)) active |= 8;
+    if (net && permits(online)) {
+      if (!skip.contains(PeerRouteKind.directInternet)) active |= 16;
+      if (allowRelay && !skip.contains(PeerRouteKind.relay)) active |= 32;
+    }
+    if (net &&
+        allowRelay &&
+        device.irohRelayEnabled &&
+        contact.irohRelayEnabled) {
+      active |= 64;
+    }
+    return DeliveryPaths._(active);
+  }
+
+  static bool get nativeAdapterPass => _native?.adapters != null;
+
+  static AdapterPass adapters({
+    required Map<TransportKind, TransportPolicy> policies,
+    required Set<TransportKind>? allowed,
+    required int live,
+    required bool background,
+    required bool probe,
+    required bool paused,
+    required bool extra,
+    required bool hasAlternative,
+    required bool initialText,
+    required bool deferred,
+    required bool adaptersFirst,
+    required bool cold,
+    required bool automaticPower,
+    required bool unmetered,
+    required bool sleepingPeer,
+  }) {
+    var automatic = 0;
+    var preferred = 0;
+    var permitted = 0;
+    for (final kind in TransportKind.values) {
+      final bit = 1 << kind.index;
+      if (allowed == null || allowed.contains(kind)) permitted |= bit;
+      switch (policies[kind]) {
+        case TransportPolicy.automatic:
+          automatic |= bit;
+        case TransportPolicy.preferred:
+          preferred |= bit;
+        default:
+          break;
+      }
+    }
+    final rank = _native?.adapters;
+    if (rank != null && TransportKind.values.length <= 16) {
+      final result = rank(
+        automatic,
+        preferred,
+        live,
+        permitted,
+        (background ? 1 : 0) |
+            (probe ? 2 : 0) |
+            (paused ? 4 : 0) |
+            (extra ? 8 : 0) |
+            (hasAlternative ? 16 : 0) |
+            (initialText ? 32 : 0) |
+            (deferred ? 64 : 0) |
+            (adaptersFirst ? 128 : 0) |
+            (allowed != null ? 256 : 0) |
+            (cold ? 512 : 0) |
+            (automaticPower ? 1024 : 0) |
+            (unmetered ? 2048 : 0) |
+            (sleepingPeer ? 4096 : 0),
+      );
+      if (result > 0x3ffff ||
+          result & 0xffff & ~(permitted & live & (automatic | preferred)) !=
+              0) {
+        throw StateError('Invalid adapter admission');
+      }
+      return AdapterPass(
+        result & 0xffff,
+        result & 65536 != 0,
+        result & 131072 != 0,
+      );
+    }
+    final iroh = 1 << TransportKind.iroh.index;
+    final relay = 1 << TransportKind.conestRelay.index;
+    final local = 1 << TransportKind.lan.index;
+    var active = (automatic | preferred) & permitted & live;
+    if (background &&
+        !probe &&
+        paused &&
+        (extra || hasAlternative || active & ~(iroh | relay | local) != 0)) {
+      active &= ~iroh;
+    }
+    final overlap = initialText && !deferred && active == iroh;
+    return AdapterPass(
+      active,
+      overlap,
+      overlap &&
+          !adaptersFirst &&
+          allowed == null &&
+          cold &&
+          automaticPower &&
+          unmetered &&
+          !sleepingPeer &&
+          preferred == 0 &&
+          automatic & relay != 0,
+    );
+  }
+
+  static bool get nativeDeliveryPass => _native?.deliveryPass != null;
+
+  static DeliveryPass schedule({
+    required bool registry,
+    required bool adaptersFirst,
+    required bool legacy,
+    required bool lan,
+    required bool direct,
+    required bool relay,
+    required bool advertisedRelay,
+    required bool force,
+    required bool deferred,
+  }) {
+    final call = _native?.deliveryPass;
+    if (call != null) {
+      final code = call(
+        (registry ? 1 : 0) |
+            (adaptersFirst ? 2 : 0) |
+            (legacy ? 4 : 0) |
+            (lan ? 8 : 0) |
+            (direct ? 16 : 0) |
+            (relay ? 32 : 0) |
+            (advertisedRelay ? 64 : 0) |
+            (force ? 128 : 0) |
+            (deferred ? 256 : 0),
+      );
+      if (code < 0 || code >> 40 != 0) {
+        throw StateError('Invalid delivery pass');
+      }
+      return DeliveryPass._(code);
+    }
+    // Older native libraries use the same order and single-attempt rules.
+    final first = registry && adaptersFirst;
+    int steps = 0;
+    void prepend(DeliveryStep op) => steps = (steps << 4) | (op.index + 1);
+    if (registry && deferred) prepend(DeliveryStep.deferredAdapters);
+    if (legacy && deferred) prepend(DeliveryStep.deferredLegacy);
+    if (legacy && force) prepend(DeliveryStep.forced);
+    if (legacy) prepend(DeliveryStep.probes);
+    if (legacy && advertisedRelay) prepend(DeliveryStep.aliases);
+    if (legacy && relay) prepend(DeliveryStep.relay);
+    if (legacy && direct) prepend(DeliveryStep.direct);
+    if (registry && !first) {
+      prepend(DeliveryStep.adapters);
+      if (legacy && relay && !direct) prepend(DeliveryStep.rescue);
+    }
+    if (legacy && lan) prepend(DeliveryStep.lan);
+    if (first) prepend(DeliveryStep.adapters);
+    return DeliveryPass._(steps);
+  }
+
   static final _native = _DeliveryBuffer.load();
   static bool get isNative => _native != null;
   static bool get nativeRelayPolicy =>
@@ -464,4 +686,39 @@ final class InviteRelayPlan {
     });
     return [for (final i in indices.take(2)) _routes[i]];
   }
+}
+
+enum DeliveryStep {
+  lan,
+  rescue,
+  adapters,
+  direct,
+  relay,
+  aliases,
+  probes,
+  forced,
+  deferredLegacy,
+  deferredAdapters,
+}
+
+/// A self-contained value. The next step is safe to hold across an async
+/// send even when another delivery reuses the native scratch buffers.
+extension type const DeliveryPass._(int _steps) {
+  bool get isEmpty => _steps == 0;
+  DeliveryStep get first => DeliveryStep.values[(_steps & 15) - 1];
+  DeliveryPass get rest => DeliveryPass._(_steps >> 4);
+}
+
+final class AdapterPass {
+  const AdapterPass(this._active, this.overlap, this.rescue);
+  final int _active;
+  final bool overlap;
+  final bool rescue;
+  bool permits(TransportKind kind) => _active & (1 << kind.index) != 0;
+}
+
+extension type const DeliveryPaths._(int _bits) {
+  bool receives(PeerRouteKind route) => _bits & (1 << route.index) != 0;
+  bool sends(PeerRouteKind route) => _bits & (8 << route.index) != 0;
+  bool get allowIrohRelay => _bits & 64 != 0;
 }

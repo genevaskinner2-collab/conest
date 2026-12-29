@@ -145,17 +145,34 @@ void main() {
     () {
       final mode = Platform.environment['CONEST_PROVIDER_DISPATCH_NATIVE'];
       if (mode != null) expect(ProviderCoordinator.nativeDispatch, mode == '1');
+      final pause =
+          Platform.environment['CONEST_PROVIDER_DISPATCH_AFTER_NATIVE'];
+      if (pause != null) {
+        expect(ProviderCoordinator.nativeDispatchAfter, pause == '1');
+      }
       final served = VerifiedBlocks(3, const []);
       ({RelayDispatch action, Duration wait}) decide({
         int idleMs = 0,
         bool blocked = false,
         int total = 3,
+        Duration availableAfter = Duration.zero,
       }) => ProviderCoordinator.relayDispatch(
         total: total,
         served: served.length,
         blocked: blocked,
         idle: Duration(milliseconds: idleMs),
         stall: const Duration(minutes: 1),
+        availableAfter: availableAfter,
+      );
+      const late = Duration(seconds: 90);
+      expect(decide(availableAfter: late).wait, late);
+      expect(
+        decide(availableAfter: const Duration(microseconds: 1)).wait,
+        const Duration(milliseconds: 1),
+      );
+      expect(
+        decide(availableAfter: late, blocked: true).action,
+        RelayDispatch.waitForChange,
       );
       expect(decide(total: 0).action, RelayDispatch.stop);
       expect(decide(total: 16385).action, RelayDispatch.stop);
@@ -164,6 +181,11 @@ void main() {
       served
         ..add(2)
         ..add(2);
+      expect(
+        decide(idleMs: 2000, availableAfter: const Duration(seconds: 3)).wait,
+        const Duration(seconds: 58),
+      );
+      expect(decide(idleMs: 90000, availableAfter: late).wait, late);
       expect(decide(idleMs: -300).wait, const Duration(minutes: 1));
       expect(decide(idleMs: 59999), (
         action: RelayDispatch.wait,
@@ -179,6 +201,7 @@ void main() {
         ..add(1);
       expect(decide(blocked: true).action, RelayDispatch.stop);
       expect(decide(idleMs: 90000).action, RelayDispatch.stop);
+      expect(decide(availableAfter: late).action, RelayDispatch.stop);
       served.clear();
       expect(decide().action, RelayDispatch.initial);
     },

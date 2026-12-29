@@ -395,3 +395,19 @@ pub extern "C" fn conest_notification_action_v1(
         None => -1,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_attachment_preview_v1(flags: u8, bytes: i64) -> i32 {
+    conest_core::conversation::attached_preview(flags, bytes).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_preview_request_v1(
+    flags: u8,
+    age: i64,
+    failed: i64,
+    outstanding: u32,
+) -> i32 {
+    conest_core::conversation::preview_request(flags, age, failed, outstanding)
+        .map_or(-1, i32::from)
+}

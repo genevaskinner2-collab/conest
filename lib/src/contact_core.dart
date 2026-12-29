@@ -3,6 +3,8 @@ import 'dart:ffi';
 import 'account/account_model.dart' show maxDeviceListVersion;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_contact_settings_plan.dart'
+    show RoutingChange, refusalTime;
 export 'conversation_route_plan.dart'
     show RouteObservation, ProfileMerge, ProfileAction, PendingRouteProbes;
 export 'conversation_exchange_plan.dart'
@@ -237,6 +239,23 @@ _Cursor? _loadFinish() {
       select(10, 10, -1, 20, 20, 11) != 80 ||
       select(10, 10, -1, 20, 40, 3) != -1) {
     throw StateError('Contact turn ABI mismatch');
+  }
+  return select;
+}
+
+_ThreeInts? _loadFirstWake() {
+  const name = 'conest_contact_first_wake_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (select(100, 10, -1) != 17999910 ||
+      select(100, 10, -2) != -1 ||
+      select(100, 10, 0) != -1 ||
+      select(36000000, 18000000, 0) != 0) {
+    throw StateError('First contact wake ABI mismatch');
   }
   return select;
 }
@@ -576,8 +595,11 @@ class ContactCore {
   static final _wake = _loadWake();
   static bool get nativeWake => _wake != null;
 
-  /// Only a completed nonterminal page or an interrupted continuation
-  /// has both timestamps. Never infer a first-page grant from a timer.
+  static final _firstWake = _loadFirstWake();
+  static bool get nativeFirstWake => _firstWake != null;
+
+  /// A first-page timer requires an actual outstanding ticket. Its debit
+  /// can be durable before there has been a single receipt for this peer.
   static Duration? wake({
     required int now,
     required Object? request,
@@ -586,8 +608,30 @@ class ContactCore {
     required bool pending,
     required bool mutations,
   }) {
-    if (request is! int || receipt is! int || offset is! int) return null;
+    if (request is! int || offset is! int) return null;
     const window = 5 * Duration.millisecondsPerHour;
+    if (offset == 0) {
+      if (!pending || (receipt != null && (receipt is! int || receipt < 0))) {
+        return null;
+      }
+      final first = _firstWake;
+      final previous = receipt as int?;
+      if (first != null) {
+        final delay = first(now, request, previous ?? -1);
+        if (delay == -1) return null;
+        if (delay < 0 || delay > window) {
+          throw StateError('Invalid first contact wake delay');
+        }
+        return Duration(milliseconds: delay);
+      }
+      if (request < 0 || request > now ||
+          (previous != null && request - previous < window)) {
+        return null;
+      }
+      final age = now - request;
+      return age >= window ? Duration.zero : Duration(milliseconds: window - age);
+    }
+    if (receipt is! int) return null;
     final native = _wake;
     if (native != null) {
       final delay = native(

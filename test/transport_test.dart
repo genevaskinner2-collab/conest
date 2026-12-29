@@ -21,6 +21,35 @@ void main() {
     identityPinned: true,
   );
 
+  test('deferred handoff only spends routes skipped in the first pass', () async {
+    final local = _FakeAdapter(
+      kind: TransportKind.lan,
+      route: _route(TransportKind.lan, TransportPathKind.local),
+      fail: true,
+    );
+    final spare = _FakeAdapter(
+      kind: TransportKind.tor,
+      route: _route(TransportKind.tor, TransportPathKind.storeForward),
+    );
+    final registry = TransportRegistry([local, spare]);
+    final message = _envelope();
+    final reserved = {spare.route.routeId};
+    await expectLater(
+      registry.deliverEnvelope(
+        peer: peer, policies: const {}, envelope: message, skipRouteIds: reserved,
+      ),
+      throwsStateError,
+    );
+    expect(local.sendCount, 1);
+    expect(spare.sendCount, 0);
+    local.fail = false;
+    await registry.deliverEnvelope(
+      peer: peer, policies: const {}, envelope: message, onlyRouteIds: reserved,
+    );
+    expect(local.sendCount, 1);
+    expect(spare.sendCount, 1);
+  });
+
   test('Nostr relay rate limits delay without damaging route health', () async {
     final relays = FakeNostrRelays();
     final remote = NostrCarrierChannel(

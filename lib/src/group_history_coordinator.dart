@@ -258,29 +258,45 @@ class GroupHistoryCoordinator {
   /// Resolve a transfer only through retained, authenticated history. This gate
   /// applies to availability requests and every piece served, including partial
   /// files. An approved private contact alone is insufficient authorization.
-  Future<({
-    GroupHistoryEvent event,
-    GroupFileManifest manifest,
-    bool Function() current,
-  })?> authorizeFile(String id, String eventId, String peer) async {
+  Future<
+    ({
+      GroupHistoryEvent event,
+      GroupFileManifest manifest,
+      bool Function() current,
+    })?
+  >
+  authorizeFile(
+    String id,
+    String eventId,
+    String peer, {
+    bool requireLocal = false,
+  }) async {
     if (_closed) return null;
     final me = identity();
     final snapshot = group(id);
     bool active(GroupRecord record) =>
+        record.groupId == id &&
+        !record.isDissolved &&
         record.localRemovedAt == null &&
         record.hasActiveMember(me.deviceId) &&
         record.hasActiveMember(peer);
     if (!active(snapshot)) return null;
     final view = viewFor?.call(id);
+    final epoch = view?.epoch;
     final replica = await _replica(id);
-    if (_closed || replica.localDeviceId != me.deviceId) return null;
-    final events = await replica.journal.readEvents([eventId]);
-    if (_closed || events.isEmpty) return null;
-    final event = events.single;
-    final allowed = await replica.fileAuthority(event, peer, view);
-    if (allowed == null) return null;
+    if (_closed || replica.localDeviceId != me.deviceId || view?.epoch != epoch) {
+      return null;
+    }
+    final proof = await replica.storedFileAuthority(
+      eventId,
+      peer,
+      view,
+      requireLocal: requireLocal,
+    );
+    if (proof == null) return null;
+    final event = proof.event;
     bool current() {
-      if (_closed || !allowed()) return false;
+      if (_closed || view?.epoch != epoch || !proof.current()) return false;
       try {
         final local = identity();
         final latest = group(id);

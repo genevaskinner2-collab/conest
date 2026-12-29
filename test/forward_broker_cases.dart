@@ -1862,6 +1862,33 @@ void registerForwardBrokerCases() {
       await _waitForIroh(() => f.attempts.length == 2);
     });
 
+    test(
+      'M45 a listed sibling cannot fall back to ordinary forwarding consent',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.start(sibling: true, vault: vault);
+        f.unblock();
+        final holder = f.holder;
+        final device = f.client.identity!.deviceId;
+        await holder.flushPendingChanges();
+        // Startup reconciles the role from the device list. Model a stale
+        // contact row after reconciliation while the list still names it.
+        holder.clearOwnDeviceRoleForTesting(device);
+        await f.consent(true);
+        final known = holder.contacts.singleWhere((c) => c.deviceId == device);
+        expect(known.canSendOutbound, isTrue);
+        expect(known.routing.carryForContact, isTrue);
+        expect(known.ownDevice, isFalse);
+        expect(holder.accountDevices?.deviceFor(device), isNotNull);
+        await f.request(route: MessageRoute.conestRelay);
+        await holder.flushPendingChanges();
+        expect(holder.pendingForwardsForTesting, isEmpty);
+        expect(vault._snapshot.forwardUsage?.usageOf(device), isNull);
+        expect(f.attempts, isEmpty);
+      },
+    );
+
     test('a removed destination cannot become an unknown relay hint', () async {
       final vault = _MemoryVaultStore();
       final f = _ForwardFixture();

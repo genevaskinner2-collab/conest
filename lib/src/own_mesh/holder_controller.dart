@@ -164,9 +164,10 @@ extension _PrivateHolderRouting on MessengerController {
         identical(original.routing, live.routing) &&
         original.peerContentRefusals == live.peerContentRefusals &&
         (!holder ||
-            live.featureCapabilities.contains(
-              ApplicationCapability.forwardForContactsV1,
-            ));
+            (live.featureCapabilities.contains(
+                  ApplicationCapability.forwardForContactsV1,
+                ) &&
+                (live.ownDevice || _forwardDestinationAllowed(live.deviceId))));
   }
 
   String _returnRecipient(ContactRecord contact) => _historyStamp([
@@ -391,21 +392,7 @@ extension _PrivateHolderRouting on MessengerController {
       if (bytes[index] != prefix[index]) return false;
     }
     final from = inbound.senderTransportIdentity;
-    final minute = _now().millisecondsSinceEpoch ~/ 60000;
-    if (minute != _forwardedIngressMinute) {
-      _forwardedIngressMinute = minute;
-      _forwardedIngressCount = 0;
-      _forwardedIngressByEndpoint.clear();
-    }
-    final fromEndpoint = (_forwardedIngressByEndpoint[from] ?? 0) + 1;
-    if (fromEndpoint >
-            MessengerController._maxForwardedIngressPerEndpointPerMinute ||
-        _forwardedIngressCount >=
-            MessengerController._maxForwardedIngressPerMinute) {
-      return true;
-    }
-    _forwardedIngressByEndpoint[from] = fromEndpoint;
-    _forwardedIngressCount++;
+    if (!_forwardedIngress.take(from, _now())) return true;
     try {
       final decoded = jsonDecode(utf8.decode(bytes));
       final innerJson = decoded is Map<String, dynamic>

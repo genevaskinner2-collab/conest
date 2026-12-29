@@ -4,6 +4,7 @@ import 'package:ffi/ffi.dart';
 
 import 'telegram_native.dart';
 import 'telegram_models.dart';
+import 'telegram_photo.dart';
 
 typedef _HistoryNative = Int32 Function(Pointer<Int64>, Size, Pointer<Uint32>);
 typedef _History = int Function(Pointer<Int64>, int, Pointer<Uint32>);
@@ -18,6 +19,8 @@ typedef _DiscussionNative =
 typedef _Discussion = int Function(int, int, int, Pointer<Int64>, int);
 typedef _ContextNative = Int64 Function(Int64, Int64, Pointer<Int64>, Size);
 typedef _Context = int Function(int, int, Pointer<Int64>, int);
+typedef _MediaNative = Uint8 Function(Pointer<Int64>, Size);
+typedef _MediaCheck = int Function(Pointer<Int64>, int);
 typedef TelegramSelection = ({List<int> positions, bool more});
 
 /// TDLib owns the full data. The core selects rows using only numeric IDs.
@@ -157,6 +160,90 @@ abstract final class TelegramPolicy {
     }
     final skip = rows.firstOrNull?.id == before;
     return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
+  }
+
+  static final _media = _loadMedia('conest_telegram_history_media_v1');
+  static final _mediaAudio = _loadMedia('conest_telegram_history_media_v2');
+  static bool get nativeHistoryMedia => _media != null;
+  static bool get nativeHistoryAudio => _mediaAudio != null;
+  static _MediaCheck? _loadMedia(String symbol) {
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_MediaNative, _MediaCheck>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// A file request is authorized for one exact presentation of one row.
+  /// A repeated filename or a shared TDLib file ID alone cannot authorize it.
+  static bool historyMedia(TgMessage shown, TgMessage fresh) {
+    final prior = shown.content.file;
+    final file = fresh.content.file;
+    if (prior == null ||
+        file == null ||
+        prior.name != file.name ||
+        !shown.content.sameText(fresh.content)) {
+      return false;
+    }
+    List<int> fields(TgMessage row, TgFile media) => [
+      row.chatId,
+      row.id,
+      row.senderId,
+      row.date.millisecondsSinceEpoch ~/ 1000,
+      (row.editedAt?.millisecondsSinceEpoch ?? 0) ~/ 1000,
+      (row.outgoing ? 4 : 0) |
+          switch (row.content.kind) {
+            TgContentKind.photo => 1,
+            TgContentKind.video => 2,
+            TgContentKind.videoNote => 3,
+            TgContentKind.voice => 8,
+            TgContentKind.audio => 9,
+            _ => 0,
+          },
+      media.id,
+      media.size,
+    ];
+    final expected = fields(shown, prior);
+    final actual = fields(fresh, file);
+    final check = switch (fresh.content.kind) {
+      TgContentKind.voice || TgContentKind.audio => _mediaAudio,
+      _ => _media,
+    };
+    if (check != null) {
+      return using((arena) {
+        final input = arena<Int64>(16);
+        final data = input.asTypedList(16);
+        data.setAll(0, expected);
+        data.setAll(8, actual);
+        return check(input, 16) == 1;
+      });
+    }
+    for (var i = 0; i < 8; i++) {
+      if (expected[i] != actual[i]) return false;
+    }
+    final [chat, id, sender, date, edit, kind, fileId, size] = actual;
+    final limit = switch (kind) {
+      1 || 5 => TelegramPhoto.bytes,
+      2 || 3 || 6 || 7 || 9 || 13 => 256 * 1024 * 1024,
+      8 || 12 => 64 * 1024 * 1024,
+      _ => 0,
+    };
+    return chat != 0 &&
+        chat >= -maxUser &&
+        chat <= maxUser &&
+        id > 0 &&
+        id <= maxUser &&
+        sender != 0 &&
+        sender >= -maxUser &&
+        sender <= maxUser &&
+        date > 0 &&
+        date <= 0x7fffffff &&
+        (edit == 0 || edit >= date && edit <= 0x7fffffff) &&
+        fileId > 0 &&
+        fileId <= 0x7fffffff &&
+        size > 0 &&
+        size <= limit;
   }
 
   static final _context = _loadContext('conest_telegram_context_v1');

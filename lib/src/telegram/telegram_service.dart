@@ -43,6 +43,7 @@ class TelegramService extends ChangeNotifier {
     this.dismissNotification,
     this.probe,
     this.canConnect,
+    this.canAutoRecover,
   }) : _engineFactory = engineFactory;
 
   /// Conest's own api_id and api_hash; null in builds without them.
@@ -53,6 +54,7 @@ class TelegramService extends ChangeNotifier {
   /// client would stay registered with the reader).
   final bool Function()? probe;
   final bool Function()? canConnect;
+  final bool Function()? canAutoRecover;
   bool _disposed = false;
 
   bool _currentProfile(Object? profile) =>
@@ -541,7 +543,10 @@ class TelegramService extends ChangeNotifier {
     _probe = null;
     if (engine == null) return;
     final folder = slot.folder(root);
-    final client = TelegramClient(
+    late final TelegramClient client;
+    client = TelegramClient(
+      canAutoRecover: () =>
+          (canAutoRecover?.call() ?? true) && ownsClient(client),
       pausedBridgeLogin: sameSession() ? _pausedLogin : null,
       engine: engine,
       keys: keys,

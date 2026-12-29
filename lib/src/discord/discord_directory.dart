@@ -495,6 +495,26 @@ abstract final class DiscordBrowserPolicy {
     }, capacity: 512).cast<String, String>();
   }
 
+  static Duration? openingWindow({
+    required String error,
+    required Duration elapsed,
+    required Duration renewIn,
+    required Duration? retryIn,
+  }) {
+    if (!DiscordDirectory.features.completeSignIn) return null;
+    final result = _projection({
+      'kind': 'completeSignIn',
+      'error': error,
+      'elapsed': elapsed.inMicroseconds,
+      'renewIn': renewIn.inMicroseconds,
+      'retryIn': retryIn?.inMicroseconds ?? 0,
+    }, capacity: 64);
+    final remaining = result['remaining'];
+    return remaining is int && remaining > 0
+        ? Duration(microseconds: remaining)
+        : null;
+  }
+
   static String? issue(Object? code, {required bool exchange}) {
     if (!DiscordDirectory.features.oauthRecovery ||
         code is! String ||
@@ -756,13 +776,36 @@ final class DiscordLinkedAccount {
   }
 }
 
+enum DiscordMemberStatus {
+  voiceGuest,
+  nameBlocked,
+  tagBlocked,
+  muted,
+  deafened,
+  onboarded,
+  onboarding,
+  guideComplete,
+  guideStarted,
+  verificationExempt,
+  rejoined,
+}
+
 final class DiscordMembership {
   DiscordMembership._(this.ownerId, Map<String, dynamic> result)
     : checkedAt = DateTime.now().toUtc(),
       guildId = result['guild'] as String,
       nickname = result['nickname'] as String?,
+      avatarPath = DiscordDirectory.features.memberAvatar
+          ? result['avatarPath'] as String?
+          : null,
       roleCount = result['roleCount'] as int,
       pending = result['pending'] as bool,
+      status = List.unmodifiable(
+        (result['status'] as List? ?? const [])
+            .cast<String>()
+            .map((name) => _status[name])
+            .whereType<DiscordMemberStatus>(),
+      ),
       timeoutUntil = DateTime.tryParse(result['timeoutUntil'] as String? ?? ''),
       joined = DateTime.tryParse(result['joined'] as String? ?? ''),
       boosting = DateTime.tryParse(result['boosting'] as String? ?? '');
@@ -771,7 +814,10 @@ final class DiscordMembership {
   final DateTime checkedAt;
   final String guildId;
   final String? nickname;
+  final String? avatarPath;
   final int roleCount;
+  static final _status = DiscordMemberStatus.values.asNameMap();
+  final List<DiscordMemberStatus> status;
   final DateTime? timeoutUntil;
   final bool pending;
   final DateTime? joined;

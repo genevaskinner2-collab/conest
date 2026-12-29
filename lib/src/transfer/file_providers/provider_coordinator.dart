@@ -37,6 +37,7 @@ abstract final class ProviderCoordinator {
   static bool get isNative => _native != null;
   static bool get nativeClaims => _native?.claim != null;
   static bool get nativeDispatch => _native?.dispatch != null;
+  static bool get nativeDispatchAfter => _native?.dispatchAfter != null;
   static bool get nativePair => _native?.pair != null;
   static bool get nativeSharedPair => _native?.sharedPair != null;
   static bool get nativeResume => _native?.resume != null;
@@ -49,6 +50,7 @@ abstract final class ProviderCoordinator {
     _Step retry,
     _Step? claim,
     _Dispatch? dispatch,
+    _Dispatch? dispatchAfter,
     _Step? pair,
     _Step? sharedPair,
     _Dispatch? resume,
@@ -61,6 +63,7 @@ abstract final class ProviderCoordinator {
     const retryName = 'conest_provider_retry_v1';
     const claimName = 'conest_provider_claim_v1';
     const dispatchName = 'conest_provider_dispatch_v1';
+    const dispatchAfterName = 'conest_provider_dispatch_v2';
     const pairName = 'conest_provider_pair_v1';
     const sharedPairName = 'conest_provider_pair_v2';
     const resumeName = 'conest_provider_resume_v1';
@@ -115,6 +118,21 @@ abstract final class ProviderCoordinator {
               dispatch(8, 1, 0, 10, 10) != -3 ||
               dispatch(8, 1, 0, 2, 10) != 8)) {
         throw StateError('Provider dispatch ABI mismatch');
+      }
+      final dispatchAfter = library.providesSymbol(dispatchAfterName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              dispatchAfterName,
+              isLeaf: true,
+            )
+          : null;
+      if (dispatchAfter != null &&
+          (dispatchAfter(8, 8, 120, 0, 10) != 0 ||
+              dispatchAfter(8, 0, -1, 0, 10) != -1 ||
+              dispatchAfter(8, 0, 0, 0, 10) != -2 ||
+              dispatchAfter(8, 1, 0, 10, 10) != -3 ||
+              dispatchAfter(8, 0, 120, 2, 10) != 120 ||
+              dispatchAfter(8, 1, 3, 2, 10) != 8)) {
+        throw StateError('Relay pause ABI mismatch');
       }
       final pair = library.providesSymbol(pairName)
           ? library.lookupFunction<_Native, _Step>(pairName, isLeaf: true)
@@ -192,6 +210,7 @@ abstract final class ProviderCoordinator {
         retry: retry,
         claim: claim,
         dispatch: dispatch,
+        dispatchAfter: dispatchAfter,
         pair: pair,
         sharedPair: sharedPair,
         resume: resume,
@@ -341,12 +360,26 @@ abstract final class ProviderCoordinator {
     required bool blocked,
     required Duration idle,
     required Duration stall,
+    Duration availableAfter = Duration.zero,
   }) {
     final elapsed = max(0, idle.inMilliseconds);
     final threshold = stall.inMilliseconds;
+    // Round up to avoid repeatedly waking for the last fraction of a ms.
+    final delay = availableAfter <= Duration.zero
+        ? 0
+        : 1 + (availableAfter.inMicroseconds - 1) ~/ 1000;
+    final dispatchAfter = _native?.dispatchAfter;
     final dispatch = _native?.dispatch;
-    final int result;
-    if (dispatch != null) {
+    int result;
+    if (dispatchAfter != null) {
+      result = dispatchAfter(
+        total,
+        served,
+        blocked ? -1 : delay,
+        elapsed,
+        threshold,
+      );
+    } else if (dispatch != null) {
       result = dispatch(total, served, blocked ? 1 : 0, elapsed, threshold);
     } else if (total <= 0 ||
         total > 16384 ||
@@ -361,12 +394,17 @@ abstract final class ProviderCoordinator {
     } else {
       result = elapsed >= threshold ? -3 : threshold - elapsed;
     }
+    if (dispatchAfter == null &&
+        delay > 0 &&
+        (result == -2 || result == -3 || result > 0)) {
+      result = max(result, delay);
+    }
     return switch (result) {
       0 => (action: RelayDispatch.stop, wait: Duration.zero),
       -1 => (action: RelayDispatch.waitForChange, wait: Duration.zero),
       -2 => (action: RelayDispatch.initial, wait: Duration.zero),
       -3 => (action: RelayDispatch.stalled, wait: Duration.zero),
-      > 0 when result <= threshold => (
+      > 0 when result <= max(threshold, delay) => (
         action: RelayDispatch.wait,
         wait: Duration(milliseconds: result),
       ),

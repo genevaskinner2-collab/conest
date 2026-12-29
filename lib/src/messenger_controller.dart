@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart' as path_provider;
 
+import 'conversation_broadcast_plan.dart';
 import 'conversation_json.dart';
 import 'conversation_search.dart' show searchTimeline;
 import 'crypto_service.dart';
@@ -216,6 +217,7 @@ import 'transfer/verified_blocks.dart';
 import 'content_routing.dart';
 import 'group_account_member.dart';
 import 'forwarding_core.dart';
+import 'own_mesh/forward_usage.dart' show ForwardIngress;
 import 'own_mesh/holder_plan.dart';
 import 'own_mesh/mesh_owner.dart';
 import 'group_admission_queue.dart';
@@ -227,16 +229,21 @@ part 'chat_list_index.dart';
 part 'net/relay_poll_controller.dart';
 part 'net/relay_probes.dart';
 part 'net/relay_store.dart';
+part 'net/delivery_controller.dart';
 part 'net/scoring_relay_client.dart';
 part 'conversation_actions.dart';
 part 'conversation_invite.dart';
 part 'conversation_exchange.dart';
 part 'conversation_routes.dart';
 part 'conversation_heartbeat.dart';
+part 'conversation_presence.dart';
+part 'conversation_link_preview.dart';
 part 'conversation_compose.dart';
 part 'conversation_schedule.dart';
 part 'conversation_membership.dart';
 part 'conversation_contact_lifecycle.dart';
+part 'conversation_contact_settings.dart';
+part 'conversation_profile_broadcast.dart';
 part 'conversation_delivery.dart';
 part 'conversation_mark_read.dart';
 part 'conversation_history_write.dart';
@@ -1022,6 +1029,7 @@ class MessengerController extends ChangeNotifier {
     _syncCableLinks();
     _applyAndroidBackgroundPreference();
     _resumeFileRoutes();
+    _resumeGroupAnnouncements();
     if (_contactApprovalOwner != null) _resumeFileCheckpoints();
     for (final contact in _snapshot.contacts) {
       _pumpOutboundQueue(contact);
@@ -1410,6 +1418,8 @@ class MessengerController extends ChangeNotifier {
   var _earlyBlobs = _EarlyBlobOffers();
 
   void _invalidateProfileScope() {
+    _retireProfileBroadcasts();
+    _retireLinkPreviews();
     _stagedAttachments.clear();
     _retireDelta();
     _retireRetainedProviders();
@@ -1428,8 +1438,7 @@ class MessengerController extends ChangeNotifier {
     _forwards.active.clear();
     _forwards = _ForwardBroker();
     _carriedPairs.clear();
-    _forwardedIngressByEndpoint.clear();
-    _forwardedIngressCount = 0;
+    _forwardedIngress = ForwardIngress();
     _groupFileFrameParts.clear();
     _forwardReturnPaths.clear();
     _syncQuota?.close();
@@ -3192,7 +3201,7 @@ class MessengerController extends ChangeNotifier {
       // one slot while it settles so further notices join this follow-up.
       var imported = 0;
       final active = _groupHistoryService?.activePull(groupId, peer);
-      if (active != null && _groupHistoryPassOn.contains(key)) {
+      if (active != null) {
         try {
           imported = await active;
         } catch (_) {
@@ -3919,8 +3928,14 @@ class MessengerController extends ChangeNotifier {
       if (contact == null || contact.pendingVerification || contact.isArchived) {
         throw StateError('Group file peer is unavailable.');
       }
-      final access = await history.authorizeFile(event.groupId, event.eventId, peerId);
-      if (access == null) {
+      final access = await history.authorizeFile(
+        event.groupId,
+        event.eventId,
+        peerId,
+        requireLocal: true,
+      );
+      if (access == null ||
+          access.event.signatureBase64 != event.signatureBase64) {
         throw StateError('Group file peer is not authorized.');
       }
       final manifest = access.manifest;
@@ -4392,7 +4407,7 @@ class MessengerController extends ChangeNotifier {
           groupId,
           existing.copyWith(
             recipientStates: states,
-            state: _aggregateGroupDeliveryState(states),
+            state: _aggregateGroupDeliveryState(states, group: group),
           ),
         );
       }
@@ -5150,63 +5165,6 @@ class MessengerController extends ChangeNotifier {
         : status;
   }
 
-  LinkStatus _reachabilityLinkStatus(String deviceId) {
-    final record = _reachability.recordByDeviceId(deviceId);
-    return _reachabilityStatusForRecord(record);
-  }
-
-  LinkStatus _reachabilityStatusForRecord(ContactReachabilityRecord? record) {
-    if (record == null) return LinkStatus.unknown;
-    final now = _now().toUtc();
-    bool recent(DateTime? at) =>
-        at != null && now.difference(at.toUtc()) < const Duration(minutes: 30);
-    final twoWay = record.lastTwoWaySuccessAt;
-    final failure = record.lastFailureAt;
-    if (recent(failure) && (twoWay == null || failure!.isAfter(twoWay))) {
-      return recent(record.lastAnySignalAt)
-          ? LinkStatus.inboundOnly
-          : LinkStatus.failing;
-    }
-    if (recent(twoWay)) return LinkStatus.twoWay;
-    if (recent(record.lastAnySignalAt)) return LinkStatus.inboundOnly;
-    return LinkStatus.unknown;
-  }
-
-  /// Devices [contact] knows too: members of groups this device and it
-  /// are both still in.
-  Set<String> _devicesKnownTo(ContactRecord contact) {
-    final me = identity;
-    if (me == null) return const {};
-    return {
-      for (final group in _activeGroups)
-        if (group.hasActiveMember(contact.deviceId))
-          ...group.activeMemberDeviceIds,
-    }..removeAll({contact.deviceId, me.deviceId});
-  }
-
-  /// Groups this device is still in.
-  Iterable<GroupRecord> get _activeGroups {
-    final me = identity;
-    return me == null
-        ? const []
-        : visibleGroups.where(
-            (group) =>
-                group.localRemovedAt == null &&
-                group.hasActiveMember(me.deviceId),
-          );
-  }
-
-  Map<String, String>? _linksToShareWith(ContactRecord contact) {
-    final links = <String, String>{};
-    for (final deviceId in _devicesKnownTo(contact)) {
-      final status = linkStatusFor(deviceId);
-      if (status == LinkStatus.unknown) continue;
-      links[deviceId] = status.name;
-      if (links.length == ReportedLinkBook.maxLinks) break;
-    }
-    return links.isEmpty ? null : links;
-  }
-
   @visibleForTesting
   Map<String, String>? linksToShareWithForTesting(ContactRecord contact) =>
       _linksToShareWith(contact);
@@ -5225,29 +5183,6 @@ class MessengerController extends ChangeNotifier {
 
   void _loadReportedLinks() =>
       _reportedLinks.load(_snapshot.reportedLinks, _now());
-
-  Set<String> _reportScope(String reporter) {
-    final contact = _contactByDeviceId(reporter);
-    if (contact == null) return const {};
-    return {..._devicesKnownTo(contact), ?identity?.deviceId};
-  }
-
-  void _applyReportedLinks(
-    ContactRecord sender,
-    Object? links, {
-    required DateTime sentAt,
-  }) {
-    if (links is! Map || links.length > ReportedLinkBook.maxLinks) return;
-    if (_reportedLinks.apply(
-      sender.deviceId,
-      links,
-      known: _reportScope(sender.deviceId),
-      sentAt: sentAt,
-      now: _now(),
-    )) {
-      _networkHistoryChanged = true;
-    }
-  }
 
   /// Who reaches whom, as far as this device knows.
   ConnectionMap get connectionMap {
@@ -5356,6 +5291,7 @@ class MessengerController extends ChangeNotifier {
   final Map<String, DateTime> _lastMergeAt = {};
   final Map<String, Timer> _groupWriterTimers = {};
   final Map<String, _GroupAnnouncement> _announcing = {};
+  final _groupAnnouncementBacklog = _GroupAnnouncementBacklog();
   final Map<String, Set<String>> _passOnQueue = {};
   final Map<String, Timer> _passOnTimers = {};
   final Map<String, Set<String>> _haveQueue = {};
@@ -5764,6 +5700,7 @@ class MessengerController extends ChangeNotifier {
     _pairingAnsweredAt.clear();
     _pendingRouteUpdateProbes.clear();
     _heartbeatFlights.clear();
+    _peerAvailability.clear();
     _carrierRefreshAskedAt.clear();
     _carrierRefreshAskedDigest.clear();
     _textRetryRows = Expando<List<ChatMessage>>();
@@ -5941,7 +5878,7 @@ class MessengerController extends ChangeNotifier {
         _ready = true;
         if (initialized && freshHistory) _restoreHistoryRecovery();
         if (initialized) {
-          _rearmOwnerWriters();
+          _rearmOwnerWriters(online: !deferNetwork);
           _resumeFileCheckpoints();
           _resumeContactInbox();
         }
@@ -6350,44 +6287,10 @@ class MessengerController extends ChangeNotifier {
   /// match (say a carrier kind it does not know) is asked about only once.
   final Map<String, String> _carrierRefreshAskedDigest = {};
 
-  // Clocks that are off: each route update that came over a live route
-  // gives how far its sender's clock is from ours, plus however long it
-  // travelled. The smallest gaps of the last day estimate the offset; it is
-  // used only when several agree (a delay varies, a wrong clock does not).
-
-  /// (when received, our time − their time) per sender, newest last.
-  final Map<String, List<(DateTime, Duration)>> _clockSamples = {};
-  static const int _maxClockSamples = 16;
-  static const Duration _clockSampleWindow = Duration(days: 1);
-
-  /// Offsets smaller than this are left alone (ordinary drift).
+  final _peerAvailability = PeerAvailability();
   static const Duration _clockTolerance = Duration(minutes: 1);
-
-  void _noteClock(String deviceId, DateTime sentAt) {
-    final now = _now().toUtc();
-    final samples = _clockSamples.putIfAbsent(deviceId, () => []);
-    samples
-      ..add((now, now.difference(sentAt.toUtc())))
-      ..removeWhere((sample) => now.difference(sample.$1) > _clockSampleWindow);
-    if (samples.length > _maxClockSamples) {
-      samples.removeRange(0, samples.length - _maxClockSamples);
-    }
-  }
-
-  /// How far [deviceId]'s clock is behind ours (negative: ahead), when the
-  /// recent samples agree on it and it is more than a minute; else null.
-  Duration? clockOffsetFor(String deviceId) {
-    final samples = _clockSamples[deviceId];
-    if (samples == null || samples.length < 3) return null;
-    // The three newest (a clock set right takes effect at once), only
-    // when they agree: a delayed copy differs, a wrong clock does not.
-    final gaps = [
-      for (final sample in samples.skip(samples.length - 3)) sample.$2,
-    ]..sort();
-    if (gaps[2] - gaps[0] > const Duration(seconds: 30)) return null;
-    final offset = gaps[0];
-    return offset.abs() < _clockTolerance ? null : offset;
-  }
+  Duration? clockOffsetFor(String deviceId) =>
+      _peerAvailability.offset(deviceId, _now());
 
   /// [sentAt] by [senderDeviceId]'s clock, as our clock would have said.
   DateTime _localTimeOf(String senderDeviceId, DateTime sentAt) {
@@ -7401,6 +7304,7 @@ class MessengerController extends ChangeNotifier {
     probe: _tdEngineIsDefault ? NativeTdEngine.isAvailable : null,
     directory: _telegramDirectoryProvider,
     canConnect: () => _telegramClientAllowed,
+    canAutoRecover: () => _appInForeground && _telegramClientAllowed,
     canBridge: () => identity != null && conestActive,
     notificationsAllowed: () =>
         !_disposed &&
@@ -8768,77 +8672,13 @@ class MessengerController extends ChangeNotifier {
   bool get linkPreviewsAttached =>
       linkPreviewMode == 'sender' || linkPreviewMode == 'both';
 
-  Future<void> setLinkPreviewMode(String mode) async {
-    if (!linkPreviewModes.contains(mode)) return;
-    _snapshot = _snapshot.copyWith(linkPreviewMode: mode);
-    // Off: what was kept goes too.
-    if (mode == 'off') await _linkPreviews?.clear();
-    await _saveSnapshotSilently(notify: true);
-  }
+  Future<void> setLinkPreviewMode(String mode) => _setPreviewMode(mode);
 
   Future<void> setLinkPreviewsEnabled(bool value) =>
       setLinkPreviewMode(value ? 'receiver' : 'off');
 
   /// The largest picture a preview sent with a message carries.
   static const attachedPreviewImageBytes = 16 * 1024;
-
-  /// [preview] as it goes with a message whose text is [body]: for the
-  /// first link in it, with a smaller picture; null when the preview is
-  /// for another link.
-  Future<LinkPreview?> _previewToSend(LinkPreview? preview, String body) async {
-    if (preview == null || !linkPreviewsAttached) return null;
-    final link = _firstWebLink(body);
-    if (link == null) return null;
-    final image = preview.image;
-    return LinkPreview(
-      url: link,
-      fetchedAt: preview.fetchedAt,
-      title: preview.title,
-      description: preview.description,
-      siteName: preview.siteName,
-      image: image == null
-          ? null
-          : await makeLinkPreviewThumbnail(
-              image,
-              edge: 160,
-              maxBytes: attachedPreviewImageBytes,
-            ),
-    );
-  }
-
-  /// A preview someone sent with a message whose text is [body], as it is
-  /// kept: only for the message's own first link, its picture decoded and
-  /// made again here within the limits (or dropped).
-  Future<LinkPreview?> _receivedPreview(
-    LinkPreview? preview,
-    String body,
-  ) async {
-    if (preview == null || !linkPreviewsEnabled) return null;
-    final link = _firstWebLink(body);
-    if (link == null || preview.url != link) return null;
-    final image = preview.image;
-    Uint8List? checked;
-    if (image != null && image.length <= attachedPreviewImageBytes) {
-      try {
-        checked = await makeLinkPreviewThumbnail(
-          image,
-          edge: 160,
-          maxBytes: attachedPreviewImageBytes,
-        );
-      } catch (_) {
-        checked = null;
-      }
-    }
-    final kept = LinkPreview(
-      url: link,
-      fetchedAt: preview.fetchedAt,
-      title: preview.title,
-      description: preview.description,
-      siteName: preview.siteName,
-      image: checked,
-    );
-    return kept.isEmpty ? null : kept;
-  }
 
   @visibleForTesting
   Future<LinkPreview?> receivedPreviewForTesting(
@@ -8871,60 +8711,16 @@ class MessengerController extends ChangeNotifier {
       _networkCostClass != NetworkCostClass.offline;
 
   LinkPreviews? _linkPreviews;
-  Future<LinkPreviews>? _linkPreviewsOpening;
-  LinkPreviewFetcher? _linkPreviewFetcherInUse;
+  Future<LinkPreviews?>? _linkPreviewsOpening;
+  Object _previewOwner = Object();
+  Object _previewEpoch = Object();
+  Future<void>? _previewDrain;
 
   /// Previews go through Tor when it is set up (unless turned off here):
   /// the sites then see a Tor exit, not this device.
   bool get linkPreviewsThroughTor => !_snapshot.linkPreviewsWithoutTor;
 
-  Future<void> setLinkPreviewsThroughTor(bool value) async {
-    _snapshot = _snapshot.copyWith(linkPreviewsWithoutTor: !value);
-    await _saveSnapshotSilently(notify: true);
-  }
-
-  /// How previews are fetched now: through Tor's local entrance, directly
-  /// (null), or not at all for now (false: Tor is set up for previews but
-  /// not connected yet; never directly instead).
-  Future<Object?> _previewRoute() async {
-    final torSetUp =
-        torCarrierConfig != null && !isCarrierPaused(TransportKind.tor);
-    if (!linkPreviewsThroughTor || !torSetUp) return null;
-    try {
-      return await _torChannel?.webProxy() ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<LinkPreviews> _openLinkPreviews() =>
-      _linkPreviewsOpening ??= () async {
-        final previews = await () async {
-          try {
-            final store = await _vaultStore.linkPreviewStore();
-            return LinkPreviews(
-              fetcher: _linkPreviewFetcherInUse ??=
-                  _linkPreviewFetcher ?? LinkPreviewFetcher(),
-              file: store.file,
-              key: store.key,
-              now: _now,
-              onServiceFailed: (service) =>
-                  unawaited(noteLinkFixerFailed(service)),
-            );
-          } catch (_) {
-            // No place to keep them (an in-memory vault): this run only.
-            return LinkPreviews(
-              fetcher: _linkPreviewFetcherInUse ??=
-                  _linkPreviewFetcher ?? LinkPreviewFetcher(),
-              now: _now,
-              onServiceFailed: (service) =>
-                  unawaited(noteLinkFixerFailed(service)),
-            );
-          }
-        }();
-        await previews.load();
-        return _linkPreviews = previews;
-      }();
+  Future<void> setLinkPreviewsThroughTor(bool value) => _setPreviewTor(value);
 
   /// For tests: how previews are fetched.
   @visibleForTesting
@@ -8937,31 +8733,12 @@ class MessengerController extends ChangeNotifier {
 
   /// The kept preview of [url], if there is one (no fetch).
   LinkPreview? cachedLinkPreview(Uri url) =>
-      _linkPreviews?.cached(_previewAddress(url));
+      linkPreviewsEnabled ? _linkPreviews?.cached(_previewAddress(url)) : null;
 
   /// The preview of [url], kept or fetched now; null when previews are off
   /// or the page has none. Links to an embed-fixing service fall back to
   /// its alternatives.
-  Future<LinkPreview?> loadLinkPreview(Uri url) async {
-    if (!linkPreviewsEnabled) return null;
-    final previews = await _openLinkPreviews();
-    final route = await _previewRoute();
-    if (route == false) {
-      // Kept ones still show; nothing is fetched until Tor is there.
-      return previews.cached(_previewAddress(url));
-    }
-    _linkPreviewFetcherInUse?.viaTor = route is TorWebProxy ? route : null;
-    final policy = linkPolicy;
-    return previews.preview(
-      _previewAddress(url),
-      fixers: LinkFilters.current?.embedFixers,
-      failedServices: policy.failedServices,
-      // On a metered network, smaller pictures.
-      maxImage: _networkCostClass == NetworkCostClass.metered
-          ? 512 * 1024
-          : LinkPreviewFetcher.maxImageBytes,
-    );
-  }
+  Future<LinkPreview?> loadLinkPreview(Uri url) => _loadPreview(url);
 
   /// An embed-fixing service ("twitter:1") did not work: links skip it
   /// for [linkFixerRetryAfter]. At most 64 are remembered.
@@ -13323,23 +13100,7 @@ class MessengerController extends ChangeNotifier {
     required String deviceId,
     required String alias,
     required String bio,
-  }) async {
-    final index = _snapshot.contacts.indexWhere(
-      (contact) => contact.deviceId == deviceId,
-    );
-    if (index == -1) {
-      throw ArgumentError('Contact no longer exists.');
-    }
-    final current = _snapshot.contacts[index];
-    final trimmedAlias = alias.trim();
-    final contacts = List<ContactRecord>.from(_snapshot.contacts);
-    contacts[index] = current.copyWith(
-      alias: trimmedAlias.isEmpty ? current.displayName : trimmedAlias,
-      bio: bio.trim(),
-    );
-    _snapshot = _snapshot.copyWith(contacts: contacts);
-    await _persist('Contact profile updated.');
-  }
+  }) => _editContactProfile(deviceId, alias, bio);
 
   Future<void> updateRelayModeEnabled(bool enabled) async {
     final me = _requireIdentity();
@@ -13688,20 +13449,7 @@ class MessengerController extends ChangeNotifier {
         _advertiseOwnCapabilities(peer);
       }
     }
-    if (refusalsChanged) {
-      // Contacts learn at once what not to send this device, and where.
-      for (final contact in _snapshot.contacts.where(
-        (entry) => entry.canSendOutbound,
-      )) {
-        unawaited(
-          _sendRouteUpdate(
-            contact,
-            requestReply: false,
-            reason: 'content_refusals',
-          ).catchError((Object _) => false),
-        );
-      }
-    }
+    if (refusalsChanged) _advertiseRefusalsToContacts();
     _markRuntimeActivity();
     final label = switch ((prefs.lanEnabled, prefs.onlineEnabled)) {
       (true, true) => 'Connectivity: LAN and Online enabled.',
@@ -13818,65 +13566,7 @@ class MessengerController extends ChangeNotifier {
   Future<void> updateContactRoutingPreferences(
     String deviceId,
     ContactRoutingPreferences prefs,
-  ) async {
-    final index = _snapshot.contacts.indexWhere((c) => c.deviceId == deviceId);
-    if (index < 0) {
-      return;
-    }
-    final contacts = List<ContactRecord>.from(_snapshot.contacts);
-    // Holder choices require a separate local review. A generic routing
-    // edit may have been open since before a withdrawal.
-    prefs = prefs.copyWith(privateHolder: contacts[index].routing.privateHolder);
-    final global = _snapshot.identity?.connectivity;
-    final matrixBefore = global == null
-        ? null
-        : contacts[index].routing.effectivePolicy(TransportKind.matrix, global);
-    final carriersBefore = global == null
-        ? null
-        : [
-            for (final kind in _carrierTransports.keys)
-              contacts[index].routing.effectivePolicy(kind, global),
-          ];
-    final carryBefore = contacts[index].routing.carryForContact;
-    final refusalsBefore = contacts[index].routing.contentRefusals;
-    contacts[index] = contacts[index].copyWith(routing: prefs);
-    if (!prefs.carryForContact) _withdrawForwards((id) => id == deviceId);
-    _snapshot = _snapshot.copyWith(contacts: contacts);
-    _reviewRetainedPermissions(peerId: deviceId);
-    _reviewCablePermissions(peerId: deviceId);
-    await _persist('Routing preferences updated for ${contacts[index].alias}.');
-    _resumeInboundWithoutFileRoute(deviceId);
-    if (global != null &&
-        contacts[index].canSendOutbound &&
-        (prefs.carryForContact != carryBefore ||
-            (_snapshot.matrixSession != null &&
-                prefs.effectivePolicy(TransportKind.matrix, global) !=
-                    matrixBefore) ||
-            !listEquals(carriersBefore, [
-              for (final kind in _carrierTransports.keys)
-                prefs.effectivePolicy(kind, global),
-            ]))) {
-      // The contact learns whether to address this device over each
-      // carrier.
-      unawaited(
-        _sendReciprocalContactExchange(
-          contacts[index],
-          recipientKnowsIdentity: true,
-        ).then<void>((_) {}).catchError((Object _) {}),
-      );
-    }
-    if (contacts[index].canSendOutbound &&
-        prefs.contentRefusals != refusalsBefore) {
-      // The contact learns what not to send this device, and where.
-      unawaited(
-        _sendRouteUpdate(
-          contacts[index],
-          requestReply: false,
-          reason: 'content_refusals',
-        ).catchError((Object _) => false),
-      );
-    }
-  }
+  ) => _editContactRouting(deviceId, prefs);
 
   /// Reconciles runtime listeners + loops with the current global connectivity
   /// flags. Idempotent — start/stop calls already short-circuit when desired
@@ -14463,6 +14153,7 @@ class MessengerController extends ChangeNotifier {
     _pairingAnsweredAt.clear();
     _pendingRouteUpdateProbes.clear();
     _heartbeatFlights.clear();
+    _peerAvailability.clear();
     _carrierRefreshAskedAt.clear();
     _carrierRefreshAskedDigest.clear();
     _textRetryRows = Expando<List<ChatMessage>>();
@@ -14486,9 +14177,6 @@ class MessengerController extends ChangeNotifier {
     _activeSyncRetryEntries.clear();
     _recentControls.clear();
     _fastSyncConsent = null;
-    _peerCold.clear();
-    _peerColdGone.clear();
-    _coldDirectSkipUntil.clear();
     _readThrough.clear();
     _storedOn.clear();
     _relayFetchedAt.clear();
@@ -14532,6 +14220,7 @@ class MessengerController extends ChangeNotifier {
     } catch (error) {
       appendDebugLog('Attachment cache reset failed: $error');
     }
+    await _previewDrain;
     await _vaultStore.clear();
     _snapshot = VaultSnapshot.empty();
     _rebuildSeenEnvelopeIdSet();
@@ -14648,6 +14337,7 @@ class MessengerController extends ChangeNotifier {
     _pairingAnsweredAt.clear();
     _pendingRouteUpdateProbes.clear();
     _heartbeatFlights.clear();
+    _peerAvailability.clear();
     _carrierRefreshAskedAt.clear();
     _carrierRefreshAskedDigest.clear();
     _textRetryRows = Expando<List<ChatMessage>>();
@@ -19632,6 +19322,8 @@ class MessengerController extends ChangeNotifier {
     _resetBlockRoutes();
     _wakeBlobWaiters();
     if (_networkCostClass != NetworkCostClass.offline) {
+      _resumeGroupPassOn();
+      _resumeGroupAnnouncements();
       _requestVisibleGroupCatchUp();
     }
     // An address learned on the old interface is no longer trusted as a LAN
@@ -19802,7 +19494,9 @@ class MessengerController extends ChangeNotifier {
       final peer = missing.peerDeviceIds.single;
       _settleMissingRelayTransfer(attachmentId, peer, DeliveryState.canceled);
       final contact = _contactByDeviceId(peer);
-      if (contact != null) {
+      if (contact != null &&
+          _transferRecipientMatches(missing, contact) &&
+          missing.relayBlobOffer?['peerSigningKey'] == contact.signingPublicKeyBase64) {
         unawaited(_sendAttachmentCancel(contact, attachmentId));
       }
       await _saveSnapshotSilently(notify: false);
@@ -25350,6 +25044,7 @@ class MessengerController extends ChangeNotifier {
     if (attachmentId == null) {
       return;
     }
+    if (!_outboundReceiptAllowed(attachmentId, sender)) return;
     final owner = _directInboxOwner;
     bool current() => !_disposed &&
         identical(owner, _directInboxOwner) &&
@@ -25488,6 +25183,7 @@ class MessengerController extends ChangeNotifier {
     if (attachmentId == null) {
       return;
     }
+    if (!_outboundReceiptAllowed(attachmentId, sender, cancel: true)) return;
     _earlyBlobs.discard(sender.deviceId, attachmentId);
     final inbound = _inboundAttachments[attachmentId];
     final outbound = _outboundAttachments[attachmentId];
@@ -29196,129 +28892,12 @@ class MessengerController extends ChangeNotifier {
     _cold.rearm();
   }
 
-  /// What contacts told this device about their own cold mode: how often
-  /// (minutes, zero: only when asked), which of their routes stay awake, the
-  /// time of the update that said so, and when it arrived.
-  final Map<
-    String,
-    ({int minutes, Set<String> awake, DateTime sent, DateTime at})
-  >
-  _peerCold = {};
-
-  /// Until when direct routes to a cold contact are not tried again.
-  final Map<String, DateTime> _coldDirectSkipUntil = {};
-
   @visibleForTesting
   bool peerIsColdForTesting(String deviceId) => _peerIsCold(deviceId);
 
   @visibleForTesting
   bool coldDirectSkippedForTesting(String deviceId) =>
       _skipDirectToColdPeer(deviceId);
-
-  bool _peerIsCold(String deviceId) {
-    final entry = _peerCold[deviceId];
-    if (entry == null) return false;
-    // Told long ago and not since: no longer assumed.
-    if (_now().difference(entry.at) > const Duration(days: 2)) {
-      _peerCold.remove(deviceId);
-      return false;
-    }
-    return true;
-  }
-
-  /// This device's own side of the field: the routes that stay awake.
-  List<String> _coldAwakeNames() => [
-    for (final id in _cold.handleIds)
-      if ((_snapshot.identity?.connectivity.coldTransportModes[id] ??
-              ColdTransportMode.cold) ==
-          ColdTransportMode.alwaysOn)
-        id,
-    for (final kind in _coldExemptKinds) kind.name,
-  ];
-
-  /// A route update said the contact is cold ([told] minutes) or not
-  /// (null). An update older than the last one applied is ignored.
-  void _notePeerCold(
-    String deviceId,
-    Object? told,
-    Object? awake,
-    DateTime sent,
-  ) {
-    final known = _peerCold[deviceId];
-    if (known != null && sent.isBefore(known.sent)) return;
-    final goneAt = _peerColdGone[deviceId];
-    if (goneAt != null && sent.isBefore(goneAt)) return;
-    if (told is int && told >= 0 && told <= 1440) {
-      if (_peerCold.length >= 512 && !_peerCold.containsKey(deviceId)) {
-        _peerCold.remove(_peerCold.keys.first);
-      }
-      _peerColdGone.remove(deviceId);
-      _peerCold[deviceId] = (
-        minutes: told,
-        awake: {
-          if (awake is List)
-            for (final name in awake.take(16))
-              if (name is String && name.length <= 24) name,
-        },
-        sent: sent,
-        at: _now(),
-      );
-    } else {
-      _peerCold.remove(deviceId);
-      _coldDirectSkipUntil.remove(deviceId);
-      // Remembered for the ordering check above.
-      {
-        _peerColdGone.remove(deviceId);
-        _peerColdGone[deviceId] = sent;
-        while (_peerColdGone.length > 512) {
-          _peerColdGone.remove(_peerColdGone.keys.first);
-        }
-      }
-    }
-  }
-
-  final LinkedHashMap<String, DateTime> _peerColdGone = LinkedHashMap();
-
-  /// Transports that reach a contact only while both are awake.
-  static const Set<TransportKind> _coldDirectKinds = {
-    TransportKind.iroh,
-    TransportKind.lan,
-    TransportKind.localSend,
-    TransportKind.bitchat,
-    TransportKind.tor,
-    TransportKind.optical,
-  };
-
-  /// The direct kinds to leave out for the cold contact [deviceId]: not the
-  /// ones it said stay awake.
-  Set<TransportKind> _coldDirectKindsFor(String deviceId) {
-    final awake = _peerCold[deviceId]?.awake ?? const <String>{};
-    return {
-      for (final kind in _coldDirectKinds)
-        if (!awake.contains(kind.name)) kind,
-    };
-  }
-
-  /// Whether direct routes to [deviceId] are left out for now: it is cold
-  /// and a try a moment ago found it asleep.
-  bool _skipDirectToColdPeer(String deviceId) {
-    if (!_peerIsCold(deviceId)) return false;
-    final until = _coldDirectSkipUntil[deviceId];
-    return until != null && _now().isBefore(until);
-  }
-
-  /// A cold contact took a message by a storing route after the direct
-  /// ones were tried: leave the direct ones alone for as long as it sleeps
-  /// (a stay already running is not extended by later messages).
-  void _noteColdPeerAsleep(String deviceId) {
-    if (_skipDirectToColdPeer(deviceId)) return;
-    final minutes = _peerCold[deviceId]?.minutes ?? 0;
-    final wait = Duration(minutes: minutes == 0 ? 60 : minutes.clamp(1, 60));
-    if (_coldDirectSkipUntil.length >= 512) {
-      _coldDirectSkipUntil.remove(_coldDirectSkipUntil.keys.first);
-    }
-    _coldDirectSkipUntil[deviceId] = _now().add(wait);
-  }
 
   final EnergyPolicy? _injectedEnergyPolicy;
 
@@ -30131,553 +29710,6 @@ class MessengerController extends ChangeNotifier {
   /// When an identical duplicate was last acknowledged, by message id.
   final Map<_DuplicateKey, DateTime> _duplicateAckedAt = {};
 
-  Future<_DeliveryRoute> _deliverToContact({
-    Map<TransportKind, HolderTurn>? holderCarriers,
-    required ContactRecord contact,
-    required String recipientDeviceId,
-    required RelayEnvelope envelope,
-    bool allowRelayedPaths = true,
-    bool allowLegacyRoutes = true,
-    Set<TransportKind>? allowedUnifiedKinds,
-    bool irohFirst = false,
-    bool background = false,
-    bool allowForwarding = true,
-    // Routes this message already went on (an extra copy takes another).
-    Set<String> excludeRouteKeys = const {},
-    // An extra copy: the caller notes the route itself.
-    bool extraCopy = false,
-    bool initialText = false,
-    // Kinds of direct routes to leave out (one LAN address is as good as
-    // another for a copy).
-    Set<PeerRouteKind> skipLegacyKinds = const {},
-    // For file blocks: the file's size, which picks its content class.
-    int? fileSizeBytes,
-    // Session setup (bundles, hellos) tries every allowed route, also the
-    // ones resting after failures: a route that works one way must not
-    // keep the other side from learning this device's session keys.
-    bool ignoreRouteBackoff = false,
-    // A retry that leaves out the stores holding the message: finding no
-    // other route to try is no error to report.
-    bool quietWithoutOtherRoute = false,
-    void Function()? beforeHandoff,
-    _TextSend? textSend,
-  }) async {
-    // Nothing is allocated or timed on the normal path without a failure.
-    final owner = _contactApprovalGeneration;
-    final peer = _contactByDeviceId(contact.deviceId);
-    bool currentOwner() {
-      if (_disposed || !conestActive ||
-          !identical(owner, _contactApprovalGeneration)) {
-        return false;
-      }
-      if (peer == null) return true;
-      final live = _contactByDeviceId(contact.deviceId);
-      return identical(peer, live) ||
-          (live != null && !live.isArchived && !live.pendingVerification &&
-              live.accountId == peer.accountId && _sameKeys(live, peer));
-    }
-    void requireOwner() {
-      if (!currentOwner()) {
-        throw const TransportSendCancelled('Delivery owner changed.');
-      }
-    }
-    final previousPause = initialText ? _irohPauses[contact.deviceId] : null;
-    final returns = _fileReturns;
-    returns?.handingOff(envelope.messageId);
-    final receiptFailure = _receiptFailedAt[recipientDeviceId];
-    final freshReceiptRecovery =
-        receiptFailure != null && _now().isAfter(receiptFailure.failedAt);
-    // Defense in depth: the crypto layer already can't derive a shared
-    // secret for a pending or archived contact (publicKeyBase64 is empty
-    // / superseded), so any encrypt would fail with a base64 decode
-    // error. Surface a useful message before the crypto throw, and keep
-    // retry loops quiet by failing fast.
-    if (contact.pendingVerification) {
-      throw StateError(
-        'Refusing to send to ${contact.alias}: identity is awaiting verification.',
-      );
-    }
-    if (contact.isArchived) {
-      throw StateError(
-        'Refusing to send to ${contact.alias}: this contact has been replaced.',
-      );
-    }
-    if (!conestActive) {
-      throw StateError('Conest is off on this device (Matrix-only mode).');
-    }
-    // A retry or copy decided before its receipt came: nothing to send.
-    if (_receiptCameFor(contact.deviceId, envelope)) {
-      throw const TransportSendCancelled('Its receipt already came.');
-    }
-    // A receipt can arrive during sealing, a limiter wait or the first
-    // stream attempt. An adapter may retry without returning to the route
-    // selector. Recheck at the actual handoff, including those retries.
-    final checkHandoff = beforeHandoff;
-    beforeHandoff = () {
-      requireOwner();
-      if (_receiptCameFor(contact.deviceId, envelope)) {
-        throw const TransportSendCancelled('Its receipt already came.');
-      }
-      textSend?.check();
-      checkHandoff?.call();
-    };
-    // Cold mode: the routes this needs come up first, and stay up a while
-    // for the receipt.
-    // (Not awaited when cold mode is off: an await would give up a turn on
-    // every send for nothing.)
-    if (_cold.active) await _wakeColdRoutesFor(contact, envelope);
-    requireOwner();
-    // A cold contact that was found asleep is left to its storing routes
-    // for a while, when it has any.
-    if (_skipDirectToColdPeer(contact.deviceId) && !ignoreRouteBackoff) {
-      final direct = _coldDirectKindsFor(contact.deviceId);
-      allowedUnifiedKinds = {
-        for (final kind in allowedUnifiedKinds ?? TransportKind.values)
-          if (!direct.contains(kind)) kind,
-      };
-      skipLegacyKinds = {
-        ...skipLegacyKinds,
-        if (direct.contains(TransportKind.lan)) PeerRouteKind.lan,
-        if (direct.contains(TransportKind.lan)) PeerRouteKind.directInternet,
-      };
-    }
-    final effective = _effectiveTransports(contact);
-    final policies = _contentPolicies(
-      contact,
-      contentClassOfEnvelope(envelope.kind, fileSizeBytes: fileSizeBytes),
-    );
-    // Rank the same snapshot used for actual dispatch. A route excluded
-    // by this envelope's policy cannot hold back a permitted alternative.
-    final candidateRoutes = allowLegacyRoutes
-        ? [
-            for (final route in _candidateRoutesForContact(contact))
-              if ((allowRelayedPaths || route.kind != PeerRouteKind.relay) &&
-                  !skipLegacyKinds.contains(route.kind) &&
-                  _legacyRouteAllowed(route, effective, policies))
-                route,
-          ]
-        : const <PeerEndpoint>[];
-    final canTryRegistry =
-        _transportRegistry != null &&
-        policies.values.any(
-          (policy) =>
-              policy == TransportPolicy.automatic ||
-              policy == TransportPolicy.preferred,
-        );
-    if (candidateRoutes.isEmpty && !canTryRegistry) {
-      throw NoAllowedRouteException(
-        'Connectivity is disabled for ${contact.alias} — no allowed routes.',
-      );
-    }
-    final preferredRoutes = _preferredDeliveryRoutes(candidateRoutes, effective);
-    Object? lastError;
-    var sendMayHaveStarted = false;
-    _DeliveryRoute? deliveredVia;
-    final attemptedRouteKeys = <String>{...excludeRouteKeys};
-    // Routes that took messages no receipt confirmed (a one-way link: a
-    // firewall dropping what arrives, say) go last, after every other.
-    // Routes this network blocks (as far as its history tells) go last too.
-    final blockedHere = _networkHistory.blockedHere(now: _now());
-    final suspects = {
-      ..._suspectRoutes(contact.deviceId),
-      for (final route in candidateRoutes)
-        if (blockedHere.contains(_historyRouteOf(route))) route.routeKey,
-    };
-    final skippedSuspects = <PeerEndpoint>[];
-
-    // In Automatic cold mode, avoid paying for a known failed dial
-    // again on every new text. Only reorder the same two allowed paths.
-    // No additional copy and no bypass of another transport or preference.
-    bool canReorder() =>
-        initialText &&
-        !irohFirst &&
-        allowedUnifiedKinds == null &&
-        _cold.active &&
-        _energyPolicy.setting == EnergyBudgetSetting.automatic &&
-        _networkCostClass == NetworkCostClass.unmetered &&
-        identical(owner, _contactApprovalGeneration) &&
-        !_peerIsCold(contact.deviceId) &&
-        _canUseIrohForContact(contact) &&
-        policies[TransportKind.iroh] == TransportPolicy.automatic &&
-        policies[TransportKind.conestRelay] == TransportPolicy.automatic &&
-        !policies.values.contains(TransportPolicy.preferred) &&
-        _transportRegistry!.adapters.every(
-          (adapter) =>
-              adapter.kind == TransportKind.iroh ||
-              policies[adapter.kind] == TransportPolicy.disabled ||
-              policies[adapter.kind] == TransportPolicy.askBeforeUse,
-        );
-
-    _IrohPause? failedDial;
-    Future<void> tryLegacy(
-      Iterable<PeerEndpoint> routes, {
-      bool suspectsToo = false,
-    }) async {
-      if (deliveredVia != null) return;
-      final untried = routes
-          .where((route) {
-            if (!suspectsToo && suspects.contains(route.routeKey)) {
-              skippedSuspects.add(route);
-              return false;
-            }
-            return attemptedRouteKeys.add(route.routeKey);
-          })
-          .toList(growable: false);
-      if (untried.isEmpty) return;
-      sendMayHaveStarted = true;
-      try {
-        final pause = failedDial;
-        final endpoint = await _deliverAcrossRoutes(
-          routes: untried,
-          beforeHandoff: beforeHandoff,
-          recipientDeviceId: recipientDeviceId,
-          envelope: envelope,
-          onPinnedStore: pause == null
-              ? null
-              : (relay, pin) {
-                  if (identical(pause, _irohPauses[contact.deviceId]) &&
-                      canReorder()) {
-                    pause.store = (
-                      route: relay.routeKey,
-                      pin: pin,
-                      endpoint: contact.irohEndpointId,
-                      signingKey: contact.signingPublicKeyBase64,
-                      publicKey: contact.publicKeyBase64,
-                    );
-                  }
-                },
-        );
-        deliveredVia = _DeliveryRoute.legacy(endpoint);
-      } on TransportSendCancelled {
-        // It arrived another way: no other route takes over.
-        rethrow;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    Future<void> tryUnifiedTransports({bool suspectsToo = false}) async {
-      if (deliveredVia != null || !canTryRegistry) return;
-      // A background retry skips an Iroh dial that just failed for this
-      // contact, when another route can carry it: each dial would cost the
-      // full connect timeout before falling back. With Iroh the only route,
-      // skipping would only delay delivery. An extra copy already has
-      // another handoff, even if its own route filters exclude that one.
-      final skipUntil = _irohPauses[contact.deviceId]?.until;
-      final skipIroh =
-          background &&
-          // Explicit tests measure every allowed route, including a dial
-          // resting after a real failure. They are not spare text copies.
-          envelope.kind != 'route_probe' &&
-          skipUntil != null &&
-          _now().isBefore(skipUntil) &&
-          (extraCopy ||
-              candidateRoutes.isNotEmpty ||
-              policies.entries.any(
-                (entry) =>
-                    entry.key != TransportKind.iroh &&
-                    entry.key != TransportKind.lan &&
-                    entry.key != TransportKind.conestRelay &&
-                    (entry.value == TransportPolicy.automatic ||
-                        entry.value == TransportPolicy.preferred) &&
-                    _transportRegistry?.adapterFor(entry.key) != null,
-              ));
-      try {
-        final registryPolicies = <TransportKind, TransportPolicy>{
-          for (final entry in policies.entries)
-            entry.key:
-                (allowedUnifiedKinds != null &&
-                        !allowedUnifiedKinds.contains(entry.key)) ||
-                    (skipIroh && entry.key == TransportKind.iroh)
-                ? TransportPolicy.disabled
-                : entry.value,
-        };
-        Future<_DeliveryRoute> send(void Function()? check) =>
-            _deliverViaTransportRegistry(
-              contact: contact,
-              envelope: envelope,
-              policies: registryPolicies,
-              holderCarriers: holderCarriers,
-              beforeHandoff: check == null
-                  ? beforeHandoff
-                  : () {
-                      beforeHandoff?.call();
-                      check();
-                    },
-              allowRelay: allowRelayedPaths,
-              skipRouteIds: suspectsToo
-                  ? excludeRouteKeys
-                  : {...suspects, ...excludeRouteKeys},
-            );
-        // Only the first foreground text attempt, and only when this
-        // handoff is unambiguously Iroh (never a carrier or radio).
-        final lan =
-            initialText &&
-                !suspectsToo &&
-                !skipIroh &&
-                _canUseIrohForContact(contact) &&
-                _transportRegistry!.adapters.every(
-                  (adapter) =>
-                      adapter.kind == TransportKind.iroh ||
-                      registryPolicies[adapter.kind] ==
-                          TransportPolicy.disabled ||
-                      registryPolicies[adapter.kind] ==
-                          TransportPolicy.askBeforeUse,
-                )
-            ? candidateRoutes
-                  .where(
-                    (route) =>
-                        route.kind == PeerRouteKind.lan &&
-                        isValidLanDirectHost(route.host) &&
-                        !attemptedRouteKeys.contains(route.routeKey) &&
-                        !suspects.contains(route.routeKey) &&
-                        _routeHealthTracker.isEligibleNow(route),
-                  )
-                  .firstOrNull
-            : null;
-        deliveredVia = lan == null
-            ? await send(null)
-            : await _tryLanDuringIroh(
-                contact,
-                envelope,
-                lan,
-                attemptedRouteKeys,
-                send,
-                textSend,
-              );
-      } on TransportSendCancelled {
-        // It arrived another way: no other route takes over.
-        rethrow;
-      } catch (error) {
-        final pause = _irohPauses[contact.deviceId];
-        if (pause != null && !identical(pause, previousPause) && canReorder()) {
-          failedDial = pause;
-        }
-        if (error is! LimiterRefused || error.sendAttempted) {
-          sendMayHaveStarted = true;
-        }
-        // "No eligible route" says nothing new when another route already
-        // failed for a reason (a relay's rate limit, say): keep that one.
-        if (lastError == null || !'$error'.contains('No eligible transport')) {
-          lastError = error;
-        }
-      }
-    }
-
-    final preferredLan = preferredRoutes.where(
-      (route) => route.kind == PeerRouteKind.lan,
-    );
-    final preferredDirectInternet = preferredRoutes.where(
-      (route) => route.kind == PeerRouteKind.directInternet,
-    );
-    final preferredConestRelays = preferredRoutes.where(
-      (route) => route.kind == PeerRouteKind.relay,
-    );
-
-    if (irohFirst && _transportRegistry != null) {
-      await tryUnifiedTransports();
-    }
-
-    // Attachment protocol v2 has one deterministic route order on every
-    // platform. In particular, an Iroh relay is still an Iroh path and must
-    // be exhausted before the durable Conest store-forward relay. This keeps
-    // the latter an offline-delivery route instead of accidentally making it
-    // the hot path when an old online preference is present after migration.
-    // A stale private address must not delay an available Iroh connection.
-    await tryLegacy(
-      preferredLan.where(
-        (route) =>
-            !_canUseIrohForContact(contact) ||
-            _routeHealthTracker.healthFor(route)?.available == true,
-      ),
-    );
-    final store = previousPause?.store;
-    if (deliveredVia == null &&
-        store != null &&
-        identical(previousPause, _irohPauses[contact.deviceId]) &&
-        previousPause!.until.isAfter(_now()) &&
-        store.endpoint == contact.irohEndpointId &&
-        store.signingKey == contact.signingPublicKeyBase64 &&
-        store.publicKey == contact.publicKeyBase64 &&
-        preferredDirectInternet.isEmpty &&
-        canReorder() &&
-        _transportRegistry!
-                .statsFor(contact.deviceId, TransportKind.iroh)
-                ?.coolingAt(_now()) ==
-            true) {
-      final relay = preferredConestRelays
-          .where((route) => route.routeKey == store.route)
-          .firstOrNull;
-      if (relay != null &&
-          !suspects.contains(relay.routeKey) &&
-          _routeHealthTracker.hasFreshHealthyCache(relay) &&
-          _routeHealthTracker.hasRecentRouteSuccess(relay) &&
-          _routeHealthTracker.isEligibleNow(relay) &&
-          _pinnedIdentityKeyForRoute(relay) == store.pin) {
-        final check = beforeHandoff;
-        final settings = identity?.connectivity;
-        var storing = true;
-        beforeHandoff = () {
-          check();
-          final live = _pendingTextPeer(contact, envelope)?.peer;
-          if (live == null ||
-              !identical(settings, identity?.connectivity) ||
-              !identical(contact.routing, live.routing) ||
-              live.irohEndpointId != contact.irohEndpointId ||
-              live.peerContentRefusals != contact.peerContentRefusals ||
-              !canReorder() ||
-              storing &&
-                  (!identical(previousPause, _irohPauses[contact.deviceId]) ||
-                      !previousPause.until.isAfter(_now()) ||
-                      !_routeHealthTracker.isEligibleNow(relay) ||
-                      _pinnedIdentityKeyForRoute(relay) != store.pin ||
-                      !live.prioritizedRouteHints.any(
-                        (route) => route.routeKey == store.route,
-                      ))) {
-            throw const TransportSendCancelled('Text route changed.');
-          }
-        };
-        beforeHandoff();
-        await tryLegacy([relay]);
-        // A failed store falls through to the ordinary dial. tryLegacy
-        // has already marked the store as attempted for this pass.
-        storing = false;
-        if (deliveredVia == null) beforeHandoff();
-      }
-    }
-    await tryUnifiedTransports();
-    await tryLegacy(preferredDirectInternet);
-    await tryLegacy(preferredConestRelays);
-    // A contact can advertise one public endpoint while the user has
-    // configured a faster/private endpoint for the same signed relay. If the
-    // advertised endpoint is currently backed off, it will not enter the
-    // health-ranking pass below. Reuse only aliases that were already proven
-    // to carry the same stable relay instance id and are still explicitly in
-    // the user's configured/contact-trusted relay set.
-    await tryLegacy(_knownHealthyRelayAliasesFor(candidateRoutes));
-    if (deliveredVia == null) {
-      // Rank the complete advertised set, including a route whose first
-      // store just failed. Its signed health response carries the stable
-      // relay instance id that lets ranking discover a healthier configured
-      // alias for the same relay. [tryLegacy] still filters already-attempted
-      // route keys, so no failed store is repeated in this delivery pass.
-      // A route already in backoff from an earlier delivery remains excluded;
-      // only a route attempted in this pass may bypass that gate for the
-      // signed relay-identity lookup.
-      final rankCandidates = candidateRoutes
-          .where(
-            (route) =>
-                (route.kind == PeerRouteKind.relay &&
-                    attemptedRouteKeys.contains(route.routeKey)) ||
-                _routeHealthTracker.isEligibleNow(route),
-          )
-          .toList(growable: false);
-      if (rankCandidates.isNotEmpty) {
-        final rankedChecks = await _rankRouteHealthForDelivery(
-          rankCandidates,
-          failedStores: attemptedRouteKeys,
-        );
-        final rankedRoutes = rankedChecks.map((check) => check.route);
-        await tryLegacy(rankedRoutes);
-      }
-    }
-    if (ignoreRouteBackoff) await tryLegacy(candidateRoutes);
-    // Last, the routes no receipt confirmed lately: better than nothing.
-    await tryLegacy(skippedSuspects, suspectsToo: true);
-    if (suspects.isNotEmpty) await tryUnifiedTransports(suspectsToo: true);
-    final result = deliveredVia;
-    if (result == null) {
-      // No route of ours reaches them: a contact who carries for us might.
-      if (allowForwarding && !_receiptCameFor(contact.deviceId, envelope)) {
-        if (_forwardersFor(contact).isNotEmpty) sendMayHaveStarted = true;
-        final forwarded = await _deliverViaForwarders(
-          contact,
-          envelope,
-          background: background,
-          textSend: textSend,
-          // A receipt still depends on the original group membership
-          // when a carrier retries it on another route.
-          beforeHandoff: beforeHandoff,
-        );
-        if (forwarded != null) return forwarded;
-      }
-      // Nothing could even be tried while routes exist: they wait after
-      // earlier failures. Say which, and why they failed, rather than only
-      // that no route was eligible (a relay's rate limit, say).
-      final waiting = [
-        for (final route in candidateRoutes)
-          if (!attemptedRouteKeys.contains(route.routeKey) &&
-              _routeHealthTracker.isBackedOff(route))
-            if (_routeHealthTracker.healthFor(route)?.error case final error?)
-              '${route.host}: ${_boundedLogValue(error, 160)}',
-      ];
-      if (waiting.isNotEmpty &&
-          (lastError == null ||
-              '$lastError'.contains('No eligible transport'))) {
-        lastError = StateError(
-          'Routes wait after earlier failures (${waiting.take(3).join('; ')}).',
-        );
-      }
-      final failure = lastError;
-      if (failure is LimiterRefused &&
-          !failure.sendAttempted &&
-          sendMayHaveStarted) {
-        lastError = LimiterRefused(
-          failure.reason,
-          retryIn: failure.retryIn,
-          sendAttempted: true,
-        );
-      }
-      if (!background &&
-          !(quietWithoutOtherRoute &&
-              '$lastError'.contains('No eligible transport'))) {
-        recordError(
-          'send',
-          '${_boundedLogValue(envelope.kind)} to ${contact.alias} '
-              '(${_shortId(contact.deviceId)}) found no route: '
-              '${lastError ?? 'none'}',
-          subject: contact.deviceId,
-        );
-      }
-      throw lastError ?? StateError('No reachable route for recipient.');
-    }
-    // Return the accepted route for pending-delete handling, but never
-    // attribute it to a replacement or start probes in a new profile.
-    if (!currentOwner() || (textSend != null && !textSend.current)) return result;
-    if (!extraCopy &&
-        (envelope.kind == 'direct_message' ||
-            envelope.kind == 'group_message')) {
-      _noteHandedOff(contact.deviceId, envelope.messageId, result);
-    }
-    // A cold contact took it by a storing route: it was not awake for the
-    // direct ones.
-    if (_peerIsCold(contact.deviceId) &&
-        result.path == TransportPathKind.storeForward) {
-      _noteColdPeerAsleep(contact.deviceId);
-    }
-    final deliveredEndpoint = result.endpoint;
-    if (deliveredEndpoint?.kind == PeerRouteKind.lan) {
-      _cable?.touch(contact.deviceId, deliveredEndpoint!.host);
-      await _rememberLanRoutesForContact(
-        deviceId: contact.deviceId,
-        routes: [deliveredEndpoint!],
-      );
-    }
-    // Iroh works, so LAN is only tried once proven: prove it in the
-    // background when the contact has LAN hints nothing has checked.
-    if (result.transportKind == TransportKind.iroh &&
-        contact.lanRouteHints.any(
-          (route) => _routeHealthTracker.healthFor(route) == null,
-        )) {
-      unawaited(_probeLanRoutesFor(contact));
-    }
-    if (freshReceiptRecovery) {
-      _recoverReceiptsAfterDirectSend(contact, result, receiptFailure);
-    }
-    returns?.accepted(envelope.messageId);
-    return result;
-  }
-
   /// Envelope kinds a contact may carry for us: messages and their small
   /// updates. Files, groups and contact setup are not forwarded.
   static const Set<String> _forwardableKinds = {
@@ -30694,8 +29726,6 @@ class MessengerController extends ChangeNotifier {
   static const Duration _forwardLifetime = Duration(days: 7);
   static const Duration _forwardDrainBudget = Duration(seconds: 30);
   static const int _forwardDrainBatch = 20;
-  static const int _maxForwardedIngressPerEndpointPerMinute = 60;
-  static const int _maxForwardedIngressPerMinute = 600;
   static final RegExp _irohEndpointPattern = RegExp(r'^[0-9a-f]{64}$');
 
   /// Prefix of a forwarded envelope sent over Iroh (see [_sendForwarded]).
@@ -30706,9 +29736,7 @@ class MessengerController extends ChangeNotifier {
   var _forwards = _ForwardBroker();
 
   /// Forwarded frames received this minute, overall and per Iroh endpoint.
-  int _forwardedIngressMinute = 0;
-  int _forwardedIngressCount = 0;
-  final Map<String, int> _forwardedIngressByEndpoint = {};
+  var _forwardedIngress = ForwardIngress();
 
   /// As forwarder: (contact we carried for, recipient) → when, so the
   /// recipient's replies and receipts may come back through us.
@@ -31205,48 +30233,6 @@ class MessengerController extends ChangeNotifier {
     return result.future;
   }
 
-  Future<_DeliveryRoute> _deliverViaTransportRegistry({
-    Map<TransportKind, HolderTurn>? holderCarriers,
-    required ContactRecord contact,
-    required RelayEnvelope envelope,
-    required Map<TransportKind, TransportPolicy> policies,
-    bool allowRelay = true,
-    Set<String> skipRouteIds = const {},
-    void Function()? beforeHandoff,
-  }) async {
-    final registry = _transportRegistry;
-    final global = _snapshot.identity?.connectivity;
-    if (registry == null || global == null) {
-      throw StateError('No unified transport adapter is running.');
-    }
-    final result = await registry.deliverEnvelope(
-      holderCarriers: holderCarriers,
-      stillWanted: () => !_receiptCameFor(contact.deviceId, envelope),
-      peer: _transportPeerForContact(contact, allowRelay: allowRelay),
-      // File chunks stay on transports built for volume: the content
-      // table turned the others off (_contentPolicies).
-      policies: policies,
-      envelope: TransportEnvelope(
-        id: envelope.messageId,
-        recipientDeviceId: envelope.recipientDeviceId,
-        // For a session-encrypted envelope not sealed yet: the placeholder,
-        // as big as the sealed one can be (admission counts on it); the
-        // adapter asks for the sealed bytes when its turn has come.
-        bytes: Uint8List.fromList(utf8.encode(jsonEncode(envelope.toJson()))),
-        beforeHandoff: beforeHandoff,
-        sealIsStale: () => envelope.lazy?.isStale ?? false,
-        seal: envelope.lazy == null
-            ? null
-            : () async => Uint8List.fromList(
-                utf8.encode(jsonEncode((await envelope.sealed()).toJson())),
-              ),
-        createdAt: envelope.createdAt,
-      ),
-      skipRouteIds: skipRouteIds,
-    );
-    return _DeliveryRoute.transport(result.receipt);
-  }
-
   TransportPeer _transportPeerForContact(
     ContactRecord contact, {
     required bool allowRelay,
@@ -31271,10 +30257,12 @@ class MessengerController extends ChangeNotifier {
                 .nonNulls
                 .take(8)
                 .toList(growable: false),
-      allowRelay:
-          allowRelay &&
-          (global?.irohRelayEnabled ?? false) &&
-          contact.routing.irohRelayEnabled,
+      allowRelay: global != null &&
+          DeliveryRoutes.paths(
+            global,
+            contact.routing,
+            allowRelay: allowRelay,
+          ).allowIrohRelay,
       transportAddresses: {
         for (final kind in TransportKind.values)
           if (kind.isCarrier) kind: ?contact.carrierAddress(kind),
@@ -31292,11 +30280,11 @@ class MessengerController extends ChangeNotifier {
     final identity = _snapshot.identity;
     final global =
         identity?.connectivity ?? const GlobalConnectivityPreferences();
-    final c = contact.routing;
+    final paths = DeliveryRoutes.paths(global, contact.routing);
     return (
-      lan: global.lanEnabled && c.lanEnabled,
-      online: global.onlineEnabled && c.onlineEnabled,
-      preferred: c.preferred,
+      lan: paths.receives(PeerRouteKind.lan),
+      online: paths.receives(PeerRouteKind.directInternet),
+      preferred: contact.routing.preferred,
     );
   }
 
@@ -31378,45 +30366,6 @@ class MessengerController extends ChangeNotifier {
     sentAt: sentAt,
   );
 
-  /// What this device asks [contact] not to send it, and over what.
-  ContentRefusals _ownContentRefusalsFor(ContactRecord contact) =>
-      (_snapshot.identity?.connectivity.contentRefusals ?? ContentRefusals.none)
-          .union(contact.routing.contentRefusals);
-
-  /// Newest route-update time seen per contact, for [_applyPeerContentRefusals]
-  /// (the record keeps the time of the last change only).
-  final Map<String, DateTime> _contentRefusalsSeenAt = {};
-
-  /// What [sender] asked not to be sent over which transport, from its
-  /// route update sent at [sentAt]; an older one arriving late changes
-  /// nothing. Older builds send none, so none is asked of them.
-  void _applyPeerContentRefusals(
-    ContactRecord sender,
-    Object? json, {
-    required DateTime sentAt,
-  }) {
-    sentAt = sentAt.toUtc();
-    // A clock far ahead must not freeze them: never later than a few
-    // minutes from now.
-    final latest = _now().toUtc().add(const Duration(minutes: 5));
-    if (sentAt.isAfter(latest)) sentAt = latest;
-    final seen =
-        _contentRefusalsSeenAt[sender.deviceId] ?? sender.peerContentRefusalsAt;
-    if (seen != null && !sentAt.isAfter(seen)) return;
-    _contentRefusalsSeenAt[sender.deviceId] = sentAt;
-    final refusals = ContentRefusals.fromJson(json);
-    if (refusals == sender.peerContentRefusals) return;
-    final current = _contactByDeviceId(sender.deviceId) ?? sender;
-    _replaceContactRecord(
-      current.copyWith(
-        peerContentRefusals: refusals,
-        peerContentRefusalsAt: sentAt,
-      ),
-    );
-    _reviewRetainedPermissions(peerId: sender.deviceId);
-    unawaited(_saveSnapshotSilently(notify: false, debounce: true));
-  }
-
   bool _hasUsableLargeDirectTransport(ContactRecord contact) {
     if (_effectiveTransports(contact).lan &&
         _hasUsableLanDirectEndpoint(contact.deviceId)) {
@@ -31485,16 +30434,11 @@ class MessengerController extends ChangeNotifier {
   /// disables LAN or online, the matching transport is rejected for INBOUND
   /// envelopes too. Returns true when the current effective prefs would
   /// reject the ingress kind for [contact].
-  bool _droppedByIngressMode(ContactRecord contact, PeerRouteKind ingressKind) {
-    final effective = _effectiveTransports(contact);
-    switch (ingressKind) {
-      case PeerRouteKind.lan:
-        return !effective.lan;
-      case PeerRouteKind.relay:
-      case PeerRouteKind.directInternet:
-        return !effective.online;
-    }
-  }
+  bool _droppedByIngressMode(ContactRecord contact, PeerRouteKind ingressKind) =>
+      !DeliveryRoutes.paths(
+        identity?.connectivity ?? const GlobalConnectivityPreferences(),
+        contact.routing,
+      ).receives(ingressKind);
 
   List<PeerEndpoint> _preferredRoutesForContact(ContactRecord contact) {
     final effective = _effectiveTransports(contact);
@@ -32477,6 +31421,7 @@ class MessengerController extends ChangeNotifier {
   /// Picks the host of [endpoint] if it is currently reachable. Today
   /// returns the endpoint as-is; future work could probe via Socket.
   bool _lanDirectEndpointUsable(LanDirectEndpoint endpoint) {
+    if (!_cableFileCurrent(endpoint)) return false;
     if (endpoint.host.contains('%') &&
         _cable?.allowsScopedFile(endpoint.host, endpoint.port) != true) {
       return false;
@@ -33492,7 +32437,7 @@ class MessengerController extends ChangeNotifier {
           .where((deviceId) => !before.hasActiveMember(deviceId))
           .toSet();
       if (gone.isNotEmpty || back.isNotEmpty) {
-        _setWaitingForMembers(group.groupId, gone: gone, back: back);
+        _setWaitingForMembers(group, gone: gone, back: back);
       }
       // A copy made before a profile refresh must not take its revision
       // back: the refresh would then be sent again under the same number,
@@ -33514,10 +32459,11 @@ class MessengerController extends ChangeNotifier {
   /// longer wait for them; what they received stays recorded. Members
   /// [back] in the group (added again) are waited for again.
   void _setWaitingForMembers(
-    String groupId, {
+    GroupRecord group, {
     required Set<String> gone,
     required Set<String> back,
   }) {
+    final groupId = group.groupId;
     final index = _snapshot.conversations.indexWhere(
       (conversation) =>
           conversation.kind == ConversationKind.group &&
@@ -33553,7 +32499,7 @@ class MessengerController extends ChangeNotifier {
       changed = true;
       final updated = message.copyWith(
         recipientStates: states,
-        state: _aggregateGroupDeliveryState(states),
+        state: _aggregateGroupDeliveryState(states, group: group),
       );
       _carrySendingTextRow(message, updated);
       messages.add(updated);
@@ -37631,13 +36577,7 @@ class MessengerController extends ChangeNotifier {
     final mine = _chatDigests(compare: parsed.keys.toList(growable: false));
     final ask = chatsToAsk(mine, parsed);
     if (ask.isEmpty) return;
-    final asked = _historyAsked.putIfAbsent(sender.deviceId, () => {});
-    final queue = _historyQueue.putIfAbsent(sender.deviceId, () => <String>{});
-    _historyModified = true;
-    final available = _historyCore.admit(asked.length, queue.length, ask.length);
-    queue.addAll(ask.where((chat) => !asked.contains(chat) &&
-        !queue.contains(chat)).take(available));
-    _pumpHistory(sender.deviceId);
+    _queueHistory(sender.deviceId, ask);
   }
 
   /// What each own device said it hears: the contacts' chats and how long
@@ -38798,7 +37738,7 @@ class MessengerController extends ChangeNotifier {
   /// Chats still to ask each own device about, and those asked and not yet
   /// finished (a few at a time, so a link does not flood the new device's
   /// relay mailbox).
-  final Map<String, Set<String>> _historyQueue = {};
+  final Map<String, Map<String, _HistoryCandidate>> _historyQueue = {};
   final Map<String, Set<String>> _historyAsked = {};
   final _historyCore = HistoryCore();
   final _historyScopes = <String, String>{};
@@ -39639,104 +38579,8 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  void _advertiseProfileToContacts({bool withdrawing = false}) {
-    // A dormant Conest (Matrix-only mode) sends nothing.
-    if (!conestActive) return;
-    for (final contact in _snapshot.contacts.where(
-      (contact) => contact.canSendOutbound,
-    )) {
-      unawaited(
-        _sendReciprocalContactExchange(
-          contact,
-          recipientKnowsIdentity: true,
-          withdrawing: withdrawing,
-        ).then<void>((_) {}).catchError((Object _) {}),
-      );
-    }
-    // Members of our own groups who are not contacts hear it from us as
-    // the owner; other groups hear it through their owner.
-    final me = _snapshot.identity;
-    if (me == null) return;
-    for (final group in _snapshot.groups.where(
-      (group) => group.ownerDeviceId == me.deviceId,
-    )) {
-      unawaited(
-        _sendGroupProfileRefresh(group.groupId).catchError((Object _) {}),
-      );
-    }
-  }
-
-  /// When the owner recently sent each group a profile change.
-  final Map<String, List<DateTime>> _groupProfileRefreshes = {};
-  final Map<String, Timer> _groupProfileRefreshTimers = {};
-  static const Duration _groupProfileRefreshWindow = Duration(minutes: 1);
-  static const int _groupProfileRefreshesPerWindow = 3;
-  static const int _maxGroupProfileRevision = 1 << 40;
-
-  /// As the owner, sends members the current member profiles when they
-  /// changed: a few times a minute per group, then the latest state once
-  /// the minute is over, so a member flapping its settings cannot flood the
-  /// group. Same membership version, higher profile revision, so it never
-  /// competes with a membership change made at the same time.
-  Future<void> _sendGroupProfileRefresh(
-    String groupId, {
-    bool force = false,
-  }) async {
-    final me = _snapshot.identity;
-    final group = _groupById(groupId);
-    if (_disposed ||
-        me == null ||
-        group == null ||
-        group.ownerDeviceId != me.deviceId ||
-        group.dissolvedAt != null ||
-        group.localRemovedAt != null) {
-      return;
-    }
-    final profiled = _refreshGroupMemberProfiles(group);
-    // A forced refresh sends anyway: the change may already be stored
-    // locally (sending a message refreshes profiles) but not sent.
-    if (!force && _sameGroupMemberProfiles(profiled, group)) return;
-    final now = _now();
-    // Times after now (the clock was set back) do not count, and no wait
-    // is longer than the window.
-    final recent = (_groupProfileRefreshes[groupId] ?? const <DateTime>[])
-        .where(
-          (at) =>
-              !at.isAfter(now) &&
-              now.difference(at) < _groupProfileRefreshWindow,
-        )
-        .toList();
-    if (recent.length >= _groupProfileRefreshesPerWindow) {
-      final wait = _groupProfileRefreshWindow - now.difference(recent.first);
-      if (wait > Duration.zero) {
-        _groupProfileRefreshes[groupId] = recent;
-        _groupProfileRefreshTimers[groupId] ??= Timer(wait, () {
-          _groupProfileRefreshTimers.remove(groupId);
-          unawaited(
-            _sendGroupProfileRefresh(
-              groupId,
-              force: true,
-            ).catchError((Object _) {}),
-          );
-        });
-        return;
-      }
-    }
-    _groupProfileRefreshes[groupId] = [...recent, now];
-    final refreshed = profiled.copyWith(
-      profileRevision: group.profileRevision + 1,
-      updatedAt: now,
-    );
-    _upsertGroup(refreshed);
-    await _saveSnapshotSilently(notify: false);
-    await _sendGroupMembershipUpdate(
-      refreshed,
-      targetDeviceIds: refreshed.activeMemberDeviceIds
-          .where((deviceId) => deviceId != me.deviceId)
-          .toList(growable: false),
-      reason: 'member_capabilities',
-    );
-  }
+  var _profileBroadcasts = _ProfileBroadcasts();
+  static const int _maxGroupProfileRevision = maxGroupProfileRevision;
 
   /// Key and authenticated-data label of carrier [kind]. Matrix keeps the
   /// label it shipped with.
@@ -41228,6 +40072,7 @@ class MessengerController extends ChangeNotifier {
     _pairingAnsweredAt.clear();
     _pendingRouteUpdateProbes.clear();
     _heartbeatFlights.clear();
+    _peerAvailability.clear();
     _carrierRefreshAskedAt.clear();
     _carrierRefreshAskedDigest.clear();
     _textRetryRows = Expando<List<ChatMessage>>();
@@ -41257,9 +40102,6 @@ class MessengerController extends ChangeNotifier {
     if (stopLinkEvents != null) unawaited(stopLinkEvents());
     _cable?.dispose();
     _cold.dispose();
-    _peerCold.clear();
-    _peerColdGone.clear();
-    _coldDirectSkipUntil.clear();
     _readThrough.clear();
     _storedOn.clear();
     _relayFetchedAt.clear();
@@ -41273,7 +40115,6 @@ class MessengerController extends ChangeNotifier {
     _receiptQueue.close();
     _limiters.close();
     _matrixClient?.dispose();
-    _linkPreviews?.dispose();
     for (final subscription in _carrierReceiptSubscriptions.values) {
       unawaited(subscription.cancel());
     }
@@ -41291,10 +40132,7 @@ class MessengerController extends ChangeNotifier {
     for (final timer in _contactFlushTimers.values) {
       timer.cancel();
     }
-    for (final timer in _groupProfileRefreshTimers.values) {
-      timer.cancel();
-    }
-    _groupProfileRefreshTimers.clear();
+    _retireProfileBroadcasts();
     unawaited(_closeBitchatIdentity());
     unawaited(_stopNostrDirect());
     unawaited(_stopXmppChats());

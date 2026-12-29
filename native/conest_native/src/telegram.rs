@@ -251,6 +251,47 @@ pub unsafe extern "C" fn conest_telegram_unread_context_v1(
         .map_or(-1, |(visible, at)| i64::from(visible) | ((at as i64) << 32))
 }
 
+/// Check the visible history row against a fresh TDLib lookup.
+///
+/// # Safety
+/// Caller provides two consecutive initialized rows of eight i64 values
+/// aligned and readable throughout this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_history_media_v1(input: *const i64, words: usize) -> u8 {
+    // SAFETY: identical input contract.
+    unsafe { history_media(input, words, conest_core::telegram::history_media) }
+}
+
+/// Include voice notes and audio in the visible history check.
+///
+/// # Safety
+/// Caller provides two consecutive initialized rows of eight i64 values
+/// aligned and readable throughout this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_history_media_v2(input: *const i64, words: usize) -> u8 {
+    // SAFETY: identical input contract.
+    unsafe { history_media(input, words, conest_core::telegram::history_media_v2) }
+}
+
+unsafe fn history_media(
+    input: *const i64,
+    words: usize,
+    check: fn(&[i64; 8], &[i64; 8]) -> bool,
+) -> u8 {
+    if words != 16 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: checked length and alignment and caller guarantees valid words.
+    let rows = unsafe { &*input.cast::<[[i64; 8]; 2]>() };
+    u8::from(check(&rows[0], &rows[1]))
+}
+
+/// Only an already pending read may consume a transient network recovery.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_recovery_v1(state: u8, event: u8, elapsed_ms: u32) -> u8 {
+    conest_core::telegram::recovery(state, event, elapsed_ms)
+}
+
 /// A null target mask orders a complete dialog list. Otherwise select
 /// destinations. Bit 16 identifies ties for compatibility ordering.
 ///
@@ -414,6 +455,27 @@ pub extern "C" fn conest_telegram_posting_v2(
         return 0;
     }
     conest_core::telegram::posting_v2(defaults, role, personal, channel == 1, publisher == 1)
+}
+
+/// Validate the complete question and options without retaining user text.
+///
+/// # Safety
+/// Caller provides a readable, aligned buffer of UTF-16 words through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_poll_create_v1(
+    input: *const u16,
+    units: usize,
+    limit: usize,
+) -> u8 {
+    if !(6..=conest_core::telegram::MAX_POLL_INPUT).contains(&units)
+        || input.is_null()
+        || !input.is_aligned()
+    {
+        return 0;
+    }
+    // SAFETY: checked count and alignment, caller guarantees valid words.
+    let fields = unsafe { std::slice::from_raw_parts(input, units) };
+    u8::from(conest_core::telegram::poll_create(fields, limit))
 }
 
 /// Validate poll display order and return vote and results visibility bits.
@@ -1064,6 +1126,61 @@ mod tests {
                 conest_telegram_unread_context_v1(-5, 10, std::ptr::null(), 3),
                 -1
             );
+        }
+    }
+
+    #[test]
+    fn history_media_only_accepts_a_complete_pair_of_matching_slots() {
+        let mut rows = [[-5, 10, 3, 1790000000, 0, 1, 7, 100]; 2];
+        // SAFETY: valid arrays or length rejected before dereference.
+        unsafe {
+            assert_eq!(
+                conest_telegram_history_media_v1(rows.as_flattened().as_ptr(), 16),
+                1
+            );
+            rows[1][6] = 2;
+            assert_eq!(
+                conest_telegram_history_media_v1(rows.as_flattened().as_ptr(), 16),
+                0
+            );
+            assert_eq!(
+                conest_telegram_history_media_v1(rows.as_flattened().as_ptr(), 8),
+                0
+            );
+            assert_eq!(conest_telegram_history_media_v1(std::ptr::null(), 16), 0);
+        }
+    }
+
+    #[test]
+    fn history_audio_needs_a_full_v2_request() {
+        let rows = [[-5, 10, 3, 1790000000, 0, 8, 7, 100]; 2];
+        let input = rows.as_flattened().as_ptr();
+        // SAFETY: valid arrays or length rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_history_media_v1(input, 16), 0);
+            assert_eq!(conest_telegram_history_media_v2(input, 16), 1);
+            assert_eq!(conest_telegram_history_media_v2(input, 15), 0);
+            assert_eq!(conest_telegram_history_media_v2(std::ptr::null(), 16), 0);
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_unknown_events_and_observes_cooldown() {
+        assert_eq!(conest_telegram_recovery_v1(5, 4, 30_000), 6);
+        assert_eq!(conest_telegram_recovery_v1(3, 5, 29_999), 4);
+        assert_eq!(conest_telegram_recovery_v1(5, 255, u32::MAX), 0);
+    }
+
+    #[test]
+    fn poll_creation_requires_a_whole_bounded_payload() {
+        let fields = [1, 81, 1, 65, 1, 66];
+        // SAFETY: valid array or arguments rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_poll_create_v1(fields.as_ptr(), 6, 2), 1);
+            assert_eq!(conest_telegram_poll_create_v1(fields.as_ptr(), 6, 1), 0);
+            assert_eq!(conest_telegram_poll_create_v1(fields.as_ptr(), 5, 2), 0);
+            assert_eq!(conest_telegram_poll_create_v1(fields.as_ptr(), 2522, 2), 0);
+            assert_eq!(conest_telegram_poll_create_v1(std::ptr::null(), 6, 2), 0);
         }
     }
 

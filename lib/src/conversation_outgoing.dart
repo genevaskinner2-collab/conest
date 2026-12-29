@@ -69,6 +69,7 @@ extension _ConversationOutgoing on MessengerController {
           continue;
         }
         Map<String, dynamic>? syncEvent;
+        Map<String, dynamic>? settings;
         bool Function()? historyCurrent;
         HistoryMetadata? Function()? scopedDigest;
         if (sync) {
@@ -83,11 +84,17 @@ extension _ConversationOutgoing on MessengerController {
           syncEvent = MessengerController._queuedSyncEvent(
             entry,
             onBatch: (events) => historyCurrent = _mixedSyncGuard(events, peer),
-            onSingle: (single) => historyCurrent = _historyMetadataGuard(
-              single,
-              peer,
-              onScopedDigest: (plan) => scopedDigest = plan,
-            ),
+            onSingle: (single) {
+              if (single['type'] == 'settings') {
+                settings = _projectSharedSettings(single);
+              } else {
+                historyCurrent = _historyMetadataGuard(
+                  single,
+                  peer,
+                  onScopedDigest: (plan) => scopedDigest = plan,
+                );
+              }
+            },
           );
           if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(peer);
@@ -137,7 +144,7 @@ extension _ConversationOutgoing on MessengerController {
           held:
               sync &&
               !expired &&
-              (!_syncContentAllowed(syncEvent, peer: peer) ||
+              ((settings == null && !_syncContentAllowed(syncEvent, peer: peer)) ||
                   (scopedDigest == null
                       ? historyCurrent?.call() == false
                       : digest?.complete != true && digest?.project != true)),
@@ -177,7 +184,18 @@ extension _ConversationOutgoing on MessengerController {
 
         // Controls are encrypted afresh. Older queues can still contain
         // ciphertext, which must be pushed without rewriting the payload.
-        if (digest != null && digest.project) {
+        final fresh = settings;
+        if (fresh != null && !identical(fresh, syncEvent)) {
+          bool currentSettings() =>
+              settingsEpoch == _settingsShareEpoch &&
+              identical(fresh, _projectSharedSettings(fresh));
+          final next = _replaceQueuedSync(
+            entry, fresh, currentSettings, _contactApprovalOwner,
+          );
+          if (next == null) continue;
+          entry = next.entry;
+          syncEvent = next.event;
+        } else if (digest != null && digest.project) {
           final next = _narrowQueuedDigest(entry, syncEvent!, digest);
           if (next == null) continue;
           entry = next.entry;

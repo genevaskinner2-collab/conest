@@ -4,6 +4,49 @@ import 'package:crypto/crypto.dart';
 
 import 'mesh_owner.dart';
 
+/// In-memory frame budget, scoped to the current profile. Keep ordinary
+/// UTC minute boundaries without granting extra frames after a date change.
+/// There are no timers or background wakeups while the profile is idle.
+final class ForwardIngress {
+  ForwardIngress({int Function()? elapsedMicros})
+    : _elapsedMicros = elapsedMicros ?? _clock();
+
+  static int Function() _clock() {
+    final watch = Stopwatch()..start();
+    return () => watch.elapsedMicroseconds;
+  }
+
+  final int Function() _elapsedMicros;
+  final _byEndpoint = <String, int>{};
+  int? _origin;
+  int? _phase;
+  int _minute = 0;
+  int _total = 0;
+
+  bool take(String endpoint, DateTime now) {
+    final tick = _elapsedMicros();
+    if (tick < 0) return false;
+    final window = MeshOwner.ingressWindow(
+      origin: _origin ??= tick,
+      tick: tick,
+      phase: _phase ??=
+          now.microsecondsSinceEpoch % Duration.microsecondsPerMinute,
+      prior: _minute,
+      total: _total,
+      endpoint: _byEndpoint[endpoint] ?? 0,
+    );
+    if (window == null) return false;
+    if (window != _minute) {
+      _minute = window;
+      _total = 0;
+      _byEndpoint.clear();
+    }
+    _total++;
+    _byEndpoint[endpoint] = (_byEndpoint[endpoint] ?? 0) + 1;
+    return true;
+  }
+}
+
 /// Immutable per-sender usage in the same encrypted snapshot as the queue.
 /// A missing field denotes a pre-ledger profile. A present but invalid
 /// field cannot silently recover another allowance on save or rollover.

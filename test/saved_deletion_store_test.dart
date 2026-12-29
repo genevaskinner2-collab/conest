@@ -1244,6 +1244,160 @@ void main() {
     }
   }
 
+  test('Saved package export is explicit and never replaces an existing backup', () async {
+    final destination = await Directory.systemTemp.createTemp('saved-external-');
+    addTearDown(() => destination.delete(recursive: true));
+    final backup = File('${destination.path}/backup');
+    final path = File('${destination.path}/recovery');
+    await put(backup, [1, 2, 3]);
+    await removeRow();
+    final proof = await store.exportSavedRecovery(me);
+    expect(proof.current, isTrue);
+    await expectLater(proof.saveNew(retained), blocked);
+    expect(await retained.exists(), isFalse);
+    await expectLater(proof.saveNew(backup), throwsA(isA<FileSystemException>()));
+    expect(await backup.readAsBytes(), [1, 2, 3]);
+    if (!Platform.isWindows) {
+      final linked = await Link('${destination.path}/profile').create(root.path);
+      await expectLater(proof.saveNew(File('${linked.path}/new')), blocked);
+      expect(await File('${root.path}/new').exists(), isFalse);
+    }
+    await proof.saveNew(path);
+    expect(await path.readAsBytes(), orderedEquals(proof.bytes));
+    final text = utf8.decode(proof.bytes, allowMalformed: true);
+    for (final sensitive in ['forgotten', 'retained', 'Laptop', root.path, 'account']) {
+      expect(text, isNot(contains(sensitive)));
+    }
+    final late = File('${destination.path}/late');
+    store.stageSavedDeletion(me, ['retained']);
+    expect(proof.current, isFalse);
+    await expectLater(proof.saveNew(late), blocked);
+    await expectLater(store.exportSavedRecovery(me), blocked);
+    expect(await late.exists(), isFalse);
+    await store.save(original);
+    expect((await store.exportSavedRecovery(me)).current, isTrue);
+  });
+
+  test('a withdrawn owner or lost local witness prevents export', () async {
+    var active = true;
+    final proof = await store.exportSavedRecovery(me, active: () => active);
+    active = false;
+    expect(proof.current, isFalse);
+    await expectLater(store.exportSavedRecovery(me, active: () => active), blocked);
+    await receipt.delete();
+    await expectLater(store.exportSavedRecovery(me), blocked);
+    expect(await receipt.exists(), isFalse);
+    expect(store.hasSavedRecovery(me), isFalse);
+    expect(store.suppressSaved(me, 'retained'), isTrue);
+  });
+
+  for (final anchor in ['vault', 'older vault', 'floor', 'receipt', 'replica', 'none']) {
+    test('Saved package restores missing companions with $anchor evidence', () async {
+      await removeRow();
+      await put(retained, (await store.exportSavedRecovery(me)).bytes);
+      if (anchor == 'older vault') {
+        await put(vault, oldVault);
+      } else if (anchor != 'vault') {
+        await legacySave(original);
+      }
+      if (anchor != 'replica') await primary.delete();
+      await mirror.delete();
+      if (anchor != 'floor') await floor.delete();
+      if (anchor != 'receipt') await receipt.delete();
+      final before = await vault.readAsBytes();
+      final recovery = open(restore: true);
+      if (anchor == 'none') {
+        await expectLater(recovery.load(), blocked);
+        for (final file in [primary, mirror, floor, receipt]) {
+          expect(await file.exists(), isFalse);
+        }
+        expect(await vault.readAsBytes(), orderedEquals(before));
+        expect(recovery.suppressSaved(me, 'retained'), isTrue);
+        return;
+      }
+      final image = await recovery.load();
+      expect(image.conversations.single.messages.single.id, 'retained');
+      expect(await vault.readAsBytes(), orderedEquals(before));
+      for (final file in [primary, mirror, floor, receipt]) {
+        expect(await file.exists(), isTrue);
+      }
+      await checkRecovery();
+    });
+  }
+
+  test('Saved package rejects tampering, foreign pairs and trailing bytes before repair', () async {
+    final earlier = (await store.exportSavedRecovery(me)).bytes;
+    await removeRow();
+    final packet = (await store.exportSavedRecovery(me)).bytes;
+    final before = await vault.readAsBytes();
+    final cut = 6 + (packet[4] << 8 | packet[5]);
+    final oldCut = 6 + (earlier[4] << 8 | earlier[5]);
+    await primary.delete();
+    await mirror.delete();
+    await floor.delete();
+    await receipt.delete();
+    for (final invalid in [
+      packet.sublist(0, packet.length - 1),
+      [...packet, 0],
+      [...packet]..[4] = 4,
+      [...packet]..[3] = 2,
+      [...packet]..[cut - 1] ^= 1,
+      [...packet]..[cut + 5] ^= 1,
+      [...earlier.take(oldCut), ...packet.skip(cut)],
+      [...packet.take(cut), ...earlier.skip(oldCut)],
+      earlier,
+      List.filled(100 * 1024, 0),
+    ]) {
+      await put(retained, invalid);
+      await expectLater(open(restore: true).load(), blocked);
+      for (final file in [primary, mirror, floor, receipt]) {
+        expect(await file.exists(), isFalse);
+      }
+      expect(await vault.readAsBytes(), orderedEquals(before));
+    }
+    await put(retained, packet);
+    final verified = await open(restore: true).load();
+    expect(verified.conversations.single.messages.single.id, 'retained');
+  });
+
+  test('Saved package cannot replace damaged evidence or lower a picker floor', () async {
+    final earlier = (await store.exportSavedRecovery(me)).bytes;
+    await removeRow();
+    final packet = (await store.exportSavedRecovery(me)).bytes;
+    final session = SavedRecoverySession();
+    VaultStore retry() => VaultStore(
+      vaultFileProvider: () async => vault, keyProvider: keys,
+      requiredSavedReceipt: retained, savedRecovery: session,
+    );
+    await put(retained, packet);
+    await put(primary, [2, 3, 4]);
+    await mirror.delete();
+    await expectLater(retry().load(), blocked);
+    expect(await primary.readAsBytes(), [2, 3, 4]);
+    expect(await mirror.exists(), isFalse);
+    await primary.delete();
+    await receipt.delete();
+    await floor.delete();
+    await put(vault, oldVault);
+    await put(retained, earlier);
+    await expectLater(retry().load(), blocked);
+    expect(await primary.exists(), isFalse);
+    expect(await mirror.exists(), isFalse);
+    await put(retained, packet);
+    final image = await retry().load();
+    expect(image.conversations.single.messages.single.id, 'retained');
+    await checkRecovery();
+  });
+
+  test('an older Saved package cannot erase independently verified local deletions', () async {
+    await put(retained, (await store.exportSavedRecovery(me)).bytes);
+    await removeRow();
+    final before = await primary.readAsBytes();
+    final image = await open(restore: true).load();
+    expect(image.conversations.single.messages.single.id, 'retained');
+    expect(await primary.readAsBytes(), orderedEquals(before));
+  });
+
   test('protected recovery stays locked with both receipts missing', () async {
     await removeRow();
     await legacySave(original);

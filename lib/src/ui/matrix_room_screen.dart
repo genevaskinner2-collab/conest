@@ -346,11 +346,13 @@ class MatrixRoomScreen extends StatefulWidget {
     required this.roomId,
     required this.palette,
     this.pickAttachment = FilePicker.pickFiles,
+    this.directDestination,
   });
 
   final MatrixClientService client;
   final String roomId;
   final Future<FilePickerResult?> Function() pickAttachment;
+  final MatrixRosterDestination? directDestination;
   final ConestPalette palette;
 
   @override
@@ -385,6 +387,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   String? _sendFailure;
   MatrixTextAttempt? _retry;
   MatrixRoomDraft? _draft;
+  MatrixTypingSession? _typing;
   bool _draftProblem = false;
   String? _beforeEdit;
   Route<Object>? _roomDialog;
@@ -402,8 +405,15 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       identical(_client, _boundClient) &&
       _boundSession != null &&
       identical(_client.sessionIncarnation, _boundSession);
+  bool get _directCurrent {
+    final destination = widget.directDestination;
+    return destination == null ||
+        destination.roomId == widget.roomId && destination.current(_client);
+  }
+
   bool get _currentView =>
       _currentSession &&
+      _directCurrent &&
       _boundRoom != null &&
       identical(_client.roomIncarnation(widget.roomId), _boundRoom);
 
@@ -419,6 +429,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _viewGeneration = Object();
     _leaving = false;
     _closeRoomDialog();
+    _typing?.close();
+    _typing = null;
     _draft?.close();
     _draft = null;
     _draftProblem = false;
@@ -550,6 +562,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _boundClient = widget.client;
     _boundSession = widget.client.sessionIncarnation;
     _boundRoom = widget.client.roomIncarnation(widget.roomId);
+    _retired = !_directCurrent;
     _client.addListener(_changed);
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_scheduleRead);
@@ -572,13 +585,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   void didUpdateWidget(covariant MatrixRoomScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.client, widget.client) ||
-        oldWidget.roomId != widget.roomId) {
+        oldWidget.roomId != widget.roomId ||
+        !identical(oldWidget.directDestination, widget.directDestination)) {
       oldWidget.client.removeListener(_changed);
       _clearOldScope();
       _boundClient = widget.client;
       _boundSession = widget.client.sessionIncarnation;
       _boundRoom = widget.client.roomIncarnation(widget.roomId);
-      _retired = false;
+      _retired = !_directCurrent;
       _boundClient.addListener(_changed);
       unawaited(_openDraft());
       unawaited(_checkPartner());
@@ -594,6 +608,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _scroll.removeListener(_scheduleRead);
     _boundClient.removeListener(_changed);
     _closeRoomDialog();
+    _typing?.close();
     _draft?.close();
     _composer.dispose();
     _scroll.dispose();
@@ -641,10 +656,20 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!allContainingRoutesCurrent(context) ||
+        !TickerMode.valuesOf(context).enabled) {
+      _typing?.stop();
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _scheduleRead();
     } else {
+      _typing?.stop();
       unawaited(_draft?.flush());
     }
   }
@@ -797,6 +822,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     finishComposerLinks(_composer);
     final body = _composer.text.trim();
     if (body.isEmpty) return;
+    _typing?.stop();
     final editing = _editing;
     final reply = _replyTo;
     final thread = _thread;
@@ -1358,6 +1384,44 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
+  bool _canType(Object generation) {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return _canAct(generation) &&
+        !_sending &&
+        !_pickingAttachment &&
+        (state == null || state == AppLifecycleState.resumed);
+  }
+
+  Future<void> _enableTyping(Object generation, Object membership) async {
+    if (!_canType(generation) || _typing != null) return;
+    try {
+      final editor = await _client.shareTyping(widget.roomId, membership);
+      if (!_canType(generation) || _typing != null) {
+        editor.close();
+        return;
+      }
+      setState(() => _typing = editor);
+    } catch (_) {
+      if (_canType(generation)) _show('Could not enable typing notices.');
+    }
+  }
+
+  void _typed(Object generation, MatrixTypingSession editor, bool hasInput) {
+    if (!identical(_typing, editor) || !_canType(generation)) return;
+    final sending = editor.edited(hasInput);
+    if (sending == null) return;
+    unawaited(
+      sending.then((ok) {
+        if (ok || !mounted || !identical(_typing, editor)) return;
+        editor.close();
+        setState(() => _typing = null);
+        if (_canType(generation)) {
+          _show('Could not share typing. Sharing is off.');
+        }
+      }),
+    );
+  }
+
   Future<void> _showDetails(Object generation) async {
     final membership = _boundRoom;
     if (membership == null || _roomDialog != null || !_canAct(generation)) {
@@ -1371,6 +1435,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         client: client,
         roomId: roomId,
         membership: membership,
+        sharingTyping: _typing != null,
         current: () =>
             mounted && identical(generation, _viewGeneration) && _currentView,
       ),
@@ -1380,7 +1445,27 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         context,
         rootNavigator: true,
       ).push(dialog);
-      if (saved is MatrixLeaveReview) {
+      if (saved is MatrixRosterDestination &&
+          mounted &&
+          _canAct(generation) &&
+          saved.current(client)) {
+        final palette = widget.palette;
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => MatrixRoomScreen(
+              client: client,
+              roomId: saved.roomId,
+              palette: palette,
+              directDestination: saved,
+            ),
+          ),
+        );
+      } else if (saved == MatrixTypingChoice.enable) {
+        await _enableTyping(generation, membership);
+      } else if (saved == MatrixTypingChoice.disable && _canAct(generation)) {
+        _typing?.close();
+        setState(() => _typing = null);
+      } else if (saved is MatrixLeaveReview) {
         await _leaveRoom(generation, saved);
       } else if (saved == true && _canAct(generation)) {
         _show('Room priority sent to Matrix.');
@@ -1402,6 +1487,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     final palette = widget.palette;
     if (!_currentView) {
       return Scaffold(
+        appBar: widget.directDestination == null ? null : AppBar(),
         body: Center(child: Text(l10nOf(context).uiUnavailable2C9C1F)),
       );
     }
@@ -1417,6 +1503,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _rows = rows;
     _renderedNewest = rows.length == 0 ? null : rows[rows.length - 1];
     _renderedRevision = _renderedNewest?.contentRevision;
+    final editor = _typing;
     if (allContainingRoutesCurrent(context)) _scheduleRead();
     return Scaffold(
       backgroundColor: palette.appBackground,
@@ -1700,9 +1787,25 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             CourierComposer(
               controller: _composer,
               enabled: !_leaving,
+              onChanged: editor == null
+                  ? null
+                  : (text) => _typed(generation, editor, text.isNotEmpty),
               onSend: _sending || _leaving ? null : () => _send(generation),
               palette: palette,
               leading: [
+                if (editor != null)
+                  IconButton(
+                    key: const ValueKey('matrix-stop-sharing-typing'),
+                    tooltip: 'Stop sharing when I type',
+                    icon: const Icon(Icons.keyboard_outlined),
+                    onPressed: () {
+                      if (!_canAct(generation) || !identical(editor, _typing)) {
+                        return;
+                      }
+                      editor.close();
+                      setState(() => _typing = null);
+                    },
+                  ),
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
                   onPressed: _sending || _leaving || _thread != null

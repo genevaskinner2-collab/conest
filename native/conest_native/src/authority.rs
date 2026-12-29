@@ -119,6 +119,18 @@ pub extern "C" fn conest_group_device_admission_v1(
     })
 }
 
+/// Bits 0..6 indicate pending, local, relayed, delivered, read, canceled,
+/// failed. Return the best single bit and the eligible gateway bits at 8..14.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_delivery_v1(states: i32) -> i32 {
+    u8::try_from(states)
+        .ok()
+        .and_then(conest_core::authority::account_delivery)
+        .map_or(-1, |result| {
+            i32::from(result.best) | (i32::from(result.gateways) << 8)
+        })
+}
+
 /// Select the latest authorized mutations per kind or actor and emoji.
 /// A mask includes bits 0..31, with -1 reserved for invalid input.
 ///
@@ -323,6 +335,18 @@ pub extern "C" fn conest_group_admin_v1(
 mod tests {
     use super::conest_group_admin_v1 as edit;
     use super::conest_group_device_admission_v1 as admit;
+
+    #[test]
+    fn delivery_rejects_unknown_states_and_preserves_receipt_classes() {
+        use super::conest_group_delivery_v1 as select;
+        for bad in [-1, 128, 255, 257, i32::MAX] {
+            assert_eq!(select(bad), -1);
+        }
+        assert_eq!(select(0), 0);
+        assert_eq!(select(1 | 2 | 4 | 64), 4 | (7 << 8));
+        assert_eq!(select(1 | 8 | 32), 8 | (8 << 8));
+        assert_eq!(select(32 | 64), 64);
+    }
 
     #[test]
     fn pending_rejects_invalid_frames_without_writing() {

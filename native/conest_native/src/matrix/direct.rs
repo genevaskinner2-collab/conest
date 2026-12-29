@@ -1,11 +1,11 @@
 //! Matrix direct-chat routing. Normal room sends are independent. In
 //! particular, refusing a Conest handoff must never trigger a send elsewhere.
-use super::{ClientScope, direct_pair, room, text};
+use super::{ClientScope, direct_pair, membership, room, text};
 use anyhow::{Context, Result, ensure};
 use matrix_sdk::{
     Room, RoomMemberships, RoomState,
     ruma::{
-        OwnedUserId, RoomId, UserId,
+        OwnedRoomId, OwnedUserId, RoomId, UserId,
         api::client::membership::get_member_events,
         events::{
             direct::DirectUserIdentifier,
@@ -51,6 +51,50 @@ pub(super) async fn pair(room: &Room, target: &UserId) -> Result<bool> {
         }
     }
     Ok(pair.complete() && matches(room, target))
+}
+
+/// An explicit shortcut from a member of one room to an existing chat.
+/// This lookup cannot create a new chat, invite or pick a substitute.
+pub(super) async fn open_from_roster(scope: ClientScope, request: &Value) -> Result<Value> {
+    let client = scope.client()?;
+    let source = room(&client, request)?;
+    let owner = source.own_user_id();
+    let target: OwnedUserId = text(request, "userId")?.parse()?;
+    let chat_id: OwnedRoomId = text(request, "chatId")?.parse()?;
+    let chat = client
+        .get_room(&chat_id)
+        .context("missing Matrix direct chat")?;
+    let current = || {
+        chat.room_id() != source.room_id()
+            && matches(&chat, &target)
+            && chat.encryption_state().is_encrypted()
+            && source.state() == RoomState::Joined
+    };
+    ensure!(
+        text(request, "owner")? == owner.as_str()
+            && current()
+            && text(request, "membership")? == membership(&source).await?.as_str(),
+        "Matrix roster changed"
+    );
+    scope.require()?;
+    ensure!(pair(&chat, &target).await?, "Matrix private chat changed");
+    let selected = source
+        .get_member_no_sync(&target)
+        .await?
+        .context("missing Matrix member")?;
+    ensure!(
+        selected.user_id() == target
+            && selected.membership() == &MembershipState::Join
+            && selected
+                .event()
+                .event_id()
+                .is_some_and(|id| request["memberEvent"].as_str() == Some(id.as_str()))
+            && text(request, "membership")? == membership(&source).await?.as_str()
+            && current(),
+        "Matrix member changed"
+    );
+    scope.require()?;
+    Ok(json!({"owner":owner,"roomId":source.room_id(),"userId":target,"chatId":chat_id}))
 }
 
 pub(super) async fn open(scope: ClientScope, request: &Value, handoff: bool) -> Result<Value> {

@@ -288,8 +288,11 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
     final directory = account.directory;
     final l10n = l10nOf(context);
     final theme = Theme.of(context);
+    final stored = account.storedLogin;
     void disconnect() {
-      if (widget.visible()) account.disconnect(selection);
+      if (widget.visible() && identical(stored, account.storedLogin)) {
+        account.disconnect(selection);
+      }
     }
 
     final switching = account.busy || _reviewing || !account.canConnect();
@@ -368,8 +371,11 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
           ] else if (directory != null) ...[
             Text(l10n.discordSignedInAs(directory.displayName)),
             Text('@${directory.username}'),
-            if (account.remembered)
-              const Text('Sign-in saved in this profile.'),
+            if (stored != null)
+              Text(
+                '${identical(stored, account.savedLogin) ? "Sign-in saved in this profile." : "This profile has an earlier saved sign-in for this account."} '
+                'Close the session to keep ${stored.hasServers ? "the saved sign-in and offline list" : "the saved sign-in"}. Choose Resume to reconnect.',
+              ),
             if (DiscordDirectory.features.offline && account.savedLogin != null)
               _OfflineActions(
                 controller: widget.controller,
@@ -412,10 +418,26 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
                         : 'Add or resume account',
                   ),
                 ),
+                if (stored != null)
+                  OutlinedButton(
+                    key: const ValueKey('discord-oauth-close-session'),
+                    onPressed: account.busy || _reviewing
+                        ? null
+                        : () {
+                            if (widget.visible()) {
+                              account.closeSession(selection, stored);
+                            }
+                          },
+                    child: const Text('Close session'),
+                  ),
                 OutlinedButton(
                   key: const ValueKey('discord-oauth-sign-out'),
                   onPressed: account.committing ? null : disconnect,
-                  child: const Text('Sign out locally'),
+                  child: Text(
+                    stored == null
+                        ? 'Sign out locally'
+                        : 'Sign out and forget saved data',
+                  ),
                 ),
               ],
             ),
@@ -426,6 +448,43 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
               'To revoke the grant, remove the application in Discord’s Authorized Apps.',
               style: theme.textTheme.bodySmall,
             ),
+          ] else if (account.pendingLogin case final pending?) ...[
+            Text(
+              'Continue as @${pending.username}',
+              style: theme.textTheme.titleSmall,
+            ),
+            Text(
+              'Discord account ${pending.userId}',
+              textDirection: TextDirection.ltr,
+            ),
+            const Text(
+              'Discord confirmed your profile. The server list did not finish loading. You can try once more without reopening the browser.',
+            ),
+            if (account.busy) const LinearProgressIndicator(),
+            if (account.committing)
+              const Text('Updating saved sign-ins…')
+            else
+              Wrap(
+                spacing: 8,
+                children: [
+                  FilledButton.icon(
+                    key: const ValueKey('discord-oauth-complete'),
+                    label: const Text('Retry server list'),
+                    icon: const Icon(Icons.refresh),
+                    onPressed: switching || account.retryAt != null
+                        ? null
+                        : () {
+                            if (widget.visible()) {
+                              account.completeLogin(selection, pending);
+                            }
+                          },
+                  ),
+                  TextButton(
+                    onPressed: disconnect,
+                    child: Text(l10n.actionCancel),
+                  ),
+                ],
+              ),
           ] else if (account.busy) ...[
             const LinearProgressIndicator(),
             if (account.committing)
@@ -567,8 +626,9 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
           if (account.retryAt case final until?)
             Text(_waitText(context, until)),
           if (account.error case final error?
-              when error != DiscordSignInError.rateLimited ||
-                  account.retryAt == null)
+              when account.pendingLogin == null &&
+                  (error != DiscordSignInError.rateLimited ||
+                      account.retryAt == null))
             Text(
               _errorText(error),
               style: TextStyle(color: theme.colorScheme.error),
@@ -894,6 +954,12 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
       final data = account.directory;
       if (!_current || data == null) {
         _retired = true;
+        _selected = null;
+        _membership = null;
+        _access = null;
+        _accounts = null;
+        _lastQuery = null;
+        _rows = const [];
         return Scaffold(
           appBar: AppBar(title: const Text('Discord')),
           body: const Center(
@@ -1553,8 +1619,26 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     );
   }
 
+  String _memberStatus(DiscordMemberStatus status) => switch (status) {
+    DiscordMemberStatus.voiceGuest =>
+      'Guest access is limited to the voice channel you were invited to.',
+    DiscordMemberStatus.nameBlocked =>
+      'AutoMod blocked your username, display name or nickname.',
+    DiscordMemberStatus.tagBlocked => 'AutoMod blocked your server tag.',
+    DiscordMemberStatus.muted => 'Muted in voice channels',
+    DiscordMemberStatus.deafened => 'Deafened in voice channels',
+    DiscordMemberStatus.onboarded => 'Onboarding complete',
+    DiscordMemberStatus.onboarding => 'Finish onboarding in Discord.',
+    DiscordMemberStatus.guideComplete => 'Server Guide tasks complete',
+    DiscordMemberStatus.guideStarted => 'Server Guide tasks in progress',
+    DiscordMemberStatus.verificationExempt => 'Exempt from server verification',
+    DiscordMemberStatus.rejoined => 'You rejoined this server.',
+  };
+
   Widget _server(DiscordGuild guild) {
     final membership = _membership;
+    final timeout = membership?.timeoutUntil?.toLocal();
+    final limited = timeout != null && timeout.isAfter(DateTime.now());
     final date = MaterialLocalizations.of(context).formatMediumDate;
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -1594,6 +1678,19 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           Text(
             'Checked · ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(membership.checkedAt.toLocal()))}',
           ),
+          if (membership.avatarPath != null)
+            _Picture(
+              key: ObjectKey(membership),
+              account: widget.account,
+              owner: widget.owner,
+              directory: widget.account.directory!,
+              guild: guild,
+              membership: membership,
+              visible: () =>
+                  _visible &&
+                  identical(guild, _selected) &&
+                  identical(membership, _membership),
+            ),
           if (membership.nickname case final nick?) Text('Nickname · $nick'),
           Text('Roles · ${membership.roleCount}'),
           if (membership.joined case final join?)
@@ -1601,11 +1698,11 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           if (membership.boosting case final boost?)
             Text('Boosting since · ${date(boost.toLocal())}'),
           if (membership.pending) const Text('Membership screening pending'),
-          if (membership.timeoutUntil?.toLocal() case final until?
-              when until.isAfter(DateTime.now()))
+          if (limited)
             Text(
-              'Communication timeout until ${date(until)} at ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(until))}',
+              'Communication timeout until ${date(timeout)} at ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(timeout))}',
             ),
+          for (final status in membership.status) Text(_memberStatus(status)),
         ],
         if (guild.privileges.isNotEmpty) ...[
           const Divider(height: 32),
@@ -1613,9 +1710,16 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
             'My server permissions',
             style: Theme.of(context).textTheme.titleMedium,
           ),
-          const Text(
-            'Management permissions reported by Discord. Channel rules, role order and two-factor requirements may limit access.',
-          ),
+          if (limited &&
+              guild.role != DiscordRole.owner &&
+              guild.role != DiscordRole.administrator)
+            const Text(
+              'These management permissions are suspended during the timeout.',
+            )
+          else
+            const Text(
+              'Management permissions reported by Discord. Channel rules, role order and two-factor requirements may limit access.',
+            ),
           const SizedBox(height: 8),
           for (final permission in guild.privileges)
             Padding(

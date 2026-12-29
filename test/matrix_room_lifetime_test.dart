@@ -50,8 +50,13 @@ class _Native extends FakeMatrixNative {
   bool privateRooms = false;
   bool reviewedLeave = false;
   bool roomMembers = false;
+  bool inviteMember = false;
+  bool openDirect = false;
+  final invitations = <Map<String, Object?>>[];
   bool recentHistory = false;
   bool roomAlerts = false;
+  bool shareTyping = false;
+  final sharedTyping = <bool>[];
   String alertMode = 'matrix';
   int revision = 0;
   final memberSearches = <String>[];
@@ -89,6 +94,7 @@ class _Native extends FakeMatrixNative {
             reviewedLeave ||
             recentHistory ||
             roomAlerts ||
+            shareTyping ||
             roomMembers)) {
       ops.add(op);
       return {
@@ -101,7 +107,22 @@ class _Native extends FakeMatrixNative {
         if (recentHistory) 'recentHistory': 1,
         if (roomAlerts) 'notifications': 1,
         if (roomAlerts) 'roomAlerts': 1,
+        if (shareTyping) 'shareTyping': 1,
       };
+    }
+    if (op == 'review_typing') {
+      ops.add(op);
+      return {
+        'roomId': parameters['roomId'],
+        'owner': parameters['owner'],
+        'membership': r'$initial',
+        'refreshAfterMs': 3200,
+      };
+    }
+    if (op == 'share_typing') {
+      ops.add(op);
+      sharedTyping.add(parameters['typing'] as bool);
+      return {'typing': sharedTyping.last};
     }
     if (op == 'room_alerts' || op == 'set_room_alerts') {
       ops.add(op);
@@ -136,6 +157,24 @@ class _Native extends FakeMatrixNative {
       ops.add(op);
       return {'cleared': parameters['roomId']};
     }
+    if (op == 'open_roster_chat') {
+      ops.add(op);
+      return {...parameters};
+    }
+    if (op == 'review_invite') {
+      ops.add(op);
+      return {
+        ...parameters,
+        'encrypted': false,
+        'history': 'invited',
+        'prior': null,
+      };
+    }
+    if (op == 'invite_member') {
+      ops.add(op);
+      invitations.add(parameters);
+      return {...parameters, 'invited': true};
+    }
     if (op == 'room_members') {
       ops.add(op);
       final query = parameters['query'] as String;
@@ -145,12 +184,19 @@ class _Native extends FakeMatrixNative {
         'roomId': parameters['roomId'],
         'membership': r'$join',
         'partial': true,
+        if (inviteMember) 'inviteMember': 1,
+        if (openDirect) 'openDirect': 1,
         'known': 2,
         'rows': [
           if ('@alice:fake.test'.contains(query))
             {'userId': '@alice:fake.test', 'name': 'Alice'},
           if ('@bob:test'.contains(query))
-            {'userId': '@bob:test', 'name': 'Bob', 'power': 10},
+            {
+              'userId': '@bob:test',
+              'name': 'Bob',
+              'power': 10,
+              if (openDirect) 'memberEvent': r'$bob',
+            },
         ],
       };
     }
@@ -258,6 +304,45 @@ void main() {
   final send = find.byIcon(Icons.send);
   final attach = find.byIcon(Icons.attach_file);
 
+  testWidgets(
+    'Matrix share typing is opt-in per visit and only reacts to user edits',
+    (tester) async {
+      final native = _Native()..shareTyping = true;
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      await tester.enterText(field, 'private');
+      await tester.pumpAndSettle();
+      expect(native.sharedTyping, isEmpty);
+      await tester.tap(key('matrix-room-details'));
+      await tester.pumpAndSettle();
+      final share = key('matrix-share-typing');
+      expect(tester.widget<SwitchListTile>(share).value, isFalse);
+      await tester.tap(share);
+      await tester.pumpAndSettle();
+      final stop = key('matrix-stop-sharing-typing');
+      expect(stop, findsOneWidget);
+      tester.widget<TextField>(field).controller!.text = 'restored';
+      await tester.pump();
+      expect(native.sharedTyping, isEmpty);
+      await tester.enterText(field, 'new');
+      await tester.enterText(field, 'next');
+      await tester.pumpAndSettle();
+      expect(native.sharedTyping, [true]);
+      await tester.tap(key('matrix-room-details'));
+      await tester.pumpAndSettle();
+      expect(native.sharedTyping, [true, false]);
+      expect(tester.widget<SwitchListTile>(share).value, isTrue);
+      await tester.tap(share);
+      await tester.pumpAndSettle();
+      expect(stop, findsNothing);
+      await tester.enterText(field, 'off again');
+      await tester.pumpAndSettle();
+      expect(native.sharedTyping, [true, false]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Matrix typing stays in the active room and expires on silence', (
     tester,
   ) async {
@@ -287,6 +372,128 @@ void main() {
   });
 
   testWidgets(
+    'Matrix member invitation needs review and stops when the room closes',
+    (tester) async {
+      final native = _Native()
+        ..roomMembers = true
+        ..inviteMember = true;
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      Future<void> tap(String name) async {
+        final target = key(name);
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> review() async {
+        await tap('matrix-member-invite');
+        await tester.enterText(key('matrix-invite-user'), '@new:test');
+        await tap('matrix-invite-review');
+        expect(find.text('@new:test'), findsOneWidget);
+        expect(
+          find.text('Room history starts with the invitation.'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Messages in this room are unencrypted.'),
+          findsOneWidget,
+        );
+      }
+
+      await tap('matrix-room-details');
+      await tap('matrix-members');
+      await review();
+      final cancelled = tester
+          .widget<FilledButton>(key('matrix-invite-confirm'))
+          .onPressed!;
+      await tap('matrix-invite-back');
+      cancelled();
+      await tester.pumpAndSettle();
+      expect(native.invitations, isEmpty);
+      await review();
+      expect(native.invitations, isEmpty);
+      await tap('matrix-invite-confirm');
+      expect(native.invitations.single['userId'], '@new:test');
+      expect(native.invitations.single['roomId'], _roomId);
+      expect(find.textContaining('Invitation sent.'), findsOneWidget);
+      await tap('matrix-invite-back');
+      await review();
+      final stale = tester
+          .widget<FilledButton>(key('matrix-invite-confirm'))
+          .onPressed!;
+      native.rooms = [];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      stale();
+      await tester.pumpAndSettle();
+      expect(native.invitations, hasLength(1));
+      expect(find.text('@new:test'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Matrix roster opens an existing DM and closes it when the pair changes',
+    (tester) async {
+      const pair = {
+        ..._other,
+        'direct': true,
+        'directTargets': ['@bob:test'],
+        'encrypted': true,
+        'members': 2,
+      };
+      final native = _Native()
+        ..roomMembers = true
+        ..openDirect = true
+        ..rooms = [_joined, pair];
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      for (final name in [
+        'matrix-room-details',
+        'matrix-members',
+        'matrix-member-@bob:test',
+        'matrix-member-chat',
+      ]) {
+        final target = key(name);
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+      expect(native.ops.where((op) => op == 'open_roster_chat'), hasLength(1));
+      expect(native.ops, isNot(contains('create_dm')));
+      expect(native.ops, isNot(contains('invite_member')));
+      expect(
+        tester.widget<MatrixRoomScreen>(find.byType(MatrixRoomScreen)).roomId,
+        _otherId,
+      );
+      expect(find.byType(TextField), findsOneWidget);
+      native.rooms = [
+        _joined,
+        {...pair, 'members': 3},
+      ];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      native.rooms = [_joined, pair];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<MatrixRoomScreen>(find.byType(MatrixRoomScreen)).roomId,
+        _roomId,
+      );
+      expect(find.byType(TextField), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'Matrix member search and identity checks retire with the reviewed chat',
     (tester) async {
       final native = _Native()
@@ -310,6 +517,7 @@ void main() {
       await tester.tap(key('matrix-members'));
       await tester.pumpAndSettle();
       expect(key('matrix-member-@alice:fake.test'), findsOneWidget);
+      expect(key('matrix-member-invite'), findsNothing);
       expect(find.text('Partial list · 2 synced'), findsOneWidget);
       await tester.enterText(key('matrix-member-search'), 'bob');
       await tester.testTextInput.receiveAction(TextInputAction.search);
@@ -319,6 +527,7 @@ void main() {
       await tester.tap(key('matrix-member-@bob:test'));
       await tester.pumpAndSettle();
       expect(find.text('Power level · 10'), findsOneWidget);
+      expect(key('matrix-member-chat'), findsNothing);
       expect(native.ops, isNot(contains('user_verified')));
       await tester.tap(key('matrix-member-check'));
       await tester.pumpAndSettle();

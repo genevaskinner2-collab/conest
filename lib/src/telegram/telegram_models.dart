@@ -126,6 +126,7 @@ class TgContent {
     this.captionAboveMedia = false,
     this.poll,
     this.spoilers,
+    this.mediaSpoiler = false,
     this.listened,
     this.viewed,
     this.secret = false,
@@ -136,6 +137,7 @@ class TgContent {
   /// Ordinary message projections always conceal text marked as a spoiler.
   final String text;
   final TelegramSpoilers? spoilers;
+  final bool mediaSpoiler;
   String get originalText => spoilers?.original ?? text;
 
   bool sameText(TgContent other) =>
@@ -187,6 +189,7 @@ class TgContent {
       captionAboveMedia: captionAboveMedia,
       poll: poll,
       spoilers: spoilers,
+      mediaSpoiler: mediaSpoiler,
       listened: listened ?? this.listened,
       viewed: viewed ?? this.viewed,
       secret: secret,
@@ -218,6 +221,8 @@ class TgContent {
         kind,
         text: spoilers?.masked ?? original,
         spoilers: spoilers,
+        mediaSpoiler:
+            json['has_spoiler'] != null && json['has_spoiler'] != false,
         secret: secret,
         captionAboveMedia: captionAboveMedia,
         file: file,

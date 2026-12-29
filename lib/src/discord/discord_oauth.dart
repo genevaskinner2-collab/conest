@@ -143,6 +143,20 @@ abstract interface class DiscordRetryInfo implements DiscordConnection {
   Duration? get retryIn;
 }
 
+/// A verified profile whose initial directory did not finish. Contains
+/// only the information needed for a one-time user decision.
+final class DiscordPendingLogin {
+  DiscordPendingLogin(this.userId, this.username, this.window);
+  final String userId;
+  final String username;
+  final Duration window;
+}
+
+abstract interface class DiscordLoginContinuation implements DiscordConnection {
+  DiscordPendingLogin? get pending;
+  Future<DiscordDirectory> complete(DiscordPendingLogin pending);
+}
+
 abstract interface class DiscordMembershipHistory {
   DiscordMembership? recentMembership(DiscordDirectory current, String guildId);
   void clearMemberships();
@@ -153,6 +167,7 @@ final class _OAuthConnection
         DiscordPersistentConnection,
         DiscordAccessReader,
         DiscordRetryInfo,
+        DiscordLoginContinuation,
         DiscordMembershipHistory {
   _OAuthConnection({bool Function()? allowed}) : _allowed = allowed;
 
@@ -174,6 +189,24 @@ final class _OAuthConnection
   String? _refresh;
   Duration? _renewAt;
   Duration? _retryAt;
+  Duration? _exchangeStarted;
+  ({DiscordPendingLogin prompt, DiscordDirectory identity, Duration deadline})?
+  _opening;
+  bool _continued = false;
+
+  @override
+  DiscordPendingLogin? get pending =>
+      _continued || _closed ? null : _opening?.prompt;
+
+  @override
+  Future<DiscordDirectory> complete(DiscordPendingLogin review) async {
+    _check();
+    if (!identical(review, pending) || _directory != null) {
+      throw DiscordSignInError.cancelled;
+    }
+    _continued = true;
+    return _load(DiscordRead.refresh, review.userId, continuation: review);
+  }
 
   @override
   Duration? get retryIn {
@@ -207,6 +240,10 @@ final class _OAuthConnection
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;
+    if (_opening case final paused? when _clock.elapsed >= paused.deadline) {
+      close();
+      throw DiscordSignInError.expired;
+    }
     // The controller can already have changed mode or gone offline while
     // it is still committing the change and before stop() is called.
     if (_allowed?.call() == false) {
@@ -224,6 +261,7 @@ final class _OAuthConnection
     _refresh = null;
     _grant = null;
     _directory = null;
+    _opening = null;
     clearMemberships();
     onVerified = null;
     final waiting = _waiting;
@@ -298,7 +336,7 @@ final class _OAuthConnection
         expected: expected,
       );
       // A rotated grant must survive a failed guild or membership request.
-      await _saveVerified(verified);
+      if (_opening == null) await _saveVerified(verified);
     }
     return user;
   }
@@ -446,6 +484,7 @@ final class _OAuthConnection
     );
     clearMemberships();
     _grant = grant;
+    _exchangeStarted = started;
     _access = token as String?;
     // An issuer may keep the existing refresh grant instead of rotating it.
     _refresh = (refresh ?? form['refresh_token']) as String?;
@@ -462,16 +501,20 @@ final class _OAuthConnection
     String? expected, {
     String? guildId,
     Map<String, String>? proof,
+    DiscordPendingLogin? continuation,
   }) async {
     _check();
+    if (!identical(continuation, _opening?.prompt)) {
+      throw DiscordSignInError.cancelled;
+    }
     final now = _clock.elapsed;
     final plan = DiscordReadPlan(
       read: read,
       expected: expected,
       guildId: guildId,
-      directory: _directory,
+      directory: _directory ?? _opening?.identity,
       connections: _grant?.connections == true,
-      renewable: _refresh != null,
+      renewable: _refresh != null && _opening == null,
       renewIn: _renewAt == null ? null : _renewAt! - now,
       retryIn: _retryAt == null ? null : _retryAt! - now,
     );
@@ -499,9 +542,48 @@ final class _OAuthConnection
         throw DiscordSignInError.expired;
       }
     }
-    final data = await _request(plan.path!, query: plan.query);
-    _check();
-    return (user: user, data: data);
+    final initial =
+        read == DiscordRead.authorize &&
+        DiscordDirectory.features.completeSignIn;
+    try {
+      final data = await _request(
+        plan.path!,
+        query: plan.query,
+        opening: initial,
+      );
+      _check();
+      return (user: user, data: data);
+    } catch (error) {
+      if (initial && user != null && !_closed && _opening == null) {
+        _offerContinuation(user, error);
+      }
+      rethrow;
+    }
+  }
+
+  void _offerContinuation(Object user, Object error) {
+    final started = _exchangeStarted;
+    final renewal = _renewAt;
+    final reason = switch (error) {
+      DiscordSignInError issue => issue,
+      IOException() => DiscordSignInError.unavailable,
+      _ => null,
+    };
+    if (started == null || renewal == null || reason == null) return;
+    final now = _clock.elapsed;
+    final window = DiscordBrowserPolicy.openingWindow(
+      error: reason.name,
+      elapsed: now - started,
+      renewIn: renewal - now,
+      retryIn: retryIn,
+    );
+    if (window == null) return;
+    final identity = DiscordDirectory.fromResponses(user, const []);
+    _opening = (
+      prompt: DiscordPendingLogin(identity.userId, identity.username, window),
+      identity: identity,
+      deadline: now + window,
+    );
   }
 
   @override
@@ -512,8 +594,14 @@ final class _OAuthConnection
     DiscordRead read,
     String? expected, {
     Map<String, String>? proof,
+    DiscordPendingLogin? continuation,
   }) async {
-    final result = await _read(read, expected, proof: proof);
+    final result = await _read(
+      read,
+      expected,
+      proof: proof,
+      continuation: continuation,
+    );
     final verified = DiscordDirectory.fromResponses(
       result.user,
       result.data,
@@ -521,7 +609,11 @@ final class _OAuthConnection
     );
     // A new sign-in is cancellable without saving anything until the
     // initial directory has been retrieved and validated.
-    if (expected == null) await _saveVerified(verified);
+    if (expected == null || _opening != null) {
+      _check();
+      _opening = null;
+      await _saveVerified(verified);
+    }
     clearMemberships();
     return _directory = verified;
   }
@@ -568,6 +660,7 @@ final class _OAuthConnection
     Map<String, String>? form,
     Map<String, String>? query,
     String? expected,
+    bool opening = false,
   }) async {
     _check();
     if (!_transportChosen) {
@@ -612,7 +705,7 @@ final class _OAuthConnection
           _retryAt =
               _clock.elapsed + Duration(seconds: response['seconds'] as int);
         } else if (reason == DiscordSignInError.timeout) {
-          if (form == null && _directory != null) {
+          if (form == null && (_directory != null || opening)) {
             throw DiscordSignInError.readTimeout;
           }
           close();
@@ -704,7 +797,7 @@ final class _OAuthConnection
       return await send().timeout(const Duration(seconds: 25));
     } on TimeoutException {
       current();
-      if (form == null && _directory != null) {
+      if (form == null && (_directory != null || opening)) {
         // A read timeout retires only this HTTP client. A late response
         // cannot set the new transport's cooldown. There is no auto-retry.
         _client = null;

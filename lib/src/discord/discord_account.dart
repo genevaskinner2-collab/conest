@@ -177,6 +177,8 @@ final class DiscordAccount {
   final _clock = Stopwatch()..start();
   Duration _pictureRetry = Duration.zero;
   Timer? _retryTimer;
+  Timer? _openingTimer;
+  DiscordPendingLogin? _opening;
   DateTime? _retryAt;
   bool _readConnections = false;
   bool _busy = false;
@@ -191,6 +193,51 @@ final class DiscordAccount {
   bool get canReadConnections => _directory != null && _readConnections;
   DateTime? get retryAt =>
       _retryAt != null && !_disposed && canConnect() ? _retryAt : null;
+
+  DiscordPendingLogin? get pendingLogin =>
+      !_disposed && _opening != null && canConnect() ? _opening : null;
+
+  void _clearOpening() {
+    _openingTimer?.cancel();
+    _openingTimer = null;
+    _opening = null;
+  }
+
+  bool _keepOpening(DiscordConnection client, DiscordSignInError reason) {
+    if (_opening != null ||
+        _directory != null ||
+        _saved != null ||
+        client is! DiscordLoginContinuation ||
+        !DiscordDirectory.features.completeSignIn ||
+        (reason != DiscordSignInError.unavailable &&
+            reason != DiscordSignInError.readTimeout &&
+            reason != DiscordSignInError.rateLimited)) {
+      return false;
+    }
+    final prompt = client.pending;
+    if (prompt == null || prompt.window <= Duration.zero) return false;
+    _opening = prompt;
+    if (reason == DiscordSignInError.rateLimited) _showCooldown(client);
+    _openingTimer = Timer(prompt.window, () {
+      if (!identical(_opening, prompt) || _committing) return;
+      retire();
+      _error = DiscordSignInError.expired;
+      changed();
+    });
+    return true;
+  }
+
+  Future<void> completeLogin(Object owner, DiscordPendingLogin prompt) async {
+    final client = _active;
+    if (client is! DiscordLoginContinuation ||
+        !identical(owner, _selection) ||
+        !identical(prompt, pendingLogin) ||
+        _busy ||
+        _retryAt != null) {
+      return;
+    }
+    await _run((_) => client.complete(prompt));
+  }
 
   void _cancelCooldown() {
     _retryTimer?.cancel();
@@ -215,6 +262,7 @@ final class DiscordAccount {
   }
 
   void retire() {
+    _clearOpening();
     _cancelCooldown();
     _picture?.cancel();
     final pending = _replacement;
@@ -240,14 +288,33 @@ final class DiscordAccount {
     retire();
   }
 
+  /// The same person may have an earlier saved grant while using a
+  /// temporary session. Only [savedLogin] can be updated by this session.
+  DiscordSavedLogin? get storedLogin {
+    final id = _directory?.userId;
+    return id == null
+        ? null
+        : _store?.saved.where((s) => s.userId == id).firstOrNull;
+  }
+
+  /// Stop using this grant without changing the saved sign-in. A future
+  /// resume requires another explicit choice and a fresh identity check.
+  void closeSession(Object owner, DiscordSavedLogin saved) {
+    if (_disposed ||
+        _busy ||
+        !identical(owner, incarnation) ||
+        !identical(saved, storedLogin)) {
+      return;
+    }
+    retire();
+    changed();
+  }
+
   Future<void> disconnect(Object owner) async {
     if (_disposed || _committing || !identical(owner, _selection)) return;
     // Cancelling a resume keeps the saved login. Signing out of an
     // established directory forgets it, including earlier grants for this ID.
-    final id = _directory?.userId;
-    final saved = id == null
-        ? null
-        : _store?.saved.where((s) => s.userId == id).firstOrNull;
+    final saved = storedLogin;
     retire();
     if (saved == null) {
       changed();
@@ -271,6 +338,7 @@ final class DiscordAccount {
     Object owner,
     DiscordDirectory current, {
     DiscordGuild? guild,
+    DiscordMembership? membership,
   }) {
     if (_disposed ||
         _busy ||
@@ -282,7 +350,23 @@ final class DiscordAccount {
         (guild != null && !current.guilds.contains(guild))) {
       return null;
     }
-    final path = guild == null ? current.avatarPath : guild.iconPath;
+    final String? path;
+    if (membership == null) {
+      path = guild == null ? current.avatarPath : guild.iconPath;
+    } else {
+      if (_active case DiscordMembershipHistory client
+          when guild != null &&
+              membership.ownerId == current.userId &&
+              membership.guildId == guild.id &&
+              identical(
+                client.recentMembership(current, guild.id),
+                membership,
+              )) {
+        path = membership.avatarPath;
+      } else {
+        return null;
+      }
+    }
     return path == null
         ? null
         : (_picture = DiscordPictureRequest._(this, owner, current, path));
@@ -630,7 +714,7 @@ final class DiscordAccount {
     bool Function() current,
   ) async {
     if (!current() || !canConnect()) throw DiscordSignInError.cancelled;
-    final expected = _directory?.userId ?? _saved?.userId;
+    final expected = _directory?.userId ?? _saved?.userId ?? _opening?.userId;
     if ((expected != null && saved.userId != expected) ||
         saved.connections != _readConnections) {
       throw DiscordSignInError.invalid;
@@ -686,7 +770,8 @@ final class DiscordAccount {
       final value = await action(client);
       if (!current() || !canConnect()) return null;
       if (value is DiscordDirectory) {
-        final expected = _directory?.userId ?? _saved?.userId;
+        final expected =
+            _directory?.userId ?? _saved?.userId ?? _opening?.userId;
         if (expected != null && expected != value.userId) {
           throw DiscordSignInError.invalid;
         }
@@ -701,6 +786,7 @@ final class DiscordAccount {
             saved: _favorites == null ? _saved?.openServers() : null,
           );
         }
+        _clearOpening();
         _expiredUser = null;
         _directory = value;
       }
@@ -708,6 +794,10 @@ final class DiscordAccount {
     } catch (error) {
       if (!current()) return null;
       final reason = _reason(error);
+      if (_keepOpening(client, reason)) {
+        _error = reason;
+        return null;
+      }
       if (reason == DiscordSignInError.rateLimited && _directory != null) {
         _showCooldown(client);
       } else {

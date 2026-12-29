@@ -12,6 +12,7 @@ import 'linked_history_controls.dart';
 import 'own_sync_status.dart';
 import 'private_holder_dialog.dart';
 import 'route_visibility.dart';
+import 'saved_recovery_receipt.dart';
 
 // An open dropdown returns the original item to the latest button callback.
 // Keep the panel that offered these days responsible for applying them.
@@ -239,6 +240,11 @@ class DevicesPanel extends StatelessWidget {
               deviceId: device.deviceId,
             ),
         ],
+        if (controller.savedRecoveryExporter case final prepare?)
+          SavedRecoveryReceiptButton(
+            key: ObjectKey(controller.appModeOwner),
+            prepare: prepare,
+          ),
         if (devices.length > 1 && !controller.mayManageAccountDevices)
           Text(l10nOf(context).uiThisDeviceWasLinkedLess2E5122, style: muted),
         if (devices.length > 1)

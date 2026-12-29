@@ -339,6 +339,153 @@ void main() {
     },
   );
 
+  const invite = {
+    'owner': '@a:x',
+    'roomId': '!group:x',
+    'userId': '@new:y',
+    'membership': r'$join',
+  };
+  const reviewed = {
+    ...invite,
+    'history': 'shared',
+    'encrypted': true,
+    'prior': null,
+  };
+  const inviteRoom = {'roomId': '!group:x', 'encrypted': true};
+  const inviteRoster = {
+    ...inviteRoom,
+    'owner': '@a:x',
+    'membership': r'$join',
+    'partial': true,
+    'rows': [
+      {'userId': '@b:x'},
+    ],
+    'known': 1,
+  };
+  Future<MatrixRoster> invitationRoster({bool modern = true}) async {
+    api.respond('login_password', {
+      'userId': '@a:x',
+      'deviceId': 'd',
+      'accessToken': 't',
+    });
+    api.respond('start_sync', {'roomMembers': 1});
+    api.respond('rooms', {
+      'rooms': [inviteRoom],
+    });
+    api.respond('room_members', {
+      ...inviteRoster,
+      if (modern) 'inviteMember': 1,
+    });
+    api.respond('review_invite', reviewed);
+    api.respond('invite_member', {...invite, 'invited': true});
+    await service.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'a',
+      password: 'p',
+    );
+    final roster = service.openRoster(
+      '!group:x',
+      service.roomIncarnation('!group:x')!,
+    );
+    expect(roster.canInvite, isFalse);
+    await roster.read();
+    return roster;
+  }
+
+  test(
+    'Matrix invitation requires an exact single-use review and user ID',
+    () async {
+      final roster = await invitationRoster();
+      expect(roster.canInvite, isTrue);
+      for (final id in ['@a:x', '@b:x', '#other:x', '']) {
+        await expectLater(roster.reviewInvite(id), throwsStateError);
+      }
+      expect(api.ops, isNot(contains('review_invite')));
+      final plan = await roster.reviewInvite(' @new:y ');
+      expect(api.last('review_invite'), invite);
+      expect(plan.encrypted, isTrue);
+      expect(plan.history, 'shared');
+      expect(api.ops, isNot(contains('invite_member')));
+      final gate = api.gates['invite_member'] = Completer<void>();
+      final sending = plan.send();
+      await expectLater(plan.send(), throwsStateError);
+      await expectLater(roster.reviewInvite('@new:y'), throwsStateError);
+      expect(api.last('invite_member'), {...invite, 'review': reviewed});
+      gate.complete();
+      await sending;
+      await expectLater(plan.send(), throwsStateError);
+      expect(api.ops.where((op) => op == 'invite_member'), hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix invitation rejects changed membership, target, encryption and stale confirmation',
+    () async {
+      final roster = await invitationRoster();
+      for (final change in [
+        {'owner': '@another:x'},
+        {'userId': '@other:y'},
+        {'roomId': '!other:x'},
+        {'membership': r'$other'},
+        {'history': 'unrecognized'},
+        {'encrypted': false},
+      ]) {
+        api.responses['review_invite'] = [
+          {...reviewed, ...change},
+        ];
+        await expectLater(roster.reviewInvite('@new:y'), throwsStateError);
+      }
+      api.responses['review_invite'] = [reviewed];
+      final old = await roster.reviewInvite('@new:y');
+      final last = await roster.reviewInvite('@new:y');
+      await expectLater(old.send(), throwsStateError);
+      await roster.read();
+      await expectLater(last.send(), throwsStateError);
+      final current = await roster.reviewInvite('@new:y');
+      api.responses['rooms'] = [
+        {
+          'rooms': [
+            {
+              ...inviteRoom,
+              'directTargets': ['@b:x'],
+            },
+          ],
+        },
+      ];
+      await service.refreshRooms();
+      expect(roster.canInvite, isFalse);
+      await expectLater(current.send(), throwsStateError);
+      expect(api.ops, isNot(contains('invite_member')));
+    },
+  );
+
+  test(
+    'Matrix invitation cannot retry an interrupted submission or survive logout',
+    () async {
+      final roster = await invitationRoster();
+      final pending = await roster.reviewInvite('@new:y');
+      api.failures['invite_member'] = [StateError('reply lost')];
+      await expectLater(pending.send(), throwsStateError);
+      await expectLater(pending.send(), throwsStateError);
+      final gate = api.gates['review_invite'] = Completer<void>();
+      final old = roster.reviewInvite('@new:y');
+      await service.signOut(force: true);
+      gate.complete();
+      await expectLater(old, throwsStateError);
+      expect(api.ops.where((op) => op == 'invite_member'), hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix invitation stays unavailable for an older roster provider',
+    () async {
+      final roster = await invitationRoster(modern: false);
+      expect(roster.canInvite, isFalse);
+      await expectLater(roster.reviewInvite('@new:y'), throwsStateError);
+      expect(api.ops, isNot(contains('review_invite')));
+    },
+  );
+
   const memberList = {
     'roomId': '!group:x',
     'owner': '@a:x',
@@ -426,6 +573,101 @@ void main() {
         await expectLater(roster.read(), throwsStateError);
         expect(roster.members, isEmpty);
       }
+      expect(api.ops, isNot(contains('create_dm')));
+    },
+  );
+
+  final checkedMembers = {
+    ...memberList,
+    'openDirect': 1,
+    'rows': [
+      {'userId': '@b:x', 'memberEvent': r'$bob'},
+    ],
+  };
+  const existingChat = {
+    'owner': '@a:x',
+    'roomId': '!group:x',
+    'userId': '@b:x',
+    'chatId': '!dm:x',
+  };
+
+  test(
+    'Matrix roster shortcut checks the selected member and one existing encrypted destination',
+    () async {
+      final roster = await openMembers();
+      api.responses['room_members'] = [memberList, checkedMembers];
+      await roster.read();
+      final old = roster.members.last;
+      final chat = roster.privateChat(old)!;
+      expect(roster.canOpen(old, chat), isFalse);
+      await expectLater(roster.openDirect(old, chat), throwsStateError);
+      expect(api.ops, isNot(contains('open_roster_chat')));
+      await roster.read();
+      final selected = roster.members.single;
+      expect(roster.canOpen(selected, chat), isTrue);
+      api.responses['open_roster_chat'] = [
+        {...existingChat, 'userId': '@wrong:x'},
+        {...existingChat, 'chatId': '!wrong:x'},
+        {...existingChat, 'roomId': '!wrong:x'},
+        {...existingChat, 'owner': '@other:x'},
+        existingChat,
+      ];
+      for (var i = 0; i < 4; i++) {
+        await expectLater(roster.openDirect(selected, chat), throwsStateError);
+      }
+      final opened = await roster.openDirect(selected, chat);
+      expect(api.last('open_roster_chat'), {
+        ...existingChat,
+        'membership': r'$join',
+        'memberEvent': r'$bob',
+      });
+      expect(opened.current(service), isTrue);
+      expect(opened.roomId, '!dm:x');
+      api.responses['rooms'] = [
+        {
+          'rooms': [
+            group,
+            {...pair, 'members': 3},
+          ],
+        },
+        {
+          'rooms': [group, pair],
+        },
+      ];
+      await service.refreshRooms();
+      expect(opened.current(service), isFalse);
+      await service.signOut(force: true);
+      expect(opened.current(service), isFalse);
+      expect(api.ops, isNot(contains('create_dm')));
+      expect(api.ops, isNot(contains('invite_member')));
+    },
+  );
+
+  test(
+    'Matrix roster shortcut never follows a stale room through delayed admission',
+    () async {
+      final roster = await openMembers();
+      api.responses['room_members'] = [checkedMembers];
+      await roster.read();
+      final member = roster.members.single;
+      final chat = roster.privateChat(member)!;
+      api.respond('open_roster_chat', existingChat);
+      final gate = api.gates['open_roster_chat'] = Completer<void>();
+      final open = roster.openDirect(member, chat);
+      api.responses['rooms'] = [
+        {
+          'rooms': [group],
+        },
+        {
+          'rooms': [group, pair],
+        },
+      ];
+      await service.refreshRooms();
+      await service.refreshRooms();
+      gate.complete();
+      await expectLater(open, throwsStateError);
+      await expectLater(roster.openDirect(member, chat), throwsStateError);
+      expect(api.ops.where((op) => op == 'open_roster_chat'), hasLength(1));
       expect(api.ops, isNot(contains('create_dm')));
     },
   );
@@ -596,6 +838,115 @@ void main() {
       expect(api.ops.where((op) => op == 'create_group'), hasLength(1));
     });
   }
+
+  const typingRoom = '!chat:x';
+  const typingReview = {
+    'owner': '@me:x',
+    'roomId': typingRoom,
+    'membership': r'$joined',
+    'refreshAfterMs': 3200,
+  };
+
+  Future<Object> typingLogin({bool modern = true}) async {
+    api.respond('login_password', {
+      'userId': '@me:x',
+      'deviceId': 'd',
+      'accessToken': 'fixture',
+    });
+    api.respond('rooms', {
+      'rooms': [
+        {'roomId': typingRoom, 'name': 'Chat'},
+      ],
+    });
+    api.respond('start_sync', modern ? {'shareTyping': 1} : {});
+    await service.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'me',
+      password: 'p',
+    );
+    return service.roomIncarnation(typingRoom)!;
+  }
+
+  test(
+    'Matrix typing starts only on user input, coalesces, then stops behind a pending start',
+    () async {
+      final membership = await typingLogin();
+      api.respond('review_typing', typingReview);
+      final editor = await service.shareTyping(typingRoom, membership);
+      expect(api.ops, isNot(contains('share_typing')));
+      final gate = api.gates['share_typing'] = Completer<void>();
+      api.respond('share_typing', {'typing': true});
+      api.respond('share_typing', {'typing': false});
+      expect(editor.edited(false), isNull);
+      final first = editor.edited(true)!;
+      for (var i = 0; i < 1000; i++) {
+        expect(editor.edited(true), isNull);
+      }
+      editor.stop();
+      editor.close();
+      expect(api.ops.where((op) => op == 'share_typing'), hasLength(1));
+      expect(api.last('share_typing'), {
+        'owner': '@me:x',
+        'roomId': typingRoom,
+        'membership': r'$joined',
+        'typing': true,
+      });
+      gate.complete();
+      await first;
+      expect(api.ops.where((op) => op == 'share_typing'), hasLength(2));
+      expect(api.last('share_typing')['typing'], isFalse);
+      expect(editor.edited(true), isNull);
+    },
+  );
+
+  test(
+    'Matrix typing stale rooms cannot restart or stop a different membership',
+    () async {
+      final membership = await typingLogin();
+      api.respond('review_typing', {...typingReview, 'owner': '@other:x'});
+      api.respond('review_typing', {...typingReview, 'roomId': '!other:x'});
+      api.respond('review_typing', {...typingReview, 'refreshAfterMs': 1});
+      api.respond('review_typing', typingReview);
+      for (var i = 0; i < 3; i++) {
+        await expectLater(
+          service.shareTyping(typingRoom, membership),
+          throwsStateError,
+        );
+      }
+      final editor = await service.shareTyping(typingRoom, membership);
+      api.respond('share_typing', {'typing': true});
+      expect(await editor.edited(true), isTrue);
+      expect(editor.edited(true), isNull);
+      api.responses['rooms'] = [
+        {'rooms': []},
+        {
+          'rooms': [
+            {'roomId': typingRoom, 'name': 'Chat'},
+          ],
+        },
+      ];
+      await service.refreshRooms();
+      await service.refreshRooms();
+      editor.stop();
+      editor.close();
+      await expectLater(
+        service.shareTyping(typingRoom, membership),
+        throwsStateError,
+      );
+      expect(api.ops.where((op) => op == 'share_typing'), hasLength(1));
+    },
+  );
+
+  test('Matrix typing sharing is off on older clients', () async {
+    final membership = await typingLogin(modern: false);
+    expect(service.supportsTypingShare, isFalse);
+    await expectLater(
+      service.shareTyping(typingRoom, membership),
+      throwsStateError,
+    );
+    expect(api.ops, isNot(contains('review_typing')));
+    expect(api.ops, isNot(contains('share_typing')));
+  });
 
   test('Matrix typing snapshots expire with the room membership', () async {
     const room = '!room:x';

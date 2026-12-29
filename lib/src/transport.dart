@@ -593,6 +593,9 @@ class TransportRegistry {
     // Routes not to use this time (they took earlier messages no receipt
     // confirmed); the caller tries them last.
     Set<String> skipRouteIds = const {},
+    // A final pass can admit the deferred candidates without dialing
+    // every route that already failed in the ordinary pass.
+    Set<String>? onlyRouteIds,
     // False once the envelope is no longer needed (its receipt came while
     // a slow route was still trying): no further route is tried.
     bool Function()? stillWanted,
@@ -614,7 +617,9 @@ class TransportRegistry {
     }
     final routes = [
       for (final route in await routesFor(peer, policies: policies))
-        if (!skipRouteIds.contains(route.routeId)) route,
+        if (!skipRouteIds.contains(route.routeId) &&
+            (onlyRouteIds == null || onlyRouteIds.contains(route.routeId)))
+          route,
     ];
     final attempts = <DeliveryAttempt>[];
     Object? lastError;

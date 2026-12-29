@@ -190,7 +190,13 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar"]
+        })),
+        "completeSignIn" => Some(json!({
+            "remaining":discord::continuation_us(
+                data["error"].as_str()?,data["elapsed"].as_u64()?,
+                data["renewIn"].as_i64()?, data["retryIn"].as_i64()?,
+            )
         })),
         "oauthIssue" => Some(json!({
             "issue": discord::oauth_issue(data["code"].as_str()?,data["exchange"].as_bool()?)
@@ -507,6 +513,14 @@ fn project(data: &Value) -> Option<Value> {
                 json!({"guild":guild,"nickname":result.nickname,"roleCount":result.role_count,
                 "joined":member["joined_at"].as_str(),"boosting":member["premium_since"].as_str(),
                 "timeoutUntil":member["communication_disabled_until"].as_str().and_then(discord::label),
+                "avatarPath":discord::picture_path(
+                    discord::Picture::MemberAvatar { guild }, expected?, member["avatar"].as_str(),
+                ),
+                "status":discord::membership_status(
+                    member["flags"].as_u64().unwrap_or_default(),
+                    member["mute"].as_bool().unwrap_or_default(),
+                    member["deaf"].as_bool().unwrap_or_default(),
+                ),
                 "pending":member["pending"].as_bool().unwrap_or(false)}),
             )
         }
@@ -707,6 +721,9 @@ mod tests {
             "nativeHttp",
             "localExport",
             "oauthRecovery",
+            "completeSignIn",
+            "membershipStatus",
+            "memberAvatar",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }
@@ -817,6 +834,35 @@ mod tests {
         assert_eq!(out["tag"], json!({"id":"4","text":"TAG"}));
         data["user"]["primary_guild"]["identity_enabled"] = Value::Null;
         assert!(project(&data).unwrap()["tag"].is_null());
+    }
+
+    #[test]
+    fn server_avatar_never_falls_back_to_another_user_or_personal_photo() {
+        let hash = "a_0123456789abcdef0123456789abcdef";
+        let mut data = json!({"kind":"membership","expected":"1","guild":"4","member":{
+          "user":{"id":"1","avatar":hash},"roles":[]}});
+        assert!(project(&data).unwrap()["avatarPath"].is_null());
+        data["member"]["avatar"] = json!(hash);
+        assert_eq!(
+            project(&data).unwrap()["avatarPath"],
+            format!("/guilds/4/users/1/avatars/{hash}.png")
+        );
+        data["member"]["user"]["id"] = json!("2");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
+    fn personal_member_status_ignores_unknown_and_non_boolean_fields() {
+        let mut data = json!({"kind":"membership","expected":"1","guild":"4","member":{
+          "user":{"id":"1","flags":128},"roles":[],"flags":1040,"mute":true,"deaf":"true"}});
+        assert_eq!(
+            project(&data).unwrap()["status"],
+            json!(["voiceGuest", "tagBlocked", "muted"])
+        );
+        data["member"]["flags"] = json!(-1);
+        assert_eq!(project(&data).unwrap()["status"], json!(["muted"]));
+        data["member"]["user"]["id"] = json!("2");
+        assert!(project(&data).is_none());
     }
 
     #[test]

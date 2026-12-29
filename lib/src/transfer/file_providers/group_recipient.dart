@@ -25,30 +25,19 @@ extension _GroupProviderRecipients on MessengerController {
         identical(session, _groupFileSessions[event.eventId]);
     if (!live()) return null;
 
-    final local = await history.authorizeFile(
+    final access = await history.authorizeFile(
       event.groupId,
       event.eventId,
-      me.deviceId,
+      peer ?? me.deviceId,
+      requireLocal: true,
     );
-    if (local == null ||
-        local.event.signatureBase64 != event.signatureBase64 ||
+    if (access == null ||
+        access.event.signatureBase64 != event.signatureBase64 ||
         !live() ||
-        !local.current()) {
+        !access.current()) {
       return null;
     }
-    if (peer == null || peer == me.deviceId) {
-      return () => live() && local.current();
-    }
-
-    final other = await history.authorizeFile(
-      event.groupId,
-      event.eventId,
-      peer,
-    );
-    if (other == null || other.event.signatureBase64 != event.signatureBase64) {
-      return null;
-    }
-    return () => live() && local.current() && other.current();
+    return () => live() && access.current();
   }
 
   /// Called synchronously on verified publication, before queueing a receipt.

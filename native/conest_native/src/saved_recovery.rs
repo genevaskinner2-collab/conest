@@ -3,7 +3,17 @@ use conest_core::saved_recovery::{Evidence, Recovery, Replicas};
 /// Ten 3-bit slots, least significant first. Each replica, then the
 /// independent floor, uses live/tmp/rollback. The vault occupies slot 9.
 #[unsafe(no_mangle)]
-pub extern "C" fn conest_saved_recovery_v1(mut slots: u32) -> i32 {
+pub extern "C" fn conest_saved_recovery_v1(slots: u32) -> i32 {
+    recovery(slots, None)
+}
+
+/// The existing evidence layout plus bit 30 for a strictly older package.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_saved_supplement_v1(slots: u32) -> i32 {
+    recovery(slots & !(1 << 30), Some(slots & (1 << 30) == 0))
+}
+
+fn recovery(mut slots: u32, supplement: Option<bool>) -> i32 {
     let mut disk = Replicas::default();
     for target in disk
         .primary
@@ -25,13 +35,32 @@ pub extern "C" fn conest_saved_recovery_v1(mut slots: u32) -> i32 {
     if slots != 0 {
         return -1;
     }
-    match disk.resolve() {
+    let plan = match supplement {
+        Some(current) => disk.with_supplement(current),
+        None => disk.resolve(),
+    };
+    match plan {
         Recovery::Lock => 0,
         Recovery::Absent => 1,
         Recovery::Migrate => 2,
         Recovery::Intact => 3,
         Recovery::RepairMirrorFirst => 4,
         Recovery::RepairPrimaryFirst => 5,
+        Recovery::VerifyLocalReceipt => 6,
+    }
+}
+
+#[test]
+fn supplement_does_not_change_legacy_abi() {
+    let check = conest_saved_supplement_v1;
+    assert_eq!(check(0), 6);
+    assert_eq!(check(3 << 27), 4);
+    assert_eq!(check(3 << 27 | 1 << 30), 0);
+    assert_eq!(check(4 << 12), 5);
+    assert_eq!(check(4 << 12 | 1), 0);
+    assert_eq!(check(1 << 31), -1);
+    for i in 0..10 {
+        assert_eq!(check(7 << (3 * i)), -1);
     }
 }
 

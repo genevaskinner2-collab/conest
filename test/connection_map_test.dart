@@ -57,6 +57,22 @@ void main() {
     expect(restored.current(now), isEmpty);
   });
 
+  test('leaving a shared group retires a link on the next report', () {
+    final book = ReportedLinkBook();
+    bool apply(Set<String> known, DateTime sentAt) => book.apply(
+      'a',
+      {'b': 'twoWay', 'self': 'inboundOnly'},
+      known: known,
+      sentAt: sentAt,
+      now: now,
+    );
+    expect(apply({'self', 'b'}, now), isTrue);
+    expect(apply({'self'}, earlier), isTrue);
+    final restored = ReportedLinkBook()..load(book.toJson(now), now);
+    expect(restored.current(now)['a']!.keys, ['self']);
+    expect(apply({'self'}, now), isFalse);
+  });
+
   test('reports stay bounded and unknown statuses leave no rows', () {
     final book = ReportedLinkBook();
     final payload = {for (var i = 0; i < 32; i++) 'b$i': 'twoWay'};

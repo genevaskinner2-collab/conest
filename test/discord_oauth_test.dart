@@ -158,6 +158,22 @@ Map<String, Object?> _stored(
   ],
 };
 
+class _Interrupted extends _Connection implements DiscordLoginContinuation {
+  @override
+  final pending = DiscordPendingLogin(
+    _user,
+    'person',
+    const Duration(minutes: 1),
+  );
+  int continuations = 0;
+  @override
+  Future<DiscordDirectory> complete(DiscordPendingLogin prompt) {
+    if (!identical(pending, prompt)) throw StateError('wrong prompt');
+    continuations++;
+    return update.future;
+  }
+}
+
 class _Vault {
   Map<String, Object?>? data;
   bool fail = false;
@@ -725,6 +741,87 @@ void main() {
       }
     },
     skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'server profile photos require this grant and the last membership sample',
+    () async {
+      const hash = 'a_0123456789abcdef0123456789abcdef';
+      final vault = _Vault()..data = _stored(_user);
+      final http = _LocalHttp([
+        ...syntheticLogin(),
+        for (var i = 0; i < 2; i++)
+          _LocalResponse(200, {
+            'roles': [],
+            'avatar': hash,
+            'user': {'id': _user},
+          }),
+      ]);
+      await HttpOverrides.runZoned(() async {
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          store: vault.open(),
+        );
+        final current = accounts.current;
+        await current.resume(
+          current.selection,
+          accounts.saved.single,
+          acceptedRisk: true,
+        );
+        final owner = current.selection;
+        final data = current.directory!;
+        final guild = data.guilds.single;
+        final first = (await current.membership(data, guild))!;
+        DiscordPictureRequest? photo(DiscordMembership sample) =>
+            current.picture(owner, data, guild: guild, membership: sample);
+        expect(current.picture(owner, data, membership: first), isNull);
+        final sample = (await current.membership(data, guild, refresh: true))!;
+        expect(photo(first), isNull);
+        expect(
+          photo(
+            DiscordMembership.fromResponse(
+              {'roles': [], 'avatar': hash},
+              expected: _user,
+              guildId: _server,
+            ),
+          ),
+          isNull,
+        );
+        if (DiscordDirectory.features.memberAvatar) {
+          expect(
+            sample.avatarPath,
+            '/guilds/$_server/users/$_user/avatars/$hash.png',
+          );
+          final request = photo(sample)!;
+          final cdn = _LocalHttp([_LocalResponse(404, {})]);
+          expect(
+            await HttpOverrides.runZoned(
+              request.load,
+              createHttpClient: (_) => cdn,
+            ),
+            isNull,
+          );
+          final sent = cdn.requests.single;
+          expect(
+            sent.uri.toString(),
+            'https://cdn.discordapp.com/guilds/$_server/users/$_user/avatars/$hash.png?size=128',
+          );
+          expect(sent.followRedirects, isFalse);
+          expect(sent.headers.fields, {HttpHeaders.acceptHeader: 'image/png'});
+          expect(cdn.closed, isTrue);
+        } else {
+          expect(sample.avatarPath, isNull);
+          expect(photo(sample), isNull);
+        }
+        accounts.add(owner);
+        expect(photo(sample), isNull);
+        accounts.dispose();
+      }, createHttpClient: (_) => http);
+      expect(http.replies, isEmpty);
+      expect(vault.writes, 0);
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
   );
 
   test(
@@ -1446,6 +1543,105 @@ void main() {
   );
 
   test(
+    'interrupted Discord sign-in expires with the original grant and cannot renew',
+    () {
+      final window = DiscordBrowserPolicy.openingWindow(
+        error: 'unavailable',
+        elapsed: const Duration(seconds: 100),
+        renewIn: const Duration(hours: 1),
+        retryIn: null,
+      );
+      expect(
+        window,
+        DiscordDirectory.features.completeSignIn
+            ? const Duration(seconds: 80)
+            : null,
+      );
+      for (final (error, delay) in [
+        ('denied', 0),
+        ('offline', 0),
+        ('invalid', 0),
+        ('rateLimited', 81),
+      ]) {
+        expect(
+          DiscordBrowserPolicy.openingWindow(
+            error: error,
+            elapsed: const Duration(seconds: 100),
+            renewIn: const Duration(hours: 1),
+            retryIn: Duration(seconds: delay),
+          ),
+          isNull,
+        );
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'interrupted Discord sign-in stays unpublished through cancel, retry or a changed user',
+    () async {
+      for (final result in ['cancel', 'stale', 'different', 'failed', 'done']) {
+        final client = _Interrupted();
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          connection: () => client,
+        );
+        final account = accounts.current;
+        final opening = _signIn(account);
+        client.login.completeError(DiscordSignInError.unavailable);
+        await opening;
+        final owner = account.selection;
+        expect(accounts.signedIn, isFalse);
+        expect(account.directory, isNull);
+        expect(account.incarnation, isNull);
+        expect(account.canReadConnections, isFalse);
+        expect(client.continuations, 0);
+        if (!DiscordDirectory.features.completeSignIn) {
+          expect(client.closed, isTrue);
+          expect(account.pendingLogin, isNull);
+          accounts.dispose();
+          continue;
+        }
+        final prompt = account.pendingLogin!;
+        expect(prompt.userId, _user);
+        await account.completeLogin(Object(), prompt);
+        await account.completeLogin(
+          owner,
+          DiscordPendingLogin(_user, 'person', prompt.window),
+        );
+        expect(client.continuations, 0);
+        if (result == 'cancel') {
+          await account.disconnect(owner);
+          await account.completeLogin(owner, prompt);
+          expect(client.continuations, 0);
+        } else {
+          final active = account.completeLogin(owner, prompt);
+          await account.completeLogin(owner, prompt);
+          expect(client.continuations, 1);
+          if (result == 'stale') accounts.retire();
+          if (result == 'failed') {
+            client.update.completeError(DiscordSignInError.unavailable);
+          } else {
+            client.update.complete(
+              _userDirectory(result == 'different' ? _server : _user),
+            );
+          }
+          await active;
+          await account.completeLogin(owner, prompt);
+          expect(client.continuations, 1);
+        }
+        expect(account.pendingLogin, isNull);
+        expect(client.closed, result != 'done');
+        expect(account.directory?.userId, result == 'done' ? _user : null);
+        expect(accounts.signedIn, result == 'done');
+        accounts.dispose();
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
     'public-client refusal explains recovery without replacing a saved grant',
     () async {
       final modern = DiscordDirectory.features.oauthRecovery;
@@ -1602,6 +1798,102 @@ void main() {
       }
     },
     skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'closing a session keeps the login and offline list until explicit sign-out',
+    () async {
+      final original = _stored(_user);
+      ((original['accounts'] as List).single as Map)['offline'] = {
+        'owner': _user,
+        'savedAt': 1234567890000,
+        'servers': [
+          {'id': _server, 'name': 'Oak'},
+        ],
+      };
+      final vault = _Vault()..data = original;
+      final data = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'user-$_user',
+        'avatar': '0123456789abcdef0123456789abcdef',
+      }, []);
+      final first = _Resuming(_user)..login.complete(data);
+      final second = _Resuming(_user)..login.complete(data);
+      final clients = [first, second];
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients.removeAt(0),
+        store: vault.open(),
+      );
+      final account = accounts.current;
+      final saved = accounts.saved.single;
+      await account.resume(account.selection, saved, acceptedRisk: true);
+      expect(account.storedLogin, same(saved));
+      final owner = account.selection;
+      account.closeSession(Object(), saved);
+      account.closeSession(owner, _Resuming(_user).checkpointValue);
+      final pending = account.refresh(data);
+      account.closeSession(owner, saved);
+      expect(first.closed, isFalse);
+      first.update.complete(data);
+      await pending;
+      final request = account.picture(owner, data);
+      account.closeSession(owner, saved);
+      expect(first.closed, isTrue);
+      expect(account.directory, isNull);
+      expect(account.incarnation, isNull);
+      expect(accounts.signedIn, isFalse);
+      expect(account.storedLogin, isNull);
+      expect(accounts.saved.single, same(saved));
+      if (DiscordDirectory.features.offline) {
+        expect(saved.openServers()!.servers.single.name, 'Oak');
+      }
+      if (DiscordDirectory.features.pictures) {
+        expect(await request!.load(), isNull);
+      }
+      expect(vault.data, same(original));
+      expect(vault.writes, 0);
+      await account.resume(account.selection, saved, acceptedRisk: false);
+      expect(second.resumed, isNull);
+      await account.resume(account.selection, saved, acceptedRisk: true);
+      account.closeSession(owner, saved);
+      await account.disconnect(owner);
+      expect(account.directory, same(data));
+      await account.disconnect(account.selection);
+      expect(second.closed, isTrue);
+      expect(vault.data, isNull);
+      expect(vault.writes, 1);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'temporary login cannot alter a previous saved grant by closing',
+    () async {
+      final vault = _Vault()..data = _stored(_user);
+      final initial = _Resuming(_user)..login.complete(_userDirectory(_user));
+      final account = DiscordAccount(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => initial,
+        store: vault.open(),
+      );
+      await _signIn(account);
+      expect(account.savedLogin, isNull);
+      final previous = account.storedLogin!;
+      final next = _stored(_user, rotation: 'another-grant');
+      vault.data = next;
+      account.closeSession(account.selection, previous);
+      expect(account.directory, isNotNull);
+      account.closeSession(account.selection, account.storedLogin!);
+      expect(initial.closed, isTrue);
+      expect(vault.data, same(next));
+      expect(vault.writes, 0);
+      account.dispose();
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
   );
 
   test(
@@ -2188,6 +2480,39 @@ void main() {
         expect(updated.tag, isNull);
         expect(updated.taggedGuild, isNull);
       }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'member restrictions and onboarding are scoped to the current user',
+    () {
+      DiscordMembership view(String user) => DiscordMembership.fromResponse(
+        {
+          'user': {'id': user, 'flags': 1 << 10},
+          'roles': [],
+          'mute': true,
+          'deaf': 1,
+          'flags': (1 << 4) | (1 << 7) | (1 << 1) | (1 << 3) | (1 << 5),
+        },
+        expected: _user,
+        guildId: _server,
+      );
+      final me = view(_user);
+      expect(me.ownerId, _user);
+      expect(me.guildId, _server);
+      if (DiscordDirectory.features.membershipStatus) {
+        expect(me.status, [
+          DiscordMemberStatus.voiceGuest,
+          DiscordMemberStatus.nameBlocked,
+          DiscordMemberStatus.muted,
+          DiscordMemberStatus.onboarded,
+          DiscordMemberStatus.guideStarted,
+        ]);
+      } else {
+        expect(me.status, isEmpty);
+      }
+      expect(() => view(_server), throwsFormatException);
     },
     skip: !DiscordDirectory.available,
   );

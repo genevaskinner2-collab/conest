@@ -953,3 +953,72 @@ fn outbound_rows_obey_both_caps_including_separator_and_cursor() {
     );
     assert_eq!(first.consider(PAGE_CHARS + 1, 0, 0, false), Skip);
 }
+
+/// A fresh catalog supplies current subjects. Recovery needs the same
+/// identity as the original catalog. Older journals carry names only, so
+/// only Saved is unambiguous under the already verified sibling scope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BacklogOrigin {
+    Catalog,
+    Checkpoint,
+    Legacy,
+}
+
+impl Queue {
+    /// One bit per offered position, in FIFO order. Reject malformed
+    /// queue state before granting even a single new position.
+    pub fn select(
+        self,
+        origin: BacklogOrigin,
+        eligible: u32,
+        occupied: u32,
+        matching: u32,
+        saved: u32,
+    ) -> Option<u32> {
+        if self.active > ACTIVE || self.waiting > CHATS - self.active {
+            return None;
+        }
+        let proof = match origin {
+            BacklogOrigin::Catalog => u32::MAX,
+            BacklogOrigin::Checkpoint => matching,
+            BacklogOrigin::Legacy => saved,
+        };
+        let mut positions = eligible & proof & !occupied;
+        let mut selected = 0;
+        for _ in 0..self.admit(positions.count_ones() as usize) {
+            selected |= positions & positions.wrapping_neg();
+            positions &= positions - 1;
+        }
+        Some(selected)
+    }
+}
+
+#[test]
+fn waiting_names_cannot_rebind_or_exhaust_slots_by_repetition() {
+    use BacklogOrigin::*;
+    let queue = Queue {
+        active: 4,
+        waiting: 250,
+    };
+    assert_eq!(queue.select(Catalog, 15, 2, 0, 0), Some(5));
+    assert_eq!(queue.select(Checkpoint, 15, 2, 14, 0), Some(12));
+    assert_eq!(queue.select(Legacy, 15, 2, 14, 8), Some(8));
+    assert_eq!(queue.select(Legacy, 15, 8, 15, 8), Some(0));
+    assert_eq!(queue.select(Checkpoint, 15, 0, 0, 8), Some(0));
+    let full = Queue {
+        waiting: 252,
+        ..queue
+    };
+    assert_eq!(full.select(Catalog, !0, 0, 0, 0), Some(0));
+    assert_eq!(Queue::default().select(Catalog, !0, 0, 0, 0), Some(!0));
+    assert_eq!(queue.select(Checkpoint, !0, 0, 1 << 31, 0), Some(1 << 31));
+    for malformed in [
+        Queue { active: 5, ..queue },
+        Queue {
+            waiting: 253,
+            ..queue
+        },
+    ] {
+        assert_eq!(malformed.select(Catalog, 1, 0, 0, 0), None);
+    }
+}

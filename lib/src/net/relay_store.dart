@@ -31,10 +31,13 @@ extension _RelayStore on MessengerController {
       if (_receiptCameFor(recipientDeviceId, envelope)) {
         throw const TransportSendCancelled('Its receipt already came.');
       }
+      bool reachable() => _cableRouteCurrent(route, recipientDeviceId);
+      if (!reachable()) continue;
       String? pin;
       String? signingKey;
       bool bound() =>
           active() &&
+          reachable() &&
           (pin == null ||
               (_pinnedIdentityKeyForRoute(route) == pin &&
                   _signingKeyKnownFor(recipientDeviceId) == signingKey));
@@ -63,8 +66,12 @@ extension _RelayStore on MessengerController {
         // Sealed here, right before the store: the checks above and the
         // earlier routes are behind it (see [RelayEnvelope.lazy]).
         final onTheWire = await envelope.sealed();
+        // Expiry after selection retires only this address. An unrelated
+        // Wi-Fi or relay route can still take this exact sealed envelope.
+        if (!reachable()) continue;
         requireBinding();
         beforeHandoff?.call();
+        if (!reachable()) continue;
         _storeCallCount++;
         final stored = await _relayClient.storeEnvelope(
           host: route.host,
@@ -83,6 +90,7 @@ extension _RelayStore on MessengerController {
         // An already accepted frame is never repeated, even if the
         // network retired while waiting. Do not update replacement stats.
         if (stored && !bound()) return route;
+        if (!reachable()) continue;
         requireBinding();
         if (stored) {
           _routeHealthTracker.recordSuccess(
@@ -106,6 +114,7 @@ extension _RelayStore on MessengerController {
         // cache without suspending the endpoint for every other contact.
         lastError = error;
       } catch (error) {
+        if (!reachable()) continue;
         requireBinding();
         _routeHealthTracker.recordFailure(route, error: error.toString());
         lastError = error;

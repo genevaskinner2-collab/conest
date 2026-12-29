@@ -680,3 +680,201 @@ fn alias_requires_matching_key_and_identity_but_not_a_working_original_path() {
     rows[0].instance = -1;
     assert_eq!(relay_aliases(&rows, 1, &mut out), None);
 }
+
+/// One delivery's fallback schedule, low nibble first. Route discovery,
+/// sealing and actual sends are asynchronous. The schedule itself never
+/// changes during a handoff, even if a dial completes out of order.
+pub fn delivery_pass(options: u32) -> Option<u64> {
+    const LAN: u64 = 1;
+    const RESCUE: u64 = 2;
+    const ADAPTERS: u64 = 3;
+    const DIRECT: u64 = 4;
+    const RELAY: u64 = 5;
+    const ALIASES: u64 = 6;
+    const PROBES: u64 = 7;
+    const FORCED: u64 = 8;
+    const DEFERRED_LEGACY: u64 = 9;
+    const DEFERRED_ADAPTERS: u64 = 10;
+    if options >= 512 {
+        return None;
+    }
+    let registry = options & 1 != 0;
+    let first = registry && options & 2 != 0;
+    let legacy = options & 4 != 0;
+    let lan = legacy && options & 8 != 0;
+    let direct = legacy && options & 16 != 0;
+    let relay = legacy && options & 32 != 0;
+    let advertised_relay = legacy && options & 64 != 0;
+    let force = options & 128 != 0;
+    let deferred = options & 256 != 0;
+    let mut plan = 0;
+    let mut shift = 0;
+    let mut step = |enabled, op: u64| {
+        if enabled {
+            plan |= op << shift;
+            shift += 4;
+        }
+    };
+    // A caller asking for the registry first spends its single ordinary
+    // attempt here. Expensive failed dials don't repeat after local routes.
+    step(first, ADAPTERS);
+    step(lan, LAN);
+    step(!first && registry && relay && !direct, RESCUE);
+    step(registry && !first, ADAPTERS);
+    step(direct, DIRECT);
+    step(relay, RELAY);
+    step(advertised_relay, ALIASES);
+    step(legacy, PROBES);
+    step(legacy && force, FORCED);
+    step(legacy && deferred, DEFERRED_LEGACY);
+    step(registry && deferred, DEFERRED_ADAPTERS);
+    Some(plan)
+}
+
+#[test]
+fn fallback_spends_each_route_tier_once_and_never_admits_a_disabled_adapter() {
+    for flags in 0..512 {
+        let mut steps = delivery_pass(flags).unwrap();
+        let mut mask = 0u32;
+        while steps != 0 {
+            let code = steps & 15;
+            let bit = 1u32 << code;
+            assert_eq!(mask & bit, 0);
+            mask |= bit;
+            if code == 3 || code == 10 {
+                assert_ne!(flags & 1, 0);
+            } else {
+                assert_ne!(flags & 4, 0);
+            }
+            if code >= 9 {
+                assert_ne!(flags & 256, 0);
+            }
+            steps >>= 4;
+        }
+        assert_eq!(mask & 8 != 0, flags & 1 != 0);
+    }
+    assert_eq!(delivery_pass(511), Some(0xa98765413));
+    assert_eq!(delivery_pass(511 - 2 - 16), Some(0xa98765321));
+    assert_eq!(delivery_pass(512), None);
+}
+
+/// Adapter masks follow the stable transport kind ordinals. Keep a paused
+/// dial available when no permitted alternative can actually take the send.
+/// The two high result bits describe opportunistic LAN overlap and using
+/// a proven store before repeating a previously failed cold dial.
+pub fn adapter_pass(auto: u32, preferred: u32, live: u32, allowed: u32, flags: u32) -> Option<u32> {
+    const LAN: u32 = 1;
+    const IROH: u32 = 2;
+    const STORE: u32 = 4;
+    if (auto | preferred | live | allowed) > 0xffff || auto & preferred != 0 || flags >= 8192 {
+        return None;
+    }
+    let background = flags & 1 != 0;
+    let probe = flags & 2 != 0;
+    let paused = flags & 4 != 0;
+    let extra = flags & 8 != 0;
+    let alternative = flags & 16 != 0;
+    let text = flags & 32 != 0;
+    let deferred = flags & 64 != 0;
+    let first = flags & 128 != 0;
+    let explicit = flags & 256 != 0;
+    let cold = flags & 512 != 0;
+    let automatic_power = flags & 1024 != 0;
+    let unmetered = flags & 2048 != 0;
+    let sleeping_peer = flags & 4096 != 0;
+
+    let mut admitted = (auto | preferred) & allowed & live;
+    if background
+        && !probe
+        && paused
+        && (extra || alternative || admitted & !(LAN | IROH | STORE) != 0)
+    {
+        admitted &= !IROH;
+    }
+    let overlap = text && !deferred && admitted == IROH;
+    let rescue = overlap
+        && !first
+        && !explicit
+        && cold
+        && automatic_power
+        && unmetered
+        && !sleeping_peer
+        && preferred == 0
+        && auto & STORE != 0;
+    Some(admitted | (u32::from(overlap) << 16) | (u32::from(rescue) << 17))
+}
+
+#[test]
+fn resting_dial_follows_current_permitted_routes_and_explicit_tests() {
+    let background = 1 | 4;
+    assert_eq!(adapter_pass(6, 8, 10, 2, background), Some(2));
+    assert_eq!(adapter_pass(6, 8, 10, 10, background), Some(8));
+    assert_eq!(adapter_pass(6, 8, 10, 10, background | 2), Some(10));
+    assert_eq!(adapter_pass(6, 8, 10, 2, background | 8), Some(0));
+    let rescue = 32 | 512 | 1024 | 2048;
+    assert_eq!(adapter_pass(6, 0, 2, 6, rescue), Some(0x30002));
+    for veto in [128, 256, 4096] {
+        assert_eq!(adapter_pass(6, 0, 2, 6, rescue | veto), Some(0x10002));
+    }
+    assert_eq!(adapter_pass(6, 0, 2, 6, rescue | 64), Some(2));
+    assert_eq!(adapter_pass(6, 0, 2, 4, rescue), Some(0));
+    assert_eq!(adapter_pass(6, 4, 2, 6, 0), None);
+}
+
+/// Project both directions from one immutable snapshot. The incoming mask
+/// depends only on the two connectivity settings. Outgoing frames must also
+/// pass the content-specific LAN or online policy and this send's exclusions.
+/// An Internet socket shares the online policy with a relay but is direct.
+pub fn delivery_paths(flags: u32) -> Option<u32> {
+    if flags >> 14 != 0 {
+        return None;
+    }
+    const LAN: u32 = 1;
+    const SOCKET: u32 = 2;
+    const STORE: u32 = 4;
+    let lan = flags & 3 == 3;
+    let online = flags & 12 == 12;
+    let mut inbound = if lan { LAN } else { 0 };
+    if online {
+        inbound |= SOCKET | STORE;
+    }
+    // Policies are automatic, preferred, disabled, ask before use.
+    let mut outbound = inbound & !(flags >> 8);
+    if flags & 0x20 != 0 {
+        outbound &= !LAN;
+    }
+    if flags & 0x80 != 0 {
+        outbound &= !(SOCKET | STORE);
+    }
+    if flags & 0x800 == 0 {
+        outbound &= !STORE;
+    }
+    let iroh_relay = online && flags & 0x3800 == 0x3800;
+    Some(inbound | (outbound << 3) | (u32::from(iroh_relay) << 6))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::delivery_paths;
+    #[test]
+    fn disabled_paths_cannot_be_restored_by_preferences_or_retries() {
+        for flags in 0..16384 {
+            let paths = delivery_paths(flags).unwrap();
+            let lan = flags & 1 != 0 && flags & 2 != 0;
+            let online = flags & 4 != 0 && flags & 8 != 0;
+            for k in 0..3 {
+                let enabled = if k == 0 { lan } else { online };
+                let policy = (flags >> if k == 0 { 4 } else { 6 }) & 3;
+                let send = enabled
+                    && policy <= 1
+                    && (k != 2 || flags & 2048 != 0)
+                    && flags & (256 << k) == 0;
+                assert_eq!(paths & (1 << k) != 0, enabled);
+                assert_eq!(paths & (8 << k) != 0, send);
+            }
+            assert_eq!(paths & 64 != 0, online && flags >> 11 == 7);
+        }
+        assert_eq!(delivery_paths(16384), None);
+        assert_eq!(delivery_paths(u32::MAX), None);
+    }
+}

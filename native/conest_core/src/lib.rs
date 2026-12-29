@@ -11,6 +11,7 @@ pub mod cache_inventory;
 pub mod cable;
 pub mod contacts;
 pub mod conversation;
+pub mod conversation_broadcast;
 pub mod conversation_json;
 pub mod conversation_preferences;
 pub mod delivery_routes;

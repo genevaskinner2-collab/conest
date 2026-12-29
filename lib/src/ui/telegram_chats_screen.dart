@@ -19,6 +19,7 @@ import '../telegram/telegram_document.dart';
 import '../telegram/telegram_forward.dart';
 import '../telegram/telegram_list_actions.dart';
 import '../telegram/telegram_profile.dart';
+import '../telegram/telegram_recovery.dart';
 import '../telegram/telegram_bridge.dart';
 import '../telegram/telegram_members.dart';
 import '../telegram/telegram_models.dart';
@@ -26,6 +27,7 @@ import '../telegram/telegram_outbox.dart';
 import '../telegram/telegram_schedule.dart';
 import '../telegram/telegram_search.dart';
 import '../telegram/telegram_video.dart';
+import '../voice_message_service.dart' show VoiceMessageService;
 import 'horizontal_chip_row.dart';
 import 'courier_chat.dart';
 import 'route_visibility.dart';
@@ -35,6 +37,7 @@ import 'telegram_comment_composer.dart';
 import 'telegram_creation.dart';
 import 'telegram_forward.dart';
 import 'telegram_photo.dart';
+import 'telegram_poll_composer.dart';
 import 'telegram_poll_dialog.dart';
 import 'telegram_profile.dart';
 import 'telegram_schedule.dart';
@@ -773,6 +776,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
   bool _ready = false;
   bool _openedInTd = false;
   bool _openFailed = false;
+  final _openingRecovery = TelegramRecovery();
+  TelegramConnection? _openingConnection;
+  TgChat? _openingChat;
+  int _openTurn = 0;
   int? _initialUnreadAnchor;
   bool _scrolledWhileOpening = false;
   bool _anchorPositioned = false;
@@ -880,11 +887,49 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (_opened case final active?) unawaited(_open(active));
   }
 
-  Future<void> _open(TelegramClient client, {bool retry = false}) async {
+  // Retry only the interrupted read, once, on the same visible route.
+  // Never replay a send, change the draft or consume an unseen message.
+  void _recoverOpening(TelegramClient client) {
+    final turn = _openTurn;
+    if (!_openFailed || !client.canAutoRecover || !_visible) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_current() &&
+          _openFailed &&
+          _openTurn == turn &&
+          identical(_openingChat, client.chats[widget.chatId]) &&
+          client.connection == TelegramConnection.online &&
+          client.canAutoRecover &&
+          _service.ownsClient(client) &&
+          _visible) {
+        unawaited(_open(client, retry: true, automatic: true));
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _open(
+    TelegramClient client, {
+    bool retry = false,
+    bool automatic = false,
+  }) async {
     if (retry) {
       if (!_current() || !_openFailed || !_visible) return;
       setState(() => _openFailed = false);
     }
+    final turn = ++_openTurn;
+    final original = _openingChat = client.chats[widget.chatId];
+    _openingConnection = client.connection;
+    _openingRecovery.start(
+      offline: _openingConnection == TelegramConnection.offline,
+    );
+    bool active() =>
+        _current() &&
+        (!automatic ||
+            turn == _openTurn &&
+                identical(original, client.chats[widget.chatId]) &&
+                client.canAutoRecover &&
+                _visible);
+
     bool needsUnreadAnchor() {
       final chat = client.chats[widget.chatId];
       return widget.canaryFeatures &&
@@ -898,17 +943,23 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final admitted = _openedInTd
           ? await client.loadOpeningPage(
               widget.chatId,
-              stillCurrent: _current,
+              stillCurrent: active,
               captureUnread: widget.canaryFeatures,
             )
           : await client.openChat(
               widget.chatId,
-              stillCurrent: _current,
+              stillCurrent: active,
               captureUnread: widget.canaryFeatures,
               refreshLatest: retry,
               onOpened: () => _openedInTd = true,
             );
+      _openingRecovery.finish();
       if (!_current()) return;
+      if (!active()) {
+        setState(() => _openFailed = true);
+        return;
+      }
+      _openingChat = null;
       final positionUnread =
           admitted &&
           widget.canaryFeatures &&
@@ -918,7 +969,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
         _initialUnreadAnchor = positionUnread
             ? client.firstUnreadAnchor(widget.chatId)
             : null;
-        _blockAutoRead = !admitted || openingWithUnread || needsUnreadAnchor();
+        _blockAutoRead =
+            automatic || !admitted || openingWithUnread || needsUnreadAnchor();
+        if (automatic) _requireScrollAfterHistory = true;
         _ready = true;
       });
       final group = client.chats[widget.chatId];
@@ -941,6 +994,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
         if (_visible) _toast(error);
       } else {
         setState(() => _openFailed = true);
+        if (!TelegramRecovery.transient(error) || !active()) {
+          _openingRecovery.finish();
+        } else if (_openingRecovery.failed()) {
+          _recoverOpening(client);
+        }
       }
     }
   }
@@ -983,13 +1041,30 @@ class _TelegramChatScreenState extends State<_ChatSession>
       _text.clear();
       _earlier?.close();
       if (client != null) unawaited(client.closeChat(widget.chatId));
+    } else if (!_ready && client != null) {
+      if (!identical(chat, _openingChat)) {
+        _openingRecovery.finish();
+      } else if (_openingConnection != client.connection) {
+        _openingConnection = client.connection;
+        if (_openingConnection == TelegramConnection.offline) {
+          _openingRecovery.disconnected();
+        } else if (_openingConnection == TelegramConnection.online &&
+            _openingRecovery.connected()) {
+          _recoverOpening(client);
+        }
+      }
     }
     setState(() {});
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _scheduleVisible();
+    if (state == AppLifecycleState.resumed) {
+      _scheduleVisible();
+    } else if (!_ready) {
+      _openTurn++;
+      _openingRecovery.finish();
+    }
   }
 
   void _scheduleVisible() {
@@ -1254,6 +1329,38 @@ class _TelegramChatScreenState extends State<_ChatSession>
             if (current()) unawaited(_schedule(current));
           },
           child: Text(l10n.telegramSchedule),
+        ),
+      if (reply == null && TelegramPollReview.available(chat))
+        PopupMenuItem(
+          key: const ValueKey('telegram-new-poll'),
+          value: () {
+            if (!current()) return;
+            final title = chat.title;
+            bool available() =>
+                _current() &&
+                identical(_client, client) &&
+                identical(client.chats[chat.id], chat) &&
+                _service.ownsClient(client) &&
+                chat.title == title &&
+                TelegramPollReview.available(chat);
+            if (!available()) return;
+            showDialog<void>(
+              context: context,
+              builder: (_) => TelegramPollComposer(
+                client: client,
+                chat: chat,
+                session: _service,
+                current: available,
+              ),
+            );
+          },
+          child: Row(
+            children: [
+              const Icon(Icons.poll_outlined),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.uiNewPoll6D62BD)),
+            ],
+          ),
         ),
       if (chat.permits(TgContentKind.photo))
         PopupMenuItem(
@@ -2110,13 +2217,22 @@ class _TelegramChatScreenState extends State<_ChatSession>
     _requireScrollAfterHistory = true;
     _scrollingHistory = false;
     _userReached = null;
+    VoiceMessageService playback() => widget.controller.voiceMessageService;
     try {
       final latest = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
           allowSnapshotting: false,
           builder: (_) => view != null
-              ? _MessageContextScreen(view: view, stillCurrent: current)
-              : _EarlierMessages(history: history, stillCurrent: current),
+              ? _MessageContextScreen(
+                  view: view,
+                  stillCurrent: current,
+                  playback: playback,
+                )
+              : _EarlierMessages(
+                  history: history,
+                  stillCurrent: current,
+                  playback: playback,
+                ),
         ),
       );
       if (latest == true &&
@@ -3088,7 +3204,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
 }
 
 class _EarlierMessages extends StatefulWidget {
-  const _EarlierMessages({required this.history, required this.stillCurrent});
+  const _EarlierMessages({
+    required this.history,
+    required this.stillCurrent,
+    required this.playback,
+  });
+  final VoiceMessageService Function() playback;
 
   final TelegramEarlierHistory history;
   final bool Function() stillCurrent;
@@ -3171,8 +3292,11 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
           allowSnapshotting: false,
-          builder: (_) =>
-              _MessageContextScreen(view: view, stillCurrent: () => _active),
+          builder: (_) => _MessageContextScreen(
+            view: view,
+            stillCurrent: () => _active,
+            playback: widget.playback,
+          ),
         ),
       );
     } finally {

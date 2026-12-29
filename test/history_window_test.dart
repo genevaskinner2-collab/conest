@@ -17,6 +17,28 @@ HistorySlot slot(
 );
 
 void main() {
+  test('waiting history admits valid names in FIFO order within the remaining slots', () {
+    final expected = Platform.environment['CONEST_HISTORY_BACKLOG_NATIVE'];
+    if (expected != null) expect(HistoryBacklog.isNative, expected == '1');
+    int select(HistoryOrigin origin, {int active = 4, int waiting = 250}) =>
+        HistoryBacklog.select(
+          active: active,
+          waiting: waiting,
+          eligible: 0x80000007,
+          occupied: 2,
+          matching: 0x80000006,
+          saved: 1,
+          origin: origin,
+        );
+    expect(select(HistoryOrigin.catalog), 5);
+    expect(select(HistoryOrigin.checkpoint), 0x80000004);
+    expect(select(HistoryOrigin.legacy), 1);
+    expect(select(HistoryOrigin.checkpoint, waiting: 251), 4);
+    expect(select(HistoryOrigin.catalog, waiting: 252), 0);
+    expect(select(HistoryOrigin.catalog, active: 5), 0);
+    expect(select(HistoryOrigin.catalog, waiting: 253), 0);
+  });
+
   test('negotiated history accepts a full singleton and bounds the frame', () {
     final expected = Platform.environment['CONEST_HISTORY_INBOUND_NATIVE'];
     if (expected != null) expect(HistoryInbound.isNative, expected == '1');

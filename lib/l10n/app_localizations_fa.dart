@@ -9,11 +9,29 @@ class AppLocalizationsFa extends AppLocalizations {
   AppLocalizationsFa([String locale = 'fa']) : super(locale);
 
   @override
+  String get savedRecoveryExport => 'ذخیرهٔ رسید بازیابی';
+
+  @override
+  String get savedRecoveryExportHelp =>
+      'این فایل رمزگذاری‌شده سابقهٔ حذف در پیام‌های ذخیره‌شده را بازیابی می‌کند. هیچ پیام یا کلیدی در آن نیست. آن را جدا از نسخهٔ پشتیبان همین نمایه نگه دارید. پس از هر حذف یک رسید جدید ذخیره کنید.';
+
+  @override
+  String get savedRecoverySaved => 'رسید بازیابی ذخیره شد.';
+
+  @override
+  String get savedRecoveryExportFailed =>
+      'ذخیرهٔ رسید تأییدشده ممکن نشد. فایل جدیدی بیرون از پوشهٔ نمایه انتخاب کنید و دوباره تلاش کنید.';
+
+  @override
+  String get savedRecoveryExportChanged =>
+      'نمایه هنگام صدور تغییر کرد. رسید بازیابی جدیدی ذخیره کنید.';
+
+  @override
   String get savedRecoveryLocked => 'گاوصندوق قفل است';
 
   @override
   String get savedRecoveryInstructions =>
-      'Conest نتوانست بررسی کند کدام پیام‌های ذخیره‌شده را حذف کرده‌اید. گاوصندوق و فایل‌های بازیابی مربوط به آن را بازگردانید، سپس آخرین رسید بازیابی را که جداگانه نگه داشته‌اید انتخاب کنید.';
+      'Conest نتوانست بررسی کند کدام پیام‌های ذخیره‌شده را حذف کرده‌اید. نسخهٔ پشتیبان همین نمایه را بازیابی کنید، سپس آخرین رسید بازیابی را که جداگانه نگه داشته‌اید انتخاب کنید. رسیدهای قدیمی به فایل‌های اصلی بازیابی هم نیاز دارند.';
 
   @override
   String get savedRecoveryChoose => 'انتخاب رسید بازیابی';
@@ -6531,6 +6549,14 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'دانلودها';
+
+  @override
+  String get telegramPollGuidance =>
+      '۲ تا ۱۰ پاسخ متفاوت بنویسید. هر پاسخ حداکثر ۱۰۰ نویسه دارد. هر نفر می‌تواند یک پاسخ انتخاب کند.';
+
+  @override
+  String get telegramPollUnconfirmed =>
+      'ارسال تأیید نشده است. پیش از ارسال دوباره، گفتگو را بررسی کنید.';
 
   @override
   String get telegramAnonymousPoll => 'نظرسنجی ناشناس';

@@ -2,9 +2,39 @@ part of 'messenger_controller.dart';
 
 typedef _FileCompletion = ({String id, String hash});
 
+typedef _QueuedSyncReplacement = ({
+  PendingAckDelivery entry,
+  Map<String, dynamic> event,
+  bool Function() current,
+});
+
 /// The speed controls for the existing own-device event queue.
 extension OwnDeviceSyncController on MessengerController {
   OwnSyncCheck get ownSyncCheck => OwnSyncCheck._(this);
+
+  /// Bind consent before showing a picker. Neither a reload nor an account
+  /// transition can make an old dialog export another profile's evidence.
+  Future<SavedRecoveryExport> Function()? get savedRecoveryExporter {
+    final owner = _contactApprovalGeneration;
+    final me = identity;
+    if (me == null || !_vaultStore.hasSavedRecovery(me)) return null;
+    bool current() {
+      final live = identity;
+      return !_historyInactive &&
+          identical(owner, _openedVaultGeneration) &&
+          identical(owner, _contactApprovalGeneration) &&
+          live != null &&
+          _vaultStore.hasSavedRecovery(live);
+    }
+
+    if (!current()) return null;
+    return () async {
+      if (!current()) throw SavedRecoveryRequired();
+      await flushPendingChanges();
+      if (!current()) throw SavedRecoveryRequired();
+      return _vaultStore.exportSavedRecovery(me, active: current);
+    };
+  }
 
   // The final bitmap is persisted before verification and cache promotion.
   // A full journal has no missing block to trigger the normal finalizer.
@@ -270,7 +300,7 @@ extension OwnDeviceSyncController on MessengerController {
       final later = deferred[id] ?? const <String>{};
       final asked = _historyAsked[id] ?? const <String>{};
       final slots = _historyAskedAt[id];
-      final pending = _historyQueue[id] ?? const <String>{};
+      final pending = _historyQueue[id]?.keys ?? const <String>[];
       final active = {
         for (final chat in asked)
           if (slots?.containsKey(chat) == true && !later.contains(chat)) chat,
@@ -1160,24 +1190,17 @@ extension OwnDeviceSyncController on MessengerController {
   // exact pending row in place, keeping its age, retries and position.
   // Never reuse an envelope ID with a different body, allocate a second
   // queue slot, or turn a request or a multi-event bundle into a digest.
-  ({PendingAckDelivery entry, Map<String, dynamic> event, bool Function() current})?
-  _narrowQueuedDigest(
+  _QueuedSyncReplacement? _narrowQueuedDigest(
     PendingAckDelivery previous,
     Map<String, dynamic> event,
     HistoryMetadata allowed,
   ) {
-    final payload = previous.payload;
     final peer = previous.targetDeviceId;
     final owner = identity?.deviceId;
     final profile = _contactApprovalOwner;
     final rows = event['chats'];
     if (owner == null || profile == null || rows is! Map ||
-        event['type'] != 'digest' || !allowed.project ||
-        payload == null || payload.kind != 'account_sync' ||
-        payload.acknowledgedMessageId != null ||
-        payload.messageId != previous.acknowledgedMessageId ||
-        payload.conversationId != previous.conversationId ||
-        previous.envelopeJson != null || _sendingSync.contains(previous)) {
+        event['type'] != 'digest' || !allowed.project) {
       return null;
     }
     final kept = <String, Object>{};
@@ -1192,7 +1215,26 @@ extension OwnDeviceSyncController on MessengerController {
     final fresh = <String, dynamic>{'type': 'digest', 'chats': kept};
     final plan = _metadataPlan(fresh, peer);
     bool current() => plan?.call()?.complete == true;
-    if (!current() || !identical(profile, _contactApprovalOwner) ||
+    return _replaceQueuedSync(previous, fresh, current, profile);
+  }
+
+  // Only for a typed singleton already selected by the retry pass. A
+  // second pass or a new edit may have retired the exact row meanwhile.
+  _QueuedSyncReplacement? _replaceQueuedSync(
+    PendingAckDelivery previous,
+    Map<String, dynamic> fresh,
+    bool Function() current,
+    Object? profile,
+  ) {
+    final payload = previous.payload;
+    final peer = previous.targetDeviceId;
+    if (profile == null || previous.kind != PendingAckKind.accountSync ||
+        payload == null || payload.kind != 'account_sync' ||
+        payload.acknowledgedMessageId != null ||
+        payload.messageId != previous.acknowledgedMessageId ||
+        payload.conversationId != previous.conversationId ||
+        previous.envelopeJson != null || _sendingSync.contains(previous) ||
+        !current() || !identical(profile, _contactApprovalOwner) ||
         !_activeSyncRetryEntries.contains(previous)) {
       return null;
     }
@@ -2101,6 +2143,9 @@ extension OwnDeviceSyncController on MessengerController {
       return peer != null && event['to'] == peer && _currentRepair(event);
     }
     final kind = event['type'];
+    if (kind == 'settings') {
+      return identical(event, _projectSharedSettings(event));
+    }
     if (kind == 'reach') return _syncContactsAllowed;
     if (kind == 'tgx') return conestActive && telegram.bridgeAvailable;
     if (kind == 'have' || kind == 'have_q') {

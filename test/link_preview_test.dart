@@ -700,6 +700,71 @@ void main() {
       },
     );
 
+    test(
+      'clearing previews retires queued fetches and isolates repeated URLs',
+      () async {
+        final gate = Completer<void>();
+        final entered = Completer<void>();
+        var started = 0;
+        final url = Uri.parse('https://s0.example/');
+        final fetcher = _FakeFetcher(
+          {url.toString(): _preview('ok')},
+          onFetch: () async {
+            if (++started == LinkPreviews.maxConcurrent) entered.complete();
+            await gate.future;
+          },
+        );
+        final previews = LinkPreviews(fetcher: fetcher);
+        addTearDown(previews.dispose);
+        final batch = [
+          for (var i = 0; i <= LinkPreviews.maxEntries; i++)
+            previews.preview(Uri.parse('https://s$i.example/')),
+        ];
+        await entered.future;
+        expect(await batch.last, isNull);
+        await previews.clear();
+        expect(await batch[3], isNull);
+        final fresh = previews.preview(url);
+        gate.complete();
+        expect(await Future.wait(batch), everyElement(isNull));
+        expect((await fresh)?.title, 'ok');
+        expect(fetcher.asked, hasLength(LinkPreviews.maxConcurrent + 1));
+        expect(
+          previews.failedLately(Uri.parse('https://s1.example/')),
+          isFalse,
+        );
+      },
+    );
+
+    test('simultaneous preview requests keep independent routes', () async {
+      final gate = Completer<void>();
+      const proxy = (port: 4567, user: 'synthetic', password: 'test');
+      final observed = <LinkPreviewProxy?>[];
+      late final _FakeFetcher fetcher;
+      fetcher = _FakeFetcher(
+        {},
+        onFetch: () async {
+          await gate.future;
+          observed.add(fetcher.viaTor);
+        },
+      );
+      final previews = LinkPreviews(fetcher: fetcher);
+      addTearDown(previews.dispose);
+      final url = Uri.parse('https://example.test/');
+      final via = previews.preview(
+        url,
+        route: (viaTor: proxy, current: () => true),
+      );
+      final plain = previews.preview(
+        url,
+        route: (viaTor: null, current: () => true),
+      );
+      gate.complete();
+      await Future.wait([via, plain]);
+      expect(observed, [proxy, null]);
+      expect(fetcher.viaTor, isNull);
+    });
+
     test('a service is reported at most once an hour', () async {
       final fixers = LinkFilters.fromJson(
         clearUrls: File(LinkFilters.clearUrlsAsset).readAsStringSync(),

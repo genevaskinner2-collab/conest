@@ -128,3 +128,67 @@ mod tests {
         assert_eq!(EMPTY.winning_mask(7, None, 8), None);
     }
 }
+
+impl Fields {
+    /// An ordinary retry may preserve an exact, pre-clock bundle. A
+    /// fresh offer after expiry always requires local field attribution.
+    /// Never label another device's newer edit with our earlier timestamp,
+    /// even if the resulting value happens to be the same.
+    pub fn projection(
+        self,
+        offered_us: i64,
+        bundle_us: Option<i64>,
+        unchanged: u8,
+        local_writer: u8,
+        renew: bool,
+    ) -> Option<u8> {
+        if !(0..=LAST_MS * 1000).contains(&offered_us)
+            || bundle_us.is_some_and(|n| !(0..=LAST_MS * 1000).contains(&n))
+            || unchanged > 7
+            || local_writer > 7
+            || !self.valid()
+        {
+            return None;
+        }
+        if !renew && self.stamps == [None; 3] && bundle_us == Some(offered_us) {
+            return Some(unchanged);
+        }
+        let mut keep = 0;
+        for (i, stamp) in self.stamps.into_iter().enumerate() {
+            if stamp.is_some_and(|ms| ms * 1000 == offered_us) {
+                keep |= unchanged & local_writer & (1 << i);
+            }
+        }
+        Some(keep)
+    }
+}
+
+#[test]
+fn retry_never_reasserts_a_siblings_edited_field() {
+    let clocks = Fields {
+        stamps: [Some(14), Some(15), Some(14)],
+    };
+    assert_eq!(
+        clocks.projection(14_000, Some(15_000), 7, 7, false),
+        Some(5)
+    );
+    assert_eq!(clocks.projection(14_000, Some(15_000), 7, 3, true), Some(1));
+    assert_eq!(clocks.projection(14_000, Some(15_000), 6, 3, true), Some(0));
+    assert_eq!(
+        clocks.projection(14_001, Some(15_000), 7, 7, false),
+        Some(0)
+    );
+    let legacy = Fields { stamps: [None; 3] };
+    assert_eq!(
+        legacy.projection(14_001, Some(14_001), 7, 0, false),
+        Some(7)
+    );
+    assert_eq!(
+        legacy.projection(14_001, Some(14_000), 7, 0, false),
+        Some(0)
+    );
+    assert_eq!(legacy.projection(14_001, Some(14_001), 7, 0, true), Some(0));
+    assert_eq!(legacy.projection(14_001, None, 7, 0, false), Some(0));
+    assert_eq!(legacy.projection(-1, None, 7, 0, false), None);
+    assert_eq!(clocks.projection(14_000, None, 8, 0, false), None);
+}

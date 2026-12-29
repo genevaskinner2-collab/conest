@@ -17,6 +17,7 @@ import 'telegram_mods.dart';
 import 'telegram_policy.dart';
 import 'telegram_poll.dart';
 import 'telegram_reactions.dart';
+import 'telegram_recovery.dart';
 import 'telegram_search.dart';
 import 'telegram_spoilers.dart';
 import 'telegram_unread.dart';
@@ -29,6 +30,8 @@ part 'telegram_context.dart';
 part 'telegram_creation.dart';
 part 'telegram_directory.dart';
 part 'telegram_discussion.dart';
+part 'telegram_history_media.dart';
+part 'telegram_poll_creation.dart';
 part 'telegram_retry.dart';
 
 /// Where sign-in stands, following TDLib's authorization states.
@@ -54,7 +57,7 @@ enum TgAuth {
 
 enum TelegramConnection { unknown, offline, connecting, syncing, online }
 
-enum _ListResult { loaded, complete, failed }
+enum _ListResult { loaded, complete, failed, transient }
 
 typedef _FileLocation = ({int chat, int index, int message});
 
@@ -128,8 +131,10 @@ class TelegramClient extends ChangeNotifier {
     TelegramMods? mods,
     this.languageCode = 'en',
     this.log,
+    bool Function()? canAutoRecover,
     TelegramBridgeLogin? pausedBridgeLogin,
   }) : _resumingLogin = pausedBridgeLogin,
+       _canAutoRecover = canAutoRecover,
        mods = mods ?? TelegramMods();
 
   final TdEngine engine;
@@ -161,8 +166,10 @@ class TelegramClient extends ChangeNotifier {
   TgAuth auth = TgAuth.starting;
   TelegramConnection _connection = TelegramConnection.unknown;
   TelegramConnection get connection => _connection;
-  TelegramBridgeLogin? _offlineLogin;
-  final _lastRecovery = Stopwatch();
+  final bool Function()? _canAutoRecover;
+  bool get canAutoRecover =>
+      _startupCurrent(_startupGeneration) && (_canAutoRecover?.call() ?? true);
+  TelegramRecovery _recovery = TelegramRecovery();
 
   /// The tg://login link for the QR code while [auth] is waitQr.
   String? qrLink;
@@ -240,6 +247,16 @@ class TelegramClient extends ChangeNotifier {
   final _retrying = <(TelegramBridgeLogin, int, int)>{};
   final _changing = <(TelegramBridgeLogin, int, int)>{};
   final _answering = <(TelegramBridgeLogin, int)>{};
+  // A newer authority update supersedes even a successful lookup in flight.
+  final _publishingPolls = <(TelegramBridgeLogin, int), bool>{};
+  void _invalidatePoll(int? chatId) {
+    if (_publishingPolls.isEmpty || chatId == null) return;
+    final login = bridgeLogin;
+    if (login == null) return;
+    final key = (login, chatId);
+    if (_publishingPolls.containsKey(key)) _publishingPolls[key] = true;
+  }
+
   final _draftChanges = StreamController<int>.broadcast(sync: true);
 
   /// Notify only open composers. Typing does not refresh the chat list,
@@ -319,7 +336,7 @@ class TelegramClient extends ChangeNotifier {
   bool _closed = false;
   Future<void>? _closing;
   int _startupGeneration = 0;
-  VoidCallback? _retryChats;
+  void Function({bool automatic})? _retryChats;
   _ListTurn? _nextListPage;
   final _completeLists = <String>{};
   final _failedLists = <String>{};
@@ -786,8 +803,12 @@ class TelegramClient extends ChangeNotifier {
         _uploads.observe(update);
       case 'updateNewChat':
         _putChat(update['chat']);
+      case 'updateChatMessageSender':
+      case 'updateChatBlockList':
+        _invalidatePoll(tdDecimalInt(update['chat_id']));
       case 'updateChatTitle':
         final chat = chats[tdInt(update['chat_id'])];
+        _invalidatePoll(chat?.id);
         if (chat != null) {
           chat.title = tdText(update['title'], maxTelegramNameChars);
           notifyListeners();
@@ -852,6 +873,7 @@ class TelegramClient extends ChangeNotifier {
               ? _basicGroups
               : _supergroups)[tdDecimalInt(data['id'])];
           if (group != null && identical(chats[group.id], group)) {
+            _invalidatePoll(group.id);
             _applyGroupRole(group, data);
           }
         }
@@ -867,6 +889,7 @@ class TelegramClient extends ChangeNotifier {
         }
       case 'updateChatPermissions':
         final chat = chats[tdDecimalInt(update['chat_id'])];
+        _invalidatePoll(chat?.id);
         final permissions = update['permissions'];
         if (chat != null && permissions is Map) {
           _roleRequests[chat] = null;
@@ -1060,23 +1083,11 @@ class TelegramClient extends ChangeNotifier {
     };
     if (next == _connection) return;
     _connection = next;
-    if (next == TelegramConnection.offline) _offlineLogin = bridgeLogin;
-    if (next == TelegramConnection.online) {
-      final login = _offlineLogin;
-      _offlineLogin = null;
-      final retry = retryChats;
-      // Retry only an already requested list that failed on this login.
-      // No timer, polling, automatic sign-in or outgoing message replay.
-      if (login != null &&
-          identical(login, bridgeLogin) &&
-          retry != null &&
-          (!_lastRecovery.isRunning || _lastRecovery.elapsed.inSeconds >= 30)) {
-        _lastRecovery
-          ..reset()
-          ..start();
-        retry();
-        return;
-      }
+    if (next == TelegramConnection.offline) _recovery.disconnected();
+    if (next == TelegramConnection.online &&
+        _recovery.connected() &&
+        _recoverChats()) {
+      return;
     }
     notifyListeners();
   }
@@ -1084,8 +1095,7 @@ class TelegramClient extends ChangeNotifier {
   void _onAuthState(Object? state) {
     _memberDirectory?.close();
     _namesInView.clear();
-    _offlineLogin = null;
-    _lastRecovery.stop();
+    _recovery = TelegramRecovery();
     for (final group in _supergroups.values.followedBy(_basicGroups.values)) {
       group.retireRole();
       _roleRequests[group] = null;
@@ -1200,9 +1210,22 @@ class TelegramClient extends ChangeNotifier {
       generation == _startupGeneration &&
       auth == TgAuth.ready;
 
-  void _offerChatRetry(int generation, Future<void> Function() action) {
+  bool _recoverChats() {
+    final retry = _retryChats;
+    if (retry == null || retryChats == null || !canAutoRecover) return false;
+    retry(automatic: true);
+    return !identical(retry, _retryChats);
+  }
+
+  // The authorization generation binds even a first getMe that has not
+  // established the account yet. No sign-in or outgoing action is retried.
+  void _offerChatRetry(
+    int generation,
+    Future<void> Function(bool automatic) action, {
+    bool transient = false,
+  }) {
     final actor = selfUserId;
-    void retry() {
+    void retry({bool automatic = false}) {
       if (!identical(retryChats, retry) ||
           !_startupCurrent(generation) ||
           selfUserId != actor) {
@@ -1210,20 +1233,33 @@ class TelegramClient extends ChangeNotifier {
       }
       _beginListRequest();
       if (_startupCurrent(generation) && selfUserId == actor) {
-        unawaited(action());
+        unawaited(action(automatic));
       }
     }
 
     _retryChats = retry;
+    if (!transient) {
+      _recovery.finish();
+    } else if (_recovery.failed() && _recoverChats()) {
+      return;
+    }
     notifyListeners();
   }
 
   Future<void> _afterReady(
     int generation,
-    TelegramBridgeLogin? previous,
-  ) async {
+    TelegramBridgeLogin? previous, {
+    bool automatic = false,
+  }) async {
     bool current() => _startupCurrent(generation);
     if (!current()) return;
+    Future<void> resume(bool auto) =>
+        _afterReady(generation, null, automatic: auto);
+    if (automatic && !canAutoRecover) {
+      _offerChatRetry(generation, resume);
+      return;
+    }
+    _recovery.start(offline: _connection == TelegramConnection.offline);
     try {
       final me = await engine.send({'@type': 'getMe'});
       if (!current()) return;
@@ -1232,7 +1268,7 @@ class TelegramClient extends ChangeNotifier {
           me['@type'] == 'user' && actor > 0 && tdDecimalInt(me['id']) == actor;
       if (_cachedActor != 0 && (!confirmed || _cachedActor != actor)) _clear();
       if (!confirmed) {
-        _offerChatRetry(generation, () => _afterReady(generation, null));
+        _offerChatRetry(generation, resume);
         return;
       }
       selfUserId = actor;
@@ -1244,13 +1280,21 @@ class TelegramClient extends ChangeNotifier {
     } catch (error) {
       if (!current()) return;
       log?.call('Telegram: loading chats failed (${error.runtimeType}).');
-      _offerChatRetry(generation, () => _afterReady(generation, null));
+      _offerChatRetry(
+        generation,
+        resume,
+        transient: TelegramRecovery.transient(error),
+      );
       return;
     }
-    await _loadChatLists(generation, const ['main', 'archive']);
+    await _loadChatLists(generation, const [
+      'main',
+      'archive',
+    ], automatic: automatic);
   }
 
   void _beginListRequest() {
+    _recovery.finish();
     _nextListPage = null;
     _retryChats = null;
     notifyListeners();
@@ -1269,30 +1313,55 @@ class TelegramClient extends ChangeNotifier {
     } on TdError catch (error) {
       // TDLib answers 404 once everything in this list is loaded.
       if (error.code == 404) return _ListResult.complete;
-      return _ListResult.failed;
+      return TelegramRecovery.transient(error)
+          ? _ListResult.transient
+          : _ListResult.failed;
     } catch (_) {
       return _ListResult.failed;
     }
   }
 
-  Future<void> _loadChatLists(int generation, List<String> lists) async {
+  Future<void> _loadChatLists(
+    int generation,
+    List<String> lists, {
+    bool automatic = false,
+  }) async {
     final actor = selfUserId;
     final failed = <String>[];
+    _recovery.start(offline: _connection == TelegramConnection.offline);
+    var transient = true;
     for (final list in lists) {
+      if (automatic && !canAutoRecover) {
+        transient = false;
+        failed.add(list);
+        continue;
+      }
       final result = await _requestChatList(list);
       if (!_startupCurrent(generation) || selfUserId != actor) return;
       if (result == _ListResult.complete) _completeLists.add(list);
-      if (result == _ListResult.failed) failed.add(list);
+      if (result == _ListResult.failed) transient = false;
+      if (result == _ListResult.failed || result == _ListResult.transient) {
+        failed.add(list);
+      }
     }
-    _offerListControls(generation, failed);
+    _offerListControls(generation, failed, transient: transient);
   }
 
-  void _offerListControls(int generation, List<String> missing) {
+  void _offerListControls(
+    int generation,
+    List<String> missing, {
+    bool transient = false,
+  }) {
     _nextListPage = _ListTurn(missing);
     if (missing.isEmpty) {
+      _recovery.finish();
       notifyListeners();
     } else {
-      _offerChatRetry(generation, () => _loadChatLists(generation, missing));
+      _offerChatRetry(
+        generation,
+        (auto) => _loadChatLists(generation, missing, automatic: auto),
+        transient: transient,
+      );
     }
   }
 
@@ -1336,7 +1405,9 @@ class TelegramClient extends ChangeNotifier {
         if (!identical(login, bridgeLogin)) return;
         if (currentFolder()) {
           if (result == _ListResult.complete) _completeLists.add(list);
-          if (result == _ListResult.failed) _failedLists.add(list);
+          if (result == _ListResult.failed || result == _ListResult.transient) {
+            _failedLists.add(list);
+          }
         }
       }
       _offerListControls(_startupGeneration, turn.missing);
@@ -1791,6 +1862,7 @@ class TelegramClient extends ChangeNotifier {
     );
     if (files.length < 2000 || previous != null) files[id] = next;
     _refreshFileRows(id, next);
+    _earlier?._context?.media._observe(next);
     notifyListeners();
   }
 
@@ -2841,6 +2913,10 @@ class TelegramClient extends ChangeNotifier {
             target.content.file?.path) {
       return;
     }
+    await _acknowledgePresentation(target);
+  }
+
+  Future<void> _acknowledgePresentation(TgMessage target) async {
     try {
       await engine.send({
         '@type': 'openMessageContent',
@@ -2853,13 +2929,20 @@ class TelegramClient extends ChangeNotifier {
   }
 
   Future<void> download(TgFile file) async {
+    await _downloadFile(file, limit: 0);
+  }
+
+  Future<Map<String, dynamic>> _downloadFile(
+    TgFile file, {
+    required int limit,
+  }) {
     _requireLogin();
-    await engine.send({
+    return engine.send({
       '@type': 'downloadFile',
       'file_id': file.id,
       'priority': 1,
       'offset': 0,
-      'limit': 0,
+      'limit': limit,
       'synchronous': false,
     });
   }

@@ -8410,9 +8410,11 @@ void registerMessengerControllerShard10() {
               }
               Future<Map<String, dynamic>> pull() async {
                 final old = ticket(receiver, 'contact_pull_v1', to);
-                if (total == 25 && round == 1) {
+                final lostFirst = total == 25 && round == 0 &&
+                    dropped && !expiredAtPublish;
+                if (lostFirst || (total == 25 && round == 1)) {
                   // No further status event on this quiet link. Only the
-                  // restored timer is allowed to start the second page.
+                  // restored timer may replace the first pull or continue.
                   final live = wakes.last;
                   expect(live.$2.isActive, isTrue);
                   live.$2.cancel();
@@ -8424,6 +8426,18 @@ void registerMessengerControllerShard10() {
                   final current = ticket(receiver, 'contact_pull_v1', to);
                   return current != null && current != old;
                 }, reason: 'missing pull $round');
+                if (lostFirst) {
+                  // Only the replacement for this debit may be automatic.
+                  final live = (await left.load()).contactRepair[to]!;
+                  expect(live['replacement'], isTrue);
+                  expect(live['ticket'], ticket(receiver, 'contact_pull_v1', to));
+                  expect(live['offset'], 0);
+                  expect(wakes.where((w) => w.$2.isActive), isEmpty);
+                  wakes.first.$3();
+                  wakes.last.$3();
+                  expect(wakes, hasLength(2));
+                  wakes.clear();
+                }
                 return Map<String, dynamic>.from(
                   receiver.queuedSyncEventsForTesting('contact_pull_v1', to).single,
                 );
@@ -8499,6 +8513,18 @@ void registerMessengerControllerShard10() {
                     ticket(receiver, 'contact_pull_v1', to),
                     ask['ticket'],
                   );
+                  if (total == 25) {
+                    expect(wakes.single.$1, const Duration(hours: 5));
+                    expect(wakes.single.$2.isActive, isTrue);
+                    await receiver.flushPendingChanges();
+                    // No prior successful page exists. Restart with the debit
+                    // and ticket only, then let its timer replace this pull.
+                    await receiver.initialize();
+                    expect(wakes, hasLength(2));
+                    expect(wakes.first.$2.isActive, isFalse);
+                    expect(wakes.last.$2.isActive, isTrue);
+                    expect(wakes.last.$1, const Duration(hours: 5));
+                  }
                   nextWindow();
                   continue;
                 }
@@ -8911,6 +8937,78 @@ void registerMessengerControllerShard10() {
           );
         }
       }
+
+      testWidgets('M33 Saved recovery export needs an enrolled owner and explicit consent', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final (phone, ordinary) = (await tester.runAsync(() async {
+          final root = _tempDirRemovedAfterTest('m33-saved-receipt-');
+          final phone = await _createController(
+            relayClient: _FakeRelayClient(), displayName: 'Phone',
+            vaultStore: _HistoryDisk(root, fresh: true),
+          );
+          addTearDown(() async {
+            // dispose starts a lifecycle flush. Keep the enrolled profile
+            // and its deletion evidence alive until the write is durable.
+            phone.dispose();
+            await phone.flushPendingChanges();
+          });
+          final ordinary = await _createController(
+            relayClient: _FakeRelayClient(), displayName: 'Ordinary',
+          );
+          addTearDown(ordinary.dispose);
+          return (phone, ordinary);
+        }))!;
+        Future<void> panel(MessengerController c) => tester.pumpWidget(
+          MaterialApp(home: Scaffold(body: SingleChildScrollView(
+            child: DevicesPanel(controller: c)))));
+        final button = find.byKey(const ValueKey('saved-recovery-export'));
+        final confirm = find.byKey(const ValueKey('saved-recovery-confirm'));
+        await panel(ordinary);
+        expect(button, findsNothing);
+        expect(ordinary.savedRecoveryExporter, isNull);
+        await panel(phone);
+        expect(button, findsOneWidget);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('contains no messages or keys'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('saved-recovery-cancel')));
+        await tester.pumpAndSettle();
+        expect(confirm, findsNothing);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        await panel(ordinary);
+        await tester.tap(confirm);
+        await tester.pumpAndSettle();
+        expect(button, findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      test('M33 Saved recovery export expires after deletion and profile reload', () async {
+        final root = _tempDirRemovedAfterTest('m33-saved-refresh-');
+        final phone = await _createController(
+          relayClient: _FakeRelayClient(), displayName: 'Phone',
+          vaultStore: _HistoryDisk(root, fresh: true),
+        );
+        addTearDown(() async {
+          phone.dispose();
+          await phone.flushPendingChanges();
+        });
+        final prepare = phone.savedRecoveryExporter!;
+        final first = await prepare();
+        expect(first.current, isTrue);
+        final saved = phone.savedMessagesContact!;
+        await phone.sendMessage(contact: saved, body: 'private');
+        final note = phone.messagesFor(phone.identity!.deviceId).single;
+        await phone.deleteMessage(contact: saved, messageId: note.id);
+        expect(first.current, isFalse);
+        final next = await prepare();
+        expect(next.current, isTrue);
+        await phone.initialize();
+        expect(next.current, isFalse);
+        await expectLater(prepare(), throwsA(isA<SavedRecoveryRequired>()));
+        expect((await phone.savedRecoveryExporter!()).current, isTrue);
+      });
 
       for (final deleted in [false, true]) {
         test('M33 enrolled phone guards first grant with prior deletion=$deleted', () async {
@@ -14905,6 +15003,73 @@ void registerMessengerControllerShard10() {
         expect(alice.unconfirmedOwnDevices, isEmpty);
       });
 
+      test('shared settings retry preserves local fields after a newer sibling edit', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, phone, network, relay, advance) = await linkedPair(
+          aliceVault: vault,
+        );
+        await idleHistory(alice, phone);
+        final self = alice.identity!;
+        final peer = phone.identity!;
+        final id = peer.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.setShareSettings(true);
+        advance(const Duration(seconds: 5));
+        await alice.updateStorageReserveEnabled(false);
+        final original = alice.identity!.connectivity;
+        final stamp = original.settingsChangedAt!;
+        PendingAckDelivery queued(Iterable<PendingAckDelivery> pending) =>
+            pending.singleWhere((e) =>
+                e.targetDeviceId == id &&
+                e.kind == PendingAckKind.accountSync &&
+                (e.payload?.plaintext.contains('"type":"settings"') ?? false));
+        final before = queued(alice.pendingAckDeliveries);
+        final newer = stamp.add(const Duration(seconds: 1));
+        await alice.processEnvelopesForTesting([
+          await historyEnvelope(phone, self.deviceId, 'settings-offline-edit', {
+            'type': 'settings',
+            'at': newer.toIso8601String(),
+            'values': {
+              // This field changed writer but not value.
+              'autoDownloadPreset': original.autoDownloadPreset.name,
+              'irohTransferLimitEnabled': !original.irohTransferLimitEnabled,
+            },
+          }, sentAt: newer),
+        ], failOnProcessingError: true);
+        expect(alice.identity!.connectivity.settingsChangedAt, newer);
+        expect(queued(alice.pendingAckDeliveries).payload!.plaintext, before.payload!.plaintext);
+        await alice.flushPendingChanges();
+        vault._snapshot = VaultSnapshot.fromJson(vault._snapshot.toJson());
+        await alice.initialize();
+        network.blockedPairs.add((self.irohEndpointId!, peer.irohEndpointId!));
+        relay.shouldFailStore = (_, _, _, target, _) => target == id;
+        final attempted = <Map<String, dynamic>>[];
+        alice.onOwnSyncRetrySendForTesting = (event) {
+          if (event?['type'] == 'settings') attempted.add(event!);
+        };
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await alice.retryPendingAckDeliveriesForTesting();
+        await _waitForIroh(() => attempted.isNotEmpty);
+        await alice.flushPendingChanges();
+        final expected = {
+          'type': 'settings',
+          'at': stamp.toIso8601String(),
+          'values': {'storageReserveEnabled': false},
+        };
+        for (final event in attempted) {
+          expect(event, expected);
+        }
+        // A failed handoff keeps the narrower intent and its original age.
+        final after = queued((await vault.load()).pendingAckDeliveries);
+        expect(after.acknowledgedMessageId, isNot(before.acknowledgedMessageId));
+        expect(after.payload!.createdAt, before.payload!.createdAt);
+        expect(after.attempts, greaterThan(0));
+        expect(jsonDecode(after.payload!.plaintext)['events'], [expected]);
+        expect(alice.identity!.connectivity.settingsChangedAt, newer);
+        await alice.setShareSettings(false);
+        expect(alice.queuedSyncForTesting('settings', id), 0);
+      });
+
       test('long offline confirmation refreshes only current local settings', () async {
         final vault = _MemoryVaultStore();
         final (alice, _, phone, network, relay, advance) = await linkedPair(
@@ -16455,7 +16620,7 @@ void registerMessengerControllerShard10() {
       expect(s.relay.blobDeletes, hasLength(2));
     });
 
-    for (final outcome in ['finish', 'cancel', 'failure']) {
+    for (final outcome in ['finish', 'cancel', 'failure', 'withdrawal']) {
       test('relay upload overlaps two blocks and drains on $outcome', () async {
         final s = await backgroundOffer();
         final id = s.sender
@@ -16485,6 +16650,12 @@ void registerMessengerControllerShard10() {
         );
         expect(s.sender.relayCopyUploadedBytes(id), 128 * 1024);
         if (outcome == 'cancel') await s.sender.cancelAttachmentById(id);
+        if (outcome == 'withdrawal') {
+          s.sender.dropContactCapabilityForTesting(
+            s.receiver.identity!.deviceId,
+            ApplicationCapability.relayBlobAttachmentsV1,
+          );
+        }
         if (outcome == 'failure') {
           older.complete();
         } else {
@@ -16539,6 +16710,60 @@ void registerMessengerControllerShard10() {
         expect(s.relay.blobDeletes, isEmpty);
       });
     }
+
+    Future<void> terminalEvent(
+      MessengerController from,
+      MessengerController to,
+      String id,
+      String kind,
+    ) async {
+      final author = from.identity!;
+      final target = to.identity!.deviceId;
+      final crypto = CryptoService(identityProvider: () => author);
+      final envelope = await crypto.encryptPayloadEnvelope(
+        kind: kind,
+        messageId: '${author.deviceId}-$kind',
+        conversationId: crypto.conversationIdFor(target),
+        senderAccountId: author.accountId,
+        senderDeviceId: author.deviceId,
+        recipientDeviceId: target,
+        contact: from.contacts.singleWhere((c) => c.deviceId == target),
+        plaintext: jsonEncode({'attachmentId': id}),
+      );
+      expect(await to.processEnvelopesForTesting([envelope]), 1);
+    }
+
+    test('only the original sender can cancel an incoming transfer', () async {
+      final s = await backgroundOffer(holdOffers: true);
+      final other = await _createController(
+        relayClient: s.relay,
+        displayName: 'other',
+        lanAddresses: const [],
+      );
+      addTearDown(other.dispose);
+      await _pairControllers(other, s.receiver);
+      await s.receiver.updateGlobalConnectivity(
+        s.receiver.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      final offer = s.relay.storedEnvelopes.singleWhere(
+        (e) => e.kind == 'attachment_offer',
+      );
+      await s.receiver.processEnvelopesForTesting([offer]);
+      final id = s.sender
+          .messagesFor(s.receiver.identity!.deviceId)
+          .singleWhere((m) => m.hasAttachment)
+          .attachment!
+          .id;
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isTrue);
+      await terminalEvent(other, s.receiver, id, 'attachment_cancel');
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isTrue);
+      await terminalEvent(s.sender, s.receiver, id, 'attachment_complete');
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isTrue);
+      await terminalEvent(s.sender, s.receiver, id, 'attachment_cancel');
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isFalse);
+    });
 
     test('a receiver decline retires a delayed relay upload', () async {
       final s = await backgroundOffer(holdOffers: true);
@@ -17175,6 +17400,22 @@ void registerMessengerControllerShard10() {
         },
       );
     }
+
+    test('missing spool keeps copies on mismatched terminal receipts', () async {
+      final s = await missingSpool(online: true, changedPeer: true);
+      expect(s.relay.blobs, hasLength(4));
+      for (final kind in ['attachment_complete', 'attachment_cancel']) {
+        await terminalEvent(s.receiver!, s.sender, s.id, kind);
+        await s.sender.flushPendingChanges();
+        expect(s.sender.transferSnapshotFor(s.id)?.phase, TransferPhase.failed);
+        expect((await s.vault.load()).transferSessions.single.id, s.id);
+        expect(s.relay.blobDeletes, isEmpty);
+        expect(s.relay.blobs, hasLength(4));
+      }
+      await s.sender.cancelAttachmentById(s.id);
+      await _waitForIroh(() => s.relay.blobs.isEmpty);
+      expect((await s.vault.load()).transferSessions, isEmpty);
+    });
 
     test('missing spool still accepts actual recipient completion', () async {
       final s = await missingSpool(online: true);

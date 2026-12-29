@@ -77,6 +77,7 @@ extension _ConversationContactLifecycle on MessengerController {
     _pendingRouteUpdateProbes.retire(leaving);
     for (final id in leaving) {
       _heartbeatFlights.remove(id);
+      _peerAvailability.retire(id);
       _carrierRefreshAskedAt.remove(id);
       _carrierRefreshAskedDigest.remove(id);
       _stagedAttachments.remove(id);
@@ -247,6 +248,7 @@ extension _ConversationContactLifecycle on MessengerController {
     _contactPairingInFlight.remove(contact.deviceId);
     _removalNoticesAt.remove(contact.deviceId);
     _replaceContactRecord(revived);
+    _retireContactSignals(revived.deviceId);
     if (approvalGranted) _dropPendingRequestsFrom(revived.deviceId);
     _snapshot = _snapshot.copyWith(
       contactRemovalTombstones: Map.of(_snapshot.contactRemovalTombstones)
@@ -315,6 +317,7 @@ extension _ConversationContactLifecycle on MessengerController {
         clearPairingLastAttemptAt: true,
       );
       _replaceContactRecord(contact);
+      _retireContactSignals(contact.deviceId);
       await _saveSnapshotSilently(notify: true);
       if (_currentPairing(owner, contact) == null) return;
     }
@@ -586,6 +589,7 @@ extension _ConversationContactLifecycle on MessengerController {
     final contacts = List<ContactRecord>.from(_snapshot.contacts);
     contacts[index] = live.copyWith(remoteRemovedAt: removedAt);
     _contactPairingInFlight.remove(live.deviceId);
+    _retireContactSignals(live.deviceId);
     _withdrawForwards((id) => id == contact.deviceId, destinations: true);
     _snapshot = _snapshot.copyWith(contacts: contacts);
     _reviewRetainedPermissions(peerId: contact.deviceId);

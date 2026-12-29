@@ -2855,6 +2855,7 @@ class ContactReachabilityRecord {
     this.lastTwoWaySuccessAt,
     this.lastHeartbeatAttemptAt,
     this.lastHeartbeatReplyAt,
+    this.refusalObservation,
     this.lastAvailablePathAt,
     this.lastAnySignalAt,
     this.lastFailureAt,
@@ -2868,10 +2869,16 @@ class ContactReachabilityRecord {
   final DateTime? lastAnySignalAt;
   final DateTime? lastFailureAt;
 
+  /// Latest authenticated refusal observation for this local relationship,
+  /// even when the advertised classes were unchanged.
+  final ({String owner, DateTime at})? refusalObservation;
+
   ContactReachabilityRecord copyWith({
     DateTime? lastTwoWaySuccessAt,
     DateTime? lastHeartbeatAttemptAt,
     DateTime? lastHeartbeatReplyAt,
+    ({String owner, DateTime at})? refusalObservation,
+    bool clearRefusalObservation = false,
     DateTime? lastAvailablePathAt,
     DateTime? lastAnySignalAt,
     DateTime? lastFailureAt,
@@ -2882,6 +2889,9 @@ class ContactReachabilityRecord {
       lastHeartbeatAttemptAt:
           lastHeartbeatAttemptAt ?? this.lastHeartbeatAttemptAt,
       lastHeartbeatReplyAt: lastHeartbeatReplyAt ?? this.lastHeartbeatReplyAt,
+      refusalObservation: clearRefusalObservation
+          ? null
+          : refusalObservation ?? this.refusalObservation,
       lastAvailablePathAt: lastAvailablePathAt ?? this.lastAvailablePathAt,
       lastAnySignalAt: lastAnySignalAt ?? this.lastAnySignalAt,
       lastFailureAt: lastFailureAt ?? this.lastFailureAt,
@@ -2894,6 +2904,8 @@ class ContactReachabilityRecord {
       'lastTwoWaySuccessAt': lastTwoWaySuccessAt?.toIso8601String(),
       'lastHeartbeatAttemptAt': lastHeartbeatAttemptAt?.toIso8601String(),
       'lastHeartbeatReplyAt': lastHeartbeatReplyAt?.toIso8601String(),
+      if (refusalObservation case final stamp?)
+        'refusalObservation': [stamp.owner, stamp.at.toUtc().toIso8601String()],
       'lastAvailablePathAt': lastAvailablePathAt?.toIso8601String(),
       'lastAnySignalAt': lastAnySignalAt?.toIso8601String(),
       'lastFailureAt': lastFailureAt?.toIso8601String(),
@@ -2909,7 +2921,14 @@ class ContactReachabilityRecord {
       return DateTime.tryParse(value);
     }
 
+    ({String owner, DateTime at})? observation;
+    if (json['refusalObservation'] case [final String owner, final String stamp]
+        when owner.length == 64 && stamp.length <= 40) {
+      final at = DateTime.tryParse(stamp);
+      if (at != null) observation = (owner: owner, at: at.toUtc());
+    }
     return ContactReachabilityRecord(
+      refusalObservation: observation,
       deviceId: json['deviceId'] as String,
       lastTwoWaySuccessAt: parse('lastTwoWaySuccessAt'),
       lastHeartbeatAttemptAt: parse('lastHeartbeatAttemptAt'),

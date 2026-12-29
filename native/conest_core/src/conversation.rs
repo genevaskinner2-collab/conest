@@ -1294,3 +1294,68 @@ fn notice_replay_and_privacy_remain_bound_to_the_initial_owner() {
     assert_eq!(notice_action(4, 1, 0, 0), Some(Ignore));
     assert_eq!(notice_action(1, 1024, 0, 0), None);
 }
+
+/// Sender previews may describe a redirected page. Receiver previews
+/// must identify the first web link of this message exactly.
+pub fn attached_preview(flags: u8, image_bytes: i64) -> Option<u8> {
+    if flags > 63 || image_bytes < -1 {
+        return None;
+    }
+    let current = flags & 1 != 0;
+    let enabled = flags & 2 != 0;
+    let sending = flags & 4 != 0;
+    let attach = flags & 8 != 0;
+    let link = flags & 16 != 0;
+    let same = flags & 32 != 0;
+    Some(
+        if !current || !enabled || !link || if sending { !attach } else { !same } {
+            0
+        } else if image_bytes >= 0 && (sending || image_bytes <= 16 * 1024) {
+            2
+        } else {
+            1
+        },
+    )
+}
+
+/// Per-URL single-flight admission. A new request may not bypass an
+/// existing queued one or leave unbounded waiters on a busy connection.
+pub fn preview_request(flags: u8, age: i64, failed_age: i64, outstanding: u32) -> Option<u8> {
+    if flags > 15 {
+        return None;
+    }
+    let active = flags & 1 != 0;
+    let cached = flags & 2 != 0;
+    let failed = flags & 4 != 0;
+    let loading = flags & 8 != 0;
+    Some(if !active {
+        0
+    } else if cached && age <= 604_800_000_000 {
+        1
+    } else if failed && (0..3_600_000_000).contains(&failed_age) {
+        0
+    } else if loading {
+        2
+    } else if outstanding >= 200 {
+        0
+    } else {
+        3
+    })
+}
+
+#[test]
+fn preview_routes_and_receivers_enforce_independent_limits() {
+    assert_eq!(attached_preview(31, 20_000), Some(2));
+    assert_eq!(attached_preview(23, 1), Some(0));
+    assert_eq!(attached_preview(19, 100), Some(0));
+    assert_eq!(attached_preview(51, 16_384), Some(2));
+    assert_eq!(attached_preview(51, 16_385), Some(1));
+    assert_eq!(attached_preview(50, 1), Some(0));
+    assert_eq!(attached_preview(51, -2), None);
+    assert_eq!(preview_request(15, 100, 100, 500), Some(1));
+    assert_eq!(preview_request(5, 0, 3_600_000_000, 0), Some(3));
+    assert_eq!(preview_request(9, 0, 0, 200), Some(2));
+    assert_eq!(preview_request(1, 0, 0, 200), Some(0));
+    assert_eq!(preview_request(3, 604_800_000_001, 0, 5), Some(3));
+    assert_eq!(preview_request(14, 0, 0, 0), Some(0));
+}

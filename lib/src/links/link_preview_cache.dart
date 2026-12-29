@@ -7,13 +7,18 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../conversation_preview_plan.dart';
 import 'embed_fixers.dart';
 import 'link_preview.dart';
+
+export '../conversation_preview_plan.dart'
+    show AttachedPreview, attachedPreview;
 
 class LinkPreviews {
   LinkPreviews({
@@ -44,18 +49,20 @@ class LinkPreviews {
   // Insertion order is use order: the first is the least recently used.
   final _entries = <String, LinkPreview>{};
   final _failed = <String, DateTime>{};
-  final _loading = <String, Future<LinkPreview?>>{};
+  final _loading = <(String, LinkPreviewProxy?), Future<LinkPreview?>>{};
   final _reported = <String, DateTime>{};
   var _running = 0;
 
   /// Bumped by [clear]: a fetch that started before keeps nothing.
   var _epoch = 0;
-  final _waiting = <Completer<void>>[];
+  bool _closed = false;
+  final _waiting = Queue<Completer<bool>>();
   Timer? _flushTimer;
   Future<void> _writeTail = Future<void>.value();
 
   /// The kept preview of [url], if fresh.
   LinkPreview? cached(Uri url) {
+    if (_closed) return null;
     final key = url.toString();
     final entry = _entries.remove(key);
     if (entry == null) return null;
@@ -82,16 +89,40 @@ class LinkPreviews {
     Uri url, {
     EmbedFixers? fixers,
     Set<String> failedServices = const {},
+    LinkPreviewRoute? route,
     int maxImage = LinkPreviewFetcher.maxImageBytes,
   }) {
-    final hit = cached(url);
-    if (hit != null) return Future.value(hit);
-    if (failedLately(url)) return Future.value(null);
+    final epoch = _epoch;
+    bool current() => !_closed && epoch == _epoch && route?.current() != false;
+    final proxy = route == null ? _fetcher.viaTor : route.viaTor;
     final key = url.toString();
-    return _loading[key] ??= () async {
-      final epoch = _epoch;
-      await _slot();
+    final lease = (key, proxy);
+    final existing = _loading[lease];
+    final entry = _entries[key];
+    final failed = _failed[key];
+    final now = _now().microsecondsSinceEpoch;
+    final action = previewRequest(
+      active: current(),
+      age: entry == null ? null : now - entry.fetchedAt.microsecondsSinceEpoch,
+      failedAge: failed == null ? null : now - failed.microsecondsSinceEpoch,
+      loading: existing != null,
+      outstanding: _loading.length,
+    );
+    switch (action) {
+      case PreviewRequest.skip:
+        return Future.value(null);
+      case PreviewRequest.cached:
+        return Future.value(cached(url));
+      case PreviewRequest.join:
+        return existing!;
+      case PreviewRequest.start:
+        break;
+    }
+    late final Future<LinkPreview?> job;
+    job = () async {
+      if (!await _slot()) return null;
       try {
+        if (!current()) return null;
         final candidates = [
           url,
           ...?fixers?.alternatesFor(url, failed: failedServices),
@@ -101,11 +132,13 @@ class LinkPreviews {
         // exist cannot switch them off.
         final down = <String>[];
         for (final candidate in candidates) {
+          if (!current()) return null;
           LinkPreview? preview;
           var serviceDown = false;
           try {
-            preview = await _fetcher.fetch(
+            preview = await _fetcher.fetchFor(
               candidate,
+              route: (viaTor: proxy, current: current),
               maxImage: maxImage,
               now: _now,
             );
@@ -114,12 +147,18 @@ class LinkPreviews {
           } catch (_) {
             // Anything else (a page the parser chokes on) is a failure too.
           }
+          if (!current()) return null;
           if (preview != null) {
-            if (epoch == _epoch) _remember(key, preview);
+            _remember(key, preview);
             // Only another service working shows these were down: the
             // original site answering says nothing about them.
-            if (fixers?.serviceOf(candidate) != null) down.forEach(_report);
-            return preview;
+            if (fixers?.serviceOf(candidate) != null) {
+              for (final service in down) {
+                if (!current()) return null;
+                _report(service);
+              }
+            }
+            return current() ? preview : null;
           }
           if (serviceDown) {
             if (fixers?.serviceOf(candidate) case final service?) {
@@ -132,9 +171,11 @@ class LinkPreviews {
         return null;
       } finally {
         _release();
-        _loading.remove(key);
+        if (identical(job, _loading[lease])) _loading.remove(lease);
       }
     }();
+    _loading[lease] = job;
+    return job;
   }
 
   /// At most once an hour per service.
@@ -146,19 +187,19 @@ class LinkPreviews {
     onServiceFailed?.call(service);
   }
 
-  Future<void> _slot() async {
+  Future<bool> _slot() {
     if (_running < maxConcurrent) {
       _running++;
-      return;
+      return Future.value(true);
     }
-    final turn = Completer<void>();
+    final turn = Completer<bool>();
     _waiting.add(turn);
-    await turn.future; // the slot is handed over by [_release]
+    return turn.future;
   }
 
   void _release() {
     if (_waiting.isNotEmpty) {
-      _waiting.removeAt(0).complete();
+      _waiting.removeFirst().complete(true);
     } else {
       _running--;
     }
@@ -166,13 +207,28 @@ class LinkPreviews {
 
   /// Forgets every kept preview and failure (previews were turned off),
   /// the file too.
-  Future<void> clear() async {
-    _epoch++;
+  Future<void> clear() {
+    if (_closed) return _writeTail;
+    cancelRequests();
     _entries.clear();
     _failed.clear();
+    _reported.clear();
     _flushTimer?.cancel();
     _flushTimer = null;
-    await _writeTail;
+    return _writeTail = _writeTail.then((_) => _delete());
+  }
+
+  /// Queued requests have no slot to release. Running ones release only
+  /// their own slot after their last asynchronous operation completes.
+  void cancelRequests() {
+    _epoch++;
+    _loading.clear();
+    while (_waiting.isNotEmpty) {
+      _waiting.removeFirst().complete(false);
+    }
+  }
+
+  Future<void> _delete() async {
     for (final path in [?file?.path, if (file != null) '${file!.path}.tmp']) {
       try {
         await File(path).delete();
@@ -210,9 +266,12 @@ class LinkPreviews {
   Future<void> load() async {
     final target = file;
     final secret = key;
-    if (target == null || secret == null || !await target.exists()) return;
+    if (_closed || target == null || secret == null) return;
+    final epoch = _epoch;
     try {
+      if (!await target.exists() || _closed || epoch != _epoch) return;
       final bytes = await target.readAsBytes();
+      if (_closed || epoch != _epoch) return;
       final algorithm = Chacha20.poly1305Aead();
       if (bytes.length < algorithm.nonceLength + 16) return;
       final clear = await algorithm.decrypt(
@@ -223,6 +282,7 @@ class LinkPreviews {
         ),
         secretKey: SecretKey(secret),
       );
+      if (_closed || epoch != _epoch) return;
       final decoded = jsonDecode(utf8.decode(clear));
       if (decoded is! List) return;
       for (final item in decoded) {
@@ -238,7 +298,7 @@ class LinkPreviews {
   }
 
   void _scheduleFlush() {
-    if (file == null) return;
+    if (_closed || file == null) return;
     _flushTimer?.cancel();
     _flushTimer = Timer(const Duration(seconds: 5), () => unawaited(flush()));
   }
@@ -247,13 +307,14 @@ class LinkPreviews {
   Future<void> flush() {
     _flushTimer?.cancel();
     _flushTimer = null;
+    if (_closed) return _writeTail;
     return _writeTail = _writeTail.then((_) => _write());
   }
 
   Future<void> _write() async {
     final target = file;
     final secret = key;
-    if (target == null || secret == null) return;
+    if (_closed || target == null || secret == null) return;
     try {
       final algorithm = Chacha20.poly1305Aead();
       final box = await algorithm.encrypt(
@@ -265,6 +326,7 @@ class LinkPreviews {
         ),
         secretKey: SecretKey(secret),
       );
+      if (_closed) return;
       final temporary = File('${target.path}.tmp');
       await temporary.writeAsBytes([
         ...box.nonce,
@@ -277,7 +339,16 @@ class LinkPreviews {
     }
   }
 
+  Future<void> get settled => _writeTail;
+
   void dispose() {
+    if (_closed) return;
+    _closed = true;
+    cancelRequests();
+    _entries.clear();
+    _failed.clear();
+    _reported.clear();
     _flushTimer?.cancel();
+    _flushTimer = null;
   }
 }

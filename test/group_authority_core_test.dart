@@ -223,6 +223,10 @@ void main() {
   });
 
   test('M29 loads the requested authority backend', () {
+    final delivery = Platform.environment['CONEST_GROUP_DELIVERY_NATIVE'];
+    if (delivery != null) {
+      expect(GroupAuthorityCore.isDeliveryNative, delivery == '1');
+    }
     final live = Platform.environment['CONEST_DEVICE_ADMISSION_NATIVE'];
     if (live != null) {
       expect(GroupAuthorityCore.isDeviceAdmissionNative, live == '1');

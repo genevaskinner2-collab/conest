@@ -17,6 +17,41 @@ void main() {
     ]);
   });
 
+  test('settings projection keeps only unchanged local fields on retry', () {
+    final expected = Platform.environment['CONEST_SETTINGS_PROJECTION_NATIVE'];
+    if (expected != null) {
+      expect(SettingsCore.nativeProjection, expected == '1');
+    }
+    int select(
+      Map<String, String> clocks, {
+      int at = 2000,
+      int last = 3000,
+      int unchanged = 7,
+      bool renew = false,
+    }) => SettingsCore.projection(
+      offered: us(at),
+      last: us(last),
+      deviceId: 'mine',
+      clocks: clocks,
+      unchanged: unchanged,
+      renew: renew,
+    );
+    const edited = {
+      SettingsCore.downloads: '3|other',
+      SettingsCore.reserve: '2|mine',
+      SettingsCore.limit: '2|other',
+    };
+    expect(select(edited), 2);
+    expect(select(edited, renew: true), 2);
+    expect(select(edited, unchanged: 5), 0);
+    expect(select(edited, at: 2001), 0);
+    expect(select({}, at: 2999), 0);
+    expect(select({}, at: 3001, last: 3001), 7);
+    expect(select({}, at: 3001, last: 3001, renew: true), 0);
+    expect(select({SettingsCore.limit: '02|mine'}, last: 2000), 0);
+    expect(select({SettingsCore.limit: '2|mine'}, last: 2000), 4);
+  });
+
   test(
     'legacy timestamps retain precision and attributed fields use writer order',
     () {

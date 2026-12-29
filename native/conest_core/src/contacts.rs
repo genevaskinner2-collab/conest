@@ -268,6 +268,34 @@ fn contact_projection_and_receipt_share_page_boundaries() {
     }
 }
 
+/// A live, not yet replaced ticket at offset zero proves that the first
+/// pull was issued. Its durable debit can outlive the enqueue or reply.
+/// A prior terminal receipt, if present, must precede that entire window.
+pub fn first_wake_after_ms(now: i64, request: i64, receipt: Option<i64>) -> Option<i64> {
+    if request < 0
+        || request > now
+        || receipt.is_some_and(|at| at < 0 || request - at < WINDOW_MS)
+    {
+        return None;
+    }
+    Some((WINDOW_MS - (now - request)).max(0))
+}
+
+#[test]
+fn first_ticket_still_pays_a_full_window_before_replacement() {
+    let wake = first_wake_after_ms;
+    let w = WINDOW_MS;
+    assert_eq!(wake(100, 100, None), Some(w));
+    assert_eq!(wake(w + 99, 100, None), Some(1));
+    assert_eq!(wake(w + 100, 100, None), Some(0));
+    assert_eq!(wake(w, w, Some(0)), Some(w));
+    assert_eq!(wake(w, w, Some(1)), None);
+    assert_eq!(wake(w, w, Some(-1)), None);
+    assert_eq!(wake(9, 10, None), None);
+    assert_eq!(wake(i64::MAX, 10, None), Some(0));
+    assert_eq!(wake(i64::MAX, 10, Some(i64::MAX)), None);
+}
+
 /// Resume a nonterminal contact page without manufacturing a first pull.
 /// A committed page has a matching receipt. An interrupted subsequent pull
 /// has a newer debit and must observe another complete window.
@@ -1605,4 +1633,168 @@ fn recent_traffic_and_profile_refresh_boundaries() {
     assert_eq!(refresh(51, 360 * MINUTE - 1), Some(0));
     assert_eq!(refresh(51, 360 * MINUTE), Some(1));
     assert_eq!(refresh(64, 0), None);
+}
+
+/// Three independent live samples must agree. Echoes of our own clock
+/// are screened at route admission. Zero means no correction.
+pub fn clock_offset(ages: [i64; 3], gaps: [i64; 3]) -> i64 {
+    if ages
+        .into_iter()
+        .any(|age| !(0..=86_400_000_000).contains(&age))
+    {
+        return 0;
+    }
+    let [a, b, c] = gaps;
+    let low = a.min(b).min(c);
+    let high = a.max(b).max(c);
+    if high.abs_diff(low) > 30_000_000 || low.unsigned_abs() < 60_000_000 {
+        0
+    } else {
+        low
+    }
+}
+
+/// A cold-mode announcement carries the sending time of that decision.
+/// Both assertions and withdrawals participate in ordering.
+pub fn cold_update(has_previous: bool, delta: i64, minutes: i64) -> u8 {
+    if has_previous && delta < 0 {
+        0
+    } else if (0..=1440).contains(&minutes) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Negative removes an expired answer, zero retains a running pause,
+/// positive is the next possible pause (minutes) after a store fallback.
+pub fn cold_route(age: i64, remaining: i64, minutes: i64) -> i32 {
+    if !(0..=172_800_000_000).contains(&age) || !(0..=1440).contains(&minutes) {
+        -1
+    } else if remaining > 0 {
+        0
+    } else if minutes == 0 {
+        60
+    } else {
+        minutes.min(60) as i32
+    }
+}
+
+pub fn link_status(flags: u8, success: i64, signal: i64, failure: i64) -> Option<u8> {
+    if flags > 7 {
+        return None;
+    }
+    const WINDOW: i64 = 1_800_000_000;
+    let incoming = flags & 2 != 0 && signal < WINDOW;
+    let failed = flags & 4 != 0 && failure < WINDOW && (flags & 1 == 0 || failure < success);
+    Some(if failed {
+        if incoming { 1 } else { 2 }
+    } else if flags & 1 != 0 && success < WINDOW {
+        0
+    } else if incoming {
+        1
+    } else {
+        3
+    })
+}
+
+/// The same seven-day limit applies on restore, display and update.
+/// A tied revision with a different status is a legitimate change.
+pub fn link_report(flags: u8, age: i64, prior: i64) -> Option<u8> {
+    if flags > 7 {
+        return None;
+    }
+    let known = flags & 1 != 0;
+    let previous = flags & 2 != 0;
+    let same = flags & 4 != 0;
+    let fresh = (0..604_800_000_000).contains(&age);
+    let take = fresh && known && (!previous || age < prior || (age == prior && !same));
+    Some(u8::from(fresh) | (u8::from(take) << 1))
+}
+
+#[test]
+fn live_samples_expire_even_without_new_traffic() {
+    let hour = 3_600_000_000;
+    assert_eq!(
+        clock_offset([24 * hour, 1, 0], [hour, hour + 25_000_000, hour]),
+        hour
+    );
+    assert_eq!(clock_offset([24 * hour + 1, 1, 0], [hour; 3]), 0);
+    assert_eq!(clock_offset([-1, 1, 0], [hour; 3]), 0);
+    assert_eq!(clock_offset([0; 3], [i64::MIN, 0, i64::MAX]), 0);
+    assert_eq!(cold_update(true, -1, 5), 0);
+    assert_eq!(cold_update(true, 0, 1440), 1);
+    assert_eq!(cold_update(true, 1, -1), 2);
+    assert_eq!(cold_route(48 * hour, 0, 0), 60);
+    assert_eq!(cold_route(48 * hour + 1, 0, 0), -1);
+    assert_eq!(cold_route(0, 1, 42), 0);
+    assert_eq!(cold_route(0, 0, 42), 42);
+}
+
+#[test]
+fn link_reports_require_visibility_and_preserve_newer_rows() {
+    let expiry = 604_800_000_000;
+    assert_eq!(link_report(1, expiry, 0), Some(0));
+    assert_eq!(link_report(1, -1, 0), Some(0));
+    assert_eq!(link_report(1, expiry - 1, 0), Some(3));
+    assert_eq!(link_report(0, 1, 0), Some(1));
+    assert_eq!(link_report(3, 10, 9), Some(1));
+    assert_eq!(link_report(3, 10, 10), Some(3));
+    assert_eq!(link_report(7, 10, 10), Some(1));
+    assert_eq!(link_report(8, 0, 0), None);
+    assert_eq!(link_status(7, 100, 100, 99), Some(1));
+    assert_eq!(link_status(7, 100, 100, 100), Some(0));
+    assert_eq!(link_status(5, 100, 0, 99), Some(2));
+    assert_eq!(link_status(0, 0, 0, 0), Some(3));
+}
+
+/// Only a live peer receives policy updates. Clearing a carry grant
+/// also retires reservations even when the peer is currently offline.
+pub fn route_edit(flags: u8, from: u64, to: u64) -> Option<u8> {
+    if flags > 63 {
+        return None;
+    }
+    if flags & 1 == 0 {
+        return Some(0);
+    }
+    let sendable = flags & 2 != 0;
+    let global = flags & 4 != 0;
+    let carried = flags & 8 != 0;
+    let carry = flags & 16 != 0;
+    let refusals = flags & 32 != 0;
+    let advertise = sendable && global && (from != to || carried != carry);
+    Some(
+        1 | (u8::from(!carry) << 1)
+            | (u8::from(advertise) << 2)
+            | (u8::from(sendable && refusals) << 3),
+    )
+}
+
+/// The last authenticated observation counts even when the refused
+/// classes were unchanged. A future clock can hold a change for at most
+/// five minutes past local receipt. Never roll a bound marker backwards.
+pub fn refusal_time(flags: u8, sent: i64, prior: i64, now: i64) -> Option<i64> {
+    if flags > 3 || flags & 1 == 0 {
+        return None;
+    }
+    let revision = sent.min(now.saturating_add(300_000_000));
+    (flags & 2 == 0 || revision > prior).then_some(revision)
+}
+
+#[test]
+fn carrier_changes_and_repeated_refusals_are_bound_to_live_contacts() {
+    assert_eq!(route_edit(0, 0, 1), Some(0));
+    assert_eq!(route_edit(7, 0, 1), Some(7));
+    assert_eq!(route_edit(7, 1, 1), Some(3));
+    assert_eq!(route_edit(15, 1, 1), Some(7));
+    assert_eq!(route_edit(63, 1, 1), Some(9));
+    assert_eq!(route_edit(61, 1, 2), Some(1));
+    assert_eq!(route_edit(64, 0, 0), None);
+    assert_eq!(refusal_time(1, i64::MAX, 0, 5), Some(300_000_005));
+    assert_eq!(refusal_time(3, 10, 10, 0), None);
+    assert_eq!(refusal_time(3, 9, 10, 0), None);
+    assert_eq!(refusal_time(3, 11, 10, 0), Some(11));
+    assert_eq!(refusal_time(3, i64::MAX, 300_000_005, 0), None);
+    assert_eq!(refusal_time(2, 11, 10, 0), None);
+    assert_eq!(refusal_time(4, 11, 10, 0), None);
 }

@@ -9,11 +9,27 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
+  String get savedRecoveryExport => '保存恢复凭证';
+
+  @override
+  String get savedRecoveryExportHelp =>
+      '此加密文件可恢复已保存消息的删除记录，不含消息或密钥。请与对应的个人资料备份分开存放，每次删除后都请保存新凭证。';
+
+  @override
+  String get savedRecoverySaved => '已保存恢复凭证。';
+
+  @override
+  String get savedRecoveryExportFailed => '无法保存已验证的凭证。请在个人资料文件夹外选择新文件，然后重试。';
+
+  @override
+  String get savedRecoveryExportChanged => '导出时个人资料发生了变化。请保存新的恢复凭证。';
+
+  @override
   String get savedRecoveryLocked => '保险库已锁定';
 
   @override
   String get savedRecoveryInstructions =>
-      'Conest 无法核实你删除了哪些已保存消息。请恢复保险库和配套的恢复文件，然后选择你单独保留的最新恢复凭证。';
+      'Conest 无法核实你删除了哪些已保存消息。请恢复此个人资料的备份，然后选择你单独保留的最新恢复凭证。旧版凭证还需要原始恢复文件。';
 
   @override
   String get savedRecoveryChoose => '选择恢复凭证';
@@ -6234,6 +6250,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telegramDownloads => '下载';
+
+  @override
+  String get telegramPollGuidance => '添加 2 到 10 个不同的选项，每项最多 100 个字符。每人只能选择一项。';
+
+  @override
+  String get telegramPollUnconfirmed => '尚未确认是否发送成功。再次发送前请先查看聊天。';
 
   @override
   String get telegramAnonymousPoll => '匿名投票';

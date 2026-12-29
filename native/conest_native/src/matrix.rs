@@ -13,6 +13,7 @@ mod direct;
 mod direct_pair;
 mod draft;
 mod event_queue;
+mod invitation;
 mod notifications;
 mod outbound;
 mod private_room;
@@ -24,6 +25,7 @@ mod room_order;
 mod roster;
 mod sync_task;
 mod typing;
+mod typing_share;
 mod upload;
 
 use self::account_store::AccountStore;
@@ -767,11 +769,11 @@ async fn room_members(scope: ClientScope, request: &Value) -> Result<Value> {
     .context("invalid Matrix filter")?;
     scope.require()?;
     let mut members = BTreeMap::new();
+    let levels = room.power_levels().await.ok();
     if !page.ids.is_empty() {
         let events = room
             .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(&page.ids)
             .await?;
-        let levels = room.power_levels().await.ok();
         for raw in events {
             let member = raw.deserialize()?;
             let id = member.user_id();
@@ -790,6 +792,7 @@ async fn room_members(scope: ClientScope, request: &Value) -> Result<Value> {
                 _ => None,
             };
             let row = json!({"userId":id, "name":roster::label(member.displayname_value()),
+                "memberEvent":member.event_id(),
                 "power":level, "creator":matches!(power, Some(UserPowerLevel::Infinite))});
             ensure!(
                 members.insert(id.to_owned(), row).is_none(),
@@ -803,10 +806,76 @@ async fn room_members(scope: ClientScope, request: &Value) -> Result<Value> {
         "Matrix room membership changed"
     );
     scope.require()?;
+    let invite =
+        invite_room(&room) && levels.is_some_and(|p| p.user_can_invite(room.own_user_id()));
     Ok(
         json!({"owner":room.own_user_id(), "roomId":room.room_id(), "membership":binding,
+        "inviteMember":u8::from(invite),"openDirect":1,
         "partial":partial, "known":count, "next":page.next, "rows":members.into_values().collect::<Vec<_>>()}),
     )
+}
+
+fn invite_room(room: &matrix_sdk::Room) -> bool {
+    room.state() == RoomState::Joined
+        && room.direct_targets_length() == 0
+        && !room.is_space()
+        && !room.encryption_state().is_unknown()
+}
+
+async fn invite_member(scope: ClientScope, send: bool, request: &Value) -> Result<Value> {
+    use anyhow::ensure;
+    use matrix_sdk::config::RequestConfig;
+    let client = scope.client()?;
+    let room = room(&client, request)?;
+    let owner = room.own_user_id();
+    let binding = membership(&room).await?;
+    let target =
+        invitation::target(request, owner, &binding).context("invalid Matrix invitation")?;
+    let existing = room.get_member_no_sync(&target).await?;
+    let prior = match existing.as_ref() {
+        Some(member) => Some((
+            member.membership(),
+            member
+                .event()
+                .event_id()
+                .context("missing Matrix membership event")?,
+        )),
+        None => None,
+    };
+    let levels = room.power_levels().await?;
+    ensure!(
+        membership(&room).await? == binding && invite_room(&room) && levels.user_can_invite(owner),
+        "Matrix invitation unavailable"
+    );
+    let plan = invitation::Review {
+        room: room.room_id(),
+        owner,
+        membership: &binding,
+        target: &target,
+        prior,
+        encrypted: room.encryption_state().is_encrypted(),
+        history: room.history_visibility_or_default(),
+    };
+    if !send {
+        scope.require()?;
+        return plan.summary().context("Matrix invitation unavailable");
+    }
+    let action = plan
+        .confirmed(&request["review"])
+        .context("Matrix invitation changed")?;
+    // Room::invite_user_by_id may also transfer history keys. Send only
+    // the reviewed invite, keeping the SDK's membership refresh behavior.
+    let mut retired = RETIRED.subscribe();
+    scope.require()?;
+    let response = tokio::select! {
+        biased;
+        _ = retired.changed() => return Err(anyhow!("Matrix invitation retired")),
+        result = client.send(action).with_request_config(RequestConfig::new().disable_retry()) => result,
+    };
+    room.mark_members_missing();
+    response?;
+    scope.require()?;
+    Ok(json!({"roomId":room.room_id(),"owner":owner,"userId":target,"invited":true}))
 }
 
 async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
@@ -930,7 +999,7 @@ async fn run(
             let alerts = room_alerts::available();
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "shareTyping":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1275,6 +1344,13 @@ async fn run(
         }
         "room_priority" => change_room_priority(scope, request).await,
         "room_members" => room_members(scope, request).await,
+        "open_roster_chat" => direct::open_from_roster(scope, request).await,
+        "review_invite" | "invite_member" => {
+            invite_member(scope, op == "invite_member", request).await
+        }
+        "review_typing" | "share_typing" => {
+            typing_share::access(scope, op == "share_typing", request).await
+        }
         "room_alerts" | "set_room_alerts" => {
             room_alerts::access(scope, op == "set_room_alerts", request).await
         }
@@ -1724,6 +1800,11 @@ mod tests {
             "join_address",
             "room_priority",
             "room_members",
+            "open_roster_chat",
+            "review_invite",
+            "invite_member",
+            "review_typing",
+            "share_typing",
             "room_alerts",
             "set_room_alerts",
             "recent_history",

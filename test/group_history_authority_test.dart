@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:conest/src/group_account_member.dart';
 import 'package:conest/src/group_accounts.dart';
 import 'package:conest/src/group_file_manifest.dart';
+import 'package:conest/src/group_file_service.dart';
 import 'package:conest/src/group_history_coordinator.dart';
 import 'package:conest/src/group_history_event.dart';
 import 'package:conest/src/group_history_journal.dart';
@@ -22,6 +23,7 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
   final GroupHistoryJournal source;
   final attempts = <String>[];
   int eventReads = 0;
+  String? returnEventId;
   int? readLimit;
   final eventPageSizes = <int>[];
 
@@ -43,7 +45,9 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
     eventReads++;
     eventPageSizes.add(ids.length);
     final events = await source.readEvents(
-      ids.take(readLimit ?? ids.length).toList(),
+      returnEventId == null
+          ? ids.take(readLimit ?? ids.length).toList()
+          : [returnEventId!],
     );
     afterEvents?.call();
     return events;
@@ -786,6 +790,92 @@ void main() {
       expect(wrong.eventId, attachment.eventId);
       expect(await forward(wrong), isFalse);
     });
+
+    test(
+      'M53 concurrent file reads share one proof but keep separate grants',
+      () async {
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        Future<bool Function()?> check(String peer, {String? id}) async {
+          final access = await guarded.authorizeFile(
+            fx.groupId,
+            id ?? attachment.eventId,
+            peer,
+            requireLocal: true,
+          );
+          return access?.current;
+        }
+
+        expect((await check(me.deviceId))!(), isTrue);
+        expect(journal.eventReads, 1);
+        final active = await Future.wait([check('bob'), check(carol.id)]);
+        expect(active[0]!(), isTrue);
+        expect(active[1]!(), isTrue);
+        expect(journal.eventReads, 2);
+
+        // Even a valid, signed attachment cannot grant another request.
+        journal.returnEventId = attachment.eventId;
+        expect(await check(carol.id, id: '0' * 64), isNull);
+        journal.returnEventId = null;
+        journal.afterEvents = revoke;
+        expect(await Future.wait([check('bob'), check(carol.id)]), [
+          null,
+          null,
+        ]);
+        expect(journal.eventReads, 4);
+        expect(active[0]!(), isFalse);
+        expect(active[1]!(), isFalse);
+
+        journal.afterEvents = null;
+        final fresh = await Future.wait([check('bob'), check(carol.id)]);
+        expect(fresh[0], isNull);
+        expect(fresh[1]!(), isTrue);
+        expect(journal.eventReads, 5);
+
+        final root = await Directory.systemTemp.createTemp('group-read-');
+        addTearDown(() => root.delete(recursive: true));
+        final issued = <String?>[];
+        final service = GroupFileService(
+          root: root,
+          authorizeEvent: (_) async =>
+              (await check(me.deviceId))?.call() == true,
+          authorizePeer: (_, peer) async => (await check(peer))?.call() == true,
+          authorizeRecipient: (_, peer) {
+            issued.add(peer);
+            return check(peer ?? me.deviceId);
+          },
+          receiveAllowed: (_, _, _) => false,
+          loadPreferences: (event) async => GroupFilePreference(
+            groupId: event.groupId,
+            eventId: event.eventId,
+          ),
+          savePreferences: (_, _) async => fail('Unexpected settings'),
+          sendEncrypted: (_, _, _, _) async => fail('Unexpected network'),
+          cancelAndDrain: (_, _, _) async {},
+        );
+        addTearDown(service.close);
+        final session = await service.register(attachment);
+        expect(journal.eventReads, 6);
+        await session.provider.availability('bob');
+        expect(issued, isEmpty);
+        expect(journal.eventReads, 7);
+        await session.provider.availability(carol.id);
+        expect(issued, [carol.id]);
+        expect(journal.eventReads, 9);
+      },
+    );
 
     Future<bool Function()> admit() async {
       final access = await coordinator.authorizeFile(

@@ -6,6 +6,8 @@ import 'matrix_recent_history.dart';
 import 'matrix_room_members.dart';
 import 'route_visibility.dart';
 
+enum MatrixTypingChoice { enable, disable }
+
 /// Only confirm a change for the same room membership and priority the
 /// person reviewed. The server's next sync supplies the new list order.
 class MatrixRoomDetails extends StatefulWidget {
@@ -15,12 +17,14 @@ class MatrixRoomDetails extends StatefulWidget {
     required this.roomId,
     required this.membership,
     required this.current,
+    this.sharingTyping = false,
   });
 
   final MatrixClientService client;
   final String roomId;
   final Object membership;
   final bool Function() current;
+  final bool sharingTyping;
 
   @override
   State<MatrixRoomDetails> createState() => _MatrixRoomDetailsState();
@@ -401,6 +405,34 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
                   'Could not confirm the alert setting. Reopen it to check before trying again.',
                 ),
             ],
+            if (widget.client.supportsTypingShare && !room.invited)
+              SwitchListTile(
+                key: const ValueKey('matrix-share-typing'),
+                contentPadding: EdgeInsets.zero,
+                value: widget.sharingTyping,
+                title: const Text('Share when I type'),
+                subtitle: const Text(
+                  'While this chat is open, your homeserver and room members can see when you type, even in encrypted rooms.',
+                ),
+                onChanged: _busy
+                    ? null
+                    : (value) {
+                        if (!_visible ||
+                            _room?.invited != false ||
+                            _leaving != null ||
+                            _recent ||
+                            _alerts != null ||
+                            _roster != null ||
+                            value == widget.sharingTyping) {
+                          return;
+                        }
+                        Navigator.of(context).pop(
+                          value
+                              ? MatrixTypingChoice.enable
+                              : MatrixTypingChoice.disable,
+                        );
+                      },
+              ),
             if (room.public == true) const Text('Anyone can join'),
             if (room.public == false) const Text('Joining is restricted'),
             Text(

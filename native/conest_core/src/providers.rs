@@ -325,6 +325,25 @@ pub fn relay_dispatch(
     }
 }
 
+/// A mailbox refusal applies to every file endpoint of the same relay.
+/// A different available destination contributes a zero delay. Preserve
+/// the original stop and event-only decisions even during a refusal.
+pub fn relay_dispatch_after(
+    total: u64,
+    served: u64,
+    blocked: bool,
+    idle_ms: u64,
+    stall_ms: u64,
+    available_ms: u64,
+) -> RelayDispatch {
+    use RelayDispatch::*;
+    match relay_dispatch(total, served, blocked, idle_ms, stall_ms) {
+        Initial | Stalled if available_ms > 0 => Wait(available_ms),
+        Wait(delay) => Wait(delay.max(available_ms)),
+        decision => decision,
+    }
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::{RelayDispatch::*, relay_dispatch as dispatch};
@@ -348,6 +367,18 @@ mod dispatch_tests {
         assert_eq!(dispatch(4, 1, false, 59_999, 60_000), Wait(1));
         assert_eq!(dispatch(4, 3, false, 60_000, 60_000), Stalled);
         assert_eq!(dispatch(4, 3, false, u64::MAX, 0), Stalled);
+    }
+
+    #[test]
+    fn relay_pause_and_file_stall_share_one_deadline() {
+        use super::relay_dispatch_after as after;
+        assert_eq!(after(3, 0, false, 0, 60, 10), Wait(10));
+        assert_eq!(after(3, 1, false, 2, 60, 10), Wait(58));
+        assert_eq!(after(3, 1, false, 59, 60, 10), Wait(10));
+        assert_eq!(after(3, 1, false, 60, 60, 10), Wait(10));
+        assert_eq!(after(3, 1, false, 60, 60, 0), Stalled);
+        assert_eq!(after(3, 1, true, 60, 60, 10), WaitForChange);
+        assert_eq!(after(3, 3, false, 0, 60, 10), Stop);
     }
 }
 

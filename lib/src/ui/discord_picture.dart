@@ -9,11 +9,13 @@ class _Picture extends StatefulWidget {
     required this.directory,
     required this.visible,
     this.guild,
+    this.membership,
   });
   final DiscordAccount account;
   final Object owner;
   final DiscordDirectory directory;
   final DiscordGuild? guild;
+  final DiscordMembership? membership;
   final bool Function() visible;
 
   @override
@@ -64,6 +66,7 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
       widget.owner,
       widget.directory,
       guild: widget.guild,
+      membership: widget.membership,
     );
     if (request == null) {
       setState(() => _failed = true);
@@ -113,8 +116,11 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     if (!_active) return const SizedBox.shrink();
-    final avatar = widget.guild == null;
-    final title = avatar ? 'Profile photo' : 'Server icon';
+    final (id, title) = widget.membership != null
+        ? ('discord-member-avatar', 'Server profile photo')
+        : widget.guild == null
+        ? ('discord-avatar', 'Profile photo')
+        : ('discord-server-icon', 'Server icon');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -132,7 +138,7 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
             ),
           ),
         TextButton.icon(
-          key: ValueKey(avatar ? 'discord-avatar' : 'discord-server-icon'),
+          key: ValueKey(id),
           onPressed: _request != null || _frame != null
               ? () => setState(_clear)
               : widget.account.busy
@@ -148,12 +154,15 @@ class _PictureState extends State<_Picture> with WidgetsBindingObserver {
                 ? 'Cancel'
                 : _frame != null
                 ? 'Hide image'
-                : avatar
-                ? 'Load profile photo'
-                : 'Load server icon',
+                : 'Load ${title.toLowerCase()}',
           ),
         ),
-        if (_failed) Text('$title unavailable.'),
+        if (_failed)
+          Text(
+            widget.membership == null
+                ? '$title unavailable.'
+                : 'Photo unavailable. Try refreshing your membership.',
+          ),
       ],
     );
   }

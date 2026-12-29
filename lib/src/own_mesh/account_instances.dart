@@ -453,6 +453,12 @@ final class PrivateHolderReview {
 
 extension PrivateHolderChoices on MessengerController {
   @visibleForTesting
+  void clearOwnDeviceRoleForTesting(String deviceId) {
+    final peer = ownDevices.singleWhere((c) => c.deviceId == deviceId);
+    _replaceContactRecord(peer.copyWith(ownDevice: false));
+  }
+
+  @visibleForTesting
   Future<bool> handleForwardedForTesting(TransportInboundEnvelope incoming) =>
       _handleForwardedIroh(incoming);
 

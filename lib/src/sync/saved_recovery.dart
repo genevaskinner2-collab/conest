@@ -6,16 +6,30 @@ import '../native_library.dart';
 /// cumulative prefix before classifying a slot. No file data crosses FFI.
 enum SavedEvidence { missing, damaged, legacy, older, current }
 
-enum SavedRecovery { lock, absent, migrate, intact, mirrorFirst, primaryFirst }
+enum SavedRecovery {
+  lock,
+  absent,
+  migrate,
+  intact,
+  mirrorFirst,
+  primaryFirst,
+  verifyLocalReceipt,
+}
+
+enum SavedSupplement { none, current, older }
 
 typedef _Resolve = int Function(int);
 
 abstract final class SavedReplicaPlan {
-  static final _native = _bind();
+  static final _native = _bind(supplement: false);
+  static final _supplement = _bind(supplement: true);
   static bool get isNative => _native != null;
+  static bool get supplementNative => _supplement != null;
 
-  static _Resolve? _bind() {
-    const symbol = 'conest_saved_recovery_v1';
+  static _Resolve? _bind({required bool supplement}) {
+    final symbol = supplement
+        ? 'conest_saved_supplement_v1'
+        : 'conest_saved_recovery_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -28,7 +42,16 @@ abstract final class SavedReplicaPlan {
         symbol,
         isLeaf: true,
       );
-      if (call(0) != 1 ||
+      if (supplement) {
+        if (call(0) != 6 ||
+            call(3 << 27) != 4 ||
+            call(3 << 27 | 1 << 30) != 0 ||
+            call(4 << 12) != 5 ||
+            call(4 << 12 | 1) != 0 ||
+            call(1 << 31) != -1) {
+          throw StateError('Saved supplement ABI mismatch');
+        }
+      } else if (call(0) != 1 ||
           call(4 | 4 << 3) != 0 ||
           call(3 | 4 << 12) != 5 ||
           call(1 << 30) != -1) {
@@ -41,27 +64,47 @@ abstract final class SavedReplicaPlan {
 
   /// Each of primary, mirror, floor contributes live / temporary / rollback
   /// evidence, followed by the marker from the authenticated vault.
-  static SavedRecovery resolve(List<SavedEvidence> slots) {
+  static SavedRecovery resolve(
+    List<SavedEvidence> slots, {
+    SavedSupplement supplement = SavedSupplement.none,
+  }) {
     if (slots.length != 10) return SavedRecovery.lock;
-    final native = _native;
-    if (native == null) return _compatible(slots);
-    var packed = 0;
+    final native = supplement == SavedSupplement.none ? _native : _supplement;
+    if (native == null) return _compatible(slots, supplement);
+    var packed = supplement == SavedSupplement.older ? 1 : 0;
     for (var i = 9; i >= 0; i--) {
       packed = (packed << 3) | slots[i].index;
     }
     final result = native(packed);
-    if (result < 0 || result >= SavedRecovery.values.length) {
+    if (result < 0 ||
+        result >= SavedRecovery.values.length ||
+        (result == SavedRecovery.verifyLocalReceipt.index &&
+            supplement != SavedSupplement.current)) {
       return SavedRecovery.lock;
     }
     return SavedRecovery.values[result];
   }
 
   // Older native libraries and installations without a native image.
-  static SavedRecovery _compatible(List<SavedEvidence> slots) {
+  static SavedRecovery _compatible(
+    List<SavedEvidence> slots,
+    SavedSupplement supplement,
+  ) {
     const absent = SavedEvidence.missing;
     const latest = SavedEvidence.current;
     const legacy = SavedEvidence.legacy;
     const damaged = SavedEvidence.damaged;
+    if (supplement != SavedSupplement.none) {
+      if (slots.contains(legacy) || slots.contains(damaged)) {
+        return SavedRecovery.lock;
+      }
+      if (supplement == SavedSupplement.current) {
+        if (slots.every((slot) => slot == absent)) {
+          return SavedRecovery.verifyLocalReceipt;
+        }
+        return _publication(slots);
+      }
+    }
     if (slots.indexOf(legacy, 3) >= 0 || slots[9] == damaged) {
       return SavedRecovery.lock;
     }
@@ -86,6 +129,12 @@ abstract final class SavedReplicaPlan {
         return SavedRecovery.lock;
       }
     }
+    return _publication(slots);
+  }
+
+  static SavedRecovery _publication(List<SavedEvidence> slots) {
+    const latest = SavedEvidence.current;
+    const absent = SavedEvidence.missing;
     for (var i = 0; i < 9; i++) {
       if (slots[i] != (i % 3 == 0 ? latest : absent)) {
         return slots[4] == latest || slots[5] == latest

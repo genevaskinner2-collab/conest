@@ -364,6 +364,94 @@ class _TrialOutbox implements AccountSmtp, ProviderAccess {
 }
 
 void registerProviderControllerCases() {
+  test('blob refusals pause all aliases of one authenticated server', () async {
+    var now = DateTime.utc(2026, 12, 29);
+    final relay = _FakeRelayClient();
+    final scored = scoringRelayClientForTesting(relay, () => now);
+    final bytes = Uint8List(20);
+    final hash = blobHashOf(bytes);
+    Future<bool> put(String pin) => scored.client.putBlob(
+      host: 'first.test',
+      port: 7667,
+      bytes: bytes,
+      hash: hash,
+      secret: 'read',
+      expectedIdentityPublicKeyBase64: pin,
+    );
+    Future<Uint8List> read() => scored.client.getBlob(
+      host: 'second.test',
+      port: 8088,
+      size: bytes.length,
+      hash: hash,
+      secret: 'read',
+      expectedIdentityPublicKeyBase64: 'one',
+    );
+    relay.afterBlobPut = () async => throw StateError('rate limit exceeded');
+    await expectLater(put('one'), throwsStateError);
+    final until = scored.pausedUntil('second.test', 8088, 'one');
+    expect(until, isNotNull);
+    relay.afterBlobPut = null;
+    await expectLater(put('one'), throwsStateError);
+    await expectLater(read(), throwsStateError);
+    await expectLater(
+      scored.client.hasBlobs(
+        host: 'second.test',
+        port: 8088,
+        hashes: [hash],
+        secret: 'read',
+        expectedIdentityPublicKeyBase64: 'one',
+      ),
+      throwsStateError,
+    );
+    await expectLater(
+      scored.client.deleteBlobs(
+        host: 'second.test',
+        port: 8088,
+        hashes: [hash],
+        expectedIdentityPublicKeyBase64: 'one',
+      ),
+      throwsStateError,
+    );
+    expect(relay.blobDeletes, isEmpty);
+    expect(relay.blobGets, 0);
+    expect(relay.blobSecretsSeen, hasLength(1));
+    expect(await put('two'), isTrue);
+    expect(scored.pausedUntil('first.test', 7667, 'one'), until);
+    now = until!;
+    expect(await read(), bytes);
+    expect(relay.blobGets, 1);
+  });
+
+  test(
+    'a retired blob operation cannot pause the replacement profile',
+    () async {
+      var owner = Object();
+      final relay = _FakeRelayClient();
+      final scored = scoringRelayClientForTesting(
+        relay,
+        DateTime.now,
+        owner: () => owner,
+      );
+      final bytes = Uint8List(24);
+      Future<bool> put() => scored.client.putBlob(
+        host: 'relay.test',
+        port: 7667,
+        bytes: bytes,
+        hash: blobHashOf(bytes),
+        secret: 'read',
+        expectedIdentityPublicKeyBase64: 'one',
+      );
+      relay.afterBlobPut = () async {
+        owner = Object();
+        throw StateError('rate limit exceeded');
+      };
+      await expectLater(put(), throwsStateError);
+      expect(scored.pausedUntil('relay.test', 7667, 'one'), isNull);
+      relay.afterBlobPut = null;
+      expect(await put(), isTrue);
+    },
+  );
+
   test(
     'a parked relay grant expiring during its reminder rearms upload',
     () async {

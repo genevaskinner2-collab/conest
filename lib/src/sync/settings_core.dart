@@ -5,7 +5,7 @@ import 'hybrid_clock.dart';
 
 typedef _Next = int Function(int, int, int, int, int);
 typedef _Merge = int Function(int, int, int, int, int, int);
-typedef _Backend = ({_Next next, _Merge merge});
+typedef _Backend = ({_Next next, _Merge merge, _Merge? projection});
 
 _Backend? _loadSettings() {
   const local = 'conest_settings_next_v1';
@@ -37,7 +37,22 @@ _Backend? _loadSettings() {
         merge(0, -1, 0, 0, 0, 8) != -1) {
       throw StateError('Settings clock ABI mismatch');
     }
-    return (next: next, merge: merge);
+    const projectionName = 'conest_settings_projection_v1';
+    final projection = library.providesSymbol(projectionName)
+        ? library.lookupFunction<
+            Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64),
+            _Merge
+          >(projectionName, isLeaf: true)
+        : null;
+    if (projection != null &&
+        (projection(2000, 3000, 2, 3, 2, 63) != 5 ||
+            projection(2000, 3000, 2, 3, 2, 31) != 1 ||
+            projection(2001, 2001, -1, -1, -1, 7) != 7 ||
+            projection(2001, 2001, -1, -1, -1, 71) != 0 ||
+            projection(0, -1, 0, 0, 0, 128) != -1)) {
+      throw StateError('Settings projection ABI mismatch');
+    }
+    return (next: next, merge: merge, projection: projection);
   }
   return null;
 }
@@ -52,6 +67,59 @@ abstract final class SettingsCore {
 
   static final _backend = _loadSettings();
   static bool get isNative => _backend != null;
+
+  static bool get nativeProjection => _backend?.projection != null;
+
+  /// Limit an existing local offer to fields still attributable to its
+  /// original author and revision. Never advance the edit on reconnect.
+  static int projection({
+    required DateTime offered,
+    required String deviceId,
+    required DateTime? last,
+    required Map<String, String> clocks,
+    required int unchanged,
+    required bool renew,
+  }) {
+    final at = offered.microsecondsSinceEpoch;
+    final bundle = last?.microsecondsSinceEpoch;
+    if (deviceId.isEmpty ||
+        deviceId.length > 160 ||
+        unchanged < 1 ||
+        unchanged > 7 ||
+        at < 0 ||
+        (bundle != null && bundle < 0)) {
+      return 0;
+    }
+    final fields = [for (final key in keys) HybridClock.parse(clocks[key])];
+    final absent = fields.every((stamp) => stamp == null);
+    // A corrupted clock is not evidence that the vault predates clocks.
+    if (absent && keys.any(clocks.containsKey)) return 0;
+    var mine = 0;
+    for (var i = 0; i < fields.length; i++) {
+      if (fields[i]?.deviceId == deviceId) mine |= 1 << i;
+    }
+    final project = _backend?.projection;
+    if (project != null) {
+      final code = project(
+        at,
+        bundle ?? -1,
+        fields[0]?.milliseconds ?? -1,
+        fields[1]?.milliseconds ?? -1,
+        fields[2]?.milliseconds ?? -1,
+        unchanged | (mine << 3) | (renew ? 64 : 0),
+      );
+      return code < 0 || code & ~unchanged != 0 ? 0 : code;
+    }
+    if (!renew && absent && at == bundle) return unchanged;
+    var mask = 0;
+    for (var i = 0; i < fields.length; i++) {
+      if (fields[i]?.milliseconds == offered.millisecondsSinceEpoch &&
+          offered.microsecond == 0) {
+        mask |= unchanged & mine & (1 << i);
+      }
+    }
+    return mask;
+  }
 
   static HybridClock next({
     required int now,

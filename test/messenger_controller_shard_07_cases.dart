@@ -1726,6 +1726,58 @@ void registerMessengerControllerShard07() {
       expect(alice.groups.single.profileRevision - start, 4);
     });
 
+    test('reset retires a delayed group profile update', () async {
+      final network = _FakeCarrierNetwork();
+      final relay = _FakeRelayClient();
+      var now = DateTime.now().toUtc();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        nowProvider: () => now,
+      );
+      addTearDown(alice.dispose);
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(bob.dispose);
+      await network.join(
+        alice,
+        'alice@chat.example',
+        kind: TransportKind.deltaChat,
+      );
+      await _pairControllers(alice, bob);
+      final people = [alice, bob];
+      await settle(people);
+      await alice.createGroup(title: 'G', members: alice.contacts);
+      await settle(people);
+      final revision = alice.groups.single.profileRevision;
+      for (final share in [true, false, true]) {
+        await alice.updateShareIdentifyingCarriersWithGroups(share);
+        await settle(people);
+      }
+      expect(alice.groups.single.profileRevision, revision + 3);
+      // A unique remaining interval identifies this timer among app timers.
+      const offset = Duration(microseconds: 4317);
+      now = now.add(offset);
+      final timers = <Timer>[];
+      await runZoned(() async {
+        await alice.updateShareIdentifyingCarriersWithGroups(false);
+        await settle(people);
+      }, zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, delay, callback) {
+          final timer = parent.createTimer(zone, delay, callback);
+          if (delay == const Duration(minutes: 1) - offset) timers.add(timer);
+          return timer;
+        },
+      ));
+      expect(alice.groups.single.profileRevision, revision + 3);
+      expect(timers, hasLength(1));
+      expect(timers.single.isActive, isTrue);
+      await alice.resetIdentity();
+      expect(timers.single.isActive, isFalse);
+    });
+
     test('a mutual add works over a carrier alone', () async {
       final network = _FakeCarrierNetwork();
       final relay = _FakeRelayClient();

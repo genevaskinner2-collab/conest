@@ -8,6 +8,8 @@ import 'telegram_spoilers.dart';
 typedef _Native = Int32 Function(Pointer<Uint8>, Size, Uint8, Int64, Int64);
 typedef _Projection = int Function(Pointer<Uint8>, int, int, int, int);
 
+typedef _CreateNative = Uint8 Function(Pointer<Uint16>, Size, Size);
+typedef _Create = int Function(Pointer<Uint16>, int, int);
 typedef TelegramPollOption = ({
   int index,
   String id,
@@ -71,6 +73,71 @@ final class TelegramPoll {
       final a = options[i];
       final b = other.options[i];
       if (a.index != b.index || a.id != b.id || a.text != b.text) return false;
+    }
+    return true;
+  }
+
+  static final _create = _loadCreate();
+  static bool get nativeCreate => _create != null;
+  static _Create? _loadCreate() {
+    const symbol = 'conest_telegram_poll_create_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_CreateNative, _Create>(symbol, isLeaf: true);
+  }
+
+  /// Check the exact post-filter text and the latest provider option limit.
+  /// Input is the question followed by one entry for each answer.
+  static bool validInput(List<String> fields, {int limit = 10}) {
+    if (fields.length < 3 ||
+        fields.length > 11 ||
+        limit < 2 ||
+        fields.first.length > 510 ||
+        fields.skip(1).any((item) => item.length > 200)) {
+      return false;
+    }
+    final native = _create;
+    if (native != null) {
+      return using((arena) {
+        final units = fields.fold<int>(0, (n, item) => n + 1 + item.length);
+        final data = arena<Uint16>(units);
+        final words = data.asTypedList(units);
+        var at = 0;
+        for (final item in fields) {
+          words[at++] = item.length;
+          words.setRange(at, at + item.length, item.codeUnits);
+          at += item.length;
+        }
+        return native(data, units, limit > 10 ? 10 : limit) == 1;
+      });
+    }
+    if (fields.length - 1 > limit) return false;
+    final seen = <String>{};
+    for (final (i, field) in fields.indexed) {
+      if (i != 0 && !seen.add(field)) return false;
+      var count = 0;
+      var content = false;
+      for (final c in field.runes) {
+        if (++count > (i == 0 ? 255 : 100) ||
+            c < 0x20 ||
+            c >= 0x7f && c <= 0x9f ||
+            c == 0x2028 ||
+            c == 0x2029 ||
+            c >= 0xd800 && c <= 0xdfff) {
+          return false;
+        }
+        // Match Unicode White_Space after excluding line breaks and controls.
+        if (c != 0x20 &&
+            c != 0xa0 &&
+            c != 0x1680 &&
+            (c < 0x2000 || c > 0x200a) &&
+            c != 0x202f &&
+            c != 0x205f &&
+            c != 0x3000) {
+          content = true;
+        }
+      }
+      if (!content) return false;
     }
     return true;
   }

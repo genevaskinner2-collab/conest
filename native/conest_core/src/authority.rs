@@ -154,6 +154,41 @@ impl DeviceEvidence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountDelivery {
+    pub best: u8,
+    pub gateways: u8,
+}
+
+/// Reduce the distinct receipt states of one member account. For display,
+/// include every original recipient. For slow-route election, include only
+/// original recipients still active at the time of this send attempt.
+pub fn account_delivery(states: u8) -> Option<AccountDelivery> {
+    const PENDING: u8 = 1;
+    const LOCAL: u8 = 2;
+    const RELAYED: u8 = 4;
+    const DELIVERED: u8 = 8;
+    const READ: u8 = 16;
+    const CANCELED: u8 = 32;
+    const FAILED: u8 = 64;
+    if states & 128 != 0 {
+        return None;
+    }
+    let best = [READ, DELIVERED, RELAYED, LOCAL, PENDING, FAILED, CANCELED]
+        .into_iter()
+        .find(|bit| states & bit != 0)
+        .unwrap_or(0);
+    // Within the grace period a confirmed copy can pass the text on.
+    // Otherwise elect by route quality among the remaining live offers.
+    let confirmed = states & (DELIVERED | READ);
+    let gateways = if confirmed != 0 {
+        confirmed
+    } else {
+        states & (PENDING | LOCAL | RELAYED)
+    };
+    Some(AccountDelivery { best, gateways })
+}
+
 /// One page of already verified, visible mutations for the same target.
 /// Order is ascending (lamport, device, sequence, event). Keep the last
 /// eligible edit and deletion independently, so a later edit cannot undo
@@ -598,6 +633,25 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_receipts_select_a_single_progress_state_and_only_live_gateways() {
+        for states in 0u8..=127 {
+            let result = account_delivery(states).unwrap();
+            let best = [32, 64, 1, 2, 4, 8, 16]
+                .iter()
+                .fold(0, |found, bit| if states & bit != 0 { *bit } else { found });
+            assert_eq!(result.best, best);
+            assert_eq!(result.gateways & !states, 0);
+            assert_eq!(result.gateways & 96, 0);
+            if states & 24 != 0 {
+                assert_eq!(result.gateways, states & 24);
+            } else {
+                assert_eq!(result.gateways, states & 7);
+            }
+        }
+        assert_eq!(account_delivery(128), None);
+    }
 
     #[test]
     fn a_listed_device_cannot_override_a_revocation_or_substitute_an_identity() {

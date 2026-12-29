@@ -65,6 +65,30 @@ final class _GroupJoin {
   bool resumeRequested = false;
 }
 
+/// Only keep recipient identities and whether the first attempt failed.
+/// The current list, current membership and live routes are read at send time.
+typedef _AnnouncementTarget = ({String account, bool retry});
+typedef _DeferredAnnouncement = ({
+  Object session,
+  String device,
+  String account,
+  Map<String, _AnnouncementTarget> recipients,
+});
+
+final class _GroupAnnouncementBacklog {
+  final waiting = <String, _DeferredAnnouncement>{};
+  final ready = <String, _DeferredAnnouncement>{};
+  Object generation = Object();
+  int running = 0;
+
+  void retire() {
+    generation = Object();
+    waiting.clear();
+    ready.clear();
+    running = 0;
+  }
+}
+
 /// A slow send must not lose a newer list. At most one successor is
 /// needed, since each signed list includes all prior revocations.
 final class _GroupAnnouncement {
@@ -1454,7 +1478,7 @@ extension GroupAccountsController on MessengerController {
         ids.add(event.eventId);
       }
       // A stream of imports must not keep restarting the first wait.
-      _passOnTimers[key] ??= Timer(delay + _haveDelay, () => _flushPassOn(key));
+      _armGroupPassOn(key, delay + _haveDelay);
     }
     // Tell the siblings this device has what it was told of, so they do not
     // poke it.
@@ -1496,14 +1520,35 @@ extension GroupAccountsController on MessengerController {
     _catchUpNeeded.add(key);
   }
 
-  /// One coalesced retry after a fresh reach report, even when no newer
-  /// event ever arrives. No transport wait on the inbound path.
-  void _resumeGroupPassOn(String peer) {
-    if (_disposed || _catchUpNeeded.isEmpty) return;
+  bool get _groupPassOnOnline =>
+      !_disposed &&
+      conestActive &&
+      _networkCostClass != NetworkCostClass.offline;
+
+  void _armGroupPassOn(String key, Duration delay) {
+    if (_passOnTimers.containsKey(key)) return;
+    if (!_groupPassOnOnline || _passOnTimers.length >= _maxPassOnQueues) {
+      _passOnQueue.remove(key);
+      _markGroupCatchUp(key);
+      return;
+    }
+    late final Timer timer;
+    timer = Timer(delay, () {
+      if (!identical(_passOnTimers[key], timer)) return;
+      _passOnTimers.remove(key);
+      unawaited(_flushPassOn(key));
+    });
+    _passOnTimers[key] = timer;
+  }
+
+  /// A fresh connection can restore a sibling-only path even when sharing
+  /// contact reach reports is disabled. Schedule at most one retry per pair.
+  void _resumeGroupPassOn([String? peer]) {
+    if (!_groupPassOnOnline || _catchUpNeeded.isEmpty) return;
     for (final key in _catchUpNeeded) {
       if (_passOnTimers.length >= _maxPassOnQueues) break;
-      if ((jsonDecode(key) as List).last == peer) {
-        _passOnTimers[key] ??= Timer(Duration.zero, () => _flushPassOn(key));
+      if (peer == null || (jsonDecode(key) as List).last == peer) {
+        _armGroupPassOn(key, Duration.zero);
       }
     }
   }
@@ -1511,7 +1556,11 @@ extension GroupAccountsController on MessengerController {
   bool _isCurrentSibling(String groupId, String peer) {
     if (_disposed) return false;
     final group = _groupById(groupId);
-    return group != null && _siblingsInGroup(group).contains(peer);
+    if (group == null || !_siblingsInGroup(group).contains(peer)) return false;
+    final revoked = accountDevices?.revoked;
+    return revoked == null ||
+        (!revoked.containsKey(peer) &&
+            !revoked.containsKey(identity?.deviceId));
   }
 
   RouteScore _routeScoreFor(String deviceId, DateTime now) {
@@ -1539,7 +1588,7 @@ extension GroupAccountsController on MessengerController {
   Future<void> _flushHave(String key) async {
     _haveTimers.remove(key);
     final ids = _haveQueue.remove(key);
-    if (_disposed || ids == null || ids.isEmpty) return;
+    if (!_groupPassOnOnline || ids == null || ids.isEmpty) return;
     final parts = (jsonDecode(key) as List).cast<String>();
     if (!_isCurrentSibling(parts.first, parts.last)) return;
     try {
@@ -1555,7 +1604,6 @@ extension GroupAccountsController on MessengerController {
   }
 
   Future<void> _flushPassOn(String key) async {
-    _passOnTimers.remove(key);
     final ids = _passOnQueue.remove(key);
     final catchUp = _catchUpNeeded.remove(key);
     if (_disposed) return;
@@ -1570,6 +1618,12 @@ extension GroupAccountsController on MessengerController {
         if (!theyHave.contains(id)) id,
     ];
     if (wanted.isEmpty && !catchUp) return;
+    if (!_groupPassOnOnline) {
+      _markGroupCatchUp(key);
+      return;
+    }
+    final history = _groupHistoryService;
+    final revision = history?.connectionRevision;
     try {
       await _groupHistory.send(groupId, sibling, {
         'version': 1,
@@ -1579,8 +1633,15 @@ extension GroupAccountsController on MessengerController {
       });
     } catch (_) {
       if (identical(session, _contactApprovalOwner) &&
+          identical(history, _groupHistoryService) &&
           _isCurrentSibling(groupId, sibling)) {
         _markGroupCatchUp(key);
+        // Connectivity may have changed before this failure returned.
+        // Retry on that new connection only, never on a stationary link.
+        if (history != null &&
+            !identical(revision, history.connectionRevision)) {
+          _armGroupPassOn(key, Duration.zero);
+        }
       }
     }
   }
@@ -1680,8 +1741,7 @@ extension GroupAccountsController on MessengerController {
     String deviceId,
     ChatMessage message,
   ) =>
-      message.groupHistoryEventId != null &&
-      !message.groupHistoryClaimed &&
+      message.verifiedGroupHistoryEventId != null &&
       message.groupFile == null &&
       accountHasRead(group, deviceId, message.recipientStates);
 
@@ -1699,21 +1759,21 @@ extension GroupAccountsController on MessengerController {
       return true;
     }
     // A live-only message cannot be recovered through a journal poke.
-    if (message.groupHistoryEventId == null || message.groupHistoryClaimed) {
-      return false;
-    }
+    if (message.verifiedGroupHistoryEventId == null) return false;
     final entry = group.accountOf(contact.deviceId);
     if (entry == null) return false;
-    final devices = [
-      for (final id in group.activeMemberDeviceIds)
-        if (group.memberProfileFor(id)?.accountId == entry.accountId) id,
-    ];
-    if (devices.length < 2) return false;
     final now = _now().toUtc();
     final age = now.difference(message.createdAt.toUtc());
     if (age.isNegative || age >= _gatewayGrace) return false;
     final score = _routeScoreFor(contact.deviceId, now);
     if (score.direct && !_assumeSlowRoutes) return false;
+    final devices = groupAccountGateways(
+      group,
+      entry.accountId,
+      message.recipientStates,
+    );
+    if (devices.isEmpty) return false;
+    if (devices.length == 1) return devices.single != contact.deviceId;
     final gateway = electGateway('${group.groupId}|${entry.accountId}', {
       for (final id in devices) id: _routeScoreFor(id, now),
     });
@@ -1902,14 +1962,61 @@ extension GroupAccountsController on MessengerController {
     Future<void> Function(String, Map<String, Object?>) send,
   ) => _queueAnnouncement(groupId, send: send);
 
+  @visibleForTesting
+  Set<String> waitingForDeviceListForTesting(String groupId) {
+    final backlog = _groupAnnouncementBacklog;
+    return {
+      ...?backlog.waiting[groupId]?.recipients.keys,
+      ...?backlog.ready[groupId]?.recipients.keys,
+    };
+  }
+
+  /// Promote parked recipients exactly once on a new connection. Keep
+  /// failures of this pass out of the ready queue until the next change.
+  void _resumeGroupAnnouncements() {
+    final backlog = _groupAnnouncementBacklog;
+    backlog.ready.addAll(backlog.waiting);
+    backlog.waiting.clear();
+    _drainGroupAnnouncements();
+  }
+
+  void _drainGroupAnnouncements() {
+    final backlog = _groupAnnouncementBacklog;
+    final generation = backlog.generation;
+    while (_groupPassOnOnline &&
+        backlog.running < 2 &&
+        backlog.ready.isNotEmpty) {
+      final id = backlog.ready.keys.first;
+      final retry = backlog.ready.remove(id)!;
+      backlog.running++;
+      unawaited(
+        _queueAnnouncement(id, retry: retry).whenComplete(() {
+          if (!identical(generation, backlog.generation)) return;
+          backlog.running--;
+          _drainGroupAnnouncements();
+        }),
+      );
+    }
+  }
+
   Future<void> _queueAnnouncement(
     String groupId, {
     Future<void> Function(String, Map<String, Object?>)? send,
+    _DeferredAnnouncement? retry,
   }) async {
     final session = _contactApprovalOwner;
     final me = identity;
     final group = _groupById(groupId);
     if (_disposed || session == null || me == null || group == null) return;
+    if (retry != null &&
+        (!identical(session, retry.session) ||
+            me.deviceId != retry.device ||
+            me.accountId != retry.account)) {
+      return;
+    }
+    final backlog = _groupAnnouncementBacklog;
+    backlog.waiting.remove(groupId);
+    backlog.ready.remove(groupId);
     final active = _announcing[groupId];
     if (active != null && identical(session, active.session)) {
       active.offer(me, group);
@@ -1920,15 +2027,47 @@ extension GroupAccountsController on MessengerController {
     bool current() =>
         !_disposed &&
         identical(session, _contactApprovalOwner) &&
+        identity?.deviceId == me.deviceId &&
+        identity?.accountId == me.accountId &&
         identical(work, _announcing[groupId]);
     try {
+      var targets = retry?.recipients;
       while (current() && work.pending) {
         work.pending = false;
+        if (_loadingGroupHistory != null || _closingGroupHistory != null) {
+          return;
+        }
+        final history = _groupHistory;
+        final connection = history.connectionRevision;
+        final missed = <String, _AnnouncementTarget>{};
         await _announceDeviceListNow(
           groupId,
           () => current() && !work.pending,
           send,
+          connection: connection,
+          targets: targets,
+          missed: missed,
         );
+        targets = null;
+        if (!current() ||
+            work.pending ||
+            missed.isEmpty ||
+            !identical(history, _groupHistoryService)) {
+          continue;
+        }
+        // Reconnect may have happened while a transport was failing.
+        if (_groupPassOnOnline &&
+            !identical(connection, history.connectionRevision)) {
+          targets = missed;
+          work.pending = true;
+        } else {
+          backlog.waiting[groupId] = (
+            session: session,
+            device: me.deviceId,
+            account: me.accountId,
+            recipients: missed,
+          );
+        }
       }
     } finally {
       if (identical(work, _announcing[groupId])) _announcing.remove(groupId);
@@ -1938,8 +2077,11 @@ extension GroupAccountsController on MessengerController {
   Future<void> _announceDeviceListNow(
     String groupId,
     bool Function() active,
-    Future<void> Function(String, Map<String, Object?>)? send,
-  ) async {
+    Future<void> Function(String, Map<String, Object?>)? send, {
+    required Object connection,
+    required Map<String, _AnnouncementTarget>? targets,
+    required Map<String, _AnnouncementTarget> missed,
+  }) async {
     try {
       final group = _groupById(groupId);
       final me = _snapshot.identity;
@@ -1976,30 +2118,45 @@ extension GroupAccountsController on MessengerController {
             now.hasActiveMember(me.deviceId);
       }
 
-      final payload = <String, Object?>{
-        'version': 1,
-        'groupId': groupId,
-        'type': 'devices',
-        'lists': [list.toJson()],
-        'announce': _groupProfileForIdentity(me).toJson(),
-        // The account's other devices, with the routes this device knows for
-        // them, so a new device is reachable as soon as it is listed.
-        'siblings': [
-          for (final device in ownDevices.take(8))
-            _groupProfileForContact(device).toJson(),
-        ],
-        if (!mine && me.accountUpgrade != null) 'upgrade': me.accountUpgrade,
-        if (mine) 'cutoffs': await _cutoffsFor(group, me, list, current),
-      };
+      final payload = !_groupPassOnOnline
+          ? null
+          : <String, Object?>{
+              'version': 1,
+              'groupId': groupId,
+              'type': 'devices',
+              'lists': [list.toJson()],
+              'announce': _groupProfileForIdentity(me).toJson(),
+              // The account's other devices, with the routes this device knows for
+              // them, so a new device is reachable as soon as it is listed.
+              'siblings': [
+                for (final device in ownDevices.take(8))
+                  _groupProfileForContact(device).toJson(),
+              ],
+              if (!mine && me.accountUpgrade != null)
+                'upgrade': me.accountUpgrade,
+              if (mine) 'cutoffs': await _cutoffsFor(group, me, list, current),
+            };
       for (final device in group.activeMemberDeviceIds.take(64)) {
         if (!current()) return;
         final live = _groupById(groupId)!;
-        if (device == me.deviceId || !live.hasActiveMember(device)) continue;
+        if (device == me.deviceId ||
+            list.revoked.containsKey(device) ||
+            !live.hasActiveMember(device)) {
+          continue;
+        }
         final profile = live.memberProfileFor(device);
+        final target = targets?[device];
         if (profile == null ||
+            (targets != null && target?.account != profile.accountId) ||
             !profile.featureCapabilities.contains(
               ApplicationCapability.groupAccountsV1,
             )) {
+          continue;
+        }
+        if (payload == null ||
+            !_groupPassOnOnline ||
+            !identical(connection, history.connectionRevision)) {
+          missed[device] = target ?? (account: profile.accountId, retry: false);
           continue;
         }
         try {
@@ -2009,7 +2166,14 @@ extension GroupAccountsController on MessengerController {
             await send(device, payload);
           }
         } catch (error) {
-          // Unreachable now: it gets the list with the next announcement.
+          // One reconnect retry after an attempted send. An explicit
+          // refusal, cancellation or exhausted allowance is final.
+          if (target?.retry != true &&
+              error is! NoAllowedRouteException &&
+              error is! TransportSendCancelled &&
+              error is! LimiterRefused) {
+            missed[device] = (account: profile.accountId, retry: true);
+          }
           appendDebugLog('Device list not sent to $device: $error');
         }
       }
@@ -2087,7 +2251,7 @@ extension GroupAccountsController on MessengerController {
 
   /// Re-arms the writers after a start or a change of mode: the 24 hour
   /// wake for new devices of admin accounts comes from the stored times.
-  void _rearmOwnerWriters() {
+  void _rearmOwnerWriters({required bool online}) {
     final parked = {
       for (final entry in _snapshot.parkedSiblingEnvelopes) entry.conversationId,
     };
@@ -2095,6 +2259,7 @@ extension GroupAccountsController on MessengerController {
       _scheduleOwnerWriter(group.groupId);
       if (parked.contains(group.groupId)) _replaySiblingParked(group.groupId);
     }
+    if (online && _groupPassOnOnline) _resumeGroupAnnouncements();
   }
 
   bool _sameUpgrade(
@@ -3395,6 +3560,7 @@ extension GroupAccountsController on MessengerController {
     _lastOwnerRecordAt.clear();
     _lastMergeAt.clear();
     _announcing.clear();
+    _groupAnnouncementBacklog.retire();
     _announcedFor.clear();
     _clearPendingJoins();
     _replayingSiblings.clear();

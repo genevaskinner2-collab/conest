@@ -1538,6 +1538,58 @@ void registerMessengerControllerShard17() {
         },
       );
 
+      test('a repeated refusal survives restart and delayed withdrawal', () async {
+        final vault = _MemoryVaultStore();
+        final relay = _FakeRelayClient();
+        var now = DateTime.utc(2026, 12, 29);
+        final alice = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: vault,
+          nowProvider: () => now,
+        );
+        final bob = await _createController(
+          relayClient: relay,
+          displayName: 'Bob',
+          nowProvider: () => now,
+        );
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final id = bob.identity!.deviceId;
+        final policy = ContentRoutingPreset.messagesOnly.refusals;
+        now = now.add(const Duration(minutes: 10));
+        alice.applyPeerContentRefusalsForTesting(id, policy.toJson(), sentAt: now);
+        now = now.add(const Duration(minutes: 2));
+        alice.applyPeerContentRefusalsForTesting(id, policy.toJson(), sentAt: now);
+        await alice.flushPendingChanges();
+        final encoded = jsonEncode((await vault.load()).toJson());
+        final restored = _MemoryVaultStore();
+        await restored.save(VaultSnapshot.fromJson(jsonDecode(encoded)));
+        final again = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Alice',
+          vaultStore: restored,
+          nowProvider: () => now,
+          createIdentity: false,
+        );
+        addTearDown(again.dispose);
+        expect(again.reachabilityRecordFor(id)?.refusalObservation?.at, now);
+        again.applyPeerContentRefusalsForTesting(
+          id,
+          const {},
+          sentAt: now.subtract(const Duration(minutes: 1)),
+        );
+        expect(again.contacts.single.peerContentRefusals, policy);
+        now = now.add(const Duration(minutes: 1));
+        again.applyPeerContentRefusalsForTesting(id, {'lan': 1}, sentAt: now);
+        expect(again.contacts.single.peerContentRefusals, policy);
+        again.applyPeerContentRefusalsForTesting(id, const {}, sentAt: now);
+        expect(again.contacts.single.peerContentRefusals, ContentRefusals.none);
+        await again.removeContact(id, notifyPeer: false);
+        expect(again.reachabilityRecordFor(id), isNull);
+      });
+
       test('an older refusal list arriving late changes nothing', () async {
         final relayClient = _FakeRelayClient();
         final alice = await _createController(

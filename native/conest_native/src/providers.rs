@@ -221,16 +221,33 @@ pub extern "C" fn conest_provider_dispatch_v1(
     idle_ms: i64,
     stall_ms: i64,
 ) -> i64 {
-    use conest_core::providers::{RelayDispatch, relay_dispatch};
-    if total < 0 || served < 0 || !(0..=1).contains(&blocked) || idle_ms < 0 || stall_ms < 0 {
+    if !(0..=1).contains(&blocked) {
         return 0;
     }
-    match relay_dispatch(
+    conest_provider_dispatch_v2(total, served, -blocked, idle_ms, stall_ms)
+}
+
+/// available_ms = -1 requires an external change. A nonnegative value
+/// bounds how soon the first eligible pinned server can accept work.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_dispatch_v2(
+    total: i64,
+    served: i64,
+    available_ms: i64,
+    idle_ms: i64,
+    stall_ms: i64,
+) -> i64 {
+    use conest_core::providers::{RelayDispatch, relay_dispatch_after};
+    if total < 0 || served < 0 || available_ms < -1 || idle_ms < 0 || stall_ms < 0 {
+        return 0;
+    }
+    match relay_dispatch_after(
         total as u64,
         served as u64,
-        blocked == 1,
+        available_ms == -1,
         idle_ms as u64,
         stall_ms as u64,
+        available_ms.max(0) as u64,
     ) {
         RelayDispatch::Stop => 0,
         RelayDispatch::WaitForChange => -1,
@@ -318,6 +335,13 @@ mod tests {
     #[test]
     fn relay_dispatch_commands_and_delays_are_disjoint() {
         use super::conest_provider_dispatch_v1 as dispatch;
+        use super::conest_provider_dispatch_v2 as after;
+        assert_eq!(after(2, 0, -2, 0, 1), 0);
+        assert_eq!(after(2, 0, -1, 0, 1), -1);
+        assert_eq!(after(2, 0, 0, 0, 1), -2);
+        assert_eq!(after(2, 0, 90, 0, 1), 90);
+        assert_eq!(after(2, 1, 90, 1, 1), 90);
+        assert_eq!(after(2, 2, 90, 1, 1), 0);
         assert_eq!(dispatch(2, 0, 0, 0, 1), -2);
         assert_eq!(dispatch(2, 1, 1, 5, 1), -1);
         assert_eq!(dispatch(2, 1, 0, 5, 1), -3);

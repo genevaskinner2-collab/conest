@@ -1,5 +1,11 @@
 part of '../messenger_controller.dart';
 
+final class _MountedCableFile {
+  _MountedCableFile(this.entry);
+  final LinkEntry entry;
+  bool interrupted = false;
+}
+
 extension _CableController on MessengerController {
   CableLinks? _createCableLinks() {
     final environment = _cableLinkEnvironment;
@@ -25,6 +31,7 @@ extension _CableController on MessengerController {
       pingListens: environment.pingListens,
       enabled: () => _cableLinksActive,
       isKnownDevice: _isCableContact,
+      contactAuthority: _cableContactAuthority,
       groupAuthority: _groupCableProof,
       buildPing: _cablePingPayloads,
       feedBeacon: (datagram, ifIndex) =>
@@ -99,6 +106,53 @@ extension _CableController on MessengerController {
     );
     return policy == TransportPolicy.automatic ||
         policy == TransportPolicy.preferred;
+  }
+
+  static final _pairings = Expando<({Object owner, Object grant})>();
+
+  /// New profile and contact rows can reuse an address and both keys.
+  /// Keep only the pairing fields, never an old routing or profile object.
+  Object? _cableContactAuthority(String deviceId) {
+    final peer = _relayContact(deviceId);
+    if (peer == null) return null;
+    final owner = _contactApprovalGeneration;
+    final cached = _pairings[peer];
+    if (cached != null && identical(cached.owner, owner)) return cached.grant;
+    final grant = (
+      owner,
+      peer.accountId,
+      peer.publicKeyBase64,
+      peer.signingPublicKeyBase64,
+      peer.ownDevice,
+      peer.accountKeyBase64,
+      peer.accountAnchorDeviceId,
+      peer.trustedAt,
+      peer.revivedAt,
+    );
+    _pairings[peer] = (owner: owner, grant: grant);
+    return grant;
+  }
+
+  bool _cableRouteCurrent(PeerEndpoint route, String recipientDeviceId) =>
+      route.kind != PeerRouteKind.lan ||
+      CableLinks.routeCurrent(_cable, route, recipientDeviceId);
+
+  static final _mountedCableFiles = Expando<_MountedCableFile>();
+
+  bool _cableFileCurrent(LanDirectEndpoint endpoint) {
+    final binding = _mountedCableFiles[endpoint];
+    if (binding == null) return true;
+    final entry = binding.entry;
+    final links = _cable;
+    if (links == null || links.isGroupEntry(entry)) return false;
+    final ports = links.filePortsFor(entry, mounted: true);
+    final current =
+        ports != null &&
+        entry.address == endpoint.host &&
+        ports.direct == endpoint.port &&
+        (ports.binary ?? 0) == endpoint.binaryBlockVersion;
+    if (!current) binding.interrupted = true;
+    return current;
   }
 
   Future<Uint8List?> _sealedCableDiscovery(bool reply) async {
@@ -196,7 +250,7 @@ extension _CableController on MessengerController {
     _routeHealthTracker.recordSuccess(
       entry.route,
       fetch: false,
-      latency: const Duration(milliseconds: 5),
+      latency: _cable?.probeElapsed(entry),
     );
     if (_cable?.isGroupEntry(entry) != true) {
       _seedCableLanDirect(entry);
@@ -239,15 +293,22 @@ extension _CableController on MessengerController {
       // An authenticated proof, unlike a repeated offer hint, retires
       // a reachability probe started against the previous endpoint.
       existing.successGeneration++;
+      final binding = _mountedCableFiles[existing];
+      if (binding != null && binding.interrupted) {
+        binding.interrupted = false;
+        if (resume) _cablePeerChanged(entry.deviceId);
+      }
       return;
     }
     if (action == CableEndpoint.install && direct != null) {
-      _peerLanDirect[entry.deviceId] = LanDirectEndpoint(
+      final endpoint = LanDirectEndpoint(
         host: entry.address,
         port: direct,
         cachedAt: DateTime.now().toUtc(),
         binaryBlockVersion: ports?.binary ?? 0,
       );
+      _mountedCableFiles[endpoint] = _MountedCableFile(entry);
+      _peerLanDirect[entry.deviceId] = endpoint;
       appendDebugLog(
         'Cable LAN-direct endpoint for ${entry.deviceId}: '
         '${entry.address}:$direct.',

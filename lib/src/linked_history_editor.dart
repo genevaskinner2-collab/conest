@@ -304,7 +304,7 @@ final class SavedHistoryRequest {
         c._deferredReplies.containsKey(peer) ||
         c._historyWaits.isNotEmpty ||
         c._historyAsked.values.any((asks) => asks.contains('saved')) ||
-        c._historyQueue.values.any((queue) => queue.contains('saved')) ||
+        c._historyQueue.values.any((queue) => queue.containsKey('saved')) ||
         (c._historyTaken['saved'] ?? 0) +
                 MessengerController.historyPageMessages * 2 >
             MessengerController._historyMaxSaved) {

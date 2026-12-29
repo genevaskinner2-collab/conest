@@ -155,6 +155,12 @@ class LinkPreviewException implements Exception {
   String toString() => 'LinkPreviewException: $message';
 }
 
+typedef LinkPreviewProxy = ({int port, String user, String password});
+typedef LinkPreviewRoute = ({
+  LinkPreviewProxy? viaTor,
+  bool Function() current,
+});
+
 /// Fetches previews within the limits above.
 class LinkPreviewFetcher {
   LinkPreviewFetcher({
@@ -200,7 +206,33 @@ class LinkPreviewFetcher {
   /// When set, requests go through Tor (a local HTTP CONNECT proxy, see
   /// TorApi.openWebProxy): https only, names looked up by the Tor exit
   /// (none here), the site sees the exit, not this device.
-  ({int port, String user, String password})? viaTor;
+  LinkPreviewProxy? _viaTor;
+  LinkPreviewRoute? get _request => Zone.current[this] as LinkPreviewRoute?;
+  LinkPreviewProxy? get viaTor {
+    final request = _request;
+    return request == null ? _viaTor : request.viaTor;
+  }
+
+  set viaTor(LinkPreviewProxy? value) => _viaTor = value;
+
+  /// Carry one route through redirects, alternate services and thumbnails.
+  /// A request-local scope also preserves custom fetcher overrides.
+  Future<LinkPreview?> fetchFor(
+    Uri url, {
+    required LinkPreviewRoute route,
+    required int maxImage,
+    required DateTime Function() now,
+  }) => runZoned(
+    () => fetch(url, maxImage: maxImage, now: now),
+    zoneValues: {this: route},
+  );
+
+  void _requireActive() {
+    if (_request?.current() == false) {
+      throw const LinkPreviewException('Preview request retired.');
+    }
+  }
+
   final SecurityContext? _securityContext;
 
   /// The preview of [url]; null when the page has nothing to show. Throws
@@ -211,6 +243,7 @@ class LinkPreviewFetcher {
     DateTime Function() now = DateTime.now,
   }) async {
     final page = await _get(url, accept: _isHtml, maxBytes: maxPageBytes);
+    _requireActive();
     // Off the UI thread: half a megabyte of markup can take a while.
     final tags = await compute(_parseInBackground, (
       page.body,
@@ -224,11 +257,13 @@ class LinkPreviewFetcher {
           accept: (type) => type.startsWith('image/'),
           maxBytes: maxImage,
         );
+        _requireActive();
         thumbnail = await makeLinkPreviewThumbnail(picture.body);
       } catch (_) {
         // A page without its picture is still a preview.
       }
     }
+    _requireActive();
     final preview = LinkPreview(
       url: page.url,
       fetchedAt: now().toUtc(),
@@ -250,6 +285,7 @@ class LinkPreviewFetcher {
   }) async {
     var current = url;
     for (var hop = 0; hop <= maxRedirects; hop++) {
+      _requireActive();
       if (current.scheme != 'http' && current.scheme != 'https') {
         throw const LinkPreviewException('not an http(s) link');
       }
@@ -267,6 +303,7 @@ class LinkPreviewFetcher {
       final address = tor == null
           ? await _checkedAddress(current.host)
           : await _checkedLiteral(current.host);
+      _requireActive();
       final client = HttpClient(context: _securityContext)
         ..connectionTimeout = timeout
         ..idleTimeout = const Duration(seconds: 1)
@@ -292,6 +329,7 @@ class LinkPreviewFetcher {
           final port = uri.hasPort
               ? uri.port
               : (uri.scheme == 'https' ? 443 : 80);
+          _requireActive();
           final task = await Socket.startConnect(address, port);
           if (uri.scheme != 'https') return task;
           return ConnectionTask.fromSocket(
@@ -308,6 +346,7 @@ class LinkPreviewFetcher {
       }
       try {
         final request = await client.getUrl(current).timeout(timeout);
+        _requireActive();
         request
           ..followRedirects = false
           ..headers.set(HttpHeaders.acceptHeader, 'text/html,image/*;q=0.8')
@@ -353,6 +392,7 @@ class LinkPreviewFetcher {
         }
         final body = BytesBuilder(copy: false);
         await for (final chunk in response.timeout(timeout)) {
+          _requireActive();
           final room = maxBytes - body.length;
           if (room <= 0) break;
           body.add(chunk.length <= room ? chunk : chunk.sublist(0, room));

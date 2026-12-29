@@ -1,5 +1,7 @@
 part of 'messenger_controller.dart';
 
+typedef _HistoryCandidate = ({String subject, String? scope});
+
 // One optional journal inside the existing encrypted snapshot. A legacy save
 // may discard it. With no journal, a fresh pull must be explicitly initiated.
 // No envelope, message body, bearer credential or timer is serialized.
@@ -28,13 +30,17 @@ extension _HistoryRecovery on MessengerController {
     ]);
   }
 
+  // Only immutable identity fields are cached. Every authorization and
+  // active membership decision is reevaluated against the current profile.
+  static final _historySubjects = Expando<String>();
+
   String? _historyBinding(String chat) {
     if (!_ownSyncAllowsHistory(chat)) return null;
     if (chat == 'saved') return 'saved';
     if (chat.startsWith('group:')) {
       final group = _historyGroup(chat.substring(6));
       if (group == null || !isActiveInGroup(group)) return null;
-      return _historyStamp([
+      return _historySubjects[group] ??= _historyStamp([
         chat,
         group.ownerDeviceId,
         group.membershipVersion,
@@ -45,13 +51,79 @@ extension _HistoryRecovery on MessengerController {
         !MessengerController._historyContactEligible(contact)) {
       return null;
     }
-    return _historyStamp([
+    return _historySubjects[contact] ??= _historyStamp([
       chat,
       contact.accountId,
       contact.publicKeyBase64,
       contact.signingPublicKeyBase64,
       contact.revivedAt?.microsecondsSinceEpoch,
     ]);
+  }
+
+  void _queueHistory(String peer, List<String> chats) {
+    final active = _historyAsked.putIfAbsent(peer, () => <String>{});
+    final queue = _historyQueue[peer] ??= {};
+    _appendHistoryQueue(
+      peer, _historyScope(peer), active.length, active, queue, chats,
+      HistoryOrigin.catalog,
+    );
+    _historyModified = true;
+    _pumpHistory(peer);
+  }
+
+  void _appendHistoryQueue(
+    String peer,
+    String? scope,
+    int active,
+    Set<String> claimed,
+    Map<String, _HistoryCandidate> queue,
+    List names,
+    HistoryOrigin origin, {
+    List? subjects,
+  }) {
+    if (origin == HistoryOrigin.checkpoint &&
+        (subjects == null || subjects.length != names.length)) {
+      return;
+    }
+    final seen = Set.of(claimed);
+    final end = min(names.length, MessengerController._maxHistoryChats);
+    for (var start = 0; start < end; start += 32) {
+      final count = min(32, end - start);
+      final bindings = List<String?>.filled(count, null);
+      var eligible = 0;
+      var occupied = 0;
+      var matching = 0;
+      var saved = 0;
+      for (var i = 0; i < count; i++) {
+        final chat = names[start + i];
+        if (chat is! String || chat.isEmpty || chat.length > 170) continue;
+        final bit = 1 << i;
+        if (queue.containsKey(chat) || !seen.add(chat)) {
+          occupied |= bit;
+          continue;
+        }
+        if (!_canRequestHistory(chat, peer)) continue;
+        final subject = _historyBinding(chat);
+        if (subject == null) continue;
+        bindings[i] = subject;
+        eligible |= bit;
+        if (chat == 'saved') saved |= bit;
+        if (subjects != null && subjects[start + i] == subject) matching |= bit;
+      }
+      final keep = HistoryBacklog.select(
+        active: active,
+        waiting: queue.length,
+        eligible: eligible,
+        occupied: occupied,
+        matching: matching,
+        saved: saved,
+        origin: origin,
+      );
+      for (var i = 0; i < count; i++) {
+        if (keep & (1 << i) == 0) continue;
+        queue[names[start + i] as String] = (subject: bindings[i]!, scope: scope);
+      }
+    }
   }
 
   // A newly opened vault can resume a sent request without another
@@ -128,16 +200,24 @@ extension _HistoryRecovery on MessengerController {
       // A paused restore may contain only waiting chats. Preserve their
       // original deadline if another save captures this journal meanwhile.
       sent = _recoveringHistory[peer] ?? sent;
-      if (sent == null ||
-          (requests.isEmpty && (queue == null || queue.isEmpty))) {
-        continue;
+      if (sent == null) continue;
+      final names = <String>[];
+      final subjects = <String>[];
+      if (queue != null) {
+        for (final entry in queue.entries) {
+          if (entry.value.scope != scope) continue;
+          names.add(entry.key);
+          subjects.add(entry.value.subject);
+        }
       }
+      if (requests.isEmpty && names.isEmpty) continue;
       records.add({
         'peer': peer,
         'scope': scope,
         'at': sent,
         'active': requests,
-        'waiting': queue?.toList(growable: false) ?? const <String>[],
+        'waiting': names,
+        if (names.isNotEmpty) 'subjects': subjects,
       });
     }
     _historyModified = false;
@@ -281,10 +361,15 @@ extension _HistoryRecovery on MessengerController {
           ..excluded = excluded
           ..resume = entry['issue'] == true;
       }
-      final queue = waiting
-          .whereType<String>()
-          .where((chat) => !claimed.contains(chat) && _canRequestHistory(chat, peer))
-          .toSet();
+      final queue = <String, _HistoryCandidate>{};
+      final subjects = record['subjects'];
+      _appendHistoryQueue(
+        peer, scope, slots.length, claimed, queue, waiting,
+        record.containsKey('subjects')
+            ? HistoryOrigin.checkpoint
+            : HistoryOrigin.legacy,
+        subjects: subjects is List ? subjects : null,
+      );
       if (slots.isEmpty && queue.isEmpty) continue;
       if (_historyInactive || !identical(profile, _contactApprovalOwner)) return;
       if (_historyAsked.containsKey(peer) || _historyScope(peer) != scope) continue;

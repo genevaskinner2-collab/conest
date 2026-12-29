@@ -133,14 +133,20 @@ class CableLinkEnvironment {
 }
 
 class _PendingProbe {
-  _PendingProbe(this.entry, this.at, this.link, this.groupAuthority)
-    : relayPort = entry.relayPort;
+  _PendingProbe(
+    this.entry,
+    this.at,
+    this.link,
+    this.groupAuthority,
+    this.contactAuthority,
+  ) : relayPort = entry.relayPort;
   // A later unauthenticated beacon can edit an unconfirmed entry's port.
   final int relayPort;
   final LinkInterface link;
   final LinkEntry entry;
   final DateTime at;
   final Object? groupAuthority;
+  final Object? contactAuthority;
 }
 
 /// Finding contacts on cables and tethering links, with no router and no
@@ -159,6 +165,7 @@ class CableLinks {
     required Future<List<Uint8List>> Function() buildPing,
     required bool Function(String deviceId) isKnownDevice,
     this.groupAuthority,
+    this.contactAuthority,
     required void Function(Datagram datagram, int ifIndex) feedBeacon,
     required Future<bool> Function(LinkEntry entry, String probeId) sendProbe,
     required String Function() newProbeId,
@@ -204,40 +211,57 @@ class CableLinks {
   /// A separate, runtime-only proof for members without a direct contact.
   /// Its token changes with membership or the peer's authenticated keys.
   final Object? Function(String deviceId)? groupAuthority;
+  final Object? Function(String deviceId)? contactAuthority;
   final _groupProofs = Expando<Object>();
+  final _contactProofs = Expando<Object>();
+  static final _routes =
+      Expando<({Object owner, LinkEntry entry, Object grant})>();
+  final _routeGrants = Expando<Object>();
+  final _elapsed = Expando<Duration>();
   final _groupFiles = Expando<GroupCableFileEndpoint>();
   final _directCooldown = Expando<DateTime>();
 
   bool _eligible(String id) =>
       _isKnownDevice(id) || groupAuthority?.call(id) != null;
 
-  bool _authorized(String id, Object? proof) => proof == null
-      ? _isKnownDevice(id)
+  bool _authorized(String id, Object? proof, Object? contact) => proof == null
+      ? _isKnownDevice(id) &&
+            (contactAuthority == null ||
+                (contact != null && contactAuthority!(id) == contact))
       : !_isKnownDevice(id) && groupAuthority?.call(id) == proof;
 
   bool isGroupEntry(LinkEntry entry) => _groupProofs[entry] != null;
 
   bool _current(LinkEntry entry) =>
-      _authorized(entry.deviceId, _groupProofs[entry]);
+      _authorized(entry.deviceId, _groupProofs[entry], _contactProofs[entry]);
+
+  /// Local challenge through receipt of the matching authenticated reply.
+  /// A frozen test clock or invalid sample cannot establish latency.
+  Duration? probeElapsed(LinkEntry entry) => _elapsed[entry];
 
   final _renewalRequested = Expando<DateTime>();
 
-  /// Demand-driven renewal on an active group route. Opening a settings
+  /// Demand-driven renewal on a group or mounted file route. Opening a settings
   /// page or leaving a cable idle does not start a periodic timer.
   CableProof _proofUse(
     LinkEntry entry,
     DateTime now, {
     DateTime? seen,
     bool active = false,
+    bool mountedFile = false,
   }) {
     final group = isGroupEntry(entry);
     final proof = entry.confirmedAt!;
     final plan = CablePolicy.proof(
       now.difference(proof).inMicroseconds,
       now.difference(seen ?? entry.seenAt).inMicroseconds,
-      group: group,
+      // A mounted file endpoint needs the strict proof lifetime even for
+      // direct contacts. Their ordinary messaging fallback stays available.
+      group: group || mountedFile,
     );
-    if (active && group && plan.renew) _requestRenewal(entry, now);
+    if (active && (group || mountedFile) && plan.renew) {
+      _requestRenewal(entry, now);
+    }
     return plan;
   }
 
@@ -686,7 +710,7 @@ class CableLinks {
   /// The direct port in the authenticated answer that proved this address.
   /// Older in-process callers can supply the peer's current port separately.
   /// Such a port alone is insufficient to fail over to a different link.
-  LinkPorts? filePortsFor(LinkEntry entry) {
+  LinkPorts? filePortsFor(LinkEntry entry, {bool mounted = false}) {
     if (_disposed ||
         !_enabled() ||
         !_current(entry) ||
@@ -697,7 +721,9 @@ class CableLinks {
         )) {
       return null;
     }
-    if (!_proofUse(entry, _now(), active: true).file) return null;
+    if (!_proofUse(entry, _now(), active: true, mountedFile: mounted).file) {
+      return null;
+    }
     return _linkProofs[entry] ?? hints.portsFor(entry.deviceId);
   }
 
@@ -715,12 +741,18 @@ class CableLinks {
     final contact = _isKnownDevice(deviceId);
     if (directBinary != null && !contact) return null;
     final proof = contact ? null : groupAuthority?.call(deviceId);
-    if (!contact && proof == null) return null;
+    final grant = contact ? contactAuthority?.call(deviceId) : null;
+    if ((!contact && proof == null) ||
+        (contact && contactAuthority != null && grant == null)) {
+      return null;
+    }
     final now = _now();
     LinkEntry? best;
     var bestUs = -1;
     for (final entry in candidates) {
-      if (_groupProofs[entry] != proof || entry.address == excludeHost) {
+      if (_groupProofs[entry] != proof ||
+          _contactProofs[entry] != grant ||
+          entry.address == excludeHost) {
         continue;
       }
       final resting = _directCooldown[entry]?.isAfter(now) == true;
@@ -892,8 +924,11 @@ class CableLinks {
       final age = now.difference(probe.at);
       return age.isNegative ||
           age >= _probeLife ||
-          (probe.groupAuthority != null &&
-              !_authorized(probe.entry.deviceId, probe.groupAuthority));
+          !_authorized(
+            probe.entry.deviceId,
+            probe.groupAuthority,
+            probe.contactAuthority,
+          );
     });
   }
 
@@ -916,7 +951,11 @@ class CableLinks {
     final pending = _pending[probeId];
     return pending != null &&
         pending.entry.deviceId == deviceId &&
-        _authorized(deviceId, pending.groupAuthority) &&
+        _authorized(
+          deviceId,
+          pending.groupAuthority,
+          pending.contactAuthority,
+        ) &&
         table.matchesProbe(pending.entry, pending.relayPort) &&
         identical(pending.link, _links[pending.link.index]);
   }
@@ -997,7 +1036,13 @@ class CableLinks {
       return;
     }
     _probedAt[key] = now;
-    final pending = _PendingProbe(entry, now, link, group);
+    final pending = _PendingProbe(
+      entry,
+      now,
+      link,
+      group,
+      contact ? contactAuthority?.call(entry.deviceId) : null,
+    );
     _pending[id] = pending;
     void failed() {
       if (!identical(_pending[id], pending)) return;
@@ -1063,14 +1108,23 @@ class CableLinks {
       pending.relayPort,
       dropped: dropped,
       current: () =>
-          _authorized(deviceId, groupProof) &&
+          _authorized(deviceId, groupProof, pending.contactAuthority) &&
           _enabled() &&
           !_disposed &&
           identical(owner, _lifetime) &&
           identical(_links[pending.link.index], pending.link),
     );
     if (entry == null) return false;
+    if (_groupProofs[entry] != groupProof ||
+        _contactProofs[entry] != pending.contactAuthority) {
+      _routeGrants[entry] = Object();
+    }
     _groupProofs[entry] = groupProof;
+    _contactProofs[entry] = pending.contactAuthority;
+    final elapsed = entry.confirmedAt!.difference(pending.at);
+    _elapsed[entry] = elapsed > Duration.zero && elapsed < _probeLife
+        ? elapsed
+        : null;
     _groupFiles[entry] = null;
     _directCooldown[entry] = null;
     final oldPort = _linkProofs[entry]?.direct;
@@ -1094,15 +1148,52 @@ class CableLinks {
     if (routes.isEmpty) return routes;
     final contact = _isKnownDevice(deviceId);
     final proof = contact ? null : groupAuthority?.call(deviceId);
-    if (!contact && proof == null) return const [];
+    final grant = contact ? contactAuthority?.call(deviceId) : null;
+    if ((!contact && proof == null) ||
+        (contact && contactAuthority != null && grant == null)) {
+      return const [];
+    }
     final now = contact ? null : _now();
     routes.removeWhere((route) {
       final entry = table.confirmedAddress(deviceId, route.host);
-      return entry == null ||
+      if (entry == null ||
           _groupProofs[entry] != proof ||
-          (now != null && !_proofUse(entry, now, active: true).route);
+          _contactProofs[entry] != grant ||
+          (now != null && !_proofUse(entry, now, active: true).route)) {
+        return true;
+      }
+      _routes[route] = (
+        owner: _lifetime,
+        entry: entry,
+        grant: _routeGrants[entry] ??= Object(),
+      );
+      return false;
     });
     return routes;
+  }
+
+  /// Check the exact route object at handoff. A new cable at the same
+  /// address must not inherit a pending store. Ordinary LAN routes, probes
+  /// and their replies are owned by their own validation paths.
+  static bool routeCurrent(
+    CableLinks? links,
+    PeerEndpoint route,
+    String deviceId,
+  ) {
+    final proof = _routes[route];
+    if (proof == null) return true;
+    final entry = proof.entry;
+    return links != null &&
+        identical(proof.owner, links._lifetime) &&
+        !links._disposed &&
+        links._enabled() &&
+        entry.deviceId == deviceId &&
+        entry.relayPort == route.port &&
+        identical(links.table.confirmedAddress(deviceId, route.host), entry) &&
+        identical(links._routeGrants[entry], proof.grant) &&
+        links._current(entry) &&
+        (!links.isGroupEntry(entry) ||
+            links._proofUse(entry, links._now(), active: true).route);
   }
 
   /// Where to answer a cable probe: every entry held for [deviceId].

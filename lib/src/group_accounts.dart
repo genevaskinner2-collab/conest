@@ -935,15 +935,32 @@ GroupResolution resolveGroup(
   );
 }
 
-int _progress(DeliveryState state) => switch (state) {
-  DeliveryState.read => 5,
-  DeliveryState.delivered => 4,
-  DeliveryState.relayed => 3,
-  DeliveryState.local => 2,
-  DeliveryState.pending => 1,
-  DeliveryState.failed => 0,
-  DeliveryState.canceled => -1,
-};
+/// Only original recipients still active in this account can pass the text
+/// on. Prefer a confirmed copy during the grace period. A late joiner has
+/// no live offer, even when it happens to have the strongest route today.
+List<String> groupAccountGateways(
+  GroupRecord group,
+  String accountId,
+  Map<String, DeliveryState> states,
+) {
+  final devices = <String>[];
+  var receipts = 0;
+  for (final id in group.activeMemberDeviceIds) {
+    final state = states[id];
+    if (state == null || group.memberProfileFor(id)?.accountId != accountId) {
+      continue;
+    }
+    devices.add(id);
+    receipts |= GroupAuthorityCore.deliveryBit(state);
+  }
+  if (devices.isEmpty) return devices;
+  final eligible = GroupAuthorityCore.accountDelivery(receipts).gateways;
+  if (receipts == eligible) return devices;
+  devices.removeWhere(
+    (id) => eligible & GroupAuthorityCore.deliveryBit(states[id]) == 0,
+  );
+  return devices;
+}
 
 /// Folds the delivery states of a member account's devices into one: the
 /// furthest any of them got. The account is delivered when any device has the
@@ -964,20 +981,21 @@ Map<String, DeliveryState> foldAccountDeliveryStates(
       profile.deviceId: profile.accountId,
   };
   final result = <String, DeliveryState>{};
-  final byAccount = <String, DeliveryState>{};
+  final byAccount = <String, int>{};
   for (final entry in states.entries) {
     final accountId = accountByDevice[entry.key];
     if (accountId == null || !accounts.contains(accountId)) {
       result[entry.key] = entry.value;
       continue;
     }
-    final known = byAccount[accountId];
-    if (known == null || _progress(entry.value) > _progress(known)) {
-      byAccount[accountId] = entry.value;
-    }
+    byAccount[accountId] =
+        (byAccount[accountId] ?? 0) |
+        GroupAuthorityCore.deliveryBit(entry.value);
   }
   for (final entry in byAccount.entries) {
-    result['account:${entry.key}'] = entry.value;
+    result['account:${entry.key}'] = GroupAuthorityCore.accountDelivery(
+      entry.value,
+    ).best!;
   }
   return result;
 }

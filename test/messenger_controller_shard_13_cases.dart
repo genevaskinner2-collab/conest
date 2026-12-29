@@ -1259,6 +1259,8 @@ void registerMessengerControllerShard13() {
         DateTime.now().toUtc().difference(received.createdAt).abs(),
         lessThan(const Duration(minutes: 1)),
       );
+      await alice.removeContact(bobId, notifyPeer: false);
+      expect(alice.clockOffsetFor(bobId), isNull);
     });
   });
 

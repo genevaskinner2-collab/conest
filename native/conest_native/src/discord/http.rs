@@ -80,6 +80,7 @@ struct Grant {
     connections: bool,
     bearer: String,
     expires: Instant,
+    opening: Option<Instant>,
     expected: Option<String>,
     identified: bool,
     guilds: HashSet<String>,
@@ -158,6 +159,7 @@ impl<'a> Exchange<'a> {
                 if !ascii(refresh, 4096)
                     || previous.is_some_and(|p| {
                         !p.identified
+                            || p.opening.is_some()
                             || p.expected.as_deref() != expected
                             || p.connections != connections
                             || p.application != application
@@ -207,6 +209,10 @@ impl<'a> Exchange<'a> {
             connections: self.connections,
             bearer,
             expires,
+            opening: self
+                .expected
+                .is_none()
+                .then(|| started + Duration::from_secs(discord::OPENING_SECONDS)),
             expected: self.expected.map(str::to_owned),
             identified: false,
             guilds,
@@ -218,11 +224,15 @@ impl<'a> Exchange<'a> {
 }
 
 impl Grant {
+    fn expired(&self, now: Instant) -> bool {
+        self.expires <= now || self.opening.is_some_and(|end| end <= now)
+    }
+
     fn route(&self, path: &str) -> Option<String> {
         if path == ME {
             return Some(ME.into());
         }
-        if !self.identified {
+        if !self.identified || self.opening.is_some() && path != GUILDS {
             return None;
         }
         match path {
@@ -273,6 +283,7 @@ impl Grant {
                 }
             }
             self.guilds = ids;
+            self.opening = None;
         }
         Some(())
     }
@@ -327,7 +338,7 @@ impl Transport {
                 return Err(Error::Invalid);
             }
             let grant = self.grant.as_ref().ok_or(Error::Invalid)?;
-            if grant.expires <= started {
+            if grant.expired(started) {
                 return Err(Error::Refused(discord::Failure::Expired));
             }
             let route = grant.route(path).ok_or(Error::Invalid)?;
@@ -353,6 +364,15 @@ impl Transport {
                 break;
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if exchange.is_none()
+            && self
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.expired(Instant::now()))
+        {
+            self.grant = None;
+            return Err(Error::Refused(discord::Failure::Expired));
         }
         if status != 200 {
             let delay = if status == 429 {
@@ -616,6 +636,36 @@ mod tests {
         assert!(grant.route(member).is_none());
         grant.accept(ME, &json!({"id":"1"})).unwrap();
         assert_eq!(grant.route(member).unwrap(), member);
+    }
+
+    #[test]
+    fn incomplete_grants_allow_only_identity_and_list_reads_until_expiry() {
+        let login = consent();
+        let started = Instant::now();
+        let mut current = None;
+        Exchange::parse(&login, None)
+            .unwrap()
+            .install(&mut current, started, issued())
+            .unwrap();
+        let grant = current.as_mut().unwrap();
+        grant.accept(ME, &json!({"id":"1"})).unwrap();
+        assert!(grant.route(ACCESS).is_none());
+        assert!(grant.route(ME).is_some());
+        assert!(grant.route(GUILDS).is_some());
+        let end = started + Duration::from_secs(discord::OPENING_SECONDS);
+        assert!(!grant.expired(end - Duration::from_millis(1)));
+        assert!(grant.expired(end));
+        let refresh = json!({"expected":"1","connections":false,"form":{"grant_type":"refresh_token","client_id":"100000000000000001","refresh_token":"rotated"}});
+        assert!(Exchange::parse(&refresh, Some(grant)).is_none());
+        assert!(
+            grant
+                .accept(GUILDS, &json!([{"id":"4"},{"id":"4"}]))
+                .is_none()
+        );
+        assert!(grant.expired(end));
+        grant.accept(GUILDS, &json!([])).unwrap();
+        assert!(!grant.expired(end));
+        assert!(grant.route(ACCESS).is_some());
     }
 
     #[test]

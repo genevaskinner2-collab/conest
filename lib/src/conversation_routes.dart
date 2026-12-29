@@ -42,8 +42,19 @@ extension _ConversationRoutes on MessengerController {
     final effectiveProbeId =
         probeId ?? (requestReply ? _randomId('probe') : null);
     final effectiveSentAt = (sentAt ?? _now()).toUtc();
+    final invite = await _inviteForIdentity(me);
+    if (!current()) return false;
+    final links = _linksToShareWith(contact);
+    final planned = _composePeer(contact)!;
+    final refusals = _ownContentRefusalsFor(planned);
     void checkProbe() {
-      if (!current()) {
+      final live = _composePeer(contact);
+      if (!current() ||
+          live == null ||
+          !_mayShareLinks(contact, links) ||
+          ((!identical(planned.routing, live.routing) ||
+                  !identical(me.connectivity, identity?.connectivity)) &&
+              _ownContentRefusalsFor(live) != refusals)) {
         throw const TransportSendCancelled('Route check retired.');
       }
       if (reason == 'cable_probe' &&
@@ -61,8 +72,6 @@ extension _ConversationRoutes on MessengerController {
       }
     }
 
-    final invite = await _inviteForIdentity(me);
-    if (!current()) return false;
     final routeUpdatePayload = <String, dynamic>{
       'invitePayload': invite.encodePayload(),
       'requestReply': requestReply,
@@ -87,10 +96,10 @@ extension _ConversationRoutes on MessengerController {
       // How this device's links to devices the contact also knows fare
       // (its group mates, this account's devices): for its Connections
       // map. Nobody else is named.
-      'links': ?_linksToShareWith(contact),
+      'links': ?links,
       // What not to send this device over which transport (empty: all
       // that each carries).
-      'contentRefusals': _ownContentRefusalsFor(contact).toJson(),
+      'contentRefusals': refusals.toJson(),
       // Cold mode: this device sleeps between looks (minutes, zero: only
       // when asked); a sender then does not keep trying its direct routes.
       if (_cold.active) ...{
@@ -119,7 +128,11 @@ extension _ConversationRoutes on MessengerController {
       recipientDeviceId: contact.deviceId,
       contact: contact,
       plaintext: payload,
-      createdAt: effectiveSentAt,
+      // Only the correlation field echoes the requester's clock. The
+      // envelope dates this peer's own permissions and availability.
+      createdAt: !requestReply && effectiveProbeId != null
+          ? _now()
+          : effectiveSentAt,
     );
     final key = requestReply && effectiveProbeId != null
         ? _pendingRouteUpdateProbeKey(contact.deviceId, effectiveProbeId)
@@ -294,16 +307,21 @@ extension _ConversationRoutes on MessengerController {
       cablePending: pending?.reason == 'cable_probe',
     );
     if (!plan.accepted) return;
+    final echoesOurTime = !requestReply && probeId != null;
+    final advertisedAt = echoesOurTime
+        ? envelope.createdAt
+        : sentAt ?? envelope.createdAt;
     if (routePayload != null) {
       if (plan.learnPorts) {
         _cachePeerLanDirectFromPayload(sender.deviceId, routePayload);
         _cable?.notePorts(sender.deviceId, routePayload['linkPorts']);
       }
-      _notePeerCold(
+      _peerAvailability.observeCold(
         sender.deviceId,
         routePayload['cold'],
         routePayload['coldAwake'],
-        sentAt ?? envelope.createdAt,
+        advertisedAt,
+        _now(),
       );
     }
     _acceptedByTraffic(peer, sentAt: envelope.createdAt);
@@ -322,17 +340,17 @@ extension _ConversationRoutes on MessengerController {
     _applyPeerContentRefusals(
       sender,
       routePayload?['contentRefusals'],
-      // A reply to our probe carries our time, not theirs.
-      sentAt: !requestReply && probeId != null
-          ? envelope.createdAt
-          : sentAt ?? envelope.createdAt,
+      sentAt: advertisedAt,
     );
     // Route updates are stamped when sent (never queued with an old time);
     // over a live route they arrive within moments. A reply echoes our own
     // time instead, so it says nothing about their clock.
-    final echoesOurTime = !requestReply && probeId != null;
     if (plan.clock) {
-      _noteClock(sender.deviceId, sentAt ?? envelope.createdAt);
+      _peerAvailability.observeClock(
+        sender.deviceId,
+        _now(),
+        sentAt ?? envelope.createdAt,
+      );
     }
     _reachability.noteAnySignal(
       sender.deviceId,
@@ -385,7 +403,7 @@ extension _ConversationRoutes on MessengerController {
       _reachability.noteProbeReply(
         sender.deviceId,
         heartbeat: plan.heartbeat,
-        at: envelope.createdAt,
+        at: _now(),
       );
       if (plan.heartbeat) _markRuntimeActivity();
     }

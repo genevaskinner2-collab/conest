@@ -17,6 +17,93 @@ void registerHistoryRecoveryResumeCases(
 ) {
   const day = Duration(days: 1);
   const tick = Duration(microseconds: 1);
+  test('M33 history waiting queue preserves subjects across catalog pages', () async {
+    final vault = _MemoryVaultStore();
+    final now = DateTime.now().toUtc();
+    final (alice, bob, phone, _, _, _) = await linkedPair(
+      aliceVault: vault,
+      syncClock: () => now,
+    );
+    await idleHistory(alice, phone);
+    await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+    await alice.flushPendingChanges();
+    final image = await vault.load();
+    final seed = alice.contactByDeviceId(bob.identity!.deviceId)!;
+    final peer = phone.identity!.deviceId;
+    await vault.save(image.copyWith(contacts: [
+      for (var n = 1; n <= 40; n++)
+        ContactRecord.fromJson({
+          ...seed.toJson(),
+          'deviceId': 'dev-${n.toRadixString(16).padLeft(20, '0')}',
+          'accountId': 'history-$n',
+        }),
+      ...image.contacts,
+    ]));
+    await alice.initialize();
+    alice.forgetHistoryAsksForTesting();
+    alice.askHistoryForTesting(peer);
+    await alice.flushPendingChanges();
+    final state = await vault.load();
+    final record = state.historyRecovery.single;
+    final names = (record['waiting'] as List).cast<String>();
+    final subjects = (record['subjects'] as List).cast<String>();
+    expect(record['active'], hasLength(4));
+    expect(names, hasLength(38));
+    expect(subjects.toSet(), hasLength(names.length));
+
+    for (final mode in ['current', 'legacy', 'malformed', 'new turn']) {
+      final journal = Map<String, dynamic>.of(record);
+      if (mode == 'legacy') journal.remove('subjects');
+      if (mode == 'malformed') journal['subjects'] = subjects.skip(1).toList();
+      if (mode == 'new turn') journal['active'] = const [];
+      final edited = state.copyWith(
+        contacts: [
+          for (final contact in state.contacts)
+            if (contact.deviceId == names.first || contact.deviceId == names[32])
+              contact.copyWith(revivedAt: now)
+            else
+              contact,
+        ],
+        historyRecovery: [journal],
+        pendingAckDeliveries: const [],
+      );
+      final disk = _MemoryVaultStore()
+        .._snapshot = VaultSnapshot.fromJson(jsonDecode(jsonEncode(edited.toJson())));
+      final restored = await _createController(
+        relayClient: _FakeRelayClient()..shouldFailStore = (_, _, _, _, _) => true,
+        displayName: 'recovered',
+        createIdentity: false,
+        vaultStore: disk,
+        nowProvider: () => now,
+        transportRegistryFactory: _InProcessIrohNetwork().registry,
+      );
+      try {
+        final before = restored.ownSyncStatus().historyFor(0);
+        expect(before.active, mode == 'new turn' ? 0 : 4, reason: mode);
+        final verifiable = mode == 'current' || mode == 'new turn';
+        expect(before.waiting, verifiable ? names.length - 2 : 0, reason: mode);
+        expect(restored.historyAsksForTesting, 0);
+        await restored.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await restored.flushPendingChanges();
+        final updated = (await disk.load()).historyRecovery.single;
+        if (mode == 'new turn') {
+          expect((updated['active'] as List).map((e) => e['chat']), names.skip(1).take(4));
+          expect(restored.historyAsksForTesting, 4);
+        } else {
+          expect(restored.historyAsksForTesting, 0);
+        }
+        expect(updated['waiting'], [
+          if (verifiable)
+            for (final name in names.skip(mode == 'new turn' ? 5 : 1))
+              if (name != names[32]) name,
+        ], reason: mode);
+      } finally {
+        restored.dispose();
+        await restored.flushPendingChanges();
+      }
+    }
+  });
+
   for (final (scenario, delay, active, retries) in [
     ('before timeout', MessengerController.historyAskTimeout - const Duration(seconds: 1), 2, 0),
     ('at timeout', MessengerController.historyAskTimeout, 2, 2),

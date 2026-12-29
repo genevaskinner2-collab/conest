@@ -161,6 +161,23 @@ pub extern "C" fn conest_contact_page_v2(
     result
 }
 
+/// Only for an outstanding offset-zero ticket. -1 denotes no prior page.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_first_wake_v1(now: i64, request: i64, receipt: i64) -> i64 {
+    conest_core::contacts::first_wake_after_ms(now, request, (receipt != -1).then_some(receipt))
+        .unwrap_or(-1)
+}
+
+#[test]
+fn first_ticket_does_not_change_the_partial_page_contract() {
+    let wake = conest_contact_first_wake_v1;
+    assert_eq!(wake(100, 10, -1), 17_999_910);
+    assert_eq!(wake(100, 10, -2), -1);
+    assert_eq!(wake(100, 10, 0), -1);
+    assert_eq!(wake(36_000_000, 18_000_000, 0), 0);
+    assert_eq!(conest_contact_wake_v1(100, 10, -1, 0, 1, 1), -1);
+}
+
 /// A nonnegative delay grants one eligibility check, never a handoff.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_contact_wake_v1(
@@ -741,4 +758,52 @@ pub extern "C" fn conest_contact_presence_v1(flags: u8, success: i64, signal: i6
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_contact_refresh_v1(flags: u8, age: i64) -> i32 {
     conest_core::contacts::refresh(flags, age).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_clock_v1(a: i64, b: i64, c: i64, x: i64, y: i64, z: i64) -> i64 {
+    conest_core::contacts::clock_offset([a, b, c], [x, y, z])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_cold_update_v1(previous: u8, delta: i64, minutes: i64) -> i32 {
+    if previous > 1 {
+        return -1;
+    }
+    i32::from(conest_core::contacts::cold_update(
+        previous == 1,
+        delta,
+        minutes,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_cold_route_v1(age: i64, remaining: i64, minutes: i64) -> i32 {
+    conest_core::contacts::cold_route(age, remaining, minutes)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_link_status_v1(
+    flags: u8,
+    success: i64,
+    signal: i64,
+    failure: i64,
+) -> i32 {
+    conest_core::contacts::link_status(flags, success, signal, failure).map_or(-1, i32::from)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_link_report_v1(flags: u8, age: i64, prior: i64) -> i32 {
+    conest_core::contacts::link_report(flags, age, prior).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_route_edit_v1(flags: u8, from: u64, to: u64) -> i32 {
+    conest_core::contacts::route_edit(flags, from, to).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_refusal_time_v1(
+    flags: u8,
+    sent: i64,
+    prior: i64,
+    now: i64,
+) -> i64 {
+    conest_core::contacts::refusal_time(flags, sent, prior, now).unwrap_or(i64::MIN)
 }

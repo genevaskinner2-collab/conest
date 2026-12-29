@@ -132,6 +132,18 @@ class ReachabilityTracker {
     _upsert(deviceId, (current) => current.copyWith(lastFailureAt: timestamp));
   }
 
+  void noteRefusalObservation(String deviceId, String owner, DateTime at) =>
+      _upsert(
+        deviceId,
+        (row) =>
+            row.copyWith(refusalObservation: (owner: owner, at: at.toUtc())),
+      );
+
+  void retireRefusalObservation(String deviceId) {
+    if (recordByDeviceId(deviceId)?.refusalObservation == null) return;
+    _upsert(deviceId, (row) => row.copyWith(clearRefusalObservation: true));
+  }
+
   void noteProbeReply(
     String deviceId, {
     required bool heartbeat,

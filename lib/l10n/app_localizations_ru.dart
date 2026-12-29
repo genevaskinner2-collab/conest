@@ -9,11 +9,29 @@ class AppLocalizationsRu extends AppLocalizations {
   AppLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
+  String get savedRecoveryExport => 'Сохранить квитанцию восстановления';
+
+  @override
+  String get savedRecoveryExportHelp =>
+      'Этот зашифрованный файл восстанавливает список удалений в «Избранном». В нём нет сообщений и ключей. Храните его отдельно от резервной копии этого профиля. После каждого удаления сохраняйте новую квитанцию.';
+
+  @override
+  String get savedRecoverySaved => 'Квитанция восстановления сохранена.';
+
+  @override
+  String get savedRecoveryExportFailed =>
+      'Не удалось сохранить проверенную квитанцию. Выберите новый файл вне папки профиля и повторите попытку.';
+
+  @override
+  String get savedRecoveryExportChanged =>
+      'Во время экспорта профиль изменился. Сохраните новую квитанцию восстановления.';
+
+  @override
   String get savedRecoveryLocked => 'Хранилище заблокировано';
 
   @override
   String get savedRecoveryInstructions =>
-      'Conest не удалось определить, какие сообщения вы удалили из «Избранного». Восстановите хранилище и соответствующие файлы восстановления, затем выберите последнюю квитанцию восстановления, которую вы сохранили отдельно.';
+      'Conest не удалось определить, какие сообщения вы удалили из «Избранного». Восстановите резервную копию этого профиля и выберите последнюю квитанцию восстановления, которую вы сохранили отдельно. Для старых квитанций также нужны исходные файлы восстановления.';
 
   @override
   String get savedRecoveryChoose => 'Выбрать квитанцию восстановления';
@@ -6663,6 +6681,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'Загрузки';
+
+  @override
+  String get telegramPollGuidance =>
+      'Добавьте от 2 до 10 разных ответов, не более 100 символов в каждом. Можно выбрать один ответ.';
+
+  @override
+  String get telegramPollUnconfirmed =>
+      'Отправка не подтверждена. Проверьте чат перед повторной отправкой.';
 
   @override
   String get telegramAnonymousPoll => 'Анонимный опрос';

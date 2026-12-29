@@ -106,6 +106,36 @@ abstract class AppLocalizations {
     Locale('zh'),
   ];
 
+  /// Explicit export of encrypted Saved deletion evidence for the current profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Save recovery receipt'**
+  String get savedRecoveryExport;
+
+  /// Explicit export of encrypted Saved deletion evidence for the current profile.
+  ///
+  /// In en, this message translates to:
+  /// **'This encrypted file restores the deletion record for Saved Messages. It contains no messages or keys. Keep it separate from the matching profile backup. Save a new receipt after each deletion.'**
+  String get savedRecoveryExportHelp;
+
+  /// Explicit export of encrypted Saved deletion evidence for the current profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery receipt saved.'**
+  String get savedRecoverySaved;
+
+  /// Explicit export of encrypted Saved deletion evidence for the current profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t save a verified receipt. Choose a new file outside the profile folder and try again.'**
+  String get savedRecoveryExportFailed;
+
+  /// Explicit export of encrypted Saved deletion evidence for the current profile.
+  ///
+  /// In en, this message translates to:
+  /// **'The profile changed during export. Save a new recovery receipt.'**
+  String get savedRecoveryExportChanged;
+
   /// Protected vault unlock when Saved deletion evidence cannot be verified.
   ///
   /// In en, this message translates to:
@@ -115,7 +145,7 @@ abstract class AppLocalizations {
   /// Protected vault unlock when Saved deletion evidence cannot be verified.
   ///
   /// In en, this message translates to:
-  /// **'Conest couldn’t verify which Saved Messages you deleted. Restore the matching vault and recovery files, then select the latest recovery receipt you kept separately.'**
+  /// **'Conest couldn’t verify which Saved Messages you deleted. Restore the matching profile backup, then choose your latest separate recovery receipt. Older receipts also need the original recovery files.'**
   String get savedRecoveryInstructions;
 
   /// Protected vault unlock when Saved deletion evidence cannot be verified.
@@ -10539,6 +10569,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Downloads'**
   String get telegramDownloads;
+
+  /// Answer limits for a new single-choice Telegram poll.
+  ///
+  /// In en, this message translates to:
+  /// **'Add 2 to 10 different answers, up to 100 characters each. Each person can choose one answer.'**
+  String get telegramPollGuidance;
+
+  /// Delivery of a Telegram poll is uncertain.
+  ///
+  /// In en, this message translates to:
+  /// **'Delivery is unconfirmed. Check the chat before sending again.'**
+  String get telegramPollUnconfirmed;
 
   /// Title of an anonymous Telegram poll.
   ///

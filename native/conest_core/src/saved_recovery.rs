@@ -19,6 +19,7 @@ pub enum Recovery {
     Intact,
     RepairMirrorFirst,
     RepairPrimaryFirst,
+    VerifyLocalReceipt,
 }
 
 /// Within each role the order is live file, flushed intent, rollback file.
@@ -31,6 +32,36 @@ pub struct Replicas {
 }
 
 impl Replicas {
+    /// A separately selected complete set has already been authenticated
+    /// against its receipt, the profile and every available prefix. A stale
+    /// package is only a lower bound. Never let it satisfy a missing role.
+    pub fn with_supplement(&self, current: bool) -> Recovery {
+        use Evidence::*;
+        use Recovery::*;
+        let mut local = false;
+        for slot in self
+            .primary
+            .iter()
+            .chain(&self.mirror)
+            .chain(&self.floor)
+            .chain([&self.vault])
+        {
+            match slot {
+                Legacy | Damaged => return Lock,
+                Current | Older => local = true,
+                Missing => {}
+            }
+        }
+        let ordinary = self.resolve();
+        if !current || ordinary == Intact {
+            return ordinary;
+        }
+        if !local {
+            return VerifyLocalReceipt;
+        }
+        self.repair_order()
+    }
+
     pub fn resolve(&self) -> Recovery {
         use Evidence::*;
         use Recovery::*;
@@ -80,8 +111,13 @@ impl Replicas {
         if *primary == clean && *mirror == clean && *floor == clean {
             return Intact;
         }
+        self.repair_order()
+    }
+
+    fn repair_order(&self) -> Recovery {
+        use Recovery::*;
         // Never overwrite the sole newer intent while repairing its peer.
-        if mirror[1..].contains(&Current) {
+        if self.mirror[1..].contains(&Evidence::Current) {
             RepairPrimaryFirst
         } else {
             RepairMirrorFirst
@@ -109,6 +145,23 @@ mod tests {
         assert_eq!(disk.resolve(), RepairPrimaryFirst);
         disk.mirror[1] = Missing;
         assert_eq!(disk.resolve(), Lock);
+    }
+
+    #[test]
+    fn complete_supplement_requires_independent_matching_local_evidence() {
+        let mut disk = Replicas::default();
+        assert_eq!(disk.with_supplement(true), VerifyLocalReceipt);
+        disk.vault = Older;
+        assert_eq!(disk.with_supplement(true), RepairMirrorFirst);
+        assert_eq!(disk.with_supplement(false), Lock);
+        disk.mirror[1] = Current;
+        assert_eq!(disk.with_supplement(true), RepairPrimaryFirst);
+        disk.primary[0] = Legacy;
+        assert_eq!(disk.with_supplement(true), Lock);
+        disk.primary[0] = Current;
+        disk.floor[0] = Damaged;
+        assert_eq!(disk.with_supplement(true), Lock);
+        assert_eq!(disk.with_supplement(false), Lock);
     }
 
     #[test]

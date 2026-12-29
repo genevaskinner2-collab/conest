@@ -52,6 +52,15 @@ void main() {
       pending: pending,
       mutations: mutations,
     );
+    expect(next(0, 100, null), isNull);
+    expect(next(0, 100, null, pending: true), Duration.zero);
+    expect(next(0, 101, null, pending: true), const Duration(milliseconds: 1));
+    expect(next(0, window, null, pending: true, now: window - 1), isNull);
+    expect(next(0, window, 0, pending: true),
+        const Duration(milliseconds: window - 100));
+    for (final invalid in ['0', -1, 1, window, window + 1]) {
+      expect(next(0, window, invalid, pending: true), isNull);
+    }
     expect(next(20, 50, 100), Duration.zero);
     expect(next(20, 50, 101), const Duration(milliseconds: 1));
     expect(next(20, 50, 101, now: 100), isNull);

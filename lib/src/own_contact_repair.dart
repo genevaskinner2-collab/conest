@@ -656,12 +656,12 @@ extension OwnContactRepair on MessengerController {
   }
 
   // A quiet link may have no further status event. Resume only a partial
-  // page, never start a fresh repair or retain the contact book in a timer.
-  ({int request, int receipt, int offset, String scope, String? binding,
+  // repair or a lost ticket. A completed page at offset zero stays idle.
+  ({int request, int? receipt, int offset, String scope, String? binding,
       String? ticket})? _partialRepair(String peer) {
     final state = _snapshot.contactRepair[peer];
     final offset = state?['offset'];
-    if (state == null || offset is! int || offset <= 0 ||
+    if (state == null || offset is! int || offset < 0 ||
         state.containsKey('replacement') ||
         !conestActive || !_repairAllowed(peer)) {
       return null;
@@ -672,14 +672,16 @@ extension OwnContactRepair on MessengerController {
     final binding = state['binding'];
     final ticket = state['ticket'];
     if (scope is! String || scope != _historyScope(peer) ||
-        request is! int || receipt is! int ||
+        request is! int ||
+        (offset == 0 && ticket == null) ||
+        (receipt is! int && (offset != 0 || state.containsKey('receivedAt'))) ||
         binding != _mutationBinding(peer) ||
         (ticket != null && !_validTicket(ticket))) {
       return null;
     }
     return (
       request: request,
-      receipt: receipt,
+      receipt: receipt as int?,
       offset: offset,
       scope: scope,
       binding: binding as String?,
@@ -775,9 +777,9 @@ extension OwnContactRepair on MessengerController {
     final ticket = _randomId('pull');
     final next = {
       ...state,
-      // Once per partial page, including across restart. A new status
+      // Once per lost page, including across restart. A new status
       // event can still request a normal turn after the existing debit.
-      if (offset > 0 && state['ticket'] != null) 'replacement': true,
+      if (state['ticket'] != null) 'replacement': true,
       'requestAt': now,
       'ticket': ticket,
       'offset': offset,
@@ -795,8 +797,7 @@ extension OwnContactRepair on MessengerController {
       'offset': offset,
       'scope': scope,
     }, only: peer);
-    if (offset > 0 &&
-        identical(owner, _contactApprovalOwner) &&
+    if (identical(owner, _contactApprovalOwner) &&
         _sameRepairTurn(_snapshot.contactRepair[peer], next)) {
       _armContactWake(peer, allowPending: true, sampled: now);
     }

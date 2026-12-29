@@ -250,15 +250,23 @@ class GroupFileSession {
     return () => _live(cache) && current();
   }
 
-  Future<bool> _authorize(String peer) async =>
-      !_closed &&
-      !_service._closed &&
-      _evicting == null &&
-      await _service.authorizeEvent(event) &&
-      await _service.authorizePeer(event, peer) &&
-      !_closed &&
-      !_service._closed &&
-      _evicting == null;
+  Future<bool> _authorize(String peer) async {
+    final cache = _cache;
+    if (!_live(cache)) return false;
+    if (_service.authorizeRecipient == null) {
+      return await _service.authorizeEvent(event) &&
+          _live(cache) &&
+          await _service.authorizePeer(event, peer) &&
+          _live(cache);
+    }
+    // Both checks read one signed event. Start them together so concurrent
+    // peers can share the journal read without sharing their admissions.
+    final checks = await Future.wait([
+      Future.sync(() => _service.authorizeEvent(event)),
+      Future.sync(() => _service.authorizePeer(event, peer)),
+    ]);
+    return checks[0] && checks[1] && _live(cache);
+  }
 
   void _changed() {
     if (!_closed && !_service._closed) _service.onChanged?.call(event.eventId);

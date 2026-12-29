@@ -47,6 +47,8 @@ typedef _Forward = int Function(int, int, int, int, int, int, int);
 
 enum SessionCarrier { xmpp, matrix, email }
 
+enum ForwardSide { destination, request, reply }
+
 /// Per-network account slots are opaque LRU ordinals. No address, login,
 /// credential or device identifier crosses the native boundary.
 abstract final class MeshOwner {
@@ -70,6 +72,8 @@ abstract final class MeshOwner {
   static bool get isWindowNative => _native?.window != null;
   static bool get isForwardNative => _native?.forward != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
+  static bool get isIngressNative => _native?.ingress != null;
+  static bool get isPeerNative => _native?.peer != null;
 
   static ({
     _Budget budget,
@@ -81,6 +85,8 @@ abstract final class MeshOwner {
     _Window? window,
     _Forward? forward,
     _Owner? withdraw,
+    _Budget? ingress,
+    _Owner? peer,
   })?
   _load() {
     const budgetName = 'conest_mesh_budget_v1';
@@ -114,6 +120,31 @@ abstract final class MeshOwner {
           owner(23, 2) != 0 ||
           owner(31, 3) != -2) {
         throw StateError('Mesh ownership ABI mismatch');
+      }
+      const peerName = 'conest_mesh_peer_v1';
+      final peer = library.providesSymbol(peerName)
+          ? library.lookupFunction<_NativeOwner, _Owner>(peerName, isLeaf: true)
+          : null;
+      if (peer != null &&
+          (peer(515, 1) != 1 ||
+              peer(523, 1) != 0 ||
+              peer(463, 1) != 1 ||
+              peer(463, 2) != 0 ||
+              peer(1024, 1) != -2)) {
+        throw StateError('Mesh peer ABI mismatch');
+      }
+      const ingressName = 'conest_mesh_ingress_v1';
+      final ingress = library.providesSymbol(ingressName)
+          ? library.lookupFunction<_NativeBudget, _Budget>(
+              ingressName,
+              isLeaf: true,
+            )
+          : null;
+      if (ingress != null &&
+          (ingress(5, 5, 59999999, 0, 60, 60) != -1 ||
+              ingress(5, 6, 59999999, 0, 600, 60) != 1 ||
+              ingress(5, 5, 59999999, 1, 1, 0) != -1)) {
+        throw StateError('Carrier ingress ABI mismatch');
       }
       const withdrawalName = 'conest_mesh_withdraw_v1';
       final withdraw = library.providesSymbol(withdrawalName)
@@ -224,9 +255,83 @@ abstract final class MeshOwner {
         window: window,
         forward: forward,
         withdraw: withdraw,
+        ingress: ingress,
+        peer: peer,
       );
     }
     return null;
+  }
+
+  /// Resolve private holder, contact and public hint permissions from
+  /// locally checked facts. No address or identifier crosses the ABI.
+  static bool forwardAllowed(
+    ForwardSide side, {
+    required bool known,
+    required bool active,
+    required bool sibling,
+    required bool listed,
+    required bool revoked,
+    required bool removed,
+    required bool currentLink,
+    required bool localConfirmed,
+    required bool sharing,
+    required bool consent,
+  }) {
+    final check = _native?.peer;
+    if (check == null) {
+      if (revoked || sibling != listed) return false;
+      if (!known) return side == ForwardSide.destination && !listed && !removed;
+      if (!active || (sibling && !currentLink)) return false;
+      if (side == ForwardSide.destination) return true;
+      if (sibling && (!localConfirmed || !sharing)) return false;
+      return consent || (sibling && side == ForwardSide.request);
+    }
+    final flags =
+        (known ? 1 : 0) |
+        (active ? 2 : 0) |
+        (sibling ? 4 : 0) |
+        (listed ? 8 : 0) |
+        (revoked ? 16 : 0) |
+        (removed ? 32 : 0) |
+        (currentLink ? 64 : 0) |
+        (localConfirmed ? 128 : 0) |
+        (sharing ? 256 : 0) |
+        (consent ? 512 : 0);
+    return check(flags, side.index) == 1;
+  }
+
+  static int? ingressWindow({
+    required int origin,
+    required int tick,
+    required int phase,
+    required int prior,
+    required int total,
+    required int endpoint,
+  }) {
+    final plan = _native?.ingress;
+    if (plan != null) {
+      final window = plan(origin, tick, phase, prior, total, endpoint);
+      return window < 0 || window < prior ? null : window;
+    }
+    const minute = Duration.microsecondsPerMinute;
+    if (origin < 0 ||
+        tick < origin ||
+        phase < 0 ||
+        phase >= minute ||
+        prior < 0 ||
+        endpoint < 0 ||
+        endpoint > 60 ||
+        endpoint > total ||
+        total > 600) {
+      return null;
+    }
+    final elapsed = tick - origin;
+    final window = elapsed ~/ minute + (elapsed % minute + phase) ~/ minute;
+    if (window < prior ||
+        (window == prior && (endpoint == 60 || total == 600))) {
+      return null;
+    }
+    return window;
   }
 
   /// A carrier withdrawal can retain existing work on unaffected routes.

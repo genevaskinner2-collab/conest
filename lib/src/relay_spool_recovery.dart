@@ -159,6 +159,57 @@ extension _RelaySpoolRecovery on MessengerController {
     return session;
   }
 
+  /// Validate a remote terminal event before it can stop recovery, retire a
+  /// queue slot or reclaim any uploaded blocks. A device address can be
+  /// reused after removal. Local cancellation does not require the peer.
+  bool _outboundReceiptAllowed(
+    String id,
+    ContactRecord sender, {
+    bool cancel = false,
+  }) {
+    if (_disposed || _contactApprovalResets != 0 || !hasIdentity) return false;
+    final peer = _relayContact(sender.deviceId);
+    if (peer == null || !sender.sameRecipientAs(peer)) return false;
+    final session = _transferSessionById(id);
+    final outbound = _outboundAttachments[id];
+    final inbound = _inboundAttachments[id];
+    final left = _leftBlobs[id];
+    if (inbound != null || session?.direction == TransferDirection.inbound) {
+      // Only a cancellation from the sender can retire an incoming file.
+      if (!cancel ||
+          inbound == null ||
+          inbound.peerDeviceId != peer.deviceId ||
+          outbound != null ||
+          left != null) {
+        return false;
+      }
+      if (session == null) return true;
+      final saved = session.relayBlobOffer;
+      return session.direction == TransferDirection.inbound &&
+          session.messageId == inbound.messageId &&
+          session.peerDeviceIds.contains(peer.deviceId) &&
+          (saved == null || _savedBlobPeerMatches(peer, saved));
+    }
+    if (outbound != null && !outbound.recipient.sameRecipientAs(peer)) {
+      return false;
+    }
+    if (left != null && left.peerDeviceId != peer.deviceId) return false;
+    // A duplicate receipt can still unstick the original queue after its
+    // transfer row was removed. It cannot grant deletion of an orphan.
+    if (session == null) return outbound != null || left == null;
+    if (session.direction != TransferDirection.outbound ||
+        session.peerDeviceIds.singleOrNull != peer.deviceId ||
+        (outbound != null && session.messageId != outbound.messageId) ||
+        !_transferRecipientMatches(session, peer)) {
+      return false;
+    }
+    final saved = session.relayBlobOffer;
+    return saved == null ||
+        (saved['attachmentId'] == id &&
+            peer.signingPublicKeyBase64 != null &&
+            saved['peerSigningKey'] == peer.signingPublicKeyBase64);
+  }
+
   /// A completion or cancellation takes precedence over a pending recovery.
   bool _settleMissingRelayTransfer(
     String id,

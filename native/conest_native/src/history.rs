@@ -526,3 +526,50 @@ fn outbound_row_abi_counts_full_width_bytes_and_rejects_bad_limits() {
     assert_eq!(row(1 << 32, 0, -1, 3, 5, 0, 0), 0);
     assert_eq!(row(1, i64::MAX, -1, 3, 5, 0, 0), 0);
 }
+
+/// Return a FIFO mask for up to 32 offered chat names. Contact identifiers
+/// and the authenticated journal never cross this interface.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_backlog_v1(
+    active: i64,
+    waiting: i64,
+    eligible: i64,
+    occupied: i64,
+    matching: i64,
+    saved: i64,
+    origin: i64,
+) -> i64 {
+    use conest_core::history::BacklogOrigin::*;
+    let origin = match origin {
+        0 => Catalog,
+        1 => Checkpoint,
+        2 => Legacy,
+        _ => return -1,
+    };
+    let (Ok(active), Ok(waiting), Ok(eligible), Ok(occupied), Ok(matching), Ok(saved)) = (
+        usize::try_from(active),
+        usize::try_from(waiting),
+        u32::try_from(eligible),
+        u32::try_from(occupied),
+        u32::try_from(matching),
+        u32::try_from(saved),
+    ) else {
+        return -1;
+    };
+    Queue { active, waiting }
+        .select(origin, eligible, occupied, matching, saved)
+        .map_or(-1, i64::from)
+}
+
+#[test]
+fn backlog_masks_are_unsigned_and_never_partially_accepted() {
+    let select = conest_history_backlog_v1;
+    assert_eq!(select(4, 250, 15, 2, 0, 0, 0), 5);
+    assert_eq!(select(4, 250, 15, 2, 14, 0, 1), 12);
+    assert_eq!(select(4, 250, 15, 2, 14, 8, 2), 8);
+    assert_eq!(select(0, 0, 1 << 31, 0, 0, 0, 0), 1 << 31);
+    assert_eq!(select(0, 0, 1 << 32, 0, 0, 0, 0), -1);
+    assert_eq!(select(0, 0, -1, 0, 0, 0, 0), -1);
+    assert_eq!(select(0, 0, 1, 0, 0, 0, 3), -1);
+    assert_eq!(select(5, 0, 1, 0, 0, 0, 0), -1);
+}

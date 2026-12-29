@@ -171,6 +171,60 @@ extension OwnDeviceSettingsController on MessengerController {
           identity?.connectivity.sharesOwnDeviceSettings != true) &&
       _isQueuedSettingsBundle(entry);
 
+  // Returning the original event means every field is still current.
+  // Never synthesize a replacement from unknown keys or another author's
+  // newer edit. A partial replacement keeps the original edit timestamp.
+  Map<String, dynamic>? _projectSharedSettings(
+    Map<String, dynamic> event, {
+    bool renew = false,
+  }) {
+    final me = identity;
+    final at = event['at'];
+    final offered = event['values'];
+    if (me == null ||
+        !me.connectivity.sharesOwnDeviceSettings ||
+        event['type'] != 'settings' ||
+        event.length != 3 ||
+        at is! String || at.length > 64 ||
+        offered is! Map ||
+        offered.isEmpty || offered.length > SettingsCore.keys.length) {
+      return null;
+    }
+    final stamp = DateTime.tryParse(at)?.toUtc();
+    if (stamp == null) return null;
+    final prefs = me.connectivity;
+    final live = MessengerController._sharedSettingsOf(prefs);
+    var present = 0;
+    var unchanged = 0;
+    for (final item in offered.entries) {
+      final key = item.key;
+      if (key is! String) return null;
+      final index = SettingsCore.keys.indexOf(key);
+      if (index < 0) return null;
+      present |= 1 << index;
+      if (live[key] == item.value) unchanged |= 1 << index;
+    }
+    final keep = SettingsCore.projection(
+      offered: stamp,
+      deviceId: me.deviceId,
+      last: prefs.settingsChangedAt,
+      clocks: prefs.settingsClocks,
+      unchanged: unchanged,
+      renew: renew,
+    );
+    if (keep == 0) return null;
+    if (keep == present) return event;
+    return {
+      'type': 'settings',
+      'at': at,
+      'values': {
+        for (var i = 0; i < SettingsCore.keys.length; i++)
+          if (keep & (1 << i) != 0)
+            SettingsCore.keys[i]: live[SettingsCore.keys[i]],
+      },
+    };
+  }
+
   // A sibling can return after its pending envelope expires. Only an
   // explicit reconfirmation can trigger a fresh offer. A parked edit may
   // already have replaced part of the old bundle. Never impersonate the
@@ -198,24 +252,16 @@ extension OwnDeviceSettingsController on MessengerController {
       );
       if (bundle == null) return;
     }
-    final at = bundle?['at'];
-    final old = bundle?['values'];
-    if (at is! String || at.length > 64 || old is! Map) return;
+    final event = bundle;
+    if (event == null) return;
+    final at = event['at'];
+    if (at is! String || at.length > 64) return;
     final stamp = DateTime.tryParse(at)?.toUtc();
     if (stamp == null || stamp.microsecond != 0 || stamp.isAfter(confirmedAt)) {
       return;
     }
-    final prefs = me.connectivity;
-    final author = HybridClock(stamp.millisecondsSinceEpoch, me.deviceId).encode();
-    final live = MessengerController._sharedSettingsOf(prefs);
-    live.removeWhere((key, value) =>
-        prefs.settingsClocks[key] != author || old[key] != value);
-    if (live.isEmpty) return;
-    _syncToOwnDevices({
-      'type': 'settings',
-      'at': at,
-      'values': live,
-    }, only: peer);
+    final projected = _projectSharedSettings(event, renew: true);
+    if (projected != null) _syncToOwnDevices(projected, only: peer);
   }
 
   GlobalConnectivityPreferences _stampSharedSettings(

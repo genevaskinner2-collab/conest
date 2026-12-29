@@ -7,6 +7,140 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final now = DateTime.utc(2026, 12, 1);
+  test('connectivity and send exclusions preserve independent ingress', () {
+    final mode = Platform.environment['CONEST_DELIVERY_PATHS_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativePaths, mode == '1');
+    expect(PeerRouteKind.values, [
+      PeerRouteKind.lan,
+      PeerRouteKind.directInternet,
+      PeerRouteKind.relay,
+    ]);
+    for (var flags = 0; flags < 16384; flags++) {
+      bool has(int bit) => flags & bit != 0;
+      final device = GlobalConnectivityPreferences(
+        lanEnabled: has(1),
+        onlineEnabled: has(4),
+        irohRelayEnabled: has(4096),
+      );
+      final peer = ContactRoutingPreferences(
+        lanEnabled: has(2),
+        onlineEnabled: has(8),
+        irohRelayEnabled: has(8192),
+      );
+      final lan = TransportPolicy.values[(flags >> 4) & 3];
+      final net = TransportPolicy.values[(flags >> 6) & 3];
+      final paths = DeliveryRoutes.paths(
+        device,
+        peer,
+        policies: {TransportKind.lan: lan, TransportKind.conestRelay: net},
+        allowRelay: has(2048),
+        skip: {
+          for (final k in PeerRouteKind.values)
+            if (has(256 << k.index)) k,
+        },
+      );
+      var matches =
+          paths.allowIrohRelay ==
+          (has(4) && has(8) && has(2048) && has(4096) && has(8192));
+      for (final kind in PeerRouteKind.values) {
+        final local = kind == PeerRouteKind.lan;
+        final up = local ? has(1) && has(2) : has(4) && has(8);
+        final rule = local ? lan : net;
+        final send =
+            up &&
+            !has(256 << kind.index) &&
+            (kind != PeerRouteKind.relay || has(2048)) &&
+            (rule == TransportPolicy.automatic ||
+                rule == TransportPolicy.preferred);
+        matches &= paths.receives(kind) == up && paths.sends(kind) == send;
+      }
+      if (!matches) fail('wrong path permissions for $flags');
+    }
+  });
+
+  test('background dial pauses require a permitted alternative', () {
+    final mode = Platform.environment['CONEST_ADAPTER_PASS_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativeAdapterPass, mode == '1');
+    const dial = TransportKind.iroh;
+    const store = TransportKind.conestRelay;
+    const other = TransportKind.xmpp;
+    expect([TransportKind.lan.index, dial.index, store.index], [0, 1, 2]);
+    for (var flags = 0; flags < 8192; flags++) {
+      bool has(int bit) => flags & bit != 0;
+      final plan = DeliveryRoutes.adapters(
+        policies: const {
+          dial: TransportPolicy.automatic,
+          store: TransportPolicy.automatic,
+          other: TransportPolicy.automatic,
+        },
+        allowed: has(256) ? {dial} : null,
+        live: (1 << dial.index) | (1 << other.index),
+        background: has(1),
+        probe: has(2),
+        paused: has(4),
+        extra: has(8),
+        hasAlternative: has(16),
+        initialText: has(32),
+        deferred: has(64),
+        adaptersFirst: has(128),
+        cold: has(512),
+        automaticPower: has(1024),
+        unmetered: has(2048),
+        sleepingPeer: has(4096),
+      );
+      final mustDial =
+          !has(1) || has(2) || !has(4) || (has(256) && !has(8) && !has(16));
+      if (plan.permits(dial) != mustDial ||
+          plan.permits(other) == has(256) ||
+          plan.permits(store) ||
+          plan.rescue ||
+          plan.overlap != (mustDial && has(256) && has(32) && !has(64))) {
+        fail('Incorrect admission for flags $flags');
+      }
+    }
+  });
+
+  test('a delivery pass spends each tier once and defers suspects', () {
+    final mode = Platform.environment['CONEST_DELIVERY_PASS_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativeDeliveryPass, mode == '1');
+    for (var flags = 0; flags < 512; flags++) {
+      bool has(int bit) => flags & bit != 0;
+      var pass = DeliveryRoutes.schedule(
+        registry: has(1),
+        adaptersFirst: has(2),
+        legacy: has(4),
+        lan: has(8),
+        direct: has(16),
+        relay: has(32),
+        advertisedRelay: has(64),
+        force: has(128),
+        deferred: has(256),
+      );
+      final steps = <DeliveryStep>[];
+      while (!pass.isEmpty) {
+        steps.add(pass.first);
+        pass = pass.rest;
+      }
+      expect(steps, [
+        if (has(1) && has(2)) DeliveryStep.adapters,
+        if (has(4) && has(8)) DeliveryStep.lan,
+        if (has(1) && !has(2)) ...[
+          if (has(4) && has(32) && !has(16)) DeliveryStep.rescue,
+          DeliveryStep.adapters,
+        ],
+        if (has(4)) ...[
+          if (has(16)) DeliveryStep.direct,
+          if (has(32)) DeliveryStep.relay,
+          if (has(64)) DeliveryStep.aliases,
+          DeliveryStep.probes,
+          if (has(128)) DeliveryStep.forced,
+          if (has(256)) DeliveryStep.deferredLegacy,
+        ],
+        if (has(1) && has(256)) DeliveryStep.deferredAdapters,
+      ], reason: 'schedule $flags');
+    }
+  });
+
   test('relay alternatives require one stable identity and matching pins', () {
     final mode = Platform.environment['CONEST_RELAY_ALIASES_NATIVE'];
     if (mode != null) expect(DeliveryRoutes.nativeAliases, mode == '1');

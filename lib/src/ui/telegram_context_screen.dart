@@ -23,7 +23,12 @@ Widget _historyDetails(
 }
 
 class _MessageContextScreen extends StatefulWidget {
-  const _MessageContextScreen({required this.view, required this.stillCurrent});
+  const _MessageContextScreen({
+    required this.view,
+    required this.stillCurrent,
+    required this.playback,
+  });
+  final VoiceMessageService Function() playback;
   final TelegramMessageContext view;
   final bool Function() stillCurrent;
 
@@ -34,6 +39,8 @@ class _MessageContextScreen extends StatefulWidget {
 class _MessageContextScreenState extends State<_MessageContextScreen> {
   bool _loading = false;
   bool _failed = false;
+  bool _usingMedia = false;
+  int? _mediaError;
   bool? _direction;
 
   bool get _active => mounted && widget.stillCurrent() && widget.view.current;
@@ -50,6 +57,7 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
   void initState() {
     super.initState();
     widget.view.onRetired = _retired;
+    if (widget.view.current) widget.view.media.addListener(_retired);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_active) unawaited(_load(null));
     });
@@ -71,16 +79,18 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
   @override
   void dispose() {
     widget.view.onRetired = null;
+    widget.view.media.removeListener(_retired);
     widget.view.close();
     super.dispose();
   }
 
   Future<void> _load(bool? towardsOlder) async {
-    if (_loading || !_visible()) return;
+    if (_loading || _usingMedia || !_visible()) return;
     setState(() {
       _loading = true;
       _failed = false;
       _direction = towardsOlder;
+      _mediaError = null;
     });
     final ok = await widget.view.load(
       towardsOlder: towardsOlder,
@@ -91,6 +101,98 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
         _loading = false;
         _failed = !ok;
       });
+    }
+  }
+
+  Future<void> _useMedia(TgMessage row, TgFile file) async {
+    if (_loading || _usingMedia || !_visible()) return;
+    final view = widget.view;
+    final media = view.media;
+    setState(() {
+      _usingMedia = true;
+      _mediaError = null;
+    });
+    final selected = await media.select(
+      row,
+      file,
+      video: TelegramVideoScreen.supported,
+      audio: TelegramAudio.supported,
+      stillCurrent: _visible,
+    );
+    try {
+      if (!_visible()) return;
+      if (selected == null) {
+        setState(() => _mediaError = row.id);
+        return;
+      }
+      final path = selected.content.file?.path;
+      if (file.path == null || path == null) return;
+      bool current() => _active && media.presenting(selected);
+      if (!mounted || !current()) return;
+      final root = view.client.filesDirectory;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          allowSnapshotting: false,
+          builder: (context) => !current()
+              ? _chatGone(context)
+              : selected.content.kind == TgContentKind.voice ||
+                    selected.content.kind == TgContentKind.audio
+              ? ListenableBuilder(
+                  listenable: media,
+                  builder: (context, _) {
+                    if (!current()) return _chatGone(context);
+                    final music = selected.content.kind == TgContentKind.audio;
+                    final labels = l10nOf(context);
+                    return Scaffold(
+                      appBar: AppBar(
+                        title: Text(
+                          music
+                              ? labels.uiPlayPreview47BB44
+                              : labels.uiPlayVoiceMessageB16684,
+                        ),
+                      ),
+                      body: Center(
+                        child: ListTile(
+                          title: Text(telegramPreview(context, selected)),
+                          trailing: allContainingRoutesCurrent(context)
+                              ? TelegramVoicePlayButton(
+                                  path: path,
+                                  root: root,
+                                  music: music,
+                                  opened: () => media.presented(selected),
+                                  service: widget.playback,
+                                  current: () =>
+                                      current() &&
+                                      context.mounted &&
+                                      allContainingRoutesCurrent(context),
+                                )
+                              : null,
+                        ),
+                      ),
+                    );
+                  },
+                )
+              : selected.content.isVideo
+              ? TelegramVideoScreen(
+                  session: media,
+                  current: current,
+                  prepare: (active) =>
+                      TelegramVideoScreen.prepareLocal(root, path, active),
+                  circular: selected.content.kind == TgContentKind.videoNote,
+                  presented: () => media.presented(selected),
+                )
+              : TelegramPhotoScreen(
+                  root: root,
+                  path: path,
+                  current: current,
+                  session: media,
+                  presented: () => media.presented(selected),
+                ),
+        ),
+      );
+    } finally {
+      if (selected != null) media.release(selected);
+      if (mounted) setState(() => _usingMedia = false);
     }
   }
 
@@ -109,12 +211,39 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
 
     Widget tile(int index) {
       final row = rows[index];
+      final file = view.media.fileFor(
+        row,
+        video: TelegramVideoScreen.supported,
+        audio: TelegramAudio.supported,
+      );
       return ListTile(
         key: ValueKey('telegram-context-${row.id}'),
         selected: index == focus,
         selectedTileColor: Theme.of(context).colorScheme.secondaryContainer,
         title: Text(telegramPreview(context, row)),
-        subtitle: _historyDetails(context, view.client, row),
+        subtitle: _mediaError == row.id
+            ? Text(l10n.uiUnavailable2C9C1F)
+            : _historyDetails(context, view.client, row),
+        trailing: file == null
+            ? null
+            : IconButton(
+                key: ValueKey('telegram-context-file-${row.id}'),
+                tooltip: file.downloaded
+                    ? l10n.uiOpenCF9B77
+                    : l10n.telegramDownload,
+                icon: Icon(
+                  file.downloading
+                      ? Icons.downloading
+                      : !file.downloaded
+                      ? Icons.download_outlined
+                      : row.content.kind == TgContentKind.photo
+                      ? Icons.photo_outlined
+                      : Icons.play_circle_outline,
+                ),
+                onPressed: _loading || _usingMedia || file.downloading
+                    ? null
+                    : () => _useMedia(row, file),
+              ),
       );
     }
 
@@ -126,19 +255,23 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
             key: const ValueKey('telegram-context-older'),
             tooltip: l10n.telegramOlderContext,
             icon: const Icon(Icons.arrow_upward),
-            onPressed: view.older && !_loading ? () => _load(true) : null,
+            onPressed: view.older && !_loading && !_usingMedia
+                ? () => _load(true)
+                : null,
           ),
           IconButton(
             key: const ValueKey('telegram-context-newer'),
             tooltip: l10n.telegramNewerContext,
             icon: const Icon(Icons.arrow_downward),
-            onPressed: view.newer && !_loading ? () => _load(false) : null,
+            onPressed: view.newer && !_loading && !_usingMedia
+                ? () => _load(false)
+                : null,
           ),
         ],
       ),
       body: Column(
         children: [
-          if (_loading)
+          if (_loading || _usingMedia)
             const LinearProgressIndicator()
           else if (_failed)
             TextButton(

@@ -190,3 +190,26 @@ pub unsafe extern "C" fn conest_relay_aliases_v1(
     let output = unsafe { std::slice::from_raw_parts_mut(out, count - sources) };
     conest_core::delivery_routes::relay_aliases(input, sources, output).map_or(-1, |n| n as i32)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_delivery_pass_v1(options: u32) -> u64 {
+    conest_core::delivery_routes::delivery_pass(options).unwrap_or(u64::MAX)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_adapter_pass_v1(
+    auto: u32,
+    preferred: u32,
+    live: u32,
+    allowed: u32,
+    flags: u32,
+) -> u32 {
+    conest_core::delivery_routes::adapter_pass(auto, preferred, live, allowed, flags)
+        .unwrap_or(u32::MAX)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_delivery_paths_v1(flags: u32) -> u32 {
+    // Invalid settings cannot authorize a connection.
+    conest_core::delivery_routes::delivery_paths(flags).unwrap_or(0)
+}

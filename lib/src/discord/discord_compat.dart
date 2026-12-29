@@ -16,10 +16,13 @@ final class DiscordFeatures {
   bool get favorites => _features.contains('favorites');
   bool get serverQuery => _features.contains('serverQuery');
   bool get memberCache => _features.contains('memberCache');
+  bool get membershipStatus => _features.contains('membershipStatus');
   bool get nativeHttp => _features.contains('nativeHttp');
   bool get localExport => _features.contains('localExport');
   bool get oauthRecovery => _features.contains('oauthRecovery');
+  bool get completeSignIn => _features.contains('completeSignIn');
   bool get pictures => _features.contains('pictures');
+  bool get memberAvatar => pictures && _features.contains('memberAvatar');
   bool get reauthorize => sessions && _features.contains('reauthorize');
   bool get browser => _features.contains('browser');
   bool get authorization => _features.contains('authorization');

@@ -396,12 +396,9 @@ extension _HistoryContinuation on MessengerController {
     _historyScopes.remove(deviceId);
     _recoveringHistory.remove(deviceId);
     _historyModified = true;
-    final chats = _historyChats;
-    _historyQueue[deviceId] = chats
-        .take(_historyCore.admit(0, 0, chats.length))
-        .toSet();
+    _historyQueue[deviceId] = {};
     _historyAsked[deviceId] = {};
-    _pumpHistory(deviceId);
+    _queueHistory(deviceId, _historyChats);
   }
 
   /// Asks for the next chats while fewer than a few are under way.
@@ -410,13 +407,14 @@ extension _HistoryContinuation on MessengerController {
     final asked = _historyAsked[deviceId];
     if (!_historyTurnAvailable(deviceId) || queue == null || asked == null) return;
     while (_historyCore.ready(asked.length, queue.length) > 0) {
-      final chat = queue.first;
-      queue.remove(chat);
+      final chat = queue.keys.first;
+      final candidate = queue.remove(chat)!;
+      _historyModified = true;
       // The catalog can outlive a contact or a group's delegation to
       // this sibling. _askHistory rechecks each popped name before use.
       _cancelHistoryWait(deviceId, chat);
       asked.add(chat);
-      _askHistory(deviceId, chat);
+      _askHistory(deviceId, chat, queued: candidate);
       if (!_historyTurnAvailable(deviceId) || !identical(_historyAsked[deviceId], asked)) return;
     }
     // A pump can immediately fill the vacated slot. Stop only when no
@@ -445,6 +443,7 @@ extension _HistoryContinuation on MessengerController {
     int tries = 1,
     SavedHistoryRequest? manual,
     DateTime? sampled,
+    _HistoryCandidate? queued,
   }) {
     if (!_historyTurnAvailable(deviceId)) return;
     if (!_canRequestHistory(chat, deviceId)) {
@@ -466,10 +465,14 @@ extension _HistoryContinuation on MessengerController {
       // issuing its first request. No attempt has been spent on it.
       if (!conestActive && !_historyInactive && _historyAskedAt[deviceId]?[chat] == null) {
         asks.remove(chat);
-        (_historyQueue[deviceId] ??= {}).add(chat);
+        final scope = _historyScope(deviceId);
+        final binding = _historyBinding(chat);
+        if (binding != null) {
+          (_historyQueue[deviceId] ??= {})[chat] =
+              queued ?? (subject: binding, scope: scope);
+        }
         _historyAskedAt[deviceId] ??= {};
         _recoveringHistory.putIfAbsent(deviceId, () => now.microsecondsSinceEpoch);
-        final scope = _historyScope(deviceId);
         if (scope != null) _historyScopes.putIfAbsent(deviceId, () => scope);
         _historyModified = true;
       }
@@ -484,6 +487,12 @@ extension _HistoryContinuation on MessengerController {
     final prior = turns[chat];
     final binding = _historyBinding(chat);
     final scope = _historyScope(deviceId);
+    // Sampling the clock can run application callbacks. A fresh request
+    // must not adopt a different contact or grant from the queued name.
+    if (queued != null && (queued.subject != binding || queued.scope != scope)) {
+      asks.remove(chat);
+      return;
+    }
     if (scope != null) _historyScopes[deviceId] = scope;
     _historyModified = true;
     final turn = _HistoryAsk(
@@ -630,7 +639,7 @@ extension _HistoryContinuation on MessengerController {
       _cancelHistoryWait(sender.deviceId, chat);
       _historyAsked[sender.deviceId]?.remove(chat);
       _historyAskedAt[sender.deviceId]?.remove(chat);
-      _historyQueue[sender.deviceId]?.removeWhere((item) => item == chat);
+      _historyQueue[sender.deviceId]?.remove(chat);
       _historyModified = true;
       _pumpHistory(sender.deviceId);
       if (_historyAsked[sender.deviceId]?.isEmpty ?? true) {

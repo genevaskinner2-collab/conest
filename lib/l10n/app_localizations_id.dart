@@ -9,11 +9,29 @@ class AppLocalizationsId extends AppLocalizations {
   AppLocalizationsId([String locale = 'id']) : super(locale);
 
   @override
+  String get savedRecoveryExport => 'Simpan bukti pemulihan';
+
+  @override
+  String get savedRecoveryExportHelp =>
+      'Berkas terenkripsi ini memulihkan catatan penghapusan di Pesan tersimpan. Berkas ini tidak berisi pesan atau kunci. Simpan terpisah dari cadangan profil yang sesuai. Simpan bukti baru setiap kali menghapus pesan.';
+
+  @override
+  String get savedRecoverySaved => 'Bukti pemulihan disimpan.';
+
+  @override
+  String get savedRecoveryExportFailed =>
+      'Tidak dapat menyimpan bukti yang terverifikasi. Pilih berkas baru di luar folder profil dan coba lagi.';
+
+  @override
+  String get savedRecoveryExportChanged =>
+      'Profil berubah selama ekspor. Simpan bukti pemulihan baru.';
+
+  @override
   String get savedRecoveryLocked => 'Brankas terkunci';
 
   @override
   String get savedRecoveryInstructions =>
-      'Conest tidak dapat memastikan pesan mana yang Anda hapus dari Pesan tersimpan. Pulihkan brankas beserta berkas pemulihan yang sesuai, lalu pilih bukti pemulihan terbaru yang Anda simpan secara terpisah.';
+      'Conest tidak dapat memastikan pesan mana yang Anda hapus dari Pesan tersimpan. Pulihkan cadangan profil yang sesuai, lalu pilih bukti pemulihan terbaru yang Anda simpan secara terpisah. Bukti versi lama juga memerlukan berkas pemulihan asli.';
 
   @override
   String get savedRecoveryChoose => 'Pilih bukti pemulihan';
@@ -6523,6 +6541,14 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get telegramDownloads => 'Unduhan';
+
+  @override
+  String get telegramPollGuidance =>
+      'Tambahkan 2 hingga 10 jawaban berbeda, maksimal 100 karakter per jawaban. Setiap orang dapat memilih satu jawaban.';
+
+  @override
+  String get telegramPollUnconfirmed =>
+      'Pengiriman belum dikonfirmasi. Periksa obrolan sebelum mengirim lagi.';
 
   @override
   String get telegramAnonymousPoll => 'Jajak pendapat anonim';

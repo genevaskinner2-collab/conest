@@ -32,6 +32,8 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
   ({bool verified, bool crossSigning})? _identity;
   bool _busy = false;
   bool _failed = false;
+  bool _inviting = false;
+  bool _openFailed = false;
   String? _flow;
 
   MatrixRoster get _roster => widget.roster;
@@ -56,7 +58,9 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
   }
 
   Future<void> _load({bool initial = false, int step = 0}) async {
-    if (_busy || _selected != null || !initial && !_visible) return;
+    if (_busy || _inviting || _selected != null || !initial && !_visible) {
+      return;
+    }
     if (step > 0) {
       final next = _roster.next;
       if (next == null) return;
@@ -114,6 +118,34 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
     }
   }
 
+  Future<void> _open(MatrixRosterMember member, MatrixRosterChat chat) async {
+    if (!_visible ||
+        _busy ||
+        !identical(member, _selected) ||
+        _flow != null ||
+        _chat != chat ||
+        !_roster.canOpen(member, chat)) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _openFailed = false;
+    });
+    try {
+      final destination = await _roster.openDirect(member, chat);
+      if (mounted &&
+          _visible &&
+          identical(member, _selected) &&
+          destination.current(_roster.client)) {
+        Navigator.of(context).pop(destination);
+      }
+    } catch (_) {
+      _openFailed = true;
+    } finally {
+      if (_current) setState(() => _busy = false);
+    }
+  }
+
   Widget _person(MatrixRosterMember member) {
     final chat = _chat;
     final flow = _flow;
@@ -147,6 +179,17 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
             Text('Power level · $level'),
           if (id != _roster.owner) ...[
             const Divider(height: 32),
+            if (chat != null && _roster.canOpen(member, chat))
+              OutlinedButton.icon(
+                key: const ValueKey('matrix-member-chat'),
+                icon: const Icon(Icons.chat_outlined),
+                onPressed: _busy ? null : () => _open(member, chat),
+                label: const Text('Open encrypted chat'),
+              ),
+            if (_openFailed)
+              const Text(
+                'Could not confirm your private chat with this member.',
+              ),
             if (_identity case final state?) ...[
               Text(
                 state.verified
@@ -195,6 +238,7 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
                   setState(() {
                     _selected = null;
                     _chat = null;
+                    _openFailed = false;
                     _identity = null;
                     _failed = false;
                   });
@@ -209,6 +253,15 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
   Widget build(BuildContext context) {
     if (!_current) return const SizedBox.shrink();
     if (_selected case final member?) return _person(member);
+    if (_inviting) {
+      return _InviteMember(
+        roster: _roster,
+        current: () => _visible && _inviting,
+        back: () {
+          if (_visible && _inviting) setState(() => _inviting = false);
+        },
+      );
+    }
     final rows = _roster.members;
     return Dialog(
       child: ConstrainedBox(
@@ -231,6 +284,24 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
                           style: Theme.of(context).textTheme.titleLarge,
                         ),
                       ),
+                      if (_roster.canInvite)
+                        IconButton(
+                          key: const ValueKey('matrix-member-invite'),
+                          tooltip: 'Invite someone',
+                          onPressed: _busy
+                              ? null
+                              : () {
+                                  if (!_visible ||
+                                      _busy ||
+                                      _selected != null ||
+                                      !_roster.canInvite ||
+                                      !identical(rows, _roster.members)) {
+                                    return;
+                                  }
+                                  setState(() => _inviting = true);
+                                },
+                          icon: const Icon(Icons.person_add_outlined),
+                        ),
                       IconButton(
                         tooltip: 'Refresh from local sync',
                         onPressed: _busy ? null : _load,
@@ -312,15 +383,175 @@ class _MatrixRoomMembersDialogState extends State<MatrixRoomMembersDialog> {
                   ? const Text('You')
                   : const Icon(Icons.chevron_right),
               onTap: () {
-                if (!_visible || _busy || !identical(rows, _roster.members)) {
+                if (!_visible ||
+                    _busy ||
+                    _inviting ||
+                    !identical(rows, _roster.members)) {
                   return;
                 }
-                setState(() => _selected = row);
+                setState(() {
+                  _selected = row;
+                  _chat = _roster.privateChat(row);
+                });
               },
             );
           },
         ),
       ),
+    );
+  }
+}
+
+class _InviteMember extends StatefulWidget {
+  const _InviteMember({
+    required this.roster,
+    required this.current,
+    required this.back,
+  });
+  final MatrixRoster roster;
+  final bool Function() current;
+  final VoidCallback back;
+
+  @override
+  State<_InviteMember> createState() => _InviteMemberState();
+}
+
+class _InviteMemberState extends State<_InviteMember> {
+  final _user = TextEditingController();
+  bool _busy = false;
+  bool _failed = false;
+  bool _submitted = false;
+  MatrixInvitation? _review;
+
+  bool get _visible => mounted && widget.current() && widget.roster.current;
+
+  @override
+  void dispose() {
+    _user.dispose();
+    super.dispose();
+  }
+
+  Future<void> _act(MatrixInvitation? reviewed) async {
+    if (!_visible ||
+        _busy ||
+        _submitted ||
+        !identical(_review, reviewed) ||
+        !widget.roster.canInvite) {
+      return;
+    }
+    if (reviewed != null && !reviewed.current) return;
+    final id = _user.text;
+    setState(() {
+      _busy = true;
+      _submitted = reviewed != null;
+      _failed = false;
+    });
+    try {
+      if (reviewed == null) {
+        final plan = await widget.roster.reviewInvite(id);
+        if (_visible && _user.text == id) _review = plan;
+      } else {
+        await reviewed.send();
+      }
+    } catch (_) {
+      _failed = true;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final roster = widget.roster;
+    final review = _review;
+    final changed =
+        !_submitted && (!roster.canInvite || review?.current == false);
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('Invite to Matrix room'),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(roster.client.room(roster.roomId)?.name ?? ''),
+          Text(roster.roomId, textDirection: TextDirection.ltr),
+          const SizedBox(height: 8),
+          Text('Inviting as ${roster.owner}', textDirection: TextDirection.ltr),
+          const SizedBox(height: 12),
+          if (review == null)
+            TextField(
+              key: const ValueKey('matrix-invite-user'),
+              enabled: !_busy && !changed,
+              controller: _user,
+              autocorrect: false,
+              enableSuggestions: false,
+              textDirection: TextDirection.ltr,
+              decoration: const InputDecoration(
+                labelText: 'Matrix ID',
+                hintText: '@person:example.org',
+              ),
+              onSubmitted: (_) => _act(null),
+            )
+          else ...[
+            Text(
+              review.userId,
+              textDirection: TextDirection.ltr,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            if (!_submitted && !changed) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'The invite reveals this room and your Matrix ID to this person.',
+              ),
+              Text(switch (review.history) {
+                'joined' => 'Room history starts when they join.',
+                'invited' => 'Room history starts with the invitation.',
+                'shared' => 'They may see earlier messages after joining.',
+                _ => 'This room allows public history.',
+              }),
+              Text(
+                review.encrypted
+                    ? 'Conest sends the invitation without sharing old encryption keys.'
+                    : 'Messages in this room are unencrypted.',
+              ),
+            ],
+          ],
+          if (_busy)
+            const LinearProgressIndicator()
+          else if (changed)
+            const Text('This room changed. Reopen members to review again.')
+          else if (_submitted)
+            Text(
+              _failed
+                  ? 'Delivery is uncertain. Check the room before inviting again.'
+                  : 'Invitation sent. They will appear in the member list when they join.',
+            )
+          else if (_failed)
+            const Text(
+              'Check the Matrix ID and your permission to invite. They may already be a member or have an invitation.',
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('matrix-invite-back'),
+          onPressed: _busy
+              ? null
+              : () {
+                  if (_visible && !_busy) widget.back();
+                },
+          child: const Text('Back to members'),
+        ),
+        if (!_submitted && !changed)
+          FilledButton(
+            key: ValueKey(
+              review == null ? 'matrix-invite-review' : 'matrix-invite-confirm',
+            ),
+            onPressed: _busy ? null : () => _act(review),
+            child: Text(
+              review == null ? 'Review invitation' : 'Send invitation',
+            ),
+          ),
+      ],
     );
   }
 }

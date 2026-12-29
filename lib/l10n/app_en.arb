@@ -1,7 +1,17 @@
 {
+  "savedRecoveryExport": "Save recovery receipt",
+  "@savedRecoveryExport": {"description": "Explicit export of encrypted Saved deletion evidence for the current profile."},
+  "savedRecoveryExportHelp": "This encrypted file restores the deletion record for Saved Messages. It contains no messages or keys. Keep it separate from the matching profile backup. Save a new receipt after each deletion.",
+  "@savedRecoveryExportHelp": {"description": "Explicit export of encrypted Saved deletion evidence for the current profile."},
+  "savedRecoverySaved": "Recovery receipt saved.",
+  "@savedRecoverySaved": {"description": "Explicit export of encrypted Saved deletion evidence for the current profile."},
+  "savedRecoveryExportFailed": "Couldn’t save a verified receipt. Choose a new file outside the profile folder and try again.",
+  "@savedRecoveryExportFailed": {"description": "Explicit export of encrypted Saved deletion evidence for the current profile."},
+  "savedRecoveryExportChanged": "The profile changed during export. Save a new recovery receipt.",
+  "@savedRecoveryExportChanged": {"description": "Explicit export of encrypted Saved deletion evidence for the current profile."},
   "savedRecoveryLocked": "Vault locked",
   "@savedRecoveryLocked": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
-  "savedRecoveryInstructions": "Conest couldn’t verify which Saved Messages you deleted. Restore the matching vault and recovery files, then select the latest recovery receipt you kept separately.",
+  "savedRecoveryInstructions": "Conest couldn’t verify which Saved Messages you deleted. Restore the matching profile backup, then choose your latest separate recovery receipt. Older receipts also need the original recovery files.",
   "@savedRecoveryInstructions": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
   "savedRecoveryChoose": "Select recovery receipt",
   "@savedRecoveryChoose": {"description": "Protected vault unlock when Saved deletion evidence cannot be verified."},
@@ -9399,6 +9409,14 @@
   "telegramDownloads": "Downloads",
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
+  },
+  "telegramPollGuidance": "Add 2 to 10 different answers, up to 100 characters each. Each person can choose one answer.",
+  "@telegramPollGuidance": {
+    "description": "Answer limits for a new single-choice Telegram poll."
+  },
+  "telegramPollUnconfirmed": "Delivery is unconfirmed. Check the chat before sending again.",
+  "@telegramPollUnconfirmed": {
+    "description": "Delivery of a Telegram poll is uncertain."
   },
   "telegramAnonymousPoll": "Anonymous poll",
   "@telegramAnonymousPoll": {

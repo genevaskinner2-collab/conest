@@ -73,6 +73,53 @@ impl Permission {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ForwardSide {
+    Destination,
+    Request,
+    Reply,
+}
+
+/// A holder may use a public hint for an unknown destination. A listed
+/// device cannot fall back to ordinary contact consent when its local
+/// membership row is missing or out of date.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct ForwardPeer {
+    pub known: bool,
+    pub active: bool,
+    pub sibling: bool,
+    pub listed: bool,
+    pub revoked: bool,
+    pub removed: bool,
+    pub current_link: bool,
+    pub local_confirmed: bool,
+    pub sharing: bool,
+    pub consent: bool,
+}
+
+impl ForwardPeer {
+    pub fn allows(self, side: ForwardSide) -> bool {
+        if self.revoked || self.sibling != self.listed {
+            return false;
+        }
+        let destination = side == ForwardSide::Destination;
+        if !self.known {
+            return destination && !self.removed && !self.listed;
+        }
+        if !self.active {
+            return false;
+        }
+        if !self.sibling {
+            return destination || self.consent;
+        }
+        self.current_link
+            && (destination
+                || (self.local_confirmed
+                    && self.sharing
+                    && (side == ForwardSide::Request || self.consent)))
+    }
+}
+
 /// Previously accepted work that can survive turning off one carrier.
 /// Bits 0..2 are XMPP, Matrix and email. Bit 3 is an explicitly bound
 /// non-carrier request. A relink or full withdrawal keeps no old rights.
@@ -261,6 +308,33 @@ impl ForwardUsage {
     }
 }
 
+/// One monotonic clock per profile. Phase is sampled from UTC only at
+/// the first frame, so correcting the wall clock cannot renew a budget.
+/// A stopped or reset timer cannot move the accepted window backwards.
+pub fn ingress_window(
+    origin: i64,
+    tick: i64,
+    phase: i64,
+    prior: i64,
+    total: i64,
+    endpoint: i64,
+) -> Option<i64> {
+    const MINUTE: i64 = 60_000_000;
+    if origin < 0
+        || tick < origin
+        || !(0..MINUTE).contains(&phase)
+        || prior < 0
+        || !(0..=600).contains(&total)
+        || !(0..=60).contains(&endpoint)
+        || endpoint > total
+    {
+        return None;
+    }
+    let elapsed = tick - origin;
+    let window = elapsed / MINUTE + (elapsed % MINUTE + phase) / MINUTE;
+    (window > prior || (window == prior && total < 600 && endpoint < 60)).then_some(window)
+}
+
 /// Gateways are ordered lexically by the caller. Only local score bits,
 /// round-trip estimates and target-specific tie breaks enter this command.
 /// An incumbent yields only to better reach or a reachable direct path.
@@ -370,6 +444,101 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_preserves_direction_and_rejects_downgraded_siblings() {
+        use ForwardSide::{Destination, Reply, Request};
+        let hidden = ForwardPeer::default();
+        assert!(hidden.allows(Destination));
+        assert!(!hidden.allows(Request));
+        assert!(
+            !ForwardPeer {
+                removed: true,
+                ..hidden
+            }
+            .allows(Destination)
+        );
+        let peer = ForwardPeer {
+            known: true,
+            active: true,
+            consent: true,
+            ..hidden
+        };
+        let sibling = ForwardPeer {
+            sibling: true,
+            listed: true,
+            current_link: true,
+            local_confirmed: true,
+            sharing: true,
+            consent: false,
+            ..peer
+        };
+        for side in [Destination, Request, Reply] {
+            assert!(peer.allows(side));
+            assert!(
+                !ForwardPeer {
+                    listed: true,
+                    ..peer
+                }
+                .allows(side)
+            );
+            assert!(
+                !ForwardPeer {
+                    listed: true,
+                    ..hidden
+                }
+                .allows(side)
+            );
+            assert!(
+                !ForwardPeer {
+                    revoked: true,
+                    ..sibling
+                }
+                .allows(side)
+            );
+            assert!(
+                !ForwardPeer {
+                    current_link: false,
+                    ..sibling
+                }
+                .allows(side)
+            );
+            assert_eq!(sibling.allows(side), side != Reply);
+            assert_eq!(
+                ForwardPeer {
+                    sharing: false,
+                    ..sibling
+                }
+                .allows(side),
+                side == Destination
+            );
+            assert_eq!(
+                ForwardPeer {
+                    local_confirmed: false,
+                    ..sibling
+                }
+                .allows(side),
+                side == Destination
+            );
+        }
+    }
+
+    #[test]
+    fn ingress_consumes_one_budget_between_monotonic_minute_boundaries() {
+        let admit = ingress_window;
+        assert_eq!(admit(80, 80, 59_999_999, 0, 599, 59), Some(0));
+        assert_eq!(admit(80, 80, 59_999_999, 0, 599, 60), None);
+        assert_eq!(admit(80, 80, 59_999_999, 0, 600, 0), None);
+        assert_eq!(admit(80, 81, 59_999_999, 0, 600, 60), Some(1));
+        assert_eq!(admit(80, 80, 59_999_999, 1, 1, 0), None);
+        assert_eq!(admit(80, 79, 0, 0, 1, 0), None);
+        assert_eq!(admit(0, 0, 60_000_000, 0, 1, 0), None);
+        assert_eq!(admit(0, 2, 0, 0, 0, 1), None);
+        assert_eq!(
+            admit(0, i64::MAX, 59_999_999, 1, 600, 60),
+            Some(153_722_867_281)
+        );
+    }
 
     #[test]
     fn withdrawal_preserves_only_independent_approved_routes() {

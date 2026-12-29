@@ -2,6 +2,11 @@
 /// and what other devices report of theirs, for the Connections screen.
 library;
 
+import 'conversation_presence_plan.dart';
+
+export 'conversation_presence_plan.dart'
+    show PeerAvailability, LinkObservation, observedLink;
+
 /// How a link between two devices fares.
 enum LinkStatus {
   /// Both ways, recently.
@@ -38,11 +43,10 @@ class ReportedLink {
 final class ReportedLinkBook {
   static const maxLinks = 32;
   static const _maxReporters = 64;
-  static const _keep = Duration(days: 7);
   final _reports = <String, Map<String, ReportedLink>>{};
 
   static bool _fresh(DateTime at, DateTime now) =>
-      !at.isAfter(now) && now.difference(at) < _keep;
+      reportFresh(now.microsecondsSinceEpoch - at.microsecondsSinceEpoch);
 
   void clear() => _reports.clear();
 
@@ -94,13 +98,18 @@ final class ReportedLinkBook {
     var changed = kept.length != before;
     if (_fresh(at, now)) {
       for (final MapEntry(key: id, value: status) in links.entries) {
-        if (id is! String || !known.contains(id)) continue;
+        if (id is! String) continue;
         final parsed = LinkStatus.tryParse(status);
         if (parsed == null) continue;
         final previous = kept[id];
-        if (previous != null &&
-            (previous.at.isAfter(at) ||
-                (previous.at == at && previous.status == parsed))) {
+        if (!reportAccepted(
+          known: known.contains(id),
+          age: now.microsecondsSinceEpoch - at.microsecondsSinceEpoch,
+          prior: previous == null
+              ? null
+              : now.microsecondsSinceEpoch - previous.at.microsecondsSinceEpoch,
+          same: previous?.status == parsed,
+        )) {
           continue;
         }
         kept[id] = ReportedLink(status: parsed, at: at);

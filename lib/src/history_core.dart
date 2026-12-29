@@ -550,3 +550,80 @@ final class HistoryPageBudget {
     return charge == 0 ? 1 : charge;
   }
 }
+
+/// A fresh authenticated catalog supplies today's subjects. A modern
+/// checkpoint must match those it captured. A legacy name alone can
+/// identify only Saved, already scoped to this account and profile.
+enum HistoryOrigin { catalog, checkpoint, legacy }
+
+abstract final class HistoryBacklog {
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+
+  static _Step? _bind() {
+    const name = 'conest_history_backlog_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(name)) return null;
+      final call = library.lookupFunction<_Native, _Step>(name, isLeaf: true);
+      if (call(4, 250, 15, 2, 0, 0, 0) != 5 ||
+          call(4, 250, 15, 2, 14, 0, 1) != 12 ||
+          call(4, 250, 15, 2, 14, 8, 2) != 8 ||
+          call(0, 0, 1 << 31, 0, 0, 0, 0) != 1 << 31 ||
+          call(5, 0, 1, 0, 0, 0, 0) != -1) {
+        throw StateError('History backlog ABI mismatch');
+      }
+      return call;
+    }
+    return null;
+  }
+
+  /// Each bit is one FIFO position among up to 32 offered chat names.
+  static int select({
+    required int active,
+    required int waiting,
+    required int eligible,
+    required int occupied,
+    required int matching,
+    required int saved,
+    required HistoryOrigin origin,
+  }) {
+    final native = _native;
+    if (native != null) {
+      final result = native(
+        active,
+        waiting,
+        eligible,
+        occupied,
+        matching,
+        saved,
+        origin.index,
+      );
+      return result < 0 || result & ~eligible != 0 ? 0 : result;
+    }
+    if (active < 0 ||
+        active > 4 ||
+        waiting < 0 ||
+        waiting > 256 - active ||
+        (eligible | occupied | matching | saved) >>> 32 != 0) {
+      return 0;
+    }
+    final allowed = switch (origin) {
+      HistoryOrigin.catalog => eligible,
+      HistoryOrigin.checkpoint => eligible & matching,
+      HistoryOrigin.legacy => eligible & saved,
+    };
+    var bits = allowed & ~occupied;
+    var selected = 0;
+    for (var free = 256 - active - waiting; free > 0 && bits != 0; free--) {
+      selected |= bits & -bits;
+      bits &= bits - 1;
+    }
+    return selected;
+  }
+}

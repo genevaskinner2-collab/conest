@@ -1,5 +1,20 @@
 part of 'messenger_controller_test.dart';
 
+class _HeldPreviewStore extends _MemoryVaultStore {
+  final opened = Completer<void>();
+  final release = Completer<void>();
+  int reads = 0;
+
+  @override
+  Future<({File file, List<int> key})> linkPreviewStore() async {
+    if (++reads == 1) {
+      opened.complete();
+      await release.future;
+    }
+    return super.linkPreviewStore();
+  }
+}
+
 void registerMessengerControllerShard15() {
   group('Bluetooth mesh carrier', () {
     registerBitchatHiddenControllerTests(
@@ -878,6 +893,33 @@ void registerMessengerControllerShard15() {
       expect(again.linkPolicy.failedServices, isEmpty);
     },
   );
+
+  test('a preview opening cannot outlive two profile reloads', () async {
+    final store = _HeldPreviewStore();
+    final alice = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Alice',
+      vaultStore: store,
+    );
+    addTearDown(alice.dispose);
+    final fetcher = _RecordingPreviewFetcher();
+    alice.linkPreviewFetcherForTesting = fetcher;
+    final old = alice.loadLinkPreview(Uri.parse('https://old.example/'));
+    await store.opened.future;
+    await alice.initialize();
+    final middle = alice.loadLinkPreview(Uri.parse('https://mid.example/'));
+    await alice.initialize();
+    final latest = alice.loadLinkPreview(Uri.parse('https://new.example/'));
+    await Future<void>.delayed(Duration.zero);
+    expect(store.reads, 1);
+    expect(fetcher.asked, isEmpty);
+    store.release.complete();
+    expect(await old, isNull);
+    expect(await middle, isNull);
+    expect((await latest)?.title, 'Fetched');
+    expect(store.reads, 2);
+    expect(fetcher.asked, ['https://new.example/']);
+  });
 
   test('link previews: off, saver, and fetched without tracking', () async {
     final fetcher = _RecordingPreviewFetcher();

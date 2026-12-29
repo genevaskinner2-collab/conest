@@ -1147,6 +1147,71 @@ void main() {
   });
 
   group('delivery to a member account', () {
+    test('M29 a gateway must have a live offer or an active copy', () async {
+      final members = [bob1, bob2, bob3];
+      final record = await pinBob(
+        await root(),
+        await bobAcc.list(1, members),
+        members,
+      );
+      final group = record.group;
+      const account = 'acc-bob';
+      const original = {
+        'bob1': DeliveryState.pending,
+        'carol': DeliveryState.delivered,
+      };
+      // The other siblings joined after the send and have no offers.
+      expect(groupAccountGateways(group, account, original), ['bob1']);
+      for (final stopped in [DeliveryState.canceled, DeliveryState.failed]) {
+        final states = {...original, 'bob2': stopped};
+        expect(groupAccountGateways(group, account, states), ['bob1']);
+      }
+      final inFlight = {...original, 'bob2': DeliveryState.relayed};
+      expect(
+        groupAccountGateways(group, account, inFlight),
+        unorderedEquals(['bob1', 'bob2']),
+      );
+      final received = {...inFlight, 'bob3': DeliveryState.delivered};
+      expect(groupAccountGateways(group, account, received), ['bob3']);
+      final updated = group.copyWith(
+        suppressedDeviceIds: ['bob3'],
+        removedDeviceIds: ['bob2'],
+      );
+      expect(groupAccountGateways(updated, account, received), ['bob1']);
+      // An existing receipt remains visible even after a roster change.
+      expect(
+        foldAccountDeliveryStates(updated, received)['account:acc-bob'],
+        DeliveryState.delivered,
+      );
+    });
+
+    test('M29 account progress is independent of receipt order', () async {
+      final members = [bob1, bob2];
+      final group = (await pinBob(
+        await root(),
+        await bobAcc.list(1, members),
+        members,
+      )).group;
+      const order = [
+        DeliveryState.canceled,
+        DeliveryState.failed,
+        DeliveryState.pending,
+        DeliveryState.local,
+        DeliveryState.relayed,
+        DeliveryState.delivered,
+        DeliveryState.read,
+      ];
+      for (final first in order) {
+        for (final second in order) {
+          final states = {'bob1': first, 'bob2': second};
+          expect(
+            foldAccountDeliveryStates(group, states)['account:acc-bob'],
+            order.indexOf(first) > order.indexOf(second) ? first : second,
+          );
+        }
+      }
+    });
+
     test('delivered when any device has it, read when any has read it; the '
         'rest stop being sent to once one read', () async {
       final r1 = await root();

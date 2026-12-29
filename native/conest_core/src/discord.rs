@@ -309,6 +309,28 @@ pub fn oauth_issue(code: &str, exchange: bool) -> Option<&'static str> {
     }
 }
 
+/// A fresh authorization can be completed only within the original
+/// grant's opening window. Retrying never extends it or rotates the grant.
+pub const OPENING_SECONDS: u64 = 180;
+
+pub fn continuation_us(
+    error: &str,
+    elapsed_us: u64,
+    renew_in_us: i64,
+    retry_in_us: i64,
+) -> Option<u64> {
+    if !matches!(error, "readTimeout" | "unavailable" | "rateLimited")
+        || error == "rateLimited" && retry_in_us <= 0
+    {
+        return None;
+    }
+    let left = (OPENING_SECONDS * 1_000_000)
+        .checked_sub(elapsed_us)?
+        .min(u64::try_from(renew_in_us).ok()?);
+    // Don't offer a retry that cannot even start before its deadline.
+    (left.saturating_sub(retry_in_us.max(0) as u64) >= 2_000_000).then_some(left)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Expired,
@@ -406,14 +428,15 @@ const PRIVILEGES: &[(u32, &str)] = &[
     (2, "banMembers"),
 ];
 
-pub enum Picture {
+pub enum Picture<'a> {
     Avatar,
     GuildIcon,
+    MemberAvatar { guild: &'a str },
 }
 
 /// Use a fixed static rendition. Unknown hash formats leave a placeholder,
 /// never a caller-controlled URL or a reason to reject the whole directory.
-pub fn picture_path(kind: Picture, id: &str, hash: Option<&str>) -> Option<String> {
+pub fn picture_path(kind: Picture<'_>, id: &str, hash: Option<&str>) -> Option<String> {
     snowflake(id)?;
     let hash = hash?;
     let hex = hash.strip_prefix("a_").unwrap_or(hash);
@@ -427,6 +450,10 @@ pub fn picture_path(kind: Picture, id: &str, hash: Option<&str>) -> Option<Strin
     let folder = match kind {
         Picture::Avatar => "avatars",
         Picture::GuildIcon => "icons",
+        Picture::MemberAvatar { guild } => {
+            snowflake(guild)?;
+            return Some(format!("/guilds/{guild}/users/{id}/avatars/{hash}.png"));
+        }
     };
     Some(format!("/{folder}/{id}/{hash}.png"))
 }
@@ -825,6 +852,45 @@ pub fn member_views(
     Some(order)
 }
 
+/// Discord Guild Member Flags, restricted to useful first-person status.
+/// Completed tasks replace in-progress labels when the provider keeps both
+/// bits. Unknown status never implies unrestricted access or a new grant.
+pub fn membership_status(flags: u64, mute: bool, deaf: bool) -> Vec<&'static str> {
+    let mut status = Vec::new();
+    if flags & (1 << 4) != 0 {
+        status.push("voiceGuest");
+    }
+    if flags & (1 << 7) != 0 {
+        status.push("nameBlocked");
+    }
+    if flags & (1 << 10) != 0 {
+        status.push("tagBlocked");
+    }
+    if mute {
+        status.push("muted");
+    }
+    if deaf {
+        status.push("deafened");
+    }
+    if flags & (1 << 1) != 0 {
+        status.push("onboarded");
+    } else if flags & (1 << 3) != 0 {
+        status.push("onboarding");
+    }
+    if flags & (1 << 6) != 0 {
+        status.push("guideComplete");
+    } else if flags & (1 << 5) != 0 {
+        status.push("guideStarted");
+    }
+    if flags & (1 << 2) != 0 {
+        status.push("verificationExempt");
+    }
+    if flags & 1 != 0 {
+        status.push("rejoined");
+    }
+    status
+}
+
 pub struct Membership<'a> {
     pub nickname: Option<&'a str>,
     pub role_count: usize,
@@ -1135,6 +1201,11 @@ mod tests {
             picture_path(Picture::Avatar, "1", Some(hash)),
             Some(format!("/avatars/1/{hash}.png"))
         );
+        assert_eq!(
+            picture_path(Picture::MemberAvatar { guild: "9" }, "1", Some(hash)),
+            Some(format!("/guilds/9/users/1/avatars/{hash}.png"))
+        );
+        assert!(picture_path(Picture::MemberAvatar { guild: "../9" }, "1", Some(hash)).is_none());
         assert!(picture_path(Picture::GuildIcon, "1", None).is_none());
         assert!(picture_path(Picture::GuildIcon, "../1", Some(hash)).is_none());
         for raw in [
@@ -1253,6 +1324,34 @@ mod tests {
             Some("unavailable")
         );
         assert_eq!(oauth_issue("temporarily_unavailable", true), None);
+    }
+
+    #[test]
+    fn directory_completion_is_bounded_by_the_initial_exchange_and_grant() {
+        let delay = |error, elapsed, renew, retry| continuation_us(error, elapsed, renew, retry);
+        assert_eq!(
+            delay("readTimeout", 30_000_000, 300_000_000, 0),
+            Some(150_000_000)
+        );
+        assert_eq!(delay("unavailable", 0, 10_000_000, 0), Some(10_000_000));
+        assert_eq!(
+            delay("rateLimited", 0, 20_000_000, 15_000_000),
+            Some(20_000_000)
+        );
+        for error in [
+            "denied",
+            "invalid",
+            "cancelled",
+            "expired",
+            "offline",
+            "storage",
+            "rateLimited",
+        ] {
+            assert_eq!(delay(error, 0, 20_000_000, 0), None);
+        }
+        assert_eq!(delay("unavailable", 181_000_000, 200_000_000, 0), None);
+        assert_eq!(delay("unavailable", 0, -1, 0), None);
+        assert_eq!(delay("rateLimited", 0, 20_000_000, 19_000_000), None);
     }
 
     #[test]
@@ -1569,6 +1668,28 @@ mod tests {
         assert!(!replaced.contains(&Some(31)));
         rows[0] = rows[1];
         assert!(member_views("1", "1", "2", 3, &rows[..32], true).is_none());
+    }
+
+    #[test]
+    fn member_status_is_first_person_and_resolves_overlapping_progress() {
+        assert!(membership_status((1 << 9) | (1 << 63), false, false).is_empty());
+        assert_eq!(
+            membership_status((1 << 3) | (1 << 5), true, false),
+            ["muted", "onboarding", "guideStarted"]
+        );
+        assert_eq!(
+            membership_status(u64::MAX, false, true),
+            [
+                "voiceGuest",
+                "nameBlocked",
+                "tagBlocked",
+                "deafened",
+                "onboarded",
+                "guideComplete",
+                "verificationExempt",
+                "rejoined"
+            ]
+        );
     }
 
     #[test]

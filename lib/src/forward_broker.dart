@@ -414,17 +414,40 @@ extension _ForwardRequests on MessengerController {
   bool _forwardDestinationAllowed(String id) {
     final me = identity;
     if (id.isEmpty || me == null || me.deviceId == id) return false;
-    final devices = accountDevices;
-    if (devices?.revoked.containsKey(id) == true) return false;
-    final cert = devices?.deviceFor(id);
-    final contact = _contactByDeviceId(id);
-    if (contact == null) {
-      return cert == null &&
-          !_snapshot.contactRemovalTombstones.containsKey(id);
-    }
-    if (!contact.canSendOutbound || contact.isArchived) return false;
-    if (!contact.ownDevice) return cert == null;
-    return cert != null && _historyDispatchCurrent(me, contact, cert);
+    return _forwardPeerAllowed(
+      ForwardSide.destination,
+      me,
+      id,
+      accountDevices,
+      _contactByDeviceId(id),
+    );
+  }
+
+  bool _forwardPeerAllowed(
+    ForwardSide side,
+    IdentityRecord me,
+    String id,
+    AccountDeviceList? list,
+    ContactRecord? contact,
+  ) {
+    final cert = list?.deviceFor(id);
+    final sibling = contact != null && contact.ownDevice;
+    final private = sibling && side != ForwardSide.destination;
+    return MeshOwner.forwardAllowed(
+      side,
+      known: contact != null,
+      active: contact != null && contact.canSendOutbound && !contact.isArchived,
+      sibling: sibling,
+      listed: cert != null,
+      revoked: list?.revoked.containsKey(id) == true,
+      removed:
+          contact == null && _snapshot.contactRemovalTombstones.containsKey(id),
+      currentLink:
+          sibling && cert != null && _historyDispatchCurrent(me, contact, cert),
+      localConfirmed: private && _localHolderConfirmed(me, list),
+      sharing: private && _privateHolderAllowed(contact),
+      consent: contact?.routing.carryForContact == true,
+    );
   }
 
   /// Inbound v1 traffic still belongs to the account that received it.
@@ -470,22 +493,16 @@ extension _ForwardRequests on MessengerController {
         _contactApprovalOwner == null ||
         _historyInactive ||
         !conestActive ||
-        !sender.canSendOutbound ||
-        sender.isArchived ||
-        (explicit && !sender.routing.carryForContact)) {
+        me.deviceId == id) {
       return null;
     }
     final list = accountDevices;
-    if (list?.revoked.containsKey(id) == true) return null;
+    final side = reply ? ForwardSide.reply : ForwardSide.request;
+    if (!_forwardPeerAllowed(side, me, id, list, sender)) return null;
     _HistoryLink? epoch;
     if (sender.ownDevice) {
-      if (!_localHolderConfirmed(me, list) || !_privateHolderAllowed(sender)) {
-        return null;
-      }
       final cert = list?.deviceFor(id);
-      if (cert == null || !_historyDispatchCurrent(me, sender, cert)) {
-        return null;
-      }
+      if (cert == null) return null;
       epoch = _captureHistoryPeer(cert);
       if (epoch == null) return null;
     }
@@ -523,10 +540,8 @@ extension _ForwardRequests on MessengerController {
       }
       if (identical(devices, identity?.accountDeviceList)) return true;
       final current = accountDevices;
-      return current?.revoked.containsKey(id) != true &&
-          (!live.ownDevice ||
-              (_localHolderConfirmed(me, current) &&
-                  epoch!.matches(current?.deviceFor(id))));
+      return _forwardPeerAllowed(side, me, id, current, live) &&
+          (!live.ownDevice || epoch!.matches(current?.deviceFor(id)));
     };
   }
 

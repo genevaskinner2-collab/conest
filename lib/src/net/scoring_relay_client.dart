@@ -17,9 +17,14 @@ typedef _RelayAttemptCallback =
 /// client, and until when a relay is left alone.
 @visibleForTesting
 ({RelayClient client, DateTime? Function(String, int, [String?]) pausedUntil})
-scoringRelayClientForTesting(RelayClient inner, DateTime Function() now) {
+scoringRelayClientForTesting(
+  RelayClient inner,
+  DateTime Function() now, {
+  Object? Function()? owner,
+}) {
   final client = _ScoringRelayClient(
     inner: inner,
+    owner: owner,
     onAttempt:
         ({
           required String host,
@@ -137,6 +142,13 @@ class _ScoringRelayClient implements RelayClient {
     return _limitedUntil(_pauseKey(host, port, identity));
   }
 
+  Duration? _filePause(String pin) {
+    final until = _limitedUntil('id:$pin');
+    if (until == null) return null;
+    final wait = until.difference(nowProvider());
+    return wait > Duration.zero ? wait : null;
+  }
+
   DateTime? _limitedUntil(String key) {
     final limited = _rateLimited[key];
     if (limited == null) return null;
@@ -147,6 +159,59 @@ class _ScoringRelayClient implements RelayClient {
       return null;
     }
     return limited.until;
+  }
+
+  void _recordRefusal(
+    String key,
+    ({DateTime until, Duration wait})? startedWith,
+    Object error,
+  ) {
+    if (!'$error'.contains('rate limit exceeded')) return;
+    final last = _rateLimited[key];
+    final now = nowProvider();
+    final wait = DeliveryRoutes.refusal(
+      last?.wait,
+      overlapping:
+          last != null && (last != startedWith || now.isBefore(last.until)),
+    );
+    if (wait != null) {
+      _rateLimited[key] = (until: now.add(wait), wait: wait);
+    }
+  }
+
+  /// Blob calls use the same server-wide refusal window as mailbox
+  /// operations. The block scheduler owns throughput and verification,
+  /// so do not publish a separate health sample for every piece.
+  Future<T> _blob<T>(
+    String host,
+    int port,
+    String? pin,
+    bool Function()? stillAllowed,
+    Future<T> Function(bool Function()) issue,
+  ) async {
+    final profile = owner?.call();
+    bool current() =>
+        (owner == null || (profile != null && identical(profile, owner!()))) &&
+        (stillAllowed == null || stillAllowed());
+    if (!current()) throw StateError('Relay file operation retired.');
+    final key = _pauseKey(host, port, pin);
+    if (_limitedUntil(key) != null) {
+      throw StateError('Relay is waiting out its rate limit.');
+    }
+    final startedWith = _rateLimited[key];
+    try {
+      final result = await issue(() => current() && _limitedUntil(key) == null);
+      if (startedWith != null &&
+          _rateLimited[key] == startedWith &&
+          result != false &&
+          current()) {
+        _rateLimited.remove(key);
+      }
+      return result;
+    } catch (error) {
+      if (current()) _recordRefusal(key, startedWith, error);
+      rethrow;
+    }
   }
 
   Future<T> _track<T>({
@@ -197,17 +262,8 @@ class _ScoringRelayClient implements RelayClient {
       return result;
     } catch (error) {
       stopwatch.stop();
-      final last = _rateLimited[key];
-      if ('$error'.contains('rate limit exceeded')) {
-        final now = nowProvider();
-        final wait = DeliveryRoutes.refusal(
-          last?.wait,
-          overlapping:
-              last != null && (last != startedWith || now.isBefore(last.until)),
-        );
-        if (wait != null) {
-          _rateLimited[key] = (until: now.add(wait), wait: wait);
-        }
+      if (owner == null || (profile != null && identical(profile, owner!()))) {
+        _recordRefusal(key, startedWith, error);
       }
       if (!mayRecord()) rethrow;
       onAttempt(
@@ -255,15 +311,21 @@ class _ScoringRelayClient implements RelayClient {
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
     bool Function()? stillAllowed,
-  }) => inner.hasBlobs(
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hashes: hashes,
-    secret: secret,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+  }) => _blob(
+    host,
+    port,
+    expectedIdentityPublicKeyBase64,
+    stillAllowed,
+    (current) => inner.hasBlobs(
+      stillAllowed: current,
+      host: host,
+      port: port,
+      protocol: protocol,
+      hashes: hashes,
+      secret: secret,
+      timeout: timeout,
+      expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+    ),
   );
 
   @override
@@ -276,15 +338,21 @@ class _ScoringRelayClient implements RelayClient {
     String? expectedIdentityPublicKeyBase64,
     String? ownerToken,
     bool Function()? stillAllowed,
-  }) => inner.deleteBlobs(
-    ownerToken: ownerToken,
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hashes: hashes,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+  }) => _blob(
+    host,
+    port,
+    expectedIdentityPublicKeyBase64,
+    stillAllowed,
+    (current) => inner.deleteBlobs(
+      ownerToken: ownerToken,
+      stillAllowed: current,
+      host: host,
+      port: port,
+      protocol: protocol,
+      hashes: hashes,
+      timeout: timeout,
+      expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+    ),
   );
 
   @override
@@ -301,19 +369,25 @@ class _ScoringRelayClient implements RelayClient {
     String? expectedIdentityPublicKeyBase64,
     String? ownerToken,
     bool Function()? stillAllowed,
-  }) => inner.putBlob(
-    ownerToken: ownerToken,
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hash: hash,
-    bytes: bytes,
-    secret: secret,
-    onExpiry: onExpiry,
-    ttl: ttl,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+  }) => _blob(
+    host,
+    port,
+    expectedIdentityPublicKeyBase64,
+    stillAllowed,
+    (current) => inner.putBlob(
+      ownerToken: ownerToken,
+      stillAllowed: current,
+      host: host,
+      port: port,
+      protocol: protocol,
+      hash: hash,
+      bytes: bytes,
+      secret: secret,
+      onExpiry: onExpiry,
+      ttl: ttl,
+      timeout: timeout,
+      expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+    ),
   );
 
   @override
@@ -328,17 +402,23 @@ class _ScoringRelayClient implements RelayClient {
     String? expectedIdentityPublicKeyBase64,
     Future<void>? cancelled,
     bool Function()? stillAllowed,
-  }) => inner.getBlob(
-    cancelled: cancelled,
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hash: hash,
-    size: size,
-    secret: secret,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+  }) => _blob(
+    host,
+    port,
+    expectedIdentityPublicKeyBase64,
+    stillAllowed,
+    (current) => inner.getBlob(
+      cancelled: cancelled,
+      stillAllowed: current,
+      host: host,
+      port: port,
+      protocol: protocol,
+      hash: hash,
+      size: size,
+      secret: secret,
+      timeout: timeout,
+      expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
+    ),
   );
 
   @override
