@@ -61,14 +61,23 @@ final class _TelegramNotifications {
     if (id == null || id == 0 || chat == null) return;
     final prior = _shown[id];
     final removed = update['removed_notification_ids'];
+    // Retire before either replay implementation truncates the removal list.
+    // Keep prior for the message ordering check if this update also adds alerts.
+    if (prior != null &&
+        prior.group == group &&
+        removed is List &&
+        removed.length > 256) {
+      _remove(prior);
+    }
     final total = tdDecimalInt(update['total_count']);
-    if (prior != null && prior.group == group) {
-      // A partial scan cannot establish that the tap is still valid.
-      final retired =
-          removed is List &&
-          (removed.length > 256 ||
-              removed.any((n) => tdDecimalInt(n) == prior.notification));
-      if (total == 0 || retired) _remove(prior);
+    if (prior != null &&
+        prior.group == group &&
+        (total == 0 ||
+            removed is List &&
+                removed
+                    .take(256)
+                    .any((n) => tdDecimalInt(n) == prior.notification))) {
+      _remove(prior);
     }
     final added = update['added_notifications'];
     if (total == null || total <= 0 || added is! List || added.isEmpty) return;
