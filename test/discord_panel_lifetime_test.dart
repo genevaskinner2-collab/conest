@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/discord/discord_account.dart';
+import 'package:conest/src/discord/discord_directory.dart';
 import 'package:conest/src/discord/discord_service.dart';
 import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/ui/discord_client_panel.dart';
@@ -10,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/fake_discord.dart';
 
 class _Controller extends Fake implements MessengerController {
-  _Controller({bool dormant = false}) {
+  _Controller({bool dormant = false, bool oauth = false}) {
     if (dormant) {
       account = {'enabled': false};
     } else {
@@ -19,6 +21,7 @@ class _Controller extends Fake implements MessengerController {
     }
     discord = DiscordService(
       network: hub.network,
+      canConnect: oauth ? () => true : null,
       readAccount: () => account,
       writeAccount: _write,
     )..addListener(_changed);
@@ -125,6 +128,60 @@ void main() {
     final l10n = AppLocalizations.of(tester.element(remove));
     return find.text(l10n.uiSaveFailedValue534182(l10n.uiRetry9F5CD8));
   }
+
+  testWidgets(
+    'OAuth onboarding uses only the visible public ID and current profile',
+    (tester) async {
+      final owner = _Controller(dormant: true, oauth: true);
+      expect(owner.discord.standaloneSupported, isFalse);
+      owner.replaceProfile();
+      expect(owner.discord.standaloneSupported, isTrue);
+      await _show(tester, owner);
+      final input = find.byKey(const ValueKey('discord-oauth-application'));
+      final login = find.byKey(const ValueKey('discord-oauth-connect'));
+      final links = find.byKey(const ValueKey('discord-oauth-consent-links'));
+      String value() => tester.widget<TextField>(input).controller!.text;
+      VoidCallback? submit() => tester.widget<FilledButton>(login).onPressed;
+      bool checked() => tester.widget<CheckboxListTile>(links).value!;
+      const id = '123456789012345678';
+      expect(value(), isEmpty);
+      expect(submit(), isNull);
+      await tester.enterText(input, 'data-$id');
+      await tester.pumpAndSettle();
+      expect(value(), isEmpty);
+      expect(submit(), isNull);
+      await tester.enterText(input, id);
+      await tester.pumpAndSettle();
+      expect(value(), id);
+      expect(submit(), isNotNull);
+      await tester.ensureVisible(links);
+      await _tap(tester, links);
+      expect(checked(), isTrue);
+      await tester.ensureVisible(login);
+      await _tap(tester, login);
+      expect(accept, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(value(), id);
+      expect(checked(), isFalse);
+      final stale = submit()!;
+      stale();
+      await tester.pumpAndSettle();
+      expect(accept, findsOneWidget);
+      final previous = tester.widget<FilledButton>(accept).onPressed!;
+      owner.replaceProfile();
+      await tester.pumpAndSettle();
+      previous();
+      stale();
+      await tester.pumpAndSettle();
+      expect(accept, findsNothing);
+      expect(value(), isEmpty);
+      expect(submit(), isNull);
+      expect(owner.discord.oauth.busy, isFalse);
+      expect(owner.hub.calls, isEmpty);
+    },
+    skip: !DiscordDirectory.available || DiscordAccount.configured,
+  );
 
   test(
     'Discord panel lifetime exposes only accepted offline previews',

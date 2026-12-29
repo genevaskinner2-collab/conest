@@ -1,4 +1,4 @@
-use conest_core::history_index::{MAX_ROWS, order};
+use conest_core::history_index::{MAX_ID_UNITS, MAX_ROWS, order, order_ids};
 
 const TIES: i32 = 1 << 29;
 
@@ -33,9 +33,64 @@ pub unsafe extern "C" fn conest_history_order_v1(
     }
 }
 
+/// Resolve equal-time ids from terminal offsets into a shared UTF-16
+/// buffer. Returns a permutation with bit 31 marking repeated keys.
+///
+/// # Safety
+/// All buffers are aligned, non-overlapping and valid for this call.
+/// `units` has `length` elements. The other buffers have `rows` initialized
+/// elements each. The caller grants exclusive access to `positions`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_history_ties_v1(
+    units: *const u16,
+    length: usize,
+    ends: *const u32,
+    positions: *mut u32,
+    rows: usize,
+) -> i32 {
+    if !(2..=MAX_ROWS).contains(&rows)
+        || length > MAX_ID_UNITS
+        || units.is_null()
+        || !units.is_aligned()
+        || ends.is_null()
+        || !ends.is_aligned()
+        || positions.is_null()
+        || !positions.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: checked counts and alignment, caller owns the disjoint buffers.
+    let (text, offsets, output) = unsafe {
+        (
+            std::slice::from_raw_parts(units, length),
+            std::slice::from_raw_parts(ends, rows),
+            std::slice::from_raw_parts_mut(positions, rows),
+        )
+    };
+    order_ids(text, offsets, output).map_or(-1, |n| n as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ties_validate_lengths_and_offsets() {
+        let mut out = [0; 3];
+        let text = [2, 3, 2];
+        let ends = [1, 2, 3];
+        // SAFETY: disjoint arrays. Oversized counts reject before borrowing.
+        unsafe {
+            let call = |n, count, out: &mut [u32; 3]| {
+                conest_history_ties_v1(text.as_ptr(), n, ends.as_ptr(), out.as_mut_ptr(), count)
+            };
+            assert_eq!(call(3, 3, &mut out), 3);
+            assert_eq!(out, [1, 0, (1 << 31) | 2]);
+            assert_eq!(call(2, 3, &mut out), -1);
+            assert_eq!(call(MAX_ID_UNITS + 1, 3, &mut out), -1);
+            assert_eq!(call(3, MAX_ROWS + 1, &mut out), -1);
+        }
+    }
 
     #[test]
     fn count_flags_and_invalid_calls() {

@@ -763,7 +763,6 @@ extension GroupAccountsController on MessengerController {
       }
     }
     _scheduleOwnerWriter(group.groupId);
-    _scheduleDeputy(group.groupId);
   }
 
   // ---- Joining a group that already has account members ----------------
@@ -1492,14 +1491,15 @@ extension GroupAccountsController on MessengerController {
         identical(history, _groupHistoryService) &&
         identical(view, _deviceListViews[groupId]) &&
         view.epoch == epoch;
-    final head = await history.currentMembership(groupId);
-    if (head == null ||
+    final claim = await history.deputyClaim(groupId);
+    if (claim == null ||
         !sameClaim() ||
         !identical(group, _groupById(groupId))) {
       return;
     }
     // A profile announcement can change locally displayed capabilities.
     // Elect from the signed projection, exactly as the validator will.
+    final head = claim.authority;
     final signed = head.group;
     final entry = signed.memberAccounts
         .where((e) => e.accountId == me.accountId)
@@ -1507,7 +1507,8 @@ extension GroupAccountsController on MessengerController {
     final current = view.current(me.accountId);
     if (entry == null ||
         current == null ||
-        signed.membershipVersion != group.membershipVersion ||
+        (!claim.resolving &&
+            signed.membershipVersion != group.membershipVersion) ||
         entry.accountKeyBase64 != me.accountKeyPublicBase64 ||
         current.version <= entry.listVersion ||
         !view.canPinCurrent(entry, _pinnedLists) ||
@@ -1521,7 +1522,11 @@ extension GroupAccountsController on MessengerController {
       entry,
       view.revoked(me.accountId),
     );
-    if (deputy == null || deputy.signer != me.deviceId) return;
+    if (deputy == null ||
+        deputy.signer != me.deviceId ||
+        (claim.resolving && !deputy.handoff)) {
+      return;
+    }
     // GroupRecord always includes its owner in memberDeviceIds. Transfer
     // ownership first so removing the old owner cannot put it straight back.
     final base = deputy.handoff
@@ -1535,7 +1540,7 @@ extension GroupAccountsController on MessengerController {
               ? held.copyWith(listVersion: current.version, listDigest: digest)
               : held,
       ],
-      membershipVersion: signed.membershipVersion + 1,
+      membershipVersion: claim.nextVersion,
       updatedAt: _now().toUtc(),
     );
     void validateDecision(String id) {
@@ -1551,6 +1556,7 @@ extension GroupAccountsController on MessengerController {
     final stored = await _commitGroupChange(
       next,
       validateDecision: validateDecision,
+      deputy: claim,
     );
     _persistPinnedLists();
     await _persist('Updated the devices of ${next.title}.');
@@ -1679,11 +1685,14 @@ extension GroupAccountsController on MessengerController {
   void _scheduleOwnerWriter(String groupId, {Duration? after}) {
     final me = _snapshot.identity;
     final group = _groupById(groupId);
-    if (_disposed ||
-        me == null ||
-        group == null ||
-        group.ownerDeviceId != me.deviceId ||
-        (group.memberAccounts.isEmpty && _pendingUpgrades[groupId] == null)) {
+    if (_disposed || me == null || group == null) return;
+    if (group.ownerDeviceId != me.deviceId) {
+      // A late head can change a blocked election without changing our
+      // account list. Reconsider it on membership and list events only.
+      if (after == null) _scheduleDeputy(groupId);
+      return;
+    }
+    if (group.memberAccounts.isEmpty && _pendingUpgrades[groupId] == null) {
       return;
     }
     _groupWriterTimers[groupId]?.cancel();
@@ -1703,7 +1712,6 @@ extension GroupAccountsController on MessengerController {
   void _rearmOwnerWriters() {
     for (final group in _snapshot.groups) {
       _scheduleOwnerWriter(group.groupId);
-      _scheduleDeputy(group.groupId);
     }
   }
 
@@ -2222,6 +2230,7 @@ extension GroupAccountsController on MessengerController {
   Future<GroupRecord> _commitGroupChange(
     GroupRecord given, {
     void Function(String head)? validateDecision,
+    GroupDeputyClaim? deputy,
   }) async {
     // The profiles the wire copy will carry are the ones that are signed.
     final candidate = _refreshGroupMemberProfiles(given);
@@ -2235,6 +2244,7 @@ extension GroupAccountsController on MessengerController {
       final proof = await history.prepareMembership(
         candidate,
         validateDecision: validateDecision,
+        deputy: deputy,
       );
       if (proof == null) {
         throw StateError('This group change could not be signed.');

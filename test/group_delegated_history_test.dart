@@ -83,6 +83,132 @@ void main() {
     );
   });
 
+  test(
+    'M29 deputy resolves agreeing offline heads and rejects stale claims',
+    () async {
+      final graph = GroupFixture(groupId: 'offline-handoff');
+      final id = graph.groupId;
+      final family = await TestAccount.create('family');
+      final old = await TestDevice.create('old', family.id);
+      final alpha = await TestDevice.create('alpha', family.id);
+      final zeta = await TestDevice.create('zeta', family.id);
+      final initial = await graph.record(owner: old, author: old);
+      final devices = [old, alpha, zeta];
+      final list = await family.list(1, devices);
+      final admitted = await graph.record(
+        owner: old,
+        author: old,
+        parents: [initial],
+        accounts: [
+          AccountSpec(
+            family,
+            list,
+            devices,
+            role: GroupAccountRole.owner,
+            admission: initial.id,
+            upgrade: await family.upgrade(old),
+          ),
+        ],
+      );
+      Future<GroupMembershipRecord> branch(
+        TestDevice actor, {
+        bool invite = false,
+      }) => graph.record(
+        owner: old,
+        author: actor,
+        parents: [admitted],
+        deviceOnly: [if (invite) carrier],
+        accounts: [
+          AccountSpec(family, list, devices, role: GroupAccountRole.owner),
+        ],
+      );
+      final first = await branch(alpha);
+      final second = await branch(zeta);
+      final third = await branch(alpha);
+      final changed = await branch(zeta, invite: true);
+      final divergent = graph.history(owner: old);
+      for (final record in [initial, admitted, first, changed]) {
+        expect(await divergent.import(record), GroupMembershipImport.accepted);
+      }
+      expect(divergent.hasConflict, isTrue);
+      expect(divergent.deputyForkAuthority(), isNull);
+
+      final vault = VaultStore(
+        vaultFileProvider: () async => File('${dir.path}/handoff.vault'),
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File('${dir.path}/handoff.key'),
+        ),
+      );
+      final journal = await vault.openGroupHistory(id);
+      for (final record in [initial, admitted, first, second]) {
+        await journal.append(record.proof);
+      }
+      final me = _identity(alpha);
+      var stored = first.group;
+      final coordinator = GroupHistoryCoordinator(
+        vault: vault,
+        identity: () => me,
+        group: (_) => stored,
+        lists: graph.lists,
+        send: (_, _, _) async => fail('Unexpected network'),
+        onMessage: (_, _) => fail('Unexpected projection'),
+        retainedMessages: (_) => const [],
+      );
+      addTearDown(coordinator.close);
+      final stale = (await coordinator.deputyClaim(id))!;
+      expect(stale.authority.id, admitted.id);
+      expect(stale.resolving, isTrue);
+      expect(stale.nextVersion, first.group.membershipVersion + 1);
+      final updated = await family.list(2, [alpha, zeta], revoked: [old.id]);
+      final digest = graph.lists.put(updated);
+      final next = stored.copyWith(
+        ownerDeviceId: alpha.id,
+        memberDeviceIds: [alpha.id, zeta.id],
+        memberProfiles: [alpha.profile(), zeta.profile()],
+        memberAccounts: [
+          stored.memberAccounts.single.copyWith(
+            listDigest: digest,
+            listVersion: updated.version,
+          ),
+        ],
+        membershipVersion: stale.nextVersion,
+      );
+      Future<GroupHistoryEvent?> write(GroupDeputyClaim claim) =>
+          coordinator.prepareMembership(
+            next,
+            deputy: claim,
+            validateDecision: (head) => expect(head, admitted.id),
+          );
+      expect(
+        await coordinator.importMembership(id, third.proof.encode()),
+        GroupMembershipImport.accepted,
+      );
+      await expectLater(write(stale), throwsStateError);
+      expect(await coordinator.hasConflict(id), isTrue);
+      final fresh = (await coordinator.deputyClaim(id))!;
+      final proof = await write(fresh);
+      final accepted = GroupMembershipRecord.fromEvent(proof!);
+      expect(
+        accepted.parents,
+        unorderedEquals([first.id, second.id, third.id]),
+      );
+      expect(accepted.group.ownerDeviceId, alpha.id);
+      expect(accepted.group.adminDeviceIds, [zeta.id]);
+      expect(accepted.group.hasActiveMember(old.id), isFalse);
+      stored = accepted.group;
+      expect(await coordinator.hasConflict(id), isFalse);
+      await expectLater(write(fresh), throwsStateError);
+      final replay = await GroupHistoryReplica.restore(
+        journal: journal,
+        groupId: id,
+        localDeviceId: alpha.id,
+        trustedOwner: old.profile(),
+        lists: graph.lists,
+      );
+      expect(replay.membership.current?.id, proof.eventId);
+    },
+  );
+
   Future<GroupHistoryJournal> open(String name) async {
     final journal = await GroupHistoryJournal.open(
       file: File('${dir.path}/$name.journal'),

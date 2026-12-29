@@ -2,20 +2,38 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'discord_account.dart';
 import 'discord_api.dart';
+import 'discord_directory.dart';
 import 'discord_client.dart';
 
-/// Keeps legacy chat settings dormant. Only an injected offline directory
-/// can supply the chat model. The real API is reserved for bot transports.
+/// The OAuth directory is separate from the dormant personal chat model.
+/// Only an injected offline directory can supply the chat model.
 class DiscordService extends ChangeNotifier {
   DiscordService({
     required this.network,
     required this.readAccount,
     required this.writeAccount,
     this.log,
+    this.canConnect,
   });
 
   final DiscordNetwork network;
+  final bool Function()? canConnect;
+  late final oauth = DiscordAccount(
+    canConnect: () => !_disposed && !supported && canConnect?.call() == true,
+    changed: notifyListeners,
+  );
+
+  // A fresh profile can enter a public application ID during onboarding.
+  // Keep the dormant personal mode hidden until a separate OAuth sign-in.
+  bool get standaloneSupported =>
+      !_disposed &&
+      (supported ||
+          (canConnect != null &&
+              DiscordDirectory.available &&
+              (oauth.directory != null || readAccount() == null)));
+  Object? get standaloneIncarnation => client ?? oauth.incarnation;
   final Map<String, Object?>? Function() readAccount;
   final Future<void> Function(Map<String, Object?>? account) writeAccount;
   final void Function(String line)? log;
@@ -130,6 +148,7 @@ class DiscordService extends ChangeNotifier {
 
   /// Invalidate pending selections before loading a different vault.
   void retireProfile() {
+    oauth.retire();
     _selection = Object();
     final opening = _opening;
     final client = _client;
@@ -142,7 +161,12 @@ class DiscordService extends ChangeNotifier {
 
   Future<void> stop() async {
     if (_disposed) return;
-    final changed = _client != null || _opening != null;
+    final changed =
+        _client != null ||
+        _opening != null ||
+        oauth.busy ||
+        oauth.directory != null ||
+        oauth.error != null;
     retireProfile();
     if (changed) notifyListeners();
   }
@@ -164,6 +188,7 @@ class DiscordService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     retireProfile();
+    oauth.dispose();
     super.dispose();
   }
 }

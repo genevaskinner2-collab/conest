@@ -497,3 +497,147 @@ mod digest_tests {
         }
     }
 }
+
+/// A retry with a newly authenticated request id can replace the prior
+/// timer for that chat. A duplicate cannot keep extending the deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wait {
+    Start(u32),
+    Replace(u32),
+}
+
+pub fn defer(
+    seconds: i64,
+    capacity: bool,
+    occupied: bool,
+    tagged: bool,
+    scheduled: bool,
+) -> Option<Wait> {
+    let delay = seconds.clamp(10, 3600) as u32;
+    if tagged && scheduled {
+        None
+    } else if occupied {
+        tagged.then_some(Wait::Replace(delay))
+    } else {
+        capacity.then_some(Wait::Start(delay))
+    }
+}
+
+/// A deferred permission is local and short lived. Check the original
+/// wall clock and monotonic deadline again when the scheduler wakes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LatePage {
+    pub rows: u64,
+    pub page_limit: u64,
+    pub taken: u64,
+    pub terminal: bool,
+    pub saved: bool,
+}
+
+pub fn late_admission(age_us: i64, elapsed_us: i64, ttl_us: i64, page: Option<LatePage>) -> bool {
+    if !(0..ttl_us).contains(&age_us) || !(0..ttl_us).contains(&elapsed_us) {
+        return false;
+    }
+    let Some(page) = page else {
+        return true;
+    };
+    let limit = if page.saved { SAVED_ROWS } else { DIRECT_ROWS } as u64;
+    page.terminal
+        && page.rows > 0
+        && page.rows <= page.page_limit.min(PAGE_ROWS as u64)
+        && page.rows <= limit.saturating_sub(page.taken)
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_tag_replaces_an_existing_wait_without_using_capacity() {
+        assert_eq!(defer(1, true, false, false, false), Some(Wait::Start(10)));
+        assert_eq!(
+            defer(4000, false, true, true, false),
+            Some(Wait::Replace(3600))
+        );
+        assert_eq!(defer(90, true, true, false, false), None);
+        assert_eq!(defer(90, true, true, true, true), None);
+        assert_eq!(defer(90, true, false, true, true), None);
+        assert_eq!(defer(90, false, false, true, false), None);
+    }
+
+    #[test]
+    fn a_late_reply_is_one_terminal_page_within_both_clocks_and_budgets() {
+        let page = LatePage {
+            rows: 50,
+            page_limit: 50,
+            taken: 450,
+            terminal: true,
+            saved: false,
+        };
+        assert!(late_admission(0, 0, 10, None));
+        assert!(late_admission(9, 9, 10, Some(page)));
+        for (wall, elapsed) in [(-1, 0), (0, -1), (10, 0), (0, 10)] {
+            assert!(!late_admission(wall, elapsed, 10, None));
+            assert!(!late_admission(wall, elapsed, 10, Some(page)));
+        }
+        let accepts = |p| late_admission(0, 0, 1, Some(p));
+        assert!(!accepts(LatePage {
+            terminal: false,
+            ..page
+        }));
+        assert!(!accepts(LatePage { rows: 0, ..page }));
+        assert!(!accepts(LatePage {
+            page_limit: 49,
+            ..page
+        }));
+        assert!(!accepts(LatePage { taken: 451, ..page }));
+        assert!(!accepts(LatePage {
+            taken: u64::MAX,
+            ..page
+        }));
+        assert!(accepts(LatePage {
+            saved: true,
+            taken: 4950,
+            ..page
+        }));
+        assert!(!accepts(LatePage {
+            saved: true,
+            taken: 4951,
+            ..page
+        }));
+    }
+}
+
+/// A negotiated continuation has a specific cursor and needs an active
+/// request to authorize the next page. Keep its slot through a long wait,
+/// charging the retry on wake. Leave one slot for chats still in the FIFO.
+pub fn cursor_retry(
+    attempt: u32,
+    held: usize,
+    taken: u64,
+    saved: bool,
+    dirty: bool,
+) -> Option<u32> {
+    let budget = if saved { SAVED_ROWS } else { DIRECT_ROWS };
+    if dirty || !(1..ATTEMPTS).contains(&attempt) || held >= ACTIVE - 1 || taken >= budget as u64 {
+        return None;
+    }
+    Some(attempt + 1)
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    #[test]
+    fn cursor_waits_share_the_retry_and_row_limits_and_leave_a_slot_free() {
+        assert_eq!(cursor_retry(1, 0, 0, false, false), Some(2));
+        assert_eq!(cursor_retry(2, 2, 499, false, false), Some(3));
+        assert_eq!(cursor_retry(2, 3, 0, false, false), None);
+        assert_eq!(cursor_retry(3, 0, 0, true, false), None);
+        assert_eq!(cursor_retry(0, 0, 0, true, false), None);
+        assert_eq!(cursor_retry(1, 0, 0, true, true), None);
+        assert_eq!(cursor_retry(2, 0, 500, false, false), None);
+        assert_eq!(cursor_retry(2, 0, 4999, true, false), Some(3));
+        assert_eq!(cursor_retry(2, 0, 5000, true, false), None);
+    }
+}

@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart' as path_provider;
 import 'crypto_service.dart';
 import 'history_core.dart';
 import 'sync/history_window.dart';
+import 'sync/outbox.dart';
 import 'receipt_core.dart';
 import 'history_index.dart';
 import 'history_order.dart';
@@ -77,6 +78,7 @@ import 'iroh_transport.dart';
 import 'lan_direct.dart';
 import 'local_relay_node.dart';
 import 'net/cable_links.dart';
+import 'net/cable_policy.dart';
 import 'net/iroh_hint_book.dart';
 import 'net/link_interfaces.dart';
 import 'net/link_table.dart';
@@ -203,11 +205,13 @@ import 'content_routing.dart';
 import 'group_account_member.dart';
 import 'forwarding_core.dart';
 import 'own_mesh/holder_plan.dart';
+import 'own_mesh/mesh_owner.dart';
 import 'group_authority_core.dart';
 import 'group_accounts.dart';
 
 part 'beam_note_peer.dart';
 part 'chat_list_index.dart';
+part 'conversation_delivery.dart';
 part 'delta_attachments_controller.dart';
 part 'forward_broker.dart';
 part 'own_mesh/holder_controller.dart';
@@ -229,6 +233,7 @@ part 'transfer/file_providers/retained_email_scheduler.dart';
 part 'transfer/file_providers/group_recipient.dart';
 part 'history_recovery.dart';
 part 'own_contact_repair.dart';
+part 'net/cable_controller.dart';
 part 'own_sync_quota.dart';
 part 'voice_settings_controller.dart';
 
@@ -790,6 +795,7 @@ class MessengerController extends ChangeNotifier {
     _energyPolicy.onPowerChanged = () {
       if (!_disposed) {
         _reconsiderRelayPolls();
+        _wakeBlobWaiters();
         _refreshOwnInboundPolicy();
         unawaited(syncColdMode().catchError((Object _) {}));
       }
@@ -1428,6 +1434,7 @@ class MessengerController extends ChangeNotifier {
   Expando<List<ChatMessage>> _textRetryRows = Expando<List<ChatMessage>>();
   final _historyIds = HistoryIndex<ChatMessage>((row) => row.id);
   final _deliveryCounts = HistoryDeliveryCounts<ChatMessage>(
+    encode: _chatDeliveryFacts,
     pending: (row) => row.outbound && row.state == DeliveryState.pending,
     awaiting: (row) =>
         row.outbound &&
@@ -7523,6 +7530,7 @@ class MessengerController extends ChangeNotifier {
 
   DiscordService get discord => _discordService ??= DiscordService(
     network: _discordNetwork,
+    canConnect: () => _discordClientAllowed && appModeOwner != null,
     readAccount: () => _snapshot.carrierAccounts['discordClient'],
     writeAccount: _writeDiscordAccount,
     log: (line) => appendDebugLog(line),
@@ -7595,7 +7603,6 @@ class MessengerController extends ChangeNotifier {
 
   /// Starts or stops the Discord client to match the mode and Online.
   void _syncDiscordClient() {
-    if (!discord.supported) return;
     if (!_discordClientAllowed) {
       unawaited(discord.stop());
     } else if (discord.enabled) {
@@ -18380,7 +18387,7 @@ class MessengerController extends ChangeNotifier {
     }
     final peer = state.peerReceivedCount;
     if (peer != null) return peer / total;
-    return (state.highestChunkSent + 1) / total;
+    return state.servedBlocks.length / total;
   }
 
   TransferSnapshot? transferSnapshotFor(String attachmentId) {
@@ -21844,7 +21851,7 @@ class MessengerController extends ChangeNotifier {
     final contact = _contactByDeviceId(state.peerDeviceId);
     if (contact == null) return;
     state.autoRetries = 0;
-    state.highestChunkSent = -1;
+    state.servedBlocks.clear();
     state.peerReceivedCount = null;
     state.peerReceivedBytes = null;
     state.peerProgressAt = null;
@@ -27626,6 +27633,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Per peer: how its routes (LAN, Iroh) have been delivering file
   /// blocks, so the next blocks go where they arrive soonest.
+  Object _blockNetwork = Object();
   final Map<String, RouteStriper<_BlockRoute>> _blockStripers = {};
 
   bool get _allowBlockHedges =>
@@ -27633,8 +27641,9 @@ class MessengerController extends ChangeNotifier {
       _currentEnergyBudget.hedgedBlocks;
 
   void _resetBlockRoutes() {
+    _blockNetwork = Object();
     for (final striper in _blockStripers.values) {
-      striper.resetRoutes();
+      striper.resetRoutes(retirePending: true);
     }
     _blockStripers.clear();
   }
@@ -27746,6 +27755,7 @@ class MessengerController extends ChangeNotifier {
     }
     final owner = _contactApprovalGeneration;
     if (_disposed || _contactApprovalResets != 0) return;
+    final network = _blockNetwork;
     final irohBinarySupported = irohBinaryVersionValue == 1;
     // nightly.9: cache the requester's LAN-direct endpoint if they
     // advertised one. Subsequent chunk responses can PUT directly to
@@ -27805,6 +27815,7 @@ class MessengerController extends ChangeNotifier {
     }
     bool stillActive() =>
         !_disposed &&
+        identical(network, _blockNetwork) &&
         _contactApprovalResets == 0 &&
         identical(owner, _contactApprovalGeneration) &&
         identical(
@@ -27983,7 +27994,7 @@ class MessengerController extends ChangeNotifier {
           !_isActiveOutbound(state.peerDeviceId, attachmentId)) {
         return;
       }
-      if (index > state.highestChunkSent) state.highestChunkSent = index;
+      state.servedBlocks.add(index);
       state.lastChunkAt = DateTime.now().toUtc();
       state.consecutiveChunkFailures = 0;
       state.lastDeliveryRoute = route;
@@ -28116,6 +28127,7 @@ class MessengerController extends ChangeNotifier {
           // the relay stays the fallback when nothing else carries a block.
           allowRelay: relayAllowed,
         );
+        if (!stillActive()) return false;
         if (receipt != null) {
           appendDebugLog(
             'Iroh-binary stream chunk[$index] to ${requester.alias} '
@@ -28296,9 +28308,7 @@ class MessengerController extends ChangeNotifier {
       if (ok) {
         if (state.servesOwnDevice ||
             _isActiveOutbound(state.peerDeviceId, attachmentId)) {
-          if (index > state.highestChunkSent) {
-            state.highestChunkSent = index;
-          }
+          state.servedBlocks.add(index);
           state.lastChunkAt = DateTime.now().toUtc();
           state.consecutiveChunkFailures = 0;
           state.lastDeliveryRoute = OutboundDeliveryRoute.lanDirect;
@@ -28350,9 +28360,7 @@ class MessengerController extends ChangeNotifier {
       // be re-requesting after a stale state).
       if (state.servesOwnDevice ||
           _isActiveOutbound(state.peerDeviceId, attachmentId)) {
-        if (index > state.highestChunkSent) {
-          state.highestChunkSent = index;
-        }
+        state.servedBlocks.add(index);
         state.lastChunkAt = DateTime.now().toUtc();
         state.consecutiveChunkFailures = 0;
         state.lastDeliveryRoute = switch ((
@@ -29264,17 +29272,7 @@ class MessengerController extends ChangeNotifier {
         if (!state.sources.hasRequest(index)) {
           state.requestedInFlight.remove(index);
         }
-        state.wakeups.requestRefill(() {
-          if (!_disposed &&
-              identical(_inboundAttachments[state.descriptor.id], state) &&
-              !state.paused &&
-              state.accepted &&
-              !state.finalizing &&
-              state.partialPath != null) {
-            final peer = _contactByDeviceId(state.peerDeviceId);
-            if (peer != null) _startInboundRequestWindow(state, peer);
-          }
-        });
+        _scheduleBlockRefill(state);
       }
     } catch (error, stackTrace) {
       if (!current()) return;
@@ -29291,6 +29289,7 @@ class MessengerController extends ChangeNotifier {
         TransferState.reconnecting,
         error: 'The transfer route failed. Retrying automatically.',
       );
+      _scheduleBlockRefill(state);
     }
   }
 
@@ -29410,92 +29409,6 @@ class MessengerController extends ChangeNotifier {
   /// The one timer per file that decides when to leave blobs.
   final Map<String, Timer> _blobLeaveTimers = <String, Timer>{};
 
-  void _scheduleBlobLeave(
-    ContactRecord contact,
-    _OutboundAttachmentState state, {
-    required bool viaRelay,
-  }) {
-    if (state.descriptor.chunkSize != _attachmentChunkSize ||
-        state.requiresLan ||
-        state.servesOwnDevice ||
-        !contact.featureCapabilities.contains(
-          ApplicationCapability.relayBlobAttachmentsV1,
-        )) {
-      return;
-    }
-    final id = state.descriptor.id;
-    // One timer per file: it fires when the receiver has not started, or
-    // when a started receiver has fetched no block for [blobSlowAfter]; in
-    // between it sleeps until that moment could come.
-    late final void Function() check;
-    void arm(Duration wait) {
-      _blobLeaveTimers[id]?.cancel();
-      _blobLeaveTimers[id] = Timer(wait, () => check());
-    }
-
-    check = () {
-      state.backgroundBlobCheck = null;
-      _blobLeaveTimers.remove(id)?.cancel();
-      _blobWaiters.remove(id);
-      if (_disposed || !identical(_outboundAttachments[id], state)) return;
-      if (_leftBlobs.containsKey(id) || _leavingBlobs.contains(id)) return;
-      // Nowhere to leave them: no polling for that.
-      if (_blobUploadRelays().isEmpty) return;
-      void leave(bool midTransfer) {
-        unawaited(
-          _leaveBlobs(contact, state, midTransfer: midTransfer)
-              .catchError((Object error) {
-                appendDebugLog(
-                  'Could not leave blobs for $id: ${error.runtimeType}',
-                );
-              })
-              .whenComplete(() {
-                // Nothing was left (stopped early or failed): try again.
-                if (!_disposed &&
-                    !_leftBlobs.containsKey(id) &&
-                    identical(_outboundAttachments[id], state) &&
-                    !_blobLeaveTimers.containsKey(id)) {
-                  // Backs off (the wait doubles), and gives up after a few.
-                  final attempts = (_blobAttempts[id] ?? 0) + 1;
-                  _blobAttempts[id] = attempts;
-                  final wait = ProviderCoordinator.retryBlob(attempts, blobSlowAfter);
-                  if (wait != null) arm(wait);
-                }
-              }),
-        );
-      }
-
-      // Not now (metered, battery saver, paused): wait for the event that
-      // can change it, not for a timer.
-      if (state.paused || !_blobUploadAllowed) {
-        _blobWaiters[id] = () => check();
-        return;
-      }
-      if (state.highestChunkSent < 0) {
-        leave(false);
-        return;
-      }
-      // Everything was served: nothing is left to leave.
-      if (state.highestChunkSent >= state.descriptor.effectiveChunkCount - 1) {
-        return;
-      }
-      final last = state.lastChunkAt ?? state.activatedAt;
-      final idle = last == null
-          ? blobSlowAfter
-          : DateTime.now().toUtc().difference(last);
-      if (idle >= blobSlowAfter && _blobUploadAllowed) {
-        leave(true);
-        return;
-      }
-      arm(idle >= blobSlowAfter ? blobSlowAfter : blobSlowAfter - idle);
-    };
-
-    // If the offer itself finished in the background, there may be no
-    // further lifecycle event. Keep direct and LAN sends on the normal timer.
-    state.backgroundBlobCheck = viaRelay ? check : null;
-    arm(viaRelay && !_appInForeground ? Duration.zero : blobLeaveDelay);
-  }
-
   /// The relays blobs can go to: configured, pinned, and registered.
   Map<PeerEndpoint, String> _blobUploadRelays() {
     final relays = <PeerEndpoint, String>{};
@@ -29551,153 +29464,6 @@ class MessengerController extends ChangeNotifier {
     }
     final policy = current.routing.effectivePolicy(TransportKind.conestRelay, prefs);
     return policy == TransportPolicy.automatic || policy == TransportPolicy.preferred;
-  }
-
-  Future<void> _leaveBlobs(
-    ContactRecord contact,
-    _OutboundAttachmentState state, {
-    bool midTransfer = false,
-  }) async {
-    final descriptor = state.descriptor;
-    final id = descriptor.id;
-    // The receiver started (unless it is only slow): nothing to leave.
-    if ((state.highestChunkSent >= 0 && !midTransfer) ||
-        state.paused ||
-        !_blobUploadAllowed ||
-        !_mayLeaveBlobs(contact, descriptor.sizeBytes) ||
-        !_leavingBlobs.add(id)) {
-      return;
-    }
-    final owner = _contactApprovalGeneration;
-    LeftBlobs? left;
-    var announced = false;
-    try {
-      final me = _requireIdentity();
-      final relays = _blobUploadRelays();
-      if (relays.isEmpty) return;
-      final leftNow = left = LeftBlobs(
-        peerDeviceId: contact.deviceId,
-        relays: {
-          for (final entry in relays.entries)
-            entry.key.routeKey: (endpoint: entry.key, key: entry.value),
-        },
-      );
-      _leftBlobs[id] = leftNow;
-      final readSecret = deriveReadSecret(
-        base64Decode(descriptor.encryptionKeyBase64),
-        id,
-      );
-      final startedAt = DateTime.now().toUtc();
-      // A receiver that was slow is back when it fetches a block after
-      // the upload began; one that had not started, when it starts.
-      bool receiverBack() => midTransfer
-          ? (state.lastChunkAt?.isAfter(startedAt) ?? false)
-          : state.highestChunkSent >= 0;
-      bool active() =>
-          identical(owner, _contactApprovalGeneration) &&
-          identical(_outboundAttachments[id], state) &&
-          !state.paused &&
-          !_disposed;
-      bool permitted() =>
-          active() &&
-          _acceptedFileRecipient(state.recipient) != null &&
-          !receiverBack() &&
-          _blobUploadAllowed &&
-          _mayLeaveBlobs(contact, descriptor.sizeBytes);
-      bool registered(PeerEndpoint relay) {
-        final pin = relays[relay];
-        return pin != null &&
-            _snapshot.relayTokens[pin] != null &&
-            _pinnedIdentityKeyForRoute(relay) == pin &&
-            (identity?.configuredRelays.any((r) => r.routeKey == relay.routeKey) ?? false);
-      }
-      final blobHashes = <String>[];
-      final plainHashes = <Uint8List>[];
-      final working = relays.keys.toSet();
-      for (var index = 0; index < descriptor.effectiveChunkCount; index++) {
-        // Stops when the receiver started after all, or the network or
-        // energy state no longer allows it.
-        if (!active() ||
-            working.isEmpty ||
-            receiverBack() ||
-            !_blobUploadAllowed) {
-          return;
-        }
-        final block = await _readOutboundAttachmentBlock(state, index);
-        final name = blobHashOf(block.ciphertext);
-        blobHashes.add(name);
-        plainHashes.add(block.hash);
-        for (final relay in working.toList()) {
-          try {
-            // Reading and encrypting the chunk can outlive a permission
-            // change. Recheck after those awaits and before each upload.
-            if (!permitted()) return;
-            if (!registered(relay)) {
-              working.remove(relay);
-              continue;
-            }
-            leftNow.note(relay.routeKey, name);
-            final done = await _relayClient.putBlob(
-              host: relay.host,
-              port: relay.port,
-              protocol: relay.protocol,
-              hash: name,
-              bytes: block.ciphertext,
-              secret: readSecret,
-              expectedIdentityPublicKeyBase64: relays[relay],
-            );
-            if (!done) working.remove(relay);
-          } catch (error) {
-            appendDebugLog(
-              'Blob upload to ${relay.label} failed: ${error.runtimeType}',
-            );
-            working.remove(relay);
-          }
-        }
-      }
-      working.retainWhere(registered);
-      if (!permitted() || working.isEmpty) return;
-      final announcement = BlobAnnouncement(
-        attachmentId: id,
-        relays: [for (final relay in working) relay.routeKey],
-        blobHashes: blobHashes,
-        plainHashes: plainHashes,
-        readSecret: readSecret,
-      );
-      final envelope = await _crypto.encryptPayloadEnvelope(
-        kind: 'attachment_blobs',
-        messageId: _randomId('ablob'),
-        conversationId: _crypto.conversationIdFor(contact.deviceId),
-        senderAccountId: me.accountId,
-        senderDeviceId: me.deviceId,
-        recipientDeviceId: contact.deviceId,
-        contact: contact,
-        plaintext: jsonEncode(announcement.toJson()),
-      );
-      if (!permitted() || !working.every(registered)) return;
-      await _deliverToContact(
-        contact: contact,
-        recipientDeviceId: contact.deviceId,
-        envelope: envelope,
-      );
-      announced = true;
-      if (active() && identical(_leftBlobs[id], leftNow)) {
-        await _noteRelayCopyAnnounced(state, announcement, relays, contact);
-      }
-    } on AttachmentBlockBusy {
-      // The next relay opportunity can start a fresh upload.
-      return;
-    } finally {
-      _leavingBlobs.remove(id);
-      // Nobody was told about these blobs: take them back.
-      final unannounced = left;
-      if (!announced && unannounced != null) {
-        if (identical(_leftBlobs[id], unannounced)) _leftBlobs.remove(id);
-        if (identical(owner, _contactApprovalGeneration)) {
-          unawaited(_deleteLeftBlobs(unannounced));
-        }
-      }
-    }
   }
 
   /// A completed upload and handoff of the encrypted announcement, distinct
@@ -29796,7 +29562,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     _leftBlobs.remove(attachmentId);
-    unawaited(_deleteLeftBlobs(left));
+    unawaited(_deleteLeftBlobs(attachmentId, left));
   }
 
   // Older saved offers have only relay pins. Once the sender was pinned,
@@ -29940,7 +29706,7 @@ class MessengerController extends ChangeNotifier {
         ? null
         : _contactByDeviceId(state.peerDeviceId);
     if (state != null && contact != null) {
-      await _leaveBlobs(contact, state, midTransfer: midTransfer);
+      await _uploadRelayCopy(contact, state, midTransfer: midTransfer);
     }
   }
 
@@ -30153,6 +29919,7 @@ class MessengerController extends ChangeNotifier {
     }
     if (outbound != null && outbound.peerDeviceId == sender.deviceId) {
       final wasPausedByPeer = outbound.pausedByPeer;
+      if (paused && !wasPausedByPeer) outbound.peerPauseTurn++;
       outbound.pausedByPeer = paused;
       if (paused) outbound.retireRetainedMail();
       if (!paused) _wakeBlobWaiters();
@@ -34534,7 +34301,7 @@ class MessengerController extends ChangeNotifier {
     if (manual != null && (mustWait || !manual._inScope)) return;
     if (mustWait) {
       final type = _queuedSyncEvent(entry)?['type'];
-      if (OwnDeviceSyncController._droppedWhilePaused.contains(type)) return;
+      if (SyncOutbox.plan(type).dropPaused) return;
       if (type != 'history_wait' || unconfirmed) {
         _enqueuePendingAckDelivery(
           entry.copyWith(
@@ -34675,9 +34442,14 @@ class MessengerController extends ChangeNotifier {
         if (sync && unreachableOwnDevices.contains(entry.targetDeviceId)) {
           continue;
         }
-        if (sync &&
-            now.difference(entry.payload?.createdAt ?? entry.lastAttemptedAt) >
-                _syncEventLifetime) {
+        final syncPlan = sync
+            ? SyncOutbox.plan(
+                syncEvent?['type'],
+                age: now.difference(entry.payload?.createdAt ?? entry.lastAttemptedAt),
+                attempts: entry.attempts,
+              )
+            : null;
+        if (syncPlan?.expired ?? false) {
           _clearPendingAckDelivery(
             targetDeviceId: entry.targetDeviceId,
             acknowledgedMessageId: entry.acknowledgedMessageId,
@@ -34706,15 +34478,10 @@ class MessengerController extends ChangeNotifier {
         }
         if (!force) {
           final waited = now.difference(entry.lastAttemptedAt);
-          var delay = entry.attempts <= 1
-              ? _pendingMessageRetryDelay
-              : _acceptedMessageRetryDelay;
-          if (sync && entry.attempts > maxAttempts) {
-            final slower = delay * (entry.attempts - maxAttempts + 1);
-            delay = slower > const Duration(minutes: 30)
-                ? const Duration(minutes: 30)
-                : slower;
-          }
+          final delay = syncPlan?.retryDelay ??
+              (entry.attempts <= 1
+                  ? _pendingMessageRetryDelay
+                  : _acceptedMessageRetryDelay);
           _receiptDiagnostics?.retry(_receiptKey(entry), delay - waited);
           if (waited < delay) {
             continue;
@@ -46094,9 +45861,6 @@ class MessengerController extends ChangeNotifier {
   /// Sync events queued for one device at most; the oldest go first.
   static const int _maxQueuedSyncEvents = 500;
 
-  /// How long a sync event waits for a device that stays away.
-  static const Duration _syncEventLifetime = Duration(days: 14);
-
   static Map<String, dynamic>? _queuedSyncEvent(
     PendingAckDelivery entry, {
     bool foldableOnly = false,
@@ -46223,13 +45987,7 @@ class MessengerController extends ChangeNotifier {
     }
     // Message content (not bookkeeping) is not queued for a device long out
     // of touch: it catches up through history once confirmed.
-    final bulky = const {
-      'group_message',
-      'history_page',
-      'tgx',
-      'have',
-      'have_q',
-    }.contains(event['type']);
+    final outbox = SyncOutbox.plan(event['type']);
     for (final device in devices) {
       final payload = QueuedEnvelopePayload(
         kind: 'account_sync',
@@ -46242,10 +46000,8 @@ class MessengerController extends ChangeNotifier {
       if (manual != null && (unconfirmed || !manual._inScope)) return;
       if (held || unconfirmed) {
         final dropped = unconfirmed
-            ? bulky
-            : OwnDeviceSyncController._droppedWhilePaused.contains(
-                event['type'],
-              );
+            ? outbox.dropUnconfirmed
+            : outbox.dropPaused;
         if (dropped) continue;
         final entry = PendingAckDelivery(
           targetDeviceId: device.deviceId,
@@ -50173,6 +49929,9 @@ class MessengerController extends ChangeNotifier {
         _withArrival(found < 0 ? const [] : [previous[found]], message),
       );
       final next = _OwnedChatHistory(updatedMessages);
+      if (_hasImmutableHistory(current)) {
+        _deliveryCounts.upserted(previous, next, found);
+      }
       conversations[index] = conversations[index].copyWith(messages: next);
       // A burst of new offers appends to the same history. Move its index
       // only for pure appends. A restored older list must rebuild its own.
@@ -50298,60 +50057,6 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  void _updateMessageState(
-    String peerDeviceId,
-    String messageId,
-    DeliveryState state, {
-    _DeliveryRoute? route,
-  }) {
-    if (messageId.isEmpty) {
-      return;
-    }
-    final conversations = List<ConversationRecord>.from(
-      _snapshot.conversations,
-    );
-    final conversationIndex = conversations.indexWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
-    );
-    if (conversationIndex == -1) {
-      return;
-    }
-    final updatedMessages = conversations[conversationIndex].messages.map((
-      message,
-    ) {
-      if (message.id != messageId) {
-        return message;
-      }
-      if (message.state == DeliveryState.read) {
-        return message;
-      }
-      if (message.state == DeliveryState.delivered &&
-          state != DeliveryState.delivered &&
-          state != DeliveryState.read) {
-        return message;
-      }
-      final updated = message.copyWith(
-        state: state,
-        transportKind: route?.transportKind,
-        transportPath: route?.path,
-        transportDetail: route?.label,
-        // A message the user sent as plain Matrix keeps that mark.
-        route: message.route == MessageRoute.plainMatrix
-            ? null
-            : route?.messageRoute,
-      );
-      _carrySendingTextRow(message, updated);
-      return updated;
-    }).toList();
-    conversations[conversationIndex] = conversations[conversationIndex]
-        .copyWith(messages: _OwnedChatHistory(updatedMessages));
-    _snapshot = _snapshot.copyWith(conversations: conversations);
-    _markConversationMutationForBatch();
-    if (!state.awaitsRecipientAck) {
-      _clearOutboundAttempt(peerDeviceId, messageId);
-    }
-  }
-
   static const Symbol _ingressRouteKey = #conestIngressRoute;
 
   /// The route of the envelope batch being processed, if known.
@@ -50372,139 +50077,6 @@ class MessengerController extends ChangeNotifier {
       path == TransportPathKind.relayed
       ? MessageRoute.irohRelay
       : MessageRoute.irohDirect;
-
-  void _updateGroupRecipientState(
-    String groupId,
-    String messageId,
-    String recipientDeviceId,
-    DeliveryState state,
-  ) {
-    if (messageId.isEmpty || recipientDeviceId.isEmpty) {
-      return;
-    }
-    final conversations = List<ConversationRecord>.from(
-      _snapshot.conversations,
-    );
-    final conversationIndex = conversations.indexWhere(
-      (conversation) =>
-          conversation.kind == ConversationKind.group &&
-          conversation.id == groupId,
-    );
-    if (conversationIndex == -1) {
-      return;
-    }
-    // A member who read a message has read what this device sent before it.
-    final readThrough = state == DeliveryState.read
-        ? conversations[conversationIndex].messages
-              .where((message) => message.id == messageId && message.outbound)
-              .firstOrNull
-        : null;
-    final readKey = '$groupId|$recipientDeviceId';
-    if (readThrough != null) _noteReadThrough(readKey, readThrough.createdAt);
-    final delivered = state;
-    final updatedMessages = conversations[conversationIndex].messages.map((
-      message,
-    ) {
-      if (!message.outbound) return message;
-      if (message.id != messageId &&
-          (readThrough == null ||
-              message.createdAt.isAfter(readThrough.createdAt))) {
-        return message;
-      }
-      // A delivery receipt after a read receipt for a later message.
-      final state =
-          delivered == DeliveryState.delivered &&
-              _readThroughCovers(readKey, message.createdAt)
-          ? DeliveryState.read
-          : delivered;
-      final states = Map<String, DeliveryState>.from(message.recipientStates);
-      final current = states[recipientDeviceId];
-      if (current == null) {
-        return message;
-      }
-      if (current == DeliveryState.read) {
-        return message;
-      }
-      // Read through: only what this member already confirmed (an earlier
-      // message that never reached them stays unconfirmed and keeps
-      // being retried).
-      if ((message.id != messageId ||
-              (message.groupFile != null && delivered == DeliveryState.read)) &&
-          current != DeliveryState.delivered) {
-        return message;
-      }
-      if (current == DeliveryState.delivered &&
-          state != DeliveryState.delivered &&
-          state != DeliveryState.read) {
-        return message;
-      }
-      states[recipientDeviceId] = state;
-      if (!state.awaitsRecipientAck) {
-        _clearOutboundAttempt(recipientDeviceId, message.id);
-      }
-      final updated = message.copyWith(
-        state: _aggregateGroupDeliveryState(
-          states,
-          group: _groupById(groupId),
-        ),
-        recipientStates: states,
-      );
-      _carrySendingTextRow(message, updated);
-      return updated;
-    }).toList();
-    final changed = [
-      for (final (index, message) in updatedMessages.indexed)
-        if (message.outbound &&
-            message.state !=
-                conversations[conversationIndex].messages[index].state)
-          message.id,
-    ];
-    conversations[conversationIndex] = conversations[conversationIndex]
-        .copyWith(messages: _OwnedChatHistory(updatedMessages));
-    _snapshot = _snapshot.copyWith(conversations: conversations);
-    _markConversationMutationForBatch();
-    // What the account's other devices show follows.
-    for (final id in changed) {
-      _syncGroupMessageToMirrors(groupId, id);
-    }
-  }
-
-  DeliveryState _aggregateGroupDeliveryState(
-    Map<String, DeliveryState> given, {
-    GroupRecord? group,
-  }) {
-    // A member account counts as delivered or read when any of its devices
-    // has it (M29): its devices fold into one state, the furthest.
-    final recipientStates = foldAccountDeliveryStates(group, given);
-    if (recipientStates.isEmpty) {
-      return DeliveryState.delivered;
-    }
-    // Members who left are not waited for (canceled for them).
-    final states = recipientStates.values
-        .where((state) => state != DeliveryState.canceled)
-        .toList(growable: false);
-    // Everyone it was for left before it reached them.
-    if (states.isEmpty) return DeliveryState.failed;
-    if (states.every((state) => state == DeliveryState.read)) {
-      return DeliveryState.read;
-    }
-    if (states.every(
-      (state) =>
-          state == DeliveryState.delivered || state == DeliveryState.read,
-    )) {
-      return DeliveryState.delivered;
-    }
-    if (states.any((state) => state == DeliveryState.pending)) {
-      return DeliveryState.pending;
-    }
-    if (states.any((state) => state == DeliveryState.relayed)) {
-      return DeliveryState.relayed;
-    }
-    if (states.any((state) => state == DeliveryState.local)) {
-      return DeliveryState.local;
-    }
-    return DeliveryState.pending;
-  }
 
   /// How far each chat's contact (and each group member, by "group|member")
   /// has read what this device sent, as the newest message's time. A
@@ -50547,58 +50119,6 @@ class MessengerController extends ChangeNotifier {
         receiptAt != null &&
         !createdAt.isAfter(at) &&
         !receiptAt.isAfter(readSentAt);
-  }
-
-  void _markMessagesReadThroughMessage(String peerDeviceId, String messageId) {
-    if (messageId.isEmpty) {
-      return;
-    }
-    final conversations = List<ConversationRecord>.from(
-      _snapshot.conversations,
-    );
-    final conversationIndex = conversations.indexWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
-    );
-    if (conversationIndex == -1) {
-      return;
-    }
-    ChatMessage? targetMessage;
-    for (final message in conversations[conversationIndex].messages) {
-      if (message.id == messageId) {
-        targetMessage = message;
-        break;
-      }
-    }
-    if (targetMessage == null) {
-      return;
-    }
-    final cutoff = targetMessage.createdAt;
-    _noteReadThrough(peerDeviceId, cutoff);
-    final updatedMessages = conversations[conversationIndex].messages.map((
-      message,
-    ) {
-      if (!message.outbound || message.createdAt.isAfter(cutoff)) {
-        return message;
-      }
-      if (message.state == DeliveryState.canceled ||
-          message.state == DeliveryState.failed ||
-          message.state == DeliveryState.read) {
-        return message;
-      }
-      // Reading one message says nothing about the ones before it that
-      // never arrived: only those the recipient already confirmed turn
-      // read. The others keep their state and keep being retried.
-      if ((message.id != messageId || message.attachment != null) &&
-          message.state != DeliveryState.delivered) {
-        return message;
-      }
-      _clearOutboundAttempt(peerDeviceId, message.id);
-      return message.copyWith(state: DeliveryState.read);
-    }).toList();
-    conversations[conversationIndex] = conversations[conversationIndex]
-        .copyWith(messages: _OwnedChatHistory(updatedMessages));
-    _snapshot = _snapshot.copyWith(conversations: conversations);
-    _markConversationMutationForBatch();
   }
 
   void _updateMessageBody(
@@ -51069,245 +50589,6 @@ class MessengerController extends ChangeNotifier {
   /// this helper instead so the cryptographic randomness avoids that.
   String newAlbumId() => _randomId('alb');
 
-  // ---- Cable and USB links (M54a) ----
-
-  CableLinks? _createCableLinks() {
-    final environment = _cableLinkEnvironment;
-    if (environment == null || kIsWeb) return null;
-    final links = CableLinks(
-      now: _now,
-      interfaceSource: environment.interfaceSource,
-      pingSockets: environment.pingSockets,
-      androidFallback: environment.androidFallback,
-      pingListens: environment.pingListens,
-      enabled: () => _cableLinksActive,
-      isKnownDevice: _isCableContact,
-      buildPing: _cablePingPayloads,
-      feedBeacon: (datagram, ifIndex) =>
-          _onPairingBeaconDatagram(datagram, viaLink: ifIndex),
-      sendProbe: _sendCableProbe,
-      newProbeId: () => _randomId('cable'),
-      onProbeRetired: (id, device) {
-        _pendingRouteUpdateProbes.remove(_pendingRouteUpdateProbeKey(device, id));
-      },
-      onConfirmed: _onCableLinkConfirmed,
-      onDropped: _onCableLinksDropped,
-      onFilePortWithdrawn: (entry, port) {
-        final selected = _peerLanDirect[entry.deviceId];
-        if (selected?.host == entry.address && selected?.port == port) {
-          _onCableLinksDropped([entry]);
-        }
-      },
-      networkChanged: _cableNetworkChanged,
-      log: appendDebugLog,
-    );
-    links.watcher.setForeground(_appInForeground);
-    return links;
-  }
-
-  /// Cable links run while the setting is on, LAN is on, and Conest is
-  /// neither dormant nor asleep (cold mode).
-  bool get _cableLinksActive {
-    final connectivity = _snapshot.identity?.connectivity;
-    return !_disposed &&
-        conestActive &&
-        connectivity != null &&
-        connectivity.lanEnabled &&
-        connectivity.cableLinksEnabled &&
-        !_cold.isCold(TransportKind.lan.name);
-  }
-
-  /// Only contacts count: the probe is a route update, which carries this
-  /// device's invite, and a group member who is no contact must not get it.
-  bool _isCableContact(String deviceId) {
-    if (deviceId == _snapshot.identity?.deviceId) return false;
-    final contact = _contactByDeviceId(deviceId);
-    return contact != null && contact.canSendOutbound;
-  }
-
-  /// A cable ping: the old discovery ping, with the relay port added so the
-  /// answer can come back to this device.
-  Future<List<Uint8List>> _cablePingPayloads() async {
-    final me = _snapshot.identity;
-    if (me == null || !_localRelayNode.isRunning) return const <Uint8List>[];
-    return _beaconPayloads({
-      'app': 'conest',
-      'kind': 'pairing_ping',
-      'version': 1,
-      'deviceId': me.deviceId,
-      'relayPort': me.localRelayPort,
-    });
-  }
-
-  /// One route update to the contact, over this address alone, asking for
-  /// an answer. Not sent to anyone else.
-  Future<bool> _sendCableProbe(LinkEntry entry, String probeId) async {
-    final contact = _contactByDeviceId(entry.deviceId);
-    if (contact == null) return false;
-    return _sendRouteUpdate(
-      contact,
-      requestReply: true,
-      reason: 'cable_probe',
-      routes: [entry.route],
-      probeId: probeId,
-    );
-  }
-
-  /// Whether [address] (named inside a cable probe) is one of this device's
-  /// own: only then is the probe's answer a proof for the address it went
-  /// to. A listing that is behind (a cable just plugged in) is asked to
-  /// catch up, and the next probe is answered.
-  bool _ownsProbedAddress(Object? address) {
-    if (address is! String || _cable == null) return false;
-    if (_cable!.ownsAddress(address) ||
-        (_snapshot.identity?.lanAddresses.contains(address) ?? false)) {
-      return true;
-    }
-    _cable!.requestRelist();
-    return false;
-  }
-
-  /// Whether [host] (IPv4) shares a /24 with an address of this device: on
-  /// the network, a cable or tethering link included.
-  bool _isOnOwnSubnet(String host) {
-    final a = InternetAddress.tryParse(host)?.rawAddress;
-    if (a == null || a.length != 4) return false;
-    return [
-      ..._localLanAddressesCache,
-      ...?_snapshot.identity?.lanAddresses,
-      ...?_cable?.ownV4Addresses,
-    ].any((local) {
-      final b = InternetAddress.tryParse(local)?.rawAddress;
-      return b?.length == 4 && a[0] == b![0] && a[1] == b[1] && a[2] == b[2];
-    });
-  }
-
-  /// The contact proved itself at [entry]: files can go over the cable.
-  void _onCableLinkConfirmed(LinkEntry entry) {
-    // The answer just came by this route: delivery tries it before it waits
-    // for an Iroh dial that offline would only time out.
-    _routeHealthTracker.recordSuccess(
-      entry.route,
-      fetch: false,
-      latency: const Duration(milliseconds: 5),
-    );
-    _seedCableLanDirect(entry);
-    _flushContactSoon(entry.deviceId);
-  }
-
-  /// The cable as the LAN-direct file endpoint of the contact, unless it
-  /// already has one on a network of ours (one on another private network,
-  /// which we cannot reach, does not count).
-  void _seedCableLanDirect(LinkEntry entry, {bool resume = true}) {
-    final ports = _cable?.filePortsFor(entry);
-    final direct = ports?.direct;
-    final existing = _peerLanDirect[entry.deviceId];
-    if (existing != null &&
-        existing.host == entry.address &&
-        existing.port == direct &&
-        existing.binaryBlockVersion == (ports?.binary ?? 0) &&
-        _lanDirectEndpointUsable(existing)) {
-      // Reconfirming an unchanged endpoint must not reset its active window.
-      existing.cachedAt = DateTime.now().toUtc();
-      return;
-    }
-    final haveLanAddress =
-        existing != null &&
-        _lanDirectEndpointUsable(existing) &&
-        !isLinkScopedHost(existing.host) &&
-        _isOnOwnSubnet(existing.host);
-    final refreshed = existing != null &&
-        existing.host == entry.address &&
-        (existing.port != direct ||
-            existing.binaryBlockVersion != (ports?.binary ?? 0));
-    if (direct != null && (!haveLanAddress || refreshed)) {
-      _peerLanDirect[entry.deviceId] = LanDirectEndpoint(
-        host: entry.address,
-        port: direct,
-        cachedAt: DateTime.now().toUtc(),
-        binaryBlockVersion: ports?.binary ?? 0,
-      );
-      appendDebugLog(
-        'Cable LAN-direct endpoint for ${entry.deviceId}: '
-        '${entry.address}:$direct.',
-      );
-      if (resume) _resumeTransfersForLanEndpoint(entry.deviceId);
-    }
-  }
-
-  /// A cable went (or its route kept failing): what was seeded from it
-  /// goes, and a transfer that only had it waits for another way.
-  void _onCableLinksDropped(List<LinkEntry> removed) {
-    final affected = <String>{};
-    for (final entry in removed) {
-      if (!entry.confirmed) continue;
-      final endpoint = _peerLanDirect[entry.deviceId];
-      if (endpoint != null && endpoint.host == entry.address) {
-        _peerLanDirect.remove(entry.deviceId);
-        affected.add(entry.deviceId);
-      }
-    }
-    if (affected.isEmpty) return;
-    for (final id in affected) {
-      _blockStripers.remove(id)?.resetRoutes();
-      final replacement = _cable?.replacementFileEntry(id);
-      if (replacement != null) _seedCableLanDirect(replacement);
-    }
-    for (final state in _outboundAttachments.values.where(
-      (entry) => entry.requiresLan && affected.contains(entry.peerDeviceId),
-    )) {
-      final peer = _contactByDeviceId(state.peerDeviceId);
-      if (peer == null ||
-          (state.lanOnly
-              ? !_hasUsableLanDirectEndpoint(state.peerDeviceId)
-              : !_hasUsableLargeDirectTransport(peer))) {
-        _setTransferSessionState(
-          state.descriptor.id,
-          TransferState.waitingForLan,
-          error: 'Waiting for a direct route after the cable was removed.',
-        );
-      }
-    }
-  }
-
-  Future<void> _cableNetworkChanged() async {
-    final iroh = _transportRegistry?.adapterFor(TransportKind.iroh);
-    if (_disposed || iroh is! IrohTransportAdapter) return;
-    // The link watcher can process a second removal while Iroh is busy.
-    iroh.noteNetworkChange((error) {
-      if (!_disposed &&
-          identical(iroh, _transportRegistry?.adapterFor(TransportKind.iroh))) {
-        appendDebugLog('Iroh network change not applied: ${error.runtimeType}');
-      }
-    });
-  }
-
-  /// A connectivity change forgot every LAN-direct endpoint; the cables the
-  /// contacts proved themselves on are still there. Seeded again at once, and
-  /// each is asked again (an answer renews its route health).
-  void _reseedCableLanDirect() {
-    final cable = _cable;
-    if (cable == null) return;
-    for (final entry in cable.confirmedEntries) {
-      // The connectivity pass refills each active window once afterwards.
-      _seedCableLanDirect(entry, resume: false);
-    }
-    cable.reprobeConfirmed();
-  }
-
-  /// Turns the whole thing on or off with the setting, LAN and cold mode.
-  void _syncCableLinks() {
-    final cable = _cable;
-    if (cable == null || _disposed) return;
-    final active = _cableLinksActive;
-    cable.watcher.setEnabled(active);
-    if (active) {
-      cable.note(LinkEventSource.manual);
-    } else {
-      cable.reset();
-    }
-  }
-
   /// A platform event about links (the native monitor, Android).
   void noteLinkEvent(LinkEventSource source) => _cable?.note(source);
 
@@ -51315,47 +50596,6 @@ class MessengerController extends ChangeNotifier {
 
   /// What listens for link events is stopped with this controller.
   void attachLinkEvents(Future<void> Function() stop) => _stopLinkEvents = stop;
-
-  /// The ports this device tells its contacts, inside an encrypted route
-  /// update: Iroh's two (they change at every start) and the LAN-direct
-  /// file server's.
-  Map<String, dynamic> _linkPortsPayload() {
-    if (_cable == null || !_cableLinksActive) return const {};
-    final adapter = _transportRegistry?.adapterFor(TransportKind.iroh);
-    final addresses = adapter is IrohTransportAdapter
-        ? adapter.status?.directAddresses ?? const <String>[]
-        : const <String>[];
-    // The port of a private or link-local address is the one Iroh listens
-    // on; a public IPv4 address Iroh learned from a server is where a NAT
-    // showed it, with a port of the NAT's own.
-    int? irohPort({required bool v6}) {
-      for (final value in addresses) {
-        final parsed = _parseIrohSocketAddress(value);
-        final address = parsed == null
-            ? null
-            : InternetAddress.tryParse(parsed.host);
-        if (parsed != null &&
-            address != null &&
-            (address.type == InternetAddressType.IPv6) == v6 &&
-            (v6 || isLanDiscoveryAddress(parsed.host))) {
-          return parsed.port;
-        }
-      }
-      return null;
-    }
-
-    final direct =
-        _localRelayNode.attachmentIngressPort ?? _lanDirectChannel?.localPort;
-    final ports = LinkPorts(
-      iroh4: irohPort(v6: false),
-      iroh6: irohPort(v6: true),
-      direct: direct,
-      binary: direct == null
-          ? null
-          : (_lanDirectChannel is BinaryLanDirectChannel ? 1 : 0),
-    );
-    return ports.isEmpty ? const {} : {'linkPorts': ports.toJson()};
-  }
 
   @visibleForTesting
   TransportPeer transportPeerForTesting(ContactRecord contact) =>
@@ -51881,6 +51121,7 @@ class _OutboundAttachmentState with _AttachmentPause {
   // no block outcome. The existing LAN failure/late state permits fallback.
   bool speculativeRelayUsed = false;
   bool relayCopyAnnounced = false;
+  int peerPauseTurn = 0;
 
   NativeAttachmentSource? nativeSource;
   AttachmentBlockFile? _sourceHandle;
@@ -51925,17 +51166,14 @@ class _OutboundAttachmentState with _AttachmentPause {
     });
   }
 
-  /// Highest chunk index the receiver has successfully pulled. Drives the
-  /// sender-side progress bar. Reset to -1 on entry, advanced by every
-  /// `_handleAttachmentChunkRequest` that we honour.
-  int highestChunkSent = -1;
+  /// Distinct blocks shipped during this attempt, including sparse requests.
+  late final servedBlocks = VerifiedBlocks(descriptor.effectiveChunkCount, const []);
 
   /// When this transfer became "active" — i.e. its offer envelope shipped
   /// and the queue worker is now watching for chunk activity. Used by the
   /// stall escape hatch to decide when to declare the transfer dead.
   DateTime? activatedAt;
 
-  /// Last time the chunk-request handler advanced `highestChunkSent`.
   /// Refreshed on every chunk we successfully shipped.
   DateTime? lastChunkAt;
 

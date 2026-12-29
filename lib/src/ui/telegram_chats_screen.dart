@@ -11,11 +11,13 @@ import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
 import '../telegram/telegram_client.dart';
+import '../telegram/telegram_forward.dart';
 import '../telegram/telegram_bridge.dart';
 import '../telegram/telegram_models.dart';
 import 'horizontal_chip_row.dart';
 import 'courier_chat.dart';
 import 'route_visibility.dart';
+import 'telegram_forward.dart';
 
 /// What to call a chat: Saved Messages by its own name.
 String telegramChatTitle(BuildContext? context, TgChat chat) =>
@@ -129,6 +131,7 @@ class _TelegramChatListState extends State<TelegramChatList>
   final _positions = <String, PageStorageBucket>{};
   Widget? _body;
   bool _ticking = true;
+  bool _composing = false;
 
   bool get _foreground {
     final state = WidgetsBinding.instance.lifecycleState;
@@ -147,6 +150,7 @@ class _TelegramChatListState extends State<TelegramChatList>
     if (replaced || actor != _actor || !identical(_login, client.bridgeLogin)) {
       _actor = actor;
       _login = client.bridgeLogin;
+      _composing = false;
       _positions.clear();
       _select('main');
     }
@@ -227,6 +231,26 @@ class _TelegramChatListState extends State<TelegramChatList>
     if (_actor <= 0) {
       return Center(child: recovery ?? Text(l10n.telegramConnecting));
     }
+    final login = _login;
+    if (_composing && login != null) {
+      bool current() =>
+          _composing && canAct() && identical(login, client.bridgeLogin);
+      void leave() {
+        if (current()) setState(() => _composing = false);
+      }
+
+      return _body = _TelegramPeerPicker(
+        key: ObjectKey(login),
+        client: client,
+        current: current,
+        leave: leave,
+        open: (chat) {
+          if (!current() || !identical(client.chats[chat.id], chat)) return;
+          leave();
+          widget.open(chat.id);
+        },
+      );
+    }
     final archived = client.chats.values.any(
       (chat) => chat.orders.containsKey('archive'),
     );
@@ -280,6 +304,11 @@ class _TelegramChatListState extends State<TelegramChatList>
               chats: client.chatList(list),
               search: widget.canaryFeatures,
               current: current,
+              compose: () {
+                if (current() && client.bridgeLogin != null) {
+                  setState(() => _composing = true);
+                }
+              },
               open: (chat) {
                 if (current() &&
                     chat.orders.containsKey(list) &&
@@ -305,12 +334,14 @@ class _TelegramChatRows extends StatefulWidget {
     required this.open,
     required this.search,
     required this.current,
+    required this.compose,
   });
   final TelegramClient client;
   final TelegramBridgeLogin? login;
   final String list;
   final List<TgChat> chats;
   final bool search;
+  final VoidCallback compose;
   final bool Function() current;
   final void Function(TgChat chat) open;
   @override
@@ -436,32 +467,58 @@ class _TelegramChatRowsState extends State<_TelegramChatRows> {
               );
             },
           );
-    if (!widget.search) return list;
+    if (!widget.search) {
+      return Column(
+        children: [
+          TextButton.icon(
+            key: const ValueKey('telegram-new-chat'),
+            onPressed: widget.compose,
+            icon: const Icon(Icons.edit_square),
+            label: Text(l10n.uiNewChat009BF6),
+          ),
+          Expanded(child: list),
+        ],
+      );
+    }
     return Column(
       children: [
-        TextField(
-          key: const ValueKey('telegram-search'),
-          controller: _text,
-          maxLength: maxTelegramNameChars,
-          textInputAction: TextInputAction.search,
-          onChanged: _changed,
-          decoration: InputDecoration(
-            hintText: l10n.searchChats,
-            counterText: '',
-            prefixIcon: const Icon(Icons.search),
-            suffixIcon: needle.isEmpty
-                ? null
-                : IconButton(
-                    key: const ValueKey('telegram-clear-search'),
-                    tooltip: l10n.uiClearSearch67300D,
-                    onPressed: () {
-                      if (!mounted || !identical(revision, _revision)) return;
-                      _text?.clear();
-                      _changed('');
-                    },
-                    icon: const Icon(Icons.clear),
-                  ),
-          ),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const ValueKey('telegram-search'),
+                controller: _text,
+                maxLength: maxTelegramNameChars,
+                textInputAction: TextInputAction.search,
+                onChanged: _changed,
+                decoration: InputDecoration(
+                  hintText: l10n.searchChats,
+                  counterText: '',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: needle.isEmpty
+                      ? null
+                      : IconButton(
+                          key: const ValueKey('telegram-clear-search'),
+                          tooltip: l10n.uiClearSearch67300D,
+                          onPressed: () {
+                            if (!mounted || !identical(revision, _revision)) {
+                              return;
+                            }
+                            _text?.clear();
+                            _changed('');
+                          },
+                          icon: const Icon(Icons.clear),
+                        ),
+                ),
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('telegram-new-chat'),
+              tooltip: l10n.uiNewChat009BF6,
+              onPressed: widget.compose,
+              icon: const Icon(Icons.edit_square),
+            ),
+          ],
         ),
         Expanded(child: list),
         if (shown.isEmpty) ?next,
@@ -1116,64 +1173,82 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (client == null || !mounted || !_visible) return;
     final l10n = l10nOf(context);
     final text = message.content.text;
+    final forward = TelegramForward.prepare(client, message);
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Wrap(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: Wrap(
-                spacing: 4,
-                children: [
-                  for (final emoji in _quickReactions)
-                    TextButton(
-                      key: ValueKey('telegram-react-$emoji'),
-                      onPressed: () => Navigator.pop(context, 'react:$emoji'),
-                      child: Text(emoji, style: const TextStyle(fontSize: 22)),
-                    ),
-                ],
+        child: SingleChildScrollView(
+          child: Wrap(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
+                child: Wrap(
+                  spacing: 4,
+                  children: [
+                    for (final emoji in _quickReactions)
+                      TextButton(
+                        key: ValueKey('telegram-react-$emoji'),
+                        onPressed: () => Navigator.pop(context, 'react:$emoji'),
+                        child: Text(
+                          emoji,
+                          style: const TextStyle(fontSize: 22),
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
-            ListTile(
-              key: const ValueKey('telegram-reply'),
-              leading: const Icon(Icons.reply),
-              title: Text(l10n.xmppReply),
-              onTap: () => Navigator.pop(context, 'reply'),
-            ),
-            if (text.isNotEmpty)
               ListTile(
-                leading: const Icon(Icons.copy),
-                title: Text(l10n.xmppCopy),
-                onTap: () => Navigator.pop(context, 'copy'),
+                key: const ValueKey('telegram-reply'),
+                leading: const Icon(Icons.reply),
+                title: Text(l10n.xmppReply),
+                onTap: () => Navigator.pop(context, 'reply'),
               ),
-            if (text.isNotEmpty)
+              if (forward != null)
+                ListTile(
+                  key: const ValueKey('telegram-forward'),
+                  leading: const Icon(Icons.forward_outlined),
+                  title: Text(l10n.menuForward),
+                  onTap: () => Navigator.pop(context, 'forward'),
+                ),
+              if (text.isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.copy),
+                  title: Text(l10n.xmppCopy),
+                  onTap: () => Navigator.pop(context, 'copy'),
+                ),
+              if (text.isNotEmpty)
+                ListTile(
+                  key: const ValueKey('telegram-translate'),
+                  leading: const Icon(Icons.translate),
+                  title: Text(l10n.telegramTranslate),
+                  onTap: () => Navigator.pop(context, 'translate'),
+                ),
+              if (message.outgoing &&
+                  message.content.kind == TgContentKind.text)
+                ListTile(
+                  key: const ValueKey('telegram-edit'),
+                  leading: const Icon(Icons.edit_outlined),
+                  title: Text(l10n.xmppEdit),
+                  onTap: () => Navigator.pop(context, 'edit'),
+                ),
               ListTile(
-                key: const ValueKey('telegram-translate'),
-                leading: const Icon(Icons.translate),
-                title: Text(l10n.telegramTranslate),
-                onTap: () => Navigator.pop(context, 'translate'),
+                key: const ValueKey('telegram-delete-me'),
+                leading: const Icon(Icons.delete_outline),
+                title: Text(l10n.telegramDeleteForMe),
+                onTap: () => Navigator.pop(context, 'delete-me'),
               ),
-            if (message.outgoing && message.content.kind == TgContentKind.text)
               ListTile(
-                key: const ValueKey('telegram-edit'),
-                leading: const Icon(Icons.edit_outlined),
-                title: Text(l10n.xmppEdit),
-                onTap: () => Navigator.pop(context, 'edit'),
+                key: const ValueKey('telegram-delete-all'),
+                leading: const Icon(Icons.delete_forever_outlined),
+                title: Text(l10n.telegramDeleteForAll),
+                onTap: () => Navigator.pop(context, 'delete-all'),
               ),
-            ListTile(
-              key: const ValueKey('telegram-delete-me'),
-              leading: const Icon(Icons.delete_outline),
-              title: Text(l10n.telegramDeleteForMe),
-              onTap: () => Navigator.pop(context, 'delete-me'),
-            ),
-            ListTile(
-              key: const ValueKey('telegram-delete-all'),
-              leading: const Icon(Icons.delete_forever_outlined),
-              title: Text(l10n.telegramDeleteForAll),
-              onTap: () => Navigator.pop(context, 'delete-all'),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1198,6 +1273,35 @@ class _TelegramChatScreenState extends State<_ChatSession>
           _replyTo = message;
           _saveDraft(targetChanged: true);
         });
+      case 'forward':
+        if (forward == null || _busy) return;
+        bool current() => _current() && identical(_client, client) && _visible;
+        await _run(() async {
+          final choice = await chooseTelegramDestination(
+            context,
+            forward,
+            current: current,
+          );
+          if (choice == null || !current()) return;
+          TelegramForwardState result;
+          try {
+            result = await forward.send(choice, stillCurrent: current);
+          } catch (_) {
+            result = TelegramForwardState.denied;
+          }
+          if (!mounted || !current()) return;
+          final feedback = switch (result) {
+            TelegramForwardState.stale => l10n.telegramStaleTarget,
+            TelegramForwardState.denied => l10n.uiCouldNotForwardValue80193D(
+              l10n.uiUnavailable2C9C1F,
+            ),
+            TelegramForwardState.queued => l10n.uiForwardedMessageQueuedC82DA4,
+            TelegramForwardState.sent => l10n.forwardedSummary(1),
+          };
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(feedback)));
+        }, stillCurrent: current);
       case 'copy':
         await Clipboard.setData(ClipboardData(text: text));
       case 'translate':
@@ -2165,6 +2269,207 @@ class _TelegramBridgedChatScreenState extends State<TelegramBridgedChatScreen> {
             child: Text(
               l10n.telegramBridgeReadOnly,
               style: theme.textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TelegramPeerPicker extends StatefulWidget {
+  const _TelegramPeerPicker({
+    super.key,
+    required this.client,
+    required this.current,
+    required this.leave,
+    required this.open,
+  });
+
+  final TelegramClient client;
+  final bool Function() current;
+  final VoidCallback leave;
+  final ValueChanged<TgChat> open;
+
+  @override
+  State<_TelegramPeerPicker> createState() => _TelegramPeerPickerState();
+}
+
+class _TelegramPeerPickerState extends State<_TelegramPeerPicker> {
+  late final _directory = TelegramDirectory(widget.client);
+  final _query = TextEditingController();
+  bool _busy = false;
+  bool _opening = false;
+  bool _failed = false;
+  bool _searched = false;
+  int _revision = 0;
+
+  bool get _active => mounted && widget.current() && _directory.current;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_active && _revision == 0) unawaited(_search());
+    });
+  }
+
+  @override
+  void dispose() {
+    _directory.close();
+    _query.dispose();
+    super.dispose();
+  }
+
+  void _changed(String value) {
+    if (_opening) return;
+    _directory.reset();
+    setState(() {
+      _revision++;
+      _busy = _failed = _searched = false;
+    });
+  }
+
+  Future<void> _search({bool more = false}) async {
+    if (!_active || _busy) return;
+    final revision = ++_revision;
+    bool current() => _active && revision == _revision;
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    var ok = false;
+    try {
+      ok = more
+          ? await _directory.next(stillCurrent: current)
+          : await _directory.search(_query.text, stillCurrent: current);
+    } catch (_) {
+      // A TDLib diagnostic may include the user's private query.
+    } finally {
+      if (mounted && revision == _revision) {
+        setState(() {
+          _searched = true;
+          _busy = false;
+          _failed = !ok;
+        });
+      }
+    }
+  }
+
+  Future<void> _open(TelegramPeer? peer) async {
+    if (!_active || _busy) return;
+    setState(() {
+      _opening = _busy = true;
+      _failed = false;
+    });
+    TgChat? chat;
+    try {
+      chat = await _directory.select(peer, stillCurrent: () => _active);
+    } catch (_) {
+      // Only a confirmed chat can be opened.
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = _opening = false;
+          _failed = chat == null;
+        });
+      }
+    }
+    if (chat != null && _active) widget.open(chat);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = l10nOf(context);
+    final rows = _directory.peers;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && mounted) widget.leave();
+      },
+      child: Column(
+        children: [
+          Row(
+            children: [
+              BackButton(onPressed: widget.leave),
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('telegram-directory-query'),
+                  controller: _query,
+                  enabled: !_opening,
+                  onChanged: _changed,
+                  onSubmitted: (_) => unawaited(_search()),
+                  maxLength: maxTelegramNameChars,
+                  textInputAction: TextInputAction.search,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: InputDecoration(
+                    labelText: l10n.searchContacts,
+                    hintText: '@username',
+                    counterText: '',
+                    suffixIcon: IconButton(
+                      key: const ValueKey('telegram-directory-submit'),
+                      tooltip: l10n.actionSearch,
+                      onPressed: _busy ? null : () => unawaited(_search()),
+                      icon: const Icon(Icons.search),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (_busy) const LinearProgressIndicator(),
+          Expanded(
+            child: ListView(
+              key: ValueKey((
+                'telegram-directory',
+                _query.text.isEmpty,
+                _searched,
+              )),
+              children: [
+                ListTile(
+                  key: const ValueKey('telegram-directory-saved'),
+                  leading: const Icon(Icons.bookmark_outline),
+                  title: Text(l10n.telegramSaved),
+                  onTap: _busy ? null : () => unawaited(_open(null)),
+                ),
+                if (_failed)
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text(l10n.bitchatStartChatFailed),
+                  )
+                else if (_searched && !_busy && rows.isEmpty)
+                  ListTile(title: Text(l10n.uiNoContactsFound816015)),
+                for (final peer in rows)
+                  ListTile(
+                    key: ObjectKey(peer),
+                    leading: Icon(switch (peer.kind) {
+                      TgChatKind.channel => Icons.campaign_outlined,
+                      TgChatKind.group => Icons.group_outlined,
+                      TgChatKind.saved => Icons.bookmark_outline,
+                      _ => Icons.person_outline,
+                    }),
+                    title: Text(
+                      peer.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: _query.text.trim().startsWith('@')
+                        ? Text(_query.text.trim())
+                        : Text('#${peer.userId}'),
+                    onTap: _busy ? null : () => unawaited(_open(peer)),
+                  ),
+                if (_directory.hasMore)
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => unawaited(_search(more: true)),
+                    child: Text(
+                      MaterialLocalizations.of(context).nextPageTooltip,
+                    ),
+                  ),
+              ],
             ),
           ),
         ],

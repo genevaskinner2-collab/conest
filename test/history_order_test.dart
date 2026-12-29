@@ -42,6 +42,8 @@ List<_Row> _scan(
 void main() {
   final available = HistoryOrder.isNative;
   test('M61 history enforces the requested image and rollback boundaries', () {
+    final ties = Platform.environment['CONEST_HISTORY_TIES_NATIVE'];
+    if (ties != null) expect(HistoryOrder.hasNativeTies, ties == '1');
     final expected = Platform.environment['CONEST_HISTORY_ORDER_NATIVE'];
     if (expected != null) expect(available, expected == '1');
     final index = _index();
@@ -85,6 +87,40 @@ void main() {
   });
 
   if (!available) return;
+
+  test(
+    'a resolved run reuses duplicate flags across digest and page calls',
+    () {
+      var reads = 0;
+      final rows = List<_Row>.generate(
+        512,
+        (i) => (
+          stamp: i < 6 ? 42 : null,
+          id: ['', 'a', 'a', 'b', 'b', 'b'][i % 6],
+          original: i,
+        ),
+      );
+      final index = HistoryOrder<_Row>(
+        timestamp: (row) => row.stamp,
+        id: (row) {
+          reads++;
+          return row.id;
+        },
+        enabled: true,
+      );
+      List<int> read(bool distinct) => index
+          .select(rows, immutable: true, limit: 6, distinct: distinct)!
+          .map((row) => row.original)
+          .toList();
+      expect(read(false), [3, 4, 5, 1, 2, 0]);
+      if (HistoryOrder.hasNativeTies) expect(reads, 6);
+      reads = 0;
+      expect(read(false), [3, 4, 5, 1, 2, 0]);
+      expect(reads, 0);
+      expect(read(true), [3, 1, 0]);
+      expect(read(false), [3, 4, 5, 1, 2, 0]);
+    },
+  );
 
   test('pure appends carry pages, cursors and unresolved UTF-16 ties', () {
     const ids = ['é', 'a', '😀', '🙂', '\ue000', 'A', 'я', 'z'];

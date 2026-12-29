@@ -19,6 +19,10 @@ class _Telegram extends Fake implements TelegramService {
 
 class _Discord extends Fake implements DiscordService {
   @override
+  bool get standaloneSupported => supported;
+  @override
+  Object? get standaloneIncarnation => client;
+  @override
   bool supported = false;
   @override
   Null get client => null;

@@ -110,6 +110,9 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
 
   bool hasCurrentHead(String id) => _membership.current?.id == id;
 
+  bool hasDeputyHeads(List<String> heads) =>
+      !behind && _membership.hasExactHeads(heads);
+
   /// A projection may span several journal reads. Keep one authority for
   /// the original and its mutations, including changes to the live view
   /// that do not append a new membership record.

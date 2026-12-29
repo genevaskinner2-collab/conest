@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -140,6 +141,107 @@ class LeftBlobs {
   final Map<String, ({PeerEndpoint endpoint, String key})> relays;
   final Map<String, Set<String>> uploads = {};
 
+  /// A receipt can arrive in the middle of a PUT. The uploader owns
+  /// cleanup until its last in-flight operation has settled.
+  bool uploading = false;
+
   void note(String routeKey, String hash) =>
       (uploads[routeKey] ??= <String>{}).add(hash);
+
+  /// Move failed destinations out of the active receipt record. A relay
+  /// that accepted only a prefix must never appear in the announcement.
+  LeftBlobs takePartial(Set<String> complete) {
+    final partial = LeftBlobs(peerDeviceId: peerDeviceId, relays: relays);
+    for (final route in uploads.keys.toList()) {
+      if (!complete.contains(route)) {
+        partial.uploads[route] = uploads.remove(route)!;
+      }
+    }
+    return partial;
+  }
+
+  /// A retry from a recovered spool reuses the same encrypted blocks.
+  /// A failed retry must not take down the earlier advertised copy.
+  void preserve(LeftBlobs? advertised) {
+    if (advertised == null || advertised.peerDeviceId != peerDeviceId) return;
+    for (final entry in advertised.uploads.entries) {
+      final pin = relays[entry.key]?.key;
+      if (pin != null && pin == advertised.relays[entry.key]?.key) {
+        uploads[entry.key]?.removeAll(entry.value);
+      }
+    }
+    uploads.removeWhere((_, hashes) => hashes.isEmpty);
+  }
+
+  /// Terminal cancellation can settle a recovered transfer in the middle
+  /// of a replacement upload, before all original blocks have been retried.
+  void include(LeftBlobs? advertised) {
+    if (advertised == null || advertised.peerDeviceId != peerDeviceId) return;
+    for (final entry in advertised.uploads.entries) {
+      final relay = advertised.relays[entry.key];
+      if (relay == null || relay.key != relays[entry.key]?.key) continue;
+      (uploads[entry.key] ??= <String>{}).addAll(entry.value);
+    }
+  }
+}
+
+/// Content-addressed relay PUTs reuse the same names. Before a replacement
+/// starts, cancel pending cleanup retries and drain DELETEs already on the
+/// wire. Other attachments proceed independently. Idle files retain no state.
+final class RelayCleanupBarrier {
+  final _active = <String, Set<_Cleanup>>{};
+
+  Future<void> clean(
+    String id,
+    Future<void> Function(
+      bool Function() current,
+      Future<bool> Function(Duration) retryAfter,
+    )
+    run,
+  ) async {
+    final lease = _Cleanup();
+    final active = _active[id] ??= {};
+    active.add(lease);
+    try {
+      await run(() => !lease.retired, lease.retryAfter);
+    } finally {
+      lease.retire();
+      active.remove(lease);
+      if (active.isEmpty) _active.remove(id);
+      lease.done.complete();
+    }
+  }
+
+  bool pending(String id) => _active.containsKey(id);
+
+  Future<void> drain(String id) async {
+    while (_active.containsKey(id)) {
+      final leases = _active[id]!.toList();
+      for (final lease in leases) {
+        lease.retire();
+      }
+      await Future.wait([for (final lease in leases) lease.done.future]);
+    }
+  }
+}
+
+final class _Cleanup {
+  final done = Completer<void>();
+  bool retired = false;
+  Timer? _timer;
+  Completer<bool>? _retry;
+
+  Future<bool> retryAfter(Duration delay) {
+    if (retired || _retry != null) return Future.value(false);
+    final retry = _retry = Completer<bool>();
+    _timer = Timer(delay, () => retry.complete(!retired));
+    return retry.future;
+  }
+
+  void retire() {
+    retired = true;
+    _timer?.cancel();
+    final retry = _retry;
+    if (retry != null && !retry.isCompleted) retry.complete(false);
+  }
 }

@@ -242,7 +242,9 @@ class SecureStorageVaultKeyProvider implements VaultKeyProvider {
   SecureStorageVaultKeyProvider({FlutterSecureStorage? secureStorage})
     : _secureStorage = secureStorage ?? const FlutterSecureStorage();
 
-  static const vaultKeyName = 'conest.vault_key';
+  static const vaultKeyName = bool.fromEnvironment('CONEST_RAW_CANARY')
+      ? 'conest.raw_canary.vault_key'
+      : 'conest.vault_key';
 
   final FlutterSecureStorage _secureStorage;
 

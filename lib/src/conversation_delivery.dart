@@ -1,0 +1,197 @@
+part of 'messenger_controller.dart';
+
+ReceiptState _receiptState(DeliveryState state) => switch (state) {
+  DeliveryState.pending => ReceiptState.pending,
+  DeliveryState.local => ReceiptState.local,
+  DeliveryState.relayed => ReceiptState.relayed,
+  DeliveryState.delivered => ReceiptState.delivered,
+  DeliveryState.read => ReceiptState.read,
+  DeliveryState.canceled => ReceiptState.canceled,
+  DeliveryState.failed => ReceiptState.failed,
+};
+
+DeliveryState _deliveryState(ReceiptState state) => switch (state) {
+  ReceiptState.pending => DeliveryState.pending,
+  ReceiptState.local => DeliveryState.local,
+  ReceiptState.relayed => DeliveryState.relayed,
+  ReceiptState.delivered => DeliveryState.delivered,
+  ReceiptState.read => DeliveryState.read,
+  ReceiptState.canceled => DeliveryState.canceled,
+  ReceiptState.failed => DeliveryState.failed,
+};
+
+int _chatDeliveryFacts(ChatMessage row) =>
+    _receiptState(row.state).index |
+    (row.outbound ? 8 : 0) |
+    (row.route == MessageRoute.plainMatrix ? 16 : 0);
+
+extension _ConversationDelivery on MessengerController {
+  /// Publish the new list once. A duplicate receipt need not clone an
+  /// immutable history and a single replacement need not rescan for totals.
+  void _applyReceiptRows(int index, ChatMessage Function(ChatMessage) apply) {
+    final current = _snapshot.conversations[index];
+    final before = current.messages;
+    final immutable = _hasImmutableHistory(current);
+    List<ChatMessage>? changed;
+    var replaced = -1;
+    for (var i = 0; i < before.length; i++) {
+      final original = before[i];
+      final next = apply(original);
+      if (identical(original, next)) continue;
+      replaced = changed == null ? i : -1;
+      (changed ??= List<ChatMessage>.of(before))[i] = next;
+    }
+    if (changed != null || !immutable) {
+      final next = _OwnedChatHistory(changed ?? List<ChatMessage>.of(before));
+      if (immutable && replaced >= 0) {
+        _deliveryCounts.replaced(before, next, replaced);
+      }
+      final conversations = List<ConversationRecord>.of(
+        _snapshot.conversations,
+      );
+      conversations[index] = current.copyWith(messages: next);
+      _snapshot = _snapshot.copyWith(conversations: conversations);
+    }
+    _markConversationMutationForBatch();
+  }
+
+  void _updateMessageState(
+    String peerDeviceId,
+    String messageId,
+    DeliveryState state, {
+    _DeliveryRoute? route,
+  }) {
+    if (messageId.isEmpty) return;
+    final index = _snapshot.conversations.indexWhere(
+      (chat) => chat.peerDeviceId == peerDeviceId,
+    );
+    if (index < 0) return;
+    final requested = _receiptState(state);
+    _applyReceiptRows(index, (message) {
+      if (message.id != messageId) return message;
+      final next = conversationTransition(
+        _receiptState(message.state),
+        requested,
+      );
+      if (next == null) return message;
+      final updated = message.copyWith(
+        state: _deliveryState(next),
+        transportKind: route?.transportKind,
+        transportPath: route?.path,
+        transportDetail: route?.label,
+        // Plain Matrix keeps its explicit user-selected mark.
+        route: message.route == MessageRoute.plainMatrix
+            ? null
+            : route?.messageRoute,
+      );
+      _carrySendingTextRow(message, updated);
+      return updated;
+    });
+    if (!state.awaitsRecipientAck) {
+      _clearOutboundAttempt(peerDeviceId, messageId);
+    }
+  }
+
+  void _updateGroupRecipientState(
+    String groupId,
+    String messageId,
+    String recipientDeviceId,
+    DeliveryState state,
+  ) {
+    if (messageId.isEmpty || recipientDeviceId.isEmpty) return;
+    final index = _snapshot.conversations.indexWhere(
+      (chat) => chat.kind == ConversationKind.group && chat.id == groupId,
+    );
+    if (index < 0) return;
+    final through = state == DeliveryState.read
+        ? _snapshot.conversations[index].messages
+              .where((m) => m.id == messageId && m.outbound)
+              .firstOrNull
+        : null;
+    final readKey = '$groupId|$recipientDeviceId';
+    if (through != null) _noteReadThrough(readKey, through.createdAt);
+    final requested = _receiptState(state);
+    final changed = <String>[];
+    final group = _groupById(groupId);
+    _applyReceiptRows(index, (message) {
+      if (!message.outbound) return message;
+      final other = message.id != messageId;
+      if (other &&
+          (through == null || message.createdAt.isAfter(through.createdAt))) {
+        return message;
+      }
+      final current = message.recipientStates[recipientDeviceId];
+      if (current == null) return message;
+      final next = conversationTransition(
+        _receiptState(current),
+        requested,
+        group: true,
+        other: other,
+        file: message.groupFile != null,
+        covered:
+            state == DeliveryState.delivered &&
+            _readThroughCovers(readKey, message.createdAt),
+      );
+      if (next == null) return message;
+      final updatedState = _deliveryState(next);
+      final states = Map<String, DeliveryState>.of(message.recipientStates)
+        ..[recipientDeviceId] = updatedState;
+      if (!updatedState.awaitsRecipientAck) {
+        _clearOutboundAttempt(recipientDeviceId, message.id);
+      }
+      final aggregate = _aggregateGroupDeliveryState(states, group: group);
+      final updated = message.copyWith(
+        state: aggregate,
+        recipientStates: states,
+      );
+      if (message.state != updated.state) changed.add(message.id);
+      _carrySendingTextRow(message, updated);
+      return updated;
+    });
+    for (final id in changed) {
+      _syncGroupMessageToMirrors(groupId, id);
+    }
+  }
+
+  DeliveryState _aggregateGroupDeliveryState(
+    Map<String, DeliveryState> given, {
+    GroupRecord? group,
+  }) {
+    final accounts = foldAccountDeliveryStates(group, given);
+    return _deliveryState(
+      aggregateConversation(accounts.values.map(_receiptState)),
+    );
+  }
+
+  void _markMessagesReadThroughMessage(String peerDeviceId, String messageId) {
+    if (messageId.isEmpty) return;
+    final index = _snapshot.conversations.indexWhere(
+      (chat) => chat.peerDeviceId == peerDeviceId,
+    );
+    if (index < 0) return;
+    final chat = _snapshot.conversations[index];
+    final found = _historyIds.indexOf(
+      chat.messages,
+      messageId,
+      immutable: _hasImmutableHistory(chat),
+    );
+    if (found < 0) return;
+    final cutoff = chat.messages[found].createdAt;
+    _noteReadThrough(peerDeviceId, cutoff);
+    _applyReceiptRows(index, (message) {
+      if (!message.outbound || message.createdAt.isAfter(cutoff)) {
+        return message;
+      }
+      final next = conversationTransition(
+        _receiptState(message.state),
+        ReceiptState.read,
+        through: true,
+        other: message.id != messageId,
+        file: message.attachment != null,
+      );
+      if (next == null) return message;
+      _clearOutboundAttempt(peerDeviceId, message.id);
+      return message.copyWith(state: _deliveryState(next));
+    });
+  }
+}

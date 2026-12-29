@@ -25,11 +25,13 @@ val conestReleaseSigningConfigured =
         conestReleaseKeyAlias != null &&
         conestReleaseKeyPassword != null
 
+val rawCanary = providers.environmentVariable("CONEST_RAW_CANARY").orNull == "true"
 val isolatedLab = providers.environmentVariable("CONEST_ISOLATED_LAB").orNull == "true"
 val packageDebugTdlib = !isolatedLab &&
     providers.environmentVariable("CONEST_ANDROID_TDLIB").orNull == "true"
 
 val labProfile = providers.environmentVariable("CONEST_ANDROID_LAB_PROFILE").orNull == "true"
+check(!rawCanary || (!isolatedLab && !labProfile)) { "Raw canary requires its own Debug sandbox" }
 check(!labProfile || packageDebugTdlib) { "Android lab profile requires the standard Debug kit" }
 
 val conestAndroidTargets =
@@ -99,9 +101,17 @@ android {
             // use a separate Android sandbox, identity, cache, and updater
             // state. They can therefore be installed on physical devices
             // without overwriting a user's real Conest installation.
-            applicationIdSuffix = if (isolatedLab) ".debug.transportlab" else ".debug"
-            versionNameSuffix = "-debug"
-            manifestPlaceholders["conestAppLabel"] = if (isolatedLab) "Conest Lab" else "Conest Debug"
+            applicationIdSuffix = when {
+                rawCanary -> ".debug.raw"
+                isolatedLab -> ".debug.transportlab"
+                else -> ".debug"
+            }
+            versionNameSuffix = if (rawCanary) "-raw-canary" else "-debug"
+            manifestPlaceholders["conestAppLabel"] = when {
+                rawCanary -> "Conest Raw Canary"
+                isolatedLab -> "Conest Lab"
+                else -> "Conest Debug"
+            }
         }
         if (labProfile) {
             // Flutter defines profile before this block runs. Set the sandbox

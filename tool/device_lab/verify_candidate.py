@@ -31,14 +31,17 @@ MAX_EXPANDED = 1024**3
 CORE = {'conest_' + name for name in """
     build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 vault_append_rows_v2 saved_recovery_v1
     scheduled_recovery_v1 cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 block_schedule_v1
-    history_digest_v1 history_order_v1 history_service_v1 history_step_v1 history_window_v1
+    block_choice_v1 block_hedge_v1 cable_probe_v1 cable_endpoint_v1 cable_outcome_v1
+    conversation_search_v1 conversation_preview_v1 discord_directory_v1 telegram_directory_v1 telegram_history_v1 telegram_dialogs_v1
+    conversation_delivery_v1 conversation_transition_v1 conversation_aggregate_v1
+    history_digest_v1 history_order_v1 history_ties_v1 history_service_v1 history_step_v1 history_window_v1 history_wait_v1 history_late_v1 history_cursor_v1
     contact_cursor_v1 contact_held_v1 contact_inbox_space_v1 contact_link_v1
     contact_page_v1 contact_page_v2 contact_roster_v1 sibling_protocols_v1
     settings_merge_v1 settings_next_v1 sync_pace_v1 sync_quota_permit_v1
-    sync_quota_v1 sync_quota_v2 sync_resources_v1 sync_scope_v1
-    receipt_next_v1 forward_batch_v1 holder_plan_v1 provider_claim_v1
-    provider_plan_v1 provider_retry_v1 group_owner_projection_v1 group_schedule_v1
-    group_admin_v1 group_deputy_v1 group_departure_v1 group_signed_accounts_v1
+    sync_quota_v1 sync_quota_v2 sync_quota_day_v1 sync_resources_v1 sync_scope_v1 sync_queue_v1
+    receipt_next_v1 forward_batch_v1 holder_plan_v1 mesh_budget_v1 mesh_owner_v1 provider_claim_v1
+    provider_plan_v1 provider_retry_v1 provider_dispatch_v1 group_owner_projection_v1 group_schedule_v1
+    group_admin_v1 group_deputy_v1 group_deputy_change_v1 group_departure_v1 group_signed_accounts_v1
     attachment_block_apply_v2 attachment_source_release_v2 attachment_source_reserve_v2
     sealed_output_apply_v1 sealed_output_release_v1 sealed_output_reserve_v1
     sealed_output_take_v1 iroh_send_v3 iroh_start_v2 matrix_call matrix_next_event

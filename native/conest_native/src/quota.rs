@@ -49,6 +49,46 @@ pub extern "C" fn conest_sync_quota_v2(
     })
 }
 
+/// Predecessor -2 identifies a fresh ledger, -1 an existing ledger without
+/// a retained day. Neither proves a handoff on clock reversal.
+/// A date of -1 requests settlement after a refund. Other dates are UTC days.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_quota_day_v1(
+    day: i64,
+    predecessor: i64,
+    today: i64,
+    activity: i64,
+) -> i64 {
+    use conest_core::quota::{Activity, Baseline, Checkpoint, checkpoint};
+    if !(0..=MAX_DAY).contains(&day)
+        || !(-2..day).contains(&predecessor)
+        || !(-1..=MAX_DAY).contains(&today)
+    {
+        return -2;
+    }
+    let traffic = match activity {
+        0 => Activity::Empty,
+        1 => Activity::Pending,
+        2 => Activity::Funded,
+        _ => return -2,
+    };
+    match checkpoint(
+        day as u32,
+        match predecessor {
+            -2 => Baseline::Fresh,
+            -1 => Baseline::Existing,
+            _ => Baseline::Retained,
+        },
+        u32::try_from(today).ok(),
+        traffic,
+    ) {
+        Checkpoint::Keep => 0,
+        Checkpoint::Hold => 1,
+        Checkpoint::Capture => 2,
+        Checkpoint::Restore => 3,
+    }
+}
+
 /// Check the rate and total immediately before an external handoff.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_sync_quota_permit_v1(
@@ -115,6 +155,33 @@ mod tests {
         assert_eq!(permits(1, 1, -1, 1, 1), -2);
         assert_eq!(permits(1, 1, 1, 100000001, 1), -2);
         assert_eq!(permits(6, 1, 1, 1, 1), -2);
+    }
+
+    #[test]
+    fn checkpoint_rejects_reversed_or_invalid_dates() {
+        use super::conest_sync_quota_day_v1 as step;
+        assert_eq!(step(0, -1, 1, 0), 2);
+        assert_eq!(step(1, -2, 0, 0), 1);
+        assert_eq!(step(1, -2, 2, 1), 0);
+        assert_eq!(step(1, -2, 2, 2), 2);
+        assert_eq!(step(1, 0, 0, 0), 1);
+        assert_eq!(step(2, 0, 3, 1), 0);
+        assert_eq!(step(2, 0, 3, 2), 2);
+        assert_eq!(step(1, 0, -1, 0), 3);
+        assert_eq!(step(1, 0, -1, 1), 0);
+        for (day, prior, today, activity) in [
+            (-1, -1, 1, 0),
+            (1, 1, 2, 0),
+            (1, 2, 2, 0),
+            (1, -3, 2, 0),
+            (1, -1, -2, 0),
+            (100000001, 1, 2, 0),
+            (1, 0, 100000001, 0),
+            (1, 0, 2, 3),
+            (1, 0, 2, -1),
+        ] {
+            assert_eq!(step(day, prior, today, activity), -2);
+        }
     }
 
     #[test]

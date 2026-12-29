@@ -4,10 +4,11 @@ import '../../l10n/app_localizations.dart';
 import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
+import 'discord_directory_screen.dart';
 import 'route_visibility.dart';
 
-/// Personal accounts from older builds can be forgotten locally. Only an
-/// offline preview offers sign-in. Bot setup has its own carrier panel.
+/// OAuth sign-in, offline previews and old local account removal are separate
+/// from the bot transport. Legacy credentials cannot enter the OAuth flow.
 class DiscordClientPanel extends StatefulWidget {
   const DiscordClientPanel({super.key, required this.controller});
 
@@ -170,13 +171,21 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
 
     if (!service.supported) {
       final remove = widget.controller.removeDormantDiscordAccount;
-      if (remove == null) return const SizedBox.shrink();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(l10n.discordLocalAccount, style: theme.textTheme.titleSmall),
-          Text(l10n.uiDisabledF4F447),
-          removeButton(l10n.uiRemoveLocalCopy80FA01, remove),
+          if (service.canConnect != null)
+            DiscordOAuthPanel(
+              key: ObjectKey(_profile),
+              controller: widget.controller,
+              review: () => _warn(l10n),
+              visible: () => _visible(view),
+            ),
+          if (remove != null) ...[
+            Text(l10n.discordLocalAccount, style: theme.textTheme.titleSmall),
+            Text(l10n.uiDisabledF4F447),
+            removeButton(l10n.uiRemoveLocalCopy80FA01, remove),
+          ],
           if (_error != null)
             Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
         ],

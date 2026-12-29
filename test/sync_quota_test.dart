@@ -44,7 +44,8 @@ void main() {
       final version = switch (mode) {
         '0' => 0,
         'v1' => 1,
-        '1' => 2,
+        'v2' => 2,
+        '1' => 3,
         _ => throw StateError('Unknown quota test mode'),
       };
       expect(SyncQuota.isNative, version != 0);
@@ -184,7 +185,12 @@ void main() {
     final retry = reserve(65536);
     expect(retry.durable, isFalse);
     var writes = 0;
-    expect(await retry.ensure(() async { writes++; }), isTrue);
+    expect(
+      await retry.ensure(() async {
+        writes++;
+      }),
+      isTrue,
+    );
     expect(writes, 1);
     expect(retry.permits(QuotaRate.steady, now), isTrue);
   });
@@ -407,6 +413,143 @@ void main() {
     final c = 'c' * 64;
     final tomorrow = now.add(const Duration(minutes: 1));
     final later = tomorrow.add(const Duration(days: 1));
+
+    for (final outcome in ['failed', 'late', 'prepaid']) {
+      test('first unused $outcome grant allows a corrected day', () async {
+        final (store, persist) = await openDisk();
+        final grant = quota.reserve(a, outgoing, rate, 1, tomorrow)!;
+        final before = quota.snapshot;
+        final pending = Completer<void>();
+        final waiting = outcome == 'late'
+            ? grant.ensure(() => pending.future)
+            : null;
+        if (outcome == 'failed') {
+          expect(
+            await grant.ensure(() async => throw const FileSystemException()),
+            isFalse,
+          );
+        } else if (outcome == 'prepaid') {
+          expect(await grant.ensure(persist), isTrue);
+        }
+        expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+        grant.refund();
+        if (outcome == 'prepaid') {
+          final sealed = SyncQuota('owner', (await store().load()).syncQuota);
+          expect(sealed.reserve(a, outgoing, rate, 1, now), isNull);
+          quota.trim();
+        }
+        expect(quota.snapshot, isNotNull);
+        await persist();
+        final reopened = SyncQuota('owner', (await store().load()).syncQuota);
+        for (final ledger in [quota, reopened]) {
+          final retry = ledger.reserve(a, outgoing, rate, cap, now)!;
+          if (waiting != null && identical(ledger, quota)) {
+            quota.saved(before);
+            pending.complete();
+            expect(await waiting, isFalse);
+            expect(quota.dirty, isTrue);
+          }
+          expect(retry.durable, isFalse);
+          expect(await retry.ensure(() async {}), isTrue);
+          expect(retry.permits(rate, now), isTrue);
+          retry.commit();
+          expect(ledger.reserve(b, outgoing, rate, 1, now), isNull);
+        }
+      });
+    }
+
+    test('two abandoned first days cannot retain an unfunded grant', () async {
+      final pending = Completer<void>();
+      final first = quota.reserve(a, outgoing, rate, 128, tomorrow)!;
+      final write = first.ensure(() => pending.future);
+      final next = quota.reserve(b, incoming, rate, 1, later)!;
+      first.refund();
+      next.refund();
+      quota.trim();
+      pending.complete();
+      expect(await write, isFalse);
+      final reopened = SyncQuota(
+        'owner',
+        jsonDecode(jsonEncode(quota.snapshot)),
+      );
+      for (final ledger in [quota, reopened]) {
+        expect(ledger.reserve(c, outgoing, rate, cap, now), isNotNull);
+      }
+    });
+
+    test(
+      'a possibly handed off first day survives repeated rollovers',
+      () async {
+        final first = quota.reserve(a, outgoing, rate, cap, tomorrow)!;
+        expect(await first.ensure(() async {}), isTrue);
+        expect(first.permits(rate, tomorrow), isTrue);
+        quota.reserve(b, incoming, rate, 1, later)!.refund();
+        first.commit();
+        quota.reserve(b, incoming, rate, 1, later)!.refund();
+        quota.trim();
+        final reopened = SyncQuota(
+          'owner',
+          jsonDecode(jsonEncode(quota.snapshot)),
+        );
+        for (final ledger in [quota, reopened]) {
+          expect(ledger.reserve(c, outgoing, rate, 1, tomorrow), isNull);
+          expect(ledger.reserve(c, outgoing, rate, 1, now), isNull);
+        }
+      },
+    );
+
+    test('an empty epoch never inherits an abandoned write', () async {
+      final first = quota.reserve(a, outgoing, rate, 1, tomorrow)!;
+      final pending = Completer<void>();
+      final saving = first.ensure(() => pending.future);
+      first.refund();
+      final epoch = DateTime.utc(1970);
+      final next = quota.reserve(a, outgoing, rate, 1, epoch)!;
+      var writes = 0;
+      final retry = next.ensure(() async {
+        writes++;
+      });
+      pending.complete();
+      expect(await saving, isFalse);
+      expect(await retry, isTrue);
+      expect(writes, 1);
+    });
+
+    test('fresh correction preserves same-day prepaid reuse', () async {
+      quota.reserve(a, outgoing, rate, 1, tomorrow)!.refund();
+      final first = quota.reserve(a, outgoing, rate, 1, now)!;
+      expect(await first.ensure(() async {}), isTrue);
+      first.refund();
+      expect(quota.reserve(a, outgoing, rate, 1, now)!.durable, isTrue);
+    });
+
+    test('a different pending flow still protects the first day', () {
+      final one = quota.reserve(a, outgoing, rate, 1, tomorrow)!;
+      final two = quota.reserve(b, files, QuotaRate.file, 1, tomorrow)!;
+      one.refund();
+      quota.trim();
+      expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+      expect(two.current, isTrue);
+      two.refund();
+      expect(quota.reserve(a, outgoing, rate, 1, now), isNotNull);
+    });
+
+    test('zero rows imported from older ledgers cannot prove freshness', () {
+      final day =
+          tomorrow.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay;
+      for (final rows in [
+        [],
+        [
+          [a, 0, 0, 0, 0],
+        ],
+      ]) {
+        final ledger = SyncQuota('owner', [1, 'owner', day, rows]);
+        expect(ledger.reserve(a, outgoing, rate, 1, now), isNull);
+        ledger.reserve(b, outgoing, rate, 1, tomorrow)!.refund();
+        ledger.trim();
+        expect(ledger.reserve(a, outgoing, rate, 1, now), isNull);
+      }
+    });
 
     Future<QuotaTicket> prepay(Future<void> Function() persist) async {
       final full = quota.reserve(a, outgoing, rate, cap, now)!;
@@ -689,10 +832,7 @@ void main() {
       expect(used(flow), 1);
       expect(first.permits(rate, now), isTrue);
       expect(rest.permits(rate, now), isFalse);
-      expect(
-        await rest.ensure(() async => throw StateError('write')),
-        isFalse,
-      );
+      expect(await rest.ensure(() async => throw StateError('write')), isFalse);
       expect(rest.permits(rate, now), isFalse);
       expect(await rest.ensure(() async {}), isTrue);
       expect(rest.permits(rate, now), isTrue);

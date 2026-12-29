@@ -1,6 +1,13 @@
 //! Value-only ABI for attachment source windows. No pointers, source
 //! identities, object names, keys or file bytes cross this boundary.
-use conest_core::block_schedule::{MAX_SOURCES, Source, refill};
+use conest_core::block_schedule::{MAX_SOURCES, Source, choose, may_hedge, refill};
+
+struct Input {
+    count: usize,
+    capacity: u8,
+    limit: u8,
+    sources: [Source; MAX_SOURCES],
+}
 
 /// One byte per route (load, then measured/resting/late/provider flags),
 /// then three nibbles (count, window, provider limit). Up to 21 preferred
@@ -8,18 +15,77 @@ use conest_core::block_schedule::{MAX_SOURCES, Source, refill};
 /// four-peer window may need a second refill. Zero is full, -1 invalid.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_block_schedule_v1(flags: u64, a: f64, b: f64, c: f64, d: f64) -> i64 {
+    let Some(input) = decode(flags, [a, b, c, d]) else {
+        return -1;
+    };
+    let Some(window) = refill(&input.sources[..input.count], input.capacity, input.limit) else {
+        return -1;
+    };
+    let mut packed = 0;
+    for (i, &source) in window.picks().iter().take(21).enumerate() {
+        packed |= (source as i64 + 1) << (3 * i);
+    }
+    packed
+}
+
+/// The same four rows plus a mask of already assigned sources at bits
+/// 44..47. Return a one-based ordinal, or zero when no route has room.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_choice_v1(flags: u64, a: f64, b: f64, c: f64, d: f64) -> i64 {
+    let mask = ((flags >> 44) & 15) as u8;
+    let Some(input) = decode(flags & !(15 << 44), [a, b, c, d]) else {
+        return -1;
+    };
+    if mask >> input.count != 0 {
+        return -1;
+    }
+    choose(
+        &input.sources[..input.count],
+        input.capacity,
+        input.limit,
+        mask,
+    )
+    .map_or(0, |index| index as i64 + 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_hedge_v1(
+    sent: i64,
+    hedged: i64,
+    bytes: i64,
+    in_flight: i64,
+    limit: i64,
+    share: f64,
+    probe: i64,
+) -> i64 {
+    if sent < 0 || hedged < 0 || bytes < 1 || in_flight < 0 || limit < 1 || !matches!(probe, 0 | 1)
+    {
+        return 0;
+    }
+    i64::from(may_hedge(
+        sent as u64,
+        hedged as u64,
+        bytes as u64,
+        in_flight as u64,
+        limit as u64,
+        share,
+        probe == 1,
+    ))
+}
+
+fn decode(flags: u64, rates: [f64; MAX_SOURCES]) -> Option<Input> {
     let count = ((flags >> 32) & 15) as usize;
     let capacity = ((flags >> 36) & 15) as u8;
     let limit = ((flags >> 40) & 15) as u8;
     if flags >> 44 != 0 || !(1..=MAX_SOURCES).contains(&count) {
-        return -1;
+        return None;
     }
     let mut sources = [Source::default(); MAX_SOURCES];
-    for (index, rate) in [a, b, c, d].into_iter().enumerate() {
+    for (index, rate) in rates.into_iter().enumerate() {
         let row = (flags >> (8 * index)) as u8;
         if index >= count {
             if row != 0 || rate != 0.0 {
-                return -1;
+                return None;
             }
             continue;
         }
@@ -32,19 +98,31 @@ pub extern "C" fn conest_block_schedule_v1(flags: u64, a: f64, b: f64, c: f64, d
             provider: row & 128 != 0,
         };
     }
-    let Some(window) = refill(&sources[..count], capacity, limit) else {
-        return -1;
-    };
-    let mut packed = 0;
-    for (i, &source) in window.picks().iter().take(21).enumerate() {
-        packed |= (source as i64 + 1) << (3 * i);
-    }
-    packed
+    Some(Input {
+        count,
+        capacity,
+        limit,
+        sources,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_routes_and_hedge_limits() {
+        let flags = (3 << 32) | (2 << 36) | (1 << 40) | 0x8081;
+        let pick = |mask: u64| conest_block_choice_v1(flags | mask << 44, 9.0, 3.0, 1.0, 0.0);
+        assert_eq!(pick(1), 3);
+        assert_eq!(pick(5), 0);
+        assert_eq!(pick(8), -1);
+        assert_eq!(pick(16), -1);
+        assert_eq!(conest_block_hedge_v1(90, 0, 10, 0, 2, 0.1, 0), 1);
+        assert_eq!(conest_block_hedge_v1(0, 0, 10, 0, 2, 0.1, 1), 1);
+        assert_eq!(conest_block_hedge_v1(0, 0, 10, 0, 2, 0.1, 2), 0);
+        assert_eq!(conest_block_hedge_v1(0, -1, 10, 0, 2, 0.1, 1), 0);
+    }
 
     #[test]
     fn boundaries_and_shared_provider_slots() {

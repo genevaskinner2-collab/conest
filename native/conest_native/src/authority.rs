@@ -1,4 +1,4 @@
-use conest_core::authority::{Account, Projection, Roles};
+use conest_core::authority::{Account, DeputyChange, Projection, Roles};
 
 /// One leaf call per attempted deputy change. Device masks are 16 bits.
 /// -1 means malformed input, 0 means no authority. A grant carries the
@@ -36,6 +36,54 @@ pub extern "C" fn conest_group_deputy_v1(
             | (i64::from(grant.removed) << 16)
             | (i64::from(grant.handoff) << 32)
     })
+}
+
+/// All masks are 16-bit lanes, low lane first. Both groups use the
+/// preceding signed projection's ordinals. No new IDs can be proposed.
+/// Flags denote the owner account (bit 0) and multiple parents (bit 1).
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_deputy_change_v1(
+    members_capable: i64,
+    roles: i64,
+    account: i64,
+    next_members_actor: i64,
+    next_roles: i64,
+    pin_order: i64,
+    flags: i64,
+) -> i64 {
+    if (members_capable | next_members_actor) >> 32 != 0
+        || (roles | account | next_roles) >> 48 != 0
+        || !(-1..=1).contains(&pin_order)
+        || !(0..=3).contains(&flags)
+    {
+        return -1;
+    }
+    let members = members_capable as u16;
+    if members == 0 || members & members.wrapping_add(1) != 0 {
+        return -1;
+    }
+    let before = Projection {
+        members,
+        capable: (members_capable >> 16) as u16,
+        owner: roles as u16,
+        admins: (roles >> 16) as u16,
+    };
+    let account = Account {
+        projected: account as u16,
+        revoked: (account >> 16) as u16,
+        excluded: (account >> 32) as u16,
+    };
+    let change = DeputyChange {
+        members: next_members_actor as u16,
+        actor: (next_members_actor >> 16) as u16,
+        owner: next_roles as u16,
+        admins: (next_roles >> 16) as u16,
+        moderators: (next_roles >> 32) as u16,
+        pin_order: pin_order.cmp(&0),
+        owner_account: flags & 1 != 0,
+        resolving: flags & 2 != 0,
+    };
+    i64::from(before.permits_deputy_change(account, (roles >> 32) as u16, change))
 }
 
 /// All active roles of both signed groups fit in 32 positions. A single
@@ -80,7 +128,25 @@ pub extern "C" fn conest_group_admin_v1(
 #[cfg(test)]
 mod tests {
     use super::conest_group_admin_v1 as edit;
+    use super::conest_group_deputy_change_v1 as change;
     use super::conest_group_deputy_v1 as elect;
+
+    #[test]
+    fn deputy_commands_distinguish_malformed_masks_from_denied_transitions() {
+        let all = 0xffff_ffff;
+        let old = (0x8000 << 32) | (4 << 16) | 1;
+        let new = (0x8000 << 32) | 4;
+        let account = (1 << 16) | 5;
+        let proposal = (4 << 16) | 0xfffe;
+        assert_eq!(change(all, old, account, proposal, new, 0, 3), 1);
+        assert_eq!(change(all, old, account, proposal, new, -1, 3), 0);
+        assert_eq!(change(all, old, account, proposal, new, 0, 2), 0);
+        assert_eq!(change(all, old, account, proposal, new, 0, 4), -1);
+        assert_eq!(change(all, old, account, proposal, new, -2, 1), -1);
+        assert_eq!(change(all, old, account, proposal, new | 1 << 48, 0, 3), -1);
+        assert_eq!(change(all, old, account, -1, new, 0, 3), -1);
+        assert_eq!(change(all ^ 1, old, account, proposal, new, 0, 3), -1);
+    }
 
     #[test]
     fn role_masks_keep_their_full_width_and_reject_malformed_commands() {

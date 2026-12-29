@@ -70,7 +70,7 @@ class ClientOnlyChoices extends StatelessWidget {
             label: Text(l10n.onbTelegramInstead),
           ),
         ],
-        if (controller.discord.supported) ...[
+        if (controller.discord.standaloneSupported) ...[
           const SizedBox(height: 8),
           OutlinedButton.icon(
             key: const ValueKey('onboarding-discord-only'),

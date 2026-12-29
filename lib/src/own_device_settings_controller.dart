@@ -64,8 +64,10 @@ extension OwnDeviceSettingsController on MessengerController {
       }
       final payload = entry.payload!;
       if (bundle != null ||
-          confirmedAt.difference(payload.createdAt) <=
-              MessengerController._syncEventLifetime) {
+          !SyncOutbox.plan(
+            'settings',
+            age: confirmedAt.difference(payload.createdAt),
+          ).expired) {
         return;
       }
       MessengerController._queuedSyncEvent(

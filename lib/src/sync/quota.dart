@@ -15,11 +15,19 @@ typedef _NativePlan =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Plan = int Function(int, int, int, int, int, int, int);
 
+typedef _NativeDay = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _DayStep = int Function(int, int, int, int);
+
+enum _Activity { empty, pending, funded }
+
+enum _Checkpoint { keep, hold, capture, restore }
+
 const _rollover = 1 << 32;
 const _limits = [0, 8 << 20, 32 << 20, 256 << 20, 1024 << 20];
 
 class _Backend {
-  const _Backend(this.admit, this.permit, this.version);
+  const _Backend(this.admit, this.permit, this.version, [this.day]);
+  final _DayStep? day;
   final _Plan admit;
   final _Admit permit;
   final int version;
@@ -50,6 +58,7 @@ _Backend _load() {
   const name = 'conest_sync_quota_v1';
   const plan = 'conest_sync_quota_v2';
   const permit = 'conest_sync_quota_permit_v1';
+  const checkpoint = 'conest_sync_quota_day_v1';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
     try {
@@ -58,7 +67,8 @@ _Backend _load() {
       continue;
     }
     final v2 = library.providesSymbol(plan);
-    if (v2 != library.providesSymbol(permit)) {
+    final hasDay = library.providesSymbol(checkpoint);
+    if (v2 != library.providesSymbol(permit) || (hasDay && !v2)) {
       throw StateError('Incomplete sync quota ABI');
     }
     if (v2) {
@@ -76,7 +86,21 @@ _Backend _load() {
           check(1, 1, 0, 0, (8 << 20) + 1) != 0) {
         throw StateError('Sync quota ABI mismatch');
       }
-      return _Backend(admit, check, 2);
+      if (!hasDay) return _Backend(admit, check, 2);
+      final day = library.lookupFunction<_NativeDay, _DayStep>(
+        checkpoint,
+        isLeaf: true,
+      );
+      if (day(1, -2, 2, 1) != _Checkpoint.keep.index ||
+          day(1, -2, 2, 2) != _Checkpoint.capture.index ||
+          day(1, 0, 0, 0) != _Checkpoint.hold.index ||
+          day(1, 0, 2, 1) != _Checkpoint.keep.index ||
+          day(1, 0, 2, 2) != _Checkpoint.capture.index ||
+          day(1, 0, -1, 0) != _Checkpoint.restore.index ||
+          day(1, 1, 0, 0) != -2) {
+        throw StateError('Sync quota checkpoint ABI mismatch');
+      }
+      return _Backend(admit, check, 3, day);
     }
     if (!library.providesSymbol(name)) break;
     final step = library.lookupFunction<_Native, _Admit>(name, isLeaf: true);
@@ -173,6 +197,7 @@ class QuotaTicket {
   void commit() {
     if (!current) return;
     _owner._lastCommittedDay = _owner._day;
+    _owner._fresh = false;
     _owner._previous = null;
     _settled = true;
   }
@@ -193,7 +218,7 @@ class QuotaTicket {
 /// The vault stores conservative upper bounds. An interrupted application
 /// loses unused credit instead of receiving an extra allowance on restart.
 class SyncQuota {
-  SyncQuota(this.owner, Object? saved) {
+  SyncQuota(this.owner, Object? saved) : _fresh = saved == null {
     if (saved == null) return;
     if (saved is! List ||
         saved.length != 4 ||
@@ -241,6 +266,9 @@ class SyncQuota {
   static const _mib = 1024 * 1024;
   static final _hash = RegExp(r'^[a-f0-9]{64}$');
   final String owner;
+  // Once a funded turn is retired it may have reached the network.
+  // Restoring that checkpoint clears durable credit, never its provenance.
+  bool _fresh;
   bool _closed = false;
   int _day = -1;
   // A sealed grant may predate handoff. Only a commit observed by this
@@ -279,18 +307,61 @@ class SyncQuota {
     if (record != null && identical(record, _cached)) _dirty = false;
   }
 
-  // Only a committed day accepts earlier timestamps after a correction.
-  bool _acceptsDay(int day) => day >= _day || _lastCommittedDay == _day;
+  // At most 32 rows, only needed during a provisional rollover.
+  _Activity _activity() {
+    var result = _Activity.empty;
+    for (final row in _rows.values) {
+      for (final cell in row) {
+        if (cell.spent == 0) continue;
+        if (cell.durable > 0) return _Activity.funded;
+        result = _Activity.pending;
+      }
+    }
+    return result;
+  }
+
+  _Checkpoint _checkpoint(int? today) {
+    final prior = _previous;
+    final existing = !_fresh && prior == null;
+    final activity = existing || (today != null && today <= _day)
+        ? _Activity.empty
+        : _activity();
+    final step = _backend.day;
+    if (step != null) {
+      final predecessor = prior?.day ?? (_fresh ? -2 : -1);
+      final code = step(_day, predecessor, today ?? -1, activity.index);
+      if (code < 0 || code >= _Checkpoint.values.length) {
+        throw StateError('Invalid quota checkpoint');
+      }
+      return _Checkpoint.values[code];
+    }
+    // Libraries predating the checkpoint command.
+    if (today == null) {
+      return prior != null && activity == _Activity.empty
+          ? _Checkpoint.restore
+          : _Checkpoint.keep;
+    }
+    if (today < _day && !existing) return _Checkpoint.hold;
+    if (today > _day && (existing || activity == _Activity.funded)) {
+      return _Checkpoint.capture;
+    }
+    return _Checkpoint.keep;
+  }
+
+  bool _acceptsDay(int day) =>
+      day >= _day ||
+      (_checkpoint(day) == _Checkpoint.keep && _lastCommittedDay == _day);
 
   // A cancelled or failed reservation must not erase a spent day when
   // the clock is corrected. Retire both sets of tickets, including writes
   // still waiting on disk. Only actual or pending traffic carries over.
   void _restoreUnusedDay() {
     final prior = _previous;
-    if (prior == null) return;
-    for (final row in _rows.values) {
-      if (row.any((cell) => cell.spent != 0)) return;
+    if (prior == null) {
+      _resetUnusedStart();
+      return;
     }
+    if (_checkpoint(null) != _Checkpoint.restore) return;
     _previous = null;
     _generation++;
     _day = prior.day;
@@ -305,6 +376,25 @@ class SyncQuota {
         _total[i] += cell.spent;
       }
     }
+    _changed();
+  }
+
+  // A first reservation can be cancelled after an incorrect clock reading.
+  // Only a ledger created here can prove it has never carried traffic. Even
+  // an all-zero imported record might have replaced a previously spent day.
+  // Write an explicit empty epoch record so the next vault save replaces
+  // any sealed grant. A null record would leave the old value in the vault.
+  void _resetUnusedStart() {
+    if (!_fresh || _day <= 0 || _total.any((bytes) => bytes != 0)) {
+      return;
+    }
+    _generation++;
+    for (final cells in _rows.values) {
+      for (final cell in cells) {
+        cell.writing = null;
+      }
+    }
+    _day = 0;
     _changed();
   }
 
@@ -330,6 +420,7 @@ class SyncQuota {
         _shrink(cells[i], i, cells[i].spent);
       }
     }
+    _resetUnusedStart();
   }
 
   // Prefer empty rows. Under pressure an unused paid grant can also
@@ -416,13 +507,8 @@ class SyncQuota {
     // Never change a ledger on refusal, including a failed request that
     // observed a later date just before a clock correction.
     if (rollover) {
-      // Keep just one predecessor. A paid turn could already be in the
-      // transport while completion is pending, so count it conservatively.
-      if (_day >= 0 &&
-          (_previous == null ||
-              _rows.values.any(
-                (row) => row.any((c) => c.durable > 0 && c.spent > 0),
-              ))) {
+      if (_day >= 0 && _checkpoint(day) == _Checkpoint.capture) {
+        _fresh = false;
         _previous = (day: _day, rows: _rows);
       }
       _generation++;

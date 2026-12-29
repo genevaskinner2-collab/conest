@@ -16,6 +16,90 @@ HistorySlot slot(
 );
 
 void main() {
+  test('only a new negotiated turn replaces a pending wait', () {
+    final expected = Platform.environment['CONEST_HISTORY_WAIT_NATIVE'];
+    if (expected != null) expect(HistoryWait.isNative, expected == '1');
+    for (var mask = 0; mask < 16; mask++) {
+      final free = mask & 1 != 0;
+      final occupied = mask & 2 != 0;
+      final tagged = mask & 4 != 0;
+      final scheduled = mask & 8 != 0;
+      final plan = HistoryWait.plan(
+        seconds: occupied ? 4000 : -1,
+        capacity: free,
+        occupied: occupied,
+        tagged: tagged,
+        scheduled: scheduled,
+      );
+      if (tagged && scheduled || occupied && !tagged || !occupied && !free) {
+        expect(plan, isNull);
+      } else {
+        expect(plan!.replace, occupied);
+        expect(plan.delay, Duration(seconds: occupied ? 3600 : 10));
+      }
+    }
+  });
+
+  test('cursor delays retain a slot only within all three limits', () {
+    final expected = Platform.environment['CONEST_HISTORY_CURSOR_NATIVE'];
+    if (expected != null) expect(HistoryWait.cursorNative, expected == '1');
+    int? retry(
+      int attempt,
+      int held,
+      int taken, {
+      bool saved = false,
+      bool dirty = false,
+    }) => HistoryWait.cursorRetry(
+      attempt: attempt,
+      held: held,
+      taken: taken,
+      saved: saved,
+      dirty: dirty,
+    );
+    expect(retry(1, 0, 0), 2);
+    expect(retry(2, 2, 499), 3);
+    expect(retry(2, 3, 0), isNull);
+    expect(retry(3, 0, 0), isNull);
+    expect(retry(1, 0, 0, dirty: true), isNull);
+    expect(retry(1, 0, 500), isNull);
+    expect(retry(1, 0, 4999, saved: true), 2);
+    expect(retry(1, 0, 5000, saved: true), isNull);
+  });
+
+  test('late admission respects both clocks and remaining row budget', () {
+    const ttl = Duration(seconds: 5);
+    const zero = Duration.zero;
+    for (final (wall, elapsed) in [(-1, 0), (0, -1), (0, 5), (5, 0)]) {
+      expect(
+        HistoryWait.accepts(
+          age: Duration(seconds: wall),
+          elapsed: Duration(seconds: elapsed),
+          ttl: ttl,
+        ),
+        isFalse,
+      );
+    }
+    for (final saved in [true, false]) {
+      final budget = saved ? 5000 : 500;
+      bool admit(int rows, int left, {bool terminal = true}) =>
+          HistoryWait.accepts(
+            age: zero,
+            elapsed: zero,
+            ttl: ttl,
+            saved: saved,
+            rows: rows,
+            pageLimit: 2,
+            taken: budget - left,
+            terminal: terminal,
+          );
+      expect(admit(2, 2), isTrue);
+      expect(admit(0, 2), isFalse);
+      expect(admit(2, 1), isFalse);
+      expect(admit(3, 3), isFalse);
+      expect(admit(1, 1, terminal: false), isFalse);
+    }
+  });
+
   const timeout = Duration(microseconds: 10);
 
   test(

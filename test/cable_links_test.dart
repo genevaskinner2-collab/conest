@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:conest/src/models.dart';
 import 'package:conest/src/net/cable_links.dart';
+import 'package:conest/src/net/cable_policy.dart';
 import 'package:conest/src/net/iroh_hint_book.dart';
 import 'package:conest/src/net/link_interfaces.dart';
 import 'package:conest/src/net/link_table.dart';
@@ -137,6 +139,29 @@ class Rig {
 }
 
 void main() {
+  test('cable admission keeps authenticated paths through bounded retries', () {
+    final mode = Platform.environment['CONEST_CABLE_NATIVE'];
+    if (mode != null) expect(CablePolicy.isNative, mode == '1');
+    expect(CablePolicy.probe(-1, 4, 7, false), CableProbe.queue);
+    expect(CablePolicy.probe(-1, 4, 8, false), CableProbe.reject);
+    expect(CablePolicy.probe(-1, 4, 7, true), CableProbe.reject);
+    expect(CablePolicy.probe(29999999, 0, 0, false), CableProbe.wait);
+    expect(CablePolicy.probe(30000000, 3, 0, false), CableProbe.send);
+    expect(CablePolicy.outcome(2, false, 29999999), 3);
+    expect(CablePolicy.outcome(2, false, 30000000), 4);
+    expect(CablePolicy.outcome(2, true, -1), 0);
+    for (final same in [false, true]) {
+      final result = CablePolicy.endpoint(
+        direct: true,
+        sameHost: same,
+        sameProtocol: true,
+        usable: true,
+        local: true,
+      );
+      expect(result, same ? CableEndpoint.renew : CableEndpoint.keep);
+    }
+  });
+
   late Rig rig;
 
   setUp(() => rig = Rig());

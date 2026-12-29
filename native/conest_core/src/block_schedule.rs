@@ -64,12 +64,15 @@ impl Source {
 
 /// Keep the same stable small-list ordering as RouteStriper, including its
 /// idle-route comparison when measured and unmeasured sources are mixed.
-fn next(sources: &[Source], capacity: u8, provider_slots: u8) -> Option<usize> {
+fn next(sources: &[Source], capacity: u8, provider_slots: u8, excluded: u8) -> Option<usize> {
     let mut tier = 3;
     let mut probe = false;
     let mut order = [0; MAX_SOURCES];
     let mut n = 0;
     for (i, &source) in sources.iter().enumerate() {
+        if excluded & (1 << i) != 0 {
+            continue;
+        }
         let Some(rank) = source.tier(capacity, provider_slots) else {
             continue;
         };
@@ -96,25 +99,62 @@ fn next(sources: &[Source], capacity: u8, provider_slots: u8) -> Option<usize> {
     (n > 0).then_some(order[0])
 }
 
-pub fn refill(input: &[Source], capacity: u8, provider_limit: u8) -> Option<Window> {
+fn remaining(input: &[Source], capacity: u8, provider_limit: u8) -> Option<u8> {
     if input.len() > MAX_SOURCES || !(1..=MAX_LOAD).contains(&capacity) || provider_limit > capacity
     {
         return None;
     }
     let mut provider_slots = provider_limit;
-    let mut storage = [Source::default(); MAX_SOURCES];
-    let sources = &mut storage[..input.len()];
-    for (slot, &source) in sources.iter_mut().zip(input) {
+    for source in input {
         if !source.rate.is_finite() || source.rate <= 0.0 || source.load > capacity {
             return None;
         }
         if source.provider {
             provider_slots = provider_slots.checked_sub(source.load)?;
         }
-        *slot = source;
     }
+    Some(provider_slots)
+}
+
+/// Select a single replacement or hedge. A source already holding this
+/// index cannot win again, but its load still counts against all providers.
+pub fn choose(input: &[Source], capacity: u8, provider_limit: u8, excluded: u8) -> Option<usize> {
+    let slots = remaining(input, capacity, provider_limit)?;
+    if excluded >> input.len() != 0 {
+        return None;
+    }
+    next(input, capacity, slots, excluded)
+}
+
+/// A probe may bypass the byte budget, never the concurrent handoff limit.
+pub fn may_hedge(
+    sent: u64,
+    hedged: u64,
+    bytes: u64,
+    in_flight: u64,
+    limit: u64,
+    share: f64,
+    probing: bool,
+) -> bool {
+    if in_flight >= limit || bytes == 0 || !(0.0..=1.0).contains(&share) {
+        return false;
+    }
+    if probing {
+        return true;
+    }
+    match (hedged.checked_add(bytes), sent.checked_add(bytes)) {
+        (Some(cost), Some(total)) => cost as f64 <= total as f64 * share,
+        _ => false,
+    }
+}
+
+pub fn refill(input: &[Source], capacity: u8, provider_limit: u8) -> Option<Window> {
+    let mut provider_slots = remaining(input, capacity, provider_limit)?;
+    let mut storage = [Source::default(); MAX_SOURCES];
+    let sources = &mut storage[..input.len()];
+    sources.copy_from_slice(input);
     let mut window = Window::default();
-    while let Some(index) = next(sources, capacity, provider_slots) {
+    while let Some(index) = next(sources, capacity, provider_slots, 0) {
         window.picks[window.len] = index as u8;
         window.len += 1;
         sources[index].load += 1;
@@ -175,6 +215,31 @@ mod tests {
                 .picks()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn excluded_sources_hold_slots_without_becoming_candidates() {
+        let mut relay = source(64.0);
+        relay.provider = true;
+        let mut read = relay;
+        read.load = 1;
+        let peer = source(1.0);
+        let sources = [read, relay, peer];
+        assert_eq!(choose(&sources, 4, 1, 1), Some(2));
+        assert_eq!(choose(&sources, 4, 2, 1), Some(1));
+        assert_eq!(choose(&sources, 4, 1, 5), None);
+        assert_eq!(choose(&sources, 4, 2, 8), None);
+        assert_eq!(choose(&sources, 4, 2, 7), None);
+    }
+
+    #[test]
+    fn speculative_bytes_include_the_proposed_handoff() {
+        assert!(may_hedge(90, 0, 10, 0, 2, 0.1, false));
+        assert!(!may_hedge(89, 0, 10, 0, 2, 0.1, false));
+        assert!(may_hedge(0, 0, 10, 1, 2, 0.1, true));
+        assert!(!may_hedge(90, 0, 10, 2, 2, 0.1, true));
+        assert!(!may_hedge(90, 0, 10, 0, 2, f64::NAN, false));
+        assert!(!may_hedge(u64::MAX, 0, 1, 0, 2, 0.1, false));
     }
 
     #[test]

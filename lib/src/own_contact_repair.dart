@@ -1,8 +1,12 @@
 part of 'messenger_controller.dart';
 
-// A separate capability for the contact-only experiment. Never infer this
-// from a link, reachability, the presence of a digest, or a V2 version.
-const _contactTrial = bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL');
+// Canary peers can offer repair. The authenticated sibling must separately
+// advertise support and both devices must allow contact synchronization.
+const _contactTrial = bool.fromEnvironment(
+  'CONEST_M33_CONTACT_TRIAL',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
 const _contactPull = 'contact_pull_v1';
 const _contactPage = 'contact_page_v1';
 

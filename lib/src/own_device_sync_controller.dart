@@ -259,9 +259,20 @@ extension OwnDeviceSyncController on MessengerController {
   // The timer itself identifies one generation of a deferred request.
   // Several chats in the same response share it. A replacement ask cannot
   // be retired by the cancelled callback of an older run.
-  void _cancelHistoryWait(String peer, String chat) {
+  void _cancelHistoryWait(String peer, String chat, {bool resume = false}) {
     final timer = _historyWaits.remove((peer, chat));
-    if (timer != null && !_historyWaits.containsValue(timer)) timer.cancel();
+    if (timer == null) return;
+    _releaseCursorWait(peer, chat, resume: resume);
+    if (!_historyWaits.containsValue(timer)) timer.cancel();
+  }
+
+  int? _releaseCursorWait(String peer, String chat, {required bool resume}) {
+    final turn = _historyAskedAt[peer]?[chat];
+    final attempt = turn?.cursorRetry;
+    if (turn == null || attempt == null) return null;
+    turn.cursorRetry = null;
+    if (resume && !_historyInactive) _armHistoryTimer(peer);
+    return attempt;
   }
 
   void _cancelHistoryWaits({String? deviceId, bool disallowedOnly = false}) {
@@ -276,7 +287,8 @@ extension OwnDeviceSyncController on MessengerController {
     final removed = <Timer>{};
     _historyWaits.removeWhere((key, timer) {
       if (deviceId != null && key.$1 != deviceId) return false;
-      if (disallowedOnly && _ownSyncAllowsHistory(key.$2)) return false;
+      if (disallowedOnly && _ownSyncAllowsHistory(key.$2, peer: key.$1)) return false;
+      _releaseCursorWait(key.$1, key.$2, resume: disallowedOnly);
       removed.add(timer);
       return true;
     });
@@ -323,7 +335,12 @@ extension OwnDeviceSyncController on MessengerController {
   // permission per idle peer for its existing, single, first-page request.
   // Legacy peers do not echo a request identity. Never persist or infer this
   // permission from a matching page, an enqueued envelope, or a retry.
-  bool _deferredCurrent(String peer, _DeferredReply reply) {
+  bool _deferredCurrent(
+    String peer,
+    _DeferredReply reply, {
+    int? rows,
+    bool terminal = false,
+  }) {
     final snapshot = _snapshot;
     final age = _now().difference(reply.start);
     final owner = _historyOwner(peer);
@@ -336,7 +353,16 @@ extension OwnDeviceSyncController on MessengerController {
         _ownSyncAllowsHistory(reply.chat) &&
         (reply.chat == 'saved' ||
             identical(_contactByDeviceId(reply.chat), reply.contact)) &&
-        !age.isNegative && age < reply.ttl && reply.clock.elapsed < reply.ttl;
+        HistoryWait.accepts(
+          age: age,
+          elapsed: reply.clock.elapsed,
+          ttl: reply.ttl,
+          rows: rows,
+          pageLimit: MessengerController.historyPageMessages,
+          taken: _historyTaken[reply.chat] ?? 0,
+          saved: reply.chat == 'saved',
+          terminal: terminal,
+        );
   }
 
   /// A wait may outlive all three ordinary tries. Timeout alone must not
@@ -353,18 +379,23 @@ extension OwnDeviceSyncController on MessengerController {
     final at = _historyAskedAt[peer];
     if (chats is! List || seconds is! int || asked == null || at == null) return;
     final requests = <String, Map<String, Object?>>{};
-    // A full deferred queue leaves the ordinary timeout and attempts intact.
+    final turns = <String, _HistoryAsk>{};
+    final retries = <String, int>{};
+    final held = at.values.where((turn) => turn.cursorRetry != null).length;
+    Duration? delay;
+    var reserved = 0;
+    // A new timer consumes one slot. A newer authenticated id can replace
+    // this chat's existing slot even when all other slots are occupied.
     final available = _historyCore.waitCapacity(
       _historyWaits.length,
       _historyWaits.keys.where((key) => key.$1 == peer).length,
     );
     for (final item in chats.take(32)) {
-      if (requests.length >= available) break;
       if (item is! Map) continue;
       final chat = item['chat'];
       if (chat is! String || chat.isEmpty || chat.length > 170 ||
-          !asked.contains(chat) || _historyWaits.containsKey((peer, chat)) ||
-          !_ownSyncAllowsHistory(chat)) {
+          !asked.contains(chat) || requests.containsKey(chat) ||
+          !_ownSyncAllowsHistory(chat, peer: peer)) {
         continue;
       }
       final current = at[chat];
@@ -376,6 +407,28 @@ extension OwnDeviceSyncController on MessengerController {
           !_sameHistoryCursor(current.cursor, item['cursor'])) {
         continue;
       }
+      final plan = HistoryWait.plan(
+        seconds: seconds,
+        capacity: reserved < available,
+        occupied: _historyWaits.containsKey((peer, chat)),
+        tagged: current.requestId != null,
+        scheduled: current.waitScheduled,
+      );
+      if (plan == null) continue;
+      if (current.requestId != null && current.cursor != null) {
+        final next = HistoryWait.cursorRetry(
+          attempt: current.tries,
+          held: held + retries.length,
+          taken: _historyTaken[chat] ?? 0,
+          saved: chat == 'saved',
+          dirty: current.dirty != null,
+        );
+        if (next == null) continue;
+        retries[chat] = next;
+      }
+      if (!plan.replace) reserved++;
+      delay = plan.delay;
+      turns[chat] = current;
       // Only retain the bounded fields from the actual local request.
       final cursor = current.cursor;
       requests[chat] = {
@@ -385,7 +438,7 @@ extension OwnDeviceSyncController on MessengerController {
           'cursor': {'at': cursor['at'], if (cursor['id'] != null) 'id': cursor['id']},
       };
     }
-    if (requests.isEmpty) return;
+    if (delay == null) return;
     final owner = _historyOwner(peer);
     if (owner == null || owner.encryption != sender.publicKeyBase64 ||
         owner.signing != sender.signingPublicKeyBase64) {
@@ -399,16 +452,36 @@ extension OwnDeviceSyncController on MessengerController {
         ? null : _contactByDeviceId(single);
     late final Timer timer;
     timer = (historyWaitTimerForTesting ?? Timer.new)(
-      Duration(seconds: seconds.clamp(10, 3600)),
+      delay,
       () {
         final due = <Map<String, Object?>>[];
         for (final entry in requests.entries) {
           final key = (peer, entry.key);
           if (!identical(_historyWaits[key], timer)) continue;
           _historyWaits.remove(key);
-          if (!_ownSyncAllowsHistory(entry.key) || _historyMessages(entry.key) == null) continue;
+          final chat = entry.key;
+          final attempt = _releaseCursorWait(peer, chat, resume: true);
+          if (!_ownSyncAllowsHistory(chat, peer: peer) || _historyMessages(chat) == null) continue;
           final rid = entry.value['rid'];
-          final live = _historyAskedAt[peer]?[entry.key];
+          final live = _historyAskedAt[peer]?[chat];
+          if (attempt != null) {
+            // Issue through the ordinary slot, including a new id and
+            // generation. A due timer is never a grant to admit a page.
+            final now = _now();
+            if (live == null || live.dirty != null || live.binding == null ||
+                _historyOwner(peer) != owner ||
+                !_matchesHistoryId(peer, live.requestId, entry.value) ||
+                !_sameHistoryCursor(live.cursor, entry.value['cursor']) ||
+                !identical(profile, _contactApprovalOwner) ||
+                !identical(asked, _historyAsked[peer]) ||
+                !identical(live, _historyAskedAt[peer]?[chat]) ||
+                live.binding != _historyBinding(chat) ||
+                !_ownSyncAllowsHistory(chat, peer: peer)) {
+              continue;
+            }
+            _askHistory(peer, chat, cursor: live.cursor, tries: attempt, sampled: now);
+            continue;
+          }
           if (rid != null && (!_taggedHistory(peer) ||
               (live != null && live.requestId != rid))) {
             continue;
@@ -439,8 +512,17 @@ extension OwnDeviceSyncController on MessengerController {
             deferred: reply);
       },
     );
-    for (final chat in requests.keys) {
-      _historyWaits[(peer, chat)] = timer;
+    if (!identical(profile, _contactApprovalOwner) ||
+        !identical(at, _historyAskedAt[peer]) ||
+        turns.entries.any((e) => !identical(at[e.key], e.value))) {
+      timer.cancel();
+      return;
+    }
+    for (final entry in turns.entries) {
+      _cancelHistoryWait(peer, entry.key);
+      entry.value.waitScheduled = true;
+      entry.value.cursorRetry = retries[entry.key];
+      _historyWaits[(peer, entry.key)] = timer;
     }
   }
 
@@ -1468,16 +1550,12 @@ extension OwnDeviceSyncController on MessengerController {
       _syncTrafficAllowed(event?['type']) &&
       _syncContentAllowed(event, peer: peer);
 
-  bool _syncTrafficAllowed(Object? type) {
-    if (type == null || type == 'history_page' || type == 'history_req' ||
-        type == 'digest') {
-      return _historySyncPermission.allowed;
-    }
-    if (type == 'have' || type == 'have_q') {
-      return _fileSyncPermission.allowed;
-    }
-    return true;
-  }
+  bool _syncTrafficAllowed(Object? type) =>
+      switch (SyncOutbox.plan(type).traffic) {
+        SyncTraffic.bulk => _historySyncPermission.allowed,
+        SyncTraffic.files => _fileSyncPermission.allowed,
+        SyncTraffic.live => true,
+      };
 
   SyncSpeedSelection get syncSpeedSelection => SyncSpeedSelection._(this);
 
@@ -1497,14 +1575,6 @@ extension OwnDeviceSyncController on MessengerController {
     return true;
   }
 
-  /// What is not kept while sync is paused: pages and answers that are
-  /// pointless later (the digests after resuming ask again for what matters).
-  static const Set<String> _droppedWhilePaused = {
-    'history_page',
-    'have',
-    'have_q',
-  };
-
   /// What was held while paused goes now: its lifetime counts from here (it
   /// would otherwise run out in the first pass after a long pause), and
   /// each other device is told what this one holds, so what a full queue
@@ -1520,17 +1590,25 @@ extension OwnDeviceSyncController on MessengerController {
       // A wait is relative to the original request. Sending it again
       // after a pause would start that delay all over on the peer.
       // Fresh requests still go through the normal quota and power checks.
-      if (entry.kind == PendingAckKind.accountSync &&
-          (payload?.plaintext.contains('"history_wait"') ?? false) &&
-          MessengerController._queuedSyncEvent(entry)?['type'] ==
-              'history_wait') {
+      if (entry.kind != PendingAckKind.accountSync || payload == null) {
+        refreshed.add(entry);
+        continue;
+      }
+      // Only a relative wait requires decoding to resume the queue.
+      Object? type;
+      if (payload.plaintext.contains('"history_wait"')) {
+        type = MessengerController._queuedSyncEvent(entry)?['type'];
+      }
+      final action = SyncOutbox.plan(
+        type,
+        age: now.difference(payload.createdAt),
+      ).resume;
+      if (action == SyncResume.discard) {
         _invalidateSyncEntry(entry);
         changed = true;
         continue;
       }
-      if (entry.kind == PendingAckKind.accountSync &&
-          payload != null &&
-          payload.createdAt.isBefore(now.subtract(const Duration(hours: 1)))) {
+      if (action == SyncResume.renew) {
         _invalidateSyncEntry(entry);
         refreshed.add(
           entry.copyWith(

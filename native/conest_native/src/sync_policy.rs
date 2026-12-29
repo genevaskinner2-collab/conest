@@ -84,9 +84,61 @@ pub extern "C" fn conest_sync_pace_v1(busy: i64, bytes: i64, rate: i64, max_wait
         .map_or(-1, |remaining| remaining as i64)
 }
 
+/// Bits 0..1 select traffic, 2..3 are hold policies, 4..5 select resume,
+/// 6 marks expiry and the remaining bits give the retry delay in seconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_queue_v1(kind: i64, age_us: i64, attempts: i64) -> i64 {
+    use conest_core::sync_policy::{Event, Resume, Traffic};
+    let event = match kind {
+        0 => Event::Unknown,
+        1 => Event::Control,
+        2 => Event::HistoryRequest,
+        3 => Event::HistoryPage,
+        4 => Event::Digest,
+        5 => Event::HistoryWait,
+        6 => Event::FileInventory,
+        7 => Event::FileQuery,
+        8 => Event::GroupMessage,
+        9 => Event::TelegramMessage,
+        _ => return -1,
+    };
+    let Ok(attempts) = u64::try_from(attempts) else {
+        return -1;
+    };
+    let plan = event.outbox(age_us, attempts);
+    let traffic = match plan.traffic {
+        Traffic::Live => 0,
+        Traffic::History => 1,
+        Traffic::File => 2,
+    };
+    let resume = match plan.resume {
+        Resume::Keep => 0,
+        Resume::Renew => 1,
+        Resume::Discard => 2,
+    };
+    traffic
+        | i64::from(plan.drop_paused) << 2
+        | i64::from(plan.drop_unconfirmed) << 3
+        | resume << 4
+        | i64::from(plan.expired) << 6
+        | i64::from(plan.retry_seconds) << 7
+}
+
 #[cfg(test)]
 mod tests {
     use super::{conest_sync_resources_v1 as plan, conest_sync_scope_v1 as scope};
+    #[test]
+    fn queue_round_trips_delays_and_distinguishes_invalid_events() {
+        use super::conest_sync_queue_v1 as queue;
+        assert_eq!(queue(3, 0, 0), (5 << 7) | 13);
+        assert_eq!(queue(5, 0, 31), (30 << 7) | 32);
+        assert_eq!(queue(6, i64::MAX, i64::MAX), (1800 << 7) | 94);
+        assert_eq!(queue(1, i64::MIN, 2), 15 << 7);
+        assert_eq!(queue(1, 0, -1), -1);
+        assert_eq!(queue(10, 0, 0), -1);
+        assert_eq!(queue(-1, 0, 0), -1);
+    }
+
     #[test]
     fn bounded_pacing_and_refund_codes() {
         use super::conest_sync_pace_v1 as step;

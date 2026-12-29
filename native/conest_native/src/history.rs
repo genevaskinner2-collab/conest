@@ -231,3 +231,97 @@ mod digest_tests {
         }
     }
 }
+
+/// A zero decision leaves the existing timer unchanged. The low bit marks
+/// a replacement. Remaining bits are whole seconds until retry.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_wait_v1(seconds: i64, flags: i64) -> i64 {
+    use conest_core::history::{Wait, defer};
+    if !(0..16).contains(&flags) {
+        return -1;
+    }
+    match defer(
+        seconds,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        flags & 8 != 0,
+    ) {
+        None => 0,
+        Some(Wait::Start(s)) => i64::from(s) << 1,
+        Some(Wait::Replace(s)) => i64::from(s) << 1 | 1,
+    }
+}
+
+/// A row count of -1 checks the lifetime alone before dispatch. Invalid
+/// counters must never masquerade as an empty page or an unlimited cap.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_late_v1(
+    age_us: i64,
+    elapsed_us: i64,
+    ttl_us: i64,
+    rows: i64,
+    page_limit: i64,
+    taken: i64,
+    flags: i64,
+) -> i64 {
+    use conest_core::history::{LatePage, late_admission};
+    if !(0..4).contains(&flags) || rows < -1 || page_limit < 0 || taken < 0 {
+        return -1;
+    }
+    let page = (rows >= 0).then_some(LatePage {
+        rows: rows as u64,
+        page_limit: page_limit as u64,
+        taken: taken as u64,
+        terminal: flags & 1 != 0,
+        saved: flags & 2 != 0,
+    });
+    late_admission(age_us, elapsed_us, ttl_us, page).into()
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{conest_history_late_v1 as late, conest_history_wait_v1 as wait};
+
+    #[test]
+    fn deferred_sentinels_and_invalid_inputs() {
+        assert_eq!(wait(i64::MAX, 6), 7201);
+        assert_eq!(wait(i64::MIN, 1), 20);
+        assert_eq!(wait(900, 15), 0);
+        assert_eq!(wait(90, 16), -1);
+        assert_eq!(late(0, 0, 1, -1, 0, 0, 0), 1);
+        assert_eq!(late(0, 0, 1, 1, 1, 499, 1), 1);
+        assert_eq!(late(0, 0, 1, 1, 1, 500, 1), 0);
+        assert_eq!(late(0, 0, 1, 1, 1, 500, 3), 1);
+        assert_eq!(late(0, 0, 1, -2, 0, 0, 0), -1);
+        assert_eq!(late(0, 0, 1, 1, 1, 0, 4), -1);
+        assert_eq!(late(0, 0, 1, 1, 1, -1, 1), -1);
+    }
+}
+
+/// Zero refuses the wait. Positive values are the attempt to issue when
+/// the timer fires, subject to all current peer and cursor checks.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_cursor_v1(attempt: i64, held: i64, taken: i64, flags: i64) -> i64 {
+    use conest_core::history::cursor_retry;
+    let (Ok(attempt), Ok(held), Ok(taken)) =
+        (attempt.try_into(), held.try_into(), taken.try_into())
+    else {
+        return 0;
+    };
+    if !(0..4).contains(&flags) {
+        return 0;
+    }
+    cursor_retry(attempt, held, taken, flags & 1 != 0, flags & 2 != 0).map_or(0, i64::from)
+}
+
+#[test]
+fn cursor_retry_refuses_unrepresentable_counts_and_unknown_flags() {
+    let retry = conest_history_cursor_v1;
+    assert_eq!(retry(2, 2, 500, 1), 3);
+    assert_eq!(retry(2, -1, 0, 1), 0);
+    assert_eq!(retry(2, 2, -1, 1), 0);
+    assert_eq!(retry((1 << 32) + 1, 2, 0, 1), 0);
+    assert_eq!(retry(1, 2, 0, 2), 0);
+    assert_eq!(retry(1, 2, 0, 4), 0);
+}

@@ -117,6 +117,81 @@ impl Pace {
     }
 }
 
+/// Only account sync events use this outbox. Receipts for other users have
+/// their own retry limits and never have their creation time refreshed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Unknown,
+    Control,
+    HistoryRequest,
+    HistoryPage,
+    Digest,
+    HistoryWait,
+    FileInventory,
+    FileQuery,
+    GroupMessage,
+    TelegramMessage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Traffic {
+    Live,
+    History,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resume {
+    Keep,
+    Renew,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Outbox {
+    pub traffic: Traffic,
+    pub drop_paused: bool,
+    pub drop_unconfirmed: bool,
+    pub resume: Resume,
+    pub expired: bool,
+    pub retry_seconds: u32,
+}
+
+impl Event {
+    pub fn outbox(self, age_us: i64, attempts: u64) -> Outbox {
+        use Event::*;
+        const HOUR_US: i64 = 3_600_000_000;
+        let traffic = match self {
+            Unknown | HistoryRequest | HistoryPage | Digest => Traffic::History,
+            FileInventory | FileQuery => Traffic::File,
+            Control | HistoryWait | GroupMessage | TelegramMessage => Traffic::Live,
+        };
+        let drop_paused = matches!(self, HistoryPage | FileInventory | FileQuery);
+        let drop_unconfirmed = drop_paused || matches!(self, GroupMessage | TelegramMessage);
+        // Waits are relative to the original request. A resumed outbox must
+        // never start a second delay. Other events get their lifetime back.
+        let resume = match self {
+            HistoryWait => Resume::Discard,
+            _ if age_us > HOUR_US => Resume::Renew,
+            _ => Resume::Keep,
+        };
+        let retry_seconds = match attempts {
+            0 | 1 => 5,
+            2..=30 => 15,
+            31..=148 => 15 * (attempts as u32 - 29),
+            _ => 1800,
+        };
+        Outbox {
+            traffic,
+            drop_paused,
+            drop_unconfirmed,
+            resume,
+            expired: age_us > 14 * 24 * HOUR_US,
+            retry_seconds,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +211,45 @@ mod tests {
         let high = Pace::Reserve { max_wait: u64::MAX };
         assert_eq!(high.remaining((1 << 53) - 1, 1, 4_000_000), None);
         assert_eq!(Pace::Refund.remaining(1 << 53, 1, 1), None);
+    }
+
+    #[test]
+    fn paused_sync_retains_requests_but_not_relative_waits_or_stale_pages() {
+        use Event::*;
+        let hour = 3_600_000_000;
+        let lifetime = 14 * 24 * hour;
+        let page = HistoryPage.outbox(0, 0);
+        assert!(page.drop_paused && page.drop_unconfirmed);
+        assert_eq!(page.traffic, Traffic::History);
+        assert_eq!(Unknown.outbox(-1, 0).traffic, Traffic::History);
+        for event in [FileInventory, FileQuery] {
+            let item = event.outbox(0, 0);
+            assert_eq!(item.traffic, Traffic::File);
+            assert!(item.drop_paused && item.drop_unconfirmed);
+        }
+        for event in [GroupMessage, TelegramMessage] {
+            let item = event.outbox(0, 0);
+            assert!(!item.drop_paused && item.drop_unconfirmed);
+        }
+        for age in [i64::MIN, 0, hour, hour + 1, lifetime, lifetime + 1] {
+            assert_eq!(HistoryWait.outbox(age, 0).resume, Resume::Discard);
+            let request = HistoryRequest.outbox(age, 0);
+            assert!(!request.drop_paused && !request.drop_unconfirmed);
+            assert_eq!(request.resume == Resume::Renew, age > hour);
+            assert_eq!(request.expired, age > lifetime);
+        }
+        for (attempts, delay) in [
+            (0, 5),
+            (1, 5),
+            (2, 15),
+            (30, 15),
+            (31, 30),
+            (148, 1785),
+            (149, 1800),
+            (u64::MAX, 1800),
+        ] {
+            assert_eq!(Digest.outbox(0, attempts).retry_seconds, delay);
+        }
     }
 
     #[test]

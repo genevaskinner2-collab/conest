@@ -1,6 +1,10 @@
 part of 'messenger_controller.dart';
 
-const _historyIdTrial = bool.fromEnvironment('CONEST_M33_HISTORY_IDS');
+const _historyIdTrial = bool.fromEnvironment(
+  'CONEST_M33_HISTORY_IDS',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
 final _historyTag = RegExp(r'^req-[0-9a-f]{20}$');
 bool _validHistoryTag(Object? id) =>
     id is String && id.length == 24 && _historyTag.hasMatch(id);
@@ -114,6 +118,12 @@ class _HistoryAsk {
 
   _HistoryAdvance? prepared;
   bool resume = false;
+  // A retry rotates the request id and starts its own wait generation.
+  bool waitScheduled = false;
+
+  // Non-null only during a live negotiated continuation timer. The
+  // encrypted checkpoint retains the ordinary attempt until actual wake.
+  int? cursorRetry;
 
   // Only for the lifetime of this pull. A replaced conversation invalidates
   // the index. Do not retain snapshots or carry ids across an owner change.
@@ -380,6 +390,10 @@ extension _HistoryContinuation on MessengerController {
     bool eligible(String chat, _HistoryAsk turn) =>
         _ownSyncAllowsHistory(chat, peer: deviceId) &&
         (turn.binding == null || turn.binding == _historyBinding(chat));
+    // A held continuation already has its own wakeup. Keep processing
+    // other chats and retire an invalidated turn through the normal path.
+    active.removeWhere((entry) =>
+        entry.$2.cursorRetry != null && eligible(entry.$1, entry.$2));
     final plan = HistoryWindow.plan(MessengerController.historyAskTimeout, [
       for (final (chat, turn) in active)
         (
@@ -398,6 +412,7 @@ extension _HistoryContinuation on MessengerController {
       if (decision == HistoryTurn.wait) continue;
       if (decision == HistoryTurn.cancel || !eligible(chat, turn)) {
         _historyModified = true;
+        if (turn.cursorRetry != null) _cancelHistoryWait(deviceId, chat);
         asked.remove(chat);
         at.remove(chat);
         continue;
@@ -412,7 +427,9 @@ extension _HistoryContinuation on MessengerController {
       if (!current()) return;
     }
     _pumpHistory(deviceId);
-    if (current() && asked.isNotEmpty) _armHistoryTimer(deviceId);
+    if (current() && asked.any((chat) => at[chat]?.cursorRetry == null)) {
+      _armHistoryTimer(deviceId);
+    }
     if (asked.isEmpty && _historyModified && !_historyInactive) {
       unawaited(
         _saveSnapshotSilently(
@@ -465,9 +482,6 @@ extension _HistoryContinuation on MessengerController {
     _DeferredReply? deferred;
     if (!asked.contains(chat)) {
       deferred = _deferredReplies[sender.deviceId];
-      final limit = chat == 'saved'
-          ? MessengerController._historyMaxSaved
-          : MessengerController._historyMaxPerChat;
       if (deferred == null || !deferred.accepted || deferred.chat != chat) {
         return false;
       }
@@ -480,11 +494,12 @@ extension _HistoryContinuation on MessengerController {
       // The first matching page uses this permission even if empty or invalid.
       // No later page can reuse it while the initial one is being parsed.
       deferred.accepted = false;
-      if (event['more'] != false ||
-          raw.isEmpty ||
-          raw.length > MessengerController.historyPageMessages ||
-          (_historyTaken[chat] ?? 0) + raw.length > limit ||
-          !_deferredCurrent(sender.deviceId, deferred)) {
+      if (!_deferredCurrent(
+        sender.deviceId,
+        deferred,
+        rows: raw.length,
+        terminal: event['more'] == false,
+      )) {
         return false;
       }
     }

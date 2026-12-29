@@ -40,7 +40,35 @@ final class _CarrierBudgets {
   // Three account-backed networks, plus one slot for each remaining
   // legacy kind. Stay within LimiterBook's bound without evicting another
   // network's active adapter when the user changes accounts repeatedly.
-  static const _perNetwork = 16;
+  int _slot(Map<String, String> keys, bool sameOwner) {
+    var outstanding = 0;
+    var waiting = 0;
+    var spent = 0;
+    var throttled = 0;
+    // The usual reconnect is constant time. Only a new account hitting
+    // this network's limit needs to inspect the bounded history.
+    if (!sameOwner && keys.length == MeshOwner.capacity) {
+      var bit = 1;
+      for (final id in keys.values) {
+        final limiter = _book.peek(id);
+        if (limiter != null) {
+          if (limiter.hasOutstandingTurns) outstanding |= bit;
+          if (limiter.isResting) waiting |= bit;
+          if (!limiter.burstIsFull || limiter.usedShare > 0) spent |= bit;
+          if (limiter.currentGap > limiter.budget.gap) throttled |= bit;
+        }
+        bit <<= 1;
+      }
+    }
+    return MeshOwner.budget(
+      occupied: keys.length,
+      sameOwner: sameOwner,
+      outstanding: outstanding,
+      waiting: waiting,
+      spent: spent,
+      throttled: throttled,
+    );
+  }
 
   String? _key(VaultSnapshot snapshot, TransportKind kind, bool create) {
     final instance = snapshot.carrierInstance(kind);
@@ -50,21 +78,17 @@ final class _CarrierBudgets {
     }
     if (!create) return _recent[instance]?[owner];
     final keys = _recent[instance] ??= {};
-    final known = keys.remove(owner);
-    if (known != null) return keys[owner] = known;
-    if (keys.length == _perNetwork) {
-      // A new sign-in must never clear a named server wait.
-      final idle = keys.entries.where((entry) {
-        final limiter = _book.peek(entry.value);
-        return limiter == null ||
-            (!limiter.isResting &&
-                limiter.queueLength == 0 &&
-                limiter.projectedWait == Duration.zero &&
-                limiter.usedShare == 0);
-      }).firstOrNull;
-      if (idle == null) {
-        throw const LimiterRefused(LimiterRefusal.queueFull);
-      }
+    final known = keys[owner];
+    final slot = _slot(keys, known != null);
+    if (slot == MeshOwner.refused) {
+      throw const LimiterRefused(LimiterRefusal.queueFull);
+    }
+    if (slot == MeshOwner.reuse) {
+      keys.remove(owner);
+      return keys[owner] = known!;
+    }
+    if (slot >= MeshOwner.retireBase) {
+      final idle = keys.entries.elementAt(slot - MeshOwner.retireBase);
       keys.remove(idle.key);
       _book.remove(idle.value);
     }
@@ -377,12 +401,15 @@ extension PrivateHolderChoices on MessengerController {
 
   PrivateHolderMode _privateRouteMode(ContactRecord peer, TransportKind kind) {
     final settings = peer.routing.privateHolder;
-    if (!PrivateHolderSettings.supported.contains(kind) ||
-        !_privateHolderAllowed(peer)) {
-      return PrivateHolderMode.off;
-    }
-    if (settings.isLegacy) return PrivateHolderMode.merge;
-    return settings.mode(kind, _privateRouteOwner(peer, kind));
+    final allowed = _privateHolderAllowed(peer);
+    // Pre-review vaults have no owner pin. Keep their existing policy
+    // for confirmed siblings without synthesizing a stored grant.
+    return settings.mode(
+      kind,
+      allowed && !settings.isLegacy ? _privateRouteOwner(peer, kind) : null,
+      currentLink: allowed,
+      legacyRoute: true,
+    );
   }
 
   /// A saved choice cannot override current membership, a detached

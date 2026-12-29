@@ -350,6 +350,67 @@ class BlockSourceSet {
   /// Null when every source is full (or none is left).
   BlockSource? choose(int index) {
     final asked = _requests[index];
+    final count = _sources.length;
+    if (useNativePlanner &&
+        count >= 2 &&
+        count <= 4 &&
+        windowPerSource >= 1 &&
+        windowPerSource <= 8 &&
+        BlockSchedule.hasNativeChoice) {
+      var rows = 0;
+      var excluded = 0;
+      var occupied = 0;
+      var limit = 0;
+      for (var i = 0; i < count; i++) {
+        final source = _sources[i];
+        final load = inFlightOn(source);
+        if (load > windowPerSource) return _chooseLegacy(asked);
+        var row = load;
+        if (source.route != SourceRoute.peer) {
+          row |= 128;
+          occupied += load;
+          limit = _providerWindow?.pieces ?? 0;
+        }
+        if (asked != null) {
+          for (final request in asked) {
+            if (request.source == source) excluded |= 1 << i;
+          }
+        }
+        if (!striper.unmeasured(source)) row |= 16;
+        if (striper.isResting(source)) row |= 32;
+        if (striper.isLate(source)) row |= 64;
+        rows |= row << (8 * i);
+      }
+      if (occupied > limit) return _chooseLegacy(asked);
+      final pick = BlockSchedule.choice(
+        rows,
+        count,
+        windowPerSource,
+        limit,
+        excluded,
+        striper.speedOf(_sources[0]),
+        striper.speedOf(_sources[1]),
+        count > 2 ? striper.speedOf(_sources[2]) : 0,
+        count > 3 ? striper.speedOf(_sources[3]) : 0,
+      );
+      if (pick == 0) return null;
+      final ordinal = pick - 1;
+      // The scheduler has no authority to resurrect a cancelled request
+      // or overrun the shared provider limit.
+      if (ordinal >= 0 && ordinal < count && excluded & (1 << ordinal) == 0) {
+        final row = rows >> (8 * ordinal);
+        final load = row & 15;
+        if (load < windowPerSource &&
+            (load == 0 || row & 32 == 0) &&
+            (row & 128 == 0 || occupied < limit)) {
+          return _sources[ordinal];
+        }
+      }
+    }
+    return _chooseLegacy(asked);
+  }
+
+  BlockSource? _chooseLegacy(List<_Request>? asked) {
     var providerRequests = 0;
     for (final source in _sources) {
       if (source.route != SourceRoute.peer) {

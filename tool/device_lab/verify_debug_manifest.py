@@ -1,4 +1,4 @@
-"""Check the standard Debug sandbox and Flutter layout before upload.
+"""Check the selected Debug sandbox and Flutter layout before upload.
 
 Pipe apkanalyzer manifest print for the same APK into this command.
 The profile layout establishes AOT packaging. Runtime reports establish
@@ -38,16 +38,17 @@ def _launch_filter(intent):
                 for c in intent.findall('category')))
 
 
-def _manifest(xml):
+def _manifest(xml, raw_canary=False):
+    package = PACKAGE + '.raw' if raw_canary else PACKAGE
     if len(xml) > MAX_XML or b'<!DOCTYPE' in xml:
         raise Rejected('Invalid merged manifest')
     root = ET.fromstring(xml.decode('utf-8-sig'))
-    if (root.tag != 'manifest' or root.get('package') != PACKAGE or
+    if (root.tag != 'manifest' or root.get('package') != package or
             ANDROID + 'sharedUserId' in root.attrib or 'split' in root.attrib or
             root.find('uses-split') is not None or
             root.get(ANDROID + 'isFeatureSplit', 'false') != 'false' or
             root.get(ANDROID + 'isSplitRequired', 'false') != 'false'):
-        raise Rejected('Expected standalone standard Debug package')
+        raise Rejected('Expected selected standalone Debug package')
     if not any(p.get(ANDROID + 'name') == 'android.permission.INTERNET'
                and ANDROID + 'maxSdkVersion' not in p.attrib
                for p in root.findall('uses-permission')):
@@ -101,9 +102,11 @@ def _layout(apk, mode):
             raise Rejected('Incomplete APK or Flutter layout')
 
 
-def verify(xml, apk, mode):
+def verify(xml, apk, mode, *, raw_canary=False):
+    if raw_canary and mode != 'debug':
+        raise Rejected('Experimental sandbox requires a debug APK')
     try:
-        _manifest(xml)
+        _manifest(xml, raw_canary)
         _layout(apk, mode)
     except Rejected:
         raise
@@ -116,11 +119,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('apk')
     parser.add_argument('--mode', action='append', required=True, metavar='{debug,profile}')
+    parser.add_argument('--raw-canary', choices=('true', 'false'), default='false')
     args, extra = parser.parse_known_args()
     if extra or len(args.mode) != 1:
         parser.error('Expected one APK and one mode')
     try:
-        verify(sys.stdin.buffer.read(MAX_XML + 1), args.apk, args.mode[0])
+        verify(sys.stdin.buffer.read(MAX_XML + 1), args.apk, args.mode[0],
+               raw_canary=args.raw_canary == 'true')
     except Rejected as error:
         print(error, file=sys.stderr)
         return 1

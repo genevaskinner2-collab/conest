@@ -16,6 +16,11 @@ void main() {
   test('the requested attachment scheduler backend is loaded', () {
     final backend = Platform.environment['CONEST_BLOCK_SCHEDULE_NATIVE'];
     if (backend != null) expect(BlockSchedule.isNative, backend == '1');
+    final live = Platform.environment['CONEST_BLOCK_CHOICE_NATIVE'];
+    if (live != null) {
+      expect(BlockSchedule.hasNativeChoice, live == '1');
+      expect(BlockSchedule.hasNativeHedge, live == '1');
+    }
     final native = BlockSchedule.isNative;
     expect(
       BlockSchedule.refill(0x8080, 2, 8, 1, 1, 2, 0, 0),
@@ -112,6 +117,30 @@ void main() {
     }
   });
 
+  test('an excluded provider still holds its shared slot until cancelled', () {
+    for (final native in [true, false]) {
+      final set =
+          BlockSourceSet(
+              primary: _sender,
+              blockBytes: _blockBytes,
+              windowPerSource: 1,
+              useNativePlanner: native,
+            )
+            ..add(_relay)
+            ..add(_other, preferred: true)
+            ..begin(7, _relay);
+      expect(set.choose(7), _sender);
+      set.begin(8, _sender);
+      expect(set.choose(7), isNull);
+      final turn = set.requestTurn(7, _relay);
+      expect(set.cancelRequest(7, _relay, turn), isTrue);
+      expect(set.choose(7), _other);
+      set.begin(7, _other);
+      expect(set.cancelRequest(7, _relay, turn), isFalse);
+      expect(set.choose(7), isNull);
+    }
+  });
+
   test('a change during dispatch discards stale unissued choices', () {
     final set = BlockSourceSet(primary: _sender, blockBytes: _blockBytes)
       ..add(_own)
@@ -190,11 +219,9 @@ void main() {
         for (final set in sets) {
           set.add(source, preferred: preferred);
           if (measured) {
-            set.striper.statsOf(source).recordSuccess(
-              now,
-              bytes: _blockBytes,
-              took: took,
-            );
+            set.striper
+                .statsOf(source)
+                .recordSuccess(now, bytes: _blockBytes, took: took);
           }
           if (resting) {
             set.striper.statsOf(source).recordFailure(now);
@@ -211,6 +238,13 @@ void main() {
           }
           index++;
         }
+      }
+      for (var held = 0; held <= index; held++) {
+        expect(
+          sets.first.choose(held),
+          sets.last.choose(held),
+          reason: 'replacement or hedge $held in round $round',
+        );
       }
       final choose = sets.first.planWindow();
       while (true) {

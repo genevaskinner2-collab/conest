@@ -5,8 +5,12 @@ import 'package:flutter/foundation.dart';
 
 import 'td_engine.dart';
 import 'telegram_api_keys.dart';
+import 'telegram_dialogs.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
+import 'telegram_policy.dart';
+
+part 'telegram_directory.dart';
 
 /// Where sign-in stands, following TDLib's authorization states.
 enum TgAuth {
@@ -410,8 +414,7 @@ class TelegramClient extends ChangeNotifier {
       indices = previous.indices;
     } else {
       final keys = changed ?? prior.sublist(0, rows.length);
-      indices = List.generate(rows.length, (i) => i, growable: false)
-        ..sort((a, b) => keys[b].compareTo(keys[a]));
+      indices = TelegramDialogs.order(keys);
       if (rows.length <= maxTelegramChats) {
         _chatOrder = (keys: keys, indices: indices);
       }
@@ -1090,7 +1093,10 @@ class TelegramClient extends ChangeNotifier {
       selfUserId: selfUserId,
       previous: chats[tdInt(json['id'])],
     );
-    if (chat == null) return;
+    if (chat != null) _storeChat(chat);
+  }
+
+  void _storeChat(TgChat chat) {
     final previous = chats[chat.id];
     if (previous?.kind != chat.kind || previous?.userId != chat.userId) {
       _drafts.remove(chat.id);
@@ -1642,15 +1648,16 @@ class TelegramClient extends ChangeNotifier {
     final id = chat.id;
     // Publish a single non-live history batch. Do not relay any rows or
     // let observers act on a partial page. Keep the same newest-first cap.
-    final byId = <int, TgMessage>{
-      for (final row in _messages[id] ?? const <TgMessage>[]) row.id: row,
-      for (final row in rows) row.id: row,
-    };
-    final merged = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
-    if (merged.length > maxTelegramMessagesPerChat) {
-      _fullyLoaded.remove(id);
-      merged.removeRange(0, merged.length - maxTelegramMessagesPerChat);
-    }
+    final cached = _messages[id] ?? const <TgMessage>[];
+    final plan = TelegramPolicy.history([
+      for (final row in cached) row.id,
+      for (final row in rows) row.id,
+    ]);
+    final merged = [
+      for (final at in plan.positions)
+        at < cached.length ? cached[at] : rows[at - cached.length],
+    ];
+    if (plan.more) _fullyLoaded.remove(id);
     _fileLocations.clear();
     // A stale opening page can contain a perfectly valid unread marker
     // while omitting the known latest row. Keep its useful display rows,

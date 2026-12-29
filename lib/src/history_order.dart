@@ -8,11 +8,25 @@ import 'native_library.dart' show conestNativeLibraryCandidates;
 typedef _OrderNative = Int32 Function(Pointer<Int64>, Pointer<Uint32>, UintPtr);
 typedef _OrderDart = int Function(Pointer<Int64>, Pointer<Uint32>, int);
 
+typedef _TiesNative =
+    Int32 Function(
+      Pointer<Uint16>,
+      UintPtr,
+      Pointer<Uint32>,
+      Pointer<Uint32>,
+      UintPtr,
+    );
+typedef _TiesDart =
+    int Function(Pointer<Uint16>, int, Pointer<Uint32>, Pointer<Uint32>, int);
+typedef _Backend = ({_OrderDart order, _TiesDart? ties});
+
+const _duplicate = 1 << 31;
+const _maxIdUnits = 1 << 20;
 const _excluded = -0x8000000000000000;
 const _ties = 1 << 29;
 final _native = _load();
 
-_OrderDart? _load() {
+_Backend? _load() {
   const symbol = 'conest_history_order_v1';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
@@ -37,9 +51,69 @@ _OrderDart? _load() {
       calloc.free(ordinals);
       calloc.free(timestamps);
     }
-    return call;
+    const ties = 'conest_history_ties_v1';
+    if (!library.providesSymbol(ties)) return (order: call, ties: null);
+    final resolve = library.lookupFunction<_TiesNative, _TiesDart>(ties);
+    final probe = Uint32List.fromList([0, 1, 2]);
+    final flags = Uint8List(3);
+    _sortIds(resolve, ['a', 'b', 'a'], 3, probe, flags);
+    if (probe[0] != 1 ||
+        probe[1] != 0 ||
+        probe[2] != 2 ||
+        flags[0] != 0 ||
+        flags[1] != 0 ||
+        flags[2] != 2) {
+      throw StateError('History tie ABI mismatch.');
+    }
+    return (order: call, ties: resolve);
   }
   return null;
+}
+
+// One bounded allocation per touched run. Both inputs and results use
+// run-relative ordinals so appends never invalidate an already resolved run.
+void _sortIds(
+  _TiesDart resolve,
+  List<String> ids,
+  int length,
+  Uint32List order,
+  Uint8List flags,
+) {
+  final n = ids.length;
+  final ends = calloc<Uint32>(2 * n + ((length + 1) >> 1));
+  try {
+    final positions = ends + n;
+    final text = (positions + n).cast<Uint16>();
+    final words = text.asTypedList(length);
+    var offset = 0;
+    for (var i = 0; i < n; i++) {
+      final key = ids[i];
+      for (var j = 0; j < key.length; j++) {
+        words[offset++] = key.codeUnitAt(j);
+      }
+      ends[i] = offset;
+    }
+    if (resolve(text, length, ends, positions, n) != n ||
+        (positions[0] & _duplicate) != 0) {
+      throw StateError('Invalid native history run.');
+    }
+    // Validate the full permutation before modifying the cached order.
+    for (var i = 0; i < n; i++) {
+      final position = positions[i] & ~_duplicate;
+      if (position >= n || ends[position] == 0xffffffff) {
+        throw StateError('Invalid native history permutation.');
+      }
+      ends[position] = 0xffffffff;
+    }
+    final original = ends.asTypedList(n)..setAll(0, order);
+    for (var i = 0; i < n; i++) {
+      final value = positions[i];
+      order[i] = original[value & ~_duplicate];
+      flags[i] = (value & _duplicate) == 0 ? 0 : 2;
+    }
+  } finally {
+    calloc.free(ends);
+  }
 }
 
 final class _Projection<T extends Object> {
@@ -51,7 +125,7 @@ final class _Projection<T extends Object> {
   WeakReference<List<T>> owner;
   final Uint32List order;
   final int? floor;
-  // A set byte joins this row to the following equal-time row until sorted.
+  // 1 joins this row to the next before sorting. 2 marks a resolved repeat.
   final Uint8List? ties;
 
   // Only an ordinal, never a peer, id or timestamp. Several peers may
@@ -80,6 +154,7 @@ final class HistoryOrder<T extends Object> {
   static const _maxSources = 8;
   static const _maxPending = 51;
   static bool get isNative => _native != null;
+  static bool get hasNativeTies => _native?.ties != null;
 
   // Eight 100,000-entry arrays of at most five bytes per row. No per-row
   // timestamps, ids, bodies or strong conversation references survive a call.
@@ -203,19 +278,45 @@ final class HistoryOrder<T extends Object> {
     if (ties == null) return;
     final order = index.order;
     var start = position;
-    while (start > 0 && ties[start - 1] != 0) {
+    while (start > 0 && ties[start - 1] == 1) {
       start--;
     }
     var end = position + 1;
-    while (ties[end - 1] != 0) {
+    while (ties[end - 1] == 1) {
       end++;
     }
     if (end > start + 1) {
-      Uint32List.sublistView(order, start, end).sort((left, right) {
+      final run = Uint32List.sublistView(order, start, end);
+      final resolve = _native?.ties;
+      if (resolve != null) {
+        final ids = <String>[];
+        var units = 0;
+        for (final ordinal in run) {
+          final key = id(rows[ordinal]);
+          units += key.length;
+          if (units > _maxIdUnits) break;
+          ids.add(key);
+        }
+        if (units <= _maxIdUnits) {
+          _sortIds(
+            resolve,
+            ids,
+            units,
+            run,
+            Uint8List.sublistView(ties, start, end),
+          );
+          return;
+        }
+      }
+      // An older library or an oversized id run still uses UTF-16 ordering.
+      run.sort((left, right) {
         final byId = id(rows[right]).compareTo(id(rows[left]));
         return byId != 0 ? byId : left.compareTo(right);
       });
-      ties.fillRange(start, end, 0);
+      ties[start] = 0;
+      for (var i = start + 1; i < end; i++) {
+        ties[i] = id(rows[order[i]]) == id(rows[order[i - 1]]) ? 2 : 0;
+      }
     }
   }
 
@@ -258,7 +359,7 @@ final class HistoryOrder<T extends Object> {
           values[i] = at;
         }
       }
-      final reply = _native!(times, ordinals, n);
+      final reply = _native!.order(times, ordinals, n);
       if ((reply & ~_ties) != eligible) {
         throw StateError('Invalid native history projection.');
       }
@@ -320,20 +421,18 @@ final class HistoryOrder<T extends Object> {
       if (low == 0) low = _after(rows, index, 0, before, beforeId);
     }
     final page = <T>[];
-    int? previous;
     for (var i = low; i < order.length && page.length < limit; i++) {
       final time = timestamp(rows[order[i]])!;
       if (oldest != null && time <= oldest) break;
       _resolve(rows, index, i);
       final row = rows[order[i]];
-      if (distinct && previous == time && id(row) == id(page.last)) {
+      if (distinct && index.ties?[i] == 2) {
         // A malformed snapshot can contain thousands of the same key.
         // Skip the entire run, retaining the original first occurrence.
         i = _after(rows, index, i + 1, time, id(row)) - 1;
         continue;
       }
       page.add(row);
-      previous = time;
       // The final distinct candidate is the caller's lookahead. Its
       // predecessor is guaranteed to have the previous distinct key.
       if (distinct && page.length == limit && limit > 1) index.lookahead = i;

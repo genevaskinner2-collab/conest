@@ -6,9 +6,54 @@ import 'dart:typed_data';
 import 'package:conest/src/transfer/block_sources.dart';
 import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
 import 'package:conest/src/transfer/file_providers/relay_blob_reply.dart';
+import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'out-of-order service, policy and pauses preserve the next relay opportunity',
+    () {
+      final mode = Platform.environment['CONEST_PROVIDER_DISPATCH_NATIVE'];
+      if (mode != null) expect(ProviderCoordinator.nativeDispatch, mode == '1');
+      final served = VerifiedBlocks(3, const []);
+      ({RelayDispatch action, Duration wait}) decide({
+        int idleMs = 0,
+        bool blocked = false,
+        int total = 3,
+      }) => ProviderCoordinator.relayDispatch(
+        total: total,
+        served: served.length,
+        blocked: blocked,
+        idle: Duration(milliseconds: idleMs),
+        stall: const Duration(minutes: 1),
+      );
+      expect(decide(total: 0).action, RelayDispatch.stop);
+      expect(decide(total: 16385).action, RelayDispatch.stop);
+      expect(decide(blocked: true).action, RelayDispatch.waitForChange);
+      expect(decide().action, RelayDispatch.initial);
+      served
+        ..add(2)
+        ..add(2);
+      expect(decide(idleMs: -300).wait, const Duration(minutes: 1));
+      expect(decide(idleMs: 59999), (
+        action: RelayDispatch.wait,
+        wait: const Duration(milliseconds: 1),
+      ));
+      expect(
+        decide(idleMs: 60000, blocked: true).action,
+        RelayDispatch.waitForChange,
+      );
+      expect(decide(idleMs: 60000).action, RelayDispatch.stalled);
+      served
+        ..add(0)
+        ..add(1);
+      expect(decide(blocked: true).action, RelayDispatch.stop);
+      expect(decide(idleMs: 90000).action, RelayDispatch.stop);
+      served.clear();
+      expect(decide().action, RelayDispatch.initial);
+    },
+  );
+
   const blockBytes = 128 * 1024;
   const peer = BlockSource.peer('peer');
   const relay = BlockSource.relayBlob('relay');
@@ -20,7 +65,8 @@ void main() {
         ..add(other);
 
   test('M53 all claim facts preserve the exact owner and slot bounds', () {
-    final mode = Platform.environment['CONEST_PROVIDER_CLAIM_NATIVE'] ??
+    final mode =
+        Platform.environment['CONEST_PROVIDER_CLAIM_NATIVE'] ??
         Platform.environment['CONEST_PROVIDER_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.nativeClaims, mode == '1');
     // Independent table of valid input records, including v1 exact-only

@@ -223,6 +223,10 @@ void main() {
   });
 
   test('M29 loads the requested authority backend', () {
+    final transition = Platform.environment['CONEST_DEPUTY_CHANGE_NATIVE'];
+    if (transition != null) {
+      expect(GroupAuthorityCore.isDeputyChangeNative, transition == '1');
+    }
     final expected = Platform.environment['CONEST_AUTHORITY_NATIVE'];
     if (expected != null) {
       expect(GroupAuthorityCore.isNative, expected == '1');
@@ -307,6 +311,38 @@ void main() {
     );
     expect(history.current?.id, admitted.id);
     final next = await handoff(first, true);
+    bool permits(
+      GroupRecord proposed, {
+      GroupRecord? base,
+      String? actor,
+      int newest = 2,
+    }) => GroupAuthorityCore.permitsDeputyChange(
+      base ?? signed,
+      proposed,
+      entry,
+      revoked,
+      actor: actor ?? first.id,
+      newestParentVersion: newest,
+      proposedVersion: 2,
+      resolving: true,
+    );
+    expect(permits(next.group), isTrue);
+    expect(permits(next.group, base: mixed), isFalse);
+    expect(permits(next.group, newest: 3), isFalse);
+    expect(permits(next.group, actor: other.id), isFalse);
+    expect(permits(next.group.copyWith(adminDeviceIds: [])), isFalse);
+    expect(
+      permits(next.group.copyWith(moderatorDeviceIds: [guest.id])),
+      isFalse,
+    );
+    expect(
+      permits(
+        next.group.copyWith(
+          memberDeviceIds: [...next.group.memberDeviceIds, 'new'],
+        ),
+      ),
+      isFalse,
+    );
     expect(await history.import(next), GroupMembershipImport.accepted);
     expect(history.current!.group.hasActiveMember(guest.id), isTrue);
     expect(history.current!.group.hasActiveMember(owner.id), isFalse);
@@ -349,6 +385,28 @@ void main() {
         throwsFormatException,
       );
       final accepted = await pin(first);
+      bool permits(
+        GroupRecord change, {
+        int newest = 1,
+        bool conflict = false,
+      }) => GroupAuthorityCore.permitsDeputyChange(
+        admitted.group.copyWith(suppressedDeviceIds: [gone.id]),
+        change,
+        admitted.group.memberAccounts.single,
+        after.revoked.keys.toSet(),
+        actor: first.id,
+        newestParentVersion: newest,
+        proposedVersion: 2,
+        resolving: conflict,
+      );
+      expect(permits(accepted.group), isTrue);
+      expect(permits(accepted.group, newest: 2), isFalse);
+      expect(permits(accepted.group, conflict: true), isFalse);
+      expect(permits(admitted.group), isFalse);
+      expect(
+        permits(accepted.group.copyWith(adminDeviceIds: [first.id])),
+        isFalse,
+      );
       expect(await history.import(accepted), GroupMembershipImport.accepted);
       final late = fx.history(owner: owner, store: PinnedListStore());
       await late.import(root);

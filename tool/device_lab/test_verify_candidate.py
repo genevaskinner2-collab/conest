@@ -46,20 +46,26 @@ def elf(machine, executable, names):
 
 def pe(executable, names):
     # PE32+ with one code section and one section for named exports.
-    data = bytearray(8192)
+    count = len(names)
+    addresses = 1100
+    pointers = addresses + count * 4
+    ordinals = pointers + count * 4
+    start = ordinals + count * 2
+    end = start + sum(len(name.encode()) + 1 for name in names)
+    data = bytearray((end + 511) & ~511)
+    section_size = len(data) - 1024
     data[:2] = b'MZ'
     struct.pack_into('<I', data, 60, 128)
     struct.pack_into('<4sHHIIIHHH', data, 128, b'PE\0\0', 0x8664, 2, 0, 0, 0,
                      240, 2 if executable else 0x2002, 0x20b)
-    struct.pack_into('<III', data, 260, 16, 1024, 7168)
+    struct.pack_into('<III', data, 260, 16, 1024, section_size)
     struct.pack_into('<IIII12xI', data, 400, 512, 512, 512, 512, 0x60000020)
-    struct.pack_into('<IIII12xI', data, 440, 7168, 1024, 7168, 1024, 0x40000040)
-    struct.pack_into('<IIIII', data, 1044, len(names), len(names), 1100, 1500, 1900)
-    start = 2200
+    struct.pack_into('<IIII12xI', data, 440, section_size, 1024, section_size, 1024, 0x40000040)
+    struct.pack_into('<IIIII', data, 1044, count, count, addresses, pointers, ordinals)
     for i, name in enumerate(sorted(names)):
-        struct.pack_into('<I', data, 1100 + i * 4, 512)
-        struct.pack_into('<I', data, 1500 + i * 4, start)
-        struct.pack_into('<H', data, 1900 + i * 2, i)
+        struct.pack_into('<I', data, addresses + i * 4, 512)
+        struct.pack_into('<I', data, pointers + i * 4, start)
+        struct.pack_into('<H', data, ordinals + i * 2, i)
         data[start:start + len(name)] = name.encode()
         start += len(name) + 1
     return bytes(data)
@@ -285,6 +291,22 @@ class VerifyCandidateTest(unittest.TestCase):
                 with self.subTest(platform=platform, size=len(image)):
                     with self.assertRaises(ValueError):
                         vc.inspect_package(BytesIO(package(platform, native=image)), platform, TAG)
+
+    def test_native_quota_checkpoint_required_even_with_v2_admission(self):
+        missing = 'conest_sync_quota_day_v1'
+        for platform in vc.PLATFORMS:
+            with self.subTest(platform=platform):
+                names = (vc.CORE if platform == 'android' else vc.DESKTOP_CORE) - {missing}
+                self.assertTrue({'conest_sync_quota_v2', 'conest_sync_quota_permit_v1'} <= names)
+                image = (pe(False, names) if platform == 'windows'
+                         else elf(183 if platform == 'android' else 62, False, names))
+                self.inner[platform] = package(platform, native=image)
+                with self.assertRaisesRegex(ValueError, '^missing exports ' + missing + '$'):
+                    vc.inspect_package(BytesIO(self.inner[platform]), platform, TAG)
+                if platform == 'android':
+                    aot = self.android_aot(elf(183, False, set()) + TAG.encode())
+                    with self.assertRaisesRegex(ValueError, '^missing exports ' + missing + '$'):
+                        vc.inspect_package(BytesIO(aot), platform, TAG, android_aot=True)
 
     def test_voice_bindings_are_required_for_their_target(self):
         root = Path(__file__).resolve().parents[2]

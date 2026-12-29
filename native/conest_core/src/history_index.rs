@@ -1,6 +1,6 @@
 //! A bounded projection of eligible history timestamps into row ordinals.
-//! Inputs and output are borrowed only during construction. No text, device
-//! identifiers, cursor values, or application handles enter this index.
+//! The sorted projection retains no identifiers, cursor values or handles.
+//! Message ids are borrowed only to resolve a touched equal-time run.
 
 use std::cmp::Reverse;
 
@@ -88,6 +88,42 @@ fn history_runs(timestamps: &[i64], rows: &mut [u32]) -> Option<bool> {
     Some(prefix_ties || tail_ties)
 }
 
+/// At most two MiB of UTF-16 input for a single touched run. No decoded
+/// strings or identifiers are retained. Run ordinals start in source order.
+pub const MAX_ID_UNITS: usize = 1 << 20;
+pub const DUPLICATE: u32 = 1 << 31;
+
+/// Permute one equal-time run by descending UTF-16 code units, including
+/// unpaired surrogates. Exact repeats remain in ordinal order for digests.
+/// Distinct pages keep only the first unmarked row of each group.
+pub fn order_ids(units: &[u16], ends: &[u32], positions: &mut [u32]) -> Option<usize> {
+    let n = ends.len();
+    if !(2..=MAX_ROWS).contains(&n)
+        || units.len() > MAX_ID_UNITS
+        || positions.len() != n
+        || ends[n - 1] as usize != units.len()
+        || !ends.is_sorted()
+    {
+        return None;
+    }
+    let id = |pos: u32| {
+        let i = pos as usize;
+        let begin = if i == 0 { 0 } else { ends[i - 1] as usize };
+        &units[begin..ends[i] as usize]
+    };
+    for (i, slot) in positions.iter_mut().enumerate() {
+        *slot = i as u32;
+    }
+    positions.sort_unstable_by(|&a, &b| id(b).cmp(id(a)).then(a.cmp(&b)));
+    // Mark backwards to keep every comparison against the original index.
+    for i in (1..n).rev() {
+        if id(positions[i]) == id(positions[i - 1]) {
+            positions[i] |= DUPLICATE;
+        }
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +135,24 @@ mod tests {
         let result = order(&stamps, &mut output).unwrap();
         assert!(result.ties);
         assert_eq!(&output[..result.length], &[5, 0, 2, 7, 4, 1, 6]);
+    }
+
+    #[test]
+    fn exact_utf16_ties_with_empty_and_repeated_ids() {
+        let ids = [0xd83d, 0xde00, 0xe000, 0xd800, 0xd83d, 0xde00, 0xd800];
+        let mut out = [0; 7];
+        let ends = [0, 2, 3, 4, 6, 6, 7];
+        assert_eq!(order_ids(&ids, &ends, &mut out), Some(7));
+        assert_eq!(
+            out,
+            [2, 1, 4 | DUPLICATE, 3, 6 | DUPLICATE, 0, 5 | DUPLICATE]
+        );
+        assert_eq!(order_ids(&[], &[0; 7], &mut out), Some(7));
+        assert_eq!(out[0], 0);
+        assert!(out[1..].iter().all(|i| i & DUPLICATE != 0));
+        assert!(order_ids(&ids, &[0, 2, 3, 4, 6, 5, 7], &mut out).is_none());
+        assert!(order_ids(&ids[..6], &ends, &mut out).is_none());
+        assert!(order_ids(&ids, &ends, &mut out[..6]).is_none());
     }
 
     #[test]

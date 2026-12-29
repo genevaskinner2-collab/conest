@@ -41,17 +41,32 @@ final class PrivateHolderSettings {
   /// relay, LAN or Iroh requests on this link.
   bool get permitsUnscoped => _keepLegacyRoutes;
 
-  PrivateHolderMode mode(TransportKind kind, String? owner) {
-    if (denied || !supported.contains(kind) || owner == null) {
-      return PrivateHolderMode.off;
-    }
+  PrivateHolderMode mode(
+    TransportKind kind,
+    String? owner, {
+    bool currentLink = true,
+    bool legacyRoute = false,
+  }) {
     final choice = _routes[kind];
-    if (choice == null) {
-      return _keepLegacyRoutes
-          ? PrivateHolderMode.merge
-          : PrivateHolderMode.off;
-    }
-    return choice.$2 == owner ? choice.$1 : PrivateHolderMode.off;
+    final code = MeshOwner.mode(
+      currentLink: currentLink && !denied,
+      supported: supported.contains(kind),
+      ownerPresent: owner != null || (legacyRoute && isLegacy),
+      ownerMatches: choice?.$2 == owner,
+      keepLegacy: _keepLegacyRoutes,
+      choice: switch (choice?.$1) {
+        null => -1,
+        PrivateHolderMode.off => 0,
+        PrivateHolderMode.merge => 1,
+        PrivateHolderMode.relay => 2,
+        PrivateHolderMode.replace => 3,
+      },
+    );
+    return switch (code) {
+      1 => PrivateHolderMode.merge,
+      2 => PrivateHolderMode.relay,
+      _ => PrivateHolderMode.off,
+    };
   }
 
   static final _digest = RegExp(r'^[0-9a-f]{64}$');
@@ -102,7 +117,7 @@ final class PrivateHolderSettings {
     }
     const denied = PrivateHolderSettings.off();
     final json = routing['privateHolder'];
-    if (json is! Map || json['v'] != 1) return denied;
+    if (json is! Map || json['v'] is! int || json['v'] != 1) return denied;
     final link = json['link'];
     final keep = json['keep'];
     final rows = json['routes'];

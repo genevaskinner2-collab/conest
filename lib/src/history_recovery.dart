@@ -57,8 +57,15 @@ extension _HistoryRecovery on MessengerController {
   // A newly opened vault can resume a sent request without another
   // round trip. Save its local exclusions in the same commit as the edit.
   void _excludePendingHistory(String deviceId, String id) {
-    if (id.isEmpty || id.length > 160) return;
     final chat = deviceId == identity?.deviceId ? 'saved' : deviceId;
+    // A long wait may outlive its request and its mutable exclusion set.
+    // Revoke both queued and handed-off permissions before recording the
+    // deletion on any still-active turn.
+    _deferredReplies.removeWhere((_, reply) => reply.chat == chat);
+    for (final (peer, _) in _historyWaits.keys.where((k) => k.$2 == chat).toList()) {
+      _cancelHistoryWait(peer, chat, resume: true);
+    }
+    if (id.isEmpty || id.length > 160) return;
     for (final slots in _historyAskedAt.values) {
       final ask = slots[chat];
       if (ask == null) continue;

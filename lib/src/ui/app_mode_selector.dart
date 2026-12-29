@@ -39,7 +39,7 @@ class AppModeSelector extends StatefulWidget {
     if (controller.matrixAvailable) AppMode.matrixOnly,
     AppMode.xmppOnly,
     if (controller.telegram.supported) AppMode.telegramOnly,
-    if (controller.discord.supported) AppMode.discordOnly,
+    if (controller.discord.standaloneSupported) AppMode.discordOnly,
   ];
 
   static String label(BuildContext context, AppMode mode) => switch (mode) {
@@ -86,10 +86,10 @@ _ModeView _viewOf(MessengerController controller) {
     mode: controller.appMode,
     matrixAvailable: controller.matrixAvailable,
     telegramAvailable: controller.telegram.supported,
-    discordAvailable: controller.discord.supported,
+    discordAvailable: controller.discord.standaloneSupported,
     matrix: matrix?.sessionIncarnation ?? matrix,
     telegram: telegram?.bridgeLogin ?? telegram,
-    discord: controller.discord.client,
+    discord: controller.discord.standaloneIncarnation,
     xmpp: controller.xmppChatClient,
   );
 }

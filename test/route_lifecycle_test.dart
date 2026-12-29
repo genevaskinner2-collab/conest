@@ -342,6 +342,83 @@ void main() {
   });
 
   test(
+    'M38 the old network releases requests before a stalled transport drains',
+    () async {
+      for (final hedge in [false, true]) {
+        final clock = _Clock();
+        final routes = RouteStriper<String>();
+        final primary = Completer<bool>();
+        final backup = Completer<bool>();
+        final sent = <String>[];
+        final outcome = clock.send(routes, (route) {
+          sent.add(route);
+          return route == 'lan' ? primary.future : backup.future;
+        });
+        if (hedge) {
+          clock.advance(const Duration(seconds: 3));
+          await Future<void>.value();
+        }
+        expect(sent, ['lan', if (hedge) 'iroh']);
+        bool? result;
+        unawaited(
+          outcome.then((value) {
+            result = value;
+          }),
+        );
+        routes.resetRoutes(retirePending: true);
+        routes.resetRoutes(retirePending: true);
+        await Future<void>.delayed(Duration.zero);
+        expect(result, isFalse);
+        expect(clock.pending, isEmpty);
+        final next = routes.begin('lan', _block);
+        primary.complete(true);
+        if (hedge) backup.completeError(const FormatException('stale'));
+        await Future<void>.delayed(Duration.zero);
+        expect(sent, ['lan', if (hedge) 'iroh']);
+        expect(routes.unmeasured('lan'), isTrue);
+        expect(routes.inFlightOn('lan'), 1);
+        expect(routes.isResting('iroh'), isFalse);
+        routes.cancelled(next);
+      }
+    },
+  );
+
+  test('M38 synchronous retirement releases a single-route request', () async {
+    final routes = RouteStriper<String>();
+    final pending = Completer<bool>();
+    final request = routes.sendBlock(
+      const ['lan'],
+      bytes: _block,
+      send: (_) {
+        routes.resetRoutes(retirePending: true);
+        return pending.future;
+      },
+      stillActive: () => true,
+      hedgesAllowed: () => true,
+      isCancellation: (_) => false,
+    );
+    expect(await request, isFalse);
+    pending.complete(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(routes.unmeasured('lan'), isTrue);
+  });
+
+  test(
+    'M38 evicting route measurements retains the real handoff result',
+    () async {
+      final clock = _Clock();
+      final routes = RouteStriper<String>();
+      final transport = Completer<bool>();
+      final outcome = clock.send(routes, (_) => transport.future);
+      routes.resetRoutes();
+      transport.complete(true);
+      expect(await outcome, isTrue);
+      expect(routes.unmeasured('lan'), isTrue);
+      expect(clock.pending, isEmpty);
+    },
+  );
+
+  test(
     'M42 a power change inhibits hedges but retains ordinary fallback',
     () async {
       final clock = _Clock();

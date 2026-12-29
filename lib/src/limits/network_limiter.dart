@@ -318,6 +318,20 @@ class NetworkLimiter {
   Duration get currentGap => _gap;
   int get queueLength => _queue.length;
 
+  // A granted action can still receive a late provider wait. Retiring its
+  // account before completion would let the next sign-in forget that wait.
+  int _running = 0;
+  bool get hasOutstandingTurns => _running != 0 || _queue.isNotEmpty;
+
+  /// A single immediately available turn does not prove that the entire
+  /// burst has refilled. Observing this never changes a rest or refill time.
+  bool get burstIsFull {
+    if (_gap <= Duration.zero) return true;
+    final elapsed = _now().difference(_refilledAt);
+    return !elapsed.isNegative &&
+        _tokens + elapsed.inMicroseconds / _gap.inMicroseconds >= budget.burst;
+  }
+
   /// Whether the account is resting because a server said so.
   bool get isResting => restRemaining > Duration.zero;
 
@@ -465,15 +479,20 @@ class NetworkLimiter {
     Duration? maxWait,
     LimiterPriority priority = LimiterPriority.interactive,
   }) async {
-    await acquire(cost: cost, maxWait: maxWait, priority: priority);
+    _running++;
     try {
-      final result = await action();
-      succeeded();
-      return result;
-    } catch (error) {
-      final slow = serverSlowDownOf(error);
-      if (slow != null) pushedBack(retryAfter: slow);
-      rethrow;
+      await acquire(cost: cost, maxWait: maxWait, priority: priority);
+      try {
+        final result = await action();
+        succeeded();
+        return result;
+      } catch (error) {
+        final slow = serverSlowDownOf(error);
+        if (slow != null) pushedBack(retryAfter: slow);
+        rethrow;
+      }
+    } finally {
+      _running--;
     }
   }
 

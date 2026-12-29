@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../path_stats.dart';
+import 'block_schedule.dart';
 import 'route_lifecycle.dart';
 
 /// Shares a file's blocks between the routes to one peer (LAN, Iroh…) in
@@ -32,6 +33,7 @@ class RouteStriper<R> {
 
   final Map<R, _RouteState> _routes = {};
   final Set<Timer> _deadlines = {};
+  final Set<Completer<bool>> _pending = {};
   Object _turn = Object();
   int _sentBytes = 0;
   int _hedgedBytes = 0;
@@ -39,7 +41,10 @@ class RouteStriper<R> {
 
   /// A new interface cannot inherit LAN proof, a failed probe, or a stale
   /// completion. The file's cumulative byte budget still applies.
-  void resetRoutes() {
+  /// On network loss the caller also invalidates the logical request,
+  /// allowing its slot to reopen while the transport drains. Cache eviction
+  /// alone must still wait for the outcome of an accepted handoff.
+  void resetRoutes({bool retirePending = false}) {
     _turn = Object();
     for (final deadline in _deadlines) {
       deadline.cancel();
@@ -47,6 +52,12 @@ class RouteStriper<R> {
     _deadlines.clear();
     _routes.clear();
     _hedgesInFlight = 0;
+    if (retirePending) {
+      for (final request in _pending) {
+        request.complete(false);
+      }
+      _pending.clear();
+    }
   }
 
   _RouteState _state(R route) => _routes.putIfAbsent(
@@ -254,9 +265,15 @@ class RouteStriper<R> {
   /// Whether a block of [bytes] may be sent once more on another route. A
   /// block on a route not measured yet ([probing]) may always be, within the
   /// number in flight: it would otherwise wait out a route that may be dead.
-  bool mayHedge(int bytes, {bool probing = false}) =>
-      _hedgesInFlight < maxHedgesInFlight &&
-      (probing || _hedgedBytes + bytes <= (_sentBytes + bytes) * maxHedgeShare);
+  bool mayHedge(int bytes, {bool probing = false}) => BlockSchedule.mayHedge(
+    _sentBytes,
+    _hedgedBytes,
+    bytes,
+    _hedgesInFlight,
+    maxHedgesInFlight,
+    maxHedgeShare,
+    probing,
+  );
 
   /// A completed primary owns no outstanding timer. A change of interface
   /// cancels every pending deadline, leaving the already-started handoff
@@ -279,6 +296,37 @@ class RouteStriper<R> {
   /// One primary, then the next route on failure. When allowed, start a
   /// second handoff after a slow primary and count only the first winner.
   Future<bool> sendBlock(
+    Iterable<R> available, {
+    required int bytes,
+    required Future<bool> Function(R route) send,
+    required bool Function() stillActive,
+    required bool Function() hedgesAllowed,
+    required bool Function(Object error) isCancellation,
+  }) {
+    final request = Completer<bool>();
+    _pending.add(request);
+    // Deliberately register before send() can synchronously reset routes.
+    // Remove completed requests immediately. A shared never-ending reset
+    // future would retain one listener for every block on a stable link.
+    _dispatchBlock(
+      available,
+      bytes: bytes,
+      send: send,
+      stillActive: stillActive,
+      hedgesAllowed: hedgesAllowed,
+      isCancellation: isCancellation,
+    ).then(
+      (ok) {
+        if (_pending.remove(request)) request.complete(ok);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (_pending.remove(request)) request.completeError(error, stack);
+      },
+    );
+    return request.future;
+  }
+
+  Future<bool> _dispatchBlock(
     Iterable<R> available, {
     required int bytes,
     required Future<bool> Function(R route) send,

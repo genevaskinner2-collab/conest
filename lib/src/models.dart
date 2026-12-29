@@ -10,6 +10,7 @@ import 'automatic_downloads.dart';
 import 'circumvention/circumvention.dart';
 import 'links/link_preview_data.dart';
 import 'net/link_scope.dart';
+import 'own_mesh/mesh_owner.dart';
 import 'transport_models.dart';
 import 'group_file_manifest.dart';
 import 'cold_mode.dart'

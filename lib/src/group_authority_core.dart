@@ -23,8 +23,18 @@ typedef _Native =
 typedef _Decide = int Function(int, int, int, int, int, int, int);
 typedef _OwnerNative = Int64 Function(Pointer<Int64>, UintPtr);
 typedef _Owner = int Function(Pointer<Int64>, int);
+typedef _Electorate = ({
+  List<String> devices,
+  int capable,
+  int owner,
+  int admins,
+  int projected,
+  int suspended,
+  int excluded,
+});
 typedef _Authority = ({
   _Decide elect,
+  _Decide? change,
   _Decide admin,
   _Owner? owner,
   _SignedAccounts? signed,
@@ -86,8 +96,20 @@ _Authority? _load() {
         admin(2, 2, 4, 2, 0, 7, 0) != 0) {
       throw StateError('Group authority ABI mismatch');
     }
+    const changeSymbol = 'conest_group_deputy_change_v1';
+    final change = library.providesSymbol(changeSymbol)
+        ? library.lookupFunction<_Native, _Decide>(changeSymbol, isLeaf: true)
+        : null;
+    // The projected admin may take over the revoked owner's account,
+    // resolving with the newest pinned list. An older pin is refused.
+    if (change != null &&
+        (change(0x70007, 0x40001, 0x10005, 0x40006, 4, 0, 3) != 1 ||
+            change(0x70007, 0x40001, 0x10005, 0x40006, 4, -1, 3) != 0)) {
+      throw StateError('Group deputy transition ABI mismatch');
+    }
     return (
       elect: elect,
+      change: change,
       admin: admin,
       owner: _loadOwner(library),
       signed: _loadSignedAccounts(library),
@@ -102,6 +124,7 @@ _Authority? _load() {
 class GroupAuthorityCore {
   static final _Authority? _native = _load();
   static bool get isNative => _native != null;
+  static bool get isDeputyChangeNative => _native?.change != null;
   static bool get isOwnerNative => _native?.owner != null;
   static bool get isSignedNative => _native?.signed != null;
   static const adminProjectionDelay = Duration(hours: 24);
@@ -293,7 +316,7 @@ class GroupAuthorityCore {
     };
   }
 
-  static GroupDeputy? deputy(
+  static _Electorate? _electorate(
     GroupRecord group,
     GroupAccountMember entry,
     Set<String> revoked,
@@ -326,16 +349,113 @@ class GroupAuthorityCore {
       if (entry.excludedDeviceIds.contains(device)) excluded |= bit;
     }
     if (owner == 0 || owner & admins != 0) return null;
-    final elect = _native?.elect ?? _legacy;
-    final result = elect(
-      n,
-      capable,
-      owner,
-      admins,
-      projected,
-      suspended,
-      excluded,
+    return (
+      devices: devices,
+      capable: capable,
+      owner: owner,
+      admins: admins,
+      projected: projected,
+      suspended: suspended,
+      excluded: excluded,
     );
+  }
+
+  static int _elect(_Electorate e) => (_native?.elect ?? _legacy)(
+    e.devices.length,
+    e.capable,
+    e.owner,
+    e.admins,
+    e.projected,
+    e.suspended,
+    e.excluded,
+  );
+
+  /// The history validator checks account keys, approvals, admission and
+  /// unrelated entries. Only signed device ordinals cross this boundary.
+  /// A deputy may remove devices but may never add a new ordinal.
+  static bool permitsDeputyChange(
+    GroupRecord previous,
+    GroupRecord next,
+    GroupAccountMember entry,
+    Set<String> revoked, {
+    required String actor,
+    required int newestParentVersion,
+    required int proposedVersion,
+    required bool resolving,
+  }) {
+    final e = _electorate(previous, entry, revoked);
+    if (e == null) return false;
+    final after = next.signedView;
+    int bit(String id) {
+      final index = e.devices.indexOf(id);
+      return index < 0 ? 0 : 1 << index;
+    }
+
+    int mask(List<String> ids) {
+      var result = 0;
+      for (final id in ids) {
+        final device = bit(id);
+        if (device == 0) return -1;
+        result |= device;
+      }
+      return result;
+    }
+
+    final author = bit(actor);
+    final owner = bit(after.ownerDeviceId);
+    final active = mask(after.activeMemberDeviceIds);
+    final admins = mask(after.adminDeviceIds);
+    final moderators = mask(after.moderatorDeviceIds);
+    final beforeModerators = mask(previous.moderatorDeviceIds);
+    if (author == 0 ||
+        owner == 0 ||
+        active <= 0 ||
+        admins < 0 ||
+        moderators < 0 ||
+        beforeModerators < 0) {
+      return false;
+    }
+    final members = (1 << e.devices.length) - 1;
+    final pin = proposedVersion.compareTo(newestParentVersion);
+    final ownerAccount = entry.role == GroupAccountRole.owner;
+    final change = _native?.change;
+    if (change == null) {
+      // The election is still available in earlier native libraries.
+      final grant = _elect(e);
+      if (grant <= 0 || grant & 0xffff != author) return false;
+      final handoff = grant >> 32 == 1;
+      final removed = (grant >> 16) & 0xffff;
+      return (handoff ? ownerAccount && pin >= 0 : !resolving && pin > 0) &&
+          owner == (handoff ? author : e.owner) &&
+          active == members & ~removed &&
+          admins == e.admins & ~owner & active &&
+          moderators == beforeModerators & active;
+    }
+    return switch (change(
+      members | (e.capable << 16),
+      e.owner | (e.admins << 16) | (beforeModerators << 32),
+      e.projected | (e.suspended << 16) | (e.excluded << 32),
+      active | (author << 16),
+      owner | (admins << 16) | (moderators << 32),
+      pin,
+      (ownerAccount ? 1 : 0) | (resolving ? 2 : 0),
+    )) {
+      0 => false,
+      1 => true,
+      _ => throw StateError('Invalid group deputy transition response'),
+    };
+  }
+
+  static GroupDeputy? deputy(
+    GroupRecord group,
+    GroupAccountMember entry,
+    Set<String> revoked,
+  ) {
+    final e = _electorate(group, entry, revoked);
+    if (e == null) return null;
+    final devices = e.devices;
+    final n = devices.length;
+    final result = _elect(e);
     if (result == 0) return null;
     final signer = result & 0xffff;
     final removed = (result >> 16) & 0xffff;

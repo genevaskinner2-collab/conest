@@ -277,6 +277,103 @@ class GroupMembershipHistory {
 
   GroupMembershipRecord? record(String id) => _records[id];
 
+  /// Compare *all* effective heads, including any beyond the merge cap.
+  /// A deputy cannot elect a subset and leave another authority behind.
+  bool hasExactHeads(List<String> expected) {
+    final actual = _effectiveHeads;
+    if (expected.isEmpty ||
+        expected.length > maxMergeParents ||
+        actual.length != expected.length) {
+      return false;
+    }
+    for (var i = 0; i < actual.length; i++) {
+      if (expected[i] != actual[i]) return false;
+    }
+    return true;
+  }
+
+  /// Whether two groups name the same members, roles and account entries
+  /// (member profile details such as routes do not count).
+  static bool sameMembership(GroupRecord a, GroupRecord b) {
+    bool same(Iterable<String> x, Iterable<String> y) {
+      final left = x.toSet();
+      final right = y.toSet();
+      return left.length == right.length && left.containsAll(right);
+    }
+
+    if (a.ownerDeviceId != b.ownerDeviceId ||
+        a.title != b.title ||
+        a.isDissolved != b.isDissolved ||
+        a.confirmNewDevices != b.confirmNewDevices ||
+        !same(a.activeMemberDeviceIds, b.activeMemberDeviceIds) ||
+        !same(a.removedDeviceIds, b.removedDeviceIds) ||
+        !same(a.adminDeviceIds, b.adminDeviceIds) ||
+        !same(a.moderatorDeviceIds, b.moderatorDeviceIds) ||
+        a.memberAccounts.length != b.memberAccounts.length) {
+      return false;
+    }
+    for (final entry in a.memberAccounts) {
+      final other = b.memberAccounts
+          .where((candidate) => candidate.accountId == entry.accountId)
+          .firstOrNull;
+      if (other == null ||
+          other.accountKeyBase64 != entry.accountKeyBase64 ||
+          other.role != entry.role ||
+          other.listDigest != entry.listDigest ||
+          other.listVersion != entry.listVersion ||
+          !same(other.approvedDeviceIds, entry.approvedDeviceIds) ||
+          !same(other.excludedDeviceIds, entry.excludedDeviceIds)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// A deputy cannot choose between competing updates. Only redundant
+  /// heads that still agree on the common authority, device and account
+  /// admission boundaries and every signed policy field can be collapsed.
+  /// The handoff itself still has to pass the signed record validator.
+  GroupMembershipRecord? deputyForkAuthority() {
+    final ids = _effectiveHeads;
+    if (ids.length < 2 || ids.length > maxMergeParents) return null;
+    final records = [for (final id in ids) _records[id]!];
+    final GroupMembershipRecord authority;
+    try {
+      authority = _resolutionAuthority(records);
+    } on FormatException {
+      return null;
+    }
+    final base = groupOf(authority);
+    if (base.isDissolved ||
+        !base.memberAccounts.any((e) => e.role == GroupAccountRole.owner)) {
+      return null;
+    }
+    for (final record in records) {
+      final branch = groupOf(record);
+      if (record.historyVisibility != authority.historyVisibility ||
+          !sameMembership(base, branch)) {
+        return null;
+      }
+      for (final id in base.activeMemberDeviceIds) {
+        if (record.admissions[id] != authority.admissions[id] ||
+            !_capable(branch, id)) {
+          return null;
+        }
+      }
+      for (final previous in base.memberAccounts) {
+        final held = branch.memberAccounts.firstWhere(
+          (entry) => entry.accountId == previous.accountId,
+        );
+        if (record.accountAdmission(held) !=
+                authority.accountAdmission(previous) ||
+            accountFacts(record.id, held.accountKeyBase64).compromised) {
+          return null;
+        }
+      }
+    }
+    return authority;
+  }
+
   /// A record has at most 16 parents and 16 active members (see
   /// [GroupMembershipRecord.fromEvent]).
   static const int maxMergeParents = 16;
@@ -1010,21 +1107,15 @@ class GroupMembershipHistory {
       }
       ownerAction =
           incoming.proof.authorDeviceId == authorityGroup.ownerDeviceId;
-      final handoff =
+      exempt =
           !ownerAction &&
           actor != null &&
-          _ownerHandoff(parents, authority, incoming, group, actor, facts);
-      if (parents.length > 1 && !ownerAction && !handoff) {
+          _deputyChange(parentGroups, authority, incoming, group, actor, facts);
+      if (parents.length > 1 && !ownerAction && !exempt) {
         throw const FormatException(
           'Conflicting membership requires an owner-signed resolution.',
         );
       }
-      final selfRevocation =
-          !ownerAction &&
-          !handoff &&
-          actor != null &&
-          _selfRevocation(authority, incoming, group, actor, facts);
-      exempt = handoff || selfRevocation;
       if (!ownerAction &&
           !exempt &&
           !GroupAuthorityCore.permitsAdminUpdate(
@@ -1223,107 +1314,10 @@ class GroupMembershipHistory {
       ) ==
       canonicalGroupJson(after.toJson());
 
-  /// The new owner takes over from an owner device its account revoked
-  /// (O1). Evidence is in the DAG: a pinned list of the owner's account
-  /// revokes the old owner device; the author is the smallest projected
-  /// admin device of that account that is not revoked; every member knows
-  /// accounts (an older validator would reject a non-owner ownership change,
-  /// so with any older member this is simply not allowed).
-  bool _ownerHandoff(
-    List<GroupMembershipRecord> parents,
-    GroupMembershipRecord authority,
-    GroupMembershipRecord incoming,
-    GroupRecord next,
-    GroupMemberProfile actor,
-    _Facts facts,
-  ) {
-    final prev = groupOf(authority);
-    if (next.ownerDeviceId == prev.ownerDeviceId ||
-        next.ownerDeviceId != actor.deviceId) {
-      return false;
-    }
-    final ownerEntry = prev.memberAccounts
-        .where((entry) => entry.role == GroupAccountRole.owner)
-        .firstOrNull;
-    if (ownerEntry == null || ownerEntry.accountId != actor.accountId) {
-      return false;
-    }
-    final nextEntry = next.memberAccounts
-        .where((entry) => entry.accountId == ownerEntry.accountId)
-        .firstOrNull;
-    if (nextEntry == null ||
-        nextEntry.accountKeyBase64 != ownerEntry.accountKeyBase64) {
-      return false;
-    }
-    final deputy = GroupAuthorityCore.deputy(
-      prev,
-      ownerEntry,
-      _revokedOf(facts, ownerEntry),
-    );
-    if (deputy == null || !deputy.handoff || deputy.signer != actor.deviceId) {
-      return false;
-    }
-    for (final parent in parents) {
-      final theirs = groupOf(parent).memberAccounts
-          .where((entry) => entry.accountId == ownerEntry.accountId)
-          .firstOrNull;
-      if (theirs != null && theirs.listVersion > nextEntry.listVersion) {
-        return false;
-      }
-    }
-    // Nothing else may change.
-    if (next.title != prev.title ||
-        next.isDissolved ||
-        next.confirmNewDevices != prev.confirmNewDevices ||
-        incoming.historyVisibility != authority.historyVisibility ||
-        next.memberAccounts.length != prev.memberAccounts.length) {
-      return false;
-    }
-    for (final entry in prev.memberAccounts) {
-      final theirs = next.memberAccounts
-          .where((candidate) => candidate.accountId == entry.accountId)
-          .firstOrNull;
-      if (theirs == null) return false;
-      if (entry.accountId == ownerEntry.accountId) {
-        if (theirs.role != entry.role ||
-            theirs.admission != authority.accountAdmission(entry) ||
-            canonicalGroupJson(theirs.approvedDeviceIds) !=
-                canonicalGroupJson(entry.approvedDeviceIds) ||
-            canonicalGroupJson(theirs.excludedDeviceIds) !=
-                canonicalGroupJson(entry.excludedDeviceIds)) {
-          return false;
-        }
-      } else if (!_sameEntry(authority, entry, theirs)) {
-        return false;
-      }
-    }
-    final before = prev.activeMemberDeviceIds.toSet();
-    final after = next.activeMemberDeviceIds.toSet();
-    final removed = before.difference(after);
-    if (!after.every(before.contains) ||
-        !_sameSet(removed, deputy.removed)) {
-      return false;
-    }
-    final admins = {...prev.adminDeviceIds}
-      ..remove(actor.deviceId)
-      ..removeAll(removed);
-    final moderators = {...prev.moderatorDeviceIds}..removeAll(removed);
-    return _sameSet(next.adminDeviceIds, admins) &&
-        _sameSet(next.moderatorDeviceIds, moderators);
-  }
-
-  bool _sameSet(Iterable<String> a, Iterable<String> b) {
-    final left = a.toSet();
-    final right = b.toSet();
-    return left.length == right.length && left.containsAll(right);
-  }
-
-  /// A projected, not revoked device of an account pins a newer list of its
-  /// own account and drops the devices that list revokes, so a stolen admin
-  /// phone loses its power without waiting for the owner. Only where every
-  /// member knows accounts (older validators reject an admin removing an
-  /// admin).
-  bool _selfRevocation(
+  /// A deputy can pin only its own account. The same signed envelope
+  /// constraints apply to a sibling revocation and an owner handoff.
+  bool _deputyChange(
+    List<GroupRecord> parents,
     GroupMembershipRecord authority,
     GroupMembershipRecord incoming,
     GroupRecord next,
@@ -1334,21 +1328,24 @@ class GroupMembershipHistory {
     final entry = prev.memberAccounts
         .where((candidate) => candidate.accountId == actor.accountId)
         .firstOrNull;
-    final nextEntry = next.memberAccounts
-        .where((candidate) => candidate.accountId == actor.accountId)
-        .firstOrNull;
     if (entry == null ||
-        nextEntry == null ||
-        next.ownerDeviceId != prev.ownerDeviceId ||
         next.title != prev.title ||
         next.isDissolved ||
         next.confirmNewDevices != prev.confirmNewDevices ||
         incoming.historyVisibility != authority.historyVisibility ||
-        next.memberAccounts.length != prev.memberAccounts.length ||
+        next.memberAccounts.length != prev.memberAccounts.length) {
+      return false;
+    }
+    final revoked = _revokedOf(facts, entry);
+    if (revoked.isEmpty) return false;
+    final proposed = {
+      for (final member in next.memberAccounts) member.accountId: member,
+    };
+    final nextEntry = proposed[entry.accountId];
+    if (nextEntry == null ||
         nextEntry.accountKeyBase64 != entry.accountKeyBase64 ||
         nextEntry.role != entry.role ||
         nextEntry.admission != authority.accountAdmission(entry) ||
-        nextEntry.listVersion <= entry.listVersion ||
         canonicalGroupJson(nextEntry.approvedDeviceIds) !=
             canonicalGroupJson(entry.approvedDeviceIds) ||
         canonicalGroupJson(nextEntry.excludedDeviceIds) !=
@@ -1357,38 +1354,34 @@ class GroupMembershipHistory {
     }
     for (final other in prev.memberAccounts) {
       if (other.accountId == entry.accountId) continue;
-      final theirs = next.memberAccounts
-          .where((candidate) => candidate.accountId == other.accountId)
-          .firstOrNull;
+      final theirs = proposed[other.accountId];
       if (theirs == null || !_sameEntry(authority, other, theirs)) {
         return false;
       }
     }
-    // One writer per account: two siblings (or a sibling and a returning
-    // device) signing alike would fork the group for good.
-    final deputy = GroupAuthorityCore.deputy(
+    var newest = entry.listVersion;
+    if (parents.length > 1) {
+      // A fork's authority can predate every parent. Preserve the signed
+      // rule that the comparison is against the actual parent pins.
+      newest = 0;
+      for (final parent in parents) {
+        for (final held in parent.memberAccounts) {
+          if (held.accountId == entry.accountId && held.listVersion > newest) {
+            newest = held.listVersion;
+          }
+        }
+      }
+    }
+    return GroupAuthorityCore.permitsDeputyChange(
       prev,
+      next,
       entry,
-      _revokedOf(facts, entry),
+      revoked,
+      actor: actor.deviceId,
+      newestParentVersion: newest,
+      proposedVersion: nextEntry.listVersion,
+      resolving: parents.length > 1,
     );
-    if (deputy == null || deputy.handoff || deputy.signer != actor.deviceId) {
-      return false;
-    }
-    final before = prev.activeMemberDeviceIds.toSet();
-    final after = next.activeMemberDeviceIds.toSet();
-    final removed = before.difference(after);
-    if (!after.every(before.contains) ||
-        !_sameSet(removed, deputy.removed)) {
-      return false;
-    }
-    return _sameSet(
-          next.adminDeviceIds,
-          prev.adminDeviceIds.where(after.contains),
-        ) &&
-        _sameSet(
-          next.moderatorDeviceIds,
-          prev.moderatorDeviceIds.where(after.contains),
-        );
   }
 
   /// Identity pinning over the whole ancestry: a device id keeps the keys it

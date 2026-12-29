@@ -7,6 +7,64 @@ const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayDispatch {
+    Stop,
+    WaitForChange,
+    Initial,
+    Stalled,
+    Wait(u64),
+}
+
+/// Decide when to leave a relay copy after the initial grace period.
+/// A tail block may arrive first, so use the number of distinct blocks
+/// served, never the largest index. This cannot establish delivery.
+pub fn relay_dispatch(
+    total: u64,
+    served: u64,
+    blocked: bool,
+    idle_ms: u64,
+    stall_ms: u64,
+) -> RelayDispatch {
+    if total > 16_384 || served >= total {
+        RelayDispatch::Stop
+    } else if blocked {
+        RelayDispatch::WaitForChange
+    } else if served == 0 {
+        RelayDispatch::Initial
+    } else if idle_ms >= stall_ms {
+        RelayDispatch::Stalled
+    } else {
+        RelayDispatch::Wait(stall_ms - idle_ms)
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::{RelayDispatch::*, relay_dispatch as dispatch};
+
+    #[test]
+    fn finished_invalid_and_paused_transfers_do_not_arm_timers() {
+        for (total, served) in [(0, 0), (1, 1), (12, 13), (16_385, 0)] {
+            for blocked in [false, true] {
+                assert_eq!(dispatch(total, served, blocked, 1, 0), Stop);
+            }
+        }
+        for served in [0, 1, 16_383] {
+            assert_eq!(dispatch(16_384, served, true, u64::MAX, 1), WaitForChange);
+        }
+    }
+
+    #[test]
+    fn a_partial_window_measures_time_since_service() {
+        assert_eq!(dispatch(4, 0, false, 0, 60_000), Initial);
+        assert_eq!(dispatch(4, 1, false, 0, 60_000), Wait(60_000));
+        assert_eq!(dispatch(4, 1, false, 59_999, 60_000), Wait(1));
+        assert_eq!(dispatch(4, 3, false, 60_000, 60_000), Stalled);
+        assert_eq!(dispatch(4, 3, false, u64::MAX, 0), Stalled);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Window {
     pub pieces: u8,
     pub timeout_ms: u32,

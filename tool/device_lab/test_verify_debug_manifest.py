@@ -60,6 +60,16 @@ class DebugManifestTest(unittest.TestCase):
         for mode, files in [('debug', DEBUG), ('profile', PROFILE)]:
             check.verify(MANIFEST, apk(COMMON | files), mode)
 
+    def test_raw_canary_requires_its_own_sandbox(self):
+        xml = MANIFEST.replace(b'conest.debug"', b'conest.debug.raw"')
+        check.verify(xml, apk(COMMON | DEBUG), 'debug', raw_canary=True)
+        with self.assertRaises(check.Rejected):
+            check.verify(MANIFEST, apk(COMMON | DEBUG), 'debug', raw_canary=True)
+        with self.assertRaises(check.Rejected):
+            check.verify(xml, apk(COMMON | DEBUG), 'debug')
+        with self.assertRaises(check.Rejected):
+            check.verify(xml, apk(COMMON | PROFILE), 'profile', raw_canary=True)
+
     def test_standalone_standard_package_only(self):
         for package in (b'dev.conest.conest', b'dev.conest.conest.debug.transportlab'):
             self.assert_rejected(b'dev.conest.conest.debug', package)

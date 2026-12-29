@@ -211,6 +211,14 @@ void main() {
       final saved = legacy.copyWith(privateHolder: reviewed).toJson();
       final restored = ContactRoutingPreferences.fromJson(saved).privateHolder;
       expect(restored.mode(_kind, owner), PrivateHolderMode.relay);
+      expect(
+        restored.mode(_kind, owner, currentLink: false),
+        PrivateHolderMode.off,
+      );
+      expect(
+        restored.mode(_kind, null, legacyRoute: true),
+        PrivateHolderMode.off,
+      );
       expect(restored.mode(_kind, 'c' * 64), PrivateHolderMode.off);
       expect(restored.mode(TransportKind.nostr, owner), PrivateHolderMode.off);
       for (final damaged in [
@@ -219,6 +227,7 @@ void main() {
         {},
         {'v': 2},
         {...reviewed.toJson(), 'link': 'stale'},
+        {...reviewed.toJson(), 'v': 1.0},
         {...reviewed.toJson(), 'keep': 1},
         for (final route in [
           {},

@@ -37,6 +37,55 @@ impl Traffic {
     }
 }
 
+/// Evidence remaining in the current day after a cancellation or before
+/// the clock advances again. A funded handoff may have left the process
+/// even if its completion callback has yet to run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Activity {
+    Empty,
+    Pending,
+    Funded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Checkpoint {
+    Keep,
+    Hold,
+    Capture,
+    Restore,
+}
+
+/// Fresh ledgers have never charged a byte. A restored record may have
+/// replaced a spent day, even when its current balances are zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Baseline {
+    Fresh,
+    Existing,
+    Retained,
+}
+
+/// Decide which single predecessor to retain. A new date is applied only
+/// after byte admission succeeds. None means a reservation was refunded.
+pub fn checkpoint(
+    day: u32,
+    baseline: Baseline,
+    today: Option<u32>,
+    activity: Activity,
+) -> Checkpoint {
+    match today {
+        None if baseline == Baseline::Retained && activity == Activity::Empty => {
+            Checkpoint::Restore
+        }
+        Some(now) if now < day && baseline != Baseline::Existing => Checkpoint::Hold,
+        Some(now)
+            if now > day && (baseline == Baseline::Existing || activity == Activity::Funded) =>
+        {
+            Checkpoint::Capture
+        }
+        _ => Checkpoint::Keep,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admission {
     pub covered: u64,
@@ -124,6 +173,42 @@ mod tests {
                 rollover: false
             })
         );
+    }
+
+    #[test]
+    fn only_a_funded_turn_supersedes_an_earlier_checkpoint() {
+        use Activity::*;
+        use Checkpoint::*;
+        for activity in [Empty, Pending, Funded] {
+            for origin in [Baseline::Fresh, Baseline::Existing, Baseline::Retained] {
+                let step = |at| checkpoint(7, origin, at, activity);
+                assert_eq!(
+                    step(Some(6)),
+                    if origin == Baseline::Existing {
+                        Keep
+                    } else {
+                        Hold
+                    }
+                );
+                assert_eq!(step(Some(7)), Keep);
+                assert_eq!(
+                    step(Some(8)),
+                    if origin == Baseline::Existing || activity == Funded {
+                        Capture
+                    } else {
+                        Keep
+                    }
+                );
+                assert_eq!(
+                    step(None),
+                    if origin == Baseline::Retained && activity == Empty {
+                        Restore
+                    } else {
+                        Keep
+                    }
+                );
+            }
+        }
     }
 
     #[test]

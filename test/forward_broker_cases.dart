@@ -741,6 +741,46 @@ void registerForwardBrokerCases() {
       },
     );
 
+    test('account churn cannot refill the first carrier burst early', () async {
+      const kind = TransportKind.matrix;
+      final server = await FakeHomeserver.start();
+      addTearDown(server.close);
+      final local = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Local',
+        matrixCarrierEnabled: true,
+        matrixNativeApi: FakeMatrixNative(FakeMatrixHub()),
+      );
+      addTearDown(local.dispose);
+      local.limiterBudgetForTesting = (network, policy) => network == kind
+          ? const LimiterBudget(
+              name: 'local',
+              gap: Duration(hours: 1),
+              burst: 8,
+            )
+          : policy;
+      Future<NetworkLimiter> choose(String user) async {
+        await local.signInToMatrix(
+          homeserver: server.url.toString(),
+          user: user,
+          password: 'unused',
+        );
+        final budget = local.limiterForTesting(kind)!;
+        await local.signOutOfMatrix();
+        return budget;
+      }
+
+      final first = await choose('primary');
+      await first.acquire();
+      expect(first.projectedWait, Duration.zero);
+      expect(first.burstIsFull, isFalse);
+      for (var i = 0; i < 16; i++) {
+        await choose('other$i');
+      }
+      expect(await choose('primary'), same(first));
+      expect(first.burstIsFull, isFalse);
+    });
+
     test('changing a mailbox restores its own server quota and wait', () async {
       const kind = TransportKind.deltaChat;
       final server = await FakeMailServer.start();

@@ -367,7 +367,12 @@ void main() {
           'm.in_reply_to': {'event_id': ''},
         },
       ),
-      ('blank id', {'m.in_reply_to': {'event_id': '   '}}),
+      (
+        'blank id',
+        {
+          'm.in_reply_to': {'event_id': '   '},
+        },
+      ),
     ]) {
       test('$label keeps quoted text and allows later events', () {
         final timeline = MatrixTimeline()
@@ -410,6 +415,372 @@ void main() {
         message('\$1', 'original'),
       ]);
     expect(timeline.items.single.body, 'second edit');
+  });
+
+  group('Matrix edit redactions', () {
+    final original = message('m', 'original');
+    final change = edit('e', 'm', 'removed');
+    final deletion = redaction('d', 'e');
+
+    for (final (label, live, page) in [
+      ('live', [original, change, deletion], <Map<String, dynamic>>[]),
+      ('newest first', <Map<String, dynamic>>[], [deletion, change, original]),
+      ('edit before original', [change, deletion], [original]),
+      ('edit in later page', [original, deletion], [change]),
+    ]) {
+      test('never revive a removed edit, $label', () {
+        final timeline = MatrixTimeline()
+          ..appendAll(live)
+          ..prependPage(page)
+          ..appendAll([change, deletion]);
+        final item = timeline.items.single;
+        expect(item.eventId, 'm');
+        expect(item.body, 'original');
+        expect(item.edited, isFalse);
+        expect(timeline.visibleBodies(showMembership: false), ['original']);
+        expect(timeline.lastVisible(showMembership: false), same(item));
+      });
+    }
+
+    test('restore only eligible edits by server time then delivery order', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([original, edit('latest', 'm', 'latest', ts: 9)])
+        ..prependPage([
+          edit('older', 'm', 'older'),
+          edit('tie', 'm', 'tied'),
+          edit('foreign', 'm', 'foreign', sender: '@other:x', ts: 8),
+          edit('oldest', 'm', 'oldest', ts: 3),
+        ]);
+      final item = timeline['m']!;
+      final before = item.contentRevision;
+      timeline.appendAll([redaction('drop', 'oldest')]);
+      expect(item.body, 'latest');
+      expect(item.contentRevision, before);
+      timeline.appendAll([
+        {
+          'type': 'm.room.redaction',
+          'event_id': 'delete-latest',
+          'content': {'redacts': 'latest'},
+        },
+      ]);
+      expect(item.body, 'tied');
+      expect(item.edited, isTrue);
+      expect(item.contentRevision, before + 1);
+      timeline.appendAll([redaction('delete-tie', 'tie')]);
+      expect(item.body, 'older');
+      expect(item.edited, isTrue);
+      timeline.appendAll([redaction('delete-older', 'older')]);
+      expect(item.body, 'original');
+      expect(item.edited, isFalse);
+      expect(item.contentRevision, before + 3);
+      expect(timeline.items.single, same(item));
+    });
+
+    test(
+      'restore reply and attachment details in place, keeping reactions',
+      () {
+        final attachment = message(
+          'm',
+          '> <@b:x> quoted\n\nnotes',
+          extra: {
+            'msgtype': 'm.file',
+            'url': 'mxc://x/notes',
+            'filename': 'notes.txt',
+            'info': {'mimetype': 'text/plain', 'size': 42},
+            'm.relates_to': {
+              'm.in_reply_to': {'event_id': 'parent'},
+            },
+          },
+        );
+        final timeline = MatrixTimeline()..appendAll([attachment]);
+        final rows = timeline.displayRows(showMembership: false);
+        final item = rows[0];
+        timeline.appendAll([change, reaction('r', 'm', 'yes')]);
+        expect(item.kind, MatrixItemKind.text);
+        expect(item.media, isNull);
+        final revision = item.contentRevision;
+        timeline.appendAll([deletion]);
+        expect(rows[0], same(item));
+        expect(item.contentRevision, revision + 1);
+        expect(item.replyToEventId, 'parent');
+        expect(item.kind, MatrixItemKind.file);
+        expect(item.media, {'url': 'mxc://x/notes'});
+        expect(item.body, 'notes');
+        expect(item.fileName, 'notes.txt');
+        expect(item.mimeType, 'text/plain');
+        expect(item.sizeBytes, 42);
+        expect(item.reactions['yes'], {'@b:x'});
+        expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'r');
+      },
+    );
+
+    test('parked edits cannot take over identity or the reply target', () {
+      final foreign = edit('foreign', 'm', 'forged', sender: '@other:x', ts: 8);
+      final valid = edit('v', 'm', 'valid');
+      final content = valid['content']['m.new_content'] as Map<String, dynamic>;
+      content.addAll({
+        'event_id': 'other',
+        'sender': '@other:x',
+        'origin_server_ts': 123,
+        'm.relates_to': {
+          'm.in_reply_to': {'event_id': 'other'},
+        },
+      });
+      final timeline = MatrixTimeline()..appendAll([foreign, valid]);
+      foreign['sender'] = '@a:x';
+      valid['event_id'] = 'renamed';
+      content['body'] = 'mutated';
+      timeline.prependPage([
+        edit('winner', 'm', 'latest', ts: 9),
+        message(
+          'm',
+          'original',
+          extra: {
+            'm.relates_to': {
+              'm.in_reply_to': {'event_id': 'parent'},
+            },
+          },
+        ),
+      ]);
+      final item = timeline.items.single;
+      expect(item.body, 'latest');
+      timeline.appendAll([redaction('drop', 'winner')]);
+      expect(item.body, 'valid');
+      expect(item.eventId, 'm');
+      expect(item.sender, '@a:x');
+      expect(item.timestamp.millisecondsSinceEpoch, 1);
+      expect(item.replyToEventId, 'parent');
+      timeline.appendAll([redaction('drop-valid', 'v')]);
+      expect(item.body, 'original');
+      expect(item.edited, isFalse);
+    });
+
+    test('malformed or nested replacements cannot become the fallback', () {
+      final missingBody = edit('a', 'm', 'bad', ts: 6);
+      missingBody['content']['m.new_content'].remove('body');
+      final wrongType = edit('b', 'm', 'bad', ts: 7);
+      wrongType['content']['m.new_content']['msgtype'] = true;
+      final timeline = MatrixTimeline()
+        ..appendAll([
+          missingBody,
+          edit('nested', 'e', 'bad', ts: 8),
+          original,
+          change,
+          wrongType,
+          edit(' ', 'm', 'bad', ts: 9),
+          edit('negative', 'm', 'bad', ts: -2),
+        ]);
+      expect(timeline.items.single.body, 'removed');
+      timeline.appendAll([deletion]);
+      expect(timeline.items.single.body, 'original');
+      expect(timeline.items.single.edited, isFalse);
+    });
+
+    test('parked redactions and encrypted fallback media are snapshots', () {
+      final early = redaction('d1', 'e');
+      final file = {
+        'url': 'mxc://x/old',
+        'hashes': {'sha256': 'original'},
+        'key': {
+          'key_ops': ['decrypt'],
+        },
+      };
+      final media = edit('media', 'm', 'attachment', ts: 4);
+      media['content']['m.new_content'] = {
+        'msgtype': 'm.file',
+        'body': 'attachment',
+        'file': file,
+      };
+      final timeline = MatrixTimeline()..appendAll([early, media]);
+      early['type'] = 'changed';
+      file['url'] = 'mxc://x/new';
+      (file['hashes'] as Map)['sha256'] = 'changed';
+      ((file['key'] as Map)['key_ops'] as List).clear();
+      timeline.appendAll([
+        change,
+        original,
+        edit('latest', 'm', 'latest', ts: 8),
+      ]);
+      timeline.appendAll([redaction('d2', 'latest')]);
+      expect(timeline.items.single.media, {
+        'file': {
+          'url': 'mxc://x/old',
+          'hashes': {'sha256': 'original'},
+          'key': {
+            'key_ops': ['decrypt'],
+          },
+        },
+      });
+    });
+
+    Map<String, dynamic> removedCopy(
+      Map<String, dynamic> event, {
+      String targetAt = 'event',
+    }) {
+      final id = event['event_id'] as String;
+      return {
+        ...event,
+        'content': <String, dynamic>{},
+        'unsigned': {
+          'redacted_because': {
+            'type': 'm.room.redaction',
+            'event_id': 'delete-$id',
+            'origin_server_ts': 17,
+            'sender': '@moderator:x',
+            if (targetAt == 'event') 'redacts': id,
+            'content': <String, dynamic>{
+              if (targetAt == 'content') 'redacts': id,
+            },
+          },
+        },
+      };
+    }
+
+    for (final targetAt in ['event', 'content', 'implicit']) {
+      test('overlapping page retires the visible edit, $targetAt', () {
+        final timeline = MatrixTimeline()..appendAll([original, change]);
+        final item = timeline['m']!;
+        final revision = item.contentRevision;
+        final removed = removedCopy(change, targetAt: targetAt);
+        timeline
+          ..prependPage([removed])
+          ..appendAll([removed, change]);
+        expect(timeline.items.single, same(item));
+        expect(item.body, 'original');
+        expect(item.edited, isFalse);
+        expect(item.contentRevision, revision + 1);
+      });
+    }
+
+    for (final parked in [false, true]) {
+      test('overlapping page retires a hidden edit, parked=$parked', () {
+        final winner = edit('winner', 'm', 'visible', ts: 8);
+        final timeline = MatrixTimeline()
+          ..appendAll([if (!parked) original, change, winner]);
+        final revision = timeline['m']?.contentRevision;
+        timeline.prependPage([removedCopy(change), if (parked) original]);
+        final item = timeline['m']!;
+        expect(item.body, 'visible');
+        if (!parked) expect(item.contentRevision, revision);
+        timeline.appendAll([redaction('delete-winner', 'winner')]);
+        expect(item.body, 'original');
+        expect(item.edited, isFalse);
+      });
+    }
+
+    test('a removed original cannot be restored by unwinding edits', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([original, change, reaction('r', 'm', 'yes')]);
+      final item = timeline['m']!;
+      timeline
+        ..prependPage([removedCopy(original)])
+        ..appendAll([deletion, original]);
+      expect(timeline.items.single, same(item));
+      expect(item.kind, MatrixItemKind.redacted);
+      expect(item.reactions, isEmpty);
+      expect(item.body, isEmpty);
+      expect(item.edited, isFalse);
+    });
+
+    test('a first encrypted tombstone also retires parked edits', () {
+      final removed = removedCopy(original)..['type'] = 'm.room.encrypted';
+      final timeline = MatrixTimeline()
+        ..appendAll([change])
+        ..prependPage([removed])
+        ..appendAll([original, edit('later', 'm', 'stale', ts: 9)]);
+      expect(timeline.items.single.kind, MatrixItemKind.redacted);
+      expect(timeline['m']!.body, isEmpty);
+      expect(timeline['m']!.edited, isFalse);
+    });
+
+    test('overlap rejects malformed, mismatched and unrelated evidence', () {
+      final timeline = MatrixTimeline()..appendAll([original, change]);
+      final item = timeline['m']!;
+      final revision = item.contentRevision;
+      final other = removedCopy(change);
+      other['unsigned']['redacted_because']['redacts'] = 'm';
+      final conflict = removedCopy(change);
+      conflict['unsigned']['redacted_because']['content']['redacts'] = 'm';
+      final unrelated = removedCopy(change);
+      unrelated['unsigned']['redacted_because']['type'] = 'm.reaction';
+      final invalid = removedCopy(change);
+      invalid['unsigned']['redacted_because']['event_id'] = ' ';
+      timeline.prependPage([
+        other,
+        conflict,
+        unrelated,
+        invalid,
+        removedCopy(change)..['unsigned'] = 1,
+        removedCopy(change)..['sender'] = '@other:x',
+        removedCopy(change)..['origin_server_ts'] = 6,
+        removedCopy(change)..['content'] = change['content'],
+        removedCopy(change)..remove('unsigned'),
+      ]);
+      expect(item.body, 'removed');
+      expect(item.contentRevision, revision);
+      timeline.appendAll([deletion]);
+      expect(item.body, 'original');
+    });
+
+    test('successive winner removals unwind a long tied history in order', () {
+      const count = 2048;
+      final timeline = MatrixTimeline()
+        ..prependPage([
+          for (var i = 0; i < count; i++) edit('v$i', 'm', 'version $i'),
+          original,
+        ]);
+      final item = timeline.items.single;
+      for (var i = count - 1; i >= 0; i--) {
+        expect(item.body, 'version $i');
+        timeline.appendAll([redaction('drop$i', 'v$i')]);
+      }
+      expect(timeline.items.single, same(item));
+      expect(item.body, 'original');
+      expect(item.edited, isFalse);
+    });
+
+    test('restore the visible row grouping after a replacement is removed', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([
+          {
+            'event_id': 'm',
+            'type': 'm.room.member',
+            'sender': '@a:x',
+            'state_key': '@a:x',
+            'origin_server_ts': 1,
+            'content': {'membership': 'join'},
+          },
+          change,
+        ]);
+      final rows = timeline.displayRows(showMembership: false);
+      expect(rows.length, 1);
+      timeline.appendAll([deletion]);
+      final refreshed = timeline.displayRows(
+        showMembership: false,
+        reuse: rows,
+      );
+      expect(refreshed.length, 0);
+      expect(timeline.lastVisible(showMembership: false), isNull);
+    });
+
+    for (final parked in [true, false]) {
+      test('deleting the original always wins, parked=$parked', () {
+        final timeline = MatrixTimeline()
+          ..appendAll([
+            if (!parked) original,
+            change,
+            redaction('delete-message', 'm'),
+            if (parked) original,
+          ]);
+        final item = timeline.items.single;
+        final revision = item.contentRevision;
+        timeline.appendAll([deletion, edit('later', 'm', 'more')]);
+        expect(item.kind, MatrixItemKind.redacted);
+        expect(item.body, isEmpty);
+        expect(item.edited, isFalse);
+        expect(item.contentRevision, revision);
+      });
+    }
   });
 
   test('batched history preserves live items and relationship order', () {
@@ -760,6 +1131,62 @@ void main() {
         ..prependPage([annotation, original]);
       expect(timeline['m']!.reactions['yes'], {'@b:x'});
       expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'new');
+    });
+
+    for (final (label, removed, survivor) in [
+      ('first', 'r', 'other'),
+      ('last', 'other', 'r'),
+    ]) {
+      test('removing the $label equal reaction keeps the other', () {
+        final duplicate = reaction('other', 'm', 'yes');
+        final timeline = MatrixTimeline()
+          ..appendAll([
+            original,
+            annotation,
+            duplicate,
+            duplicate,
+            reaction('foreign', 'm', 'yes', sender: '@c:x'),
+          ]);
+        expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'r');
+        timeline.appendAll([redaction('drop', removed)]);
+        expect(timeline['m']!.reactions['yes'], {'@b:x', '@c:x'});
+        expect(timeline.reactionEventId('m', 'yes', '@b:x'), survivor);
+        timeline.appendAll([redaction('last', survivor)]);
+        expect(timeline['m']!.reactions['yes'], {'@c:x'});
+        expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+        expect(timeline.reactionEventId('m', 'yes', '@c:x'), 'foreign');
+      });
+    }
+
+    test('older equal reactions attach once and unwind independently', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([reaction('latest', 'm', 'yes')])
+        ..prependPage([reaction('middle', 'm', 'yes'), annotation])
+        ..prependPage([original])
+        ..appendAll([redaction('drop', 'middle'), removal]);
+      expect(timeline['m']!.reactions['yes'], {'@b:x'});
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), 'latest');
+      timeline.appendAll([redaction('drop-last', 'latest')]);
+      expectRemoved(timeline);
+    });
+
+    test('deleting a message clears only its reaction ids', () {
+      final timeline = MatrixTimeline()
+        ..appendAll([
+          original,
+          message('second', 'next'),
+          annotation,
+          reaction('duplicate', 'm', 'yes'),
+          reaction('different-key', 'm', 'no'),
+          reaction('elsewhere', 'second', 'yes'),
+          redaction('delete-original', 'm'),
+        ]);
+      expect(timeline['m']!.reactions, isEmpty);
+      expect(timeline.reactionEventId('m', 'yes', '@b:x'), isNull);
+      expect(timeline.reactionEventId('m', 'no', '@b:x'), isNull);
+      timeline.appendAll([removal, redaction('drop', 'duplicate')]);
+      expect(timeline.reactionEventId('second', 'yes', '@b:x'), 'elsewhere');
+      expect(timeline['second']!.reactions['yes'], {'@b:x'});
     });
 
     test('reactions never attach to an already redacted message', () {

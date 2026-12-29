@@ -25,7 +25,52 @@ pub struct Deputy {
     pub handoff: bool,
 }
 
+/// A proposed signed membership transition in the same ordinal space
+/// as the previous projection. The ordering is relative to the newest
+/// list pinned by *any* parent for the signing account.
+#[derive(Clone, Copy, Debug)]
+pub struct DeputyChange {
+    pub actor: u16,
+    pub members: u16,
+    pub owner: u16,
+    pub admins: u16,
+    pub moderators: u16,
+    pub pin_order: std::cmp::Ordering,
+    pub owner_account: bool,
+    pub resolving: bool,
+}
+
 impl Projection {
+    /// A sibling may only pin its own revocations. Resolving multiple
+    /// branches additionally requires a handoff, which can reuse the
+    /// newest pinned list if a branch has already seen that revocation.
+    pub fn permits_deputy_change(
+        self,
+        account: Account,
+        moderators: u16,
+        change: DeputyChange,
+    ) -> bool {
+        let Some(deputy) = self.deputy(account) else {
+            return false;
+        };
+        let owner = if deputy.handoff {
+            if !change.owner_account || change.pin_order.is_lt() {
+                return false;
+            }
+            deputy.signer
+        } else {
+            if change.resolving || !change.pin_order.is_gt() {
+                return false;
+            }
+            self.owner
+        };
+        change.actor == deputy.signer
+            && change.owner == owner
+            && change.members == self.members & !deputy.removed
+            && change.admins == self.admins & !owner & change.members
+            && change.moderators == moderators & change.members
+    }
+
     /// Old validators reject a non-owner handoff or a sibling's removal of
     /// another admin. Only authorize the exception in an all-capable group.
     pub fn deputy(self, account: Account) -> Option<Deputy> {
@@ -208,6 +253,108 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn sibling_can_only_pin_a_newer_list_and_remove_the_exact_revocations() {
+        let account = Account {
+            projected: 12,
+            revoked: 8,
+            excluded: 0,
+        };
+        let change = DeputyChange {
+            actor: 4,
+            members: 7,
+            owner: 1,
+            admins: 4,
+            moderators: 2,
+            pin_order: std::cmp::Ordering::Greater,
+            owner_account: false,
+            resolving: false,
+        };
+        let accepts = |proposal| GROUP.permits_deputy_change(account, 2, proposal);
+        assert!(accepts(change));
+        for denied in [
+            DeputyChange { actor: 8, ..change },
+            DeputyChange { owner: 4, ..change },
+            DeputyChange {
+                members: 5,
+                ..change
+            },
+            DeputyChange {
+                members: 15,
+                ..change
+            },
+            DeputyChange {
+                members: 23,
+                ..change
+            },
+            DeputyChange {
+                admins: 6,
+                ..change
+            },
+            DeputyChange {
+                admins: 0,
+                ..change
+            },
+            DeputyChange {
+                moderators: 0,
+                ..change
+            },
+            DeputyChange {
+                resolving: true,
+                ..change
+            },
+            DeputyChange {
+                pin_order: std::cmp::Ordering::Equal,
+                ..change
+            },
+        ] {
+            assert!(!accepts(denied));
+        }
+    }
+
+    #[test]
+    fn an_owner_handoff_may_resolve_only_with_a_current_pin_and_exact_roles() {
+        let account = Account {
+            projected: 13,
+            revoked: 1,
+            excluded: 0,
+        };
+        let change = DeputyChange {
+            actor: 4,
+            members: 14,
+            owner: 4,
+            admins: 8,
+            moderators: 2,
+            pin_order: std::cmp::Ordering::Equal,
+            owner_account: true,
+            resolving: true,
+        };
+        let accepts = |proposal| GROUP.permits_deputy_change(account, 2, proposal);
+        assert!(accepts(change));
+        for denied in [
+            DeputyChange { actor: 8, ..change },
+            DeputyChange { owner: 8, ..change },
+            DeputyChange {
+                admins: 12,
+                ..change
+            },
+            DeputyChange {
+                moderators: 0,
+                ..change
+            },
+            DeputyChange {
+                owner_account: false,
+                ..change
+            },
+            DeputyChange {
+                pin_order: std::cmp::Ordering::Less,
+                ..change
+            },
+        ] {
+            assert!(!accepts(denied));
+        }
     }
 
     #[test]

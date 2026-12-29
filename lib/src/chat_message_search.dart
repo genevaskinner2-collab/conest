@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'app_locales.dart';
 import 'chat_day_separator.dart';
+import 'conversation_search.dart';
 import 'history_index.dart';
 import 'models.dart';
 
@@ -174,23 +175,40 @@ class _ChatMessageSearchState extends State<ChatMessageSearch> {
     final extra = {for (final message in retained) message.id: message};
     final budget = Stopwatch()..start();
     final count = prior?.length ?? rows.length;
-    for (var n = 0; n < count; n++) {
-      final i = prior == null ? rows.length - 1 - n : prior[n];
-      final message = rows[i];
-      if (extra.remove(message.id) != null ||
-          _terms.every(_searchable(message).toLowerCase().contains)) {
-        matches.add(message);
-        positions?.add(i);
-        if (positions != null &&
-            positions.length > HistoryRefinement.maxMatches) {
-          positions = null;
+    final scanner = ConversationSearch(_terms);
+    final pending = <ChatMessage>[];
+    int ordinal(int n) => prior == null ? rows.length - 1 - n : prior[n];
+    try {
+      for (var n = 0; n < count;) {
+        final first = n;
+        do {
+          final message = rows[ordinal(n++)];
+          pending.add(message);
+          scanner.add(
+            extra.remove(message.id) == null ? _searchable(message) : null,
+          );
+        } while (n < count &&
+            !scanner.full &&
+            budget.elapsedMicroseconds < 2500);
+        final hits = scanner.take();
+        for (var i = 0; i < pending.length; i++) {
+          if ((hits & (1 << i)) == 0) continue;
+          matches.add(pending[i]);
+          positions?.add(ordinal(first + i));
+          if (positions != null &&
+              positions.length > HistoryRefinement.maxMatches) {
+            positions = null;
+          }
+        }
+        pending.clear();
+        if (budget.elapsedMicroseconds >= 2500) {
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted || generation != _scanGeneration) return;
+          budget.reset();
         }
       }
-      if (budget.elapsedMicroseconds >= 2500) {
-        await WidgetsBinding.instance.endOfFrame;
-        if (!mounted || generation != _scanGeneration) return;
-        budget.reset();
-      }
+    } finally {
+      scanner.dispose();
     }
     _refinement.remember(source, _terms, positions);
     setState(() {

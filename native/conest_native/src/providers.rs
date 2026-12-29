@@ -1,5 +1,33 @@
 use conest_core::providers::{Submission, plan};
 
+/// A positive delay is in milliseconds. Nonpositive results are commands.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_dispatch_v1(
+    total: i64,
+    served: i64,
+    blocked: i64,
+    idle_ms: i64,
+    stall_ms: i64,
+) -> i64 {
+    use conest_core::providers::{RelayDispatch, relay_dispatch};
+    if total < 0 || served < 0 || !(0..=1).contains(&blocked) || idle_ms < 0 || stall_ms < 0 {
+        return 0;
+    }
+    match relay_dispatch(
+        total as u64,
+        served as u64,
+        blocked == 1,
+        idle_ms as u64,
+        stall_ms as u64,
+    ) {
+        RelayDispatch::Stop => 0,
+        RelayDispatch::WaitForChange => -1,
+        RelayDispatch::Initial => -2,
+        RelayDispatch::Stalled => -3,
+        RelayDispatch::Wait(delay) => delay as i64,
+    }
+}
+
 /// Low 32 bits are the timeout in milliseconds, high 32 the piece count.
 /// Zero refuses this offer. Only nonnegative values cross the domain boundary.
 #[unsafe(no_mangle)]
@@ -74,6 +102,25 @@ mod claim_tests {
 #[cfg(test)]
 mod tests {
     use super::{conest_provider_plan_v1 as plan, conest_provider_retry_v1 as retry};
+
+    #[test]
+    fn relay_dispatch_commands_and_delays_are_disjoint() {
+        use super::conest_provider_dispatch_v1 as dispatch;
+        assert_eq!(dispatch(2, 0, 0, 0, 1), -2);
+        assert_eq!(dispatch(2, 1, 1, 5, 1), -1);
+        assert_eq!(dispatch(2, 1, 0, 5, 1), -3);
+        assert_eq!(dispatch(2, 1, 0, 0, i64::MAX), i64::MAX);
+        assert_eq!(dispatch(2, 2, 0, 0, 1), 0);
+        for (total, served, blocked, idle, stall) in [
+            (-1, 0, 0, 0, 1),
+            (2, -1, 0, 0, 1),
+            (2, 0, 2, 0, 1),
+            (2, 0, 0, -1, 1),
+            (2, 0, 0, 0, -1),
+        ] {
+            assert_eq!(dispatch(total, served, blocked, idle, stall), 0);
+        }
+    }
 
     #[test]
     fn invalid_arguments_never_open_a_window_or_retry() {

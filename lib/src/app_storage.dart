@@ -181,6 +181,7 @@ class AppStorageResolution {
 
 class AppStorageResolver {
   AppStorageResolver({
+    this.rawCanary = const bool.fromEnvironment('CONEST_RAW_CANARY'),
     Future<Directory> Function()? applicationSupportDirectoryProvider,
     Future<Directory> Function()? executableDirectoryProvider,
     bool Function()? portableSupportedProvider,
@@ -196,6 +197,24 @@ class AppStorageResolver {
 
   static const portableDataDirectoryName = 'conest_data';
 
+  // Select the sandbox before looking for a profile or legacy vault.
+  final bool rawCanary;
+
+  Future<Directory> _deviceRoot() async {
+    final base = await _applicationSupportDirectoryProvider();
+    return rawCanary ? Directory(p.join(base.path, 'raw_canary')) : base;
+  }
+
+  Future<Directory> _portableRoot() async {
+    final executableDir = await _executableDirectoryProvider();
+    return Directory(
+      p.join(
+        executableDir.path,
+        rawCanary ? 'conest_raw_data' : portableDataDirectoryName,
+      ),
+    );
+  }
+
   final Future<Directory> Function() _applicationSupportDirectoryProvider;
   final Future<Directory> Function() _executableDirectoryProvider;
   final bool Function() _portableSupportedProvider;
@@ -204,17 +223,14 @@ class AppStorageResolver {
   bool get portableSupported => _portableSupportedProvider();
 
   Future<AppStorageResolution> resolve() async {
-    final executableDir = await _executableDirectoryProvider();
-    final portableRoot = Directory(
-      p.join(executableDir.path, portableDataDirectoryName),
-    );
+    final portableRoot = await _portableRoot();
     if (await _profileExists(portableRoot)) {
       return AppStorageResolution.ready(
         await AppStorageProfile.load(portableRoot),
       );
     }
 
-    final defaultRoot = await _applicationSupportDirectoryProvider();
+    final defaultRoot = await _deviceRoot();
     if (await _profileExists(defaultRoot)) {
       return AppStorageResolution.ready(
         await AppStorageProfile.load(defaultRoot),
@@ -243,7 +259,7 @@ class AppStorageResolver {
       );
     }
     final dataRoot = switch (mode) {
-      AppStorageMode.device => await _applicationSupportDirectoryProvider(),
+      AppStorageMode.device => await _deviceRoot(),
       AppStorageMode.portable => await _portableRootForSetup(),
     };
     final profile = AppStorageProfile(
@@ -253,7 +269,8 @@ class AppStorageResolver {
       passphraseKdf: unlockMode == VaultUnlockMode.passphrase
           ? PassphraseKdfConfig.create()
           : null,
-      automaticStartupChecksEnabled: mode == AppStorageMode.device,
+      automaticStartupChecksEnabled:
+          !rawCanary && mode == AppStorageMode.device,
     );
     await profile.save();
     return profile;
@@ -265,10 +282,7 @@ class AppStorageResolver {
         'Ghost/portable storage is supported on Linux and Windows builds only.',
       );
     }
-    final executableDir = await _executableDirectoryProvider();
-    final portableRoot = Directory(
-      p.join(executableDir.path, portableDataDirectoryName),
-    );
+    final portableRoot = await _portableRoot();
     if (!await _portableWriteProbe(portableRoot)) {
       throw AppStorageException(
         'Conest cannot write portable data beside the app at ${portableRoot.path}.',

@@ -1,5 +1,14 @@
 part of 'messenger_controller_test.dart';
 
+const _historyIdsEnabledForTest = bool.fromEnvironment(
+  'CONEST_M33_HISTORY_IDS',
+  defaultValue: String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
+const _contactRepairEnabledForTest = bool.fromEnvironment(
+  'CONEST_M33_CONTACT_TRIAL',
+  defaultValue: String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
+
 // Set only by the isolated historical-reader harness.
 Future<void> Function(Directory,String)? legacySavedWriterForTesting;
 Future<Map<String, dynamic>> Function(
@@ -6861,11 +6870,14 @@ void registerMessengerControllerShard10() {
         },
       );
 
-      if (const bool.fromEnvironment('CONEST_M33_HISTORY_IDS')) {
+      if (_historyIdsEnabledForTest) {
         for (final scenario in [
           'legacy',
           'negotiated',
           'malformed range',
+          'wait replacement',
+          'wait cursor',
+          'wait delete',
           'restart',
           'retry',
           'withdrawn',
@@ -7062,6 +7074,101 @@ void registerMessengerControllerShard10() {
               await receive({...original}..remove('rid'));
               expect(active(), 2);
               await receive(original);
+              expect(active(), 1);
+              return;
+            }
+            if (scenario.startsWith('wait ')) {
+              final timers = <(Duration, Timer, void Function())>[];
+              alice.historyWaitTimerForTesting = (delay, callback) {
+                final timer = Timer(delay, callback);
+                timers.add((delay, timer, callback));
+                return timer;
+              };
+              Future<void> wait(Map request, int seconds) => receive({
+                'type': 'history_wait',
+                'seconds': seconds,
+                'chats': request['chats'],
+              });
+              if (scenario == 'wait cursor') {
+                final cursor = {
+                  'at': me.createdAt.toUtc().toIso8601String(),
+                  'id': 'next-page',
+                };
+                final before = asks().length;
+                await receive({
+                  ...original,
+                  'messages': <String>[],
+                  'more': true,
+                  'cursor': cursor,
+                });
+                await _waitForIroh(() => asks().length > before);
+                final next = asks().last;
+                expect((next['chats'] as List).single['cursor'], cursor);
+                await wait(next, 3600);
+                final outstanding = asks().length;
+                for (var n = 0; n < 3; n++) {
+                  advance(MessengerController.historyAskTimeout);
+                  alice.expireHistoryAsksForTesting(from);
+                }
+                expect(active(), 1);
+                expect(asks(), hasLength(outstanding));
+                timers.single.$2.cancel();
+                timers.single.$3();
+                timers.single.$3();
+                await _waitForIroh(() => asks().length > outstanding);
+                final fresh = asks().last;
+                expect((fresh['chats'] as List).single['cursor'], cursor);
+                expect(rid(fresh), isNot(rid(next)));
+                expect(alice.pendingHistoryWaitsForTesting, 0);
+                Future<void> terminal(Map<String, dynamic> request) => receive({
+                  'type': 'history_page',
+                  'chat': 'saved',
+                  'rid': rid(request),
+                  'messages': <String>[],
+                  'more': false,
+                });
+                await terminal(next);
+                expect(active(), 1);
+                await terminal(fresh);
+                expect(active(), 0);
+                expect(asks(), hasLength(outstanding + 1));
+                return;
+              }
+              if (scenario == 'wait delete') {
+                final saved = alice.savedMessagesContact!;
+                await alice.sendMessage(contact: saved, body: 'remove while waiting');
+                final row = alice.messagesFor(to).singleWhere(
+                  (m) => m.body == 'remove while waiting',
+                );
+                await wait(first, 3600);
+                final before = alice.historyAsksForTesting;
+                await alice.deleteMessage(contact: saved, messageId: row.id);
+                expect(timers.single.$2.isActive, isFalse);
+                expect(alice.pendingHistoryWaitsForTesting, 0);
+                timers.single.$3();
+                expect(alice.historyAsksForTesting, before);
+                await receive({...original, 'messages': [jsonEncode(row.toJson())]});
+                expect(active(), 1);
+                expect(alice.messagesFor(to).where((m) => m.id == row.id), isEmpty);
+                return;
+              }
+              await wait(first, 3600);
+              expect(timers.single.$1, const Duration(hours: 1));
+              final retry = await issue(retry: true);
+              expect(rid(retry), isNot(id));
+              await wait(first, 20);
+              expect(timers, hasLength(1));
+              await wait(retry, 25);
+              expect(timers, hasLength(2));
+              expect(timers.first.$2.isActive, isFalse);
+              expect(timers.last.$1, const Duration(seconds: 25));
+              await wait(retry, 3500);
+              expect(timers, hasLength(2));
+              timers.first.$3();
+              expect(alice.pendingHistoryWaitsForTesting, 1);
+              await receive({...original, 'rid': rid(retry)});
+              expect(timers.last.$2.isActive, isFalse);
+              expect(alice.pendingHistoryWaitsForTesting, 0);
               expect(active(), 1);
               return;
             }
@@ -7281,8 +7388,8 @@ void registerMessengerControllerShard10() {
         });
       }
 
-      if (const bool.fromEnvironment('CONEST_M33_CONTACT_TRIAL')) {
-        if (const bool.fromEnvironment('CONEST_M33_HISTORY_IDS')) {
+      if (_contactRepairEnabledForTest) {
+        if (_historyIdsEnabledForTest) {
           test('M33 negotiated contact withdrawal survives late profiles and restart', () async {
             final disk = _MemoryVaultStore();
             final (alice, _, phone, network, relay, advance) = await linkedPair(
@@ -7413,7 +7520,7 @@ void registerMessengerControllerShard10() {
             }
             expect(
               alice.ownDevices.single.featureCapabilities.contains(history),
-              const bool.fromEnvironment('CONEST_M33_HISTORY_IDS'),
+              _historyIdsEnabledForTest,
             );
           }
 

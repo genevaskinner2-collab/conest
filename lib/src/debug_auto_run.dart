@@ -71,6 +71,7 @@ import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import 'activity_counters.dart';
+import 'content_routing.dart' show fileContentClass, transportCarries;
 import 'debug_file_timings.dart';
 import 'debug_frame_capture.dart';
 import 'debug_lab_payload.dart';
@@ -2847,6 +2848,28 @@ Future<void> _launched(
   await finished.timeout(const Duration(milliseconds: 500), onTimeout: () {});
 }
 
+/// Record every requested size. Only a fixed transport's hard capability
+/// can rule out publication. A missing peer or a failed route still has to
+/// surface in the trial, and a skip never supplies a confirmation ID.
+@visibleForTesting
+Future<String?> debugBurstGroupFile({
+  required Future<void> Function(String, Future<Object?> Function()) step,
+  required String title,
+  required int size,
+  required TransportKind? only,
+  required Future<String> Function() publish,
+}) async {
+  String? publication;
+  await step('burst group file $title $size', () async {
+    if (only != null && !transportCarries(only, fileContentClass(size))) {
+      return 'skipped: ${only.name} cannot carry group files of this size';
+    }
+    publication = await publish();
+    return publication;
+  });
+  return publication;
+}
+
 Future<Set<String>> _burst(
   MessengerController controller,
   _Step step,
@@ -2915,24 +2938,24 @@ Future<Set<String>> _burst(
         );
       }
       for (final group in _labGroups(controller)) {
-        String? publication;
-        await step(
-          'burst group file ${group.title} $size',
-          () => source.read((file) async {
-            publication = await controller.publishGroupFile(
+        final id = await debugBurstGroupFile(
+          step: step,
+          title: group.title,
+          size: size,
+          only: only,
+          publish: () => source.read(
+            (file) => controller.publishGroupFile(
               groupId: group.groupId,
               path: file.path,
               fileName: 'lab-$size.bin',
               mimeType: 'application/octet-stream',
               keepMetadata: true,
-            );
-            return publication;
-          }),
+            ),
+          ),
         );
         // Iroh announcements schedule a later history pull. A premature done
         // can retire the receiver before that pull. Take only successful
         // publications in this phase, with automatic or explicit acceptance.
-        final id = publication;
         if (id != null &&
             (only == TransportKind.iroh &&
                     size < GroupFileManifest.onlineAutoDownloadLimit ||

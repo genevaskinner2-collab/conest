@@ -23,6 +23,36 @@ enum MatrixItemKind {
   membership,
 }
 
+// Only these display fields can change. Identity, sender, timestamp, reply
+// target and reactions belong to the original event.
+typedef _Content = ({
+  MatrixItemKind kind,
+  String body,
+  Map<String, dynamic>? media,
+  String? mimeType,
+  String? fileName,
+  int? sizeBytes,
+});
+
+typedef _Edit = ({
+  String id,
+  String sender,
+  String target,
+  int timestamp,
+  int order,
+  _Content content,
+});
+
+// Keep the reverse index and the ordered candidates only for edited rows.
+// Removing successive winners must not rescan the entire edit history.
+final class _EditHistory {
+  _Content? original;
+  final candidates = SplayTreeSet<_Edit>((a, b) {
+    final time = a.timestamp.compareTo(b.timestamp);
+    return time != 0 ? time : a.order.compareTo(b.order);
+  });
+}
+
 /// A message-like event as the UI shows it.
 class MatrixTimelineItem {
   MatrixTimelineItem({
@@ -53,9 +83,24 @@ class MatrixTimelineItem {
   int? sizeBytes;
   bool edited;
 
-  /// Server time of the edit currently shown; an older edit arriving later
-  /// (history loads newest first) never overrides it.
-  int _editedAtMs = -1;
+  _Content get _content => (
+    kind: kind,
+    body: body,
+    media: media,
+    mimeType: mimeType,
+    fileName: fileName,
+    sizeBytes: sizeBytes,
+  );
+
+  set _content(_Content value) {
+    kind = value.kind;
+    body = value.body;
+    media = value.media;
+    mimeType = value.mimeType;
+    fileName = value.fileName;
+    sizeBytes = value.sizeBytes;
+    _contentRevision++;
+  }
 
   /// Changes whenever visible message content is replaced or redacted.
   int get contentRevision => _contentRevision;
@@ -63,6 +108,15 @@ class MatrixTimelineItem {
 
   /// Reaction key → senders.
   final Map<String, Set<String>> reactions = {};
+}
+
+// Several events may represent the same visible reaction. Keep delivery
+// order so removing one event can expose the next surviving ID directly.
+final class _Reaction extends LinkedListEntry<_Reaction> {
+  _Reaction(this.id, this.group);
+
+  final String id;
+  final (String, String, String) group;
 }
 
 class MatrixTimeline {
@@ -75,20 +129,20 @@ class MatrixTimeline {
   Object? _membershipLayout;
 
   /// The event id of [sender]'s [key] reaction on [eventId], if any.
-  String? reactionEventId(String eventId, String key, String sender) {
-    for (final entry in _reactions.entries) {
-      if (entry.value == (eventId, key, sender)) return entry.key;
-    }
-    return null;
-  }
+  String? reactionEventId(String eventId, String key, String sender) =>
+      _reactionGroups[(eventId, key, sender)]?.first.id;
 
-  /// Reaction event id → (target id, key, sender), so a redacted reaction can
-  /// be removed again.
-  final Map<String, (String, String, String)> _reactions = {};
+  final _reactionGroups = <(String, String, String), LinkedList<_Reaction>>{};
+  final _reactions = <String, _Reaction>{};
 
-  /// Edits, reactions and redactions whose target has not been seen yet
-  /// (older history not loaded); applied when the target arrives.
-  final Map<String, List<Map<String, dynamic>>> _orphans = {};
+  final Map<String, _Edit> _edits = {};
+  final Map<String, _EditHistory> _history = {};
+
+  /// Older targets may arrive in another page. Retain the redacted IDs,
+  /// never a caller's mutable copy of a redaction or replacement event.
+  final _pendingRedactions = <String>{};
+  final _pendingReactions =
+      <String, List<({String id, String key, String sender})>>{};
   final Set<String> _seen = {};
 
   /// Oldest first.
@@ -167,20 +221,65 @@ class MatrixTimeline {
     }
   }
 
+  // A page can overlap live sync after the server has stripped an event.
+  // A nested redaction can omit its target. If either room-version spelling
+  // is present, it must agree with the enclosing event, never another row.
+  static bool _removedCopy(Map<String, dynamic> event, String eventId) {
+    final unsigned = event['unsigned'];
+    final reason = unsigned is Map ? unsigned['redacted_because'] : null;
+    if (reason case {
+      'type': 'm.room.redaction',
+      'event_id': final String id,
+      'sender': final String sender,
+      'origin_server_ts': int(),
+      'content': final Map details,
+    }) {
+      return id.trim().isNotEmpty &&
+          id != eventId &&
+          sender.trim().isNotEmpty &&
+          (!reason.containsKey('redacts') || reason['redacts'] == eventId) &&
+          (!details.containsKey('redacts') || details['redacts'] == eventId);
+    }
+    return false;
+  }
+
   void _add(
     Map<String, dynamic> event, {
     required List<MatrixTimelineItem>? appendTo,
   }) {
     final eventId = event['event_id'];
     final type = event['type'];
-    if (eventId is! String || type is! String) return;
+    if (eventId is! String || eventId.trim().isEmpty || type is! String) return;
     if (type != 'm.room.redaction' && type != 'm.reaction') {
       const limit = 8640000000000000;
       final ts = event['origin_server_ts'];
       if (ts is! int || ts < -limit || ts > limit) return;
     }
-    if (!_seen.add(eventId)) return;
     final content = event['content'];
+    final removed =
+        content is Map &&
+        content.isEmpty &&
+        (type == 'm.room.message' ||
+            type == 'm.sticker' ||
+            type == 'm.room.encrypted') &&
+        _removedCopy(event, eventId);
+    if (!_seen.add(eventId)) {
+      if (!removed) return;
+      final item = _byId[eventId];
+      final edit = _edits[eventId];
+      if ((item == null && (edit == null || type == 'm.sticker')) ||
+          item?.kind == MatrixItemKind.membership) {
+        return;
+      }
+      if (event['sender'] == (item?.sender ?? edit?.sender) &&
+          event['origin_server_ts'] ==
+              (item?.timestamp.millisecondsSinceEpoch ?? edit?.timestamp)) {
+        _redact(eventId);
+      }
+      return;
+    }
+    final redacted = _pendingRedactions.remove(eventId) || removed;
+    final reactions = _pendingReactions.remove(eventId);
     final relation = content is Map<String, dynamic>
         ? content['m.relates_to']
         : null;
@@ -191,22 +290,66 @@ class MatrixTimeline {
         ? relation['event_id']
         : null;
 
-    if (type == 'm.reaction' || type == 'm.room.redaction') {
-      final targetId = type == 'm.room.redaction'
-          ? (event['redacts'] ??
-                (content is Map<String, dynamic> ? content['redacts'] : null))
-          : target;
-      if (targetId is String) _applyOrPark(targetId, event);
+    if (type == 'm.room.redaction') {
+      _discardEdits(eventId);
+      final targetId =
+          event['redacts'] ??
+          (content is Map<String, dynamic> ? content['redacts'] : null);
+      if (targetId is String) _redact(targetId);
       return;
     }
-    if (type == 'm.room.message' &&
-        relType == 'm.replace' &&
-        target is String) {
-      _applyOrPark(target, event);
+    if (type == 'm.reaction') {
+      _discardEdits(eventId);
+      if (redacted ||
+          target is! String ||
+          _pendingRedactions.contains(target)) {
+        return;
+      }
+      final key = relation['key'];
+      final sender = event['sender'];
+      if (key is! String || sender is! String) return;
+      final item = _byId[target];
+      if (item != null) {
+        _applyReaction(item, eventId, key, sender);
+      } else if (!_seen.contains(target)) {
+        _pendingReactions.putIfAbsent(target, () => []).add((
+          id: eventId,
+          key: key,
+          sender: sender,
+        ));
+      }
+      return;
+    }
+    if (type == 'm.room.message' && relType == 'm.replace') {
+      _discardEdits(eventId);
+      // A redaction can precede both the edit and the original in history.
+      if (redacted) return;
+      final replacement = content['m.new_content'];
+      final sender = event['sender'];
+      if (target is! String ||
+          target.trim().isEmpty ||
+          sender is! String ||
+          sender.trim().isEmpty ||
+          replacement is! Map<String, dynamic> ||
+          replacement['body'] is! String) {
+        return;
+      }
+      final msgtype = replacement['msgtype'];
+      if (msgtype is! String || msgtype.trim().isEmpty) return;
+      _addEdit(
+        eventId,
+        target,
+        sender,
+        event['origin_server_ts'] as int,
+        replacement,
+      );
       return;
     }
     final item = _itemFor(event, eventId, type);
-    if (item == null) return;
+    if (item == null) {
+      _discardEdits(eventId);
+      return;
+    }
     _byId[eventId] = item;
     if (item.kind == MatrixItemKind.membership) _membershipLayout ??= Object();
     if (appendTo == null) {
@@ -215,83 +358,158 @@ class MatrixTimeline {
     } else {
       appendTo.add(item);
     }
-    for (final pending in _orphans.remove(eventId) ?? const []) {
-      _apply(item, pending);
+    if (redacted || item.kind == MatrixItemKind.redacted) {
+      _redact(eventId);
+      return;
+    }
+    if (reactions != null) {
+      for (final reaction in reactions) {
+        if (_pendingRedactions.remove(reaction.id)) continue;
+        _applyReaction(item, reaction.id, reaction.key, reaction.sender);
+      }
+    }
+    final history = _history[eventId];
+    if (history == null) return;
+    // Parked edits arrived before we knew the author's identity. Filter
+    // the whole set once so a foreign edit cannot win after a redaction.
+    history.candidates.removeWhere((edit) {
+      if (edit.sender == item.sender) return false;
+      _edits.remove(edit.id);
+      return true;
+    });
+    if (history.candidates.isEmpty) {
+      _history.remove(eventId);
+    } else {
+      _showVersion(item, history);
     }
   }
 
-  void _applyOrPark(String targetId, Map<String, dynamic> event) {
+  void _addEdit(
+    String id,
+    String target,
+    String sender,
+    int timestamp,
+    Map<String, dynamic> replacement,
+  ) {
+    final item = _byId[target];
+    // Keep the previous lower timestamp bound for eligible replacements.
+    if (timestamp < -1 || _pendingRedactions.contains(target)) return;
+    if (item == null) {
+      if (_seen.contains(target)) return;
+    } else if (item.kind == MatrixItemKind.redacted || item.sender != sender) {
+      return;
+    }
+    final edit = _edits[id] = (
+      id: id,
+      target: target,
+      sender: sender,
+      timestamp: timestamp,
+      order: _seen.length,
+      content: _parse(replacement, isReply: _replyTarget(replacement) != null),
+    );
+    final history = _history.putIfAbsent(target, _EditHistory.new);
+    history.candidates.add(edit);
+    if (item != null && history.candidates.last.id == id) {
+      _showVersion(item, history);
+    }
+  }
+
+  void _removeEdit(_Edit edit) {
+    final history = _history[edit.target]!;
+    final visible = history.candidates.last.id == edit.id;
+    history.candidates.remove(edit);
+    if (history.candidates.isEmpty) _history.remove(edit.target);
+    final item = _byId[edit.target];
+    if (visible && item != null) _showVersion(item, history);
+  }
+
+  void _showVersion(MatrixTimelineItem item, _EditHistory history) {
+    final wasMembership = item.kind == MatrixItemKind.membership;
+    history.original ??= item._content;
+    item.edited = history.candidates.isNotEmpty;
+    item._content = item.edited
+        ? history.candidates.last.content
+        : history.original!;
+    if (wasMembership != (item.kind == MatrixItemKind.membership)) {
+      _membershipLayout = Object();
+    }
+  }
+
+  void _discardEdits(String target) {
+    final history = _history.remove(target);
+    if (history == null) return;
+    for (final edit in history.candidates) {
+      _edits.remove(edit.id);
+    }
+  }
+
+  void _applyReaction(
+    MatrixTimelineItem item,
+    String id,
+    String key,
+    String sender,
+  ) {
+    if (item.kind == MatrixItemKind.redacted) return;
+    final group = (item.eventId, key, sender);
+    final events = _reactionGroups.putIfAbsent(
+      group,
+      LinkedList<_Reaction>.new,
+    );
+    if (events.isEmpty) item.reactions.putIfAbsent(key, () => {}).add(sender);
+    final reaction = _reactions[id] = _Reaction(id, group);
+    events.add(reaction);
+  }
+
+  void _redact(String targetId) {
+    _discardEdits(targetId);
     final item = _byId[targetId];
     if (item != null) {
-      _apply(item, event);
-      return;
-    }
-    final reaction = _reactions[targetId];
-    if (reaction != null && event['type'] == 'm.room.redaction') {
-      final (itemId, key, sender) = reaction;
-      _byId[itemId]?.reactions[key]?.remove(sender);
-      _byId[itemId]?.reactions.removeWhere((_, senders) => senders.isEmpty);
-      _reactions.remove(targetId);
-      return;
-    }
-    _orphans.putIfAbsent(targetId, () => []).add(event);
-  }
-
-  void _apply(MatrixTimelineItem item, Map<String, dynamic> event) {
-    final content = event['content'];
-    switch (event['type']) {
-      case 'm.reaction':
-        final key = (content as Map?)?['m.relates_to']?['key'];
-        final sender = event['sender'];
-        final reactionId = event['event_id'];
-        if (reactionId is! String) return;
-        final pending = _orphans[reactionId];
-        if (pending?.any((e) => e['type'] == 'm.room.redaction') ?? false) {
-          pending!.removeWhere((e) => e['type'] == 'm.room.redaction');
-          if (pending.isEmpty) _orphans.remove(reactionId);
-          return;
-        }
-        if (item.kind == MatrixItemKind.redacted) return;
-        if (key is String && sender is String) {
-          item.reactions.putIfAbsent(key, () => {}).add(sender);
-          _reactions[reactionId] = (item.eventId, key, sender);
-        }
-      case 'm.room.redaction':
-        if (item.kind == MatrixItemKind.membership) {
-          _membershipLayout = Object();
-        }
-        item._contentRevision++;
-        item
-          ..kind = MatrixItemKind.redacted
-          ..body = ''
-          ..media = null
-          ..fileName = null
-          ..mimeType = null
-          ..sizeBytes = null
-          ..replyToEventId = null;
-        item.reactions.clear();
-      case 'm.room.message':
-        // Only the original sender may edit a message.
-        if (event['sender'] != item.sender ||
-            item.kind == MatrixItemKind.redacted) {
-          return;
-        }
-        final replacement = (content as Map?)?['m.new_content'];
-        final editedAt = event['origin_server_ts'];
-        if (replacement is Map<String, dynamic> &&
-            editedAt is int &&
-            editedAt >= item._editedAtMs) {
-          final reply = item.replyToEventId;
-          if (item.kind == MatrixItemKind.membership) {
-            _membershipLayout = Object();
+      if (item.kind == MatrixItemKind.redacted) return;
+      if (item.kind == MatrixItemKind.membership) {
+        _membershipLayout = Object();
+      }
+      item._contentRevision++;
+      item
+        ..kind = MatrixItemKind.redacted
+        ..edited = false
+        ..body = ''
+        ..media = null
+        ..fileName = null
+        ..mimeType = null
+        ..sizeBytes = null
+        ..replyToEventId = null;
+      item.reactions.forEach((key, senders) {
+        for (final sender in senders) {
+          final events = _reactionGroups.remove((targetId, key, sender));
+          if (events == null) continue;
+          for (final event in events) {
+            _reactions.remove(event.id);
           }
-          _fill(item, replacement);
-          item
-            ..replyToEventId = reply
-            ..edited = true
-            .._editedAtMs = editedAt;
         }
+      });
+      item.reactions.clear();
+      return;
     }
+    final edit = _edits.remove(targetId);
+    if (edit != null) {
+      _removeEdit(edit);
+      return;
+    }
+    final reaction = _reactions.remove(targetId);
+    if (reaction != null) {
+      final events = reaction.list!;
+      reaction.unlink();
+      if (events.isNotEmpty) return;
+      _reactionGroups.remove(reaction.group);
+      final (itemId, key, sender) = reaction.group;
+      final reactions = _byId[itemId]?.reactions;
+      final senders = reactions?[key];
+      senders?.remove(sender);
+      if (senders?.isEmpty == true) reactions?.remove(key);
+      return;
+    }
+    _pendingReactions.remove(targetId);
+    _pendingRedactions.add(targetId);
   }
 
   MatrixTimelineItem? _itemFor(
@@ -327,31 +545,39 @@ class MatrixTimeline {
       item.kind = MatrixItemKind.redacted;
       return item;
     }
-    _fill(item, content, sticker: type == 'm.sticker');
+    final reply = _replyTarget(content);
+    item
+      ..replyToEventId = reply
+      .._content = _parse(
+        content,
+        isReply: reply != null,
+        sticker: type == 'm.sticker',
+      );
     return item;
   }
 
-  void _fill(
-    MatrixTimelineItem item,
-    Map<String, dynamic> content, {
-    bool sticker = false,
-  }) {
-    item._contentRevision++;
-    final body = content['body'];
-    // Only a reply carries the quoted fallback; a message that merely
-    // starts with a quote keeps it.
+  static String? _replyTarget(Map<String, dynamic> content) {
     final relation = content['m.relates_to'];
     final reply = relation is Map ? relation['m.in_reply_to'] : null;
     final target = reply is Map ? reply['event_id'] : null;
-    final isReply = target is String && target.trim().isNotEmpty;
-    if (isReply) item.replyToEventId = target;
-    item.body = body is! String
+    return target is String && target.trim().isNotEmpty ? target : null;
+  }
+
+  static _Content _parse(
+    Map<String, dynamic> content, {
+    required bool isReply,
+    bool sticker = false,
+  }) {
+    final text = content['body'];
+    // Only a reply carries the quoted fallback; a message that merely
+    // starts with a quote keeps it.
+    final body = text is! String
         ? ''
         : isReply
-        ? _stripReplyFallback(body)
-        : body;
+        ? _stripReplyFallback(text)
+        : text;
     final msgtype = sticker ? 'm.image' : content['msgtype'];
-    item.kind = switch (msgtype) {
+    final kind = switch (msgtype) {
       'm.text' => MatrixItemKind.text,
       'm.notice' => MatrixItemKind.notice,
       'm.emote' => MatrixItemKind.emote,
@@ -364,29 +590,47 @@ class MatrixTimeline {
     };
     final url = content['url'];
     final file = content['file'];
-    item.media = file is Map<String, dynamic>
-        ? {'file': file}
+    final media = file is Map<String, dynamic>
+        ? Map<String, dynamic>.unmodifiable({'file': _snapshotFile(file)})
         : url is String
-        ? {'url': url}
+        ? Map<String, dynamic>.unmodifiable({'url': url})
         : null;
     final info = content['info'];
-    if (info is Map<String, dynamic>) {
-      final mime = info['mimetype'];
-      final size = info['size'];
-      final validSize = size is num && size.isFinite && size >= 0;
-      item.mimeType = mime is String ? mime : null;
-      item.sizeBytes = validSize ? size.toInt() : null;
-    } else {
-      // Edits reuse the item, so discard metadata from the previous file.
-      item.mimeType = null;
-      item.sizeBytes = null;
-    }
+    final mime = info is Map<String, dynamic> ? info['mimetype'] : null;
+    final size = info is Map<String, dynamic> ? info['size'] : null;
     final fileName = content['filename'];
-    item.fileName = fileName is String
-        ? fileName
-        : item.media != null
-        ? item.body
-        : null;
+    return (
+      kind: kind,
+      body: body,
+      media: media,
+      mimeType: mime is String ? mime : null,
+      sizeBytes: size is num && size.isFinite && size >= 0
+          ? size.toInt()
+          : null,
+      fileName: fileName is String
+          ? fileName
+          : media != null
+          ? body
+          : null,
+    );
+  }
+
+  // Encrypted attachments may be restored much later. Detach the download
+  // descriptor and its nested key and hash fields from the input event.
+  static Map<String, dynamic> _snapshotFile(Map<String, dynamic> file) {
+    final key = file['key'];
+    final hashes = file['hashes'];
+    return Map<String, dynamic>.unmodifiable({
+      ...file,
+      if (key is Map<String, dynamic>)
+        'key': Map<String, dynamic>.unmodifiable({
+          ...key,
+          if (key['key_ops'] case final List ops)
+            'key_ops': List.unmodifiable(ops),
+        }),
+      if (hashes is Map<String, dynamic>)
+        'hashes': Map<String, dynamic>.unmodifiable(hashes),
+    });
   }
 
   /// Replies quote the original as `> <@sender> ...` lines followed by a

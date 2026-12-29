@@ -16,6 +16,26 @@ import 'group_message_projection.dart';
 import 'models.dart';
 import 'storage.dart';
 
+/// Immutable snapshot of an election. The same replica and the entire
+/// ordered set of effective heads must still be current at journal append.
+class GroupDeputyClaim {
+  GroupDeputyClaim._(
+    this._replica,
+    this.authority,
+    this._heads,
+    this.nextVersion,
+  );
+
+  final GroupHistoryReplica _replica;
+  final GroupMembershipRecord authority;
+  final List<String> _heads;
+  final int nextVersion;
+  bool get resolving => _heads.length > 1;
+
+  bool _current(GroupHistoryReplica replica) =>
+      identical(replica, _replica) && replica.hasDeputyHeads(_heads);
+}
+
 /// Application bridge for the durable history protocol. All signing writes for
 /// a group are serialized so concurrent sends cannot reuse an author sequence.
 class GroupHistoryCoordinator {
@@ -391,16 +411,19 @@ class GroupHistoryCoordinator {
     GroupRecord given, {
     GroupHistoryVisibility? visibility,
     void Function(String head)? validateDecision,
+    GroupDeputyClaim? deputy,
   }) => _prepareMembership(
     given,
     visibility: visibility,
     validateDecision: validateDecision,
+    deputy: deputy,
   );
 
   Future<GroupHistoryEvent?> _prepareMembership(
     GroupRecord given, {
     GroupHistoryVisibility? visibility,
     void Function(String head)? validateDecision,
+    GroupDeputyClaim? deputy,
     void Function()? validatePublication,
   }) => _write(given.groupId, () async {
     validatePublication?.call();
@@ -414,22 +437,31 @@ class GroupHistoryCoordinator {
     }
     final history = replica.membership;
     final current = history.current;
+    final decision = deputy?.authority ?? current;
     void checkDecision() {
-      if (_closed || current == null || !replica.hasCurrentHead(current.id)) {
+      if (_closed ||
+          decision == null ||
+          validateDecision == null ||
+          !(deputy?._current(replica) ?? replica.hasCurrentHead(decision.id))) {
         throw StateError('The group changed meanwhile; try again.');
       }
-      validateDecision!(current.id);
+      validateDecision(decision.id);
     }
 
-    if (validateDecision != null) {
+    if (validateDecision != null || deputy != null) {
       checkDecision();
-      if (current!.group.membershipVersion + 1 != base.membershipVersion ||
-          !_sameMembership(current.group, group(base.groupId).signedView)) {
+      final signed = decision!.group;
+      if ((deputy?.nextVersion ?? signed.membershipVersion + 1) !=
+              base.membershipVersion ||
+          !GroupMembershipHistory.sameMembership(
+            signed,
+            group(base.groupId).signedView,
+          )) {
         throw StateError('The group changed meanwhile; try again.');
       }
     }
-    // A fork is resolved by the owner alone, with a record that has every
-    // head as a parent (the group is frozen until then).
+    // A resolution must be signed by its resulting owner. A deputy can
+    // only become that owner via a validated account handoff.
     final fork = history.hasConflict;
     final me = identity();
     if (fork && base.ownerDeviceId != me.deviceId) {
@@ -449,7 +481,10 @@ class GroupHistoryCoordinator {
       // Someone else's record at this version is not the candidate's.
       if ((snapshot.memberAccounts.isNotEmpty ||
               current.group.memberAccounts.isNotEmpty) &&
-          !_sameMembership(history.groupOf(current), snapshot)) {
+          !GroupMembershipHistory.sameMembership(
+            history.groupOf(current),
+            snapshot,
+          )) {
         throw StateError('The group changed meanwhile; try again.');
       }
       return current.proof;
@@ -569,43 +604,6 @@ class GroupHistoryCoordinator {
     return proof;
   });
 
-  /// Whether two groups name the same members, roles and account entries
-  /// (member profile details such as routes do not count).
-  static bool _sameMembership(GroupRecord a, GroupRecord b) {
-    bool same(Iterable<String> x, Iterable<String> y) {
-      final left = x.toSet();
-      final right = y.toSet();
-      return left.length == right.length && left.containsAll(right);
-    }
-
-    if (a.ownerDeviceId != b.ownerDeviceId ||
-        a.title != b.title ||
-        a.isDissolved != b.isDissolved ||
-        a.confirmNewDevices != b.confirmNewDevices ||
-        !same(a.activeMemberDeviceIds, b.activeMemberDeviceIds) ||
-        !same(a.removedDeviceIds, b.removedDeviceIds) ||
-        !same(a.adminDeviceIds, b.adminDeviceIds) ||
-        !same(a.moderatorDeviceIds, b.moderatorDeviceIds) ||
-        a.memberAccounts.length != b.memberAccounts.length) {
-      return false;
-    }
-    for (final entry in a.memberAccounts) {
-      final other = b.memberAccounts
-          .where((candidate) => candidate.accountId == entry.accountId)
-          .firstOrNull;
-      if (other == null ||
-          other.accountKeyBase64 != entry.accountKeyBase64 ||
-          other.role != entry.role ||
-          other.listDigest != entry.listDigest ||
-          other.listVersion != entry.listVersion ||
-          !same(other.approvedDeviceIds, entry.approvedDeviceIds) ||
-          !same(other.excludedDeviceIds, entry.excludedDeviceIds)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   /// Whether the signed membership of [id] has competing heads.
   Future<bool> hasConflict(String id) =>
       _write(id, () async => (await _replica(id)).membership.hasConflict);
@@ -636,6 +634,22 @@ class GroupHistoryCoordinator {
   /// signed.
   Future<bool> isBehind(String id) async => (await _replica(id)).behind;
 
+  /// A single head, or a redundant fork whose heads all preserve the
+  /// unique common authority. Real disagreements need the owner's merge.
+  Future<GroupDeputyClaim?> deputyClaim(String id) => _write(id, () async {
+    final replica = await _replica(id);
+    if (replica.behind) return null;
+    final history = replica.membership;
+    final authority = history.current ?? history.deputyForkAuthority();
+    if (authority == null) return null;
+    return GroupDeputyClaim._(
+      replica,
+      authority,
+      List.unmodifiable(history.heads),
+      history.nextVersion,
+    );
+  });
+
   /// The current signed membership record of [id], if any.
   Future<GroupMembershipRecord?> currentMembership(String id) =>
       _write(id, () async => (await _replica(id)).membership.current);
@@ -647,7 +661,7 @@ class GroupHistoryCoordinator {
     await visitCurrentMembership(expected.groupId, (record) {
       final signed = record.group;
       if (signed.membershipVersion == expected.membershipVersion &&
-          _sameMembership(signed, expected.signedView)) {
+          GroupMembershipHistory.sameMembership(signed, expected.signedView)) {
         id = record.id;
       }
     });

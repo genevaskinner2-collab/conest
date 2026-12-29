@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart'
 
 import '../local_relay_node.dart' show isLanDiscoveryAddress;
 import '../models.dart';
+import 'cable_policy.dart';
 import 'iroh_hint_book.dart';
 import 'link_interfaces.dart';
 import 'link_table.dart';
@@ -246,7 +247,6 @@ class CableLinks {
   final _waiting = <({LinkEntry entry, DateTime? confirmedAt})>[];
   Timer? _drainTimer;
   bool _draining = false;
-  static const int _maxWaiting = 8;
   DateTime? _lastPingNowAt;
   DateTime? _lastRelistAt;
   bool _disposed = false;
@@ -668,9 +668,10 @@ class CableLinks {
     _expirePending();
     final key = (entry.ifIndex, entry.deviceId, entry.address);
     final last = _probedAt[key];
+    final age = last == null ? -1 : now.difference(last).inMicroseconds;
     if (last != null &&
-        !last.isAfter(now) &&
-        now.difference(last) < _probeGap) {
+        CablePolicy.probe(age, _pending.length, _waiting.length, false) ==
+            CableProbe.wait) {
       return;
     }
     // Probes may be renewed at 30 s but their replies are valid for 60 s.
@@ -680,11 +681,20 @@ class CableLinks {
         identical(probe.link, link) &&
         probe.entry.deviceId == entry.deviceId &&
         probe.entry.address == entry.address);
-    if (!identical(owner, _lifetime) || !_enabled() || _disposed) return;
-    if (_pending.length >= _maxProbes) {
-      // No room now: asked when an answer, a failure or an expiry makes some.
-      final queued = _waiting.any((other) => identical(other.entry, entry));
-      if (!queued && _waiting.length < _maxWaiting) {
+    if (!identical(owner, _lifetime) ||
+        !identical(link, _links[entry.ifIndex]) ||
+        !_enabled() ||
+        _disposed) {
+      return;
+    }
+    final decision = CablePolicy.probe(
+      age,
+      _pending.length,
+      _waiting.length,
+      _waiting.any((other) => identical(other.entry, entry)),
+    );
+    if (decision != CableProbe.send) {
+      if (decision == CableProbe.queue) {
         _waiting.add((entry: entry, confirmedAt: entry.confirmedAt));
         _scheduleDrain();
       }
@@ -860,11 +870,13 @@ class CableLinks {
     ];
     if (entries.isEmpty) return;
     final key = '${route.host}:${route.port}';
-    if (ok) {
+    final previous = _failures[key] ?? 0;
+    if (ok && previous == 0) return;
+    final count = CablePolicy.outcome(previous, ok, -1);
+    if (count == 0) {
       _failures.remove(key);
       return;
     }
-    final count = (_failures[key] ?? 0) + 1;
     if (count < 3) {
       _failures[key] = count;
       return;
@@ -883,10 +895,8 @@ class CableLinks {
       final link = _links[ifIndex];
       final last = _evictedPingAt[ifIndex];
       if (link == null || !link.pingable) continue;
-      if (last != null && !last.isAfter(now) &&
-          now.difference(last) < _probeGap) {
-        continue;
-      }
+      final sincePing = last == null ? -1 : now.difference(last).inMicroseconds;
+      if (CablePolicy.outcome(previous, false, sincePing) != 4) continue;
       _evictedPingAt[ifIndex] = now;
       unawaited(_ping(link));
     }

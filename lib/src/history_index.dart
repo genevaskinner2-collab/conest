@@ -1,3 +1,9 @@
+import 'conversation_receipts.dart';
+
+export 'conversation_receipts.dart'
+    show ReceiptState, conversationTransition, aggregateConversation;
+export 'conversation_preview.dart' show ConversationOrder, projectConversation;
+
 /// An index over the controller's immutable lists. Lookups return ordinals
 /// into the supplied list, never a message retained from an older snapshot.
 /// A mutable list (including a view over a caller's list) must always scan.
@@ -102,7 +108,15 @@ final class _FirstRows {
 /// replace that list. Unrelated receipts, profile settings and poll timer
 /// reschedules need no further history scan.
 final class HistoryDeliveryCounts<T extends Object> {
-  HistoryDeliveryCounts({required this.pending, required this.awaiting});
+  HistoryDeliveryCounts({
+    required this.pending,
+    required this.awaiting,
+    this.encode,
+  });
+
+  /// Optional native delivery facts. The callbacks retain compatibility
+  /// with deployments without the receipt symbols.
+  final int Function(T)? encode;
 
   final bool Function(T) pending;
   final bool Function(T) awaiting;
@@ -119,15 +133,83 @@ final class HistoryDeliveryCounts<T extends Object> {
       final known = _counts[rows];
       if (known != null) return known;
     }
+    final facts = encode;
+    final result =
+        (facts == null ? null : countConversationDelivery(rows, facts)) ??
+        _scan(rows);
+    if (immutable) _counts[rows] = result;
+    return result;
+  }
+
+  DeliveryTotals _scan(List<T> rows) {
     var pendingCount = 0;
     var awaitingCount = 0;
     for (final row in rows) {
       if (pending(row)) pendingCount++;
       if (awaiting(row)) awaitingCount++;
     }
-    final result = (pending: pendingCount, awaiting: awaitingCount);
-    if (immutable) _counts[rows] = result;
-    return result;
+    return (pending: pendingCount, awaiting: awaitingCount);
+  }
+
+  /// The owner removed one row and appended its replacement, or appended
+  /// a new row. Duplicate-id cleanup can remove more than one, so rescan
+  /// that case. Restored snapshots retain their own counters.
+  void upserted(List<T> previous, List<T> next, int found) {
+    if (next.isEmpty ||
+        found < -1 ||
+        found >= previous.length ||
+        next.length != previous.length + (found < 0 ? 1 : 0)) {
+      return;
+    }
+    final known = _counts[previous];
+    if (known == null) return;
+    _counts[next] = _change(
+      known,
+      next.length,
+      found < 0 ? null : previous[found],
+      next.last,
+    );
+  }
+
+  /// Carry counts across a single in-place ordinal replacement.
+  void replaced(List<T> previous, List<T> next, int index) {
+    if (index < 0 ||
+        index >= previous.length ||
+        previous.length != next.length) {
+      return;
+    }
+    final known = _counts[previous];
+    if (known == null) return;
+    _counts[next] = _change(known, next.length, previous[index], next[index]);
+  }
+
+  DeliveryTotals _change(
+    DeliveryTotals before,
+    int length,
+    T? removed,
+    T added,
+  ) {
+    final facts = encode;
+    if (facts != null) {
+      final result = changeConversationDelivery(
+        before,
+        length,
+        removed,
+        added,
+        facts,
+      );
+      if (result != null) return result;
+    }
+    return (
+      pending:
+          before.pending +
+          (pending(added) ? 1 : 0) -
+          (removed != null && pending(removed) ? 1 : 0),
+      awaiting:
+          before.awaiting +
+          (awaiting(added) ? 1 : 0) -
+          (removed != null && awaiting(removed) ? 1 : 0),
+    );
   }
 }
 

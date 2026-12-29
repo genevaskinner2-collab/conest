@@ -17,6 +17,59 @@ void main() {
     return directory;
   }
 
+  test(
+    'raw resolution ignores existing portable and legacy device data',
+    () async {
+      final root = await createTempRoot('conest_raw_');
+      final device = await Directory(p.join(root.path, 'device')).create();
+      final legacy = File(p.join(device.path, 'conest.vault'));
+      await legacy.writeAsString('legacy');
+      final normal = AppStorageResolver(
+        rawCanary: false,
+        applicationSupportDirectoryProvider: () async => device,
+        executableDirectoryProvider: () async => root,
+        portableSupportedProvider: () => true,
+      );
+      final portable = await normal.createProfile(
+        mode: AppStorageMode.portable,
+        unlockMode: VaultUnlockMode.keyFile,
+      );
+      final raw = AppStorageResolver(
+        rawCanary: true,
+        applicationSupportDirectoryProvider: () async => device,
+        executableDirectoryProvider: () async => root,
+        portableSupportedProvider: () => true,
+      );
+      expect(
+        (await raw.resolve()).status,
+        AppStorageResolutionStatus.needsSetup,
+      );
+      final rawDevice = await raw.createProfile(
+        mode: AppStorageMode.device,
+        unlockMode: VaultUnlockMode.secureStorage,
+      );
+      expect(rawDevice.automaticStartupChecksEnabled, isFalse);
+      expect(
+        (await raw.resolve()).profile!.dataRoot.path,
+        p.join(device.path, 'raw_canary'),
+      );
+      final rawPortable = await raw.createProfile(
+        mode: AppStorageMode.portable,
+        unlockMode: VaultUnlockMode.keyFile,
+      );
+      expect(rawPortable.dataRoot.path, isNot(portable.dataRoot.path));
+      expect(
+        (await raw.resolve()).profile!.dataRoot.path,
+        rawPortable.dataRoot.path,
+      );
+      expect(
+        (await normal.resolve()).profile!.dataRoot.path,
+        portable.dataRoot.path,
+      );
+      expect(await legacy.readAsString(), 'legacy');
+    },
+  );
+
   test('portable profile takes precedence over default profile', () async {
     final root = await createTempRoot('conest_storage_profile_');
     final executableDir = Directory(p.join(root.path, 'app'))..createSync();

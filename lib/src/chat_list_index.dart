@@ -167,11 +167,63 @@ class ChatListIndex {
       final cached = _previews[chat];
       if (cached != null) return cached;
     }
-    final preview = chat.kind == ConversationKind.group
-        ? _groupPreview(chat)
-        : _directPreview(chat, countUnread: countUnread || cacheable);
+    final group = chat.kind == ConversationKind.group;
+    final includeUnread = group || countUnread || cacheable;
+    ActivityCounters.instance.noteRebuild(
+      group ? 'groupChatSummary' : 'directChatSummary',
+    );
+    // An ordinal can safely be mapped back to a message only while the
+    // source list is immutable. Caller-owned views keep their single pass.
+    final preview =
+        (cacheable ? _project(chat, group) : null) ??
+        (group
+            ? _groupPreview(chat)
+            : _directPreview(chat, countUnread: includeUnread));
     if (cacheable) _previews[chat] = preview;
     return preview;
+  }
+
+  _ChatPreview? _project(ConversationRecord chat, bool group) {
+    final rows = chat.messages;
+    final result = projectConversation(
+      rows,
+      readThrough: chat.lastReadAt?.microsecondsSinceEpoch,
+      facts: (message) {
+        if (!MessengerController._isRenderableMessage(message)) return null;
+        final journal =
+            group &&
+            message.groupHistoryLamport != null &&
+            message.groupHistoryAuthorDeviceId != null &&
+            message.groupHistorySequence != null &&
+            message.groupHistoryEventId != null;
+        return (
+          order: journal
+              ? ConversationOrder.journal
+              : group
+              ? ConversationOrder.legacy
+              : ConversationOrder.direct,
+          key: journal
+              ? message.groupHistoryLamport!
+              : message.createdAt.microsecondsSinceEpoch,
+          arrived: !message.outbound
+              ? message.arrivedAt.microsecondsSinceEpoch
+              : null,
+        );
+      },
+    );
+    if (result == null) return null;
+    final last = result.last;
+    final first = result.firstUnread;
+    return _ChatPreview(
+      last: result.tied
+          ? MessengerController._orderedMessages(chat).lastOrNull
+          : last == null
+          ? null
+          : rows[last],
+      unread: result.unread,
+      readyForTimeline: result.ready,
+      firstUnreadId: result.ready && first != null ? rows[first].id : null,
+    );
   }
 
   // Direct timelines sort by timestamp alone. For a unique maximum there
@@ -180,7 +232,6 @@ class ChatListIndex {
     ConversationRecord chat, {
     required bool countUnread,
   }) {
-    ActivityCounters.instance.noteRebuild('directChatSummary');
     ChatMessage? last;
     var tied = false;
     var unread = 0;
@@ -221,7 +272,6 @@ class ChatListIndex {
   // comparator is transitive within all-journal or all-legacy histories;
   // mixed histories retain the exact existing sort, as do equal keys.
   _ChatPreview _groupPreview(ConversationRecord chat) {
-    ActivityCounters.instance.noteRebuild('groupChatSummary');
     ChatMessage? last;
     bool? orderedHistory;
     var needsSort = false;

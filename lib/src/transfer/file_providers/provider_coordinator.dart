@@ -6,7 +6,11 @@ import 'provider.dart';
 
 typedef _Native = Int64 Function(Int64, Int64, Int64);
 typedef _Step = int Function(int, int, int);
+typedef _DispatchNative = Int64 Function(Int64, Int64, Int64, Int64, Int64);
+typedef _Dispatch = int Function(int, int, int, int, int);
 typedef ProviderWindow = ({int pieces, int timeoutMs});
+
+enum RelayDispatch { stop, waitForChange, initial, stalled, wait }
 
 /// Append only. A provider handoff never supplies a recipient receipt.
 enum ProviderClaimAction {
@@ -19,17 +23,20 @@ enum ProviderClaimAction {
   appendAcceptance,
 }
 
-/// The first opened native library owns both decisions. Libraries which
-/// predate the pair of entry points keep the same bounds in Dart.
+/// The first opened native library owns provider policy. Libraries which
+/// predate an entry point keep its compatibility policy in Dart.
 abstract final class ProviderCoordinator {
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get nativeClaims => _native?.claim != null;
+  static bool get nativeDispatch => _native?.dispatch != null;
 
-  static ({_Step plan, _Step retry, _Step? claim})? _load() {
+  static ({_Step plan, _Step retry, _Step? claim, _Dispatch? dispatch})?
+  _load() {
     const planName = 'conest_provider_plan_v1';
     const retryName = 'conest_provider_retry_v1';
     const claimName = 'conest_provider_claim_v1';
+    const dispatchName = 'conest_provider_dispatch_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -65,9 +72,64 @@ abstract final class ProviderCoordinator {
               claim(7, 0, 0) != ProviderClaimAction.accepted.index)) {
         throw StateError('Provider claim ABI mismatch');
       }
-      return (plan: plan, retry: retry, claim: claim);
+      final dispatch = library.providesSymbol(dispatchName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              dispatchName,
+              isLeaf: true,
+            )
+          : null;
+      if (dispatch != null &&
+          (dispatch(8, 8, 0, 0, 10) != 0 ||
+              dispatch(8, 0, 1, 0, 10) != -1 ||
+              dispatch(8, 0, 0, 0, 10) != -2 ||
+              dispatch(8, 1, 0, 10, 10) != -3 ||
+              dispatch(8, 1, 0, 2, 10) != 8)) {
+        throw StateError('Provider dispatch ABI mismatch');
+      }
+      return (plan: plan, retry: retry, claim: claim, dispatch: dispatch);
     }
     return null;
+  }
+
+  /// [served] counts distinct blocks shipped on any route. The sender
+  /// still requires a separate recipient receipt for final completion.
+  static ({RelayDispatch action, Duration wait}) relayDispatch({
+    required int total,
+    required int served,
+    required bool blocked,
+    required Duration idle,
+    required Duration stall,
+  }) {
+    final elapsed = max(0, idle.inMilliseconds);
+    final threshold = stall.inMilliseconds;
+    final dispatch = _native?.dispatch;
+    final int result;
+    if (dispatch != null) {
+      result = dispatch(total, served, blocked ? 1 : 0, elapsed, threshold);
+    } else if (total <= 0 ||
+        total > 16384 ||
+        served < 0 ||
+        served >= total ||
+        threshold < 0) {
+      result = 0;
+    } else if (blocked) {
+      result = -1;
+    } else if (served == 0) {
+      result = -2;
+    } else {
+      result = elapsed >= threshold ? -3 : threshold - elapsed;
+    }
+    return switch (result) {
+      0 => (action: RelayDispatch.stop, wait: Duration.zero),
+      -1 => (action: RelayDispatch.waitForChange, wait: Duration.zero),
+      -2 => (action: RelayDispatch.initial, wait: Duration.zero),
+      -3 => (action: RelayDispatch.stalled, wait: Duration.zero),
+      > 0 when result <= threshold => (
+        action: RelayDispatch.wait,
+        wait: Duration(milliseconds: result),
+      ),
+      _ => throw StateError('Invalid relay dispatch'),
+    };
   }
 
   /// The vault supplies facts about one cumulative ledger under its write
