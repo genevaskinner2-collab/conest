@@ -1,11 +1,9 @@
 import 'dart:async';
-import 'dart:isolate';
 import 'dart:typed_data';
-
-import 'package:crypto/crypto.dart';
 
 import 'provider.dart';
 import 'provider_coordinator.dart';
+import 'provider_digest.dart';
 
 /// Fresh local grant pinned to an account and an owned storage capability.
 /// Recheck exact authenticated descriptor, recipient, membership, retention,
@@ -69,11 +67,10 @@ final class PieceAttempt {
   Future<T?> wait<T>(Future<T> work) =>
       Future.any<T?>([work, cancelled.then((_) => null)]);
 
-  static String _digest(Uint8List bytes) => sha256.convert(bytes).toString();
-
-  static Future<String> digest(Uint8List bytes) => bytes.length <= 64 * 1024
-      ? Future.value(_digest(bytes))
-      : Isolate.run(() => _digest(bytes));
+  static Future<String> digest(Uint8List bytes) =>
+      bytes.length <= ProviderDigest.inlineLimit
+      ? Future.value(ProviderDigest.name(bytes))
+      : ProviderDigest.onWorker(bytes);
 
   /// Stage an immutable verified copy. The port must consume the one-use
   /// grant immediately before the final side effect, without yielding.

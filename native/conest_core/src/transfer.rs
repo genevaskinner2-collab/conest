@@ -5,6 +5,50 @@ pub const ATTACHMENT_BLOCK_SIZE: u32 = 128 * 1024;
 pub const ATTACHMENT_IROH_BLOCK_SIZE: u32 = 1024 * 1024;
 pub const ATTACHMENT_LAN_BLOCK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
+pub const CHECKPOINT_US: u64 = 2_000_000;
+
+/// Count a verified bitmap without scanning it. This is progress accounting,
+/// not descriptor admission. The controller also admits larger LAN fixtures
+/// whose count still fits the deployed bitmap.
+pub fn covered_bytes(
+    size: u64,
+    block_size: u64,
+    count: u64,
+    covered: u64,
+    has_tail: bool,
+) -> Option<u64> {
+    if size == 0
+        || block_size == 0
+        || block_size > u64::from(ATTACHMENT_LAN_BLOCK_SIZE)
+        || !(1..=16_384).contains(&count)
+        || size.div_ceil(block_size) != count
+        || covered > count
+        || (has_tail && covered == 0)
+        || (!has_tail && covered == count)
+    {
+        return None;
+    }
+    let tail = if has_tail {
+        size - (count - 1) * block_size
+    } else {
+        0
+    };
+    Some((covered - u64::from(has_tail)) * block_size + tail)
+}
+
+/// Only a durable vault publication pays down the file's dirty byte count.
+/// A reversed clock cannot defer a full byte interval.
+pub fn checkpoint_delay_us(received: u64, saved: u64, elapsed_us: i64) -> Option<u64> {
+    let pending = received.checked_sub(saved)?;
+    if pending == 0 {
+        None
+    } else if pending >= CHECKPOINT_BYTES {
+        Some(0)
+    } else {
+        Some(CHECKPOINT_US.saturating_sub(elapsed_us.max(0) as u64))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockLayout {
@@ -54,6 +98,35 @@ impl BlockLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_order_tails_count_only_their_actual_bytes() {
+        for block in [1 << 17, 1 << 20, 1 << 22] {
+            let size = block * 3 + 9;
+            assert_eq!(covered_bytes(size, block, 4, 1, true), Some(9));
+            assert_eq!(covered_bytes(size, block, 4, 1, false), Some(block));
+            assert_eq!(covered_bytes(size, block, 4, 4, true), Some(size));
+            assert_eq!(covered_bytes(size, block, 4, 4, false), None);
+            assert_eq!(covered_bytes(size, block, 4, 0, true), None);
+            assert_eq!(covered_bytes(size, block, 5, 0, false), None);
+            assert_eq!(covered_bytes(block * 4, block, 4, 1, true), Some(block));
+        }
+        assert_eq!(
+            covered_bytes(4 << 30, 4 << 20, 1024, 1024, true),
+            Some(4 << 30)
+        );
+        assert_eq!(covered_bytes(u64::MAX, 1 << 22, 16384, 0, false), None);
+        assert_eq!(covered_bytes(1, 0, 1, 1, true), None);
+    }
+
+    #[test]
+    fn only_durable_bytes_and_elapsed_time_release_a_checkpoint() {
+        assert_eq!(checkpoint_delay_us(1, 1, i64::MAX), None);
+        assert_eq!(checkpoint_delay_us(1, 0, i64::MIN), Some(CHECKPOINT_US));
+        assert_eq!(checkpoint_delay_us(CHECKPOINT_BYTES, 0, i64::MIN), Some(0));
+        assert_eq!(checkpoint_delay_us(CHECKPOINT_BYTES, 1, 1_999_999), Some(1));
+        assert_eq!(checkpoint_delay_us(CHECKPOINT_BYTES, 1, 2_000_000), Some(0));
+    }
 
     #[test]
     fn exact_tail_first_and_resume_offsets_for_every_deployed_size() {

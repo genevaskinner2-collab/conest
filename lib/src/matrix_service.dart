@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 
 import 'matrix_oauth.dart';
 import 'matrix_timeline.dart';
 import 'posix_permissions.dart';
+
+part 'matrix_draft.dart';
 
 /// What [MatrixClientService] needs from the native client; tests supply a
 /// fake.
@@ -26,6 +29,72 @@ abstract interface class MatrixProfileApi implements MatrixNativeApi {
   void dispose();
 }
 
+/// A retry is the same submission only while the text, target and active
+/// membership are unchanged. Keep one local command ID across timeouts.
+final class MatrixTextAttempt {
+  MatrixTextAttempt._(
+    this._client,
+    this._session,
+    this._membership,
+    this._roomId,
+    this.body,
+    this._replyTo,
+    this._editing,
+    this._draftId,
+  );
+
+  final MatrixClientService _client;
+  final Object _session;
+  final Object _membership;
+  final String _roomId;
+  final String body;
+  final String? _replyTo;
+  final String? _editing;
+  bool _busy = false;
+  bool _delivered = false;
+
+  final String? _draftId;
+  late final _id = _draftId ?? _transactionId();
+
+  bool get _current =>
+      identical(_session, _client.sessionIncarnation) &&
+      identical(_membership, _client.roomIncarnation(_roomId));
+
+  Future<String> send() async {
+    if (_busy || _delivered || !_current) {
+      throw StateError('This Matrix message is no longer pending.');
+    }
+    _busy = true;
+    try {
+      final result = await _client._sendText(
+        _roomId,
+        body,
+        replyTo: _replyTo,
+        editing: _editing,
+        transaction: _client._messageCommands ? _id : null,
+      );
+      _delivered = true;
+      return result;
+    } finally {
+      _busy = false;
+    }
+  }
+}
+
+/// A single-use confirmation tied to one Matrix login. A lost response
+/// cannot be retried by resubmitting the same review.
+final class MatrixRoomPlan {
+  MatrixRoomPlan._(this._session, this.owner, this.name, this.invitees);
+
+  final Object _session;
+  final String owner;
+  final String name;
+  final List<String> invitees;
+  bool _submitted = false;
+}
+
+enum MatrixRoomPriority { favorite, normal, low }
+
 class MatrixRoom {
   MatrixRoom({
     required this.roomId,
@@ -37,6 +106,9 @@ class MatrixRoom {
     required this.highlight,
     this.members = 0,
     this.directTargets = const [],
+    this.priority,
+    this.alias,
+    this.public,
   });
 
   factory MatrixRoom.fromJson(Map<String, dynamic> json) => MatrixRoom(
@@ -50,6 +122,9 @@ class MatrixRoom {
     unread: (json['unread'] as num?)?.toInt() ?? 0,
     highlight: (json['highlight'] as num?)?.toInt() ?? 0,
     members: (json['members'] as num?)?.toInt() ?? 0,
+    priority: _priorities[json['priority']],
+    alias: json['alias'] is String ? json['alias'] as String : null,
+    public: json['public'] is bool ? json['public'] as bool : null,
     directTargets: [
       for (final target in json['directTargets'] as List? ?? const [])
         if (target is String) target,
@@ -63,6 +138,19 @@ class MatrixRoom {
   final bool invited;
   final int unread;
   final int highlight;
+  static final _priorities = MatrixRoomPriority.values.asNameMap();
+  final MatrixRoomPriority? priority;
+  final String? alias;
+  final bool? public;
+  late final _name = name.toLowerCase();
+  late final _alias = alias?.toLowerCase();
+  late final _id = roomId.toLowerCase();
+
+  bool matches(String query) =>
+      query.isEmpty ||
+      _name.contains(query) ||
+      (_alias?.contains(query) ?? false) ||
+      (query.startsWith('!') && _id.contains(query));
 
   /// Joined members, as the homeserver last reported.
   final int members;
@@ -109,10 +197,16 @@ class MatrixClientService extends ChangeNotifier {
   Object? _accountChange;
   Object? _revocationTurn;
   int _roomRequestSequence = 0;
+  bool _messageCommands = false;
+  bool _privateRooms = false;
+  bool _localDrafts = false;
+  Future<void> _draftTail = Future.value();
+  bool get canCreatePrivateRoom => _privateRooms && sessionIncarnation != null;
   String? _lastError;
   final Map<String, MatrixRoom> _rooms = {};
   List<MatrixRoom>? _orderedRooms;
   final Map<String, Object> _roomIncarnations = {};
+  final _changingPriority = <Object>{};
   final Map<String, MatrixTimeline> _timelines = {};
   final Map<String, String?> _olderFrom = {};
   final Set<String> _exhausted = {};
@@ -123,6 +217,20 @@ class MatrixClientService extends ChangeNotifier {
   Object? _browserOwner;
   Object? _browserCancelled;
   final _verification = StreamController<Map<String, dynamic>>.broadcast();
+  final _typing = StreamController<Map>.broadcast(sync: true);
+
+  /// No replay and no global redraw. An old subscription cannot follow a
+  /// new login or another membership in the same room.
+  Stream<List<String>> typingNotifications(String roomId, Object membership) =>
+      _typing.stream
+          .where((rooms) =>
+              sessionIncarnation != null &&
+              identical(membership, roomIncarnation(roomId)) &&
+              room(roomId)?.invited == false &&
+              rooms[roomId] is List)
+          .map((rooms) => List.unmodifiable(
+                (rooms[roomId] as List).whereType<String>().take(3),
+              ));
 
   /// Interactive verification: `verification_request` (another session asks
   /// to verify this one) and `verification` with a `state` of `ready`,
@@ -164,8 +272,8 @@ class MatrixClientService extends ChangeNotifier {
   /// Preserve the independent, growable list used by existing callers.
   List<MatrixRoom> get rooms => orderedRooms.toList();
 
-  /// Joined rooms first by unread count, then invites. Timeline notifications
-  /// and filter edits reuse the order of the last accepted room summaries.
+  /// The SDK bridge orders by priority and then unread count, invites last.
+  /// Older builds send an unordered list without tag information.
   List<MatrixRoom> get orderedRooms => _orderedRooms ??= List.unmodifiable(
     _rooms.values.toList()
       ..sort((left, right) {
@@ -388,7 +496,11 @@ class MatrixClientService extends ChangeNotifier {
     try {
       await _persistSession(incarnation);
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
-      await _api.request('start_sync');
+      final started = await _api.request('start_sync');
+      if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
+      _messageCommands = started['messageCommands'] == 1;
+      _privateRooms = started['privateRooms'] == 1;
+      _localDrafts = started['localDrafts'] == 1;
     } catch (_) {
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       rethrow;
@@ -462,9 +574,14 @@ class MatrixClientService extends ChangeNotifier {
     _previewed.clear();
     _pages.clear();
     _session = null;
+    _messageCommands = false;
+    _privateRooms = false;
+    _localDrafts = false;
+    _draftTail = Future.value();
     _orderedRooms = null;
     _rooms.clear();
     _roomIncarnations.clear();
+    _changingPriority.clear();
     _timelines.clear();
     _olderFrom.clear();
     _exhausted.clear();
@@ -530,7 +647,9 @@ class MatrixClientService extends ChangeNotifier {
       _exhausted.remove(entry.key);
       _previewed.remove(entry.key);
     }
-    _orderedRooms = null;
+    _orderedRooms = result['roomOrder'] == 1
+        ? List.unmodifiable(next.values)
+        : null;
     _rooms..clear()..addAll(next);
     _roomIncarnations..clear()..addAll(incarnations);
     _notify();
@@ -652,23 +771,108 @@ class MatrixClientService extends ChangeNotifier {
     return result.future;
   }
 
+  Future<T> _draftTurn<T>(Future<T> Function() work) {
+    final result = _draftTail.then((_) => work());
+    _draftTail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  MatrixRoomDraft? openDraft(String roomId, void Function(bool) onProblem) {
+    final membership = roomIncarnation(roomId);
+    if (!_localDrafts ||
+        sessionIncarnation == null ||
+        membership == null ||
+        room(roomId)?.invited != false) {
+      return null;
+    }
+    final draft = MatrixRoomDraft._(this, roomId, membership, onProblem);
+    unawaited(draft.initial);
+    return draft;
+  }
+
+  MatrixTextAttempt prepareText(
+    String roomId,
+    String body, {
+    String? replyTo,
+    String? editing,
+    MatrixTextAttempt? retry,
+    MatrixRoomDraft? draft,
+  }) {
+    final session = sessionIncarnation;
+    final membership = roomIncarnation(roomId);
+    if (session == null ||
+        membership == null ||
+        room(roomId)?.invited != false ||
+        (replyTo != null && editing != null)) {
+      throw StateError('This Matrix room is unavailable.');
+    }
+    if (retry != null &&
+        identical(retry._client, this) &&
+        retry._current &&
+        !retry._delivered &&
+        retry._roomId == roomId &&
+        retry.body == body &&
+        retry._replyTo == replyTo &&
+        retry._editing == editing) {
+      return retry;
+    }
+    final draftId = draft != null &&
+            identical(draft._client, this) &&
+            draft._roomId == roomId &&
+            replyTo == null &&
+            editing == null
+        ? draft._retryId(body)
+        : null;
+    return MatrixTextAttempt._(
+      this, session, membership, roomId, body, replyTo, editing, draftId,
+    );
+  }
+
   Future<String> sendText(String roomId, String body, {String? replyTo}) =>
-      _sendMessage(roomId, {
-        'msgtype': 'm.text',
-        'body': body,
-        if (replyTo != null)
-          'm.relates_to': {
-            'm.in_reply_to': {'event_id': replyTo},
-          },
-      });
+      _sendText(roomId, body, replyTo: replyTo);
 
   Future<String> edit(String roomId, String eventId, String body) =>
-      _sendMessage(roomId, {
+      _sendText(roomId, body, editing: eventId);
+
+  Future<String> _sendText(
+    String roomId,
+    String body, {
+    String? replyTo,
+    String? editing,
+    String? transaction,
+  }) {
+    if (_messageCommands) {
+      return _sendCommand({
+        'roomId': roomId,
+        'kind': editing != null ? 'edit' : replyTo != null ? 'reply' : 'text',
+        'target': ?(editing ?? replyTo),
+        'body': body,
+        'transaction': ?transaction,
+      });
+    }
+    // Older native libraries only understand raw message-like events.
+    if (editing != null) {
+      return _sendMessage(roomId, {
         'msgtype': 'm.text',
         'body': '* $body',
         'm.new_content': {'msgtype': 'm.text', 'body': body},
-        'm.relates_to': {'rel_type': 'm.replace', 'event_id': eventId},
+        'm.relates_to': {'rel_type': 'm.replace', 'event_id': editing},
       });
+    }
+    return _sendMessage(roomId, {
+      'msgtype': 'm.text',
+      'body': body,
+      if (replyTo != null)
+        'm.relates_to': {
+          'm.in_reply_to': {'event_id': replyTo},
+        },
+    });
+  }
+
+  Future<String> _sendCommand(Map<String, Object?> intent) async {
+    final sent = await _api.request('send_message', intent);
+    return sent['eventId'] as String;
+  }
 
   /// Adds [key] to [eventId], or takes this user's reaction back when it is
   /// already there.
@@ -684,6 +888,14 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   Future<String> react(String roomId, String eventId, String key) async {
+    if (_messageCommands) {
+      return _sendCommand({
+        'roomId': roomId,
+        'kind': 'reaction',
+        'target': eventId,
+        'key': key,
+      });
+    }
     final sent = await _api.request('send_raw', {
       'roomId': roomId,
       'type': 'm.reaction',
@@ -736,20 +948,116 @@ class MatrixClientService extends ChangeNotifier {
   Future<void> markRead(String roomId, String eventId) =>
       _api.request('read_receipt', {'roomId': roomId, 'eventId': eventId});
 
+  Future<void> setRoomPriority(
+    String roomId,
+    Object membership,
+    MatrixRoomPriority expected,
+    MatrixRoomPriority priority,
+  ) async {
+    final current = room(roomId);
+    if (current == null ||
+        current.invited ||
+        current.priority != expected ||
+        !identical(roomIncarnation(roomId), membership) ||
+        !_changingPriority.add(membership)) {
+      throw StateError('The Matrix room changed.');
+    }
+    try {
+      if (expected == priority) return;
+      await _changeRoom('room_priority', {
+        'roomId': roomId,
+        'expected': expected.name,
+        'priority': priority.name,
+      });
+    } finally {
+      _changingPriority.remove(membership);
+    }
+  }
+
   Future<void> join(String roomId) async {
-    await _api.request('join', {'roomId': roomId});
-    await refreshRooms();
+    await _changeRoom('join', {'roomId': roomId});
   }
 
   Future<void> leave(String roomId) async {
-    await _api.request('leave', {'roomId': roomId});
-    await refreshRooms();
+    await _changeRoom('leave', {'roomId': roomId});
+  }
+
+  Future<MatrixRoomPlan> reviewPrivateRoom(String name, String invitees) async {
+    final session = sessionIncarnation;
+    final owner = userId;
+    if (!canCreatePrivateRoom || session == null || owner == null) {
+      throw StateError('The Matrix account is unavailable.');
+    }
+    final result = await _api.request('review_group', {
+      'owner': owner,
+      'name': name.trim(),
+      'invite': invitees
+          .split('\n')
+          .map((id) => id.trim())
+          .where((id) => id.isNotEmpty)
+          .toList(),
+    });
+    if (!identical(session, sessionIncarnation) || result['owner'] != owner) {
+      throw StateError('The Matrix account changed.');
+    }
+    return MatrixRoomPlan._(
+      session,
+      owner,
+      result['name'] as String,
+      List.unmodifiable((result['invite'] as List).cast<String>()),
+    );
+  }
+
+  Future<String> createPrivateRoom(MatrixRoomPlan plan) async {
+    if (!canCreatePrivateRoom ||
+        plan._submitted ||
+        !identical(plan._session, sessionIncarnation) ||
+        plan.owner != userId) {
+      throw StateError('Review the Matrix room details again.');
+    }
+    plan._submitted = true;
+    final result = await _changeRoom('create_group', {
+      'owner': plan.owner,
+      'name': plan.name,
+      'invite': plan.invitees,
+    });
+    final id = result['roomId'] as String;
+    final created = room(id);
+    if (created == null || !created.encrypted || created.invited) {
+      throw StateError('The encrypted Matrix room is not ready.');
+    }
+    return id;
   }
 
   Future<String> createDirectMessage(String userId) async {
-    final created = await _api.request('create_dm', {'userId': userId});
+    final result = await _changeRoom('create_dm', {'userId': userId});
+    return result['roomId'] as String;
+  }
+
+  /// Resolve an explicitly entered room ID or alias with this login's SDK.
+  /// Joining by address never uses the direct-message creation path.
+  Future<String> joinRoomAddress(String address) async {
+    final result = await _changeRoom('join_address', {'address': address});
+    return result['roomId'] as String;
+  }
+
+  Future<Map<String, dynamic>> _changeRoom(
+    String op,
+    Map<String, Object?> arguments,
+  ) async {
+    final session = sessionIncarnation;
+    void requireSession() {
+      if (session == null || !identical(session, sessionIncarnation)) {
+        throw StateError('The Matrix account changed.');
+      }
+    }
+
+    requireSession();
+    final result = await _api.request(op, arguments);
+    requireSession();
     await refreshRooms();
-    return created['roomId'] as String;
+    requireSession();
+    return result;
   }
 
   Future<String?> displayName(String roomId, String userId) async {
@@ -907,6 +1215,8 @@ class MatrixClientService extends ChangeNotifier {
     switch (event['type']) {
       case 'sync':
         _lastError = null;
+        final typing = event['typing'];
+        if (_typing.hasListener && typing is Map) _typing.add(typing);
         _queueRoomRefresh();
       case 'timeline':
         final roomId = event['roomId'];
@@ -1025,6 +1335,7 @@ class MatrixClientService extends ChangeNotifier {
     unawaited(_events.cancel());
     if (_api case final MatrixProfileApi api) api.dispose();
     unawaited(_verification.close());
+    unawaited(_typing.close());
     super.dispose();
   }
 }

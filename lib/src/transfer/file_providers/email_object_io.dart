@@ -1,11 +1,9 @@
 import 'dart:async';
-import 'dart:isolate';
 import 'dart:typed_data';
-
-import 'package:crypto/crypto.dart';
 
 import '../../email/carrier_mail.dart' show maxCarrierMailBytes;
 import 'provider.dart';
+import 'provider_digest.dart';
 
 /// Both ports are pinned to one account and one authenticated descriptor.
 /// Implementations must abort on cancellation and refuse session changes.
@@ -103,17 +101,12 @@ final class EmailObjectIo {
         _active;
   }
 
-  static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
-
-  static Future<String> _backgroundHash(Uint8List bytes) =>
-      Isolate.run(() => _hash(bytes));
-
   Future<Uint8List?> _verify(Uint8List bytes) async {
     if (bytes.length != _length) return null;
     final snapshot = Uint8List.fromList(bytes);
-    final actual = _length <= 64 * 1024
-        ? _hash(snapshot)
-        : await _backgroundHash(snapshot);
+    final actual = _length <= ProviderDigest.inlineLimit
+        ? ProviderDigest.name(snapshot)
+        : await ProviderDigest.onWorker(snapshot);
     return actual == _digest ? snapshot : null;
   }
 

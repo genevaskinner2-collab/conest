@@ -1,15 +1,13 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
-
-import 'package:crypto/crypto.dart';
 
 import '../../matrix_media.dart';
 import '../../matrix_timeline.dart' show MatrixItemKind;
 import 'email_object_io.dart';
 import 'provider.dart';
 import 'provider_coordinator.dart';
+import 'provider_digest.dart';
 import 'xmpp_slot_owner.dart';
 import 'xmpp_slot_read.dart';
 
@@ -121,9 +119,9 @@ final class RetainedProviderSource {
           await file.close();
         }
         if (!current()) return null;
-        final hash = bytes.length <= 64 * 1024
-            ? ProviderSession._digest(bytes)
-            : await ProviderSession._backgroundDigest(bytes);
+        final hash = bytes.length <= ProviderDigest.inlineLimit
+            ? ProviderDigest.name(bytes)
+            : await ProviderDigest.onWorker(bytes);
         return hash == descriptor.digest ? bytes : null;
       } on FileSystemException {
         return null;
@@ -190,9 +188,9 @@ final class ProviderSession {
            // Never return the provider's mutable buffer. Hash large pieces
            // off the UI isolate and recheck policy before committing.
            final bytes = Uint8List.fromList(result);
-           final hash = bytes.length <= 64 * 1024
-               ? _digest(bytes)
-               : await _backgroundDigest(bytes);
+           final hash = bytes.length <= ProviderDigest.inlineLimit
+               ? ProviderDigest.name(bytes)
+               : await ProviderDigest.onWorker(bytes);
            return hash == descriptor.digest ? bytes : null;
          },
        );
@@ -319,9 +317,4 @@ final class ProviderSession {
       _reading = null;
     }
   }
-
-  static String _digest(Uint8List bytes) => sha256.convert(bytes).toString();
-
-  static Future<String> _backgroundDigest(Uint8List bytes) =>
-      Isolate.run(() => _digest(bytes));
 }

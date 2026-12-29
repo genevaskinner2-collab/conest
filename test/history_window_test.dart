@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:conest/src/history_core.dart';
 import 'package:conest/src/sync/history_window.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -16,6 +17,48 @@ HistorySlot slot(
 );
 
 void main() {
+  test(
+    'journal refuses unsent ids and invalid budgets before adopting a generation',
+    () {
+      final expected = Platform.environment['CONEST_HISTORY_RESTORE_NATIVE'];
+      if (expected != null) expect(HistoryCore.restoreNative, expected == '1');
+      final core = HistoryCore();
+      HistoryAction restore({
+        bool issue = false,
+        bool tagged = false,
+        bool cursor = true,
+        int stamp = 10,
+        int taken = 10,
+        int attempt = 1,
+        bool allow = true,
+      }) => core.restore(
+        generation: 19,
+        attempt: attempt,
+        taken: taken,
+        sentUs: stamp,
+        checkpointUs: 10,
+        nowUs: 11,
+        saved: false,
+        issue: issue,
+        cursor: cursor,
+        tagged: tagged,
+        current: true,
+        negotiated: true,
+        allowed: allow,
+      );
+      expect(restore(issue: true, tagged: true), HistoryAction.cancel);
+      expect(restore(issue: true, cursor: false), HistoryAction.cancel);
+      expect(restore(issue: true, attempt: 2), HistoryAction.cancel);
+      expect(restore(stamp: 11), HistoryAction.cancel);
+      expect(restore(taken: 500), HistoryAction.cancel);
+      expect(core.generation, 0);
+      expect(restore(issue: true, allow: false), HistoryAction.ignore);
+      expect(core.generation, 19);
+      expect(restore(tagged: true), HistoryAction.retry);
+      expect(core.nextGeneration(), 20);
+    },
+  );
+
   test('only a new negotiated turn replaces a pending wait', () {
     final expected = Platform.environment['CONEST_HISTORY_WAIT_NATIVE'];
     if (expected != null) expect(HistoryWait.isNative, expected == '1');

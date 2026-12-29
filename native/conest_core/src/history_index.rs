@@ -235,3 +235,142 @@ mod tests {
         assert!(output[..result.length].iter().copied().eq(expected));
     }
 }
+
+/// A read is a prefix of one timeline. Unordered stored rows need no
+/// sorting when their primary keys fully determine the boundary, the
+/// newest read and each sender's newest read. The caller retains messages.
+pub const READ_BATCH: usize = 512;
+pub const READ_SENDERS: usize = 256;
+pub const READ_HEADER: usize = 6;
+pub const READ_LANE: usize = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadFold {
+    Applied,
+    CompareTimeline,
+}
+
+/// Row = timeline key, local arrival (EXCLUDED for outbound), sender slot,
+/// journal/target flags. The six-word header retains row count, ordering,
+/// target seen, latest key, one-based latest ordinal and the clamped local
+/// mark. Each sender keeps first key, last key and one-based last ordinal.
+/// A fallback discards this provisional state without publishing anything.
+pub fn read_prefix(
+    rows: &[[i64; 4]],
+    state: &mut [i64],
+    previous: i64,
+    now: i64,
+    through: i64,
+) -> Option<ReadFold> {
+    use ReadFold::*;
+    let (meta, slots) = state.split_at_mut_checked(READ_HEADER)?;
+    if rows.is_empty()
+        || rows.len() > READ_BATCH
+        || !slots.len().is_multiple_of(READ_LANE)
+        || slots.len() > READ_SENDERS * READ_LANE
+        || !(0..=i32::MAX as i64 - rows.len() as i64).contains(&meta[0])
+        || !(0..=2).contains(&meta[1])
+        || !(0..=1).contains(&meta[2])
+        || !(0..=meta[0]).contains(&meta[4])
+        || !(-MAX_MICROS..=MAX_MICROS).contains(&now)
+        || (previous != EXCLUDED && !(-MAX_MICROS..=MAX_MICROS).contains(&previous))
+    {
+        return None;
+    }
+    if meta[0] == 0 {
+        meta[5] = if through == EXCLUDED { now } else { EXCLUDED };
+    }
+    for &[key, arrival, sender, flags] in rows {
+        if !(0..=3).contains(&flags)
+            || key == EXCLUDED
+            || (arrival != EXCLUDED && !(-MAX_MICROS..=MAX_MICROS).contains(&arrival))
+        {
+            return None;
+        }
+        let order = 1 + (flags & 1);
+        if meta[1] != 0 && meta[1] != order {
+            return Some(CompareTimeline);
+        }
+        meta[1] = order;
+        meta[0] += 1;
+        if flags & 2 != 0 {
+            if meta[2] != 0 || through != key {
+                return Some(CompareTimeline);
+            }
+            meta[2] = 1;
+        } else if key == through {
+            return Some(CompareTimeline);
+        }
+        if arrival <= previous || (through != EXCLUDED && key > through) {
+            continue;
+        }
+        let i = usize::try_from(sender).ok()?.checked_mul(READ_LANE)?;
+        let slot = slots.get_mut(i..)?.get_mut(..READ_LANE)?;
+        if slot[2] == 0 {
+            slot.copy_from_slice(&[key, key, meta[0]]);
+        } else {
+            slot[0] = slot[0].min(key);
+            if slot[1] == key {
+                return Some(CompareTimeline);
+            }
+            if slot[1] < key {
+                slot[1] = key;
+                slot[2] = meta[0];
+            }
+        }
+        if meta[4] != 0 && meta[3] == key {
+            return Some(CompareTimeline);
+        }
+        if meta[4] == 0 || meta[3] < key {
+            meta[3] = key;
+            meta[4] = meta[0];
+        }
+        meta[5] = meta[5].max(arrival.min(now));
+    }
+    Some(Applied)
+}
+
+#[cfg(test)]
+mod read_prefix_tests {
+    use super::{ReadFold::*, *};
+
+    #[test]
+    fn read_up_to_a_journal_position_with_local_arrival_and_individual_recipients() {
+        let mut state = [0; READ_HEADER + READ_LANE * 2];
+        let first = [[8, 999, 0, 1], [3, 10, 0, 1], [4, 8, 1, 1]];
+        let rest = [[2, 20, 0, 1], [6, 9, 0, 3], [5, EXCLUDED, 0, 1]];
+        assert_eq!(read_prefix(&first, &mut state, 7, 17, 6), Some(Applied));
+        assert_eq!(read_prefix(&rest, &mut state, 7, 17, 6), Some(Applied));
+        assert_eq!(state, [6, 2, 1, 6, 5, 17, 2, 6, 5, 4, 4, 3]);
+    }
+
+    #[test]
+    fn mixed_order_tied_boundary_and_duplicate_target_retain_existing_comparison() {
+        for other in [[3, 1, 0, 0], [1, 1, 0, 1], [4, 1, 0, 2]] {
+            let mut state = [0; READ_HEADER + READ_LANE];
+            assert_eq!(
+                read_prefix(&[[3, 1, 0, 2], other], &mut state, EXCLUDED, 5, 3),
+                Some(CompareTimeline)
+            );
+        }
+    }
+
+    #[test]
+    fn unrestricted_read_can_advance_an_empty_inbox_without_receipts() {
+        let mut state = [0; READ_HEADER];
+        assert_eq!(
+            read_prefix(&[[1, EXCLUDED, 0, 0]], &mut state, EXCLUDED, -4, EXCLUDED),
+            Some(Applied)
+        );
+        assert_eq!(state[4], 0);
+        assert_eq!(state[5], -4);
+        assert_eq!(
+            read_prefix(&[[1, 1, i64::MAX, 0]], &mut state, EXCLUDED, 0, 1),
+            Some(CompareTimeline)
+        );
+        assert_eq!(
+            read_prefix(&[[1, 1, i64::MAX, 0]], &mut state, EXCLUDED, 0, EXCLUDED),
+            None
+        );
+    }
+}

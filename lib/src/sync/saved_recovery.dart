@@ -96,3 +96,78 @@ abstract final class SavedReplicaPlan {
     return SavedRecovery.intact;
   }
 }
+
+enum SavedCreation { lock, ordinary, eligible, resume, checkPublished }
+
+abstract final class SavedCreationPlan {
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+  static _Resolve? _bind() {
+    const symbol = 'conest_saved_creation_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library.lookupFunction<Int32 Function(Uint32), _Resolve>(
+        symbol,
+        isLeaf: true,
+      );
+      if (call(1) != 2 ||
+          call(5) != 1 ||
+          call(33) != 3 ||
+          call(35) != 0 ||
+          call(60) != 4 ||
+          call(128) != -1) {
+        throw StateError('Saved creation ABI mismatch');
+      }
+      return call;
+    }
+    return null;
+  }
+
+  static SavedCreation resolve({
+    required bool sandbox,
+    required bool protected,
+    required bool hasVault,
+    required bool identity,
+    required bool evidence,
+    required bool pending,
+    required bool live,
+  }) {
+    final native = _native;
+    if (native != null) {
+      final code = native(
+        (sandbox ? 1 : 0) |
+            (protected ? 2 : 0) |
+            (hasVault ? 4 : 0) |
+            (identity ? 8 : 0) |
+            (evidence ? 16 : 0) |
+            (pending ? 32 : 0) |
+            (live ? 64 : 0),
+      );
+      if (code < 0 || code >= SavedCreation.values.length) {
+        return SavedCreation.lock;
+      }
+      return SavedCreation.values[code];
+    }
+    if (pending) {
+      if (hasVault) {
+        return identity && evidence
+            ? SavedCreation.checkPublished
+            : SavedCreation.lock;
+      }
+      return sandbox && !protected && !identity && !live
+          ? SavedCreation.resume
+          : SavedCreation.lock;
+    }
+    if (identity) return SavedCreation.ordinary;
+    if (protected || evidence || live) return SavedCreation.lock;
+    return sandbox && !hasVault
+        ? SavedCreation.eligible
+        : SavedCreation.ordinary;
+  }
+}

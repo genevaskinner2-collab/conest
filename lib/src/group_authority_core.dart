@@ -35,9 +35,11 @@ typedef _Electorate = ({
 typedef _Authority = ({
   _Decide elect,
   _Decide? change,
+  _Decide? admission,
   _Decide admin,
   _Owner? owner,
   _SignedAccounts? signed,
+  _Decide? accountChange,
 });
 
 _Owner? _loadOwner(DynamicLibrary library) {
@@ -107,12 +109,27 @@ _Authority? _load() {
             change(0x70007, 0x40001, 0x10005, 0x40006, 4, -1, 3) != 0)) {
       throw StateError('Group deputy transition ABI mismatch');
     }
+    const admissionSymbol = 'conest_group_device_admission_v1';
+    final admission = library.providesSymbol(admissionSymbol)
+        ? library.lookupFunction<_Native, _Decide>(
+            admissionSymbol,
+            isLeaf: true,
+          )
+        : null;
+    if (admission != null &&
+        (admission(15, 1, 2, 4, 12, 4, 0) != (4 | (8 << 16)) ||
+            admission(15, 1, 2, 4, 12, 4, 1) != (4 | (8 << 32)) ||
+            admission(15, 1, 2, 4, 12, 4, 2) != 0)) {
+      throw StateError('Group device admission ABI mismatch');
+    }
     return (
       elect: elect,
       change: change,
+      admission: admission,
       admin: admin,
       owner: _loadOwner(library),
       signed: _loadSignedAccounts(library),
+      accountChange: _loadAccountChange(library),
     );
   }
   return null;
@@ -125,8 +142,10 @@ class GroupAuthorityCore {
   static final _Authority? _native = _load();
   static bool get isNative => _native != null;
   static bool get isDeputyChangeNative => _native?.change != null;
+  static bool get isDeviceAdmissionNative => _native?.admission != null;
   static bool get isOwnerNative => _native?.owner != null;
   static bool get isSignedNative => _native?.signed != null;
+  static bool get isAccountChangeNative => _native?.accountChange != null;
   static const adminProjectionDelay = Duration(hours: 24);
   static const _unknown = -0x8000000000000000;
   static const _maxTime = 8640000000000000000;
@@ -314,6 +333,55 @@ class GroupAuthorityCore {
       1 => true,
       _ => throw StateError('Invalid group admin response'),
     };
+  }
+
+  /// One command over the account's verified certificate order. A retained
+  /// bit selects the old identity rather than a new key under the same ID.
+  static ({int current, int retained, int pending}) deviceAdmission({
+    required int listed,
+    required int revoked,
+    required int excluded,
+    required int approved,
+    required int known,
+    required int matching,
+    required bool confirm,
+    required bool compromised,
+  }) {
+    if (listed & ~0xffff != 0 ||
+        (revoked | excluded | approved | known) & ~listed != 0 ||
+        matching & ~known != 0) {
+      throw ArgumentError('Invalid group device evidence');
+    }
+    final admit = _native?.admission;
+    if (admit == null) {
+      final eligible = compromised ? 0 : listed & ~(revoked | excluded);
+      return (
+        current: eligible & (confirm ? approved : matching),
+        retained: confirm ? 0 : eligible & known & ~matching,
+        pending: confirm ? eligible & ~approved : 0,
+      );
+    }
+    final bits = admit(
+      listed,
+      revoked,
+      excluded,
+      approved,
+      known,
+      matching,
+      (confirm ? 1 : 0) | (compromised ? 2 : 0),
+    );
+    final current = bits & 0xffff;
+    final retained = (bits >> 16) & 0xffff;
+    final pending = (bits >> 32) & 0xffff;
+    if (bits >> 48 != 0 ||
+        (current | retained | pending) & (~listed | revoked | excluded) != 0 ||
+        (compromised && bits != 0) ||
+        current & ~(confirm ? approved : matching) != 0 ||
+        retained & ~(confirm ? 0 : known & ~matching) != 0 ||
+        pending & ~(confirm ? listed & ~approved : 0) != 0) {
+      throw StateError('Invalid group device admission response');
+    }
+    return (current: current, retained: retained, pending: pending);
   }
 
   static _Electorate? _electorate(

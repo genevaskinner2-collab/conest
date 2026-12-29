@@ -1,0 +1,188 @@
+import 'dart:ffi';
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+
+import 'native_library.dart' show conestNativeLibraryCandidates;
+
+typedef _NativeResolve = Int32 Function(Pointer<Uint32>, UintPtr);
+typedef _Resolve = int Function(Pointer<Uint32>, int);
+
+/// Identifiers stay local. The verified insertion order numbers each
+/// record after its parents, even when separate branches arrive offline.
+abstract final class GroupAdmissionGraph {
+  static const _batchLimit = 65536;
+  static final _resolve = _load('conest_group_resolution_v1');
+  static final _filter = _load('conest_group_effective_heads_v1', filter: true);
+  static bool get isNative => _resolve != null;
+  static bool get filtersNatively => _filter != null;
+
+  static _Resolve? _load(String symbol, {bool filter = false}) {
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library.lookupFunction<_NativeResolve, _Resolve>(symbol);
+      final probe = calloc<Uint32>(9);
+      try {
+        probe.asTypedList(9).setAll(0, [
+          4,
+          2,
+          filter ? 97 : 33,
+          1,
+          33,
+          1,
+          1,
+          0,
+          0,
+        ]);
+        if (call(probe, 9) != 2 || call(probe, 8) != -1) {
+          throw StateError('Group graph ABI mismatch for $symbol');
+        }
+      } finally {
+        calloc.free(probe);
+      }
+      return call;
+    }
+    return null;
+  }
+
+  /// A single maximal common ancestor can authorize a merge. Several
+  /// incomparable ancestors remain ambiguous regardless of arrival order,
+  /// timestamps or membership versions. At most sixteen heads are signed.
+  static T? authority<T extends Object>(
+    Map<String, T> records,
+    List<String> heads,
+    List<String> Function(T record) parents,
+  ) => _walk(records, heads, parents, null)?.authority;
+
+  /// Exclude branches containing a revoked signature after they diverged.
+  /// The mask is indexed by descending import order, independent of how
+  /// the caller sorted the input. Preserve the caller's order on output.
+  static List<String>? effectiveHeads<T extends Object>(
+    Map<String, T> records,
+    List<String> heads,
+    List<String> Function(T record) parents,
+    bool Function(T record) revoked,
+  ) => _walk(records, heads, parents, revoked)?.effective;
+
+  static ({T? authority, List<String>? effective})? _walk<T extends Object>(
+    Map<String, T> records,
+    List<String> heads,
+    List<String> Function(T record) parents,
+    bool Function(T record)? revoked,
+  ) {
+    final count = records.length;
+    final selected = heads.toSet();
+    if (heads.length < 2 ||
+        heads.length > 16 ||
+        selected.length != heads.length ||
+        !heads.every(records.containsKey)) {
+      return null;
+    }
+    final ids = records.keys.toList(growable: false);
+    final positions = <String, int>{};
+    final call = count > _batchLimit
+        ? null
+        : revoked == null
+        ? _resolve
+        : _filter;
+    var length = 2 + count;
+    for (var i = 0; i < count; i++) {
+      final id = ids[i];
+      final previous = parents(records[id]!);
+      if (previous.length > 16) return null;
+      if (call == null) {
+        if (previous.isEmpty != (i == 0)) return null;
+        for (var j = 0; j < previous.length; j++) {
+          final parent = previous[j];
+          if (!positions.containsKey(parent) || previous.indexOf(parent) != j) {
+            return null;
+          }
+        }
+      }
+      positions[id] = i;
+      length += previous.length;
+    }
+
+    final all = (1 << heads.length) - 1;
+    final order = revoked == null
+        ? heads
+        : (heads.toList()
+            ..sort((a, b) => positions[b]!.compareTo(positions[a]!)));
+    List<String> surviving(int mask) {
+      final kept = {
+        for (final (i, id) in order.indexed)
+          if (mask & (1 << i) != 0) id,
+      };
+      return heads.where(kept.contains).toList();
+    }
+
+    if (call == null) {
+      // Previous binaries and graphs beyond one FFI batch use one reach
+      // mask per record. The high bit marks a dominated common ancestor.
+      final masks = Uint32List(count);
+      for (final (i, id) in order.indexed) {
+        masks[positions[id]!] = 1 << i;
+      }
+      var excluded = 0;
+      T? winner;
+      for (var i = count - 1; i >= 0; i--) {
+        var mask = masks[i];
+        if (mask == 0) continue;
+        final row = records[ids[i]]!;
+        if (revoked != null) {
+          if (mask != all && revoked(row)) excluded |= mask;
+        } else if (mask == all) {
+          if (winner != null) return null;
+          winner = row;
+          mask |= 1 << 16;
+        }
+        for (final parent in parents(row)) {
+          masks[positions[parent]!] |= mask;
+        }
+      }
+      return (
+        authority: winner,
+        effective: revoked == null
+            ? null
+            : surviving(excluded == all ? all : all & ~excluded),
+      );
+    }
+
+    final buffer = calloc<Uint32>(length);
+    try {
+      final words = buffer.asTypedList(length);
+      words[0] = count;
+      words[1] = heads.length;
+      var cursor = 2;
+      for (final id in ids.reversed) {
+        final row = records[id]!;
+        final previous = parents(row);
+        words[cursor++] =
+            previous.length |
+            (selected.contains(id) ? 32 : 0) |
+            (revoked != null && revoked(row) ? 64 : 0);
+        for (final parent in previous) {
+          // A missing reference uses a deliberately out-of-range ordinal.
+          // Rust checks topological order, duplicates and the single root.
+          words[cursor++] = positions[parent] ?? count;
+        }
+      }
+      final ordinal = call(buffer, length);
+      if (ordinal <= 0) return null;
+      if (revoked != null) {
+        if (ordinal > all) return null;
+        return (authority: null, effective: surviving(ordinal));
+      }
+      if (ordinal > count) return null;
+      return (authority: records[ids[ordinal - 1]], effective: null);
+    } finally {
+      calloc.free(buffer);
+    }
+  }
+}

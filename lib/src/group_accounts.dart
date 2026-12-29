@@ -17,6 +17,7 @@ import 'package:crypto/crypto.dart' as hashes;
 
 import 'account/account_model.dart';
 import 'group_account_member.dart';
+import 'group_authority_core.dart';
 import 'models.dart';
 import 'native_ed25519.dart';
 
@@ -73,6 +74,22 @@ class AccountFacts {
       if (listing != null && entry.value <= listing) return true;
     }
     return false;
+  }
+
+  /// Local admission also recognizes a saturated list when all its
+  /// revocations arrived earlier through other, smaller lists. Keep this
+  /// separate from the signed DAG's established import rules.
+  AccountFacts _observed(AccountDeviceList list) {
+    final combined = withList(list);
+    if (combined.compromised || list.revoked.length < maxRevokedDevices) {
+      return combined;
+    }
+    return AccountFacts._(
+      combined.listed,
+      combined.revokeMin,
+      combined.revoked,
+      true,
+    );
   }
 
   AccountFacts withList(AccountDeviceList list) {
@@ -437,9 +454,10 @@ class DeviceListView {
       }
     }
     var changed = false;
-    final facts = state.facts.withList(list);
+    final facts = state.facts._observed(list);
     if (!identical(facts, state.facts)) {
       state.facts = facts;
+      state.checkedPin = null;
       changed = true;
     }
     final current = state.current;
@@ -498,7 +516,7 @@ class DeviceListView {
         (current.version == pinned.version &&
             !identical(current, pinned) &&
             deviceListDigest(current) != entry.listDigest) ||
-        state.facts.compromised ||
+        state.compromisedWith(pinned) ||
         !state.facts.revoked.every(current.revoked.containsKey) ||
         !pinned.revoked.keys.every(current.revoked.containsKey)) {
       return false;
@@ -528,66 +546,87 @@ class DeviceListView {
   Set<String> revoked(String accountId) => facts(accountId).revoked;
   bool compromised(String accountId) => facts(accountId).compromised;
 
-  /// The certificates that are effective for [entry] now: in the newest
-  /// list, not revoked, not excluded, approved when the group confirms new
-  /// devices; none when the account is compromised.
+  /// A signed head can move before its verified list reaches this local
+  /// view. Combine their fork evidence without changing either source.
+  bool compromisedWith(GroupAccountMember entry, PinnedListStore pins) {
+    final state = _accounts[entry.accountId];
+    return state != null &&
+        state.key == entry.accountKeyBase64 &&
+        state.compromisedWith(pins.pinnedListFor(entry));
+  }
+
+  /// The certificates that are effective for [entry] now. Presence comes
+  /// from the newest list. An identity already pinned or seen cannot be
+  /// replaced by a later certificate with different keys.
   List<DeviceCert> effectiveCerts(
     GroupAccountMember entry, {
     required bool confirmNewDevices,
     PinnedListStore? pins,
-  }) {
+  }) => _admission(entry, confirmNewDevices, pins).effective;
+
+  List<DeviceCert> pendingCerts(
+    GroupAccountMember entry, {
+    PinnedListStore? pins,
+  }) => _admission(entry, true, pins).pending;
+
+  ({List<DeviceCert> effective, List<DeviceCert> pending, bool compromised})
+  _admission(GroupAccountMember entry, bool confirm, PinnedListStore? pins) {
     final state = _accounts[entry.accountId];
     final local = state?.current;
-    if (local == null ||
-        state!.key != entry.accountKeyBase64 ||
-        state.facts.compromised) {
-      return const [];
+    if (local == null || state!.key != entry.accountKeyBase64) {
+      return (effective: const [], pending: const [], compromised: false);
     }
-    final effective = <DeviceCert>[];
-    // At restart the signed head can move before its verified lists are
-    // absorbed into the live view. A stale list must not undo an omission.
     final pinned = pins?.pinnedListFor(entry);
-    final list = pinned != null && pinned.version > local.version ? pinned : local;
-    for (final cert in list.devices) {
+    final stale = pinned != null && pinned.version > local.version;
+    final list = stale ? pinned : local;
+    final compromised = state.compromisedWith(pinned);
+    var listed = 0;
+    var revoked = 0;
+    var excluded = 0;
+    var approved = 0;
+    var known = 0;
+    var matching = 0;
+    DeviceCert? prior(String id) => pinned?.deviceFor(id) ?? state.certs[id];
+    for (final (i, cert) in list.devices.indexed) {
+      if (cert.accountId != entry.accountId) continue;
       final id = cert.deviceId;
-      if (cert.accountId != entry.accountId ||
-          state.facts.revoked.contains(id) ||
-          (pinned?.revoked.containsKey(id) ?? false) ||
-          entry.excludedDeviceIds.contains(id)) {
-        continue;
+      final bit = 1 << i;
+      listed |= bit;
+      if (state.facts.revoked.contains(id) ||
+          (pinned?.revoked.containsKey(id) ?? false)) {
+        revoked |= bit;
       }
-      if (confirmNewDevices) {
-        // The resolver and the journal require an exact live-to-pin match.
-        if (entry.approvedDeviceIds.contains(id)) effective.add(cert);
-        continue;
+      if (entry.excludedDeviceIds.contains(id)) excluded |= bit;
+      if (confirm) {
+        if (entry.approvedDeviceIds.contains(id)) approved |= bit;
+      } else {
+        final pin = prior(id);
+        if (pin == null) continue;
+        known |= bit;
+        if (matchesGroupDevicePin(cert, pin)) matching |= bit;
       }
-      // The newest list controls presence. A new key under an existing
-      // device ID cannot replace the signed or previously verified identity.
-      // Keep using that identity until removal, without applying changed
-      // routes or names from the replacement certificate.
-      final known = pinned?.deviceFor(id) ?? state.certs[id];
-      if (known == null) continue;
-      effective.add(matchesGroupDevicePin(cert, known) ? cert : known);
     }
-    return effective;
-  }
-
-  /// Devices listed but waiting for approval (confirm mode).
-  List<DeviceCert> pendingCerts(GroupAccountMember entry) {
-    final state = _accounts[entry.accountId];
-    final list = state?.current;
-    if (list == null ||
-        state!.key != entry.accountKeyBase64 ||
-        state.facts.compromised) {
-      return const [];
+    final admission = GroupAuthorityCore.deviceAdmission(
+      listed: listed,
+      revoked: revoked,
+      excluded: excluded,
+      approved: approved,
+      known: known,
+      matching: matching,
+      confirm: confirm,
+      compromised: compromised,
+    );
+    final effective = <DeviceCert>[];
+    final pending = <DeviceCert>[];
+    for (final (i, cert) in list.devices.indexed) {
+      final bit = 1 << i;
+      if (admission.current & bit != 0) effective.add(cert);
+      if (admission.retained & bit != 0) effective.add(prior(cert.deviceId)!);
+      // A review is bound to the exact live list. Do not offer a stale
+      // review while the local view still trails the signed membership.
+      if (!stale && admission.pending & bit != 0) pending.add(cert);
     }
-    return [
-      for (final cert in list.devices)
-        if (!state.facts.revoked.contains(cert.deviceId) &&
-            !entry.excludedDeviceIds.contains(cert.deviceId) &&
-            !entry.approvedDeviceIds.contains(cert.deviceId))
-          cert,
-    ];
+    return (effective: effective, pending: pending, compromised: compromised);
   }
 
   /// Verifies and merges a cutoff for a revoked device. The signer must be a
@@ -650,6 +689,30 @@ class _AccountState {
   AccountDeviceList? current;
   AccountFacts facts = AccountFacts.empty;
   final cutoffs = <String, AccountCutoff>{};
+
+  // One cached union per account. A new fact set clears the check and
+  // switching pinned lists recomputes it, including on historical reads.
+  AccountDeviceList? checkedPin;
+  bool _forked = false;
+
+  bool compromisedWith(AccountDeviceList? pin) {
+    if (facts.compromised) return true;
+    if (pin == null || identical(pin, current)) return false;
+    if (!identical(pin, checkedPin)) {
+      _forked =
+          pin.revoked.length >= maxRevokedDevices ||
+          pin.devices.any((cert) {
+            final version = facts.revokeMin[cert.deviceId];
+            return version != null && version <= pin.version;
+          }) ||
+          pin.revoked.keys.any((id) {
+            final version = facts.listed[id];
+            return version != null && version >= pin.version;
+          });
+      checkedPin = pin;
+    }
+    return _forked;
+  }
 
   bool canVouch(String deviceId) {
     final cert = current?.deviceFor(deviceId);
@@ -806,13 +869,13 @@ GroupResolution resolveGroup(
   for (final entry in signed.memberAccounts) {
     // Nothing known about this account yet: the signed projection stands.
     if (!view.knows(entry)) continue;
-    final isCompromised = view.factsFor(entry).compromised;
-    if (isCompromised) compromised.add(entry.accountId);
-    final effective = view.effectiveCerts(
+    final admission = view._admission(
       entry,
-      confirmNewDevices: signed.confirmNewDevices,
-      pins: pinnedLists,
+      signed.confirmNewDevices,
+      pinnedLists,
     );
+    if (admission.compromised) compromised.add(entry.accountId);
+    final effective = admission.effective;
     final effectiveIds = {for (final cert in effective) cert.deviceId};
     // Projected devices of this account that stopped being effective.
     for (final profile in signed.memberProfiles) {
@@ -854,7 +917,7 @@ GroupResolution resolveGroup(
       siblings.add(profile);
     }
     if (signed.confirmNewDevices) {
-      for (final cert in view.pendingCerts(entry)) {
+      for (final cert in admission.pending) {
         if (!projected.contains(cert.deviceId)) pending.add(cert.deviceId);
       }
     }

@@ -23,6 +23,7 @@ void registerHistoryRecoveryResumeCases(
     ('at expiry', day, 0, 0),
     ('clock rolled back', -tick, 0, 0),
     ('mixed ages', const Duration(hours: 23), 1, 1),
+    ('invalid journal', tick, 0, 0),
     ('queue only', day - tick, 1, 1),
     ('queue expired', day, 0, 0),
     ('opt out', const Duration(hours: 1), 0, 0),
@@ -51,6 +52,18 @@ void registerHistoryRecoveryResumeCases(
         if (queueOnly) ...{
           'active': const [],
           'waiting': const ['saved'],
+        },
+        if (scenario == 'invalid journal') ...{
+          'active': [
+            for (final slot in active)
+              if (slot['chat'] == 'saved')
+                {...slot, 'issue': true, 'rid': 'req-${'1' * 20}'}
+              else
+                {...slot, 'taken': 500},
+          ],
+          // A malformed writer should not restart a rejected turn via
+          // the queue and silently erase its retry and row budgets.
+          'waiting': [for (final slot in active) slot['chat']],
         },
         if (scenario == 'mixed ages')
           'active': [
@@ -92,7 +105,10 @@ void registerHistoryRecoveryResumeCases(
       });
       final before = restored.ownSyncStatus();
       expect(before.history.allowed, isFalse);
-      expect(before.historyFor(0).active, queueOnly ? 0 : 2);
+      expect(
+        before.historyFor(0).active,
+        queueOnly || scenario == 'invalid journal' ? 0 : 2,
+      );
       expect(before.historyFor(0).waiting, queueOnly ? 1 : 0);
       expect(restored.historyAsksForTesting, 0);
 

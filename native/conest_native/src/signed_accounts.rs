@@ -68,6 +68,51 @@ pub unsafe extern "C" fn conest_group_signed_accounts_v1(
     check(rows, mode).map_or_else(|error| error as i32, |()| 0)
 }
 
+/// Parent counts compare the proposed account with each signed parent.
+/// Roles encode the proposed role in two bits and optional prior role
+/// plus one above them. No keys, identifiers or proof bytes are borrowed.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_account_change_v1(
+    parents: i64,
+    holders: i64,
+    keys: i64,
+    grants: i64,
+    roles: i64,
+    folded: i64,
+    flags: i64,
+) -> i64 {
+    use conest_core::signed_accounts::{AccountChange, ChangeRefusal};
+    if !(1..=LIMIT as i64).contains(&parents)
+        || !(0..=parents).contains(&holders)
+        || !(0..=holders).contains(&keys)
+        || !(0..=holders).contains(&grants)
+        || !(0..=19).contains(&roles)
+        || !(0..=LIMIT as i64).contains(&folded)
+        || !(0..=127).contains(&flags)
+    {
+        return ChangeRefusal::Invalid as i64;
+    }
+    const ROLES: [Role; 4] = [Role::Member, Role::Moderator, Role::Admin, Role::Owner];
+    AccountChange {
+        parents: parents as u8,
+        holders: holders as u8,
+        matching_keys: keys as u8,
+        matching_grants: grants as u8,
+        role: ROLES[(roles & 3) as usize],
+        previous_role: (roles >= 4).then(|| ROLES[((roles >> 2) - 1) as usize]),
+        folded: folded as u8,
+        limited: flags & 1 != 0,
+        banned: flags & 2 != 0,
+        has_grant: flags & 4 != 0,
+        has_upgrade: flags & 8 != 0,
+        changed_pin: flags & 16 != 0,
+        newer_pin: flags & 32 != 0,
+        changed_policy: flags & 64 != 0,
+    }
+    .classify()
+    .map_or_else(|error| error as i64, |change| change as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +120,23 @@ mod tests {
     fn call(words: &[u16], mode: u8) -> i32 {
         // SAFETY: the slice supplies the exact initialized word count.
         unsafe { conest_group_signed_accounts_v1(words.as_ptr(), words.len(), mode) }
+    }
+
+    #[test]
+    fn account_change_rejects_bad_counts_roles_and_impossible_evidence() {
+        use super::conest_group_account_change_v1 as edit;
+        assert_eq!(edit(2, 2, 2, 2, 4, 0, 5), 3);
+        assert_eq!(edit(2, 2, 2, 1, 4, 0, 5), -3);
+        assert_eq!(edit(1, 0, 0, 0, 0, 1, 12), 1);
+        assert_eq!(edit(1, 2, 2, 2, 4, 0, 5), -1);
+        assert_eq!(edit(0, 0, 0, 0, 4, 0, 5), -1);
+        assert_eq!(edit(17, 1, 1, 0, 4, 0, 5), -1);
+        assert_eq!(edit(2, -1, 1, 0, 4, 0, 5), -1);
+        assert_eq!(edit(2, 2, 2, 2, 20, 0, 5), -1);
+        assert_eq!(edit(2, 2, 2, 2, 19, 0, 5), 3);
+        assert_eq!(edit(2, 2, 2, 2, 4, 0, 1), -1);
+        assert_eq!(edit(2, 2, 2, 2, 4, 0, 37), -1);
+        assert_eq!(edit(2, 2, 2, 2, 4, 0, 128), -1);
     }
 
     #[test]

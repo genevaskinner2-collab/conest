@@ -559,12 +559,26 @@ jobs:
           exit 1
       - name: Build Tor's pluggable transports
         run: tool/build_lyrebird.sh android-arm64 build/app/lyrebirdJniLibs/arm64-v8a/liblyrebird.so
+      - name: Reuse the pinned Android TDLib inputs for raw builds
+        if: ${{ inputs.raw_canary && !inputs.isolated_lab }}
+        id: android-tdlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/app/tdlib/.tdlib
+            build/app/tdlib/assets/tdjson-NOTICES.txt
+            build/app/tdlib/jniLibs/arm64-v8a/libtdjson.so
+          key: raw-tdlib-android-${{ runner.os }}-${{ runner.arch }}-${{ env.CON_ANDROID_TARGETS }}-${{ hashFiles('tool/build_tdlib.sh', 'tool/build_tdlib_android.sh') }}
       - name: Build Android TDLib for standard Debug
         if: ${{ !inputs.isolated_lab }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build perl gperf pkg-config libssl-dev zlib1g-dev unzip
-          tool/build_tdlib_android.sh build/app/tdlib "$CON_ANDROID_TARGETS"
+          if [[ '${{ steps.android-tdlib.outputs.cache-hit }}' == true ]]; then
+            tool/build_tdlib_android.sh --verify-only build/app/tdlib "$CON_ANDROID_TARGETS"
+          else
+            sudo apt-get update
+            sudo apt-get install -y build-essential cmake ninja-build perl gperf pkg-config libssl-dev zlib1g-dev unzip
+            tool/build_tdlib_android.sh build/app/tdlib "$CON_ANDROID_TARGETS"
+          fi
           echo 'CONEST_ANDROID_TDLIB=true' >> "$GITHUB_ENV"
       - name: Build isolated debug APK
         env:
@@ -918,10 +932,23 @@ jobs:
           tool/build_lyrebird.sh windows-x64 build/windows/x64/runner/Profile/lyrebird.exe
           mkdir -p dist-stage/conest-debug-windows-x64 dist
           cp -a build/windows/x64/runner/Profile/. dist-stage/conest-debug-windows-x64/
+      - name: Reuse the pinned Windows TDLib inputs for raw builds
+        if: ${{ inputs.raw_canary && !inputs.isolated_lab }}
+        id: windows-tdlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist-stage/conest-debug-windows-x64/tdjson.dll
+            dist-stage/conest-debug-windows-x64/tdjson-NOTICES.txt
+          key: raw-tdlib-windows-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tool/build_tdlib.sh', 'tool/build_tdlib_windows.ps1') }}
       - name: Build Windows TDLib for standard Debug
         if: ${{ !inputs.isolated_lab }}
         shell: pwsh
-        run: ./tool/build_tdlib_windows.ps1 -Destination dist-stage/conest-debug-windows-x64
+        run: |
+          if ('${{ steps.windows-tdlib.outputs.cache-hit }}' -ne 'true') {
+            ./tool/build_tdlib_windows.ps1 -Destination dist-stage/conest-debug-windows-x64
+          }
+          # The ZIP check below inspects both members, including on cache hits.
       - name: Archive Windows debug bundle
         shell: bash
         run: |

@@ -76,6 +76,28 @@ impl Resources {
     }
 }
 
+/// Consent belongs to a single live session. Neither a backward wall-clock
+/// correction nor a suspended clock may lengthen the user's permission.
+pub fn fast_confirmed(previous_us: i64, wall_us: i64, elapsed_us: i64, window_us: i64) -> bool {
+    previous_us >= 0
+        && wall_us >= previous_us
+        && wall_us < window_us
+        && (0..window_us).contains(&elapsed_us)
+}
+
+#[test]
+fn fast_consent_expires_at_the_first_clock_boundary_or_rollback() {
+    const HOUR: i64 = 3_600_000_000;
+    let active = |previous, wall, elapsed| fast_confirmed(previous, wall, elapsed, 6 * HOUR);
+    assert!(active(0, 0, 0));
+    assert!(active(HOUR, 6 * HOUR - 1, 6 * HOUR - 1));
+    assert!(!active(5 * HOUR, HOUR, 5 * HOUR));
+    assert!(!active(0, 0, 6 * HOUR));
+    assert!(!active(0, 6 * HOUR, 0));
+    assert!(!active(0, i64::MIN, 0));
+    assert!(!active(0, i64::MAX, 0));
+}
+
 /// Number of days to include per category, with zero meaning disabled
 /// and 255 meaning unrestricted. The order follows the wire categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,4 +344,258 @@ mod tests {
         assert_eq!(a.intersect(b), b.intersect(a));
         assert_eq!(a.intersect(a), a);
     }
+}
+
+/// A preset is applied only on an explicit choice. Decoding the categories
+/// of a saved preference always uses Explicit, even if its label says Full.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Preferences {
+    Explicit([u8; 6]),
+    Full,
+    ContactsOnly,
+    Independent,
+    Legacy,
+}
+
+impl Preferences {
+    pub fn normalize(self, requested: i64) -> Option<(Scope, u8)> {
+        // Nearest supported choice, breaking ties toward the shorter one.
+        let days = match requested {
+            ..=18 => 7,
+            19..=60 => 30,
+            _ => 90,
+        };
+        let amounts = match self {
+            Self::Explicit(values) => values,
+            Self::Full => [1, 1, 1, 2, 2, 2],
+            Self::ContactsOnly => [0, 0, 0, 2, 2, 0],
+            Self::Independent => [0; 6],
+            Self::Legacy => [1, 0, 0, 2, 2, 2],
+        };
+        let mut limits = [0; 6];
+        for (limit, amount) in limits.iter_mut().zip(amounts) {
+            *limit = match amount {
+                0 => 0,
+                1 => days,
+                2 => 255,
+                _ => return None,
+            };
+        }
+        Some((Scope(limits), days))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edit {
+    Unchanged,
+    Narrow,
+    Confirm,
+    Expand,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryEdit {
+    pub action: Edit,
+    pub pending_days: u8,
+    pub pending_all: bool,
+}
+
+impl Scope {
+    /// This editor must not change an unrelated category, re-enable a
+    /// disabled category or expand a window before storage acknowledges it.
+    pub fn edit_history(
+        self,
+        custom: bool,
+        days: i64,
+        all: bool,
+        confirmed: bool,
+    ) -> Option<HistoryEdit> {
+        let was = self.0[0];
+        let saved = self.0[5];
+        if !custom
+            || !matches!(was, 7 | 30)
+            || !matches!(days, 7 | 30)
+            || (saved != 255 && saved != was)
+            || self.0[1..5].iter().any(|v| !matches!(v, 0 | 255))
+        {
+            return None;
+        }
+        let days = days as u8;
+        let was_all = saved == 255;
+        let action = if days == was && all == was_all {
+            Edit::Unchanged
+        } else if days > was || (all && !was_all) {
+            if confirmed {
+                Edit::Expand
+            } else {
+                Edit::Confirm
+            }
+        } else {
+            Edit::Narrow
+        };
+        Some(HistoryEdit {
+            action,
+            pending_days: was.min(days),
+            pending_all: was_all && all,
+        })
+    }
+}
+
+#[cfg(test)]
+mod preferences_tests {
+    use super::*;
+    #[test]
+    fn normalize_no_implicit_expansion_or_arithmetic_overflow() {
+        for (input, days) in [
+            (i64::MIN, 7),
+            (18, 7),
+            (19, 30),
+            (60, 30),
+            (61, 90),
+            (i64::MAX, 90),
+        ] {
+            let (limits, window) = Preferences::Legacy.normalize(input).unwrap();
+            assert_eq!(window, days);
+            assert_eq!(limits.0, [days, 0, 0, 255, 255, 255]);
+        }
+        assert!(Preferences::Explicit([3; 6]).normalize(1).is_none());
+        assert_eq!(Preferences::Independent.normalize(30).unwrap().0.0, [0; 6]);
+    }
+    #[test]
+    fn mixed_changes_protect_both_ranges_during_a_save() {
+        let active = Scope([30, 0, 0, 255, 255, 30]);
+        let edit = active.edit_history(true, 7, true, false).unwrap();
+        assert_eq!(edit.action, Edit::Confirm);
+        assert_eq!(edit.pending_days, 7);
+        assert!(!edit.pending_all);
+        assert_eq!(
+            active.edit_history(true, 7, true, true).unwrap().action,
+            Edit::Expand
+        );
+        assert_eq!(
+            active.edit_history(true, 7, false, false).unwrap().action,
+            Edit::Narrow
+        );
+        assert_eq!(
+            active.edit_history(true, 30, false, false).unwrap().action,
+            Edit::Unchanged
+        );
+        for bad in [
+            [0; 6],
+            [7, 7, 0, 0, 0, 7],
+            [30, 0, 0, 255, 255, 0],
+            [90, 0, 0, 0, 0, 255],
+        ] {
+            assert!(Scope(bad).edit_history(true, 7, true, true).is_none());
+        }
+        assert!(active.edit_history(false, 7, false, true).is_none());
+        assert!(active.edit_history(true, 90, false, true).is_none());
+    }
+}
+
+/// A complete inbound journal cannot resume by requesting another block.
+/// A legacy byte counter may be absent, but publication always requires a
+/// fresh full-length hash and a live owner after the asynchronous read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileRecovery {
+    Partial,
+    Verify,
+    Hold,
+    Queue,
+    Restart,
+    Promote,
+    Publish,
+}
+
+impl FileRecovery {
+    pub fn restore(
+        size: i64,
+        recorded: i64,
+        total: i64,
+        received: i64,
+        bound: bool,
+        sequential: bool,
+    ) -> Self {
+        if (0..total).contains(&received) {
+            return Self::Partial;
+        }
+        if bound
+            && sequential
+            && size > 0
+            && total > 0
+            && received == total
+            && (recorded == 0 || recorded == size)
+        {
+            Self::Verify
+        } else {
+            Self::Restart
+        }
+    }
+
+    pub fn schedule(
+        current: bool,
+        paused: bool,
+        active: bool,
+        resumed: bool,
+        allowed: bool,
+    ) -> Self {
+        if current && !paused && (!active || resumed) && allowed {
+            Self::Queue
+        } else {
+            Self::Hold
+        }
+    }
+
+    pub fn finish(size: i64, read: i64, current: bool, cached: bool, matches: bool) -> Self {
+        if !current {
+            Self::Hold
+        } else if size <= 0 || read != size || !matches {
+            Self::Restart
+        } else if cached {
+            Self::Publish
+        } else {
+            Self::Promote
+        }
+    }
+}
+
+#[test]
+fn legacy_bitmap_requires_verification_and_never_blind_publication() {
+    use FileRecovery::*;
+    for count in [1, 2, 8192, 16384] {
+        let restore = |bytes, done| FileRecovery::restore(100, bytes, count, done, true, true);
+        assert_eq!(restore(0, count - 1), Partial);
+        assert_eq!(restore(0, count), Verify);
+        assert_eq!(restore(100, count), Verify);
+        assert_eq!(restore(99, count), Restart);
+        assert_eq!(restore(100, count + 1), Restart);
+        assert_eq!(
+            FileRecovery::restore(100, 100, count, count, false, true),
+            Restart
+        );
+        assert_eq!(
+            FileRecovery::restore(100, 100, count, count, true, false),
+            Restart
+        );
+    }
+}
+
+#[test]
+fn stale_or_paused_file_checks_cannot_publish_or_clear_progress() {
+    use FileRecovery::*;
+    for cached in [false, true] {
+        let finish = |read, current, hash| FileRecovery::finish(100, read, current, cached, hash);
+        assert_eq!(finish(99, false, false), Hold);
+        assert_eq!(finish(100, false, true), Hold);
+        assert_eq!(finish(100, true, false), Restart);
+        assert_eq!(finish(101, true, true), Restart);
+        assert_eq!(
+            finish(100, true, true),
+            if cached { Publish } else { Promote }
+        );
+    }
+    assert_eq!(FileRecovery::schedule(true, true, false, true, true), Hold);
+    assert_eq!(FileRecovery::schedule(true, false, true, false, true), Hold);
+    assert_eq!(FileRecovery::schedule(true, false, true, true, false), Hold);
+    assert_eq!(FileRecovery::schedule(true, false, true, true, true), Queue);
 }

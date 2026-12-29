@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'telegram_models.dart';
+import 'telegram_rules.dart';
 
 /// What a plugin may do. Declared by the plugin, shown to the user before
 /// it is installed, and enforced here: a hook is only called when its
@@ -182,40 +183,25 @@ class TelegramRulePlugin implements TelegramPlugin {
     );
   }
 
+  TelegramRules? _incoming;
+  TelegramRules? _outgoing;
+
   @override
   bool hideIncoming(TgMessage message) {
     if (hideWords.isEmpty || message.outgoing) return false;
-    final text = message.content.text.toLowerCase();
-    return hideWords.any(text.contains);
+    final rules = _incoming = TelegramRules.prepare(_incoming, hideWords);
+    return rules.apply(message.content.text) == null;
   }
 
   @override
   String? filterOutgoing(String text) {
-    final lower = text.toLowerCase();
-    if (blockWords.any(lower.contains)) return null;
-    var result = text;
-    for (final (from, to) in replacements) {
-      result = _replaceInsensitive(result, from, to);
-    }
-    return result;
-  }
-
-  static String _replaceInsensitive(String text, String from, String to) {
-    final lower = text.toLowerCase();
-    // Lower-casing can change length for rare scripts; skip those.
-    if (lower.length != text.length) return text;
-    final out = StringBuffer();
-    var index = 0;
-    while (true) {
-      final at = lower.indexOf(from, index);
-      if (at < 0 || out.length > 64 * 1024) break;
-      out
-        ..write(text.substring(index, at))
-        ..write(to);
-      index = at + from.length;
-    }
-    out.write(text.substring(index));
-    return out.toString();
+    if (blockWords.isEmpty && replacements.isEmpty) return text;
+    final rules = _outgoing = TelegramRules.prepare(
+      _outgoing,
+      blockWords,
+      replacements,
+    );
+    return rules.apply(text);
   }
 
   @override
@@ -234,6 +220,7 @@ class TelegramMods {
 
   /// Words that hide incoming messages locally (a built-in filter).
   List<String> hiddenWords;
+  TelegramRules? _hidden;
 
   /// Show "deleted by sender" where a message was deleted. The deleted
   /// content itself is dropped, never kept.
@@ -264,10 +251,8 @@ class TelegramMods {
     // History and search ask about every cached row. Only the word filter
     // needs a lowercased copy of this body. Plugins apply their own rules.
     if (hiddenWords.isNotEmpty) {
-      final text = message.content.text.toLowerCase();
-      if (hiddenWords.any((word) => text.contains(word.toLowerCase()))) {
-        return true;
-      }
+      final rules = _hidden = TelegramRules.prepare(_hidden, hiddenWords);
+      if (rules.apply(message.content.text) == null) return true;
     }
     if (plugins.isEmpty) return false;
     return _with(

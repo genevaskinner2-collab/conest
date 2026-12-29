@@ -22,16 +22,38 @@ enum SyncCategory { messages, media, files, contacts, settings, saved }
 enum SyncAmount { off, recent, all }
 
 class OwnDeviceSyncPrefs {
-  OwnDeviceSyncPrefs({
-    required this.mode,
+  factory OwnDeviceSyncPrefs({
+    required OwnDeviceSyncMode mode,
     required Map<SyncCategory, SyncAmount> categories,
     int windowDays = defaultWindowDays,
-    this.mobileData = false,
-  }) : windowDays = _nearestWindow(windowDays),
-       categories = Map.unmodifiable({
-         for (final category in SyncCategory.values)
-           category: categories[category] ?? SyncAmount.off,
-       });
+    bool mobileData = false,
+  }) {
+    var values = 0;
+    for (final category in SyncCategory.values) {
+      final amount = categories[category] ?? SyncAmount.off;
+      values |= amount.index << (2 * category.index);
+    }
+    return OwnDeviceSyncPrefs._(
+      mode,
+      SyncPolicyCore.preferences(0, values, windowDays),
+      mobileData,
+    );
+  }
+
+  OwnDeviceSyncPrefs._(this.mode, int plan, this.mobileData)
+    : _limits = plan & 0xffffffffffff,
+      windowDays = plan >> 48,
+      categories = Map.unmodifiable({
+        for (final category in SyncCategory.values)
+          category: switch ((plan >> (8 * category.index)) & 255) {
+            0 => SyncAmount.off,
+            255 => SyncAmount.all,
+            final value when value == plan >> 48 => SyncAmount.recent,
+            _ => throw StateError('Invalid category limit'),
+          },
+      });
+
+  final int _limits;
 
   /// The windows on offer: the last week, month or three months.
   static const List<int> windowChoices = [7, 30, 90];
@@ -48,55 +70,54 @@ class OwnDeviceSyncPrefs {
   /// last 30 days of chats and all of Saved, no bytes of files fetched by
   /// themselves, and the other devices' contacts and settings as the
   /// account's own switches say.
-  static final OwnDeviceSyncPrefs legacy = OwnDeviceSyncPrefs(
-    mode: OwnDeviceSyncMode.custom,
-    categories: const {
-      SyncCategory.messages: SyncAmount.recent,
-      SyncCategory.contacts: SyncAmount.all,
-      SyncCategory.settings: SyncAmount.all,
-      SyncCategory.saved: SyncAmount.all,
-    },
+  static final OwnDeviceSyncPrefs legacy = OwnDeviceSyncPrefs._(
+    OwnDeviceSyncMode.custom,
+    SyncPolicyCore.preferences(4, 0, defaultWindowDays),
+    false,
   );
 
-  factory OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode mode) => switch (mode) {
-    OwnDeviceSyncMode.full => OwnDeviceSyncPrefs(
-      mode: mode,
-      categories: const {
-        SyncCategory.messages: SyncAmount.recent,
-        SyncCategory.media: SyncAmount.recent,
-        SyncCategory.files: SyncAmount.recent,
-        SyncCategory.contacts: SyncAmount.all,
-        SyncCategory.settings: SyncAmount.all,
-        SyncCategory.saved: SyncAmount.all,
-      },
-    ),
-    OwnDeviceSyncMode.contactsOnly => OwnDeviceSyncPrefs(
-      mode: mode,
-      categories: const {
-        SyncCategory.contacts: SyncAmount.all,
-        SyncCategory.settings: SyncAmount.all,
-      },
-    ),
-    OwnDeviceSyncMode.independent => OwnDeviceSyncPrefs(
-      mode: mode,
-      categories: const {},
-    ),
-    OwnDeviceSyncMode.custom => legacy,
-  };
+  factory OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode mode) =>
+      mode == OwnDeviceSyncMode.custom
+      ? legacy
+      : _preset(mode, defaultWindowDays, false);
 
-  late final int _limits = _encodeLimits();
+  static OwnDeviceSyncPrefs _preset(
+    OwnDeviceSyncMode mode,
+    int days,
+    bool mobile,
+  ) {
+    final preset = switch (mode) {
+      OwnDeviceSyncMode.full => 1,
+      OwnDeviceSyncMode.contactsOnly => 2,
+      OwnDeviceSyncMode.independent => 3,
+      OwnDeviceSyncMode.custom => throw ArgumentError.value(mode),
+    };
+    return OwnDeviceSyncPrefs._(
+      mode,
+      SyncPolicyCore.preferences(preset, 0, days),
+      mobile,
+    );
+  }
 
-  int _encodeLimits() {
-    var result = 0;
-    for (final category in SyncCategory.values) {
-      final days = switch (amount(category)) {
-        SyncAmount.off => 0,
-        SyncAmount.recent => windowDays,
-        SyncAmount.all => 255,
-      };
-      result |= days << (category.index * 8);
-    }
-    return result;
+  /// Preserve the more restrictive limits until the vault save succeeds.
+  ({bool unchanged, bool expands, bool allowed, int days, bool all})?
+  planHistory(int days, bool all, {bool confirmed = false}) {
+    final bits = SyncPolicyCore.historyEdit(
+      _limits,
+      days,
+      custom: mode == OwnDeviceSyncMode.custom,
+      all: all,
+      confirmed: confirmed,
+    );
+    if (bits == 0) return null;
+    final action = bits & 7;
+    return (
+      unchanged: action == 1,
+      expands: action == 3 || action == 4,
+      allowed: action != 3,
+      days: bits >> 8,
+      all: bits & 8 != 0,
+    );
   }
 
   SyncAmount amount(SyncCategory category) =>
@@ -113,12 +134,7 @@ class OwnDeviceSyncPrefs {
           windowDays: windowDays,
           mobileData: mobileData,
         )
-      : OwnDeviceSyncPrefs(
-          mode: next,
-          categories: OwnDeviceSyncPrefs.forMode(next).categories,
-          windowDays: windowDays,
-          mobileData: mobileData,
-        );
+      : _preset(next, windowDays, mobileData);
 
   /// Any change to one category leaves the presets: the mode is custom.
   OwnDeviceSyncPrefs withCategory(SyncCategory category, SyncAmount amount) =>
@@ -142,14 +158,6 @@ class OwnDeviceSyncPrefs {
     windowDays: windowDays,
     mobileData: allowed,
   );
-
-  static int _nearestWindow(int days) {
-    var best = windowChoices.first;
-    for (final choice in windowChoices) {
-      if ((choice - days).abs() < (best - days).abs()) best = choice;
-    }
-    return best;
-  }
 
   /// What goes in the vault: null when it is the default, so a vault that
   /// never chose reads and writes as before.
@@ -232,7 +240,10 @@ class OwnDeviceScope {
   final OwnDeviceSyncPrefs mine;
   final OwnDeviceSyncPrefs theirs;
 
-  late final int _limits = SyncPolicyCore.intersect(mine._limits, theirs._limits);
+  late final int _limits = SyncPolicyCore.intersect(
+    mine._limits,
+    theirs._limits,
+  );
   int _days(SyncCategory category) => (_limits >> (category.index * 8)) & 255;
 
   SyncAmount amount(SyncCategory category) => switch (_days(category)) {

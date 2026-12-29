@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:conest/src/transfer/block_sources.dart';
 import 'package:conest/src/transfer/route_lifecycle.dart';
 import 'package:conest/src/transfer/route_striper.dart';
+import 'package:conest/src/transport.dart'
+    show AttachmentRange, TransportSendCancelled;
 import 'package:flutter_test/flutter_test.dart';
 
 const _block = 128 * 1024;
@@ -67,6 +70,105 @@ class _Clock {
 }
 
 void main() {
+  test('M38 one relay probe preserves fallback after late or failed LAN', () {
+    var now = DateTime.utc(2026);
+    final routes = RouteStriper<String>(now: () => now);
+    ({bool allow, bool probe}) plan({bool usable = true, bool used = false}) =>
+        routes.relayPlan('lan', lanUsable: usable, probeUsed: used);
+    const direct = (allow: false, probe: false);
+    const probe = (allow: true, probe: true);
+    const fallback = (allow: true, probe: false);
+    expect(plan(usable: false), fallback);
+    expect(plan(), probe);
+    expect(plan(used: true), direct);
+    routes.succeeded(routes.begin('lan', _block));
+    expect(plan(), direct);
+    now = now.add(const Duration(minutes: 3));
+    expect(plan(), direct);
+    now = now.add(const Duration(microseconds: 1));
+    expect(plan(), probe);
+    routes.succeeded(routes.begin('lan', _block));
+    routes.noteLate('lan');
+    expect(plan(used: true), fallback);
+    routes.succeeded(routes.begin('lan', _block));
+    expect(plan(), direct);
+    routes.failed(routes.begin('lan', _block));
+    expect(plan(used: true), fallback);
+    now = now.add(const Duration(seconds: 5));
+    expect(plan(), direct);
+    now = now.subtract(const Duration(minutes: 1));
+    routes.resetRoutes();
+    routes.succeeded(routes.begin('lan', _block));
+    now = now.subtract(const Duration(microseconds: 1));
+    expect(plan(), probe);
+    expect(plan(used: true), direct);
+  });
+
+  test(
+    'M38 an expired range cannot retry after the same block is reissued',
+    () {
+      final block = Uint8List(64);
+      var authorized = true;
+      var mayRetry = true;
+      var charged = 0;
+      final source = AttachmentRange(
+        attachmentId: 'attachment',
+        offset: 131072,
+        bytes: block,
+        sha256Base64: 'digest',
+        beforeHandoff: () => charged++,
+        mayRetry: () => mayRetry,
+      );
+      final old = RangeHandoff(source, () => authorized);
+      expect(identical(old.range.bytes, block), isTrue);
+      expect(old.range.attachmentId, source.attachmentId);
+      expect(old.range.offset, source.offset);
+      expect(old.range.sha256Base64, source.sha256Base64);
+      old.range.beforeHandoff!();
+      old.retire();
+      final fresh = RangeHandoff(source, () => authorized);
+      expect(old.range.mayRetry!(), isFalse);
+      expect(old.range.beforeHandoff!, throwsA(isA<TransportSendCancelled>()));
+      expect(fresh.range.mayRetry!(), isTrue);
+      authorized = false;
+      expect(fresh.range.mayRetry!(), isFalse);
+      expect(
+        fresh.range.beforeHandoff!,
+        throwsA(isA<TransportSendCancelled>()),
+      );
+      expect(charged, 1);
+      authorized = true;
+      mayRetry = false;
+      expect(fresh.range.mayRetry!(), isFalse);
+      fresh.retire();
+    },
+  );
+
+  test(
+    'M38 a synchronous retirement during permission lookup reaches no handoff',
+    () {
+      late RangeHandoff attempt;
+      attempt = RangeHandoff(
+        AttachmentRange(
+          attachmentId: 'id',
+          offset: 0,
+          bytes: Uint8List(1),
+          sha256Base64: 'hash',
+          beforeHandoff: () => fail('retired handoff reached quota'),
+        ),
+        () {
+          attempt.retire();
+          return true;
+        },
+      );
+      expect(
+        attempt.range.beforeHandoff!,
+        throwsA(isA<TransportSendCancelled>()),
+      );
+      expect(attempt.range.mayRetry!(), isFalse);
+    },
+  );
+
   test('M42 native and compatible timers match deployed retry steps', () {
     final required = Platform.environment['CONEST_ROUTE_LIFECYCLE_NATIVE'];
     if (required != null) expect(RouteLifecycle.isNative, required == '1');
@@ -153,6 +255,29 @@ void main() {
     clock.advance(const Duration(seconds: 2));
     expect(events, ['hedge', 'refill']);
     expect(clock.pending, isEmpty);
+  });
+
+  test('M42 an available alternate advances the shared refill only once', () {
+    final clock = _Clock();
+    final wakes = BlockWakeups(elapsedUs: () => clock.us, timer: clock.create);
+    final events = <String>[];
+    wakes.requestRefill(
+      () => events.add('sleeping'),
+      wait: const Duration(seconds: 10),
+    );
+    final stale = clock.pending.single;
+    wakes.scheduleHedge(const Duration(seconds: 15), () => events.add('hedge'));
+    for (var i = 0; i < 32; i++) {
+      wakes.requestRefill(() => events.add('ready'), wait: Duration.zero);
+    }
+    wakes.requestRefill(() => events.add('later'));
+    expect(clock.timers, hasLength(2));
+    stale.callback();
+    clock.advance(Duration.zero);
+    expect(events, ['ready']);
+    expect(clock.pending.single.at, 15000000);
+    clock.advance(const Duration(seconds: 15));
+    expect(events, ['ready', 'hedge']);
   });
 
   test('M42 power changes cancel only the hedge and closure retires both', () {

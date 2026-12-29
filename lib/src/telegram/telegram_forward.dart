@@ -1,4 +1,5 @@
 import 'telegram_client.dart';
+import 'telegram_delivery.dart';
 import 'telegram_dialogs.dart';
 import 'telegram_models.dart';
 
@@ -125,18 +126,13 @@ final class TelegramForward {
     }
     final rows = result['messages'];
     final row = rows is List ? rows.singleOrNull : null;
-    if (result['@type'] != 'messages' ||
-        row is! Map ||
-        row['@type'] != 'message' ||
-        tdDecimalInt(row['chat_id']) != target.id ||
-        (tdDecimalInt(row['id']) ?? 0) <= 0 ||
-        row['is_outgoing'] != true) {
+    if (result['@type'] != 'messages' || row is! Map) {
       return TelegramForwardState.denied;
     }
-    final state = row['sending_state'];
-    if (state == null) return TelegramForwardState.sent;
-    return state is Map && state['@type'] == 'messageSendingStatePending'
-        ? TelegramForwardState.queued
-        : TelegramForwardState.denied;
+    return switch (TelegramDelivery.check(target.id, row)) {
+      TelegramDelivery.sent => TelegramForwardState.sent,
+      TelegramDelivery.pending => TelegramForwardState.queued,
+      _ => TelegramForwardState.denied,
+    };
   }
 }

@@ -1,7 +1,7 @@
 //! Bounded projection of the OAuth user's own profile and server directory.
-//! Only HTTP response bodies for the supported read routes cross this ABI.
+//! Access decisions use status and non-secret metadata only.
 
-use conest_core::discord::{self, Guild, Role};
+use conest_core::discord::{self, Failure, Guild, Role};
 use serde_json::{Value, json};
 
 const MAX_INPUT: usize = 2 * 1024 * 1024;
@@ -29,12 +29,126 @@ fn guild(data: &Value) -> Option<Guild<'_>> {
     })
 }
 
+fn session(row: &Value) -> Option<discord::Session<'_>> {
+    Some(discord::Session {
+        id: row["id"].as_str()?,
+        username: row["username"].as_str()?,
+        application: row["application"].as_str()?,
+        connections: row["connections"].as_bool()?,
+    })
+}
+
+fn request(data: &Value, expected: Option<&str>) -> Option<Value> {
+    use discord::{Access, Block, Exchange, Listing, Read};
+    let action = match data["read"].as_str()? {
+        "authorize" => Read::Authorize,
+        "resume" => Read::Resume,
+        "refresh" => Read::Refresh,
+        "connections" => Read::Connections,
+        "member" => Read::Member(data["guild"].as_str()?),
+        _ => return None,
+    };
+    let guilds = data["guilds"].as_array()?;
+    if guilds.len() > discord::MAX_GUILDS {
+        return None;
+    }
+    let guilds = guilds
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let access = Access {
+        owner: match &data["owner"] {
+            Value::Null => None,
+            row => Some(row.as_str()?),
+        },
+        connections: data["connections"].as_bool()?,
+        can_refresh: data["renewable"].as_bool()?,
+        renew_in_us: match &data["renewIn"] {
+            Value::Null => None,
+            row => Some(row.as_i64()?),
+        },
+        retry_in_us: data["retryIn"].as_i64()?,
+        guilds: &guilds,
+    };
+    Some(match discord::request(&access, expected, action) {
+        Err(block) => json!({"error":match block{
+            Block::Invalid=>"invalid",Block::Expired=>"expired",Block::RateLimited=>"rateLimited",Block::Denied=>"denied"
+        }}),
+        Ok(plan) => {
+            const ME: &str = "/api/v10/users/@me";
+            let exchange = plan.exchange.map(|kind| match kind {
+                Exchange::AuthorizationCode => "authorization_code",
+                Exchange::Refresh => "refresh_token",
+            });
+            let path = match plan.target {
+                Listing::Guilds => format!("{ME}/guilds"),
+                Listing::Connections => format!("{ME}/connections"),
+                Listing::Member(guild) => format!("{ME}/guilds/{guild}/member"),
+            };
+            let query = (plan.target == Listing::Guilds)
+                .then(|| json!({"with_counts":"true","limit":discord::MAX_GUILDS.to_string()}));
+            json!({"exchange":exchange,"identify":plan.identify.then_some(ME),"path":path,"query":query})
+        }
+    })
+}
+
 fn project(data: &Value) -> Option<Value> {
     let expected = match data.get("expected") {
         None | Some(Value::Null) => None,
         Some(id) => Some(id.as_str()?),
     };
     match data["kind"].as_str()? {
+        "capabilities" => Some(json!({
+            "version":1,
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing"]
+        })),
+        "request" => request(data, expected),
+        "sessions" => {
+            use discord::SessionEdit;
+            let source = data["saved"].as_array()?;
+            if source.len() > discord::MAX_SESSIONS {
+                return None;
+            }
+            let saved = source.iter().map(session).collect::<Option<Vec<_>>>()?;
+            let edit = match data["edit"].as_str()? {
+                "open" => SessionEdit::Open,
+                "forget" => SessionEdit::Forget(expected?),
+                "authorize" => SessionEdit::Authorize(session(&data["next"])?),
+                "renew" => SessionEdit::Renew {
+                    expected: expected?,
+                    next: session(&data["next"])?,
+                },
+                _ => return None,
+            };
+            let plan = discord::session_plan(&saved, edit)?;
+            Some(json!({"plan":plan}))
+        }
+        "grant" => {
+            let grant = discord::grant(
+                data["connections"].as_bool()?,
+                data["type"].as_str()?,
+                data["scope"].as_str()?,
+                data["seconds"].as_u64()?,
+            )?;
+            Some(json!({
+                "connections":grant.connections,
+                "renewAfter":grant.renew_after_seconds,
+            }))
+        }
+        "failure" => {
+            let failure = discord::failure(
+                u16::try_from(data["status"].as_u64()?).ok()?,
+                data["exchange"].as_bool()?,
+                data["header"].as_f64(),
+                data["body"].as_f64(),
+            );
+            Some(match failure {
+                Failure::Expired => json!({"error":"expired"}),
+                Failure::Denied => json!({"error":"denied"}),
+                Failure::Limited(delay) => json!({"error":"rateLimited","seconds":delay}),
+                Failure::Unavailable => json!({"error":"unavailable"}),
+            })
+        }
         "directory" => {
             let profile = &data["user"];
             let guilds = data["guilds"].as_array()?;
@@ -52,18 +166,38 @@ fn project(data: &Value) -> Option<Value> {
                 automated,
                 guilds.iter().map(guild).collect::<Option<_>>()?,
             )?;
-            let guilds: Vec<_> = result.guilds.into_iter().map(|g| {
-                let role = match g.role() {
-                    Role::Owner => "owner",
-                    Role::Administrator => "administrator",
-                    Role::Manager => "manager",
-                    Role::Member => "member",
-                };
-                json!({"id":g.id,"name":g.name,"role":role,"members":g.members,"online":g.online,"verified":g.verified,"community":g.community})
-            }).collect();
-            Some(
-                json!({"id":result.id,"username":result.username,"display":result.display,"guilds":guilds}),
-            )
+            let primary = &profile["primary_guild"];
+            let server_tag = result.server_tag(
+                primary["identity_enabled"].as_bool() == Some(true),
+                primary["identity_guild_id"].as_str(),
+                primary["tag"].as_str(),
+            );
+            let badges = profile["public_flags"].as_u64().map(discord::public_badges);
+            let guilds: Vec<_> = result
+                .guilds
+                .into_iter()
+                .map(|g| {
+                    let role = match g.role() {
+                        Role::Owner => "owner",
+                        Role::Administrator => "administrator",
+                        Role::Manager => "manager",
+                        Role::Member => "member",
+                    };
+                    json!({
+                        "id":g.id, "name":g.name, "role":role, "members":g.members,
+                        "online":g.online, "verified":g.verified, "community":g.community,
+                        "created":discord::created_at_ms(g.id),
+                    })
+                })
+                .collect();
+            Some(json!({
+                "id":result.id, "username":result.username, "display":result.display,
+                "guilds":guilds, "created":discord::created_at_ms(result.id),
+                "badges":badges,
+                "accent":profile["accent_color"].as_u64().filter(|v|*v<=0xff_ffff),
+                "locale":profile["locale"].as_str().and_then(discord::locale),
+                "tag":server_tag.map(|(id, tag)| json!({"id":id,"text":tag})),
+            }))
         }
         "connections" => {
             let links = data["connections"].as_array()?;
@@ -83,6 +217,8 @@ fn project(data: &Value) -> Option<Value> {
                             Some(value) => value.as_bool()?,
                         },
                         visibility: link["visibility"].as_u64()?,
+                        friend_sync: link["friend_sync"].as_bool(),
+                        activity: link["show_activity"].as_bool(),
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -92,7 +228,8 @@ fn project(data: &Value) -> Option<Value> {
                 .map(|a| {
                     json!({
                         "provider":a.provider, "name":a.name, "verified":a.verified,
-                        "revoked":a.revoked,"public":a.public
+                        "revoked":a.revoked,"public":a.public,
+                        "friends":a.friend_sync, "activity":a.activity
                     })
                 })
                 .collect();
@@ -166,17 +303,99 @@ pub unsafe extern "C" fn conest_discord_directory_v1(
 mod tests {
     use super::*;
     #[test]
+    fn announce_supported_v1_operations() {
+        let data = project(&json!({"kind":"capabilities"})).unwrap();
+        assert_eq!(data["version"], 1);
+        let features = data["features"].as_array().unwrap();
+        for kind in [
+            "directory",
+            "grant",
+            "connections",
+            "sessions",
+            "request",
+            "badges",
+            "appearance",
+            "sharing",
+        ] {
+            assert!(features.iter().any(|entry| entry == kind));
+        }
+    }
+
+    #[test]
+    fn only_listed_server_routes_can_trigger_renewal() {
+        let mut data = json!({"kind":"request","read":"member","owner":"1","expected":"1",
+           "guild":"4","guilds":["3"],"renewIn":0,"retryIn":0,"renewable":true,"connections":false});
+        assert_eq!(project(&data), Some(json!({"error":"invalid"})));
+        data["guild"] = json!("3");
+        assert_eq!(
+            project(&data),
+            Some(
+                json!({"exchange":"refresh_token","identify":"/api/v10/users/@me","path":"/api/v10/users/@me/guilds/3/member","query":null})
+            )
+        );
+        data["read"] = json!("messages");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
+    fn session_edits_return_only_indexes() {
+        let row =
+            json!({"id":"1","username":"u","application":"100000000000000001","connections":false});
+        let mut data =
+            json!({"kind":"sessions","saved":[row],"expected":"1","edit":"renew","next":row});
+        assert_eq!(project(&data), Some(json!({"plan":[null]})));
+        data["next"]["connections"] = Value::Bool(true);
+        assert!(project(&data).is_none());
+        data["edit"] = json!("forget");
+        assert_eq!(project(&data), Some(json!({"plan":[]})));
+    }
+
+    #[test]
+    fn reject_scope_mismatch_and_bound_retry_advice() {
+        let mut grant = json!({"kind":"grant","type":"Bearer","connections":false,
+            "scope":"identify guilds guilds.members.read","seconds":60});
+        assert_eq!(project(&grant).unwrap()["renewAfter"], 30);
+        grant["connections"] = json!(true);
+        assert!(project(&grant).is_none());
+        let request = json!({"kind":"failure","status":429,"exchange":false,"body":1.1});
+        assert_eq!(
+            project(&request),
+            Some(json!({"error":"rateLimited","seconds":2}))
+        );
+    }
+
+    #[test]
     fn linked_projection_omits_external_ids_and_integration_payloads() {
         let data = json!({"kind":"connections","expected":"1","connections":[{
             "id":"external-account", "name":"me", "type":"github","visibility":0,
-            "verified":true,"integrations":[{"id":"private"}]
+            "verified":true,"friend_sync":true,"integrations":[{"id":"private"}]
         }]});
         assert_eq!(
             project(&data).unwrap(),
             json!({"accounts":[{
-                "provider":"github","name":"me","verified":true,"revoked":false,"public":false
+                "provider":"github","name":"me","verified":true,"revoked":false,"public":false,
+                "friends":true,"activity":null
             }]})
         );
+    }
+
+    #[test]
+    fn ignore_private_flags_and_hide_inactive_server_tags() {
+        let mut data = json!({"kind":"directory","user":{"id":"1","username":"u",
+            "flags":1,"public_flags":64,"locale":"en-GB","accent_color":65280,
+            "primary_guild":{"identity_enabled":true,"tag":"TAG","identity_guild_id":"4"}},
+            "guilds":[{"id":"4","name":"Server","owner":false,"permissions":"8"}]});
+        let out = project(&data).unwrap();
+        assert_eq!(out["badges"], json!(["bravery"]));
+        assert_eq!(out["locale"], "en-GB");
+        assert_eq!(out["accent"], 65280);
+        data["user"]["locale"] = json!("invalid/locale");
+        data["user"]["accent_color"] = json!(0x1000000);
+        let invalid = project(&data).unwrap();
+        assert!(invalid["locale"].is_null() && invalid["accent"].is_null());
+        assert_eq!(out["tag"], json!({"id":"4","text":"TAG"}));
+        data["user"]["primary_guild"]["identity_enabled"] = Value::Null;
+        assert!(project(&data).unwrap()["tag"].is_null());
     }
 
     #[test]

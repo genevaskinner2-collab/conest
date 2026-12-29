@@ -37,6 +37,118 @@ pub enum Refusal {
     DeviceOnly = 10,
 }
 
+/// Facts about one proposed account across all direct parents of a
+/// signed membership record. An admission may be inherited only when
+/// every parent holds the same grant and the proposed key still matches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AccountChange {
+    pub parents: u8,
+    pub holders: u8,
+    pub matching_keys: u8,
+    pub matching_grants: u8,
+    pub role: Role,
+    pub previous_role: Option<Role>,
+    pub folded: u8,
+    pub limited: bool,
+    pub banned: bool,
+    pub has_grant: bool,
+    pub has_upgrade: bool,
+    pub changed_pin: bool,
+    pub newer_pin: bool,
+    pub changed_policy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum Change {
+    New = 0,
+    VerifyFold = 1,
+    Retained = 2,
+    CheckApprovals = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum ChangeRefusal {
+    Invalid = -1,
+    Key = -2,
+    Grant = -3,
+    UnexpectedGrant = -4,
+    UnexpectedUpgrade = -5,
+    Role = -6,
+    Admin = -7,
+    StalePin = -8,
+    Banned = -9,
+    MultipleFolds = -10,
+    Elevated = -11,
+    InvalidNew = -12,
+}
+
+impl AccountChange {
+    pub fn classify(self) -> Result<Change, ChangeRefusal> {
+        use ChangeRefusal as Deny;
+        if !(1..=LIMIT).contains(&usize::from(self.parents))
+            || self.holders > self.parents
+            || self.matching_keys > self.holders
+            || self.matching_grants > self.holders
+            || (!self.has_grant && self.matching_grants != 0)
+            || self.folded as usize > LIMIT
+            || (self.holders != 0 && self.folded != 0)
+            || (self.previous_role.is_none() && (self.changed_policy || self.changed_pin))
+            || (self.newer_pin && !self.changed_pin)
+        {
+            return Err(Deny::Invalid);
+        }
+        if self.holders == 0 {
+            if self.banned {
+                return Err(Deny::Banned);
+            }
+            if self.folded > 1 {
+                return Err(Deny::MultipleFolds);
+            }
+            if self.folded == 1 {
+                // The caller must still check the signed upgrade, inherited
+                // role, certificate and the original device's admission.
+                return Ok(Change::VerifyFold);
+            }
+            if self.limited && self.role != Role::Member {
+                return Err(Deny::Elevated);
+            }
+            if self.has_upgrade || self.has_grant {
+                return Err(Deny::InvalidNew);
+            }
+            return Ok(Change::New);
+        }
+
+        if self.matching_keys != self.holders {
+            return Err(Deny::Key);
+        }
+        if self.holders == self.parents {
+            if self.matching_grants != self.holders {
+                return Err(Deny::Grant);
+            }
+        } else if self.has_grant {
+            return Err(Deny::UnexpectedGrant);
+        }
+        if self.has_upgrade {
+            return Err(Deny::UnexpectedUpgrade);
+        }
+        if let (true, Some(previous)) = (self.limited, self.previous_role) {
+            if self.role != previous {
+                return Err(Deny::Role);
+            }
+            if self.role != Role::Member && (self.changed_pin || self.changed_policy) {
+                return Err(Deny::Admin);
+            }
+            if self.changed_pin && !self.newer_pin {
+                return Err(Deny::StalePin);
+            }
+            return Ok(Change::CheckApprovals);
+        }
+        Ok(Change::Retained)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Account {
     pub role: Role,
@@ -154,6 +266,76 @@ pub fn validate(accounts: &[Account], confirmation: Confirmation) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_account_requires_matching_grants_in_every_parent() {
+        let mut row = AccountChange {
+            parents: 16,
+            holders: 16,
+            matching_keys: 16,
+            matching_grants: 16,
+            has_grant: true,
+            ..Default::default()
+        };
+        assert_eq!(row.classify(), Ok(Change::Retained));
+        row.matching_keys -= 1;
+        assert_eq!(row.classify(), Err(ChangeRefusal::Key));
+        row.matching_grants -= 1;
+        row.matching_keys += 1;
+        assert_eq!(row.classify(), Err(ChangeRefusal::Grant));
+        row.holders -= 1;
+        row.matching_keys -= 1;
+        assert_eq!(row.classify(), Err(ChangeRefusal::UnexpectedGrant));
+        row.has_grant = false;
+        row.matching_grants = 0;
+        assert_eq!(row.classify(), Ok(Change::Retained));
+        row.has_upgrade = true;
+        assert_eq!(row.classify(), Err(ChangeRefusal::UnexpectedUpgrade));
+    }
+
+    #[test]
+    fn an_account_fold_always_requires_separate_proof_verification() {
+        let mut row = AccountChange {
+            parents: 1,
+            limited: true,
+            ..Default::default()
+        };
+        assert_eq!(row.classify(), Ok(Change::New));
+        row.role = Role::Admin;
+        assert_eq!(row.classify(), Err(ChangeRefusal::Elevated));
+        row.folded = 1;
+        assert_eq!(row.classify(), Ok(Change::VerifyFold));
+        row.folded = 2;
+        assert_eq!(row.classify(), Err(ChangeRefusal::MultipleFolds));
+        row.banned = true;
+        assert_eq!(row.classify(), Err(ChangeRefusal::Banned));
+    }
+
+    #[test]
+    fn limited_writers_cannot_replace_admin_policy_or_roll_back_a_pin() {
+        let mut row = AccountChange {
+            parents: 1,
+            holders: 1,
+            matching_keys: 1,
+            matching_grants: 1,
+            has_grant: true,
+            previous_role: Some(Role::Member),
+            limited: true,
+            changed_policy: true,
+            ..Default::default()
+        };
+        assert_eq!(row.classify(), Ok(Change::CheckApprovals));
+        row.changed_pin = true;
+        assert_eq!(row.classify(), Err(ChangeRefusal::StalePin));
+        row.newer_pin = true;
+        assert_eq!(row.classify(), Ok(Change::CheckApprovals));
+        row.role = Role::Moderator;
+        assert_eq!(row.classify(), Err(ChangeRefusal::Role));
+        row.previous_role = Some(Role::Moderator);
+        assert_eq!(row.classify(), Err(ChangeRefusal::Admin));
+        row.limited = false;
+        assert_eq!(row.classify(), Ok(Change::Retained));
+    }
     use Confirmation::*;
 
     fn desk() -> Account {

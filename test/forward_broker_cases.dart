@@ -741,6 +741,52 @@ void registerForwardBrokerCases() {
       },
     );
 
+    test(
+      'same Matrix account rotation replaces only the live session',
+      () async {
+        const kind = TransportKind.matrix;
+        final server = await FakeHomeserver.start();
+        addTearDown(server.close);
+        final vault = _MemoryVaultStore();
+        final native = FakeMatrixNative(FakeMatrixHub());
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          vaultStore: vault,
+          displayName: 'Local',
+          matrixCarrierEnabled: true,
+          matrixNativeApi: native,
+        );
+        addTearDown(local.dispose);
+        await local.signInToMatrix(
+          homeserver: server.url.toString(),
+          user: 'local',
+          password: 'unused',
+        );
+        await local.flushPendingChanges();
+        final first = local.matrixClient!;
+        final budget = local.limiterForTesting(kind)!;
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        vault._snapshot = vault._snapshot.copyWith(matrixSyncToken: 'cursor');
+        await local.initialize();
+        expect(local.matrixClient, same(first));
+        await local.flushPendingChanges();
+        vault._snapshot = vault._snapshot.copyWith(
+          matrixSession: {
+            ...vault._snapshot.matrixSession!,
+            'accessToken': 'rotated',
+          },
+        );
+        await local.initialize();
+        expect(local.matrixClient, isNot(same(first)));
+        expect(first.signedIn, isFalse);
+        await _waitForIroh(() => local.matrixClient!.signedIn);
+        expect(local.matrixClient!.session?['accessToken'], 'rotated');
+        expect(native.ops, isNot(contains('logout')));
+        expect(local.limiterForTesting(kind), same(budget));
+        expect(budget.isResting, isTrue);
+      },
+    );
+
     test('account churn cannot refill the first carrier burst early', () async {
       const kind = TransportKind.matrix;
       final server = await FakeHomeserver.start();
@@ -780,6 +826,59 @@ void registerForwardBrokerCases() {
       expect(await choose('primary'), same(first));
       expect(first.burstIsFull, isFalse);
     });
+
+    test(
+      'same mailbox keeps cursor callbacks until its session rotates',
+      () async {
+        const kind = TransportKind.deltaChat;
+        const address = 'local@normal.test';
+        final server = await FakeMailServer.start();
+        addTearDown(server.close);
+        server.passwords[address] = 'one';
+        final vault = _MemoryVaultStore();
+        final local = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Local',
+          vaultStore: vault,
+          mailConnector: server.connect,
+        );
+        addTearDown(local.dispose);
+        await local.enableOwnEmailCarrier(
+          mail: address,
+          password: 'one',
+          imapHost: 'normal.test',
+          smtpHost: 'normal.test',
+        );
+        await local.flushPendingChanges();
+        final first = local.emailChannel!;
+        final budget = local.limiterForTesting(kind)!;
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        await local.initialize();
+        expect(local.emailChannel, same(first));
+        first.onCursor!(17, 91);
+        expect(local.emailCarrierConfig?.lastUid, 91);
+        await local.flushPendingChanges();
+        server.passwords[address] = 'rotated';
+        vault._snapshot = vault._snapshot.copyWith(
+          carrierAccounts: {
+            ...vault._snapshot.carrierAccounts,
+            kind.name: {
+              ...vault._snapshot.carrierAccounts[kind.name]!,
+              'password': 'rotated',
+            },
+          },
+        );
+        await local.initialize();
+        final rotated = local.emailChannel!;
+        expect(rotated, isNot(same(first)));
+        expect(rotated.config.password, 'rotated');
+        rotated.onCursor!(17, 92);
+        first.onCursor!(17, 93);
+        expect(local.emailCarrierConfig?.lastUid, 92);
+        expect(local.limiterForTesting(kind), same(budget));
+        expect(budget.isResting, isTrue);
+      },
+    );
 
     test('changing a mailbox restores its own server quota and wait', () async {
       const kind = TransportKind.deltaChat;
@@ -951,6 +1050,29 @@ void registerForwardBrokerCases() {
         expect(local.carrierTransport(kind), same(adapter));
         expect(local.limiterForTesting(kind), same(firstTurns));
         await local.flushPendingChanges();
+        server.addAccount('local', 'rotated');
+        local.noteServerSlowDownForTesting(kind, const Duration(minutes: 2));
+        vault._snapshot = vault._snapshot.copyWith(
+          carrierAccounts: {
+            ...vault._snapshot.carrierAccounts,
+            kind.name: {
+              ...vault._snapshot.carrierAccounts[kind.name]!,
+              'password': 'rotated',
+            },
+          },
+        );
+        await local.initialize();
+        await _waitForIroh(
+          () => local.xmppChannel?.state == XmppCarrierState.connected,
+        );
+        expect(original.state, XmppCarrierState.stopped);
+        expect(adapter.channel, isNull);
+        final rotated = local.xmppChannel!;
+        expect(rotated, isNot(same(original)));
+        expect(rotated.config.password, 'rotated');
+        expect(local.limiterForTesting(kind), same(firstTurns));
+        expect(firstTurns.isResting, isTrue);
+        await local.flushPendingChanges();
         vault._snapshot = vault._snapshot.copyWith(
           carrierAccounts: {
             ...vault._snapshot.carrierAccounts,
@@ -965,8 +1087,7 @@ void registerForwardBrokerCases() {
         await _waitForIroh(
           () => local.xmppChannel?.state == XmppCarrierState.connected,
         );
-        expect(original.state, XmppCarrierState.stopped);
-        expect(adapter.channel, isNull);
+        expect(rotated.state, XmppCarrierState.stopped);
         expect(local.carrierTransport(kind), isNot(same(adapter)));
         expect(local.xmppChannel!.config.jid, 'second@xmpp.test');
         expect(local.limiterForTesting(kind), isNot(same(firstTurns)));

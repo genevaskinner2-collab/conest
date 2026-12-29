@@ -17,6 +17,7 @@ import 'nostr_chats_screen.dart';
 import 'radio_chats_screen.dart';
 import 'route_visibility.dart';
 import 'discord_chats_screen.dart';
+import 'discord_directory_screen.dart';
 import 'telegram_chats_screen.dart';
 import 'xmpp_chats_screen.dart';
 import '../radio_chats.dart';
@@ -422,12 +423,17 @@ class DiscordChatSource extends NetworkChatSource {
   String get label => 'Discord';
 
   @override
-  bool get active => controller.discord.client?.signedIn ?? false;
+  bool get active =>
+      controller.discord.client?.signedIn == true ||
+      controller.discord.oauth.directory != null;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) {
     final client = controller.discord.client;
-    if (client == null || !active) return const [];
+    if (client == null) {
+      return discordDirectoryEntries(controller, ownerCurrent: ownerCurrent, view: view);
+    }
+    if (!active) return const [];
     final actor = client.selfId;
     final lifetime = view?.value;
     final channels = client.dms;

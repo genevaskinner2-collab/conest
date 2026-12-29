@@ -31,8 +31,69 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
-pub const JOURNAL_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
-pub const JOURNAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+pub const JOURNAL_CHECKPOINT_BYTES: u64 = conest_core::transfer::CHECKPOINT_BYTES;
+pub const JOURNAL_CHECKPOINT_INTERVAL: Duration =
+    Duration::from_micros(conest_core::transfer::CHECKPOINT_US);
+
+/// Stateless policy shared by the deployed encrypted vault journal and
+/// sender-side progress. No file, key, checkpoint or identity crosses FFI.
+mod checkpoint_api {
+    use conest_core::transfer::{checkpoint_delay_us, covered_bytes};
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_coverage_v1(
+        size: i64,
+        block_size: i64,
+        count: i64,
+        covered: i64,
+        tail: i64,
+    ) -> i64 {
+        if size <= 0 || block_size <= 0 || count <= 0 || covered < 0 || !matches!(tail, 0 | 1) {
+            return -1;
+        }
+        covered_bytes(
+            size as u64,
+            block_size as u64,
+            count as u64,
+            covered as u64,
+            tail == 1,
+        )
+        .map_or(-1, |bytes| bytes as i64)
+    }
+
+    /// -1 is a clean journal, -2 is invalid, zero means flush now.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_checkpoint_us_v1(
+        received: i64,
+        saved: i64,
+        elapsed_us: i64,
+    ) -> i64 {
+        if saved < 0 || received < saved {
+            return -2;
+        }
+        checkpoint_delay_us(received as u64, saved as u64, elapsed_us)
+            .map_or(-1, |delay| delay as i64)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            conest_transfer_checkpoint_us_v1 as delay, conest_transfer_coverage_v1 as bytes,
+        };
+
+        #[test]
+        fn signed_inputs_preserve_sentinels_and_short_tail_lengths() {
+            assert_eq!(bytes(131081, 131072, 2, 1, 1), 9);
+            assert_eq!(bytes(131081, 131072, 2, -1, 1), -1);
+            assert_eq!(bytes(131081, 131072, 2, 1, 2), -1);
+            assert_eq!(delay(0, 0, 0), -1);
+            assert_eq!(delay(0, 1, 0), -2);
+            assert_eq!(delay(1, -1, 0), -2);
+            assert_eq!(delay(1, 0, -1), 2_000_000);
+            assert_eq!(delay(8 << 20, 0, 0), 0);
+        }
+    }
+}
 
 const FRAME_MAGIC: &[u8; 4] = b"CAT2";
 const JOURNAL_MAGIC: &[u8; 4] = b"CAJ2";

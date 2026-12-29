@@ -4,6 +4,16 @@ import 'dart:math' show min;
 import 'models.dart' show PendingAckDelivery, PendingAckKind;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_read_through.dart' show ReadThrough;
+export 'conversation_retry.dart'
+    show
+        RetryAction,
+        RetryKind,
+        planRetry,
+        ReceiptBatch,
+        ReceiptOutcome,
+        finishReceipt;
+
 typedef _Native = Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Select = int Function(int, int, int, int, int, int);
 

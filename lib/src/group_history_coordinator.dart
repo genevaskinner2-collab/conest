@@ -36,6 +36,23 @@ class GroupDeputyClaim {
       identical(replica, _replica) && replica.hasDeputyHeads(_heads);
 }
 
+/// The owner's proposed resolution and its recipients come from one
+/// ordered set of heads. No new proof or revocation may join it in flight.
+class GroupOwnerMerge {
+  GroupOwnerMerge._(this._replica, this.group, this.members, this._current);
+
+  final GroupHistoryReplica _replica;
+  final GroupRecord group;
+  final Set<String> members;
+  final bool Function() _current;
+
+  void _check() {
+    if (!_current()) {
+      throw StateError('The group changed meanwhile; try again.');
+    }
+  }
+}
+
 /// Application bridge for the durable history protocol. All signing writes for
 /// a group are serialized so concurrent sends cannot reuse an author sequence.
 class GroupHistoryCoordinator {
@@ -412,11 +429,14 @@ class GroupHistoryCoordinator {
     GroupHistoryVisibility? visibility,
     void Function(String head)? validateDecision,
     GroupDeputyClaim? deputy,
+    GroupOwnerMerge? merge,
   }) => _prepareMembership(
     given,
     visibility: visibility,
     validateDecision: validateDecision,
     deputy: deputy,
+    merge: merge,
+    validatePublication: merge?._check,
   );
 
   Future<GroupHistoryEvent?> _prepareMembership(
@@ -424,6 +444,7 @@ class GroupHistoryCoordinator {
     GroupHistoryVisibility? visibility,
     void Function(String head)? validateDecision,
     GroupDeputyClaim? deputy,
+    GroupOwnerMerge? merge,
     void Function()? validatePublication,
   }) => _write(given.groupId, () async {
     validatePublication?.call();
@@ -464,8 +485,21 @@ class GroupHistoryCoordinator {
     // only become that owner via a validated account handoff.
     final fork = history.hasConflict;
     final me = identity();
-    if (fork && base.ownerDeviceId != me.deviceId) {
+    if (fork &&
+        (base.ownerDeviceId != me.deviceId ||
+            (merge == null && deputy == null))) {
       throw StateError('Group membership conflict needs owner resolution.');
+    }
+    if (merge != null &&
+        (!fork ||
+            !identical(merge._replica, replica) ||
+            deputy != null ||
+            validateDecision != null ||
+            visibility != null ||
+            merge.group.groupId != base.groupId ||
+            merge.group.membershipVersion != base.membershipVersion ||
+            !GroupMembershipHistory.sameMembership(merge.group, base))) {
+      throw StateError('The group changed meanwhile; try again.');
     }
     // An account that the previous record already holds is written with the
     // boundary that record gave it and without the proof of its fold.
@@ -598,7 +632,8 @@ class GroupHistoryCoordinator {
       proof,
       validateDecision: validateWrite,
     );
-    if (validateDecision != null && result != GroupMembershipImport.accepted) {
+    if ((validateDecision != null || merge != null) &&
+        result != GroupMembershipImport.accepted) {
       throw StateError('This device decision could not be recorded.');
     }
     return proof;
@@ -608,13 +643,26 @@ class GroupHistoryCoordinator {
   Future<bool> hasConflict(String id) =>
       _write(id, () async => (await _replica(id)).membership.hasConflict);
 
-  /// Devices that are members in some head of the signed membership of [id].
-  Future<Set<String>> membersOfHeads(String id) =>
-      _write(id, () async => (await _replica(id)).membership.activeInSomeHead);
-
-  /// The group the owner signs to resolve a fork of [id], or null.
-  Future<GroupRecord?> mergeCandidate(String id) =>
-      _write(id, () async => (await _replica(id)).membership.mergedHeads());
+  /// Capture the signed fork and the owner's session before any signing.
+  Future<GroupOwnerMerge?> ownerMerge(
+    String id, {
+    required bool Function() current,
+  }) => _write(id, () async {
+    final replica = await _replica(id);
+    if (_closed || replica.behind || !current()) return null;
+    final history = replica.membership;
+    final candidate = history.mergedHeads();
+    if (candidate == null || candidate.ownerDeviceId != identity().deviceId) {
+      return null;
+    }
+    final unchanged = replica.membershipGuard();
+    return GroupOwnerMerge._(
+      replica,
+      candidate,
+      Set.unmodifiable(history.activeInSomeHead),
+      () => !_closed && current() && unchanged(),
+    );
+  });
 
   /// Devices admitted by a record whose author is revoked in the local view.
   Future<Set<String>> devicesAdmittedByRevoked(String id) async =>
@@ -648,6 +696,15 @@ class GroupHistoryCoordinator {
       List.unmodifiable(history.heads),
       history.nextVersion,
     );
+  });
+
+  Future<({String grant, String? head})?> departureAuthority(
+    String id,
+    String deviceId,
+    String? accountId,
+  ) => _write(id, () async {
+    final replica = await _replica(id);
+    return _closed ? null : replica.departureAuthority(deviceId, accountId);
   });
 
   /// The current signed membership record of [id], if any.

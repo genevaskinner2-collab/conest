@@ -158,7 +158,9 @@ extension _HistoryRecovery on MessengerController {
         _historyInactive) {
       return;
     }
-    for (final record in _snapshot.historyRecovery.take(maxAccountDevices)) {
+    final journal = _snapshot.historyRecovery;
+    var complete = 0;
+    for (final record in journal.take(maxAccountDevices)) {
       final peer = record['peer'];
       final active = record['active'];
       final waiting = record['waiting'];
@@ -188,12 +190,28 @@ extension _HistoryRecovery on MessengerController {
         continue;
       }
       final slots = <String, _HistoryAsk>{};
+      // Never restart a rejected turn as a fresh queued chat. The writer
+      // emits each subject and each negotiated request id at most once.
+      final claimed = <String>{};
+      final ids = <String>{};
+      final duplicateChats = <String>{};
+      final duplicateIds = <String>{};
+      for (final entry in active.whereType<Map>()) {
+        final chat = entry['chat'];
+        final rid = entry['rid'];
+        if (chat is String && chat.length <= 170 && !claimed.add(chat)) {
+          duplicateChats.add(chat);
+        }
+        if (rid is String && _validHistoryTag(rid) && !ids.add(rid)) {
+          duplicateIds.add(rid);
+        }
+      }
       for (final entry in active) {
         if (entry is! Map) continue;
         final chat = entry['chat'];
         final request = entry['rid'];
         if (entry.containsKey('rid') &&
-            (!_validHistoryTag(request) || !_taggedHistory(peer))) {
+            (!_validHistoryTag(request) || duplicateIds.contains(request))) {
           continue;
         }
         final generation = entry['generation'];
@@ -203,22 +221,12 @@ extension _HistoryRecovery on MessengerController {
         final raw = entry['cursor'];
         if (chat is! String ||
             !_canRequestHistory(chat, peer) ||
-            slots.containsKey(chat) ||
+            duplicateChats.contains(chat) ||
             generation is! int ||
-            generation < 1 ||
-            generation > 0x1fffffffffffff ||
             tries is! int ||
-            tries < 1 ||
-            tries > 3 ||
             stamp is! int ||
             taken is! int ||
-            taken < 0 ||
-            taken >=
-                (chat == 'saved'
-                    ? MessengerController._historyMaxSaved
-                    : MessengerController._historyMaxPerChat) ||
-            entry['issue'] is! bool ||
-            (entry['issue'] == true && tries != 1)) {
+            entry['issue'] is! bool) {
           continue;
         }
         Set<String>? excluded;
@@ -236,19 +244,25 @@ extension _HistoryRecovery on MessengerController {
         final binding = _historyBinding(chat);
         final cursor = raw is Map ? _olderHistoryCursor(raw, null) : null;
         if (raw != null && cursor == null) continue;
-        final since = _recoveryAge(now.microsecondsSinceEpoch, stamp);
-        if (since == null) continue;
-        final decision = _historyCore.recover(
-          generation,
-          tries,
-          since,
-          binding != null && binding == entry['subject'],
-          permitted,
+        final decision = _historyCore.restore(
+          generation: generation,
+          attempt: tries,
+          taken: taken,
+          sentUs: stamp,
+          checkpointUs: at,
+          nowUs: now.microsecondsSinceEpoch,
+          saved: chat == 'saved',
+          issue: entry['issue'] == true,
+          cursor: cursor != null,
+          tagged: request != null,
+          current: binding != null && binding == entry['subject'],
+          negotiated: request != null && _taggedHistory(peer),
+          allowed: permitted,
         );
         if (decision == HistoryAction.cancel) continue;
         _historyTaken[chat] = max(_historyTaken[chat] ?? 0, taken);
         slots[chat] = _HistoryAsk(
-          now.subtract(since),
+          DateTime.fromMicrosecondsSinceEpoch(stamp, isUtc: true),
           cursor,
           tries,
           _historyCore.nextGeneration(),
@@ -260,15 +274,24 @@ extension _HistoryRecovery on MessengerController {
       }
       final queue = waiting
           .whereType<String>()
-          .where((chat) => !slots.containsKey(chat) && _canRequestHistory(chat, peer))
+          .where((chat) => !claimed.contains(chat) && _canRequestHistory(chat, peer))
           .toSet();
       if (slots.isEmpty && queue.isEmpty) continue;
+      if (_historyInactive || !identical(profile, _contactApprovalOwner)) return;
+      if (_historyAsked.containsKey(peer) || _historyScope(peer) != scope) continue;
+      if (slots.length == active.length && queue.length == waiting.length) {
+        complete++;
+      }
       _historyScopes[peer] = scope;
       _historyAsked[peer] = slots.keys.toSet();
       _historyAskedAt[peer] = slots;
       _historyQueue[peer] = queue;
       _recoveringHistory[peer] = at;
     }
+    if (_historyInactive || !identical(profile, _contactApprovalOwner)) return;
+    // The next encrypted save must omit rejected permissions, including
+    // when no other request survived to trigger the usual timeout write.
+    if (complete != journal.length) _historyModified = true;
     _resumeHistoryRecovery(justChecked: permitted);
   }
 

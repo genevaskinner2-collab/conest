@@ -12,6 +12,7 @@ import 'telegram_bridge.dart';
 import 'telegram_client.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
+import 'telegram_notices.dart';
 
 part 'telegram_accounts.dart';
 part 'telegram_notifications.dart';

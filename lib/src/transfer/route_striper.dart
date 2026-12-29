@@ -83,6 +83,30 @@ class RouteStriper<R> {
   List<R> order(Iterable<R> available) {
     final now = _now();
     final routes = available.toSet().toList();
+    // Outbound binary blocks race at most LAN and Iroh. Keep both
+    // eligible for fallback, even when a route is cooling down.
+    if (routes.length == 2 && BlockSchedule.hasNativeRoute) {
+      final a = _state(routes[0]);
+      final b = _state(routes[1]);
+      final reverse = BlockSchedule.secondRouteFirst(
+        firstMeasured: a.samples > 0,
+        firstResting: a.restingUntil?.isAfter(now) == true,
+        firstRate: a.bytesPerSecond,
+        firstLoad: a.inFlight,
+        secondMeasured: b.samples > 0,
+        secondResting: b.restingUntil?.isAfter(now) == true,
+        secondRate: b.bytesPerSecond,
+        secondLoad: b.inFlight,
+      );
+      if (reverse != null) {
+        if (reverse) {
+          final first = routes[0];
+          routes[0] = routes[1];
+          routes[1] = first;
+        }
+        return routes;
+      }
+    }
     double score(R route) {
       final state = _state(route);
       return state.bytesPerSecond / (state.inFlight + 1);
@@ -128,6 +152,27 @@ class RouteStriper<R> {
   }
 
   bool isLate(R route) => _state(route).lateUntil?.isAfter(_now()) == true;
+
+  /// Read the route once: proof of recent delivery, lateness and
+  /// cooldown must refer to the same instant even at a clock boundary.
+  ({bool allow, bool probe}) relayPlan(
+    R lan, {
+    required bool lanUsable,
+    required bool probeUsed,
+  }) {
+    final now = _now();
+    final route = _routes[lan];
+    final last = route?.lastSuccessAt;
+    return BlockSchedule.relayPlan(
+      lanUsable: lanUsable,
+      resting: route?.restingUntil?.isAfter(now) == true,
+      late: route?.lateUntil?.isAfter(now) == true,
+      probeUsed: probeUsed,
+      ageUs: last == null || last.isAfter(now)
+          ? -1
+          : now.difference(last).inMicroseconds,
+    );
+  }
 
   /// Whether [route] delivered a block in the last [within].
   bool deliveredWithin(R route, Duration within) {
@@ -178,6 +223,7 @@ class RouteStriper<R> {
       hedge,
       _turn,
       state.failureRound,
+      ++state.sequence,
     );
   }
 
@@ -185,23 +231,16 @@ class RouteStriper<R> {
   void succeeded(StripeLease<R> lease) {
     if (!_end(lease)) return;
     final state = _state(lease.route);
-    final seconds = _now().difference(lease.startedAt).inMicroseconds / 1e6;
-    if (seconds > 0 && lease.bytes > 0) {
-      state.stats.recordSuccess(
-        _now(),
-        bytes: lease.bytes,
-        took: _now().difference(lease.startedAt),
-      );
-      state.blockSeconds
-        ..add(seconds)
-        ..removeRange(
-          0,
-          state.blockSeconds.length > 32 ? state.blockSeconds.length - 32 : 0,
-        );
-      state.cachedDelay = null;
+    if (lease._sequence > state.lastSuccess) {
+      state.lastSuccess = lease._sequence;
     }
-    if (!(seconds > 0 && lease.bytes > 0)) {
-      state.stats.recordSuccess(_now());
+    final now = _now();
+    final elapsed = now.difference(lease.startedAt);
+    if (elapsed > Duration.zero && lease.bytes > 0) {
+      state.stats.recordSuccess(now, bytes: lease.bytes, took: elapsed);
+      state.addSample(elapsed.inMicroseconds);
+    } else {
+      state.stats.recordSuccess(now);
     }
     state.lateUntil = null;
     _sentBytes += lease.bytes;
@@ -214,7 +253,12 @@ class RouteStriper<R> {
     final state = _state(lease.route);
     // Blocks that were already in flight when it began resting do not
     // make it rest longer.
-    if (lease._failureRound != state.failureRound) return;
+    // A newer block may already have succeeded on this route while an
+    // older timed-out send was draining. Keep the more recent proof.
+    if (lease._failureRound != state.failureRound ||
+        lease._sequence < state.lastSuccess) {
+      return;
+    }
     final now = _now();
     if (state.stats.coolingAt(now)) return;
     state.failureRound++;
@@ -255,11 +299,15 @@ class RouteStriper<R> {
     final state = _state(route);
     final cached = state.cachedDelay;
     if (cached != null) return cached;
-    final times = List<double>.of(state.blockSeconds)..sort();
-    if (times.isEmpty) return _minHedgeDelay;
-    final p90 = times[((times.length - 1) * 0.9).round()];
-    final delay = Duration(microseconds: (p90 * 2 * 1e6).round());
-    return state.cachedDelay = delay > _minHedgeDelay ? delay : _minHedgeDelay;
+    final length = state.blockUs.length;
+    final rank = ((length - 1) * 9 + 5) ~/ 10;
+    // On ordinary fast routes P90 cannot exceed the three-second floor.
+    // Avoid copying and sorting a sample table after every delivered block.
+    if (length == 0 || state.slowSamples < length - rank) {
+      return state.cachedDelay = _minHedgeDelay;
+    }
+    final times = List<int>.of(state.blockUs)..sort();
+    return state.cachedDelay = Duration(microseconds: times[rank] * 2);
   }
 
   /// Whether a block of [bytes] may be sent once more on another route. A
@@ -406,6 +454,7 @@ class StripeLease<R> {
     this.hedge,
     this._turn,
     this._failureRound,
+    this._sequence,
   );
   final R route;
   final int bytes;
@@ -413,6 +462,7 @@ class StripeLease<R> {
   final bool hedge;
   final Object _turn;
   final int _failureRound;
+  final int _sequence;
   bool _ended = false;
 }
 
@@ -425,7 +475,24 @@ class _RouteState {
   DateTime? get restingUntil => stats.cooldownUntil;
   int inFlight = 0;
   int failureRound = 0;
+  int sequence = 0;
+  int lastSuccess = 0;
   DateTime? lateUntil;
-  final List<double> blockSeconds = [];
+  final List<int> blockUs = [];
+  int _nextSample = 0;
+  int slowSamples = 0;
   Duration? cachedDelay;
+
+  void addSample(int elapsedUs) {
+    final floor = RouteStriper._minHedgeDelay.inMicroseconds ~/ 2;
+    if (blockUs.length < 32) {
+      blockUs.add(elapsedUs);
+    } else {
+      if (blockUs[_nextSample] > floor) slowSamples--;
+      blockUs[_nextSample] = elapsedUs;
+      _nextSample = (_nextSample + 1) & 31;
+    }
+    if (elapsedUs > floor) slowSamples++;
+    cachedDelay = null;
+  }
 }

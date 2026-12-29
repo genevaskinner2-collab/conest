@@ -1,7 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:ffi';
 
+import 'package:ffi/ffi.dart';
+
+import 'telegram_native.dart';
 import 'telegram_models.dart';
+
+part 'telegram_bridge_policy.dart';
 
 /// Which Telegram chats this device relays to the account's other devices
 /// (M30 bridge): Saved Messages and chats the user chose. Only message
@@ -223,48 +229,70 @@ class TelegramBridgeInbox {
 
   final Map<String, BridgedChat> chats;
 
+  static final _chatKey = RegExp(r'^-?\d{1,20}$');
+  static final _messageKey = RegExp(r'^\d{1,20}$');
+
   /// Takes a `tgx` [event]; true if it changed anything.
-  bool accept(Map<String, dynamic> event) {
-    final chatId = event['chat'];
-    final id = event['id'];
-    final text = event['text'];
-    final at = DateTime.tryParse(event['at'] is String ? event['at'] : '');
-    if (chatId is! String ||
-        !RegExp(r'^-?\d{1,20}$').hasMatch(chatId) ||
-        id is! String ||
-        !RegExp(r'^\d{1,20}$').hasMatch(id) ||
-        text is! String ||
-        text.isEmpty ||
-        text.length > maxBridgeTextChars ||
-        at == null) {
-      return false;
-    }
-    var chat = chats[chatId];
-    if (chat == null) {
-      if (chats.length >= maxChats) return false;
-      chat = chats[chatId] = BridgedChat(id: chatId, title: '');
-    }
-    final outgoing = event['out'] == true;
-    final now = DateTime.now().toUtc();
-    final added = chat._insert(
-      BridgedMessage(
-        id: id,
-        from: tdText(event['from'], 100),
-        text: text,
-        // No time from another device's clock lies ahead of this one's.
-        at: at.isAfter(now) ? now : at.toUtc(),
-        outgoing: outgoing,
-      ),
-    );
-    if (!added) return false;
-    if (chat.messages.last.id == id) {
-      final title = event['title'];
-      if (title is String && title.isNotEmpty) {
-        chat.title = tdText(title, maxTelegramNameChars);
+  bool accept(Map<String, dynamic> event) => acceptBatch([event]);
+
+  /// Apply the bounded envelope in original order within each chat. A
+  /// newly admitted chat reserves its slot in arrival order across chats.
+  bool acceptBatch(Iterable<Object?> items) {
+    final groups = <BridgedChat, List<_BridgeDelivery>>{};
+    for (final item in items.take(TelegramBridgeBatcher.maxReceivedItems)) {
+      if (item is! Map<String, dynamic>) continue;
+      final chatId = item['chat'];
+      final id = item['id'];
+      final text = item['text'];
+      final raw = item['at'];
+      if (chatId is! String ||
+          !_chatKey.hasMatch(chatId) ||
+          id is! String ||
+          !_messageKey.hasMatch(id) ||
+          text is! String ||
+          text.isEmpty ||
+          text.length > maxBridgeTextChars ||
+          raw is! String) {
+        continue;
       }
-      chat.saved = event['saved'] == true;
+      final at = DateTime.tryParse(raw);
+      if (at == null) continue;
+      var chat = chats[chatId];
+      if (chat == null) {
+        if (chats.length >= maxChats) continue;
+        chat = chats[chatId] = BridgedChat(id: chatId, title: '');
+      }
+      final now = DateTime.now().toUtc();
+      (groups[chat] ??= []).add((
+        message: BridgedMessage(
+          id: id,
+          from: tdText(item['from'], 100),
+          text: text,
+          at: at.isAfter(now) ? now : at.toUtc(),
+          outgoing: item['out'] == true,
+        ),
+        title: tdText(item['title'], maxTelegramNameChars),
+        saved: item['saved'] == true,
+      ));
     }
-    return true;
+    var changed = false;
+    for (final entry in groups.entries) {
+      final chat = entry.key;
+      final native = TelegramBridgePolicy._merge(chat, entry.value);
+      if (native != null) {
+        changed |= native;
+        continue;
+      }
+      for (final item in entry.value) {
+        if (!chat._insert(item.message)) continue;
+        changed = true;
+        if (chat.messages.last.id == item.message.id) {
+          if (item.title.isNotEmpty) chat.title = item.title;
+          chat.saved = item.saved;
+        }
+      }
+    }
+    return changed;
   }
 
   Map<String, Object?> toJson() => {
@@ -303,37 +331,46 @@ class TelegramBridgeInbox {
         title: tdText(raw['title'], maxTelegramNameChars),
         saved: raw['saved'] == true,
       );
-      final ids = <String>{};
       for (final m in (raw['messages'] as List).take(maxMessagesPerChat)) {
-        if (m is! Map ||
-            m['id'] is! String ||
-            m['text'] is! String ||
-            DateTime.tryParse('${m['at']}') == null ||
-            !ids.add(m['id'] as String)) {
-          continue;
-        }
+        if (m is! Map || m['id'] is! String || m['text'] is! String) continue;
+        final at = DateTime.tryParse('${m['at']}');
+        if (at == null) continue;
         chat.messages.add(
           BridgedMessage(
             id: m['id'] as String,
             from: tdText(m['from'], 100),
             text: tdText(m['text'], maxBridgeTextChars),
-            at: DateTime.parse('${m['at']}').toUtc(),
+            at: at.toUtc(),
             outgoing: m['out'] == true,
           ),
         );
       }
-      chat.messages.sort(BridgedMessage._compare);
       final unreadIds = raw['unreadIds'];
-      if (unreadIds is List) {
-        final pending = unreadIds.take(maxMessagesPerChat).toSet();
-        chat._outOfOrder = true;
-        for (final row in chat.messages) {
-          if (!row.outgoing && pending.contains(row.id)) {
-            chat._unread.add(row.id);
+      final pending = unreadIds is List
+          ? unreadIds.take(maxMessagesPerChat).toSet()
+          : null;
+      final count = raw['unread'];
+      final legacy = count is int && count > 0 ? count : 0;
+      final merged = TelegramBridgePolicy._merge(
+        chat,
+        const [],
+        restoredIds: pending,
+        legacyUnread: pending == null ? legacy : null,
+      );
+      if (merged == null) {
+        final ids = <String>{};
+        chat.messages.removeWhere((m) => !ids.add(m.id));
+        chat.messages.sort(BridgedMessage._compare);
+        if (pending != null) {
+          chat._outOfOrder = true;
+          for (final row in chat.messages) {
+            if (!row.outgoing && pending.contains(row.id)) {
+              chat._unread.add(row.id);
+            }
           }
+        } else {
+          chat.unread = legacy;
         }
-      } else {
-        chat.unread = raw['unread'] is int ? raw['unread'] as int : 0;
       }
       inbox.chats[chat.id] = chat;
     }

@@ -34,6 +34,62 @@ Future<int> _putRaw(int port, RelayEnvelope envelope, HttpClient client) async {
 }
 
 void main() {
+  test(
+    'an authenticated cable keeps its numeric zone only on the socket',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final port = server.port;
+      final received = <String?>[];
+      server.listen((request) async {
+        received.add(request.headers.value(HttpHeaders.hostHeader));
+        await request.drain<void>();
+        await request.response.close();
+      });
+      final channel = HttpLanDirectChannel();
+      addTearDown(() async {
+        await channel.stop();
+        await server.close(force: true);
+      });
+      final opened = <String>[];
+      final outside = Zone.current;
+      Future<bool> put(String host) =>
+          channel.putEnvelope(host: host, port: port, envelope: _envelope(1));
+      await IOOverrides.runZoned(
+        () async {
+          expect(isValidLanDirectHost('fe80::2%3'), isFalse);
+          expect(await put('fe80::2%3'), isFalse);
+          expect(opened, isEmpty);
+          final allowed = {'fe80::2%3', 'fe80::2%25', 'fe80::2%253'};
+          channel.allowCableEndpoint = (host, p) =>
+              p == port && allowed.contains(host);
+          for (final host in allowed) {
+            expect(await put(host), isTrue, reason: channel.lastPutFailure);
+          }
+          expect(opened, allowed.toList());
+          expect(received, hasLength(3));
+          expect(
+            received.every((host) => host != null && !host.contains('%')),
+            isTrue,
+          );
+          allowed.remove('fe80::2%3');
+          expect(await put('fe80::2%3'), isFalse);
+          expect(received, hasLength(3));
+          channel.retireCableHost('fe80::2%3');
+          allowed.add('fe80::2%3');
+          expect(await put('fe80::2%3'), isTrue);
+          expect(opened.last, 'fe80::2%3');
+          expect(opened, hasLength(4));
+        },
+        socketStartConnect: (host, p, {sourceAddress, int sourcePort = 0}) {
+          opened.add((host as InternetAddress).address);
+          return outside.run(
+            () => Socket.startConnect(InternetAddress.loopbackIPv4, p),
+          );
+        },
+      );
+    },
+  );
+
   test('LAN block digests carry only 32 bytes into worker isolates', () async {
     final outside = Zone.current;
     final channel = HttpLanDirectChannel();

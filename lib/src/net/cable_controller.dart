@@ -7,6 +7,19 @@ extension _CableController on MessengerController {
     final links = CableLinks(
       now: _now,
       interfaceSource: environment.interfaceSource,
+      ipv6: environment.ipv6
+          ? CableV6(
+              port: () => _localRelayNode.port ?? 0,
+              enabled: () => _cableLinksActive,
+              accept: _localRelayNode.acceptCableSocket,
+              payload: _sealedCableDiscovery,
+              receive: (data, index, active) => _onPairingBeaconDatagram(
+                data,
+                viaLink: index,
+                active: active,
+              ),
+            )
+          : null,
       pingSockets: environment.pingSockets,
       androidFallback: environment.androidFallback,
       pingListens: environment.pingListens,
@@ -55,6 +68,19 @@ extension _CableController on MessengerController {
     if (deviceId == _snapshot.identity?.deviceId) return false;
     final contact = _contactByDeviceId(deviceId);
     return contact != null && contact.canSendOutbound;
+  }
+
+  Future<Uint8List?> _sealedCableDiscovery(bool reply) async {
+    final me = _snapshot.identity;
+    final port = _localRelayNode.port;
+    if (me == null || port == null || !_cableLinksActive) return null;
+    return LanBeaconCodec.seal({
+      'app': 'conest',
+      'kind': reply ? 'pairing_route' : 'pairing_ping',
+      'version': reply ? 2 : 1,
+      'deviceId': me.deviceId,
+      'relayPort': port,
+    });
   }
 
   /// A cable ping: the old discovery ping, with the relay port added so the
@@ -133,6 +159,11 @@ extension _CableController on MessengerController {
   void _seedCableLanDirect(LinkEntry entry, {bool resume = true}) {
     final ports = _cable?.filePortsFor(entry);
     final direct = ports?.direct;
+    if (entry.address.contains('%') &&
+        (direct == null ||
+            _cable?.allowsScopedFile(entry.address, direct) != true)) {
+      return;
+    }
     final existing = _peerLanDirect[entry.deviceId];
     final usable = existing != null && _lanDirectEndpointUsable(existing);
     final sameHost = existing?.host == entry.address;
@@ -175,6 +206,10 @@ extension _CableController on MessengerController {
     final affected = <String>{};
     for (final entry in removed) {
       if (!entry.confirmed) continue;
+      final direct = _lanDirectChannel;
+      if (direct is HttpLanDirectChannel && entry.address.contains('%')) {
+        direct.retireCableHost(entry.address);
+      }
       final endpoint = _peerLanDirect[entry.deviceId];
       if (endpoint != null && endpoint.host == entry.address) {
         _peerLanDirect.remove(entry.deviceId);

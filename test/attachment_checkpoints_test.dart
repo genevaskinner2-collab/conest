@@ -10,6 +10,63 @@ const _count = (_size + _block - 1) ~/ _block;
 const _tail = _size - (_count - 1) * _block;
 
 void main() {
+  test('coverage counts exact tail bytes on every deployed route', () {
+    final mode = Platform.environment['CONEST_TRANSFER_CHECKPOINT_NATIVE'];
+    if (mode != null) expect(AttachmentCheckpoints.isNative, mode == '1');
+    for (final block in [128 << 10, 1 << 20, 4 << 20]) {
+      final size = block * 3 + 9;
+      final journal = AttachmentCheckpoints(
+        count: 4,
+        sizeBytes: size,
+        blockBytes: block,
+        restored: [3, 3, 9, -1],
+      );
+      int covered() => AttachmentCheckpoints.coveredBytes(
+        count: 4,
+        sizeBytes: size,
+        blockBytes: block,
+        received: journal.received,
+      );
+      expect(journal.savedBytes, 9);
+      expect(covered(), 9);
+      for (final index in [1, 0, 2]) {
+        expect(journal.record(index, block), isTrue);
+        expect(journal.record(index, block), isFalse);
+        expect(covered(), journal.receivedBytes);
+      }
+      expect(covered(), size);
+      expect(journal.savedBytes, 9);
+    }
+    final fixture = AttachmentCheckpoints(
+      count: 1024,
+      sizeBytes: 4 << 30,
+      blockBytes: 4 << 20,
+      restored: [0, 1023],
+    );
+    expect(fixture.savedBytes, 8 << 20);
+  });
+
+  test('invalid geometry cannot turn a restored bitmap into durable bytes', () {
+    for (final (count, size, block) in [
+      (1, _block + 1, _block),
+      (2, _block, _block),
+      (0, 0, 0),
+      (1, -1, _block),
+      (16385, 16385, 1),
+    ]) {
+      final journal = AttachmentCheckpoints(
+        count: count,
+        sizeBytes: size,
+        blockBytes: block,
+        restored: [0],
+      );
+      expect(journal.savedBytes, 0);
+      expect(journal.received.isEmpty, isTrue);
+      expect(journal.record(0, block), isFalse);
+      expect(journal.dueIn, isNull);
+    }
+  });
+
   var now = DateTime.utc(2026, 12, 27);
   AttachmentCheckpoints open([Iterable<int> restored = const []]) =>
       AttachmentCheckpoints(

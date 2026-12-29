@@ -37,8 +37,84 @@ pub extern "C" fn conest_receipt_next_v1(
     }
 }
 
+/// All time arguments are in microseconds. A negative wait may occur on a
+/// clock correction. Invalid policy inputs return -1 without dispatching.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_receipt_retry_v1(
+    kind: u8,
+    attempts: i64,
+    waited: i64,
+    delay: i64,
+    flags: u8,
+) -> i32 {
+    use conest_core::receipts::{Kind, Retry, RetryEntry};
+    if flags >= 16 {
+        return -1;
+    }
+    let kind = match kind {
+        0 => Kind::Receipt,
+        1 => Kind::Control,
+        2 => Kind::Completion,
+        3 => Kind::Sync,
+        _ => return -1,
+    };
+    let entry = RetryEntry {
+        kind,
+        attempts,
+        waited,
+        delay,
+        force: flags & 1 != 0,
+        expired: flags & 2 != 0,
+        held: flags & 4 != 0,
+        resting: flags & 8 != 0,
+    };
+    match entry.plan() {
+        Some(Retry::Hold) => 0,
+        Some(Retry::Discard) => 1,
+        Some(Retry::Wait) => 2,
+        Some(Retry::Schedule) => 3,
+        Some(Retry::DispatchCompletion) => 4,
+        Some(Retry::Send) => 5,
+        Some(Retry::Rest) => 6,
+        None => -1,
+    }
+}
+
+/// Lower three bits request refund, recovery and wake-up respectively.
+/// The remaining bits specify the peer's new rest period in microseconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_receipt_settle_v1(
+    result: u8,
+    flags: u8,
+    retry_us: i64,
+    maximum_us: i64,
+) -> i64 {
+    if flags >= 4 {
+        return -1;
+    }
+    let Some(state) =
+        conest_core::receipts::settle(result, flags & 1 != 0, flags & 2 != 0, retry_us, maximum_us)
+    else {
+        return -1;
+    };
+    (state.rest_us << 3)
+        | i64::from(state.restore)
+        | (i64::from(state.recover) << 1)
+        | (i64::from(state.wake) << 2)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_rejects_malformed_values_and_preserves_forced_rest() {
+        use super::conest_receipt_retry_v1 as plan;
+        assert_eq!(plan(0, 0, -1, 10, 0), 2);
+        assert_eq!(plan(0, 0, -1, 10, 9), 6);
+        assert_eq!(plan(0, -1, 0, 0, 0), -1);
+        assert_eq!(plan(0, 1, 0, 0, 16), -1);
+        assert_eq!(plan(3, 300, 0, 0, 6), 1);
+    }
+
     use super::conest_receipt_next_v1 as select;
 
     #[test]
@@ -53,5 +129,48 @@ mod tests {
         assert_eq!(select(3, 0, 0, 0, 2, 32), -1);
         assert_eq!(select(3, 0, 0, 0, 0, 1 << 32), -1);
         assert_eq!(select(3, 0, 0, 0, 1, 0), -1);
+    }
+}
+
+/// Query a delivery (mode 0), or insert one read and return the new count
+/// (mode 1). Clocks are signed microseconds, including dates before epoch.
+///
+/// # Safety
+/// `pairs` must point to an exclusive, initialized array of READ_LIMIT
+/// consecutive pairs of signed i64 values for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_read_through_v1(
+    pairs: *mut i64,
+    count: u8,
+    created: i64,
+    receipt: i64,
+    mode: u8,
+) -> i32 {
+    use conest_core::receipts::{READ_LIMIT, ReadPoint, read_covers, record_read};
+    let used = usize::from(count);
+    if pairs.is_null() || !pairs.is_aligned() || used > READ_LIMIT || mode > 1 {
+        return -1;
+    }
+    // SAFETY: null, alignment and bounds checked above. The caller owns all slots.
+    let rows = unsafe { &mut *pairs.cast::<[ReadPoint; READ_LIMIT]>() };
+    if mode == 0 {
+        return i32::from(read_covers(&rows[..used], [created, receipt]));
+    }
+    record_read(rows, used, [created, receipt]).map_or(-1, |n| n as i32)
+}
+
+#[test]
+fn read_boundary_rejects_bad_counts_and_preserves_crossed_reads() {
+    let mut rows = [0i64; 16];
+    let ptr = rows.as_mut_ptr();
+    // SAFETY: the live array covers every slot and the null case is rejected.
+    unsafe {
+        assert_eq!(conest_read_through_v1(ptr, 9, 0, 0, 1), -1);
+        assert_eq!(conest_read_through_v1(ptr, 0, 0, 0, 2), -1);
+        assert_eq!(conest_read_through_v1(std::ptr::null_mut(), 0, 0, 0, 1), -1);
+        assert_eq!(conest_read_through_v1(ptr, 0, 5, 9, 1), 1);
+        assert_eq!(conest_read_through_v1(ptr, 1, 9, 5, 1), 2);
+        assert_eq!(conest_read_through_v1(ptr, 2, 8, 8, 0), 0);
+        assert_eq!(conest_read_through_v1(ptr, 2, 4, 9, 0), 1);
     }
 }

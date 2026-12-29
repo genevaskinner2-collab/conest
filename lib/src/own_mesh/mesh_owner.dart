@@ -7,6 +7,9 @@ typedef _NativeBudget =
 typedef _Budget = int Function(int, int, int, int, int, int);
 typedef _NativeOwner = Int64 Function(Int64, Int64);
 typedef _Owner = int Function(int, int);
+typedef _TurnNative =
+    Int64 Function(Int64, Int64, Double, Int64, Int64, Int64, Int64, Int64);
+typedef _Turn = int Function(int, int, double, int, int, int, int, int);
 
 /// Per-network account slots are opaque LRU ordinals. No address, login,
 /// credential or device identifier crosses the native boundary.
@@ -20,7 +23,12 @@ abstract final class MeshOwner {
   static final _native = _load();
   static bool get isNative => _native != null;
 
-  static ({_Budget budget, _Owner owner})? _load() {
+  static bool get isRetireNative => _native?.retire != null;
+
+  static bool get isTurnNative => _native?.turn != null;
+
+  static ({_Budget budget, _Owner owner, _Budget? retire, _Turn? turn})?
+  _load() {
     const budgetName = 'conest_mesh_budget_v1';
     const ownerName = 'conest_mesh_owner_v1';
     for (final path in conestNativeLibraryCandidates()) {
@@ -53,9 +61,111 @@ abstract final class MeshOwner {
           owner(31, 3) != -2) {
         throw StateError('Mesh ownership ABI mismatch');
       }
-      return (budget: budget, owner: owner);
+      const retireName = 'conest_mesh_retire_v1';
+      final retire = library.providesSymbol(retireName)
+          ? library.lookupFunction<_NativeBudget, _Budget>(
+              retireName,
+              isLeaf: true,
+            )
+          : null;
+      if (retire != null &&
+          (retire(0, 0, 0, 0, 1, 7) != 0 ||
+              retire(0, 0, 0, 2, 5, 0) != 6 ||
+              retire(0, 0, 0, 0, 8, 0) != -2)) {
+        throw StateError('Mesh session ABI mismatch');
+      }
+      const turnName = 'conest_mesh_turn_v1';
+      final turn = library.providesSymbol(turnName)
+          ? library.lookupFunction<_TurnNative, _Turn>(turnName, isLeaf: true)
+          : null;
+      if (turn != null &&
+          (turn(100, 25, 0.25, 0, 0, 0, 0, 1) != 150 ||
+              turn(100, -25, 0.25, 25, 0, 10, 3, 0) != 155 ||
+              turn(100, 25, 0, 0, 0, 10, -1, 0) != -1)) {
+        throw StateError('Carrier turn ABI mismatch');
+      }
+      return (budget: budget, owner: owner, retire: retire, turn: turn);
     }
     return null;
+  }
+
+  static const maxDelay = 0x7fffffffffffffff;
+
+  /// Pure relative wait. Neither an estimate nor a failed queue replacement
+  /// changes the bucket, provider wait, or rolling quota ledger.
+  static int turn({
+    required int gap,
+    required int elapsed,
+    required double tokens,
+    required int rest,
+    required int quotaWait,
+    required int window,
+    required int windows,
+    required int ahead,
+  }) {
+    final native = _native?.turn;
+    if (native != null) {
+      final delay = native(
+        gap,
+        elapsed,
+        tokens,
+        rest,
+        quotaWait,
+        window,
+        windows,
+        ahead,
+      );
+      if (delay < 0) throw StateError('Invalid carrier turn estimate');
+      return delay;
+    }
+    if (gap < 0 ||
+        tokens < 0 ||
+        !tokens.isFinite ||
+        rest < 0 ||
+        quotaWait < 0 ||
+        window < 0 ||
+        windows < 0 ||
+        ahead < 0) {
+      throw StateError('Invalid carrier turn estimate');
+    }
+    var first = 0;
+    if (rest > 0) {
+      if (gap > maxDelay - rest) return maxDelay;
+      first = rest + gap;
+    } else if (gap > 0) {
+      final available = elapsed < 0 ? tokens : tokens + elapsed / gap;
+      if (available < 1) first = ((1 - available) * gap).ceil();
+    }
+    var delay = first > quotaWait ? first : quotaWait;
+    if (windows > 0) {
+      if (window > (maxDelay - delay) ~/ windows) return maxDelay;
+      delay += windows * window;
+    }
+    if (ahead > 0 && gap > (maxDelay - delay) ~/ ahead) return maxDelay;
+    return delay + ahead * gap;
+  }
+
+  /// Changes across XMPP, Matrix and email in that order. A session
+  /// retirement never removes its provider's account budget.
+  static int retire({
+    required int presence,
+    required int principal,
+    required int device,
+    required int login,
+    required int server,
+    required int cursor,
+  }) {
+    final local = presence | principal | device | login;
+    if ((local | server | cursor) & ~7 != 0) {
+      throw ArgumentError('Invalid mesh session mask');
+    }
+    final decide = _native?.retire;
+    if (decide == null) return local | (server & 6);
+    final mask = decide(presence, principal, device, login, server, cursor);
+    if (mask & ~7 != 0 || mask & local != local) {
+      throw StateError('Invalid mesh session decision');
+    }
+    return mask;
   }
 
   /// In a full book, protect the same account's wait and every busy

@@ -6,6 +6,7 @@ import 'package:conest/src/models.dart';
 import 'package:conest/src/storage.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_notices.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -228,6 +229,76 @@ void main() {
       expect(selected.login, same(client.bridgeLogin));
       expect(service.takeNotification(id), isNull);
       expect(dismissed, contains(id));
+    },
+  );
+
+  test(
+    'M30 replay index isolates batches, withdrawals and account lifetimes',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramNotices.native, mode == '1');
+      final replay = TelegramNotices();
+      expect(replay.observe(6, 5, [6, 7], [7, 5]), (retire: true, index: null));
+      expect(replay.observe(6, 0, [7], []).index, isNull);
+      expect(replay.observe(6, 0, [8, 10, 9], []).index, 1);
+      expect(replay.observe(7, 0, [10], []).index, 0);
+      expect(replay.observe(6, 0, [11, 11], []).index, isNull);
+      expect(replay.observe(6, 0, [11], []).index, isNull);
+      expect(replay.observe(6, 0, [1 << 42, 12], []).index, 1);
+      replay.withdraw(-17, 42);
+      expect(replay.allowed(-17, 42), isFalse);
+      expect(replay.allowed(17, 42), isTrue);
+      final fresh = TelegramNotices();
+      expect(fresh.allowed(-17, 42), isTrue);
+      expect(fresh.observe(6, 0, [10], []).index, 0);
+      for (var i = 1; i <= TelegramNotices.capacity; i++) {
+        replay.withdraw(-18, i);
+      }
+      expect(replay.allowed(-17, 42), isTrue);
+      expect(replay.allowed(-18, 1), isFalse);
+    },
+  );
+
+  test(
+    'M30 removed or changed notifications cannot return on delayed delivery',
+    () async {
+      final service = make();
+      addTearDown(service.dispose);
+      final client = await ready(service);
+      await service.setNotificationsEnabled(client.bridgeLogin!, true);
+      final engine = engines.single;
+      engine
+        ..emit({
+          '@type': 'updateNotificationGroup',
+          'notification_group_id': 7,
+          'chat_id': 10,
+          'total_count': 0,
+          'removed_notification_ids': [10],
+        })
+        ..alert(10)
+        ..emit({
+          '@type': 'updateNotification',
+          'notification_group_id': 7,
+          'notification': {'@type': 'notification', 'id': 11},
+        })
+        ..alert(11);
+      await Future<void>.delayed(Duration.zero);
+      expect(shown, isEmpty);
+      pending = Completer<void>();
+      engine.alert(12);
+      await Future<void>.delayed(Duration.zero);
+      final token = shown.single.$1;
+      mayNotify = false;
+      pending!.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(dismissed, contains(token));
+      mayNotify = true;
+      expect(service.takeNotification(token), isNull);
+      engine.alert(13);
+      await Future<void>.delayed(Duration.zero);
+      expect(shown, hasLength(2));
+      mayNotify = false;
+      expect(service.takeNotification(shown.last.$1), isNull);
     },
   );
 

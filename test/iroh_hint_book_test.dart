@@ -24,6 +24,26 @@ void main() {
   FreshHost fresh(String host, {int secondsAgo = 0}) =>
       FreshHost(host, now.subtract(Duration(seconds: secondsAgo)));
 
+  test('only current hosts and usable numeric zones enter a dial', () {
+    final mode = Platform.environment['CONEST_CABLE_HINTS_NATIVE'];
+    if (mode != null) expect(IrohHintBook.isNative, mode == '1');
+    book.notePorts('dev-a', const LinkPorts(iroh4: 456, iroh6: 457));
+    expect(
+      book.hintsFor(
+        deviceId: 'dev-a',
+        storedDirect: [stored('fe80::a%4294967296', 123)],
+        fresh: [
+          fresh('192.0.2.1', secondsAgo: 601),
+          fresh('192.0.2.2', secondsAgo: -1),
+          fresh('fe80::3%0'),
+          fresh('fe80::4%2'),
+          FreshHost('169.254.1.1', now, iroh4: 777),
+        ],
+      ),
+      ['[fe80::4%2]:457', '169.254.1.1:777'],
+    );
+  });
+
   group('LinkPorts', () {
     test('parses only sane ports and versions', () {
       final ports = LinkPorts.tryParse({

@@ -43,6 +43,12 @@ class _Native extends FakeMatrixNative {
 
   final _held = <String, Completer<Map<String, dynamic>>>{};
   final cursors = <Object?>[];
+  final joins = <String>[];
+  bool messageCommands = false;
+  bool privateRooms = false;
+  bool localDrafts = false;
+  final draftWrites = <Map<String, Object?>>[];
+  final transactions = <String>[];
   final reads = <(String, String)>[];
 
   Completer<Map<String, dynamic>> hold(String operation) =>
@@ -63,6 +69,27 @@ class _Native extends FakeMatrixNative {
         parameters['eventId'] as String,
       ));
     }
+    if (op == 'draft_write') {
+      draftWrites.add(parameters);
+      return {};
+    }
+    if (op == 'start_sync' &&
+        (messageCommands || privateRooms || localDrafts)) {
+      ops.add(op);
+      return {
+        if (messageCommands) 'messageCommands': 1,
+        if (privateRooms) 'privateRooms': 1,
+        if (localDrafts) 'localDrafts': 1,
+      };
+    }
+    if (op == 'review_group') {
+      ops.add(op);
+      return Map<String, dynamic>.from(parameters);
+    }
+    if (op == 'send_message') {
+      transactions.add(parameters['transaction'] as String);
+    }
+    if (op == 'join_address') joins.add(parameters['address'] as String);
     final held = _held.remove(op);
     if (held != null) {
       ops.add(op);
@@ -144,6 +171,68 @@ void main() {
   final field = find.byType(TextField);
   final send = find.byIcon(Icons.send);
   final attach = find.byIcon(Icons.attach_file);
+
+  testWidgets('Matrix typing stays in the active room and expires on silence', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    await _show(tester, client);
+    void typing(List<String> users) => native.emit({
+      'type': 'sync',
+      'typing': {_roomId: users},
+    });
+    final status = find.byKey(const ValueKey('matrix-typing-status'));
+    String? text() => tester.widget<Text>(status).data;
+    expect(text(), 'Matrix');
+    typing(['@bob:test']);
+    await tester.pumpAndSettle();
+    expect(text(), '@bob:test is typing…');
+    typing([]);
+    await tester.pumpAndSettle();
+    expect(text(), 'Matrix');
+    typing(['@bob:test', '@eve:test']);
+    await tester.pumpAndSettle();
+    expect(text(), '@bob:test and @eve:test are typing…');
+    await tester.pump(const Duration(seconds: 9));
+    await tester.pumpAndSettle();
+    expect(text(), 'Matrix');
+    expect(native.ops, isNot(contains('typing_notice')));
+  });
+
+  testWidgets('Matrix room priority dialog retires with its membership', (
+    tester,
+  ) async {
+    final native = _Native()
+      ..rooms = [
+        {..._joined, 'priority': 'normal', 'alias': '#group:test'},
+      ];
+    final client = await _client(native);
+    await _show(tester, client);
+    Finder key(String value) => find.byKey(ValueKey(value));
+    await tester.tap(key('matrix-room-details'));
+    await tester.pumpAndSettle();
+    expect(find.text('#group:test'), findsOneWidget);
+    await tester.tap(key('matrix-priority-favorite'));
+    await tester.pumpAndSettle();
+    final save = tester
+        .widget<FilledButton>(key('matrix-priority-save'))
+        .onPressed!;
+    final result = native.hold('room_priority');
+    save();
+    save();
+    await tester.pumpAndSettle();
+    expect(native.ops.where((op) => op == 'room_priority'), hasLength(1));
+    native.rooms = [_other];
+    await client.refreshRooms();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    save();
+    result.complete({});
+    await tester.pumpAndSettle();
+    expect(native.ops.where((op) => op == 'room_priority'), hasLength(1));
+    expect(find.textContaining('Room priority sent'), findsNothing);
+  });
 
   testWidgets('Matrix room lifetime joins once and opens the new membership', (
     tester,
@@ -439,6 +528,76 @@ void main() {
     },
   );
 
+  for (final typed in [false, true]) {
+    testWidgets(
+      'Matrix composer restores a draft only before typing, typed=$typed',
+      (tester) async {
+        final native = _Native()
+          ..messageCommands = true
+          ..localDrafts = true;
+        final client = await _client(native);
+        final read = native.hold('draft_read');
+        await _show(tester, client);
+        if (typed) await tester.enterText(field, 'typed');
+        const revision = '12345678901234567890123456789012';
+        read.complete({
+          'membership': r'$join',
+          'body': 'restored',
+          'revision': revision,
+        });
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(field).controller!.text,
+          typed ? 'typed' : 'restored',
+        );
+        await tester.pump(const Duration(seconds: 1));
+        if (typed) {
+          expect(native.draftWrites.single['body'], 'typed');
+        } else {
+          expect(native.draftWrites, isEmpty);
+        }
+        final sendResult = native.hold('send_message');
+        await tester.tap(send);
+        await tester.pump();
+        expect(native.transactions.single, typed ? isNot(revision) : revision);
+        sendResult.complete({'eventId': r'$sent'});
+        await tester.pumpAndSettle();
+        expect(native.draftWrites.last['body'], '');
+        expect(native.draftWrites.last['expected'], native.transactions.single);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      },
+    );
+  }
+
+  testWidgets('a Matrix retry keeps the transaction only for the same draft', (
+    tester,
+  ) async {
+    final native = _Native()..messageCommands = true;
+    final client = await _client(native);
+    await _show(tester, client);
+    await tester.enterText(field, 'retry me');
+    for (var i = 0; i < 3; i++) {
+      final result = native.hold('send_message');
+      await tester.tap(send);
+      await tester.pump();
+      if (i < 2) {
+        result.completeError(StateError('timeout'));
+      } else {
+        result.complete({'eventId': r'$sent'});
+      }
+      await tester.pumpAndSettle();
+      if (i == 1) {
+        await tester.enterText(field, 'different');
+        await tester.enterText(field, 'retry me');
+      }
+    }
+    expect(native.transactions, hasLength(3));
+    expect(native.transactions[0], native.transactions[1]);
+    expect(native.transactions[2], isNot(native.transactions[1]));
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(native.ops, isNot(contains('send_raw')));
+  });
+
   for (final outcome in ['cancel', 'failure', 'upload']) {
     testWidgets('Matrix attachment picker defers reads until $outcome', (
       tester,
@@ -591,6 +750,128 @@ void main() {
     },
   );
 
+  for (final replace in [false, true]) {
+    testWidgets(
+      'Matrix public room join uses the original login, replace=$replace',
+      (tester) async {
+        final native = _Native();
+        final client = await _client(native);
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: Text('Home'))),
+        );
+        final context = tester.element(find.text('Home'));
+        final started = startMatrixChat(context, client, ConestPalette());
+        await tester.pumpAndSettle();
+        await tester.enterText(field, '@bob:test');
+        await tester.tap(find.byKey(const ValueKey('matrix-join-room')));
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        await tester.enterText(field, ' #room:test ');
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+        expect(native.joins, isEmpty);
+        final result = native.hold('join_address');
+        final submit = tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, 'Join'))
+            .onPressed!;
+        submit();
+        submit();
+        await tester.pumpAndSettle();
+        expect(native.joins, ['#room:test']);
+        expect(native.ops, isNot(contains('create_dm')));
+        if (replace) {
+          await client.signOut();
+          await _login(client);
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+        }
+        final reads = native.ops.where((op) => op == 'rooms').length;
+        result.complete({'roomId': _roomId});
+        await tester.pumpAndSettle();
+        expect(
+          native.ops.where((op) => op == 'rooms').length,
+          reads + (replace ? 0 : 1),
+        );
+        if (replace) {
+          expect(find.byType(MatrixRoomScreen), findsNothing);
+        } else {
+          expect(find.byType(MatrixRoomScreen), findsOneWidget);
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        }
+        await started;
+      },
+    );
+  }
+
+  testWidgets('private Matrix invitations require review by the same login', (
+    tester,
+  ) async {
+    final native = _Native()..privateRooms = true;
+    final client = await _client(native);
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('Home'))),
+    );
+    final context = tester.element(find.text('Home'));
+    final started = startMatrixChat(context, client, ConestPalette());
+    await tester.pumpAndSettle();
+    Finder key(String value) => find.byKey(ValueKey(value));
+    await tester.tap(key('matrix-create-room'));
+    await tester.pumpAndSettle();
+    await tester.enterText(key('matrix-start-target'), 'Room');
+    await tester.enterText(key('matrix-start-invitees'), '@bob:test');
+    await tester.tap(key('matrix-start-submit'));
+    await tester.pumpAndSettle();
+    expect(find.text('Create and invite'), findsOneWidget);
+    expect(find.text('@bob:test'), findsOneWidget);
+    expect(native.ops, isNot(contains('create_group')));
+    final stale = tester
+        .widget<FilledButton>(key('matrix-start-submit'))
+        .onPressed!;
+    await client.signOut();
+    await _login(client);
+    stale();
+    await tester.pumpAndSettle();
+    expect(native.ops, isNot(contains('create_group')));
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(MatrixRoomScreen), findsNothing);
+    await started;
+  });
+
+  testWidgets('a failed room lookup keeps the address for another attempt', (
+    tester,
+  ) async {
+    final native = _Native();
+    final client = await _client(native);
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('Home'))),
+    );
+    final context = tester.element(find.text('Home'));
+    final started = startMatrixChat(context, client, ConestPalette());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('matrix-join-room')));
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '#room:test');
+    final result = native.hold('join_address');
+    await tester.tap(find.text('Join'));
+    await tester.pump();
+    result.completeError(StateError('private server detail'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('private server detail'), findsNothing);
+    expect(find.textContaining('Could not join'), findsOneWidget);
+    expect(tester.widget<TextField>(field).controller!.text, '#room:test');
+    final second = native.hold('join_address');
+    await tester.tap(find.text('Join'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    second.complete({'roomId': _roomId});
+    await tester.pumpAndSettle();
+    expect(native.joins, ['#room:test', '#room:test']);
+    expect(find.byType(MatrixRoomScreen), findsNothing);
+    await started;
+  });
+
   for (final stage in ['dialog', 'request']) {
     testWidgets(
       'Matrix room lifetime ignores a DM $stage from a previous login',
@@ -615,8 +896,10 @@ void main() {
         if (stage == 'dialog') {
           await tester.tap(find.text('Start chat'));
         }
+        final reads = native.ops.where((op) => op == 'rooms').length;
         created.complete({'roomId': _roomId});
         await tester.pumpAndSettle();
+        expect(native.ops.where((op) => op == 'rooms').length, reads);
         expect(find.byType(MatrixRoomScreen), findsNothing);
         if (stage == 'dialog') expect(native.ops, isNot(contains('create_dm')));
         await started;

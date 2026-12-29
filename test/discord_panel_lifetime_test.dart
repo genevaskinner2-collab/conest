@@ -22,6 +22,12 @@ class _Controller extends Fake implements MessengerController {
     discord = DiscordService(
       network: hub.network,
       canConnect: oauth ? () => true : null,
+      readSessions: oauth ? () => sessions : null,
+      writeSessions: oauth
+          ? (next, current) async {
+              if (current()) sessions = next;
+            }
+          : null,
       readAccount: () => account,
       writeAccount: _write,
     )..addListener(_changed);
@@ -31,6 +37,7 @@ class _Controller extends Fake implements MessengerController {
   final hub = FakeDiscord();
   late final String first;
   late final String second;
+  Map<String, Object?>? sessions;
   Map<String, Object?>? account;
   int removals = 0;
   bool failRemoval = false;
@@ -55,6 +62,7 @@ class _Controller extends Fake implements MessengerController {
   void replaceProfile({bool dormant = false}) {
     appModeOwner = Object();
     discord.retireProfile();
+    sessions = null;
     account = dormant ? {'enabled': false} : null;
     _changed();
   }
@@ -128,6 +136,45 @@ void main() {
     final l10n = AppLocalizations.of(tester.element(remove));
     return find.text(l10n.uiSaveFailedValue534182(l10n.uiRetry9F5CD8));
   }
+
+  testWidgets(
+    'resuming a saved login requires consent and forgetting leaves dormant data in place',
+    (tester) async {
+      final owner = _Controller(dormant: true, oauth: true);
+      final original = owner.account;
+      owner.sessions = {
+        'version': 1,
+        'accounts': [
+          {
+            'id': '123',
+            'application': '100000000000000001',
+            'username': 'person',
+            'connections': true,
+            'refresh': 'synthetic-grant',
+          },
+        ],
+      };
+      await _show(tester, owner);
+      final saved = find.byKey(const ValueKey('discord-oauth-saved-123'));
+      final forget = find.byKey(const ValueKey('discord-oauth-forget-123'));
+      final remember = find.byKey(const ValueKey('discord-oauth-remember'));
+      expect(find.text('Resume @person'), findsOneWidget);
+      expect(find.textContaining('synthetic-grant'), findsNothing);
+      expect(tester.widget<CheckboxListTile>(remember).value, isFalse);
+      await _tap(tester, saved);
+      expect(accept, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(owner.discord.oauth.busy, isFalse);
+      expect(saved, findsOneWidget);
+      await _tap(tester, forget);
+      expect(saved, findsNothing);
+      expect(owner.account, same(original));
+      expect(owner.sessions, isNull);
+      expect(owner.hub.calls, isEmpty);
+    },
+    skip: !DiscordDirectory.available,
+  );
 
   testWidgets(
     'OAuth onboarding uses only the visible public ID and current profile',

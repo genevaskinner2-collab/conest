@@ -103,6 +103,150 @@ impl Projection {
     }
 }
 
+/// Certificate ordinals in one verified account list. Message routing
+/// can follow newer verified evidence than the signed projection. This
+/// decision is local and never changes the signed membership record.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DeviceEvidence {
+    pub listed: u16,
+    pub revoked: u16,
+    pub excluded: u16,
+    pub approved: u16,
+    pub known: u16,
+    pub matches: u16,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DeviceAdmission {
+    pub current: u16,
+    pub retained: u16,
+    pub pending: u16,
+}
+
+impl DeviceEvidence {
+    pub fn classify(self, confirm: bool, compromised: bool) -> Option<DeviceAdmission> {
+        if (self.revoked | self.excluded | self.approved | self.known) & !self.listed != 0
+            || self.matches & !self.known != 0
+        {
+            return None;
+        }
+        if compromised {
+            return Some(DeviceAdmission::default());
+        }
+        let eligible = self.listed & !(self.revoked | self.excluded);
+        Some(if confirm {
+            // Approved devices still require an exact live-to-pin match
+            // in the resolver. A pending ID cannot inherit approval.
+            DeviceAdmission {
+                current: eligible & self.approved,
+                retained: 0,
+                pending: eligible & !self.approved,
+            }
+        } else {
+            // A newer list controls presence, never replacement of a
+            // previously admitted identity or its trusted route hints.
+            DeviceAdmission {
+                current: eligible & self.matches,
+                retained: eligible & self.known & !self.matches,
+                pending: 0,
+            }
+        })
+    }
+}
+
+/// One command covers up to 65,536 membership records. Larger histories
+/// stay on the compatible unbounded resolver in the caller.
+pub const RESOLUTION_LIMIT: usize = 1 << 16;
+pub const RESOLUTION_WORDS: usize = 2 + RESOLUTION_LIMIT * 17;
+
+/// Find the unique maximal common ancestor of up to sixteen signed heads.
+/// Records are numbered in verified import order (parents always precede
+/// children), with rows stored newest first. Each row is the number of
+/// direct parents, bit 5 if a selected head, then the parent ordinals.
+/// Returns 0 for ambiguous authority and a one-based ordinal otherwise.
+/// Malformed graphs fail closed. No identity data enters this traversal.
+pub fn resolution(input: &[u32]) -> Option<u32> {
+    walk(input, false)
+}
+
+/// Return the surviving head mask in newest-first ordinal order. Bit 6
+/// marks a record authored by a revoked device. Only records exclusive to
+/// a proper subset of heads can disqualify a branch. If every branch is
+/// disqualified, retain the conflict instead of choosing one arbitrarily.
+pub fn effective_heads(input: &[u32]) -> Option<u32> {
+    walk(input, true)
+}
+
+fn walk(input: &[u32], filter: bool) -> Option<u32> {
+    let (&count, tail) = input.split_first()?;
+    let (&heads, mut tail) = tail.split_first()?;
+    let count = count as usize;
+    if !(2..=RESOLUTION_LIMIT).contains(&count)
+        || !(2..=16).contains(&heads)
+        || count < heads as usize
+        || tail.len() < count
+        || input.len() > RESOLUTION_WORDS
+    {
+        return None;
+    }
+    let all = (1_u32 << heads) - 1;
+    let dominated = 1_u32 << 16;
+    let mut reached = vec![0_u32; count];
+    let mut assigned = 0;
+    let mut winner = 0;
+    let mut ambiguous = false;
+    let mut excluded = 0;
+    for id in (0..count).rev() {
+        let (&header, rest) = tail.split_first()?;
+        let degree = (header & 31) as usize;
+        if header > (if filter { 127 } else { 63 })
+            || degree > 16
+            || (degree == 0) != (id == 0)
+            || rest.len() < degree
+        {
+            return None;
+        }
+        let mut mask = reached[id];
+        if header & 32 != 0 {
+            if assigned >= heads {
+                return None;
+            }
+            mask |= 1 << assigned;
+            assigned += 1;
+        }
+        if filter {
+            if header & 64 != 0 && mask != all {
+                excluded |= mask;
+            }
+        } else if mask == all {
+            // Every older ancestor of this record is dominated. A second
+            // undominated common ancestor makes the authority ambiguous.
+            ambiguous |= winner != 0;
+            winner = id as u32 + 1;
+            mask |= dominated;
+        }
+        let (parents, next) = rest.split_at(degree);
+        tail = next;
+        for (index, &parent) in parents.iter().enumerate() {
+            if parent as usize >= id || parents[..index].contains(&parent) {
+                return None;
+            }
+            reached[parent as usize] |= mask;
+        }
+    }
+    if !tail.is_empty() || assigned != heads {
+        return None;
+    }
+    if filter {
+        return Some(if excluded == all {
+            all
+        } else {
+            all & !excluded
+        });
+    }
+    Some(if ambiguous { 0 } else { winner })
+}
+
 /// Positions refer to the union of the previous and proposed signed groups
 /// (at most 16 devices in each). An ordinary admin can remove moderators and
 /// members or add ordinary members, but cannot change a retained role.
@@ -133,6 +277,107 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_device_cannot_override_a_revocation_or_substitute_an_identity() {
+        let evidence = DeviceEvidence {
+            listed: 0b111111,
+            revoked: 1,
+            excluded: 2,
+            approved: 7,
+            known: 0b011111,
+            matches: 0b010111,
+        };
+        assert_eq!(
+            evidence.classify(false, false),
+            Some(DeviceAdmission {
+                current: 0b010100,
+                retained: 8,
+                pending: 0,
+            })
+        );
+        assert_eq!(
+            evidence.classify(true, false),
+            Some(DeviceAdmission {
+                current: 4,
+                retained: 0,
+                pending: 0b111000,
+            })
+        );
+        assert_eq!(
+            evidence.classify(true, true),
+            Some(DeviceAdmission::default())
+        );
+        assert_eq!(
+            DeviceEvidence {
+                matches: 32,
+                ..evidence
+            }
+            .classify(false, false),
+            None
+        );
+        assert_eq!(
+            DeviceEvidence {
+                revoked: 64,
+                ..evidence
+            }
+            .classify(true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn revocation_selects_only_effective_branches() {
+        let mut words = [5, 3, 33, 1, 33, 1, 33, 0, 1, 0, 0];
+        assert_eq!(effective_heads(&words), Some(7));
+        words[10] |= 64; // Shared root.
+        assert_eq!(effective_heads(&words), Some(7));
+        words[8] |= 64; // Shared by only the newest two branches.
+        assert_eq!(effective_heads(&words), Some(4));
+        words[6] |= 64; // No surviving head. Preserve the conflict.
+        assert_eq!(effective_heads(&words), Some(7));
+        assert_eq!(resolution(&words), None);
+        words[8] |= 128;
+        assert_eq!(effective_heads(&words), None);
+    }
+
+    #[test]
+    fn resolution_rejects_multiple_incomparable_common_ancestors() {
+        assert_eq!(resolution(&[4, 2, 33, 1, 33, 1, 1, 0, 0]), Some(2));
+        // Two independent merges of the same competing branches.
+        assert_eq!(
+            resolution(&[5, 2, 34, 1, 2, 34, 1, 2, 1, 0, 1, 0, 0]),
+            Some(0)
+        );
+        assert_eq!(resolution(&[3, 2, 33, 0, 33, 0, 0]), Some(1));
+        for malformed in [
+            &[][..],
+            &[3, 1, 33, 0, 33, 0, 0],
+            &[3, 2, 33, 2, 33, 0, 0],
+            &[3, 2, 33, 0, 33, 0],
+            &[3, 2, 34, 0, 0, 33, 0, 0],
+            &[3, 2, 33, 0, 33, 0, 0, 0],
+            &[3, 2, 33, 0, 1, 0, 0],
+            &[3, 2, 33, 0, 32, 0],
+            &[3, 2, 33, 0, 33, 0, 32],
+        ] {
+            assert_eq!(resolution(malformed), None);
+        }
+    }
+
+    #[test]
+    fn a_long_chain_with_sixteen_heads_needs_only_one_reach_mask_per_record() {
+        let mut words = vec![RESOLUTION_LIMIT as u32, 16];
+        let split = RESOLUTION_LIMIT as u32 - 17;
+        for _ in 0..16 {
+            words.extend([33, split]);
+        }
+        for id in (1..=split).rev() {
+            words.extend([1, id - 1]);
+        }
+        words.push(0);
+        assert_eq!(resolution(&words), Some(split + 1));
+    }
 
     #[test]
     fn admins_can_remove_moderators_but_never_change_a_retained_role() {

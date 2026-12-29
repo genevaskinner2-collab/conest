@@ -2,7 +2,7 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
-import '../native_library.dart';
+import 'telegram_native.dart';
 import 'telegram_models.dart';
 
 typedef _Native =
@@ -16,17 +16,9 @@ abstract final class TelegramDialogs {
 
   static _Order? _load() {
     const symbol = 'conest_telegram_dialogs_v1';
-    for (final path in conestNativeLibraryCandidates()) {
-      final DynamicLibrary library;
-      try {
-        library = DynamicLibrary.open(path);
-      } on ArgumentError {
-        continue;
-      }
-      if (!library.providesSymbol(symbol)) return null;
-      return library.lookupFunction<_Native, _Order>(symbol, isLeaf: true);
-    }
-    return null;
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_Native, _Order>(symbol, isLeaf: true);
   }
 
   /// Send numeric list positions once per changed permutation. Exact ties

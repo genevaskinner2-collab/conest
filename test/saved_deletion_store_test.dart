@@ -1338,6 +1338,174 @@ void main() {
     expect(await File('${receipt.path}.tmp').readAsBytes(), current);
   });
 
+  test('an older outbox cannot restore a queued copy of a deleted Saved note', () async {
+    await removeRow();
+    PendingAckDelivery copy(String key, String chat, String id) => PendingAckDelivery(
+      targetDeviceId: 'peer',
+      acknowledgedMessageId: key,
+      conversationId: 'sibling',
+      kind: PendingAckKind.accountSync,
+      lastAttemptedAt: me.createdAt,
+      attempts: 1,
+      payload: QueuedEnvelopePayload(
+        kind: 'account_sync',
+        messageId: key,
+        conversationId: 'sibling',
+        createdAt: me.createdAt,
+        plaintext: jsonEncode({
+          'events': [
+            {'type': 'sent', 'chat': chat, 'id': id, 'payload': 'note'},
+          ],
+        }),
+      ),
+    );
+    await legacySave(original.copyWith(pendingAckDeliveries: [
+      copy('a', 'saved', 'forgotten'),
+      copy('b', 'direct', 'forgotten'),
+      copy('c', me.deviceId, 'forgotten'),
+      copy('d', 'saved', 'retained'),
+    ]));
+    final current = open();
+    final filtered = await current.load();
+    expect(filtered.pendingAckDeliveries.map((e) => e.acknowledgedMessageId), ['b', 'd']);
+    await current.save(filtered);
+    expect((await open().load()).pendingAckDeliveries.map((e) => e.acknowledgedMessageId), ['b', 'd']);
+  });
+
+  VaultStore sandbox(File file, {bool restore = false}) => VaultStore(
+    vaultFileProvider: () async => file,
+    keyProvider: keys,
+    enrollFreshSavedProfiles: true,
+    requiredSavedReceipt: restore ? retained : null,
+  );
+
+  test(
+    'fresh canary creates one protected identity and keeps older profiles unchanged',
+    () async {
+      final expected = Platform.environment['CONEST_SAVED_CREATION_NATIVE'];
+      if (expected != null) expect(SavedCreationPlan.isNative, expected == '1');
+      final path = File('${root.path}/sandbox');
+      final fresh = sandbox(path);
+      expect((await fresh.load()).identity, isNull);
+      await fresh.save(original);
+      expect(await File('${path.path}.saved-opening').exists(), isFalse);
+      expect(await File('${path.path}.saved-recovery').exists(), isTrue);
+      fresh.stageSavedDeletion(me, ['forgotten']);
+      await fresh.save(original);
+      final image = await sandbox(path).load();
+      expect(image.savedDeletionMarker, isNotNull);
+      expect(image.conversations.single.messages.single.id, 'retained');
+
+      final existing = File('${root.path}/existing');
+      await VaultStore(
+        vaultFileProvider: () async => existing,
+        keyProvider: keys,
+      ).save(original);
+      final old = sandbox(existing);
+      final unmarked = await old.load();
+      expect(unmarked.savedDeletionMarker, isNull);
+      await old.save(unmarked.copyWith(localeCode: 'ru'));
+      expect((await sandbox(existing).load()).localeCode, 'ru');
+      expect(await File('${existing.path}.saved-recovery').exists(), isFalse);
+    },
+  );
+
+  for (final stop in [
+    'initial',
+    'mirror',
+    'complete',
+    'damaged',
+    'other',
+    'stale',
+  ]) {
+    test('fresh canary interrupted before vault publication: $stop', () async {
+      final path = File('${root.path}/sandbox');
+      final fresh = sandbox(path);
+      await fresh.load();
+      final barrier = await Directory('${path.path}.tmp').create();
+      await expectLater(
+        fresh.save(original),
+        throwsA(isA<FileSystemException>()),
+      );
+      await barrier.delete();
+      final intent = File('${path.path}.saved-opening');
+      expect(await path.exists(), isFalse);
+      expect(await intent.exists(), isTrue);
+      final current = File(
+        '${path.path}.saved/${primary.uri.pathSegments.last}',
+      );
+      final second = File('${current.path}.copy');
+      final anchor = File(
+        '${path.path}.saved-bound/${primary.uri.pathSegments.last}',
+      );
+      final proof = File('${path.path}.saved-recovery');
+      if (stop == 'initial' || stop == 'mirror') {
+        await proof.delete();
+        await anchor.delete();
+        await current.delete();
+        if (stop == 'initial') await second.delete();
+      }
+      if (stop == 'initial') {
+        // Both profiles use the same test key. The pending ciphertext is
+        // authentic, but only the original path may finish enrollment.
+        final other = File('${root.path}/other');
+        await intent.copy('${other.path}.saved-opening');
+        await expectLater(sandbox(other).load(), blocked);
+        expect(await other.exists(), isFalse);
+        expect(await File('${other.path}.saved-recovery').exists(), isFalse);
+        await intent.rename('${intent.path}.tmp');
+      }
+      if (stop == 'damaged') await put(intent, [1]);
+      if (stop == 'other') await put(second, oldSet);
+      if (stop == 'stale') await put(path, oldVault);
+      await expectLater(sandbox(path, restore: true).load(), blocked);
+      if (stop == 'damaged' || stop == 'other' || stop == 'stale') {
+        await expectLater(sandbox(path).load(), blocked);
+        expect(await intent.exists(), isTrue);
+        expect(await path.exists(), stop == 'stale');
+        return;
+      }
+      final image = await sandbox(path).load();
+      expect(image.identity?.deviceId, me.deviceId);
+      expect(image.savedDeletionMarker, isNotNull);
+      for (final item in [current, second, anchor, proof, path]) {
+        expect(await item.exists(), isTrue);
+      }
+      expect(await intent.exists(), isFalse);
+      expect(await File('${intent.path}.tmp').exists(), isFalse);
+      expect(
+        (await sandbox(path).load()).savedDeletionMarker,
+        image.savedDeletionMarker,
+      );
+    });
+  }
+
+  test('fresh canary preserves an unclaimed staged vault', () async {
+    final path = File('${root.path}/sandbox');
+    final staged = File('${path.path}.tmp');
+    final fresh = sandbox(path);
+    await fresh.load();
+    await put(staged, oldVault);
+    await expectLater(fresh.save(original), blocked);
+    await expectLater(sandbox(path).load(), blocked);
+    expect(await staged.readAsBytes(), oldVault);
+    expect(await File('${path.path}.saved-opening').exists(), isFalse);
+    expect(await File('${path.path}.saved-recovery').exists(), isFalse);
+  });
+
+  test(
+    'fresh canary refuses an intervening vault and never claims an old writer',
+    () async {
+      final path = File('${root.path}/sandbox');
+      final fresh = sandbox(path);
+      await fresh.load();
+      await put(path, oldVault);
+      await expectLater(fresh.save(original), blocked);
+      expect(await path.readAsBytes(), orderedEquals(oldVault));
+      expect(await File('${path.path}.saved-opening').exists(), isFalse);
+    },
+  );
+
   test('a protected restore cannot initialize an empty profile', () async {
     await store.clear();
     final locked = open(trial: true, restore: true);

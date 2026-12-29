@@ -109,6 +109,7 @@ class NativeMatrixClient implements MatrixProfileApi {
   void Function()? _stop;
   Completer<void>? _exited;
   String? _scope;
+  Object _admission = Object();
   bool? _tagged;
   bool _listening = true;
   _ReaderRecovery _recovery = _ReaderRecovery.idle;
@@ -275,10 +276,15 @@ class NativeMatrixClient implements MatrixProfileApi {
     Map<String, Object?> parameters = const {},
     Duration timeout = const Duration(minutes: 2),
   ]) async {
-    await _ensureReader();
-    if (_disposed) throw _closed;
+    // A replacement may be accepted while a recovering queue reader is
+    // opening. Never stamp work requested by an old login with the new tag.
+    final admission = _admission;
     final rotate =
         op == 'login_password' || op == 'restore' || op == 'oauth_start';
+    await _ensureReader();
+    if (_disposed || (!rotate && !identical(admission, _admission))) {
+      throw _closed;
+    }
     if (!rotate && _pending.length >= 256) {
       throw const MatrixClientException('Matrix command queue is full.');
     }
@@ -317,7 +323,10 @@ class NativeMatrixClient implements MatrixProfileApi {
       }
       // Only a replacement actually accepted by the library can retire
       // work on the previous login. Admission failures leave it intact.
-      if (rotate) _rejectPending(except: id);
+      if (rotate) {
+        _admission = Object();
+        _rejectPending(except: id);
+      }
       result = await pending.future.timeout(timeout);
     } on TimeoutException {
       throw MatrixClientException('Matrix $op timed out.');
@@ -334,6 +343,7 @@ class NativeMatrixClient implements MatrixProfileApi {
     }
     if (op == 'forget' || op == 'logout') {
       _listening = false;
+      _admission = Object();
       _rejectPending();
     }
     return (result['value'] as Map<String, dynamic>?) ?? const {};

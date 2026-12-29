@@ -73,9 +73,206 @@ impl Permission {
     }
 }
 
+/// Only changes to a login or its binding retire a live carrier. XMPP
+/// endpoints are reconnect hints. A mail host or Matrix homeserver is a
+/// principal of the actual session. A cursor update never ends a session.
+/// Bit 0 = XMPP, bit 1 = Matrix, bit 2 = mail.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct BindingDelta {
+    pub presence: u8,
+    pub principal: u8,
+    pub device: u8,
+    pub login: u8,
+    pub server: u8,
+    pub cursor: u8,
+}
+
+impl BindingDelta {
+    pub fn retire(self) -> Option<u8> {
+        let local = self.presence | self.principal | self.device | self.login;
+        if local | self.server | self.cursor > 7 {
+            return None;
+        }
+        Some(local | (self.server & 0b110))
+    }
+}
+
+/// All time values are relative microseconds. The caller owns the queue,
+/// its clock and the rolling quota ledger. Projection never spends a turn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Turn {
+    pub gap: i64,
+    pub elapsed: i64,
+    pub tokens: f64,
+    pub rest: i64,
+    pub quota_wait: i64,
+    pub window: i64,
+    pub windows: i64,
+    pub ahead: i64,
+}
+
+impl Turn {
+    pub fn wait(self) -> Option<i64> {
+        if self.gap < 0
+            || self.rest < 0
+            || self.quota_wait < 0
+            || self.window < 0
+            || self.windows < 0
+            || self.ahead < 0
+            || !self.tokens.is_finite()
+            || self.tokens < 0.0
+        {
+            return None;
+        }
+        let first = if self.rest > 0 {
+            // A named server wait drains the burst and pauses refills.
+            self.rest.saturating_add(self.gap)
+        } else if self.gap > 0 {
+            let available = self.tokens + self.elapsed.max(0) as f64 / self.gap as f64;
+            ((1.0 - available).max(0.0) * self.gap as f64).ceil() as i64
+        } else {
+            0
+        };
+        // Quota and pacing run concurrently. A batch that spans more
+        // windows also needs sufficient spacing for all intervening turns.
+        Some(
+            first
+                .max(self.quota_wait)
+                .saturating_add(self.window.saturating_mul(self.windows))
+                .saturating_add(self.gap.saturating_mul(self.ahead)),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_wait_stops_refills_and_uses_the_later_quota_deadline() {
+        let turn = Turn {
+            gap: 100,
+            elapsed: -900,
+            tokens: 4.0,
+            rest: 900,
+            quota_wait: 600,
+            ahead: 1,
+            window: 10_000,
+            windows: 2,
+        };
+        assert_eq!(turn.wait(), Some(21_100));
+        assert_eq!(
+            Turn {
+                quota_wait: 1200,
+                ..turn
+            }
+            .wait(),
+            Some(21_300)
+        );
+        assert_eq!(
+            Turn {
+                ahead: i64::MAX,
+                ..turn
+            }
+            .wait(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            Turn {
+                windows: i64::MAX,
+                ..turn
+            }
+            .wait(),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn negative_clock_delta_cannot_advance_or_rewind_the_bucket() {
+        let turn = Turn {
+            gap: 10,
+            tokens: 0.25,
+            ..Turn::default()
+        };
+        assert_eq!(turn.wait(), Some(8));
+        assert_eq!(
+            Turn {
+                elapsed: -100,
+                ..turn
+            }
+            .wait(),
+            Some(8)
+        );
+        assert_eq!(Turn { elapsed: 3, ..turn }.wait(), Some(5));
+        assert_eq!(
+            Turn {
+                elapsed: 10,
+                ..turn
+            }
+            .wait(),
+            Some(0)
+        );
+        assert_eq!(
+            Turn {
+                tokens: f64::NAN,
+                ..turn
+            }
+            .wait(),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_keeps_cursors_and_route_hints_but_retires_changed_sessions() {
+        for mask in 0..=7 {
+            let empty = BindingDelta::default();
+            for delta in [
+                BindingDelta {
+                    presence: mask,
+                    ..empty
+                },
+                BindingDelta {
+                    principal: mask,
+                    ..empty
+                },
+                BindingDelta {
+                    device: mask,
+                    ..empty
+                },
+                BindingDelta {
+                    login: mask,
+                    ..empty
+                },
+            ] {
+                assert_eq!(delta.retire(), Some(mask));
+            }
+            assert_eq!(
+                BindingDelta {
+                    server: mask,
+                    cursor: 7,
+                    ..empty
+                }
+                .retire(),
+                Some(mask & 6)
+            );
+            assert_eq!(
+                BindingDelta {
+                    cursor: mask,
+                    ..empty
+                }
+                .retire(),
+                Some(0)
+            );
+        }
+        assert_eq!(
+            BindingDelta {
+                cursor: 8,
+                ..Default::default()
+            }
+            .retire(),
+            None
+        );
+    }
 
     #[test]
     fn retaining_a_named_wait_does_not_consume_a_new_slot() {

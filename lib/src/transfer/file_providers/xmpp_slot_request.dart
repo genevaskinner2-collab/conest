@@ -1,13 +1,11 @@
 import 'dart:async';
-import 'dart:isolate';
 import 'dart:typed_data';
-
-import 'package:crypto/crypto.dart';
 
 import '../../storage.dart' show ProviderClaim, ProviderReservations;
 import '../../xmpp/xmpp_xml.dart';
 import 'provider.dart';
 import 'provider_coordinator.dart';
+import 'provider_digest.dart';
 import 'xmpp_slot_owner.dart';
 
 /// Mock-only. No redirects, retries or credential forwarding. After any wait,
@@ -97,11 +95,6 @@ final class XmppSlotRequest {
       nowMs() < descriptor.expiresAtMs &&
       !_cancelled;
 
-  static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
-
-  static Future<String> _backgroundHash(Uint8List bytes) =>
-      Isolate.run(() => _hash(bytes));
-
   /// Use the account's non-redirecting PUT bound to the verified piece.
   /// Only the GET URL may leave this operation. No automatic retry.
   Future<Uri?> upload(Uint8List sealed, SlotPut put) async {
@@ -131,9 +124,9 @@ final class XmppSlotRequest {
       if (!_active) return null;
       // Never reopen the source or read mutable caller bytes after a wait.
       final bytes = Uint8List.fromList(sealed).asUnmodifiableView();
-      final actual = length <= 64 * 1024
-          ? _hash(bytes)
-          : await _backgroundHash(bytes);
+      final actual = length <= ProviderDigest.inlineLimit
+          ? ProviderDigest.name(bytes)
+          : await ProviderDigest.onWorker(bytes);
       if (actual != descriptor.digest || !_active) return null;
       ProviderClaim? claim;
       if (_reservations case final reservations?) {

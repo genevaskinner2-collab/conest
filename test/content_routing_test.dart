@@ -1,8 +1,72 @@
+import 'dart:io';
+
 import 'package:conest/src/content_routing.dart';
 import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'batch and single-route checks honor every layer without retaining profile state',
+    () {
+      final mode = Platform.environment['CONEST_CONTENT_ROUTES_NATIVE'];
+      if (mode != null) expect(ContentRoutes.isNative, mode == '1');
+      final kinds = TransportKind.values;
+      for (final content in ContentClass.values) {
+        for (var layers = 0; layers < 8; layers++) {
+          ContentRefusals layer(int flag) => ContentRefusals({
+            for (final kind in kinds)
+              if (layers & flag != 0 && kind.index % (flag + 1) != 0)
+                kind: {content},
+          });
+          final device = layer(1);
+          final contact = layer(2);
+          final peer = layer(4);
+          final batch = ContentRoutes.forContent(
+            content,
+            device: device,
+            contact: contact,
+            peer: peer,
+          );
+          for (final kind in kinds) {
+            final refused =
+                device.refuses(kind, content) ||
+                contact.refuses(kind, content) ||
+                peer.refuses(kind, content);
+            final allowed = switch (content) {
+              ContentClass.control || ContentClass.receipt => true,
+              ContentClass.fileSmall ||
+              ContentClass.fileMedium => kind.carriesBulk && !refused,
+              ContentClass.fileLarge =>
+                !refused &&
+                    (kind == TransportKind.lan || kind == TransportKind.iroh),
+              _ => !refused,
+            };
+            expect(batch.allows(kind), allowed);
+            expect(
+              contentAllowed(
+                kind,
+                content,
+                device: device,
+                contact: contact,
+                peer: peer,
+              ),
+              allowed,
+            );
+          }
+        }
+      }
+      final entries = <TransportKind, Set<ContentClass>>{};
+      final profile = ContentRefusals(entries);
+      ContentRoutes read() =>
+          ContentRoutes.forContent(ContentClass.text, device: profile);
+      expect(read().allows(TransportKind.lan), isTrue);
+      entries[TransportKind.lan] = {ContentClass.text};
+      expect(read().allows(TransportKind.lan), isFalse);
+      entries.clear();
+      expect(read().allows(TransportKind.lan), isTrue);
+    },
+  );
+
   test('the built-in table is what each transport carries today', () {
     for (final kind in TransportKind.values) {
       for (final content in ContentClass.values) {

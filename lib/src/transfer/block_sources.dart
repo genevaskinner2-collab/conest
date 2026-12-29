@@ -179,6 +179,18 @@ class BlockSourceSet {
       if (source.route != SourceRoute.peer) ..._release(source),
   ];
 
+  /// Suspend temporary policy and network exclusions without recording
+  /// a failed read. A corrupt provider remains dropped even after a later
+  /// network change. A surviving peer hedge still owns its shared index.
+  List<int> updateRelayAvailability(String route, {required bool allowed}) {
+    final source = BlockSource.relayBlob(route);
+    if (allowed) {
+      add(source);
+      return const [];
+    }
+    return contains(source) ? remove(source) : const [];
+  }
+
   /// Takes [source] in, unless it is one already, was dropped for this
   /// file, or there are enough. True when added.
   bool add(BlockSource source, {bool preferred = false}) {
@@ -329,7 +341,7 @@ class BlockSourceSet {
       final load = row & 15;
       final provider = source.route != SourceRoute.peer;
       if (load >= windowPerSource ||
-          (load != 0 && row & 32 != 0) ||
+          ((load != 0 || provider) && row & 32 != 0) ||
           (provider && providers >= providerLimit)) {
         picks = 0;
         return choose(index);
@@ -346,7 +358,8 @@ class BlockSourceSet {
 
   /// The source the next request for [index] goes to: the best of those
   /// with room, not asked for [index] already. Sources that failed lately
-  /// are used only when no other works, and then one block at a time.
+  /// are used only when no other works, and then one peer block at a
+  /// time. A provider in cooldown never takes an early probe.
   /// Null when every source is full (or none is left).
   BlockSource? choose(int index) {
     final asked = _requests[index];
@@ -401,7 +414,7 @@ class BlockSourceSet {
         final row = rows >> (8 * ordinal);
         final load = row & 15;
         if (load < windowPerSource &&
-            (load == 0 || row & 32 == 0) &&
+            (row & 32 == 0 || (load == 0 && row & 128 == 0)) &&
             (row & 128 == 0 || occupied < limit)) {
           return _sources[ordinal];
         }
@@ -422,7 +435,8 @@ class BlockSourceSet {
     for (final source in _sources) {
       if (inFlightOn(source) >= windowPerSource ||
           (source.route != SourceRoute.peer &&
-              providerRequests >= (_providerWindow?.pieces ?? 0)) ||
+              (providerRequests >= (_providerWindow?.pieces ?? 0) ||
+                  striper.isResting(source))) ||
           asked?.any((r) => r.source == source) == true) {
         continue;
       }
@@ -448,6 +462,29 @@ class BlockSourceSet {
     // whether they are back.
     final idle = resting.where((s) => inFlightOn(s) == 0).toList();
     return idle.isEmpty ? null : striper.order(idle).first;
+  }
+
+  /// A transport failure can switch immediately to a ready alternative.
+  /// Never let local backpressure, a stale failure, or another live
+  /// request for the same index trigger a zero-delay retry.
+  Duration? refillAfterFailure(BlockSource failed, int index) {
+    if (hasRequest(index) || !striper.isResting(failed)) return null;
+    final next = choose(index);
+    if (next != null) {
+      return striper.isResting(next) ? null : Duration.zero;
+    }
+    // Peers are busy. Wake the file once at the first possible provider
+    // retry, including when a second failure extended its cooldown.
+    final now = _now();
+    Duration? first;
+    for (final source in _sources) {
+      if (source.route == SourceRoute.peer) continue;
+      final until = striper.statsOf(source).cooldownUntil;
+      if (until == null || !until.isAfter(now)) continue;
+      final wait = until.difference(now);
+      if (first == null || wait < first) first = wait;
+    }
+    return first;
   }
 
   /// [index] is asked of [source].

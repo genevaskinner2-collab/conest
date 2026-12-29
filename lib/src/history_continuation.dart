@@ -52,7 +52,7 @@ extension _HistoryCorrelation on MessengerController {
       final chat = item['chat'];
       final slot = _historyAskedAt[peer]?[chat];
       if (chat is! String ||
-          !_ownSyncAllowsHistory(chat, peer: peer) ||
+          !_canRequestHistory(chat, peer) ||
           _historyScopes[peer] != _historyScope(peer)) {
         return false;
       }
@@ -276,10 +276,8 @@ extension _HistoryContinuation on MessengerController {
     while (_historyCore.ready(asked.length, queue.length) > 0) {
       final chat = queue.first;
       queue.remove(chat);
-      if (!_ownSyncAllowsHistory(chat)) {
-        queue.removeWhere((pending) => !_ownSyncAllowsHistory(pending));
-        continue;
-      }
+      // The catalog can outlive a contact or a group's delegation to
+      // this sibling. _askHistory rechecks each popped name before use.
       _cancelHistoryWait(deviceId, chat);
       asked.add(chat);
       _askHistory(deviceId, chat);
@@ -312,7 +310,7 @@ extension _HistoryContinuation on MessengerController {
     SavedHistoryRequest? manual,
     DateTime? sampled,
   }) {
-    if (_historyInactive || !_ownSyncAllowsHistory(chat)) {
+    if (_historyInactive || !_canRequestHistory(chat, deviceId)) {
       _historyAsked[deviceId]?.remove(chat);
       _historyAskedAt[deviceId]?.remove(chat);
       return;
@@ -326,7 +324,7 @@ extension _HistoryContinuation on MessengerController {
         !identical(asks, _historyAsked[deviceId])) {
       return;
     }
-    if (!_ownSyncAllowsHistory(chat)) {
+    if (!_canRequestHistory(chat, deviceId)) {
       asks.remove(chat);
       _historyAskedAt[deviceId]?.remove(chat);
       return;
@@ -388,7 +386,7 @@ extension _HistoryContinuation on MessengerController {
         if (at[chat] case final turn?) (chat, turn),
     ];
     bool eligible(String chat, _HistoryAsk turn) =>
-        _ownSyncAllowsHistory(chat, peer: deviceId) &&
+        _canRequestHistory(chat, deviceId) &&
         (turn.binding == null || turn.binding == _historyBinding(chat));
     // A held continuation already has its own wakeup. Keep processing
     // other chats and retire an invalidated turn through the normal path.

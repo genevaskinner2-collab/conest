@@ -8,6 +8,8 @@ import 'package:crypto/crypto.dart';
 
 import 'discord_directory.dart';
 
+part 'discord_sessions.dart';
+
 typedef DiscordBrowser = Future<void> Function(Uri url);
 
 /// Expected failures have no user-supplied response, callback URL or token.
@@ -19,6 +21,7 @@ enum DiscordSignInError {
   expired,
   rateLimited,
   offline,
+  storage,
   timeout,
 }
 
@@ -113,7 +116,7 @@ abstract interface class DiscordConnection {
   void close();
 }
 
-final class _OAuthConnection implements DiscordConnection {
+final class _OAuthConnection implements DiscordPersistentConnection {
   final _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..userAgent = 'Conest (https://github.com/glitch-228/conest, OAuth2)';
@@ -121,27 +124,29 @@ final class _OAuthConnection implements DiscordConnection {
   HttpServer? _listener;
   Completer<String>? _waiting;
   String? _application;
-  Set<String> _requested = const {};
+  bool _requestedConnections = false;
+  final _clock = Stopwatch()..start();
+  DiscordGrant? _grant;
   String? _access;
   String? _refresh;
-  DateTime? _expires;
-  DateTime? _retry;
+  Duration? _renewAt;
+  Duration? _retryAt;
   DiscordDirectory? _directory;
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;
-    if (_retry?.isAfter(DateTime.now()) == true) {
-      throw DiscordSignInError.rateLimited;
-    }
   }
 
   @override
   void close() {
     if (_closed) return;
     _closed = true;
+    _clock.stop();
     _access = null;
     _refresh = null;
+    _grant = null;
     _directory = null;
+    onVerified = null;
     final waiting = _waiting;
     if (waiting != null && !waiting.isCompleted) {
       waiting.completeError(DiscordSignInError.cancelled);
@@ -160,21 +165,78 @@ final class _OAuthConnection implements DiscordConnection {
   }) async {
     _check();
     if (_application != null) throw DiscordSignInError.invalid;
+    if (!DiscordDirectory.available ||
+        (includeConnections && !DiscordDirectory.features.connections)) {
+      throw DiscordSignInError.unavailable;
+    }
     final flow = DiscordAuthorization(
       applicationId,
       includeConnections: includeConnections,
     );
-    _requested = flow._scopes;
+    _requestedConnections = includeConnections;
     _application = applicationId;
     final code = await _browser(flow, open);
     _check();
-    await _exchange({
-      'grant_type': 'authorization_code',
-      'code': code,
-      'code_verifier': flow._verifier,
-      'redirect_uri': DiscordAuthorization.callback.toString(),
-    });
-    return _load(null);
+    return _load(
+      DiscordRead.authorize,
+      null,
+      proof: {
+        'code': code,
+        'code_verifier': flow._verifier,
+        'redirect_uri': DiscordAuthorization.callback.toString(),
+      },
+    );
+  }
+
+  @override
+  Future<DiscordDirectory> resume(DiscordSavedLogin saved) async {
+    _check();
+    if (_application != null) throw DiscordSignInError.invalid;
+    if (!DiscordDirectory.available ||
+        !DiscordDirectory.features.sessions ||
+        (saved.connections && !DiscordDirectory.features.connections)) {
+      throw DiscordSignInError.unavailable;
+    }
+    _requestedConnections = saved.connections;
+    _application = saved.applicationId;
+    _refresh = saved._refresh;
+    return _load(DiscordRead.resume, saved.userId);
+  }
+
+  @override
+  Future<void> Function(DiscordSavedLogin)? onVerified;
+
+  Future<Object?> _identify(String path, String? expected) async {
+    final user = await _request(path);
+    // Never use a replacement grant unless it still identifies this person.
+    if (expected != null) {
+      final verified = DiscordDirectory.fromResponses(
+        user,
+        const [],
+        expected: expected,
+      );
+      // A rotated grant must survive a failed guild or membership request.
+      await _saveVerified(verified);
+    }
+    return user;
+  }
+
+  Future<void> _saveVerified(DiscordDirectory verified) async {
+    final save = onVerified;
+    if (save != null) {
+      final refresh = _refresh;
+      if (refresh == null) throw DiscordSignInError.storage;
+      await save(
+        DiscordSavedLogin._(
+          verified.userId,
+          verified.username,
+          _application!,
+          _requestedConnections,
+          refresh,
+        ),
+      );
+    }
+    _check();
   }
 
   Future<String> _browser(
@@ -260,32 +322,37 @@ final class _OAuthConnection implements DiscordConnection {
   }
 
   Future<void> _exchange(Map<String, String> form) async {
+    final started = _clock.elapsed;
     final body = await _request(
       '/api/oauth2/token',
       form: {'client_id': _application!, ...form},
     );
     _check();
-    if (body is! Map ||
-        body['token_type']?.toString().toLowerCase() != 'bearer') {
-      throw DiscordSignInError.invalid;
-    }
+    if (body is! Map) throw DiscordSignInError.invalid;
+    final type = body['token_type'];
     final scope = body['scope'];
     final token = body['access_token'];
     final refresh = body['refresh_token'];
     final duration = body['expires_in'];
-    if (scope is! String ||
-        !_sameScopes(scope) ||
+    if (type is! String ||
+        scope is! String ||
         token is! String ||
         !_validToken(token) ||
         (refresh != null && (refresh is! String || !_validToken(refresh))) ||
-        duration is! int ||
-        duration <= 0 ||
-        duration > 31536000) {
+        duration is! int) {
       throw DiscordSignInError.invalid;
     }
+    final grant = DiscordGrant.fromMetadata(
+      type: type,
+      scope: scope,
+      seconds: duration,
+      includeConnections: _requestedConnections,
+    );
+    _grant = grant;
     _access = token;
-    _refresh = refresh as String?;
-    _expires = DateTime.now().add(Duration(seconds: duration));
+    // An issuer may keep the existing refresh grant instead of rotating it.
+    _refresh = (refresh ?? form['refresh_token']) as String?;
+    _renewAt = started + grant.renewAfter;
   }
 
   static bool _validToken(String token) =>
@@ -293,76 +360,85 @@ final class _OAuthConnection implements DiscordConnection {
       token.length <= 4096 &&
       !token.contains(RegExp(r'[^!-~]'));
 
-  bool _sameScopes(String scope) {
-    final scopes = scope.trim().split(RegExp(r'\s+')).toSet();
-    return scopes.length == _requested.length && scopes.containsAll(_requested);
-  }
-
-  Future<Object?> _ensureAccess(String userId) async {
+  Future<({Object? user, Object? data})> _read(
+    DiscordRead read,
+    String? expected, {
+    String? guildId,
+    Map<String, String>? proof,
+  }) async {
     _check();
-    if (userId != _directory?.userId) throw DiscordSignInError.invalid;
-    if (_expires?.isAfter(DateTime.now().add(const Duration(seconds: 30))) ==
-        true) {
-      return null;
+    final now = _clock.elapsed;
+    final plan = DiscordReadPlan(
+      read: read,
+      expected: expected,
+      guildId: guildId,
+      directory: _directory,
+      connections: _grant?.connections == true,
+      renewable: _refresh != null,
+      renewIn: _renewAt == null ? null : _renewAt! - now,
+      retryIn: _retryAt == null ? null : _retryAt! - now,
+    );
+    if (plan.error case final error?) {
+      throw DiscordSignInError.values.byName(error);
     }
-    final refresh = _refresh;
-    if (refresh == null) throw DiscordSignInError.expired;
-    await _exchange({'grant_type': 'refresh_token', 'refresh_token': refresh});
-    try {
-      final user = await _request('/api/v10/users/@me');
-      if (user is! Map || user['id'] != userId) {
-        throw DiscordSignInError.invalid;
+    if (plan.exchange case final kind?) {
+      await _exchange({
+        'grant_type': kind,
+        if (proof != null) ...proof else 'refresh_token': _refresh!,
+      });
+    }
+    Object? user;
+    if (plan.identify case final path?) {
+      try {
+        user = await _identify(path, expected);
+      } catch (error) {
+        if (_directory == null ||
+            plan.exchange == null ||
+            error == DiscordSignInError.storage) {
+          rethrow;
+        }
+        // An unverified replacement grant must never become usable.
+        close();
+        throw DiscordSignInError.expired;
       }
-      return user;
-    } catch (_) {
-      // The new grant is unusable until tied to the same person.
-      close();
-      throw DiscordSignInError.expired;
     }
+    final data = await _request(plan.path!, query: plan.query);
+    _check();
+    return (user: user, data: data);
   }
 
   @override
-  Future<DiscordDirectory> refresh(String userId) async {
-    final user = await _ensureAccess(userId);
-    return _load(userId, refreshed: user);
-  }
+  Future<DiscordDirectory> refresh(String userId) =>
+      _load(DiscordRead.refresh, userId);
 
-  Future<DiscordDirectory> _load(String? expected, {Object? refreshed}) async {
-    final user = refreshed ?? await _request('/api/v10/users/@me');
-    if (user is! Map || (expected != null && user['id'] != expected)) {
-      throw DiscordSignInError.invalid;
-    }
-    final guilds = await _request(
-      '/api/v10/users/@me/guilds',
-      query: {'with_counts': 'true', 'limit': '200'},
-    );
-    _check();
-    return _directory = DiscordDirectory.fromResponses(
-      user,
-      guilds,
+  Future<DiscordDirectory> _load(
+    DiscordRead read,
+    String? expected, {
+    Map<String, String>? proof,
+  }) async {
+    final result = await _read(read, expected, proof: proof);
+    final verified = DiscordDirectory.fromResponses(
+      result.user,
+      result.data,
       expected: expected,
     );
+    // A new sign-in is cancellable without saving anything until the
+    // initial directory has been retrieved and validated.
+    if (expected == null) await _saveVerified(verified);
+    return _directory = verified;
   }
 
   @override
   Future<List<DiscordLinkedAccount>> connections(String userId) async {
-    if (!_requested.contains('connections')) throw DiscordSignInError.denied;
-    await _ensureAccess(userId);
-    final rows = await _request('/api/v10/users/@me/connections');
-    _check();
-    return DiscordLinkedAccount.fromResponse(rows, expected: userId);
+    final rows = await _read(DiscordRead.connections, userId);
+    return DiscordLinkedAccount.fromResponse(rows.data, expected: userId);
   }
 
   @override
   Future<DiscordMembership> membership(String userId, String guildId) async {
-    if (_directory?.guilds.any((g) => g.id == guildId) != true) {
-      throw DiscordSignInError.invalid;
-    }
-    await _ensureAccess(userId);
-    final member = await _request('/api/v10/users/@me/guilds/$guildId/member');
-    _check();
+    final member = await _read(DiscordRead.member, userId, guildId: guildId);
     return DiscordMembership.fromResponse(
-      member,
+      member.data,
       expected: userId,
       guildId: guildId,
     );
@@ -400,22 +476,31 @@ final class _OAuthConnection implements DiscordConnection {
         bytes.add(chunk);
       }
       _check();
-      if (response.statusCode == 429) {
-        final retry = double.tryParse(
-          response.headers.value('retry-after') ?? '',
+      if (response.statusCode != HttpStatus.ok) {
+        double? retry;
+        if (response.statusCode == HttpStatus.tooManyRequests) {
+          try {
+            final row = jsonDecode(utf8.decode(bytes.takeBytes()));
+            if (row is Map && row['retry_after'] is num) {
+              retry = (row['retry_after'] as num).toDouble();
+            }
+          } on FormatException {
+            // The header or default backoff still applies.
+          }
+        }
+        final failure = DiscordGrant.failure(
+          status: response.statusCode,
+          exchange: form != null,
+          header: double.tryParse(
+            response.headers['retry-after']?.firstOrNull ?? '',
+          ),
+          body: retry,
         );
-        final delay = retry != null && retry.isFinite
-            ? retry.clamp(1, 86400).ceil()
-            : 60;
-        _retry = DateTime.now().add(Duration(seconds: delay));
-        throw DiscordSignInError.rateLimited;
+        if (failure.retryAfter case final delay?) {
+          _retryAt = _clock.elapsed + delay;
+        }
+        throw DiscordSignInError.values.byName(failure.error);
       }
-      if (response.statusCode == 401 ||
-          (form != null && response.statusCode == 400)) {
-        throw DiscordSignInError.expired;
-      }
-      if (response.statusCode == 403) throw DiscordSignInError.denied;
-      if (response.statusCode != 200) throw DiscordSignInError.unavailable;
       return jsonDecode(utf8.decode(bytes.takeBytes()));
     }
 

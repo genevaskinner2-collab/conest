@@ -641,3 +641,134 @@ mod cursor_tests {
         assert_eq!(cursor_retry(2, 0, 5000, true, false), None);
     }
 }
+
+/// A journaled turn may represent a sent request or the next cursor
+/// committed atomically with a saved page. An unissued cursor cannot
+/// carry a reply id. Its first request must be created after restart.
+#[derive(Clone, Copy, Debug)]
+pub struct JournalTurn {
+    pub generation: u64,
+    pub attempt: u32,
+    pub taken: u64,
+    pub sent_us: u64,
+    pub saved: bool,
+    pub issue: bool,
+    pub cursor: bool,
+    pub tagged: bool,
+}
+
+impl JournalTurn {
+    pub fn restore(
+        self,
+        checkpoint_us: u64,
+        now_us: u64,
+        current: bool,
+        negotiated: bool,
+        allowed: bool,
+    ) -> Action {
+        let cap = if self.saved { SAVED_ROWS } else { DIRECT_ROWS };
+        if self.generation > (1 << 53) - 1
+            || self.taken >= cap as u64
+            || self.sent_us > checkpoint_us
+            || checkpoint_us > now_us
+            || (self.issue && (self.attempt != 1 || !self.cursor || self.tagged))
+            || (self.tagged && !negotiated)
+        {
+            return Action::Cancel;
+        }
+        let request = Request {
+            generation: self.generation,
+            attempt: self.attempt,
+            pending: 0,
+        };
+        request.recover(((now_us - self.sent_us) / 1000) as i64, current, allowed)
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+    const TURN: JournalTurn = JournalTurn {
+        generation: 1,
+        attempt: 1,
+        taken: 499,
+        sent_us: 1,
+        saved: false,
+        issue: false,
+        cursor: true,
+        tagged: true,
+    };
+    #[test]
+    fn sent_and_committed_are_mutually_exclusive_states() {
+        let check = |row: JournalTurn| row.restore(2, 3, true, true, true);
+        assert_eq!(check(TURN), Action::Retry);
+        assert_eq!(TURN.restore(2, 3, true, true, false), Action::Ignore);
+        assert_eq!(TURN.restore(2, 3, true, false, true), Action::Cancel);
+        assert_eq!(TURN.restore(2, 3, false, true, true), Action::Cancel);
+        assert_eq!(
+            check(JournalTurn {
+                issue: true,
+                ..TURN
+            }),
+            Action::Cancel
+        );
+        let prepared = JournalTurn {
+            issue: true,
+            tagged: false,
+            ..TURN
+        };
+        assert_eq!(check(prepared), Action::Retry);
+        assert_eq!(
+            check(JournalTurn {
+                cursor: false,
+                ..prepared
+            }),
+            Action::Cancel
+        );
+        assert_eq!(
+            check(JournalTurn {
+                attempt: 2,
+                ..prepared
+            }),
+            Action::Cancel
+        );
+    }
+    #[test]
+    fn checkpoint_bounds_apply_to_each_turn() {
+        let check = |row: JournalTurn| row.restore(2, 3, true, true, true);
+        assert_eq!(
+            TURN.restore(2, 86_400_000_000, true, true, true),
+            Action::Retry
+        );
+        assert_eq!(
+            TURN.restore(2, 86_400_000_001, true, true, true),
+            Action::Cancel
+        );
+        assert_eq!(TURN.restore(0, 3, true, true, true), Action::Cancel);
+        assert_eq!(TURN.restore(3, 2, true, true, true), Action::Cancel);
+        assert_eq!(
+            check(JournalTurn {
+                generation: 1 << 53,
+                ..TURN
+            }),
+            Action::Cancel
+        );
+        assert_eq!(check(JournalTurn { taken: 500, ..TURN }), Action::Cancel);
+        assert_eq!(
+            check(JournalTurn {
+                saved: true,
+                taken: 500,
+                ..TURN
+            }),
+            Action::Retry
+        );
+        assert_eq!(
+            check(JournalTurn {
+                saved: true,
+                taken: 5000,
+                ..TURN
+            }),
+            Action::Cancel
+        );
+    }
+}

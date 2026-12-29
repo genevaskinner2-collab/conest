@@ -1,11 +1,13 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 
-import '../models.dart' show PeerEndpoint;
+import '../models.dart' show AttachmentDescriptor, PeerEndpoint;
+import 'file_providers/provider_digest.dart';
 
 /// What a sender tells the receiver after leaving a file's encrypted blocks
 /// on relays as blobs (`attachment_blobs`): the relays (by route key, the
@@ -21,6 +23,7 @@ class BlobAnnouncement {
     required this.blobHashes,
     required this.plainHashes,
     required this.readSecret,
+    this.relayExpiryMs = const {},
   });
 
   final String attachmentId;
@@ -29,8 +32,92 @@ class BlobAnnouncement {
   final List<Uint8List> plainHashes;
   final String readSecret;
 
+  /// Earliest signed PUT expiry among the blocks at each relay. Older
+  /// offers carry no deadline. Expiry can only remove a candidate.
+  final Map<String, int> relayExpiryMs;
+
+  bool expired(String route, int nowMs) =>
+      relayExpiryMs[route] != null && relayExpiryMs[route]! <= nowMs;
+
+  /// Only for a locally saved outbound spool. Received announcements,
+  /// including legacy peers using a random secret, never prove ownership.
+  bool matchesSavedUpload(
+    AttachmentDescriptor descriptor, {
+    required int blockBytes,
+  }) {
+    if (attachmentId != descriptor.id ||
+        descriptor.protocolVersion != 2 ||
+        descriptor.chunkHashes.isNotEmpty ||
+        descriptor.sizeBytes <= 0 ||
+        blockBytes <= 0 ||
+        descriptor.chunkSize != blockBytes ||
+        descriptor.chunkCount != blobHashes.length ||
+        (descriptor.sizeBytes - 1) ~/ blockBytes + 1 != blobHashes.length ||
+        descriptor.encryptionKeyBase64.length > 64) {
+      return false;
+    }
+    try {
+      final key = base64Decode(descriptor.encryptionKeyBase64);
+      return key.length == 32 &&
+          readSecret == deriveReadSecret(key, attachmentId);
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Resolve only locally configured destinations pinned when this copy
+  /// was made. Reordering the preferred upload pair cannot strand an
+  /// existing copy on a third configured relay.
+  List<PeerEndpoint> savedEndpoints(
+    Iterable<PeerEndpoint> configured,
+    Map<dynamic, dynamic> pins,
+    String? Function(PeerEndpoint) registeredPin,
+  ) {
+    final found = <String, PeerEndpoint>{};
+    for (final relay in configured) {
+      final route = relay.routeKey;
+      if (!relays.contains(route) || found.containsKey(route)) continue;
+      final pin = pins[route];
+      if (pin is! String || pin.isEmpty || registeredPin(relay) != pin) {
+        continue;
+      }
+      found[route] = relay;
+      if (found.length == relays.length) break;
+    }
+    return found.values.toList();
+  }
+
   static const int maxRelays = 2;
   static const int maxBlocks = 16384;
+
+  /// An exact replay is harmless while a GET is active. Include both
+  /// hash lists and the secret so a genuine replacement still retires it.
+  bool sameOffer(BlobAnnouncement other) {
+    if (attachmentId != other.attachmentId ||
+        readSecret != other.readSecret ||
+        relays.length != other.relays.length ||
+        blobHashes.length != other.blobHashes.length ||
+        plainHashes.length != other.plainHashes.length ||
+        blobHashes.length != plainHashes.length) {
+      return false;
+    }
+    for (var i = 0; i < relays.length; i++) {
+      if (relays[i] != other.relays[i]) return false;
+      if (relayExpiryMs[relays[i]] != other.relayExpiryMs[relays[i]]) {
+        return false;
+      }
+    }
+    for (var i = 0; i < blobHashes.length; i++) {
+      if (blobHashes[i] != other.blobHashes[i]) return false;
+      final a = plainHashes[i];
+      final b = other.plainHashes[i];
+      if (a.length != b.length) return false;
+      for (var j = 0; j < a.length; j++) {
+        if (a[j] != b[j]) return false;
+      }
+    }
+    return true;
+  }
 
   Map<String, dynamic> toJson() => {
     'attachmentId': attachmentId,
@@ -38,6 +125,7 @@ class BlobAnnouncement {
     'blobs': blobHashes,
     'plain': [for (final hash in plainHashes) base64Encode(hash)],
     'secret': readSecret,
+    if (relayExpiryMs.isNotEmpty) 'relayExpiryMs': {...relayExpiryMs},
   };
 
   /// Parses [json] for a file of [blocks] blocks; null when anything is
@@ -69,6 +157,23 @@ class BlobAnnouncement {
       if (relay is! String || relay.isEmpty || relay.length > 300) return null;
       relayKeys.add(relay);
     }
+    final deadlines = <String, int>{};
+    if (json.containsKey('relayExpiryMs')) {
+      final raw = json['relayExpiryMs'];
+      if (raw is! Map || raw.length > relayKeys.length) return null;
+      for (final entry in raw.entries) {
+        final key = entry.key;
+        final value = entry.value;
+        if (key is! String ||
+            !relayKeys.contains(key) ||
+            value is! int ||
+            value <= 0 ||
+            value > 9007199254740991) {
+          return null;
+        }
+        deadlines[key] = value;
+      }
+    }
     final blobHashes = <String>[];
     for (final blob in blobs) {
       if (blob is! String || !isBlobHash(blob)) return null;
@@ -92,16 +197,18 @@ class BlobAnnouncement {
       blobHashes: blobHashes,
       plainHashes: plainHashes,
       readSecret: secret as String,
+      relayExpiryMs: deadlines,
     );
   }
 }
 
 /// A blob's name: 64 lowercase hex digits.
-bool isBlobHash(String text) =>
-    text.length == 64 && RegExp(r'^[0-9a-f]{64}$').hasMatch(text);
+final _blobName = RegExp(r'^[0-9a-f]{64}$');
+
+bool isBlobHash(String text) => text.length == 64 && _blobName.hasMatch(text);
 
 String blobHashOf(Uint8List encryptedBlock) =>
-    crypto.sha256.convert(encryptedBlock).toString();
+    ProviderDigest.name(encryptedBlock);
 
 /// A blob read secret: 16 to 128 printable ASCII characters.
 bool isReadSecret(Object? text) =>
@@ -129,6 +236,57 @@ String newReadSecret([Random? random]) {
   return base64Url.encode(bytes).replaceAll('=', '');
 }
 
+/// One copy per authenticated server, even when TCP, UDP or a hidden
+/// address share the same registration. An alternate address is a fallback,
+/// never evidence that an untried destination already holds a complete file.
+final class RelayUploadPlan {
+  RelayUploadPlan(
+    Iterable<PeerEndpoint> configured,
+    String? Function(PeerEndpoint) registeredPin, {
+    required Iterable<PeerEndpoint> peerHints,
+    required int priorFailures,
+  }) {
+    final shared = {for (final hint in peerHints) hint.routeKey};
+    final byPin = <String, List<PeerEndpoint>>{};
+    final selected = <String>{};
+    for (final relay in configured) {
+      final pin = registeredPin(relay);
+      if (pin == null || pin.isEmpty || !selected.add(relay.routeKey)) continue;
+      if (byPin.length >= BlobAnnouncement.maxRelays &&
+          !byPin.containsKey(pin)) {
+        continue;
+      }
+      final routes = byPin[pin] ??= [];
+      // Prefer a route the peer also knows, always from our own pinned
+      // configuration. The peer never supplies a destination or key.
+      if (shared.contains(relay.routeKey) &&
+          routes.isNotEmpty &&
+          !shared.contains(routes.first.routeKey)) {
+        if (routes.length == 2) routes.removeLast();
+        routes.insert(0, relay);
+      } else if (routes.length < 2) {
+        routes.add(relay);
+      }
+    }
+    for (final entry in byPin.entries) {
+      final routes = entry.value;
+      final first = routes.length == 2 && priorFailures.isOdd ? 1 : 0;
+      final primary = routes[first];
+      pins[primary] = entry.key;
+      primaries.add(primary);
+      if (routes.length == 2) {
+        final spare = routes[1 - first];
+        pins[spare] = entry.key;
+        fallback[primary] = spare;
+      }
+    }
+  }
+
+  final primaries = <PeerEndpoint>{};
+  final fallback = <PeerEndpoint, PeerEndpoint>{};
+  final pins = <PeerEndpoint, String>{};
+}
+
 /// Where a sender left blobs for one file, so it can take them back when
 /// the file is done another way or the receiver declines. [uploads] are
 /// (relay route key, blob hash) pairs, as many as were tried.
@@ -145,6 +303,41 @@ class LeftBlobs {
   /// cleanup until its last in-flight operation has settled.
   bool uploading = false;
 
+  /// Contiguous plaintext prefix accepted by all remaining destinations.
+  /// Retries or a second destination never add to the byte count.
+  int uploadedBytes = 0;
+  final Map<String, int> _deadlines = {};
+
+  void noteExpiry(String route, int expiresMs) {
+    if (!relays.containsKey(route)) return;
+    final prior = _deadlines[route];
+    if (prior == null || expiresMs < prior) _deadlines[route] = expiresMs;
+  }
+
+  bool expired(String route, int nowMs) =>
+      _deadlines[route] != null && _deadlines[route]! <= nowMs;
+
+  int? expiryOf(String route) => _deadlines[route];
+
+  Map<String, int> expiryFor(Iterable<String> routes) => {
+    for (final route in routes) route: ?_deadlines[route],
+  };
+
+  bool hasCandidate(int nowMs) =>
+      uploads.keys.any((route) => !expired(route, nowMs));
+
+  /// Keep the uploaded status while at least one complete route has
+  /// time left. A legacy relay without a deadline keeps the old behavior.
+  int? get finalExpiry {
+    int? last;
+    for (final route in uploads.keys) {
+      final value = _deadlines[route];
+      if (value == null) return null;
+      if (last == null || value > last) last = value;
+    }
+    return last;
+  }
+
   void note(String routeKey, String hash) =>
       (uploads[routeKey] ??= <String>{}).add(hash);
 
@@ -155,8 +348,13 @@ class LeftBlobs {
     for (final route in uploads.keys.toList()) {
       if (!complete.contains(route)) {
         partial.uploads[route] = uploads.remove(route)!;
+        final expiry = _deadlines.remove(route);
+        if (expiry != null) partial.noteExpiry(route, expiry);
       }
     }
+    // Two addresses can terminate at the same pinned relay. A failed
+    // alias must not delete content just announced over the other one.
+    partial.preserve(this);
     return partial;
   }
 
@@ -164,10 +362,13 @@ class LeftBlobs {
   /// A failed retry must not take down the earlier advertised copy.
   void preserve(LeftBlobs? advertised) {
     if (advertised == null || advertised.peerDeviceId != peerDeviceId) return;
-    for (final entry in advertised.uploads.entries) {
-      final pin = relays[entry.key]?.key;
-      if (pin != null && pin == advertised.relays[entry.key]?.key) {
-        uploads[entry.key]?.removeAll(entry.value);
+    for (final candidate in uploads.entries) {
+      final pin = relays[candidate.key]?.key;
+      if (pin == null || pin.isEmpty) continue;
+      for (final entry in advertised.uploads.entries) {
+        if (pin == advertised.relays[entry.key]?.key) {
+          candidate.value.removeAll(entry.value);
+        }
       }
     }
     uploads.removeWhere((_, hashes) => hashes.isEmpty);
@@ -182,6 +383,75 @@ class LeftBlobs {
       if (relay == null || relay.key != relays[entry.key]?.key) continue;
       (uploads[entry.key] ??= <String>{}).addAll(entry.value);
     }
+  }
+}
+
+/// One UI wakeup for all active relay copies, regardless of block count.
+/// A deadline invalidates availability only. It never schedules a PUT or
+/// authorizes deletion.
+final class RelayExpiryQueue {
+  RelayExpiryQueue(
+    this._nowMs,
+    this._changed, {
+    Timer Function(Duration, void Function())? timer,
+  }) : _timer = timer ?? Timer.new;
+  final int Function() _nowMs;
+  final void Function() _changed;
+  final Timer Function(Duration, void Function()) _timer;
+  final _byFile = <String, int>{};
+  final _byTime = SplayTreeMap<int, Set<String>>();
+  Timer? _active;
+  int? _armed;
+
+  void schedule(String id, int? expiry) {
+    final old = _byFile.remove(id);
+    if (old != null) {
+      final bucket = _byTime[old]!..remove(id);
+      if (bucket.isEmpty) _byTime.remove(old);
+    }
+    if (expiry != null) {
+      _byFile[id] = expiry;
+      (_byTime[expiry] ??= {}).add(id);
+    }
+    _arm();
+  }
+
+  void clear() {
+    _byFile.clear();
+    _byTime.clear();
+    _active?.cancel();
+    _armed = null;
+    _active = null;
+  }
+
+  void _arm() {
+    final next = _byTime.firstKey();
+    if (next == _armed) return;
+    _active?.cancel();
+    _active = null;
+    _armed = next;
+    if (next == null) return;
+    final delay = (next - _nowMs()).clamp(
+      0,
+      const Duration(days: 1).inMilliseconds,
+    );
+    late final Timer timer;
+    _active = timer = _timer(Duration(milliseconds: delay), () {
+      if (!identical(_active, timer)) return;
+      _active = null;
+      _armed = null;
+      final now = _nowMs();
+      var expired = false;
+      while (_byTime.isNotEmpty && _byTime.firstKey()! <= now) {
+        final ids = _byTime.remove(_byTime.firstKey())!;
+        for (final id in ids) {
+          _byFile.remove(id);
+        }
+        expired = true;
+      }
+      _arm();
+      if (expired) _changed();
+    });
   }
 }
 
@@ -213,6 +483,16 @@ final class RelayCleanupBarrier {
   }
 
   bool pending(String id) => _active.containsKey(id);
+
+  /// Cancel sleeping retries now. Keep on-wire DELETEs visible to a new
+  /// upload of the same file until the transport actually returns.
+  void retireAll() {
+    for (final leases in _active.values) {
+      for (final lease in leases) {
+        lease.retire();
+      }
+    }
+  }
 
   Future<void> drain(String id) async {
     while (_active.containsKey(id)) {

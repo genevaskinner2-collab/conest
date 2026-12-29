@@ -10,6 +10,13 @@ import 'package:conest/src/transport.dart';
 import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _CancellableProbe extends LimiterWaitProbe {
+  final error = const TransportSendCancelled('Cancelled locally.');
+
+  @override
+  Object? get queueCancellation => abandoned ? error : null;
+}
+
 /// A clock the test moves by hand; timers fire as it passes them.
 class _Clock {
   DateTime now = DateTime.utc(2026, 10, 30, 12);
@@ -375,6 +382,122 @@ void main() {
   });
 
   group('a full queue', () {
+    test(
+      'M45 cancellation retires only this attempt across account queues',
+      () async {
+        final clock = _Clock();
+        const policy = LimiterBudget(
+          name: 'shared',
+          gap: Duration(seconds: 1),
+          quota: 4,
+        );
+        final first = _limiter(clock, policy);
+        final second = _limiter(clock, policy);
+        await first.acquire();
+        await second.acquire();
+        final cancelled = _CancellableProbe();
+        final retry = _CancellableProbe();
+        Future<void> queue(NetworkLimiter limiter, LimiterWaitProbe probe) =>
+            runZoned(
+              () => limiter.acquire(),
+              zoneValues: {LimiterWaitProbe.zoneKey: probe},
+            );
+        final expected = <Future<void>>[];
+        void stale(NetworkLimiter owner) {
+          expected.add(
+            expectLater(
+              queue(owner, cancelled),
+              throwsA(same(cancelled.error)),
+            ),
+          );
+        }
+
+        stale(first);
+        final wanted = queue(first, retry);
+        stale(first);
+        stale(second);
+        expect(first.queueLength, 3);
+        expect(second.queueLength, 1);
+        expect(clock.pendingTimers, 2);
+        cancelled.abandoned = true;
+        cancelled.abandoned = true;
+        expect(first.queueLength, 1);
+        expect(second.queueLength, 0);
+        expect(clock.pendingTimers, 1);
+        expect(first.projectedWait, const Duration(seconds: 2));
+        await Future.wait(expected);
+        expect(cancelled.waiting, 0);
+        expect(retry.waiting, 1);
+        await clock.advance(const Duration(seconds: 1));
+        await wanted;
+        expect(first.usedShare, 0.5);
+        expect(second.usedShare, 0.25);
+        await expectLater(
+          queue(second, cancelled),
+          throwsA(same(cancelled.error)),
+        );
+        expect(second.usedShare, 0.25);
+        expect(clock.pendingTimers, 0);
+        first.close();
+        second.close();
+      },
+    );
+
+    for (final bytes in [false, true]) {
+      test(
+        'M45 replace a bulk turn only when the new turn fits, bytes=$bytes',
+        () async {
+          final clock = _Clock();
+          final limiter = _limiter(
+            clock,
+            LimiterBudget(
+              name: 'replacement',
+              gap: const Duration(seconds: 1),
+              maxQueue: 1,
+              quota: bytes ? 10 : null,
+              window: const Duration(seconds: 20),
+              costInBytes: bytes,
+            ),
+          );
+          await limiter.acquire(cost: bytes ? 10 : 1);
+          LimiterRefusal? result;
+          final cost = bytes ? 8 : 1;
+          final bulk = limiter
+              .acquire(cost: cost, priority: LimiterPriority.bulk)
+              .then<void>(
+                (_) => fail('The displaced send took a turn'),
+                onError: (Object error) =>
+                    result = (error as LimiterRefused).reason,
+              );
+          final deadline = Duration(seconds: bytes ? 20 : 1);
+          await expectLater(
+            limiter.acquire(
+              cost: cost,
+              maxWait: deadline - const Duration(microseconds: 1),
+            ),
+            throwsA(
+              isA<LimiterRefused>()
+                  .having((e) => e.reason, 'reason', LimiterRefusal.wouldWait)
+                  .having((e) => e.retryIn, 'retryIn', deadline),
+            ),
+          );
+          expect(result, isNull);
+          expect(limiter.queueLength, 1);
+          final turn = limiter.acquire(cost: cost, maxWait: deadline);
+          await clock.advance(Duration.zero);
+          expect(result, LimiterRefusal.shed);
+          expect(limiter.queueLength, 1);
+          expect(clock.pendingTimers, 1);
+          await clock.advance(deadline);
+          await Future.wait([turn, bulk]);
+          expect(limiter.queueLength, 0);
+          expect(clock.pendingTimers, 0);
+          if (bytes) expect(limiter.usedShare, 0.8);
+          limiter.close();
+        },
+      );
+    }
+
     test(
       'sheds expired sends, then bulk for interactive, never the reverse',
       () async {

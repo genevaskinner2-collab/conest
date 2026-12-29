@@ -111,14 +111,24 @@ extension _RelaySpoolRecovery on MessengerController {
     return true;
   }
 
-  /// Rebuild the deletion list only on settlement. A past upload does not
-  /// count as a current relay handoff or suppress a renewed offer.
+  String? _registeredSpoolPin(PeerEndpoint relay) {
+    final pin = _pinnedIdentityKeyForRoute(relay);
+    return pin == null || _snapshot.relayTokens[pin] == null ? null : pin;
+  }
+
+  /// A past upload does not count as a current relay handoff or suppress
+  /// a renewed offer. Recovery and deletion remain tied to our own spool.
   LeftBlobs? _savedRelayUploads(String id) {
     final session = _transferSessionById(id);
     final offer = session?.relayBlobOffer;
     if (session == null ||
         session.direction != TransferDirection.outbound ||
         session.sourceKind != TransferSourceKind.privateSpool ||
+        session.id != id ||
+        session.sourcePath != null ||
+        session.chatDeviceId != null ||
+        session.relativePath !=
+            p.join('spool', '${attachmentStorageKey(id)}.bin') ||
         session.peerDeviceIds.length != 1 ||
         offer == null ||
         offer['attachmentId'] != id ||
@@ -130,15 +140,25 @@ extension _RelaySpoolRecovery on MessengerController {
       offer,
       blocks: session.attachment.effectiveChunkCount,
     );
-    if (announcement == null) return null;
+    if (announcement == null ||
+        !announcement.matchesSavedUpload(
+          session.attachment,
+          blockBytes: MessengerController._attachmentChunkSize,
+        )) {
+      return null;
+    }
     final pins = offer['pins'] as Map;
     final left = LeftBlobs(peerDeviceId: peer, relays: {});
-    for (final relay in _blobUploadRelays().entries) {
-      final route = relay.key.routeKey;
-      if (announcement.relays.contains(route) && pins[route] == relay.value) {
-        left.relays[route] = (endpoint: relay.key, key: relay.value);
-        left.uploads[route] = announcement.blobHashes.toSet();
-      }
+    for (final relay in announcement.savedEndpoints(
+      identity?.configuredRelays ?? const [],
+      pins,
+      _registeredSpoolPin,
+    )) {
+      final route = relay.routeKey;
+      left.relays[route] = (endpoint: relay, key: pins[route] as String);
+      left.uploads[route] = announcement.blobHashes.toSet();
+      final expiry = announcement.relayExpiryMs[route];
+      if (expiry != null) left.noteExpiry(route, expiry);
     }
     return left.uploads.isEmpty ? null : left;
   }
@@ -146,6 +166,7 @@ extension _RelaySpoolRecovery on MessengerController {
   Future<void> _recoverRelaySpool(TransferSession session) async {
     final id = session.id;
     final owner = _contactApprovalOwner;
+    final network = _blockNetwork;
     if (owner == null || _recoveringRelaySpools.containsKey(id)) return;
     final peer = session.peerDeviceIds.single;
     final offer = session.relayBlobOffer!;
@@ -158,8 +179,9 @@ extension _RelaySpoolRecovery on MessengerController {
         identical(_transferSessionById(id), session) &&
         !_outboundAttachments.containsKey(id);
     ContactRecord check() {
-      final contact = _contactByDeviceId(peer);
+      final contact = _relayContact(peer);
       if (!current() ||
+          !identical(network, _blockNetwork) ||
           !conestActive ||
           session.pausedByMe ||
           session.pausedByPeer ||
@@ -169,7 +191,7 @@ extension _RelaySpoolRecovery on MessengerController {
           key.isEmpty ||
           contact.signingPublicKeyBase64 != key ||
           !_blobUploadAllowed ||
-          !_mayLeaveBlobs(contact, descriptor.sizeBytes)) {
+          !_relayPolicyAllows(contact, descriptor.sizeBytes)) {
         throw StateError('Relay recovery no longer permitted.');
       }
       return contact;
@@ -229,12 +251,12 @@ extension _RelaySpoolRecovery on MessengerController {
       await guardPath();
       bool authorized(PeerEndpoint relay) {
         final pin = pins[relay.routeKey];
-        return pin is String &&
+        return !announcement.expired(relay.routeKey, _now().millisecondsSinceEpoch) &&
+            pin is String &&
             pin.isNotEmpty &&
-            _pinnedIdentityKeyForRoute(relay) == pin &&
-            _snapshot.relayTokens[pin] != null &&
+            _registeredSpoolPin(relay) == pin &&
             (identity?.configuredRelays.any(
-                  (r) => r.routeKey == relay.routeKey,
+                  (r) => r.routeKey == relay.routeKey && r.path == relay.path,
                 ) ??
                 false);
       }
@@ -248,20 +270,22 @@ extension _RelaySpoolRecovery on MessengerController {
       check();
       final output = await temporary.open(mode: FileMode.writeOnlyAppend);
       try {
-        final sources = _blobUploadRelays().keys
-            .where(
-              (r) => announcement.relays.contains(r.routeKey) && authorized(r),
-            )
-            .toList();
-        for (var index = 0; index < descriptor.effectiveChunkCount; index++) {
+        final sources = announcement.savedEndpoints(
+          identity?.configuredRelays ?? const [],
+          pins,
+          _registeredSpoolPin,
+        );
+        final ordering = RouteStriper<PeerEndpoint>(now: _now);
+        Future<Uint8List> read(int index) async {
           final size = min(
             descriptor.chunkSize,
             descriptor.sizeBytes - index * descriptor.chunkSize,
           );
-          Uint8List? plain;
-          for (final relay in sources.toList()) {
+          for (final relay in ordering.order(sources)) {
             check();
-            if (!authorized(relay)) continue;
+            if (!sources.contains(relay) || !authorized(relay)) continue;
+            final lease = ordering.begin(relay, size + 16);
+            var received = false;
             try {
               final bytes = await _relayClient.getBlob(
                 host: relay.host,
@@ -272,6 +296,7 @@ extension _RelaySpoolRecovery on MessengerController {
                 secret: announcement.readSecret,
                 expectedIdentityPublicKeyBase64: pins[relay.routeKey] as String,
               );
+              received = true;
               check();
               if (!authorized(relay) || bytes.length != size + 16) {
                 throw const FormatException('Invalid relay block.');
@@ -288,22 +313,43 @@ extension _RelaySpoolRecovery on MessengerController {
                 ciphertext: bytes,
                 expectedHash: announcement.plainHashes[index],
               );
+              check();
               if (block.length != size || !authorized(relay)) {
                 throw const FormatException('Invalid block.');
               }
+              ordering.succeeded(lease);
               used.add(relay);
-              plain = block;
-              break;
+              return block;
             } on AttachmentBlockBusy {
+              ordering.cancelled(lease);
               rethrow;
-            } catch (_) {
-              sources.remove(relay);
+            } catch (error) {
+              ordering.failed(lease);
+              // A missing object does not establish that the same relay
+              // lacks the next block. Failed verification or a bad pin
+              // retires that destination for the rest of the recovery.
+              if (received || error is RelayIdentityMismatchException ||
+                  error is FormatException) {
+                sources.remove(relay);
+              }
             }
           }
-          if (plain == null) throw StateError('Relay block unavailable.');
-          check();
-          await output.writeFrom(plain);
+          throw StateError('Relay block unavailable.');
         }
+
+        await ProviderCoordinator.restoreSpool(
+          count: descriptor.effectiveChunkCount,
+          sealedBytes: descriptor.chunkSize + 16,
+          slots: () => _currentEnergyBudget.hedgedBlocks
+              ? sources.length
+              : min(1, sources.length),
+          read: read,
+          write: (plain) async {
+            check();
+            if (!used.every(authorized)) throw StateError('Relay changed.');
+            await output.writeFrom(plain);
+          },
+        );
         await output.flush();
         if (!used.every(authorized)) throw StateError('Relay changed.');
       } finally {
@@ -341,21 +387,39 @@ extension _RelaySpoolRecovery on MessengerController {
       );
       _outboundAttachments[id] = state;
       _locallyAvailableAttachments.add(id);
-      _upsertTransferSession(
-        session.copyWith(
-          state: TransferState.pending,
-          clearLastError: true,
-          updatedAt: _now().toUtc(),
-        ),
+      final pending = session.copyWith(
+        state: TransferState.pending,
+        clearLastError: true,
+        updatedAt: _now().toUtc(),
       );
+      _upsertTransferSession(pending);
       _updateMessageState(peer, session.messageId, DeliveryState.pending);
-      await _saveSnapshotSilently(notify: false);
-      final contact = _contactByDeviceId(peer);
-      if (!_disposed &&
+      bool stillPending() =>
+          !_disposed &&
           identical(_contactApprovalOwner, owner) &&
           identical(_outboundAttachments[id], state) &&
-          contact != null &&
-          contact.canSendOutbound &&
+          identical(_transferSessionById(id), pending) &&
+          !state.paused;
+      try {
+        await _saveSnapshotSilently(notify: false);
+      } catch (_) {
+        // The verified file already exists at its owned path. Keep it for
+        // an ordinary retry without repeating the GETs. A newer pause or
+        // receipt must win, and a failed vault must not trigger a save loop.
+        if (stillPending()) {
+          _upsertTransferSession(pending.copyWith(
+            state: TransferState.failed,
+            lastError: 'The file was restored. Check free space and retry sending.',
+            updatedAt: _now().toUtc(),
+          ));
+          _updateMessageState(peer, session.messageId, DeliveryState.failed);
+        }
+        return;
+      }
+      if (!stillPending()) return;
+      final contact = _acceptedFileRecipient(recipient);
+      if (contact != null &&
+          _transferRecipientMatches(pending, contact) &&
           contact.signingPublicKeyBase64 == key) {
         _enqueueOutbound(contact, id);
         _pumpOutboundQueue(contact);
@@ -380,8 +444,10 @@ extension _RelaySpoolRecovery on MessengerController {
           // Unreferenced .tmp files are cleared at next startup.
         }
       }
-      _recoveringRelaySpools.remove(id);
-      if (!_disposed) notifyListeners();
+      if (identical(owner, _contactApprovalOwner)) {
+        _recoveringRelaySpools.remove(id);
+        if (!_disposed) notifyListeners();
+      }
     }
   }
 }

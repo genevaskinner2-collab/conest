@@ -1,7 +1,77 @@
+import 'dart:io';
+
+import 'package:conest/src/sync/policy_core.dart';
 import 'package:conest/src/sync/sync_prefs.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('fast consent cannot survive expiry on either clock or a rollback', () {
+    final mode = Platform.environment['CONEST_SYNC_CONSENT_NATIVE'];
+    if (mode != null) expect(SyncPolicyCore.hasNativeConsent, mode == '1');
+    const lifetime = Duration(hours: 6);
+    final limit = lifetime.inMicroseconds;
+    expect(SyncPolicyCore.confirmed(0, 0, limit, limit), isFalse);
+    expect(SyncPolicyCore.confirmed(0, limit, 0, limit), isFalse);
+    expect(SyncPolicyCore.confirmed(0, limit - 1, limit - 1, limit), isTrue);
+    final start = DateTime.utc(2026, 12, 1);
+    final ticket = FastSyncConsent(start);
+    final late = start.add(const Duration(hours: 5));
+    expect(ticket.current(late, lifetime), isTrue);
+    expect(ticket.current(late, lifetime), isTrue);
+    expect(ticket.current(late.subtract(const Duration(seconds: 1)), lifetime), isFalse);
+    expect(ticket.current(late, lifetime), isFalse);
+  });
+
+  test('saved limits are explicit even with a preset name', () {
+    final expected = Platform.environment['CONEST_SYNC_PREFERENCES_NATIVE'];
+    if (expected != null) {
+      expect(SyncPolicyCore.hasNativePreferences, expected == '1');
+    }
+    for (final (days, window) in [
+      (-0x8000000000000000, 7),
+      (18, 7),
+      (19, 30),
+      (60, 30),
+      (61, 90),
+      (0x7fffffffffffffff, 90),
+    ]) {
+      final p = OwnDeviceSyncPrefs.fromJson({
+        'mode': 'full',
+        'cats': {'messages': 'recent'},
+        'windowDays': days,
+      })!;
+      expect(p.windowDays, window);
+      expect(p.amount(SyncCategory.messages), SyncAmount.recent);
+      expect(p.allows(SyncCategory.saved), isFalse);
+      expect(p.planHistory(7, true, confirmed: true), isNull);
+    }
+  });
+
+  test(
+    'mixed expansions keep both stricter limits while storage is pending',
+    () {
+      final old = OwnDeviceSyncPrefs.legacy.withCategory(
+        SyncCategory.saved,
+        SyncAmount.recent,
+      );
+      final prompt = old.planHistory(7, true)!;
+      expect(prompt.allowed, isFalse);
+      expect(prompt.expands, isTrue);
+      final accepted = old.planHistory(7, true, confirmed: true)!;
+      expect(accepted.allowed, isTrue);
+      expect(accepted.days, 7);
+      expect(accepted.all, isFalse);
+      expect(old.planHistory(30, false)!.unchanged, isTrue);
+      expect(old.planHistory(90, true, confirmed: true), isNull);
+      expect(
+        old
+            .withCategory(SyncCategory.media, SyncAmount.recent)
+            .planHistory(7, false),
+        isNull,
+      );
+    },
+  );
+
   group('presets', () {
     test('full syncs everything, Saved included', () {
       final full = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.full);
@@ -63,7 +133,10 @@ void main() {
   group('stored and sent', () {
     test('an explicit file opt-out survives a default-shaped vault row', () {
       final implicit = OwnDeviceSyncPrefs.legacy;
-      final explicit = implicit.withCategory(SyncCategory.files, SyncAmount.off);
+      final explicit = implicit.withCategory(
+        SyncCategory.files,
+        SyncAmount.off,
+      );
       expect(implicit.legacyDefaults, isTrue);
       expect(implicit.toJson(), isNull);
       expect(explicit, isNot(implicit));

@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:math';
+import 'dart:typed_data';
 
 import '../../native_library.dart' show conestNativeLibraryCandidates;
 import 'provider.dart';
@@ -237,5 +238,41 @@ abstract final class ProviderCoordinator {
       throw StateError('Invalid provider retry');
     }
     return Duration(milliseconds: wait);
+  }
+
+  /// Stream an authenticated private spool back to sequential storage.
+  /// An interrupted batch drains all outstanding reads without publishing
+  /// a partial batch or opening another. The owner rechecks authorization
+  /// immediately before each read and write.
+  static Future<void> restoreSpool({
+    required int count,
+    required int sealedBytes,
+    required int Function() slots,
+    required Future<Uint8List> Function(int index) read,
+    required Future<void> Function(Uint8List bytes) write,
+  }) async {
+    if (count < 1 || count > 16384) throw StateError('Invalid spool size');
+    var index = 0;
+    while (index < count) {
+      final window = plan(
+        sealedBytes: sealedBytes,
+        remainingMs: 60000,
+        slots: min(2, slots()),
+      );
+      if (window == null) throw StateError('No relay copy available');
+      final end = min(index + window.pieces, count);
+      if (end == index + 1) {
+        await write(await read(index));
+      } else {
+        final batch = await Future.wait([
+          for (var i = index; i < end; i++)
+            Future<Uint8List>.sync(() => read(i)),
+        ]);
+        for (final bytes in batch) {
+          await write(bytes);
+        }
+      }
+      index = end;
+    }
   }
 }

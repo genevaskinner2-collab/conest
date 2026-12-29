@@ -97,6 +97,105 @@ void main() {
     });
   }
 
+  for (final encrypted in [true, false]) {
+    test('Matrix private room reviews are consumed once, encrypted=$encrypted', () async {
+      final identity = {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'};
+      final details = {'owner': '@a:x', 'name': 'Room', 'invite': ['@b:x', '@c:y']};
+      api.respond('login_password', identity);
+      api.respond('start_sync', {'privateRooms': 1});
+      api.respond('rooms', {'rooms': []});
+      api.respond('review_group', details);
+      api.respond('create_group', {'roomId': '!new:x'});
+      await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+      final old = await service.reviewPrivateRoom('Room', '@b:x\n@c:y');
+      await service.signOut();
+      await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+      await expectLater(service.createPrivateRoom(old), throwsStateError);
+      expect(api.ops, isNot(contains('create_group')));
+      final plan = await service.reviewPrivateRoom(' Room ', '@b:x\n\n @c:y ');
+      expect(api.last('review_group'), details);
+      expect(plan.name, 'Room');
+      expect(plan.invitees, ['@b:x', '@c:y']);
+      api.responses['rooms'] = [
+        {'rooms': [{'roomId': '!new:x', 'name': 'Room', 'encrypted': encrypted}]},
+      ];
+      final gate = api.gates['create_group'] = Completer<void>();
+      final creation = service.createPrivateRoom(plan);
+      await expectLater(service.createPrivateRoom(plan), throwsStateError);
+      expect(api.last('create_group'), details);
+      gate.complete();
+      if (encrypted) {
+        expect(await creation, '!new:x');
+      } else {
+        await expectLater(creation, throwsStateError);
+      }
+      await expectLater(service.createPrivateRoom(plan), throwsStateError);
+      expect(api.ops.where((op) => op == 'create_group'), hasLength(1));
+    });
+  }
+
+  test('Matrix typing snapshots expire with the room membership', () async {
+    const room = '!room:x';
+    final rows = [{'roomId': room, 'name': 'Room'}];
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'rooms': rows});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final notices = <List<String>>[];
+    final watcher = service.typingNotifications(room, service.roomIncarnation(room)!).listen(notices.add);
+    addTearDown(watcher.cancel);
+    api.emit({'type': 'sync', 'typing': {'!other:x': ['@b:x']}});
+    api.emit({'type': 'sync', 'typing': {room: ['@one:x']}});
+    api.emit({'type': 'sync', 'typing': {room: []}});
+    await Future<void>.delayed(Duration.zero);
+    expect(notices, [['@one:x'], []]);
+    api.responses['rooms'] = [{'rooms': []}, {'rooms': rows}];
+    await service.refreshRooms();
+    await service.refreshRooms();
+    api.emit({'type': 'sync', 'typing': {room: ['@other:x']}});
+    await Future<void>.delayed(Duration.zero);
+    expect(notices, hasLength(2));
+  });
+
+  test('Matrix room priority follows native order and one membership', () async {
+    const favorite = MatrixRoomPriority.favorite;
+    const low = MatrixRoomPriority.low;
+    const room = '!room:x';
+    final rows = [
+      {'roomId': room, 'name': 'Room', 'priority': 'favorite', 'alias': '#Useful:x', 'public': true},
+      {'roomId': '!other:x', 'priority': 'low', 'unread': 99},
+    ];
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('rooms', {'roomOrder': 1, 'rooms': rows});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final first = service.orderedRooms.first;
+    expect(first.priority, favorite);
+    expect(first.public, isTrue);
+    expect(first.matches('#useful'), isTrue);
+    expect(first.matches('!room:x'), isTrue);
+    expect(first.matches('#other'), isFalse);
+    final owner = service.roomIncarnation(room)!;
+    final gate = api.gates['room_priority'] = Completer<void>();
+    final update = service.setRoomPriority(room, owner, favorite, low);
+    await expectLater(service.setRoomPriority(room, owner, favorite, low), throwsStateError);
+    expect(api.last('room_priority'), {'roomId': room, 'expected': 'favorite', 'priority': 'low'});
+    gate.complete();
+    await update;
+    // The local view still reflects the last SDK sync.
+    expect(service.room(room)!.priority, favorite);
+    api.responses['rooms'] = [
+      {'roomOrder': 1, 'rooms': [{...rows.first, 'priority': 'low'}]},
+      {'roomOrder': 1, 'rooms': []},
+      {'roomOrder': 1, 'rooms': rows},
+    ];
+    await service.refreshRooms();
+    expect(service.room(room)!.priority, low);
+    await expectLater(service.setRoomPriority(room, owner, favorite, low), throwsStateError);
+    await service.refreshRooms();
+    await service.refreshRooms();
+    await expectLater(service.setRoomPriority(room, owner, favorite, low), throwsStateError);
+    expect(api.ops.where((op) => op == 'room_priority'), hasLength(1));
+  });
+
   test('older room response cannot overwrite a newer refresh', () async {
     api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
     api.respond('rooms', {'rooms': []});
@@ -685,6 +784,160 @@ void main() {
       MatrixItemKind.text,
       MatrixItemKind.text,
     ]);
+  });
+
+  Future<void> startDrafts() async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('start_sync', {'messageCommands': 1, 'localDrafts': 1});
+    api.respond('rooms', {'rooms': [{'roomId': '!r:x', 'name': 'Room'}]});
+    api.respond('send_message', {'eventId': r'$sent'});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+  }
+
+  test('Matrix draft reopening restores only the matching text transaction', () async {
+    expect(service.openDraft('!r:x', (_) {}), isNull);
+    await startDrafts();
+    const revision = '12345678901234567890123456789012';
+    api.respond('draft_read', {'membership': r'$join', 'revision': revision, 'body': ' hello '});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    expect(await editor.initial, ' hello ');
+    await service.prepareText('!r:x', 'hello', draft: editor).send();
+    expect(api.last('send_message')['transaction'], revision);
+    await service.prepareText('!r:x', 'hello', replyTo: r'$q', draft: editor).send();
+    expect(api.last('send_message')['transaction'], isNot(revision));
+    editor.replace('');
+    await editor.flush();
+    expect(api.last('draft_write'), {
+      'roomId': '!r:x', 'membership': r'$join', 'expected': revision, 'body': '',
+    });
+    editor.close();
+    expect(issues, isEmpty);
+  });
+
+  test('Matrix draft edits outrun late reads and serialize pending writes', () async {
+    await startDrafts();
+    const revision = '12345678901234567890123456789012';
+    api.respond('draft_read', {'membership': r'$join', 'revision': revision, 'body': 'stale'});
+    final read = api.gates['draft_read'] = Completer<void>();
+    final editor = service.openDraft('!r:x', (_) {})!;
+    editor.replace('newer');
+    read.complete();
+    expect(await editor.initial, isNull);
+    final gate = api.gates['draft_write'] = Completer<void>();
+    final first = editor.flush();
+    await Future<void>.delayed(Duration.zero);
+    final update = api.last('draft_write');
+    expect(update['expected'], revision);
+    expect(update['body'], 'newer');
+    editor.replace('newest');
+    editor.close();
+    final reopened = service.openDraft('!r:x', (_) {})!;
+    expect(api.ops.where((op) => op == 'draft_write'), hasLength(1));
+    expect(api.ops.where((op) => op == 'draft_read'), hasLength(1));
+    gate.complete();
+    await first;
+    await reopened.initial;
+    expect(api.last('draft_write')['expected'], update['revision']);
+    expect(api.last('draft_write')['body'], 'newest');
+    expect(api.ops.where((op) => op == 'draft_write'), hasLength(2));
+    reopened.close();
+  });
+
+  test('Matrix draft storage failures keep local edits available for retry', () async {
+    await startDrafts();
+    api.respond('draft_read', {'membership': r'$join'});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    expect(await editor.initial, isNull);
+    api.failures['draft_write'] = [StateError('write interrupted')];
+    editor.replace('text');
+    await editor.flush();
+    final before = api.last('draft_write');
+    expect(issues, [true]);
+    await editor.flush();
+    expect(issues, [true, false]);
+    expect(api.last('draft_write'), before);
+    editor.replace('new session must not see this');
+    await service.signOut();
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    editor.close();
+    await editor.flush();
+    expect(api.ops.where((op) => op == 'draft_write'), hasLength(2));
+  });
+
+  Future<void> startMessageCommands() async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('start_sync', {'messageCommands': 1});
+    api.respond('send_message', {'eventId': r'$sent'});
+    api.respond('rooms', {'rooms': [{'roomId': '!r:x', 'name': 'Room'}]});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+  }
+
+  test('native composer reuses only the failed submission transaction', () async {
+    await startMessageCommands();
+    final first = service.prepareText('!r:x', 'hello');
+    api.failures['send_message'] = [StateError('timeout')];
+    await expectLater(first.send(), throwsStateError);
+    final transaction = api.last('send_message')['transaction'] as String;
+    expect(transaction, hasLength(32));
+    final retry = service.prepareText('!r:x', 'hello', retry: first);
+    expect(retry, same(first));
+    expect(service.prepareText('!r:x', 'new', retry: first), isNot(same(first)));
+    expect(service.prepareText('!r:x', 'hello', replyTo: r'$q', retry: first), isNot(same(first)));
+    final gate = api.gates['send_message'] = Completer<void>();
+    final sent = retry.send();
+    await expectLater(first.send(), throwsStateError);
+    expect(api.ops.where((op) => op == 'send_message'), hasLength(2));
+    gate.complete();
+    expect(await sent, r'$sent');
+    expect(api.last('send_message'), {
+      'kind': 'text', 'roomId': '!r:x', 'body': 'hello', 'transaction': transaction,
+    });
+    await expectLater(retry.send(), throwsStateError);
+    final next = service.prepareText('!r:x', 'hello', retry: retry);
+    await next.send();
+    expect(api.last('send_message')['transaction'], isNot(transaction));
+    expect(api.ops, isNot(contains('send_raw')));
+  });
+
+  test('reply edit and reaction use native intents when negotiated', () async {
+    await startMessageCommands();
+    await service.sendText('!r:x', 'hi', replyTo: r'$q');
+    expect(api.last('send_message'), {
+      'kind': 'reply', 'roomId': '!r:x', 'body': 'hi', 'target': r'$q',
+    });
+    await service.edit('!r:x', r'$q', 'fixed');
+    expect(api.last('send_message'), {
+      'kind': 'edit', 'roomId': '!r:x', 'body': 'fixed', 'target': r'$q',
+    });
+    await service.react('!r:x', r'$q', '👍');
+    expect(api.last('send_message'), {
+      'kind': 'reaction', 'roomId': '!r:x', 'key': '👍', 'target': r'$q',
+    });
+    expect(api.ops, isNot(contains('send_raw')));
+  });
+
+  test('an old Matrix submission cannot follow a rejoin or new login', () async {
+    await startMessageCommands();
+    final first = service.prepareText('!r:x', 'hello');
+    api.responses['rooms'] = [
+      {'rooms': []},
+      {'rooms': [{'roomId': '!r:x', 'name': 'Room'}]},
+    ];
+    await service.refreshRooms();
+    await service.refreshRooms();
+    await expectLater(first.send(), throwsStateError);
+    final next = service.prepareText('!r:x', 'hello', retry: first);
+    expect(next, isNot(same(first)));
+    await service.signOut();
+    api.responses['start_sync'] = [{}];
+    api.respond('send_raw', {'eventId': r'$legacy'});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    await expectLater(next.send(), throwsStateError);
+    expect(api.ops, isNot(contains('send_message')));
+    expect(await service.prepareText('!r:x', 'hello').send(), r'$legacy');
+    expect(api.last('send_raw')['content'], {'msgtype': 'm.text', 'body': 'hello'});
   });
 
   test('replies, edits and reactions use the Matrix relation shapes', () async {

@@ -272,8 +272,7 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
         identical(client.roomIncarnation(roomId), incarnation);
     if (!current()) return;
     final room = client.room(roomId);
-    if (room == null ||
-        (_query.isNotEmpty && !room.name.toLowerCase().contains(_query))) {
+    if (room == null || !room.matches(_query)) {
       return;
     }
     // Login and room membership can change before the pushed route builds.
@@ -312,7 +311,7 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
           ? ordered
           : [
               for (final room in ordered)
-                if (room.name.toLowerCase().contains(query)) room,
+                if (room.matches(query)) room,
             ];
     }
     final rooms = _matches;
@@ -358,11 +357,20 @@ class _MatrixRoomListState extends State<_MatrixRoomList>
                     return ListTile(
                       key: ValueKey('matrix-room-${room.roomId}'),
                       leading: CircleAvatar(
-                        child: Icon(
-                          room.direct
-                              ? Icons.person_outline
-                              : Icons.group_outlined,
-                        ),
+                        child: switch (room.priority) {
+                          MatrixRoomPriority.favorite when !room.invited =>
+                            const Icon(Icons.star, semanticLabel: 'Favorite'),
+                          MatrixRoomPriority.low when !room.invited =>
+                            const Icon(
+                              Icons.low_priority,
+                              semanticLabel: 'Low priority',
+                            ),
+                          _ => Icon(
+                            room.direct
+                                ? Icons.person_outline
+                                : Icons.group_outlined,
+                          ),
+                        },
                       ),
                       title: Text(
                         room.invited

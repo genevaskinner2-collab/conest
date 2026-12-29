@@ -153,3 +153,68 @@ mod tests {
         assert_eq!(disk.resolve(), Lock);
     }
 }
+
+/// A pending creation is not a general restore mechanism. Only a new
+/// sandbox profile without an existing vault may enter enrollment. Both
+/// recovery actions require authentication of the complete initial image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Creation {
+    Lock,
+    Ordinary,
+    Eligible,
+    Resume,
+    CheckPublished,
+}
+
+pub fn creation(
+    sandbox: bool,
+    protected: bool,
+    has_vault: bool,
+    identity: bool,
+    evidence: bool,
+    pending: bool,
+    live: bool,
+) -> Creation {
+    use Creation::*;
+    if pending {
+        if has_vault {
+            return if identity && evidence {
+                CheckPublished
+            } else {
+                Lock
+            };
+        }
+        return if sandbox && !protected && !identity && !live {
+            Resume
+        } else {
+            Lock
+        };
+    }
+    if identity {
+        return Ordinary;
+    }
+    if protected || evidence || live {
+        return Lock;
+    }
+    if sandbox && !has_vault {
+        Eligible
+    } else {
+        Ordinary
+    }
+}
+
+#[test]
+fn fresh_creation_is_not_a_way_to_replace_an_enrolled_or_populated_vault() {
+    use Creation::*;
+    for flags in 0..128 {
+        let f = |i| flags & (1 << i) != 0;
+        let action = creation(f(0), f(1), f(2), f(3), f(4), f(5), f(6));
+        match action {
+            Eligible => assert_eq!(flags, 1),
+            Resume => assert!(flags == 33 || flags == 49),
+            CheckPublished => assert_eq!(flags & 60, 60),
+            Ordinary => assert!(!f(5) && (f(3) || (!f(4) && !f(6) && !f(1)))),
+            Lock => assert!(f(1) || f(4) || f(5) || f(6)),
+        }
+    }
+}

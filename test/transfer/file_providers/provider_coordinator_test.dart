@@ -11,6 +11,85 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'spool recovery preserves order and rechecks energy between bounded batches',
+    () async {
+      final calls = <int>[];
+      final stored = <int>[];
+      final first = Completer<Uint8List>();
+      var slots = 9;
+      final pending = ProviderCoordinator.restoreSpool(
+        count: 5,
+        sealedBytes: 131088,
+        slots: () => slots,
+        read: (index) {
+          calls.add(index);
+          if (index >= 2) expect(stored.length, index);
+          return index == 0
+              ? first.future
+              : Future.value(Uint8List.fromList([index]));
+        },
+        write: (bytes) async => stored.add(bytes.single),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, [0, 1]);
+      expect(stored, isEmpty);
+      slots = 1;
+      first.complete(Uint8List.fromList([0]));
+      await pending;
+      expect(calls, [0, 1, 2, 3, 4]);
+      expect(stored, calls);
+    },
+  );
+
+  test(
+    'a failed spool batch drains its sibling without any publication or retry',
+    () async {
+      final sibling = Completer<Uint8List>();
+      final calls = <int>[];
+      final pending = ProviderCoordinator.restoreSpool(
+        count: 3,
+        sealedBytes: 131088,
+        slots: () => 2,
+        read: (index) {
+          calls.add(index);
+          if (index == 0) throw const FormatException('bad source');
+          return sibling.future;
+        },
+        write: (_) async => fail('partial recovery was written'),
+      );
+      final check = expectLater(pending, throwsFormatException);
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, [0, 1]);
+      sibling.complete(Uint8List(1));
+      await check;
+      expect(calls, [0, 1]);
+    },
+  );
+
+  test(
+    'spool recovery stops immediately on revoked storage or missing sources',
+    () async {
+      final calls = <int>[];
+      for (final slots in [0, 2]) {
+        await expectLater(
+          ProviderCoordinator.restoreSpool(
+            count: 3,
+            sealedBytes: 131088,
+            slots: () => slots,
+            read: (index) async {
+              calls.add(index);
+              return Uint8List(1);
+            },
+            write: (_) async => throw StateError('cancelled'),
+          ),
+          throwsStateError,
+        );
+        expect(calls.length, slots);
+      }
+    },
+  );
+
+  test(
     'out-of-order service, policy and pauses preserve the next relay opportunity',
     () {
       final mode = Platform.environment['CONEST_PROVIDER_DISPATCH_NATIVE'];

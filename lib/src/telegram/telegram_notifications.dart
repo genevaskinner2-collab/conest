@@ -18,8 +18,7 @@ final class _TelegramNotifications {
   final TelegramClient client;
   static const _capacity = 32;
   final _shown = <int, _Notice>{};
-  final _seen = <int, int>{};
-  final _withdrawn = <(int, int)>{};
+  TelegramNotices _replay = TelegramNotices();
   int _pending = 0;
 
   bool _eligible(TgChat? chat, int message) =>
@@ -29,11 +28,12 @@ final class _TelegramNotifications {
           chat.kind == TgChatKind.group ||
           chat.kind == TgChatKind.channel) &&
       (chat.currentInboxMarker ?? 0) < message &&
-      !_withdrawn.contains((chat.id, message));
+      _replay.allowed(chat.id, message);
 
   bool _current(_Notice notice) =>
       service._currentLogin(client, notice.login) &&
       service.notificationsEnabled &&
+      (service.notificationsAllowed?.call() ?? true) &&
       _eligible(client.chats[notice.chat], notice.message) &&
       _shown[notice.chat]?.token == notice.token;
 
@@ -48,6 +48,8 @@ final class _TelegramNotifications {
       final changed = update['notification'];
       if (changed is! Map) return;
       final id = tdDecimalInt(changed['id']);
+      if (id == null) return;
+      _replay.observe(group, 0, const [], [id]);
       for (final notice in _shown.values) {
         if (notice.group == group && notice.notification == id) {
           _remove(notice);
@@ -62,31 +64,26 @@ final class _TelegramNotifications {
     final prior = _shown[id];
     final removed = update['removed_notification_ids'];
     final total = tdDecimalInt(update['total_count']);
-    if (prior != null &&
-        prior.group == group &&
-        (total == 0 ||
-            removed is List &&
-                removed
-                    .take(256)
-                    .any((n) => tdDecimalInt(n) == prior.notification))) {
-      _remove(prior);
-    }
     final added = update['added_notifications'];
-    if (total == null || total <= 0 || added is! List || added.isEmpty) return;
-    final seen = _seen[group] ?? 0;
-    var latest = seen;
-    Map? selected;
-    for (final item in added.take(256)) {
-      if (item is! Map || item['@type'] != 'notification') continue;
-      final number = tdDecimalInt(item['id']);
-      if (number == null || number <= latest) continue;
-      latest = number;
-      selected = item;
-    }
-    if (selected == null) return;
-    _seen.remove(group);
-    _seen[group] = latest;
-    if (_seen.length > 256) _seen.remove(_seen.keys.first);
+    final sameGroup = prior != null && prior.group == group;
+    final numbers = <int>[
+      if (added is List)
+        for (final item in added.take(TelegramNotices.capacity))
+          item is Map && item['@type'] == 'notification'
+              ? tdDecimalInt(item['id']) ?? 0
+              : 0,
+    ];
+    final plan = _replay
+        .observe(group, sameGroup ? prior.notification : 0, numbers, [
+          if (removed is List)
+            for (final item in removed.take(TelegramNotices.capacity))
+              tdDecimalInt(item) ?? 0,
+        ]);
+    if (sameGroup && (total == 0 || plan.retire)) _remove(prior);
+    final index = plan.index;
+    if (index == null || total == null || total <= 0 || added is! List) return;
+    final selected = added[index] as Map;
+    final latest = numbers[index];
     if (!service.notificationsEnabled ||
         !(service.notificationsAllowed?.call() ?? true) ||
         _pending >= _capacity) {
@@ -143,7 +140,13 @@ final class _TelegramNotifications {
     try {
       await service.showNotification!(notice.token, silent, group);
       // Dismiss again if the platform finished showing it after a removal.
-      if (!_current(notice)) await _dismiss(notice.token);
+      if (!_current(notice)) {
+        if (_shown[notice.chat]?.token == notice.token) {
+          _remove(notice);
+        } else {
+          await _dismiss(notice.token);
+        }
+      }
     } catch (error) {
       _remove(notice);
       service.log?.call('Telegram notification failed (${error.runtimeType}).');
@@ -167,9 +170,7 @@ final class _TelegramNotifications {
   }
 
   void withdraw(int chat, int message) {
-    if (!service.notificationsEnabled && _shown.isEmpty) return;
-    _withdrawn.add((chat, message));
-    if (_withdrawn.length > 256) _withdrawn.remove(_withdrawn.first);
+    _replay.withdraw(chat, message);
     final prior = _shown[chat];
     if (prior != null && prior.message == message) _remove(prior);
   }
@@ -177,8 +178,7 @@ final class _TelegramNotifications {
   void recheck(int? chatId) {
     if (chatId == null) {
       dismissAll();
-      _seen.clear();
-      _withdrawn.clear();
+      _replay = TelegramNotices();
       return;
     }
     final prior = _shown[chatId];

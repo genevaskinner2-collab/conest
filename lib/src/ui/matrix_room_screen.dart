@@ -15,6 +15,8 @@ import '../matrix_timeline.dart';
 import '../network_errors.dart';
 import '../chat/matrix_message_actions.dart';
 import '../chat/message_action.dart';
+import 'matrix_room_details.dart';
+import 'matrix_typing_status.dart';
 import 'matrix_verification_dialog.dart';
 import '../platform_bridge.dart';
 import 'link_cleaning.dart';
@@ -29,8 +31,8 @@ String _mediaFailure(BuildContext context, Object error) {
       : labels.uiUnavailable2C9C1F;
 }
 
-/// Asks for a Matrix ID, opens (or creates) the direct chat with it and
-/// shows the room.
+/// Shared by the standalone client and combined chat list. Bind both the
+/// dialog and the result to the original login and the joined membership.
 Future<void> startMatrixChat(
   BuildContext context,
   MatrixClientService client,
@@ -39,55 +41,287 @@ Future<void> startMatrixChat(
   final session = client.sessionIncarnation;
   if (session == null) return;
   bool current() =>
-      identical(client.sessionIncarnation, session) &&
-      allContainingRoutesCurrent(context);
-  var input = '';
-  final userId = await showDialog<String>(
+      context.mounted && identical(client.sessionIncarnation, session);
+  final route = DialogRoute<(String, Object)>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: Text(l10nOf(context).uiNewMatrixChatC065C8),
-      content: TextField(
-        onChanged: (value) => input = value,
-        autofocus: true,
-        decoration: InputDecoration(
-          labelText: l10nOf(context).uiMatrixUser70A560,
-          hintText: l10nOf(context).uiNameMatrixOrgD0BB06,
-        ),
-        onSubmitted: (value) => Navigator.pop(context, value),
+    builder: (_) => _MatrixStartDialog(client: client, current: current),
+  );
+  void retire() {
+    if (current()) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  client.addListener(retire);
+  final (String, Object)? opened;
+  try {
+    opened = await Navigator.of(context, rootNavigator: true).push(route);
+  } finally {
+    client.removeListener(retire);
+  }
+  if (opened == null ||
+      !context.mounted ||
+      !current() ||
+      !allContainingRoutesCurrent(context) ||
+      !identical(client.roomIncarnation(opened.$1), opened.$2)) {
+    return;
+  }
+  final roomId = opened.$1;
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) =>
+          MatrixRoomScreen(client: client, roomId: roomId, palette: palette),
+    ),
+  );
+}
+
+class _MatrixStartDialog extends StatefulWidget {
+  const _MatrixStartDialog({required this.client, required this.current});
+  final MatrixClientService client;
+  final bool Function() current;
+
+  @override
+  State<_MatrixStartDialog> createState() => _MatrixStartDialogState();
+}
+
+enum _StartMode { direct, join, group }
+
+class _MatrixStartDialogState extends State<_MatrixStartDialog> {
+  final _input = TextEditingController();
+  final _invitees = TextEditingController();
+  _StartMode _mode = _StartMode.direct;
+  MatrixRoomPlan? _review;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    _invitees.dispose();
+    super.dispose();
+  }
+
+  bool get _active =>
+      mounted &&
+      widget.current() &&
+      allContainingRoutesCurrent(context) &&
+      TickerMode.valuesOf(context).enabled &&
+      (WidgetsBinding.instance.lifecycleState == null ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+
+  Future<void> _submit(_StartMode mode, MatrixRoomPlan? review) async {
+    if (!_active || _busy || mode != _mode || !identical(review, _review)) {
+      return;
+    }
+    final target = _input.text.trim();
+    if (target.isEmpty) return;
+    final client = widget.client;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (mode == _StartMode.group && review == null) {
+        final plan = await client.reviewPrivateRoom(target, _invitees.text);
+        if (_active) _review = plan;
+        return;
+      }
+      final roomId = switch (mode) {
+        _StartMode.direct => await client.createDirectMessage(target),
+        _StartMode.join => await client.joinRoomAddress(target),
+        _StartMode.group => await client.createPrivateRoom(review!),
+      };
+      if (!mounted || !_active) return;
+      final membership = client.roomIncarnation(roomId);
+      if (membership == null || client.room(roomId)?.invited != false) {
+        _error = 'The room is not available yet. Check your room list.';
+        return;
+      }
+      Navigator.of(context).pop((roomId, membership));
+    } catch (error) {
+      if (!mounted || !_active) return;
+      _error = switch (mode) {
+        _StartMode.direct => l10nOf(
+          context,
+        ).uiCouldNotStartTheChatAE2F54(_mediaFailure(context, error)),
+        _StartMode.join =>
+          'Could not join. Check the room address and your access.',
+        _StartMode.group when review == null =>
+          'Check the room name and Matrix IDs. Leave out your own ID and duplicates.',
+        _StartMode.group =>
+          'Could not confirm room creation. Check your room list before trying again.',
+      };
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          if (review != null) _review = null;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final labels = l10nOf(context);
+    final mode = _mode;
+    final plan = _review;
+    return AlertDialog(
+      scrollable: true,
+      title: Text(
+        plan != null ? 'Review private room' : labels.uiNewMatrixChatC065C8,
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (plan != null) ...[
+            Text(plan.name, style: Theme.of(context).textTheme.titleMedium),
+            Text('Creating as ${plan.owner}'),
+            const Divider(height: 24),
+            if (plan.invitees.isEmpty)
+              const Text('No invitations will be sent.')
+            else ...[
+              Text(
+                plan.invitees.length == 1
+                    ? 'Send one invitation'
+                    : 'Send invitations to ${plan.invitees.length} people',
+              ),
+              SelectableText(
+                plan.invitees.join('\n'),
+                textDirection: TextDirection.ltr,
+              ),
+            ],
+          ] else ...[
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final option in _StartMode.values)
+                  if (option != _StartMode.group ||
+                      widget.client.canCreatePrivateRoom)
+                    ChoiceChip(
+                      key: ValueKey(switch (option) {
+                        _StartMode.direct => 'matrix-direct',
+                        _StartMode.join => 'matrix-join-room',
+                        _StartMode.group => 'matrix-create-room',
+                      }),
+                      label: Text(switch (option) {
+                        _StartMode.direct => 'Direct chat',
+                        _StartMode.join => 'Join room',
+                        _StartMode.group => 'New room',
+                      }),
+                      selected: option == mode,
+                      onSelected: _busy
+                          ? null
+                          : (selected) {
+                              if (!_active || !selected || _busy) return;
+                              setState(() {
+                                _input.clear();
+                                _invitees.clear();
+                                _mode = option;
+                                _error = null;
+                              });
+                            },
+                    ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('matrix-start-target'),
+              controller: _input,
+              enabled: !_busy,
+              autofocus: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(
+                labelText: switch (mode) {
+                  _StartMode.direct => labels.uiMatrixUser70A560,
+                  _StartMode.join => 'Room alias or ID',
+                  _StartMode.group => 'Private room name',
+                },
+                hintText: switch (mode) {
+                  _StartMode.direct => labels.uiNameMatrixOrgD0BB06,
+                  _StartMode.join => '#room:example.org',
+                  _StartMode.group => null,
+                },
+              ),
+              onSubmitted: mode == _StartMode.direct
+                  ? (_) => _submit(mode, null)
+                  : null,
+            ),
+            if (mode == _StartMode.group)
+              TextField(
+                key: const ValueKey('matrix-start-invitees'),
+                controller: _invitees,
+                enabled: !_busy,
+                minLines: 2,
+                maxLines: 5,
+                autocorrect: false,
+                enableSuggestions: false,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(
+                  labelText: 'Invite people (optional)',
+                  hintText: '@friend:example.org',
+                  helperText: 'One Matrix ID per line',
+                ),
+              ),
+          ],
+          if (mode != _StartMode.direct)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                mode == _StartMode.group
+                    ? 'Invite-only room with encrypted messages. The room name and membership are visible to participating servers.'
+                    : 'Room members can see your Matrix ID and profile. Rooms may be public and unencrypted.',
+              ),
+            ),
+          if (_busy)
+            Text(switch (mode) {
+              _StartMode.join => 'Joining room…',
+              _StartMode.direct => 'Opening chat…',
+              _StartMode.group =>
+                plan == null ? 'Reviewing…' : 'Creating room…',
+            }),
+          if (_error case final error?)
+            Text(
+              error,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+        ],
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: Text(l10nOf(context).actionCancel),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, input),
-          child: Text(l10nOf(context).uiStartChat18BB58),
-        ),
-      ],
-    ),
-  );
-  final target = userId?.trim() ?? '';
-  if (target.isEmpty || !context.mounted || !current()) return;
-  try {
-    final roomId = await client.createDirectMessage(target);
-    if (!context.mounted || !current()) return;
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) =>
-            MatrixRoomScreen(client: client, roomId: roomId, palette: palette),
-      ),
-    );
-  } catch (error) {
-    if (context.mounted && current()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            l10nOf(context).uiCouldNotStartTheChatAE2F54((error).toString()),
+          onPressed: () {
+            if (!_active) return;
+            if (!_busy && plan != null && identical(_review, plan)) {
+              setState(() => _review = null);
+            } else {
+              Navigator.of(context).pop();
+            }
+          },
+          child: Text(
+            _busy
+                ? labels.actionClose
+                : plan != null
+                ? labels.menuEdit
+                : labels.actionCancel,
           ),
         ),
-      );
-    }
+        FilledButton(
+          key: const ValueKey('matrix-start-submit'),
+          onPressed: _busy ? null : () => _submit(mode, plan),
+          child: Text(switch (mode) {
+            _StartMode.join => labels.uiJoinE0D731,
+            _StartMode.direct => labels.uiStartChat18BB58,
+            _StartMode.group when plan == null => 'Review',
+            _StartMode.group =>
+              plan!.invitees.isEmpty ? 'Create room' : 'Create and invite',
+          }),
+        ),
+      ],
+    );
   }
 }
 
@@ -136,6 +370,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   // event for as long as it remains loaded, without retaining its media.
   Expando<_MatrixDownload> _downloads = Expando();
   String? _sendFailure;
+  MatrixTextAttempt? _retry;
+  MatrixRoomDraft? _draft;
+  bool _draftProblem = false;
+  String? _beforeEdit;
+  DialogRoute<bool>? _details;
   String? _lastRead;
   late MatrixClientService _boundClient;
   Object? _boundSession;
@@ -163,6 +402,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
   void _clearOldScope() {
     _viewGeneration = Object();
+    _closeDetails();
+    _draft?.close();
+    _draft = null;
+    _draftProblem = false;
+    _beforeEdit = null;
+    _retry = null;
     _composer.clear();
     _replyTo = null;
     _editing = null;
@@ -261,6 +506,30 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     if (mounted && samePartner()) await _checkPartner();
   }
 
+  Future<void> _openDraft() async {
+    if (!_currentView) return;
+    final generation = _viewGeneration;
+    bool current() =>
+        mounted && identical(generation, _viewGeneration) && _currentView;
+    final editor = _draft = _client.openDraft(widget.roomId, (failed) {
+      if (current()) setState(() => _draftProblem = failed);
+    });
+    if (editor == null) return;
+    final text = await editor.initial;
+    if (!current() ||
+        text == null ||
+        _composer.text.isNotEmpty ||
+        _editing != null ||
+        _replyTo != null ||
+        _sending) {
+      return;
+    }
+    _composer.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -270,6 +539,15 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _client.addListener(_changed);
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_scheduleRead);
+    _composer.addListener(() {
+      if (_retry != null && _composer.text.trim() != _retry!.body) {
+        _retry = null;
+      }
+      // Replies and edits require their live target. Never restore their
+      // contents as an unrelated plain message.
+      if (_editing == null && _replyTo == null) _draft?.replace(_composer.text);
+    });
+    unawaited(_openDraft());
     unawaited(_checkPartner());
     if (_currentView && _client.timeline(widget.roomId).isEmpty) {
       unawaited(_loadOlder());
@@ -288,6 +566,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       _boundRoom = widget.client.roomIncarnation(widget.roomId);
       _retired = false;
       _boundClient.addListener(_changed);
+      unawaited(_openDraft());
       unawaited(_checkPartner());
       if (_currentView && _client.timeline(widget.roomId).isEmpty) {
         unawaited(_loadOlder());
@@ -300,6 +579,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     WidgetsBinding.instance.removeObserver(this);
     _scroll.removeListener(_scheduleRead);
     _boundClient.removeListener(_changed);
+    _closeDetails();
+    _draft?.close();
     _composer.dispose();
     _scroll.dispose();
     super.dispose();
@@ -314,6 +595,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         _client.room(widget.roomId)?.invited == false) {
       _clearOldScope();
       _boundRoom = _client.roomIncarnation(widget.roomId);
+      unawaited(_openDraft());
     }
     if (!_currentView) {
       _retired = true;
@@ -346,7 +628,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _scheduleRead();
+    if (state == AppLifecycleState.resumed) {
+      _scheduleRead();
+    } else {
+      unawaited(_draft?.flush());
+    }
   }
 
   void _scheduleRead() {
@@ -526,29 +812,42 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       _sendFailure = null;
     });
     try {
-      if (editing != null) {
-        await _client.edit(widget.roomId, editing.eventId, body);
-      } else {
-        await _client.sendText(widget.roomId, body, replyTo: reply?.eventId);
-      }
+      final attempt = _retry = _client.prepareText(
+        widget.roomId,
+        body,
+        editing: editing?.eventId,
+        replyTo: reply?.eventId,
+        retry: _retry,
+        draft: _draft,
+      );
+      // Save the transaction with the text if the process exits mid-send.
+      unawaited(_draft?.flush());
+      await attempt.send();
+      final unchanged = identical(attempt, _retry);
+      if (unchanged) _retry = null;
       // A sync gap does not undo a successful plain send. Only replies
       // and edits refer to specific items in the replaced timeline.
       if (mounted &&
           identical(generation, _viewGeneration) &&
           _currentView &&
-          identical(_composer.value, draft) &&
+          (identical(_composer.value, draft) || unchanged) &&
           identical(_editing, editing) &&
           identical(_replyTo, reply) &&
           ((editing == null && reply == null) ||
               identical(_client.loadedTimeline(widget.roomId), timeline))) {
+        final restore = editing != null ? _beforeEdit : null;
         _composer.clear();
         setState(() {
+          _beforeEdit = null;
           _replyTo = null;
           _editing = null;
           _editingRevision = null;
           _replyRevision = null;
           _targetRoom = null;
         });
+        if (restore != null) _composer.text = restore;
+        _draft?.replace(_composer.text);
+        unawaited(_draft?.flush());
       }
     } catch (error) {
       if (_canAct(generation)) _sendFailure = 'Not sent: $error';
@@ -791,7 +1090,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       switch (choice) {
         case 'reply':
           setState(() {
+            _retry = null;
             _replyTo = item;
+            if (_editing != null) _composer.text = _beforeEdit ?? '';
+            _beforeEdit = null;
             _editing = null;
             _editingRevision = null;
             _replyRevision = item.contentRevision;
@@ -799,6 +1101,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           });
         case 'edit':
           setState(() {
+            _retry = null;
+            _beforeEdit ??= _replyTo == null ? _composer.text : '';
             _editing = item;
             _editingRevision = item.contentRevision;
             _replyRevision = null;
@@ -823,6 +1127,43 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       }
     } catch (error) {
       if (_canAct(generation)) _show('$error');
+    }
+  }
+
+  void _closeDetails() {
+    final dialog = _details;
+    if (dialog == null) return;
+    _details = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
+    });
+  }
+
+  Future<void> _showDetails(Object generation) async {
+    final membership = _boundRoom;
+    if (membership == null || _details != null || !_canAct(generation)) return;
+    final client = _client;
+    final roomId = widget.roomId;
+    final dialog = _details = DialogRoute<bool>(
+      context: context,
+      builder: (_) => MatrixRoomDetails(
+        client: client,
+        roomId: roomId,
+        membership: membership,
+        current: () =>
+            mounted && identical(generation, _viewGeneration) && _currentView,
+      ),
+    );
+    try {
+      final saved = await Navigator.of(
+        context,
+        rootNavigator: true,
+      ).push(dialog);
+      if (saved == true && _canAct(generation)) {
+        _show('Room priority sent to Matrix.');
+      }
+    } finally {
+      if (identical(_details, dialog)) _details = null;
     }
   }
 
@@ -862,6 +1203,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         title: room?.name ?? widget.roomId,
         seed: 'matrix:${widget.roomId}',
         network: l10nOf(context).uiMatrix58947E,
+        status: room?.invited == false
+            ? MatrixTypingStatus(
+                key: ObjectKey(_boundRoom),
+                client: _client,
+                membership: _boundRoom!,
+                roomId: widget.roomId,
+              )
+            : null,
         badge: room?.encrypted == true
             ? Tooltip(
                 message: l10nOf(context).uiEndToEndEncryptedMatrix9E4418,
@@ -873,6 +1222,12 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
               )
             : null,
         actions: [
+          IconButton(
+            key: const ValueKey('matrix-room-details'),
+            tooltip: 'Room details',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => _showDetails(generation),
+          ),
           if (partner != null)
             _partnerState?.verified == true
                 ? Tooltip(
@@ -1025,12 +1380,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                         return;
                       }
                       setState(() {
-                        if (_editing != null) _composer.clear();
+                        _retry = null;
+                        if (_editing != null) {
+                          _composer.text = _beforeEdit ?? '';
+                        }
+                        _beforeEdit = null;
                         _replyTo = null;
                         _editing = null;
                         _editingRevision = null;
                         _replyRevision = null;
                         _targetRoom = null;
+                        _draft?.replace(_composer.text);
                       });
                     },
                     icon: const Icon(Icons.close),
@@ -1040,6 +1400,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             ),
           // A SnackBar covers the send and attachment buttons. Keep the
           // failure in this room so the draft is immediately retryable.
+          if (_draftProblem)
+            Text(
+              'Local draft unavailable. Keep this room open to preserve your text.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           if (_sendFailure case final String failure)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),

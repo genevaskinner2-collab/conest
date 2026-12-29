@@ -6,6 +6,33 @@ pub const MAX_SOURCES: usize = 4;
 pub const MAX_LOAD: u8 = 8;
 pub const MAX_PICKS: usize = MAX_SOURCES * MAX_LOAD as usize;
 
+/// An Iroh handoff may share the direct route even when a relay is
+/// withheld. The caller must separately enforce the user's permissions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum RelayPlan {
+    Direct = 0,
+    Probe = 1,
+    Fallback = 2,
+}
+
+pub fn relay_plan(
+    lan_usable: bool,
+    resting: bool,
+    late: bool,
+    probe_used: bool,
+    last_delivery_age_us: Option<u64>,
+) -> RelayPlan {
+    const RECENT_US: u64 = 180_000_000;
+    if !lan_usable || resting || late {
+        RelayPlan::Fallback
+    } else if probe_used || last_delivery_age_us.is_some_and(|age| age <= RECENT_US) {
+        RelayPlan::Direct
+    } else {
+        RelayPlan::Probe
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Source {
     pub rate: f64,
@@ -30,13 +57,14 @@ impl Window {
 
 impl Source {
     // Prefer timely routes, then late ones, finally one probe on each
-    // otherwise idle route in cooldown. A provider budget is shared.
+    // otherwise idle peer. A cooling provider must wait even if a full
+    // peer window or a hedge is requesting another block.
     fn tier(self, capacity: u8, provider_slots: u8) -> Option<u8> {
         if self.load >= capacity || (self.provider && provider_slots == 0) {
             return None;
         }
         if self.resting {
-            return (self.load == 0).then_some(2);
+            return (!self.provider && self.load == 0).then_some(2);
         }
         Some(u8::from(self.late))
     }
@@ -58,7 +86,126 @@ impl Source {
                 return false;
             }
         }
-        self.rate / (self.load + 1) as f64 > other.rate / (other.load + 1) as f64
+        self.rate / (f64::from(self.load) + 1.0) > other.rate / (f64::from(other.load) + 1.0)
+    }
+}
+
+/// Outbound LAN and Iroh already passed the transfer owner's policy.
+/// Resting routes may still carry a fallback when the preferred send fails.
+/// Unlike an inbound refill, exclude neither route based on its load.
+pub fn second_route_first(first: Source, second: Source) -> Option<bool> {
+    if !first.rate.is_finite()
+        || first.rate <= 0.0
+        || !second.rate.is_finite()
+        || second.rate <= 0.0
+    {
+        return None;
+    }
+    if first.resting != second.resting {
+        return Some(first.resting);
+    }
+    let probe = !first.resting
+        && (!first.measured || first.load > 0)
+        && (!second.measured || second.load > 0);
+    Some(second.beats(first, probe))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{RelayPlan::*, Source, relay_plan, second_route_first as swap};
+
+    #[test]
+    fn one_unproven_probe_never_disables_a_later_fallback() {
+        for used in [false, true] {
+            for age in [None, Some(0), Some(180_000_000), Some(180_000_001)] {
+                for (usable, resting, late) in [
+                    (false, false, false),
+                    (true, true, false),
+                    (true, false, true),
+                    (true, true, true),
+                ] {
+                    assert_eq!(relay_plan(usable, resting, late, used, age), Fallback);
+                }
+                let expected = match age {
+                    Some(0..=180_000_000) => Direct,
+                    _ if used => Direct,
+                    _ => Probe,
+                };
+                assert_eq!(relay_plan(true, false, false, used, age), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn outbound_keeps_the_fallback_and_chooses_by_proof_load_and_rest() {
+        let proven = Source {
+            rate: 1.0,
+            measured: true,
+            ..Source::default()
+        };
+        let probe = Source {
+            rate: 20.0,
+            ..Source::default()
+        };
+        assert_eq!(swap(proven, probe), Some(false));
+        assert_eq!(swap(probe, proven), Some(true));
+        assert_eq!(swap(proven, proven), Some(false));
+        let busy = Source {
+            load: 1,
+            rate: 80.0,
+            ..proven
+        };
+        assert_eq!(swap(busy, probe), Some(true));
+        assert_eq!(
+            swap(
+                busy,
+                Source {
+                    measured: true,
+                    ..probe
+                }
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            swap(
+                busy,
+                Source {
+                    resting: true,
+                    ..probe
+                }
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            swap(
+                Source {
+                    resting: true,
+                    ..busy
+                },
+                probe
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            swap(
+                Source {
+                    load: u8::MAX,
+                    ..busy
+                },
+                proven
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            swap(
+                proven,
+                Source {
+                    rate: f64::NAN,
+                    ..probe
+                }
+            ),
+            None
+        );
     }
 }
 
@@ -215,6 +362,25 @@ mod tests {
                 .picks()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_cooling_provider_cannot_be_probed_by_refill_or_hedge() {
+        let mut provider = source(1024.0);
+        provider.provider = true;
+        provider.resting = true;
+        let mut peer = source(1.0);
+        peer.load = 2;
+        let full = [peer, provider];
+        assert_eq!(choose(&full, 2, 2, 0), None);
+        assert!(refill(&full, 2, 2).unwrap().picks().is_empty());
+        peer.load = 0;
+        peer.resting = true;
+        let probing = [peer, provider];
+        assert_eq!(choose(&probing, 2, 2, 1), None);
+        assert_eq!(refill(&probing, 2, 2).unwrap().picks(), &[0]);
+        provider.resting = false;
+        assert_eq!(choose(&[peer, provider], 2, 2, 0), Some(1));
     }
 
     #[test]

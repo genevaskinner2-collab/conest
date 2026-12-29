@@ -311,4 +311,56 @@ void main() {
       7,
     ]);
   });
+
+  test('large progress journals round-trip and recover an old single run', () {
+    const count = 16384;
+    const chunk = 1024 * 1024;
+    final descriptor = AttachmentDescriptor(
+      id: 'att-long-run',
+      fileName: 'large.bin',
+      mimeType: 'application/octet-stream',
+      sizeBytes: count * chunk - 1,
+      chunkSize: chunk,
+      chunkHashes: const [],
+      chunkCount: count,
+      fileHashBase64: _validPublicKey,
+      encryptionKeyBase64: _validPublicKey,
+      createdAt: DateTime.utc(2026, 7, 13),
+    );
+    final session = TransferSession(
+      id: descriptor.id,
+      attachment: descriptor,
+      peerDeviceIds: const ['dev-b'],
+      state: TransferState.transferring,
+      completedChunks: List.generate(count, (i) => i),
+      createdAt: descriptor.createdAt,
+      updatedAt: descriptor.createdAt,
+    );
+
+    final encoded = session.toJson();
+    expect(encoded['completedRanges'], const [
+      [0, 8191],
+      [8192, 16383],
+    ]);
+    TransferSession restore() => TransferSession.fromJson(encoded);
+    expect(restore().completedChunks, session.completedChunks);
+    encoded['completedRanges'] = const [
+      [0, 16383],
+    ];
+    expect(restore().completedChunks, session.completedChunks);
+    encoded['completedRanges'] = const [
+      [1, 16384],
+    ];
+    expect(restore, throwsFormatException);
+    encoded['completedRanges'] = const [
+      [0, 8191],
+      [0, 8191],
+      [0, 1],
+    ];
+    expect(restore, throwsFormatException);
+    encoded['completedRanges'] = const [
+      [0, 0x7fffffffffffffff],
+    ];
+    expect(restore, throwsFormatException);
+  });
 }

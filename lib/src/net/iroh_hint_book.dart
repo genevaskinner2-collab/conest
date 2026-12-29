@@ -1,5 +1,12 @@
 import 'dart:collection';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+
+import '../native_library.dart';
 
 import '../models.dart';
 
@@ -44,11 +51,12 @@ class LinkPorts {
 
 /// A host seen recently on this device's links, and when.
 class FreshHost {
-  const FreshHost(this.host, this.at, {this.iroh4});
+  const FreshHost(this.host, this.at, {this.iroh4, this.iroh6});
 
   final String host;
   final DateTime at;
   final int? iroh4;
+  final int? iroh6;
 }
 
 /// What Iroh is told to dial. Offline there is no relay and no discovery,
@@ -59,6 +67,9 @@ class IrohHintBook {
   IrohHintBook({required DateTime Function() now}) : _now = now;
 
   final DateTime Function() _now;
+
+  static final _native = _bindHints();
+  static bool get isNative => _native != null;
 
   static const int maxHints = 8;
   static const int maxStored = 4;
@@ -104,6 +115,14 @@ class IrohHintBook {
     required List<PeerEndpoint> storedDirect,
     required Iterable<FreshHost> fresh,
   }) {
+    final ports = portsFor(deviceId);
+    final now = _now();
+    final hosts = fresh is List<FreshHost> ? fresh : fresh.toList();
+    final native = _native;
+    if (native != null && storedDirect.length + hosts.length <= 512) {
+      return _dialHints(native, storedDirect, hosts, ports, now);
+    }
+    // Older native libraries and oversized legacy lists.
     final stored = <String>[];
     int? storedPort4;
     int? storedPort6;
@@ -119,8 +138,10 @@ class IrohHintBook {
       if (family == InternetAddressType.IPv4) storedPort4 ??= route.port;
       if (family == InternetAddressType.IPv6) storedPort6 ??= route.port;
     }
-    final ports = portsFor(deviceId);
-    final ordered = fresh.toList()..sort((a, b) => b.at.compareTo(a.at));
+    final ordered = hosts.where((host) {
+      final age = now.difference(host.at);
+      return !age.isNegative && age <= const Duration(minutes: 10);
+    }).toList()..sort((a, b) => b.at.compareTo(a.at));
     final room = maxHints - stored.length;
     final freshHints = <String>[];
     for (final host in ordered) {
@@ -128,7 +149,7 @@ class IrohHintBook {
       final family = InternetAddress.tryParse(host.host.split('%').first)?.type;
       final port = switch (family) {
         InternetAddressType.IPv4 => host.iroh4 ?? ports?.iroh4 ?? storedPort4,
-        InternetAddressType.IPv6 => ports?.iroh6 ?? storedPort6,
+        InternetAddressType.IPv6 => host.iroh6 ?? ports?.iroh6 ?? storedPort6,
         _ => null,
       };
       if (port == null) continue;
@@ -152,10 +173,99 @@ String? formatIrohSocketAddress(String host, int port) {
   if (percent >= 0) {
     final zone = value.substring(percent + 1);
     if (zone.isEmpty || !RegExp(r'^\d+$').hasMatch(zone)) return null;
+    final id = int.tryParse(zone);
+    if (id == null || id < 1 || id > 0xffffffff) return null;
   }
   final address = InternetAddress.tryParse(value);
   if (address == null) return null;
   return address.type == InternetAddressType.IPv6
       ? '[${address.address}]:$port'
       : '${address.address}:$port';
+}
+
+typedef _Dial = int Function(Pointer<Uint8>, int, int, int);
+
+_Dial? _bindHints() {
+  const symbol = 'conest_cable_hints_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary lib;
+    try {
+      lib = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!lib.providesSymbol(symbol)) return null;
+    return lib.lookupFunction<
+      Int32 Function(Pointer<Uint8>, Uint32, Uint16, Uint16),
+      _Dial
+    >(symbol, isLeaf: true);
+  }
+  return null;
+}
+
+// A single, per-dial scratch buffer. Only numeric endpoint text, relative
+// ages and verified ports cross the ABI. The native call retains no rows.
+List<String> _dialHints(
+  _Dial dial,
+  List<PeerEndpoint> stored,
+  List<FreshHost> fresh,
+  LinkPorts? ports,
+  DateTime now,
+) {
+  if (stored.isEmpty && fresh.isEmpty) return const [];
+  const stride = 80;
+  final capacity = math.max(
+    IrohHintBook.maxHints,
+    stored.length + fresh.length,
+  );
+  final input = calloc<Uint8>(capacity * stride);
+  try {
+    final bytes = input.asTypedList(capacity * stride);
+    final fields = ByteData.sublistView(bytes);
+    var count = 0;
+    void add(String host, int port, int? age) {
+      final text = host.trim();
+      if (text.isEmpty || text.length > stride - 12) return;
+      if (port < 0 || port > 65535 || (age == null && port == 0)) return;
+      final base = count * stride;
+      for (var i = 0; i < text.length; i++) {
+        final code = text.codeUnitAt(i);
+        if (code > 127) return;
+        bytes[base + 12 + i] = code;
+      }
+      bytes[base] = age == null ? 0 : 1;
+      bytes[base + 1] = text.length;
+      fields.setUint16(base + 2, port, Endian.little);
+      fields.setInt64(base + 4, age ?? 0, Endian.little);
+      count++;
+    }
+
+    for (final route in stored) {
+      if (route.protocol == PeerRouteProtocol.udp) {
+        add(route.host, route.port, null);
+      }
+    }
+    for (final host in fresh) {
+      final proof = host.host.contains(':') ? host.iroh6 : host.iroh4;
+      add(host.host, proof ?? 0, now.difference(host.at).inMicroseconds);
+    }
+    int valid(int? port) =>
+        port != null && port > 0 && port <= 65535 ? port : 0;
+    final size = dial(input, count, valid(ports?.iroh4), valid(ports?.iroh6));
+    if (size < 0 || size > IrohHintBook.maxHints || size > count) {
+      throw StateError('Invalid native Iroh hint count');
+    }
+    final result = <String>[];
+    for (var i = 0; i < size; i++) {
+      final base = i * stride;
+      final length = bytes[base];
+      if (length == 0 || length >= stride) {
+        throw StateError('Invalid native Iroh hint length');
+      }
+      result.add(String.fromCharCodes(bytes, base + 1, base + 1 + length));
+    }
+    return result;
+  } finally {
+    calloc.free(input);
+  }
 }

@@ -3,6 +3,9 @@
 /// unknown shapes degrade to a placeholder.
 library;
 
+import 'telegram_inbox.dart';
+import 'telegram_photo.dart';
+
 const int maxTelegramChats = 3000;
 const int maxTelegramMessagesPerChat = 400;
 const int maxTelegramTextChars = 20000;
@@ -77,7 +80,13 @@ class TgFile {
   TgFile withProgress(Map<String, dynamic> file) {
     final local = file['local'];
     final completed = local is Map && local['is_downloading_completed'] == true;
-    final localPath = local is Map ? tdText(local['path'], 4096) : '';
+    final rawPath = local is Map ? local['path'] : null;
+    final localPath =
+        rawPath is String &&
+            rawPath.length <= 4096 &&
+            !rawPath.contains('\u0000')
+        ? rawPath
+        : '';
     return TgFile(
       id: id,
       name: name,
@@ -102,7 +111,13 @@ class TgFile {
 }
 
 class TgContent {
-  const TgContent(this.kind, {this.text = '', this.file, this.typeName = ''});
+  const TgContent(
+    this.kind, {
+    this.text = '',
+    this.file,
+    this.typeName = '',
+    this.captionAboveMedia = false,
+  });
 
   final TgContentKind kind;
 
@@ -112,6 +127,16 @@ class TgContent {
 
   /// TDLib's content type when it is not one Conest shows.
   final String typeName;
+  final bool captionAboveMedia;
+
+  bool get supportsCaption => switch (kind) {
+    TgContentKind.photo ||
+    TgContentKind.video ||
+    TgContentKind.document ||
+    TgContentKind.voice ||
+    TgContentKind.audio => true,
+    _ => false,
+  };
 
   static const deleted = TgContent(TgContentKind.deleted);
 
@@ -123,7 +148,13 @@ class TgContent {
       file == null ? this : (_fileRevisions[this] ??= Object());
 
   TgContent withFile(TgFile? next) {
-    final updated = TgContent(kind, text: text, file: next, typeName: typeName);
+    final updated = TgContent(
+      kind,
+      text: text,
+      file: next,
+      typeName: typeName,
+      captionAboveMedia: captionAboveMedia,
+    );
     if (next != null && next.id == file?.id && next.name == file?.name) {
       _fileRevisions[updated] = revision;
     }
@@ -140,19 +171,36 @@ class TgContent {
         return TgContent(TgContentKind.text, text: formatted(json['text']));
       case 'messagePhoto':
         final photo = json['photo'];
+        final secret = json['is_secret'];
         TgFile? best;
-        if (photo is Map && photo['sizes'] is List) {
-          for (final size in (photo['sizes'] as List).take(16)) {
-            if (size is Map) {
-              final file = TgFile.parse(size['photo'], name: 'photo.jpg');
-              if (file != null && (best == null || file.size >= best.size)) {
-                best = file;
-              }
+        // Secret photos require a separate press-and-hold experience. Never
+        // expose their path to the normal viewer or external file actions.
+        if ((secret == null || secret == false) &&
+            photo is Map &&
+            photo['sizes'] is List) {
+          final sizes = photo['sizes'] as List;
+          final rows = <TelegramPhotoVariant>[];
+          for (final size in sizes.take(TelegramPhoto.variants)) {
+            final file = size is Map ? size['photo'] : null;
+            if (size is! Map || file is! Map) {
+              rows.add((0, 0, 0, 0));
+              continue;
             }
+            rows.add((
+              tdDecimalInt(file['id']) ?? 0,
+              tdDecimalInt(file['size'] ?? 0) ?? -1,
+              tdDecimalInt(size['width'] ?? 0) ?? -1,
+              tdDecimalInt(size['height'] ?? 0) ?? -1,
+            ));
+          }
+          final at = TelegramPhoto.select(rows);
+          if (at != null) {
+            best = TgFile.parse(sizes[at]['photo'], name: 'photo.jpg');
           }
         }
         return TgContent(
           TgContentKind.photo,
+          captionAboveMedia: json['show_caption_above_media'] == true,
           text: formatted(json['caption']),
           file: best,
         );
@@ -160,6 +208,7 @@ class TgContent {
         final video = json['video'];
         return TgContent(
           TgContentKind.video,
+          captionAboveMedia: json['show_caption_above_media'] == true,
           text: formatted(json['caption']),
           file: video is Map
               ? TgFile.parse(
@@ -233,6 +282,7 @@ class TgMessage {
     this.myReactions = const {},
     this.sendState = TgSendState.sent,
     this.scheduled = false,
+    this.selfDestruct = false,
   });
 
   final int id;
@@ -250,6 +300,7 @@ class TgMessage {
   final Set<String> myReactions;
   final TgSendState sendState;
   final bool scheduled;
+  final bool selfDestruct;
 
   TgMessage copyWith({
     int? id,
@@ -264,7 +315,10 @@ class TgMessage {
     chatId: chatId,
     date: date,
     outgoing: outgoing,
-    content: content ?? this.content,
+    content:
+        selfDestruct && content != null && content.kind == TgContentKind.photo
+        ? content.withFile(null)
+        : content ?? this.content,
     senderId: senderId,
     senderName: senderName ?? this.senderName,
     replyToId: replyToId,
@@ -273,6 +327,7 @@ class TgMessage {
     myReactions: myReactions ?? this.myReactions,
     sendState: sendState ?? this.sendState,
     scheduled: scheduled,
+    selfDestruct: selfDestruct,
   );
 
   static (Map<String, int>, Set<String>) parseReactions(Object? info) {
@@ -321,16 +376,25 @@ class TgMessage {
     final edit = tdInt(json['edit_date']);
     final timestamp = tdDateTime(date);
     final editedAt = edit == null || edit == 0 ? null : tdDateTime(edit);
-    if (timestamp == null || (edit != null && edit != 0 && editedAt == null)) return null;
+    if (timestamp == null || (edit != null && edit != 0 && editedAt == null)) {
+      return null;
+    }
     final (counts, mine) = parseReactions(json['interaction_info']);
     final state = json['sending_state'];
     final scheduling = json['scheduling_state'];
+    final selfDestruct =
+        json['self_destruct_type'] != null ||
+        (json['self_destruct_in'] is num && json['self_destruct_in'] > 0);
+    final content = TgContent.parse(json['content']);
     return TgMessage(
       id: id,
       chatId: chatId,
       date: timestamp,
       outgoing: json['is_outgoing'] == true,
-      content: TgContent.parse(json['content']),
+      selfDestruct: selfDestruct,
+      content: selfDestruct && content.kind == TgContentKind.photo
+          ? content.withFile(null)
+          : content,
       senderId: senderId,
       replyToId: replyId == null || replyId == 0 ? null : replyId,
       editedAt: editedAt,
@@ -352,6 +416,7 @@ class TgChat {
     required this.title,
     required this.kind,
     this.userId = 0,
+    this.supergroupId = 0,
     this.unread = 0,
     this.canPost = true,
     this.lastMessage,
@@ -366,6 +431,7 @@ class TgChat {
 
   /// The other person in a private chat.
   final int userId;
+  final int supergroupId;
   int unread;
   int? _lastInboxMarker;
   bool _markerCurrent = false;
@@ -377,6 +443,9 @@ class TgChat {
   TgMessage? lastMessage;
   bool muted;
   bool pinned;
+  Set<String>? _otherPins;
+  bool pinnedIn(String list) =>
+      list == 'main' ? pinned : _otherPins?.contains(list) == true;
 
   /// Sort key per chat list: `main`, `archive` or `folder:<id>`; a chat is
   /// in a list when it has a (non-zero) order there.
@@ -386,21 +455,21 @@ class TgChat {
   /// A legacy count without a marker cannot establish a history boundary.
   bool applyInbox(Map update) {
     final count = tdDecimalInt(update['unread_count']);
-    if (count == null || count < 0) return false;
-    var changed = false;
+    if (count == null) return false;
     const key = 'last_read_inbox_message_id';
-    if (update.containsKey(key)) {
-      final marker = tdDecimalInt(update[key]);
-      if (marker == null || marker < (_lastInboxMarker ?? 0)) return false;
-      changed = marker != _lastInboxMarker || !_markerCurrent;
-      _lastInboxMarker = marker;
-      _markerCurrent = true;
-    } else if (_markerCurrent) {
-      _markerCurrent = false;
-      changed = true;
-    }
-    if (count == unread) return changed;
+    final marker = tdDecimalInt(update[key]);
+    if (update.containsKey(key) && (marker == null || marker < 0)) return false;
+    final decision = TelegramInboxChange.decide(
+      unread,
+      _lastInboxMarker,
+      _markerCurrent,
+      count,
+      marker,
+    );
+    if (decision == TelegramInboxChange.ignore) return false;
     unread = count;
+    _markerCurrent = decision == TelegramInboxChange.withMarker;
+    if (_markerCurrent) _lastInboxMarker = marker;
     return true;
   }
 
@@ -438,6 +507,9 @@ class TgChat {
       title: tdText(json['title'], maxTelegramNameChars),
       kind: kind,
       userId: userId,
+      supergroupId: type is Map && type['@type'] == 'chatTypeSupergroup'
+          ? tdDecimalInt(type['supergroup_id']) ?? 0
+          : 0,
       canPost: kind == TgChatKind.channel
           ? false
           : (permissions is Map
@@ -464,6 +536,15 @@ class TgChat {
   static bool _muted(Object? settings) =>
       settings is Map && (tdInt(settings['mute_for']) ?? 0) > 0;
 
+  static Map<String, Object> listJson(String list, {TgFolder? folder}) {
+    if (list == 'main') return {'@type': 'chatListMain'};
+    if (list == 'archive') return {'@type': 'chatListArchive'};
+    if (folder == null || folder.id <= 0 || folder.key != list) {
+      throw ArgumentError('Invalid Telegram folder.');
+    }
+    return {'@type': 'chatListFolder', 'chat_folder_id': folder.id};
+  }
+
   /// The list key of a TDLib `ChatList` object, or null for one not shown.
   static String? listKey(Object? list) {
     if (list is! Map) return null;
@@ -485,7 +566,14 @@ class TgChat {
       orders.remove(key);
     } else {
       orders[key] = order;
-      if (key == 'main') pinned = position['is_pinned'] == true;
+    }
+    final pin = order > 0 && position['is_pinned'] == true;
+    if (key == 'main') {
+      pinned = pin;
+    } else if (pin) {
+      (_otherPins ??= {}).add(key);
+    } else {
+      _otherPins?.remove(key);
     }
   }
 }

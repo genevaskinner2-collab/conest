@@ -1,5 +1,12 @@
 import 'conversation_receipts.dart';
 
+export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
+export 'conversation_read.dart' show ReadSelection, selectRead;
+export 'conversation_reaction.dart'
+    show ReactionAction, reactionChange, PendingReactions;
+export 'conversation_revision.dart' show BodyRevision;
+export 'conversation_admission.dart'
+    show ReceiptAction, admitReceipt, receiptTargets;
 export 'conversation_receipts.dart'
     show ReceiptState, conversationTransition, aggregateConversation;
 export 'conversation_preview.dart' show ConversationOrder, projectConversation;

@@ -23,6 +23,8 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../own_mesh/mesh_owner.dart' show MeshOwner;
+
 /// Which sends go first when the queue is full: [interactive] sends (a
 /// message someone is waiting for) displace [bulk] ones (file blocks, copies,
 /// sync), never the other way round.
@@ -47,11 +49,7 @@ enum LimiterRefusal {
 
 /// A send was not let through. The caller tries another route, or later.
 class LimiterRefused implements Exception {
-  const LimiterRefused(
-    this.reason, {
-    this.retryIn,
-    this.sendAttempted = false,
-  });
+  const LimiterRefused(this.reason, {this.retryIn, this.sendAttempted = false});
 
   final LimiterRefusal reason;
 
@@ -178,9 +176,39 @@ class LimiterWaitProbe {
   DateTime? _heldUntil;
   DateTime Function() _heldClock = monotonicNow;
 
-  /// Set by the registry when it gave up on the send: whatever still waits
-  /// for it (a channel's queue) must not start its network call.
-  bool abandoned = false;
+  bool _abandoned = false;
+  Map<NetworkLimiter, int>? _queues;
+
+  /// Cancel this operation's queued turns at once. A retried envelope,
+  /// another chat and a turn already granted keep their original budgets.
+  bool get abandoned => _abandoned;
+  set abandoned(bool value) {
+    if (_abandoned == value) return;
+    _abandoned = value;
+    final queues = _queues;
+    if (!value || queues == null) return;
+    final error = queueCancellation;
+    if (error == null) return;
+    for (final limiter in queues.keys.toList()) {
+      limiter._cancelQueued(this, error);
+    }
+  }
+
+  void _track(NetworkLimiter limiter) {
+    final queues = _queues ??= Map.identity();
+    queues[limiter] = (queues[limiter] ?? 0) + 1;
+  }
+
+  void _release(NetworkLimiter limiter) {
+    final queues = _queues!;
+    final remaining = queues[limiter]! - 1;
+    if (remaining > 0) {
+      queues[limiter] = remaining;
+    } else {
+      queues.remove(limiter);
+      if (queues.isEmpty) _queues = null;
+    }
+  }
 
   /// An owner able to cancel a queued send may fail it without consuming
   /// a turn. Already granted turns always count against the budget.
@@ -306,7 +334,8 @@ class NetworkLimiter {
   double _tokens;
   late DateTime _refilledAt;
   DateTime? _restUntil;
-  final List<(DateTime, int)> _spent = [];
+  final _spent = ListQueue<(DateTime, int)>();
+  int _spentCost = 0;
   final _queue = ListQueue<_Waiter>();
 
   /// The cost of everything waiting (kept in step with [_queue]).
@@ -335,83 +364,85 @@ class NetworkLimiter {
   /// Whether the account is resting because a server said so.
   bool get isResting => restRemaining > Duration.zero;
 
-  /// The clock may jump: going back must not stall the account, and a rest
-  /// is never longer than [LimiterBudget.maxRest] from now.
+  DateTime? _boundedRest(DateTime now) {
+    final until = _restUntil;
+    return until != null && until.difference(now) > budget.maxRest
+        ? now.add(budget.maxRest)
+        : until;
+  }
+
+  /// Normalize a clock jump only on a write. Reading a route estimate or
+  /// considering an idle slot for eviction must not alter any deadline.
   void _sane(DateTime now) {
-    final rest = _restUntil;
-    if (now.isBefore(_refilledAt) &&
-        (rest == null || _refilledAt.isAfter(rest))) {
-      _refilledAt = now;
+    final rest = _restUntil = _boundedRest(now);
+    if (_refilledAt.isAfter(now)) {
+      _refilledAt = rest != null && rest.isAfter(now) ? rest : now;
     }
-    if (rest != null && rest.difference(now) > budget.maxRest) {
-      _restUntil = now.add(budget.maxRest);
+    if (_spent.isEmpty) return;
+    var future = 0;
+    while (_spent.isNotEmpty && _spent.last.$1.isAfter(now)) {
+      future += _spent.removeLast().$2;
     }
-    // Sends booked in the future (the clock went back) count as now, so
-    // they do not block the quota for the size of the jump on top of a
-    // window.
-    for (var i = _spent.length - 1; i >= 0 && _spent[i].$1.isAfter(now); i--) {
-      _spent[i] = (now, _spent[i].$2);
+    if (future > 0) _spent.addLast((now, future));
+    final cutoff = now.subtract(budget.window);
+    while (_spent.isNotEmpty && !_spent.first.$1.isAfter(cutoff)) {
+      _spentCost -= _spent.removeFirst().$2;
     }
   }
 
   Duration get restRemaining {
-    _sane(_now());
-    final until = _restUntil;
-    if (until == null) return Duration.zero;
-    final left = until.difference(_now());
-    return left.isNegative ? Duration.zero : left;
+    final now = _now();
+    final until = _boundedRest(now);
+    return until != null && until.isAfter(now)
+        ? until.difference(now)
+        : Duration.zero;
   }
 
   /// The share of the quota spent in the current window (0 without one).
   double get usedShare {
     final quota = budget.quota;
-    if (quota == null || quota <= 0) return 0;
-    final now = _now();
-    _forget(now);
-    var used = 0;
-    for (final (_, cost) in _spent) {
-      used += cost;
+    if (quota == null || quota <= 0 || _spent.isEmpty) return 0;
+    final cutoff = _now().subtract(budget.window);
+    if (!_spent.last.$1.isAfter(cutoff)) return 0;
+    var used = _spentCost;
+    for (final (at, cost) in _spent) {
+      if (at.isAfter(cutoff)) break;
+      used -= cost;
     }
     return used / quota;
   }
 
   /// How long a send of [cost] would wait for its turn now.
-  Duration get projectedWait => _projectedWait(1);
+  Duration get projectedWait => projectedWaitFor(1);
 
   /// How long the last of [sends] sends made now would wait for its turn,
-  /// behind everything already waiting.
-  Duration projectedWaitFor(int sends, {int cost = 1}) {
-    final now = _now();
-    _sane(now);
-    final extra = sends > 1 ? sends - 1 : 0;
-    final at = _projectedStart(now, cost, extra);
-    final wait = at.difference(now);
-    return wait.isNegative ? Duration.zero : wait;
-  }
+  /// behind everything already waiting. Byte-based callers supply the
+  /// total cost of their frames.
+  Duration projectedWaitFor(int sends, {int cost = 1}) =>
+      _projection(_now(), cost, sends > 1 ? sends - 1 : 0);
 
-  Duration _projectedWait(int cost) {
-    final now = _now();
-    _sane(now);
-    final at = _projectedStart(now, cost, 0);
-    final wait = at.difference(now);
-    return wait.isNegative ? Duration.zero : wait;
-  }
-
-  /// When the last of [extra] more sends after one of [cost] could start,
-  /// counting what is already waiting: the quota is shared by all of it, so
-  /// more than a window holds takes whole windows more.
-  DateTime _projectedStart(DateTime now, int cost, int extra) {
+  Duration _projection(
+    DateTime now,
+    int cost,
+    int extra, {
+    _Waiter? displaced,
+  }) {
+    const longest = Duration(microseconds: MeshOwner.maxDelay);
+    final queued = _queue.length - (displaced == null ? 0 : 1);
+    if (extra > MeshOwner.maxDelay - queued) return longest;
     final quota = budget.quota;
-    var at = _earliest(now, 1);
+    var charged = 1;
+    var windows = 0;
     if (quota != null && quota > 0) {
-      // A send costs one unit unless the quota counts bytes.
-      final mine = (cost < 1 ? 1 : cost) + (budget.costInBytes ? 0 : extra);
-      final total = _queuedCost + mine;
-      final charged = total > quota ? quota : total;
-      at = _earliest(now, charged);
-      if (total > quota) at = at.add(budget.window * ((total - 1) ~/ quota));
+      final queuedCost = _queuedCost - (displaced?.cost ?? 0);
+      final mine = cost < 1 ? 1 : cost;
+      final units = budget.costInBytes ? 0 : extra;
+      if (mine > MeshOwner.maxDelay - queuedCost - units) return longest;
+      final total = queuedCost + mine + units;
+      charged = total > quota ? quota : total;
+      windows = (total - 1) ~/ quota;
     }
-    return at.add(_gap * (_queue.length + extra));
+    return _turnWait(now, charged, windows: windows, ahead: queued + extra);
   }
 
   /// Whether the dispatcher should prefer another route: resting, a turn
@@ -434,6 +465,11 @@ class NetworkLimiter {
     LimiterPriority priority = LimiterPriority.interactive,
   }) async {
     if (_closed) throw const LimiterRefused(LimiterRefusal.closed);
+    final probe = LimiterWaitProbe._current;
+    if (probe != null && probe._abandoned) {
+      final cancelled = probe.queueCancellation;
+      if (cancelled != null) throw cancelled;
+    }
     final now = _now();
     _sane(now);
     final quota = budget.quota;
@@ -446,18 +482,27 @@ class NetworkLimiter {
       _start(now, charged);
       return;
     }
-    final projected = _projectedStart(now, charged, 0);
-    if (projected.isAfter(deadline)) {
-      throw LimiterRefused(
-        LimiterRefusal.wouldWait,
-        retryIn: projected.difference(now),
-      );
+    final full = _queue.length >= budget.maxQueue;
+    final displaced = full ? _replacement(now, priority) : null;
+    // A displaced turn contributes neither bytes nor a gap. Do not
+    // actually displace it until the replacement can meet its deadline.
+    final wait = _projection(now, charged, 0, displaced: displaced);
+    if (wait > deadline.difference(now)) {
+      throw LimiterRefused(LimiterRefusal.wouldWait, retryIn: wait);
     }
-    if (_queue.length >= budget.maxQueue && !_makeRoom(now, priority)) {
+    if (full && displaced == null) {
       throw const LimiterRefused(LimiterRefusal.queueFull);
+    }
+    if (displaced != null) {
+      _drop(displaced);
+      final reason = displaced.deadline.isBefore(now)
+          ? LimiterRefusal.expired
+          : LimiterRefusal.shed;
+      displaced.done.completeError(LimiterRefused(reason));
     }
     final waiter = _Waiter(charged, priority, deadline);
     _queue.add(waiter);
+    waiter.probe?._track(this);
     _queuedCost += charged;
     _arm();
     // The send that asked is told it is waiting for its turn (radios get a
@@ -499,7 +544,9 @@ class NetworkLimiter {
   /// A send went through: the gap eases back towards the budget's.
   void succeeded() {
     if (_gap <= budget.gap) return;
-    _refill(_now());
+    final now = _now();
+    _sane(now);
+    _refill(now);
     final eased = _gap * 3 ~/ 4;
     _gap = eased < budget.gap ? budget.gap : eased;
     _arm();
@@ -510,6 +557,7 @@ class NetworkLimiter {
   /// without one the gap doubles, up to [LimiterBudget.maxGap].
   void pushedBack({Duration? retryAfter}) {
     final now = _now();
+    _sane(now);
     if (retryAfter != null && retryAfter > Duration.zero) {
       final rest = retryAfter > budget.maxRest ? budget.maxRest : retryAfter;
       final until = now.add(rest);
@@ -550,40 +598,49 @@ class NetworkLimiter {
     _closed = true;
     _timer?.cancel();
     _timer = null;
-    for (final waiter in List.of(_queue)) {
+    while (_queue.isNotEmpty) {
+      final waiter = _queue.removeFirst();
+      _dequeued(waiter);
       waiter.done.completeError(const LimiterRefused(LimiterRefusal.closed));
     }
-    _queue.clear();
-    _queuedCost = 0;
   }
 
   // Making room: first anything past its deadline, then the oldest bulk send
   // (only for an interactive one).
-  bool _makeRoom(DateTime now, LimiterPriority incoming) {
-    for (final waiter in List.of(_queue)) {
-      if (waiter.deadline.isBefore(now)) {
-        _drop(waiter);
-        waiter.done.completeError(const LimiterRefused(LimiterRefusal.expired));
-        return true;
+  _Waiter? _replacement(DateTime now, LimiterPriority incoming) {
+    _Waiter? oldestBulk;
+    for (final waiter in _queue) {
+      if (waiter.deadline.isBefore(now)) return waiter;
+      if (incoming == LimiterPriority.interactive &&
+          waiter.priority == LimiterPriority.bulk) {
+        oldestBulk ??= waiter;
       }
     }
-    if (incoming == LimiterPriority.interactive) {
-      for (final waiter in _queue) {
-        if (waiter.priority == LimiterPriority.bulk) {
-          _drop(waiter);
-          waiter.done.completeError(const LimiterRefused(LimiterRefusal.shed));
-          return true;
-        }
-      }
-    }
-    return false;
+    return oldestBulk;
+  }
+
+  void _dequeued(_Waiter waiter) {
+    _queuedCost -= waiter.cost;
+    waiter.probe?._release(this);
   }
 
   void _drop(_Waiter waiter) {
-    if (_queue.remove(waiter)) _queuedCost -= waiter.cost;
+    if (_queue.remove(waiter)) _dequeued(waiter);
+  }
+
+  void _cancelQueued(LimiterWaitProbe probe, Object error) {
+    _queue.removeWhere((waiter) {
+      if (!identical(waiter.probe, probe)) return false;
+      _dequeued(waiter);
+      waiter.done.completeError(error);
+      return true;
+    });
+    _arm();
   }
 
   void _refill(DateTime now) {
+    // Another in-flight action may have succeeded after a named wait.
+    if (_restUntil?.isAfter(now) == true) return;
     if (_gap > Duration.zero) {
       final elapsed = now.difference(_refilledAt);
       if (!elapsed.isNegative) {
@@ -597,48 +654,42 @@ class NetworkLimiter {
     _refilledAt = now;
   }
 
-  void _forget(DateTime now) {
-    final cutoff = now.subtract(budget.window);
-    while (_spent.isNotEmpty && !_spent.first.$1.isAfter(cutoff)) {
-      _spent.removeAt(0);
-    }
-  }
+  /// When a send of [cost] may start, ignoring the queue. Read-only,
+  /// including after a jump in the caller's clock.
+  DateTime _earliest(DateTime now, int cost) => now.add(_turnWait(now, cost));
 
-  /// When a send of [cost] may start, ignoring the queue.
-  DateTime _earliest(DateTime now, int cost) {
-    var at = now;
-    final rest = _restUntil;
-    if (rest != null && rest.isAfter(at)) at = rest;
-    if (_gap > Duration.zero) {
-      final elapsed = now.difference(_refilledAt);
-      final tokens = (_tokens + elapsed.inMicroseconds / _gap.inMicroseconds)
-          .clamp(0, budget.burst.toDouble());
-      if (tokens < 1) {
-        final wait = Duration(
-          microseconds: ((1 - tokens) * _gap.inMicroseconds).ceil(),
-        );
-        final tokenAt = now.add(wait);
-        if (tokenAt.isAfter(at)) at = tokenAt;
-      }
-    }
+  Duration _turnWait(DateTime now, int cost, {int windows = 0, int ahead = 0}) {
+    final rest = _boundedRest(now);
     final quota = budget.quota;
-    if (quota != null) {
-      _forget(now);
-      var used = 0;
-      for (final (_, spent) in _spent) {
-        used += spent;
-      }
-      // Walk the window forward until enough of it has been spent and
-      // forgotten.
-      var index = 0;
-      while (used + cost > quota && index < _spent.length) {
-        used -= _spent[index].$2;
-        final frees = _spent[index].$1.add(budget.window);
-        if (frees.isAfter(at)) at = frees;
-        index++;
+    var quotaWait = 0;
+    if (quota != null && _spentCost > quota - cost) {
+      var used = _spentCost;
+      for (final (start, spent) in _spent) {
+        used -= spent;
+        final age = start.isAfter(now)
+            ? 0
+            : now.difference(start).inMicroseconds;
+        final remaining = budget.window.inMicroseconds - age;
+        if (remaining > quotaWait) quotaWait = remaining;
+        if (used <= quota - cost) break;
       }
     }
-    return at;
+    final resting = rest != null && rest.isAfter(now);
+    if (!resting && _gap == Duration.zero && windows == 0) {
+      return Duration(microseconds: quotaWait);
+    }
+    return Duration(
+      microseconds: MeshOwner.turn(
+        gap: _gap.inMicroseconds,
+        elapsed: now.difference(_refilledAt).inMicroseconds,
+        tokens: _tokens,
+        rest: resting ? rest.difference(now).inMicroseconds : 0,
+        quotaWait: quotaWait,
+        window: budget.window.inMicroseconds,
+        windows: windows,
+        ahead: ahead,
+      ),
+    );
   }
 
   void _start(DateTime now, int cost) {
@@ -647,9 +698,20 @@ class NetworkLimiter {
       _tokens = _tokens >= 1 ? _tokens - 1 : 0;
     }
     if (budget.quota != null) {
-      _spent.add((now, cost));
-      // A cap on the book, whatever the quota.
-      if (_spent.length > 4096) _spent.removeAt(0);
+      _spentCost += cost;
+      if (_spent.isNotEmpty && _spent.last.$1 == now) {
+        cost += _spent.removeLast().$2;
+      } else if (_spent.length == 4096) {
+        // Bound memory without discarding live debt or repeatedly moving
+        // one growing oldest bucket. Adjacent pairs expire at the later
+        // timestamp. Compaction runs at most once per 2048 new timestamps.
+        for (var pair = 0; pair < 2048; pair++) {
+          final first = _spent.removeFirst();
+          final second = _spent.removeFirst();
+          _spent.addLast((second.$1, first.$2 + second.$2));
+        }
+      }
+      _spent.addLast((now, cost));
     }
   }
 
@@ -682,13 +744,13 @@ class NetworkLimiter {
       progressed = false;
       final head = _queue.first;
       if (head.deadline.isBefore(now)) {
-        _queuedCost -= _queue.removeFirst().cost;
+        _dequeued(_queue.removeFirst());
         head.done.completeError(const LimiterRefused(LimiterRefusal.expired));
         progressed = true;
         continue;
       }
       if (!_earliest(now, head.cost).isAfter(now)) {
-        _queuedCost -= _queue.removeFirst().cost;
+        _dequeued(_queue.removeFirst());
         final cancelled = head.probe?.queueCancellation;
         if (cancelled != null) {
           head.done.completeError(cancelled);

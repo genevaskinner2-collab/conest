@@ -31,7 +31,7 @@ final class LinkedHistoryEditor {
       identical(_before, _controller.identity?.connectivity.ownDeviceSync);
 
   bool expands(int period, bool unlimitedSaved) =>
-      period > days || (unlimitedSaved && !savedAll);
+      _before.planHistory(period, unlimitedSaved)?.expands ?? false;
 
   /// Returns false for a retired or unsupported edit. A write failure throws.
   Future<bool> save(
@@ -39,12 +39,10 @@ final class LinkedHistoryEditor {
     bool unlimitedSaved, {
     bool confirmed = false,
   }) async {
-    if (!current ||
-        (period != 7 && period != 30) ||
-        (expands(period, unlimitedSaved) && !confirmed)) {
-      return false;
-    }
-    if (period == days && unlimitedSaved == savedAll) return true;
+    if (!current) return false;
+    final plan = _before.planHistory(period, unlimitedSaved, confirmed: confirmed);
+    if (plan == null || !plan.allowed) return false;
+    if (plan.unchanged) return true;
     final next = _before
         .withWindowDays(period)
         .withCategory(
@@ -54,10 +52,10 @@ final class LinkedHistoryEditor {
     final pending = _PendingHistoryLimits(
       next,
       _before
-          .withWindowDays(min(days, period))
+          .withWindowDays(plan.days)
           .withCategory(
             SyncCategory.saved,
-            savedAll && unlimitedSaved ? SyncAmount.all : SyncAmount.recent,
+            plan.all ? SyncAmount.all : SyncAmount.recent,
           ),
     );
     final c = _controller;
@@ -98,16 +96,10 @@ extension LinkedHistoryPreferences on MessengerController {
       return null;
     }
     final prefs = me.connectivity.ownDeviceSync;
-    if (prefs.mode != OwnDeviceSyncMode.custom ||
-        prefs.amount(SyncCategory.messages) != SyncAmount.recent ||
-        !prefs.allows(SyncCategory.saved) ||
-        (prefs.windowDays != 7 && prefs.windowDays != 30) ||
-        prefs.categories.entries.any(
-          (e) =>
-              e.key != SyncCategory.messages &&
-              e.key != SyncCategory.saved &&
-              e.value == SyncAmount.recent,
-        )) {
+    if (prefs.planHistory(
+      prefs.windowDays,
+      prefs.amount(SyncCategory.saved) == SyncAmount.all,
+    ) == null) {
       return null;
     }
     final list = accountDevices;

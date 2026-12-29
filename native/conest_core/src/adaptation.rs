@@ -127,6 +127,71 @@ impl Resources {
     }
 }
 
+/// Live transport capabilities are supplied by the registry. A refusal at
+/// any of the three layers can only narrow a data route. Receipt and
+/// control traffic still obey the caller's independent transport policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentRoutes {
+    pub all: u32,
+    pub bulk: u32,
+    pub direct: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Payload {
+    Control,
+    Ordinary,
+    File,
+    LargeFile,
+}
+
+impl ContentRoutes {
+    pub fn allowed(self, payload: Payload, device: u32, contact: u32, peer: u32) -> Option<u32> {
+        let denied = device | contact | peer;
+        if self.all == 0 || (self.bulk | denied) & !self.all != 0 || self.direct & !self.bulk != 0 {
+            return None;
+        }
+        let eligible = match payload {
+            Payload::Control => return Some(self.all),
+            Payload::Ordinary => self.all,
+            Payload::File => self.bulk,
+            Payload::LargeFile => self.direct,
+        };
+        Some(eligible & !denied)
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{ContentRoutes, Payload::*};
+
+    #[test]
+    fn refusals_only_narrow_and_cannot_turn_a_carrier_into_a_file_route() {
+        let routes = ContentRoutes {
+            all: 15,
+            bulk: 7,
+            direct: 3,
+        };
+        for device in 0..16 {
+            for contact in 0..16 {
+                for peer in 0..16 {
+                    let keep = !(device | contact | peer);
+                    assert_eq!(routes.allowed(Control, device, contact, peer), Some(15));
+                    assert_eq!(
+                        routes.allowed(Ordinary, device, contact, peer),
+                        Some(15 & keep)
+                    );
+                    assert_eq!(routes.allowed(File, device, contact, peer), Some(7 & keep));
+                    assert_eq!(
+                        routes.allowed(LargeFile, device, contact, peer),
+                        Some(3 & keep)
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

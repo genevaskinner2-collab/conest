@@ -7,9 +7,19 @@ typedef _Plan = int Function(int, double, double, double, double);
 typedef _HedgeNative =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Double, Int64);
 typedef _Hedge = int Function(int, int, int, int, int, double, int);
-typedef _Planner = ({_Plan refill, _Plan? choice, _Hedge? hedge});
+typedef _RouteNative = Int64 Function(Int64, Double, Int64, Double, Int64);
+typedef _Route = int Function(int, double, int, double, int);
+typedef _RelayNative = Int64 Function(Int64, Int64);
+typedef _Relay = int Function(int, int);
+typedef _Planner = ({
+  _Plan refill,
+  _Plan? choice,
+  _Hedge? hedge,
+  _Route? route,
+  _Relay? relay,
+});
 
-/// One receive-window decision. No allocation of native state, transfer
+/// Receive-window and send-route decisions. No native state, transfer
 /// identities, authorization data or block contents.
 abstract final class BlockSchedule {
   static const _enabled = bool.fromEnvironment(
@@ -20,11 +30,15 @@ abstract final class BlockSchedule {
   static bool get isNative => _native != null;
   static bool get hasNativeChoice => _native?.choice != null;
   static bool get hasNativeHedge => _native?.hedge != null;
+  static bool get hasNativeRoute => _native?.route != null;
+  static bool get hasNativeRelay => _native?.relay != null;
 
   static _Planner? _load() {
     const symbol = 'conest_block_schedule_v1';
     const choiceName = 'conest_block_choice_v1';
     const hedgeName = 'conest_block_hedge_v1';
+    const routeName = 'conest_block_route_v1';
+    const relayName = 'conest_block_relay_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -65,9 +79,103 @@ abstract final class BlockSchedule {
               hedge(90, 0, 10, 2, 2, 0.1, 1) != 0)) {
         throw StateError('Attachment hedge ABI mismatch.');
       }
-      return (refill: call, choice: choice, hedge: hedge);
+      final route = library.providesSymbol(routeName)
+          ? library.lookupFunction<_RouteNative, _Route>(
+              routeName,
+              isLeaf: true,
+            )
+          : null;
+      if (route != null &&
+          (route(1, 1, 0, 3, 0) != 0 ||
+              route(1, 1, 1, 3, 0) != 1 ||
+              route(2, 1, 0, 0.1, 0) != 1 ||
+              route(16, 1, 0, 1, 0) != -1)) {
+        throw StateError('Attachment route order ABI mismatch.');
+      }
+      final relay = library.providesSymbol(relayName)
+          ? library.lookupFunction<_RelayNative, _Relay>(
+              relayName,
+              isLeaf: true,
+            )
+          : null;
+      if (relay != null &&
+          (relay(1, -1) != 1 ||
+              relay(9, -1) != 0 ||
+              relay(5, 0) != 2 ||
+              relay(16, 0) != -1)) {
+        throw StateError('Attachment relay decision ABI mismatch.');
+      }
+      return (
+        refill: call,
+        choice: choice,
+        hedge: hedge,
+        route: route,
+        relay: relay,
+      );
     }
     return null;
+  }
+
+  /// The calling contact and current route still have to permit relay use.
+  static ({bool allow, bool probe}) relayPlan({
+    required bool lanUsable,
+    required bool resting,
+    required bool late,
+    required bool probeUsed,
+    required int ageUs,
+  }) {
+    final flags =
+        (lanUsable ? 1 : 0) |
+        (resting ? 2 : 0) |
+        (late ? 4 : 0) |
+        (probeUsed ? 8 : 0);
+    final result = _native?.relay?.call(flags, ageUs);
+    const direct = (allow: false, probe: false);
+    const fallback = (allow: true, probe: false);
+    const probe = (allow: true, probe: true);
+    if (result != null) {
+      return switch (result) {
+        0 => direct,
+        1 when !probeUsed => probe,
+        2 => fallback,
+        _ => throw StateError('Invalid attachment relay decision.'),
+      };
+    }
+    if (!lanUsable || resting || late) return fallback;
+    if (probeUsed || (ageUs >= 0 && ageUs <= 180000000)) return direct;
+    return probe;
+  }
+
+  /// Reverse the pair only when the second route wins. An unsupported
+  /// measurement or absent ABI returns null for the compatible Dart sort.
+  static bool? secondRouteFirst({
+    required bool firstMeasured,
+    required bool firstResting,
+    required double firstRate,
+    required int firstLoad,
+    required bool secondMeasured,
+    required bool secondResting,
+    required double secondRate,
+    required int secondLoad,
+  }) {
+    final flags =
+        (firstMeasured ? 1 : 0) |
+        (firstResting ? 2 : 0) |
+        (secondMeasured ? 4 : 0) |
+        (secondResting ? 8 : 0);
+    final result = _native?.route?.call(
+      flags,
+      firstRate,
+      firstLoad,
+      secondRate,
+      secondLoad,
+    );
+    return switch (result) {
+      0 => false,
+      1 => true,
+      -1 || null => null,
+      _ => throw StateError('Invalid attachment route order'),
+    };
   }
 
   /// One byte per current source (load and flags), then count, capacity

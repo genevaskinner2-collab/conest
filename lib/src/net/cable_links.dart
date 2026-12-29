@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart'
 import '../local_relay_node.dart' show isLanDiscoveryAddress;
 import '../models.dart';
 import 'cable_policy.dart';
+import 'cable_v6.dart';
 import 'iroh_hint_book.dart';
 import 'link_interfaces.dart';
 import 'link_table.dart';
@@ -99,12 +100,14 @@ class CableLinkView {
 class CableLinkEnvironment {
   const CableLinkEnvironment({
     this.interfaceSource = systemInterfaceSource,
+    this.ipv6 = false,
     this.pingSockets = RawPingSocket.bind,
     this.androidFallback = false,
     this.pingListens = const Duration(seconds: 5),
   });
 
   final RawInterfaceSource interfaceSource;
+  final bool ipv6;
   final PingSocketFactory pingSockets;
 
   /// Android only: the bounded fallback look while the page is open.
@@ -142,6 +145,7 @@ class CableLinks {
     required Future<bool> Function(LinkEntry entry, String probeId) sendProbe,
     required String Function() newProbeId,
     bool Function()? enabled,
+    this.ipv6,
     this.onConfirmed,
     this.onDropped,
     this.onFilePortWithdrawn,
@@ -169,6 +173,7 @@ class CableLinks {
     );
   }
 
+  final CableV6? ipv6;
   final DateTime Function() _now;
 
   /// How long a ping socket stays open for the answers.
@@ -229,7 +234,8 @@ class CableLinks {
     return prior != null &&
             prior.name == next.name &&
             prior.kind == next.kind &&
-            listEquals(prior.v4, next.v4)
+            listEquals(prior.v4, next.v4) &&
+            listEquals(prior.v6, next.v6)
         ? prior
         : next;
   }
@@ -267,7 +273,7 @@ class CableLinks {
       CableLinkView(
         name: link.name,
         kind: link.kind,
-        addresses: link.v4,
+        addresses: [...link.v4, ...link.v6],
         contactDeviceIds: [
           for (final entry in table.entriesOnLink(link.index))
             if (entry.confirmed) entry.deviceId,
@@ -287,7 +293,12 @@ class CableLinks {
     final listed = await listLinkInterfaces(source: _source);
     if (!current()) return;
     final previous = _links;
-    _links = {for (final link in listed) link.index: _reuseUnchangedLink(link)};
+    _links = {
+      for (final link in listed)
+        if (link.v4.isNotEmpty || ipv6 != null)
+          link.index: _reuseUnchangedLink(link),
+    };
+    ipv6?.reconcile(_links.values);
     for (final index in _openPings.keys.toList()) {
       if (!identical(previous[index], _links[index])) _closePing(index);
     }
@@ -327,6 +338,7 @@ class CableLinks {
     }
     if (!current()) return;
     for (final link in _links.values.where((link) => link.pingable)) {
+      if (link.v4.isEmpty) continue;
       final addresses = link.v4.join(',');
       if (_pingedAddresses[link.index] == addresses) continue;
       _pingedAddresses[link.index] = addresses;
@@ -341,7 +353,9 @@ class CableLinks {
     if (_disposed || !_enabled()) return;
     final now = _now();
     final last = _lastPingNowAt;
-    if (last != null && !last.isAfter(now) && now.difference(last) < _pingNowGap) {
+    if (last != null &&
+        !last.isAfter(now) &&
+        now.difference(last) < _pingNowGap) {
       return;
     }
     _lastPingNowAt = now;
@@ -350,11 +364,13 @@ class CableLinks {
       return;
     }
     for (final link in _links.values.where((link) => link.pingable)) {
+      ipv6?.ping(link);
       unawaited(_ping(link));
     }
   }
 
   Future<void> _ping(LinkInterface link) async {
+    if (link.v4.isEmpty) return;
     final owner = _lifetime;
     bool active() =>
         !_disposed &&
@@ -471,15 +487,25 @@ class CableLinks {
   }) {
     if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return false;
     if (relayPort < 1 || relayPort > 65535) return false;
-    if (InternetAddress.tryParse(address)?.type != InternetAddressType.IPv4) {
+    final v6 = address.contains(':');
+    if (v6) {
+      if (ifIndex == null || !address.endsWith('%$ifIndex')) return false;
+    } else if (InternetAddress.tryParse(address)?.type !=
+            InternetAddressType.IPv4 ||
+        !isLanDiscoveryAddress(address)) {
       return false;
     }
-    if (!isLanDiscoveryAddress(address)) return false;
     // A reply from a retired ping socket cannot move to another interface
     // just because that interface happens to have the same subnet.
     final link = ifIndex == null ? _linkFor(address) : _links[ifIndex];
     if (link == null) {
       _requestRelist();
+      return false;
+    }
+    if (v6 &&
+        (!link.cableV6 ||
+            localCableV6(address, link.index, link.name) != address ||
+            link.v6.contains(address))) {
       return false;
     }
     if (link.v4.contains(address)) return false;
@@ -571,6 +597,18 @@ class CableLinks {
         link.name == entry.ifName;
   }
 
+  /// The interface, peer and shared file port must still be the same.
+  bool allowsScopedFile(String address, int port) {
+    if (_disposed || ipv6 == null || !_enabled()) return false;
+    final entry = table.confirmedSocket(address, port);
+    if (entry == null ||
+        !address.endsWith('%${entry.ifIndex}') ||
+        _linkProofs[entry]?.direct != port) {
+      return false;
+    }
+    return isFreshFileEndpoint(entry.deviceId, address, port);
+  }
+
   List<LinkEntry> get confirmedEntries => [
     for (final entry in table.all)
       if (entry.confirmed) entry,
@@ -586,8 +624,11 @@ class CableLinks {
   }
 
   /// Whether [address] is one of this device's own on a listed link.
-  bool ownsAddress(String address) =>
-      _links.values.any((link) => link.v4.contains(address));
+  bool ownsAddress(String address) => _links.values.any(
+    (link) =>
+        link.v4.contains(address) ||
+        link.v6.any((own) => own.split('%').first == address),
+  );
 
   /// Asks for a new listing (at most one in 10 s).
   void requestRelist() => _requestRelist();
@@ -595,7 +636,9 @@ class CableLinks {
   void _requestRelist() {
     final now = _now();
     final last = _lastRelistAt;
-    if (last != null && !last.isAfter(now) && now.difference(last) < _relistGap) {
+    if (last != null &&
+        !last.isAfter(now) &&
+        now.difference(last) < _relistGap) {
       return;
     }
     _lastRelistAt = now;
@@ -677,10 +720,12 @@ class CableLinks {
     // Probes may be renewed at 30 s but their replies are valid for 60 s.
     // A replacement owns the only proof for this endpoint. Retire the
     // previous correlation before considering the shared four-slot limit.
-    _retireProbes((probe) =>
-        identical(probe.link, link) &&
-        probe.entry.deviceId == entry.deviceId &&
-        probe.entry.address == entry.address);
+    _retireProbes(
+      (probe) =>
+          identical(probe.link, link) &&
+          probe.entry.deviceId == entry.deviceId &&
+          probe.entry.address == entry.address,
+    );
     if (!identical(owner, _lifetime) ||
         !identical(link, _links[entry.ifIndex]) ||
         !_enabled() ||
@@ -796,14 +841,14 @@ class CableLinks {
   /// Relay routes to [deviceId] over confirmed links (never unconfirmed).
   List<PeerEndpoint> candidateRoutes(String deviceId) =>
       _disposed || !_enabled() || !_isKnownDevice(deviceId)
-          ? const []
-          : table.candidateRoutes(deviceId);
+      ? const []
+      : table.candidateRoutes(deviceId);
 
   /// Where to answer a cable probe: every entry held for [deviceId].
   List<PeerEndpoint> replyRoutes(String deviceId) =>
       _disposed || !_enabled() || !_isKnownDevice(deviceId)
-          ? const []
-          : table.replyRoutes(deviceId);
+      ? const []
+      : table.replyRoutes(deviceId);
 
   /// Confirmed hosts with a sign of life in the last 10 minutes: a beacon, a
   /// delivery over them, or [healthyAt] (when the route last answered a
@@ -828,11 +873,18 @@ class CableLinks {
         // A separate cable may have proved a different Iroh port more
         // recently. Keep this address paired with its own reply.
         final proof = entry.confirmedAt;
-        final recent = proof != null &&
+        final recent =
+            proof != null &&
             !proof.isAfter(now) &&
             now.difference(proof) <= IrohHintBook.portsTtl;
-        fresh.add(FreshHost(entry.address, at,
-            iroh4: recent ? _linkProofs[entry]?.iroh4 : null));
+        fresh.add(
+          FreshHost(
+            entry.address,
+            at,
+            iroh4: recent ? _linkProofs[entry]?.iroh4 : null,
+            iroh6: recent ? _linkProofs[entry]?.iroh6 : null,
+          ),
+        );
       }
     }
     return fresh;
@@ -898,6 +950,7 @@ class CableLinks {
       final sincePing = last == null ? -1 : now.difference(last).inMicroseconds;
       if (CablePolicy.outcome(previous, false, sincePing) != 4) continue;
       _evictedPingAt[ifIndex] = now;
+      ipv6?.ping(link);
       unawaited(_ping(link));
     }
     revision.value++;
@@ -967,6 +1020,7 @@ class CableLinks {
   void _clear() {
     _lifetime = Object();
     _listing = null;
+    ipv6?.clear();
     _links = {};
     _binding.clear();
     _cancelDrainTimer();

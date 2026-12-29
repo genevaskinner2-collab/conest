@@ -2,9 +2,37 @@ import 'dart:async';
 import 'dart:ffi';
 
 import '../native_library.dart' show conestNativeLibraryCandidates;
+import '../transport.dart' show AttachmentRange, TransportSendCancelled;
 
 typedef _RetryNative = Uint32 Function(Uint32, Uint32, Uint32, Uint32, Double);
 typedef _RetryDart = int Function(int, int, int, int, double);
+
+/// One timed adapter call. Retire only this call's callbacks, even when
+/// the same immutable bytes are already retrying through another route.
+final class RangeHandoff {
+  RangeHandoff(AttachmentRange source, bool Function() permitted) {
+    bool current() => _live && permitted() && _live;
+    range = AttachmentRange(
+      attachmentId: source.attachmentId,
+      offset: source.offset,
+      bytes: source.bytes,
+      sha256Base64: source.sha256Base64,
+      mayRetry: () => current() && (source.mayRetry?.call() ?? true) && _live,
+      beforeHandoff: () {
+        if (!current()) {
+          throw const TransportSendCancelled('Attachment route retired.');
+        }
+        // The owner retains the final quota and file authorization check.
+        source.beforeHandoff?.call();
+      },
+    );
+  }
+
+  bool _live = true;
+  late final AttachmentRange range;
+
+  void retire() => _live = false;
+}
 
 /// Delays for the receiver's request window, the sender's offer, and each
 /// individual route. The transfer owner always decides whether to retry.
@@ -113,9 +141,12 @@ final class BlockWakeups {
   void Function()? _refill;
   void Function()? _hedge;
 
-  void requestRefill(void Function() callback) {
-    if (_refillAt != null) return;
-    _refillAt = _elapsedUs() + RouteLifecycle.routeCooldown(0).inMicroseconds;
+  void requestRefill(void Function() callback, {Duration? wait}) {
+    final at =
+        _elapsedUs() + (wait ?? RouteLifecycle.routeCooldown(0)).inMicroseconds;
+    final existing = _refillAt;
+    if (existing != null && existing <= at) return;
+    _refillAt = at;
     _refill = callback;
     _arm();
   }

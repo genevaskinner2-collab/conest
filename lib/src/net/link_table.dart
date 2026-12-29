@@ -361,6 +361,19 @@ class LinkTable {
     ]..sort((a, b) => b.seenAt.compareTo(a.seenAt));
   }
 
+  // The shared TCP listener accepts attachment requests at the port
+  // used by the challenge. A peer can never supply an interface index.
+  LinkEntry? confirmedSocket(String address, int port) {
+    for (final entry in _entries) {
+      if (entry.address == address &&
+          entry.relayPort == port &&
+          entry.confirmed) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
   LinkEntry? confirmedAddress(String deviceId, String address) {
     final entry = _at(deviceId, address);
     return entry?.confirmed == true ? entry : null;
@@ -379,7 +392,8 @@ class LinkTable {
   List<PeerEndpoint> candidateRoutes(String deviceId) => [
     for (final entry in confirmedFor(deviceId).take(_maxCandidateEntries)) ...[
       entry.route,
-      entry.udpRoute,
+      // Link-local IPv6 listens on the scoped TCP relay only.
+      if (!entry.address.contains(':')) entry.udpRoute,
     ],
   ];
 

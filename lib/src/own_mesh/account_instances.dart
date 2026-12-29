@@ -12,6 +12,58 @@ extension VaultCarrierInstances on VaultSnapshot {
     return configured ? defaultTransportInstance(kind) : null;
   }
 
+  /// Compare only locally. No addresses, credential material or hashes of
+  /// credentials leave the vault, even when replacing a live session.
+  int _retiredBindings(VaultSnapshot next) {
+    final x = carrierAccounts[TransportKind.xmpp.name];
+    final m = matrixSession;
+    final e = carrierAccounts[TransportKind.deltaChat.name];
+    final newX = next.carrierAccounts[TransportKind.xmpp.name];
+    final newM = next.matrixSession;
+    final newE = next.carrierAccounts[TransportKind.deltaChat.name];
+    int mask(bool xmpp, bool matrix, bool email) =>
+        (xmpp ? 1 : 0) | (matrix ? 2 : 0) | (email ? 4 : 0);
+    return MeshOwner.retire(
+      presence: mask(
+        (x == null) != (newX == null),
+        (m == null) != (newM == null),
+        (e == null) != (newE == null),
+      ),
+      principal: mask(
+        x?['jid'] != newX?['jid'],
+        m?['userId'] != newM?['userId'],
+        e?['mail'] != newE?['mail'],
+      ),
+      device: mask(
+        x?['resource'] != newX?['resource'],
+        m?['deviceId'] != newM?['deviceId'] || m?['store'] != newM?['store'],
+        e?['mailboxKey'] != newE?['mailboxKey'],
+      ),
+      login: mask(
+        x?['password'] != newX?['password'],
+        m?['accessToken'] != newM?['accessToken'] ||
+            m?['refreshToken'] != newM?['refreshToken'] ||
+            m?['oauthClientId'] != newM?['oauthClientId'],
+        e?['password'] != newE?['password'] ||
+            e?['chatmail'] != newE?['chatmail'],
+      ),
+      server: mask(
+        x?['endpoints'] != newX?['endpoints'],
+        m?['homeserver'] != newM?['homeserver'],
+        e?['imapHost'] != newE?['imapHost'] ||
+            e?['imapPort'] != newE?['imapPort'] ||
+            e?['smtpHost'] != newE?['smtpHost'] ||
+            e?['smtpPort'] != newE?['smtpPort'],
+      ),
+      cursor: mask(
+        false,
+        matrixSyncToken != next.matrixSyncToken,
+        e?['lastUid'] != newE?['lastUid'] ||
+            e?['uidValidity'] != newE?['uidValidity'],
+      ),
+    );
+  }
+
   /// A private lookup within this vault only. Device ids and resource
   /// changes do not buy a second allowance on the same server account.
   String? _carrierOwner(TransportKind kind) {
@@ -118,7 +170,47 @@ final class _CarrierBudgets {
   }
 }
 
+// Weak keys cannot extend the lifetime of a retired transport or vault.
+final _retainedCarrierGeneration = Expando<Object>();
+
 extension _PrivateCarrierInstances on MessengerController {
+  /// A same-profile restore can retain a channel. Admit its callbacks only
+  /// after the exact restore which approved that channel has completed.
+  bool _retainedCarrierCurrent(Object channel) {
+    final generation = appModeOwner;
+    if (generation == null ||
+        _contactApprovalOwner == null ||
+        !identical(generation, _openedVaultGeneration) ||
+        !identical(generation, _retainedCarrierGeneration[channel])) {
+      return false;
+    }
+    if (channel is XmppCarrierChannel) {
+      const kind = TransportKind.xmpp;
+      final config = _snapshot.carrierAccounts[kind.name];
+      return identical(channel, _xmppChannel) &&
+          identical(channel, _carrierTransports[kind]?.channel) &&
+          channel.config.jid == _snapshot._carrierOwner(kind) &&
+          channel.config.resource == config?['resource'] &&
+          channel.config.password == config?['password'];
+    }
+    if (channel is EmailCarrierChannel) {
+      const kind = TransportKind.deltaChat;
+      final config = _snapshot.carrierAccounts[kind.name];
+      final session = channel.config;
+      return identical(channel, _emailChannel) &&
+          identical(channel, _carrierTransports[kind]?.channel) &&
+          session.mail == config?['mail'] &&
+          session.password == config?['password'] &&
+          session.imapHost == config?['imapHost'] &&
+          session.imapPort == config?['imapPort'] &&
+          session.smtpHost == config?['smtpHost'] &&
+          session.smtpPort == config?['smtpPort'] &&
+          session.chatmail == (config?['chatmail'] == true) &&
+          base64Url.encode(session.mailboxKey) == config?['mailboxKey'];
+    }
+    return false;
+  }
+
   /// Stops are reversible. A replaced installation must also relinquish
   /// the account references that ordinary "resume" would otherwise reopen.
   /// Remove every binding and listener synchronously, then drain only the
@@ -129,6 +221,7 @@ extension _PrivateCarrierInstances on MessengerController {
   /// leave a running connection and its server wait alone.
   Future<void>? _retireCarrierBindings({VaultSnapshot? retaining}) {
     final replace = retaining == null;
+    final retireMask = replace ? 7 : _snapshot._retiredBindings(retaining);
     final changes = <TransportKind>{};
     if (replace) {
       changes.addAll(_carrierTransports.keys);
@@ -147,15 +240,15 @@ extension _PrivateCarrierInstances on MessengerController {
       _telegramChannel = null;
       _torChannel = null;
     } else {
-      for (final (kind, fields) in const [
-        (TransportKind.xmpp, ['jid', 'resource']),
-        (TransportKind.deltaChat, ['mail', 'mailboxKey']),
-      ]) {
-        final old = _snapshot.carrierAccounts[kind.name];
-        final next = retaining.carrierAccounts[kind.name];
-        if (fields.any((field) => old?[field] != next?[field])) {
-          changes.add(kind);
-        }
+      if (retireMask & 1 != 0) changes.add(TransportKind.xmpp);
+      if (retireMask & 4 != 0) changes.add(TransportKind.deltaChat);
+      final xmpp = _xmppChannel;
+      final email = _emailChannel;
+      if (xmpp != null && !changes.contains(TransportKind.xmpp)) {
+        _retainedCarrierGeneration[xmpp] = _contactApprovalGeneration;
+      }
+      if (email != null && !changes.contains(TransportKind.deltaChat)) {
+        _retainedCarrierGeneration[email] = _contactApprovalGeneration;
       }
     }
 
@@ -191,13 +284,7 @@ extension _PrivateCarrierInstances on MessengerController {
       _emailEdit = null;
     }
     final matrix = _matrixTransport;
-    if (matrix != null &&
-        (replace ||
-            const ['homeserver', 'userId', 'deviceId'].any(
-              (field) =>
-                  _snapshot.matrixSession?[field] !=
-                  retaining.matrixSession?[field],
-            ))) {
+    if (matrix != null && retireMask & 2 != 0) {
       retire(matrix);
       _matrixTransport = null;
       final client = _matrixClient;

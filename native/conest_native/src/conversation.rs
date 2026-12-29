@@ -108,6 +108,97 @@ pub unsafe extern "C" fn conest_conversation_delivery_v1(
     delivery(facts, previous, removed, added).unwrap_or(-1)
 }
 
+/// Receipt admission after decryption and peer ownership validation.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_admit_receipt_v1(flags: u8, state: u8) -> i32 {
+    use conest_core::conversation::{ReceiptAction::*, admit_receipt};
+    match admit_receipt(flags, state) {
+        Reject => 0,
+        Control => 1,
+        PriorOnly => 2,
+        Record => 3,
+    }
+}
+
+/// A local edit returns milliseconds shifted left by one plus its enqueue
+/// bit. The other operations return zero on acceptance. Negative results
+/// distinguish invalid inputs, unavailable rows, cancellation and staleness.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_edit_v1(
+    operation: u8,
+    flags: u16,
+    previous_us: i64,
+    candidate_us: i64,
+    stamp_ms: i64,
+) -> i64 {
+    use conest_core::conversation::{Edit, Revision};
+    if flags >= 512 {
+        return -1;
+    }
+    let row = Revision {
+        present: flags & 1 != 0,
+        outbound: flags & 2 != 0,
+        deleted: flags & 4 != 0,
+        canceled: flags & 8 != 0,
+        pending: flags & 16 != 0,
+        saved: flags & 32 != 0,
+        blank: flags & 64 != 0,
+        same_body: flags & 128 != 0,
+        bound: flags & 256 != 0,
+        previous_us,
+        candidate_us,
+    };
+    let decision = match operation {
+        0 => row.local(stamp_ms),
+        1 => Some(row.incoming()),
+        2 => Some(row.still_current(true)),
+        3 => Some(row.still_current(false)),
+        _ => None,
+    };
+    match decision {
+        None => -1,
+        Some(Edit::Unavailable) => -2,
+        Some(Edit::Canceled) => -3,
+        Some(Edit::Empty) => -4,
+        Some(Edit::Stale) => -5,
+        Some(Edit::Apply) => 0,
+        Some(Edit::Local { millis, publish }) => millis * 2 + i64::from(publish),
+    }
+}
+
+/// The active bit is the current state when toggling locally and the
+/// requested state on receipt. Codes 6 and 7 advance the prior clock by 1us.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_reaction_v1(
+    flags: u8,
+    units: usize,
+    previous_us: i64,
+    offered_us: i64,
+) -> i32 {
+    use conest_core::conversation::{Reaction, ReactionInput};
+    if flags >= 64 {
+        return -1;
+    }
+    let input = ReactionInput {
+        local: flags & 1 != 0,
+        present: flags & 2 != 0,
+        deleted: flags & 4 != 0,
+        blocked: flags & 8 != 0,
+        active: flags & 16 != 0,
+        bound: flags & 32 != 0,
+        units,
+        previous_us,
+        offered_us,
+    };
+    match input.decide() {
+        Reaction::Ignore => 0,
+        Reaction::Hold => 1,
+        Reaction::Invalid => 2,
+        Reaction::Unavailable => 3,
+        Reaction::Apply { active, advance } => 4 + i32::from(!active) + 2 * i32::from(advance),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +237,20 @@ mod tests {
                 -1
             );
         }
+    }
+}
+
+/// Decision for an explicit handoff of one pending text to Matrix.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_plain_matrix_v1(stage: u8, state: u8, flags: u8) -> i32 {
+    use conest_core::conversation::{PlainMatrix::*, plain_matrix};
+    match plain_matrix(stage, state, flags) {
+        Some(Refuse) => 0,
+        Some(Claim) => 1,
+        Some(Dispatch) => 2,
+        Some(Relayed) => 3,
+        Some(KeepReceipt) => 4,
+        Some(Release) => 5,
+        None => -1,
     }
 }

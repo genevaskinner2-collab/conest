@@ -9,6 +9,53 @@ class _Path {
 }
 
 void main() {
+  test(
+    'an old timed-out block cannot undo a newer arrival on the same route',
+    () {
+      final instant = DateTime.utc(2026);
+      final routes = RouteStriper<String>(now: () => instant);
+      final old = routes.begin('lan', 1024);
+      final newer = routes.begin('lan', 1024);
+      final latest = routes.begin('lan', 1024);
+      routes.succeeded(newer);
+      routes.failed(old);
+      expect(routes.isResting('lan'), isFalse);
+      expect(routes.statsOf('lan').failureStreak, 0);
+      routes.failed(latest);
+      expect(routes.isResting('lan'), isTrue);
+      expect(routes.statsOf('lan').failureStreak, 1);
+      expect(routes.inFlightOn('lan'), 0);
+    },
+  );
+
+  test(
+    'rolling hedge delay matches the latest 32 samples and exact microsecond floor',
+    () {
+      var now = DateTime.utc(2026);
+      final routes = RouteStriper<String>(now: () => now);
+      final samples = <int>[];
+      for (final us in [
+        1500000,
+        1500001,
+        1500000,
+        for (var i = 0; i < 128; i++) (i * 591829) % 3100000 + 1,
+        ...List.filled(32, 5000),
+      ]) {
+        final turn = routes.begin('lan', 131072);
+        now = now.add(Duration(microseconds: us));
+        routes.succeeded(turn);
+        if (samples.length == 32) samples.removeAt(0);
+        samples.add(us);
+        final ordered = [...samples]..sort();
+        final us90 = ordered[((ordered.length - 1) * 0.9).round()];
+        expect(
+          routes.hedgeDelay('lan').inMicroseconds,
+          us90 < 1500000 ? 3000000 : us90 * 2,
+        );
+      }
+    },
+  );
+
   test('blocks are shared about as the two paths\' speeds are', () {
     var now = DateTime.utc(2026);
     final striper = RouteStriper<String>(now: () => now);

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'discord_account.dart';
 import 'discord_api.dart';
 import 'discord_directory.dart';
+import 'discord_oauth.dart';
 import 'discord_client.dart';
 
 /// The OAuth directory is separate from the dormant personal chat model.
@@ -16,14 +17,27 @@ class DiscordService extends ChangeNotifier {
     required this.writeAccount,
     this.log,
     this.canConnect,
+    this.readSessions,
+    this.writeSessions,
   });
 
   final DiscordNetwork network;
   final bool Function()? canConnect;
-  late final oauth = DiscordAccount(
+  final Map<String, Object?>? Function()? readSessions;
+  final DiscordSessionWrite? writeSessions;
+  late final accounts = DiscordAccounts(
     canConnect: () => !_disposed && !supported && canConnect?.call() == true,
     changed: notifyListeners,
+    store:
+        readSessions != null &&
+            writeSessions != null &&
+            !supported &&
+            DiscordDirectory.features.sessions
+        ? DiscordSessionStore(read: readSessions!, write: writeSessions!)
+        : null,
   );
+
+  DiscordAccount get oauth => accounts.current;
 
   // A fresh profile can enter a public application ID during onboarding.
   // Keep the dormant personal mode hidden until a separate OAuth sign-in.
@@ -32,8 +46,9 @@ class DiscordService extends ChangeNotifier {
       (supported ||
           (canConnect != null &&
               DiscordDirectory.available &&
-              (oauth.directory != null || readAccount() == null)));
-  Object? get standaloneIncarnation => client ?? oauth.incarnation;
+              (accounts.signedIn || readAccount() == null)));
+  Object? get standaloneIncarnation =>
+      client ?? (accounts.signedIn ? oauth.selection : null);
   final Map<String, Object?>? Function() readAccount;
   final Future<void> Function(Map<String, Object?>? account) writeAccount;
   final void Function(String line)? log;
@@ -148,7 +163,7 @@ class DiscordService extends ChangeNotifier {
 
   /// Invalidate pending selections before loading a different vault.
   void retireProfile() {
-    oauth.retire();
+    accounts.retire();
     _selection = Object();
     final opening = _opening;
     final client = _client;
@@ -165,7 +180,7 @@ class DiscordService extends ChangeNotifier {
         _client != null ||
         _opening != null ||
         oauth.busy ||
-        oauth.directory != null ||
+        accounts.signedIn ||
         oauth.error != null;
     retireProfile();
     if (changed) notifyListeners();
@@ -188,7 +203,7 @@ class DiscordService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     retireProfile();
-    oauth.dispose();
+    accounts.dispose();
     super.dispose();
   }
 }

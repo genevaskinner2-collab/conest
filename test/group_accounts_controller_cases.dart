@@ -1139,6 +1139,36 @@ void _groupAccountsControllerTests() {
     );
 
     test(
+      'M29 a delayed leave cannot remove a new admission of the same device',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(ownerWrites: false);
+        final id = t.groupId;
+        final device = t.carol.identity!.deviceId;
+        GroupRecord active() =>
+            t.alice.groups.firstWhere((group) => group.groupId == id);
+        final base = active().membershipVersion;
+        await t.alice.recordDepartureForTesting(id, device, () async {
+          await t.alice.removeGroupMember(groupId: id, memberDeviceId: device);
+          expect(active().hasActiveMember(device), isFalse);
+          await t.alice.addGroupMembers(
+            groupId: id,
+            members: [
+              t.alice.contacts.firstWhere(
+                (contact) => contact.deviceId == device,
+              ),
+            ],
+          );
+        });
+        expect(active().hasActiveMember(device), isTrue);
+        expect(active().membershipVersion, base + 2);
+        final signed = (await t.alice.currentSignedGroupForTesting(id))!;
+        expect(signed.hasActiveMember(device), isTrue);
+        expect(signed.membershipVersion, base + 2);
+      },
+    );
+
+    test(
       'two leaves in a row are both signed, the second from the new head',
       timeout: const Timeout(Duration(minutes: 3)),
       () async {
@@ -1263,8 +1293,10 @@ void _groupAccountsControllerTests() {
         // This assertion counts the entire pending set. A linked member
         // announcing its own upgrade must not race Carol's single request.
         final relay = _FakeRelayClient();
+        final vault = _DelayedVaultStore();
         final alice = await _createController(
           relayClient: relay,
+          vaultStore: vault,
           displayName: 'Alice',
         );
         addTearDown(alice.dispose);
@@ -1355,9 +1387,54 @@ void _groupAccountsControllerTests() {
           DateTime.now().toUtc(),
         );
         expect(alice.pendingUpgradeCountForTesting(groupId), 1);
+        final replacement = await AccountDeviceList.issue(
+          account: keys,
+          accountId: carol.accountId,
+          version: 3,
+          devices: [own],
+          issuedAt: fixtureEpoch.add(const Duration(seconds: 1)),
+        );
+        await alice.flushPendingChanges();
+        final release = vault.releaseWrite = Completer<void>();
+        final started = vault.writeStarted = Completer<void>();
+        final writing = alice.runOwnerWriterForTesting(groupId);
+        try {
+          await started.future.timeout(const Duration(seconds: 5));
+          alice.notePendingUpgradeForTesting(
+            groupId,
+            upgrade,
+            replacement,
+            DateTime.now().toUtc(),
+          );
+        } finally {
+          release.complete();
+        }
+        await expectLater(writing, throwsStateError);
+        expect(alice.pendingUpgradeCountForTesting(groupId), 1);
+        expect(alice.groups.single.membershipVersion, group.membershipVersion);
+        expect(
+          (await alice.currentSignedGroupForTesting(groupId))!.memberAccounts,
+          isEmpty,
+        );
+        await alice.flushPendingChanges();
+        vault.failSaves = true;
+        try {
+          await expectLater(
+            alice.runOwnerWriterForTesting(groupId),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          vault.failSaves = false;
+        }
+        expect(alice.pendingUpgradeCountForTesting(groupId), 1);
+        // Neither the superseded decision nor the failed write throttles
+        // an immediate retry of the newest proof.
         await alice.runOwnerWriterForTesting(groupId);
         expect(alice.pendingUpgradeCountForTesting(groupId), 0);
         final folded = alice.groups.single.memberAccounts.single;
+        expect(folded.listVersion, replacement.version);
+        final durable = (await alice.currentSignedGroupForTesting(groupId))!;
+        expect(folded.listDigest, durable.memberAccounts.single.listDigest);
         expect(folded.accountId, carol.accountId);
         expect(folded.accountKeyBase64, keys.publicKeyBase64);
       },
@@ -2443,6 +2520,77 @@ void _groupAccountsControllerTests() {
         );
       },
     );
+
+    for (final decision in ['approve', 'deny', 'disable']) {
+      test(
+        'M29 $decision carries a simultaneous signed device revocation',
+        timeout: const Timeout(Duration(minutes: 3)),
+        () async {
+          final t = await joinedPhone(
+            confirmFirst: true,
+            ownerWrites: false,
+            deputyDelay: const Duration(days: 1),
+          );
+          final owner = t.alice;
+          final id = t.groupId;
+          final bob = t.bob.identity!;
+          final phone = t.phone.identity!.deviceId;
+          final keys = AccountKeys(
+            publicKeyBase64: bob.accountKeyPublicBase64!,
+            privateKeyBase64: bob.accountKeyPrivateBase64!,
+          );
+          await owner.decideAccountDevice(
+            groupId: id,
+            deviceId: phone,
+            approve: true,
+          );
+          final before = (await owner.currentSignedGroupForTesting(id))!;
+          expect(before.hasActiveMember(phone), isTrue);
+          final old = t.bob.accountDevices!;
+          const tablet = 'new-tablet';
+          final at = DateTime.now().toUtc();
+          final updated = await AccountDeviceList.issue(
+            account: keys,
+            accountId: bob.accountId,
+            version: old.version + 1,
+            devices: [
+              for (final cert in old.devices)
+                if (cert.deviceId != phone) cert,
+              if (decision != 'disable')
+                await impostorCert(keys, bob.accountId, tablet, linkedAt: at),
+            ],
+            revoked: {...old.revoked, phone: at},
+            issuedAt: at,
+          );
+          await owner.handleGroupDevicesForTesting(id, bob.deviceId, {
+            'lists': [updated.toJson()],
+          });
+          expect(owner.groups.single.hasActiveMember(phone), isFalse);
+          if (decision == 'disable') {
+            await owner.setConfirmNewDevices(id, false);
+          } else {
+            final reviewed = await owner.reviewAccountDevice(
+              groupId: id,
+              deviceId: tablet,
+            );
+            await owner.decideReviewedAccountDevice(
+              reviewed,
+              approve: decision == 'approve',
+            );
+          }
+          final signed = (await owner.currentSignedGroupForTesting(id))!;
+          final account = signed.memberAccounts.single;
+          expect(signed.membershipVersion, before.membershipVersion + 1);
+          expect(account.listVersion, updated.version);
+          expect(account.approvedDeviceIds, isNot(contains(phone)));
+          expect(signed.hasActiveMember(phone), isFalse);
+          expect(signed.hasActiveMember(bob.deviceId), isTrue);
+          expect(signed.hasActiveMember(tablet), decision == 'approve');
+          expect(account.excludedDeviceIds.contains(tablet), decision == 'deny');
+          expect(signed.confirmNewDevices, decision != 'disable');
+        },
+      );
+    }
 
     test(
       'turning confirmation on pins the identity of a sibling awaiting projection',

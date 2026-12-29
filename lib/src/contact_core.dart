@@ -3,6 +3,8 @@ import 'dart:ffi';
 import 'account/account_model.dart' show maxDeviceListVersion;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_contacts.dart' show ContactLifecycle, PairingPhase, RemovalNotice;
+
 enum ProposalState {
   protected,
   vacant,
@@ -26,6 +28,25 @@ enum HeldAction { discard, hold, seal, replay }
 enum InboxSpace { append, replaceSender, replacePending, defer }
 
 enum ContactRosterAction { ignore, update, revokeOnly }
+
+_ThreeInts? _loadReceipt() {
+  const name = 'conest_contact_receipt_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final accept = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (accept(0, 20, 0) != 1 ||
+      accept(20, 0, 23) != 1 ||
+      accept(20, 0, 47) != 1 ||
+      accept(20, 0, 31) != 0 ||
+      accept(8180, 13, 11) != 0 ||
+      accept(0, 0, -1) != 0) {
+    throw StateError('Contact receipt ABI mismatch');
+  }
+  return accept;
+}
 
 _ThreeInts? _loadRoster() {
   const name = 'conest_contact_roster_v1';
@@ -86,8 +107,11 @@ _Link? _loadLink() {
     name,
     isLeaf: true,
   );
-  if (select(53) != 4 || select(55) != 0 || select(61) != 0 ||
-      select(5) != 2 || select(64) != -1) {
+  if (select(53) != 4 ||
+      select(55) != 0 ||
+      select(61) != 0 ||
+      select(5) != 2 ||
+      select(64) != -1) {
     throw StateError('Contact link ABI mismatch');
   }
   return select;
@@ -133,6 +157,23 @@ _ThreeInts? _loadProtocols() {
       select(7, 4, 0) != 12 ||
       select(0, 2, 1) != 0) {
     throw StateError('Sibling protocol ABI mismatch');
+  }
+  return select;
+}
+
+_Cursor? _loadFinish() {
+  const name = 'conest_contact_turn_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_CursorNative, _Cursor>(
+    name,
+    isLeaf: true,
+  );
+  if (select(10, 10, -1, 20, 20, 1) != 40 ||
+      select(10, 10, -1, 20, 20, 3) != 81 ||
+      select(10, 10, -1, 20, 20, 11) != 80 ||
+      select(10, 10, -1, 20, 40, 3) != -1) {
+    throw StateError('Contact turn ABI mismatch');
   }
   return select;
 }
@@ -430,6 +471,102 @@ class ContactCore {
       return turn == ContactTurn.pull ? 0 : null;
     }
     return offset;
+  }
+
+  static final _receipt = _loadReceipt();
+  static bool get nativeReceipt => _receipt != null;
+
+  static bool receipt({
+    required int offset,
+    required int count,
+    required bool mutations,
+    required bool stamped,
+    required bool same,
+    required bool end,
+    bool? rememberedEnd,
+  }) {
+    final native = _receipt;
+    if (native != null) {
+      final flags = (mutations ? 1 : 0) |
+          (stamped ? 2 : 0) |
+          (same ? 4 : 0) |
+          (end ? 8 : 0) |
+          (rememberedEnd == null ? 0 : rememberedEnd ? 32 : 16);
+      return native(offset, count, flags) == 1;
+    }
+    final limit = mutations ? 8192 : 4096;
+    if (offset < 0 ||
+        offset >= limit ||
+        offset % 20 != 0 ||
+        count < 0 ||
+        count > 20 ||
+        offset + count > limit ||
+        (!end && offset + 20 >= limit) ||
+        stamped != mutations) {
+      return false;
+    }
+    return same
+        ? stamped && count == 0 && rememberedEnd == end
+        : rememberedEnd == null;
+  }
+
+  static final _finish = _loadFinish();
+  static bool get nativeFinish => _finish != null;
+
+  /// A handoff keeps the reservation's position. A page may advance only
+  /// while its ticket is current, with no receipt for provisional results.
+  static ({int offset, bool remember})? finish({
+    required int now,
+    required Object? debit,
+    required int offset,
+    required Object? reserved,
+    required bool mutations,
+    Object? received,
+    bool? end,
+    bool deferred = false,
+  }) {
+    if (debit is! int ||
+        debit < 0 ||
+        reserved is! int ||
+        (received != null && (received is! int || received < 0)) ||
+        (end == null && (received != null || deferred))) {
+      return null;
+    }
+    final native = _finish;
+    final limit = mutations ? 8192 : 4096;
+    if (native == null) {
+      final turn = end == null ? ContactTurn.retry : ContactTurn.accept;
+      if (reserved != offset ||
+          cursor(turn, now, debit, received, offset, mutations) == null) {
+        return null;
+      }
+      if (end == null) return (offset: offset, remember: false);
+      return (
+        offset: end || offset + 20 >= limit ? 0 : offset + 20,
+        remember: mutations && !deferred,
+      );
+    }
+    final bits = native(
+      now,
+      debit,
+      received as int? ?? -1,
+      offset,
+      reserved,
+      (mutations ? 1 : 0) |
+          (end != null ? 2 : 0) |
+          (end == true ? 4 : 0) |
+          (deferred ? 8 : 0),
+    );
+    if (bits == -1) return null;
+    final next = bits >> 1;
+    if (next < 0 ||
+        next >= limit ||
+        next % 20 != 0 ||
+        (end == null && next != offset) ||
+        (bits.isOdd && (!mutations || deferred || end == null))) {
+      throw StateError('Invalid contact turn result');
+    }
+    return (offset: next, remember: bits.isOdd);
   }
 
   static final _Cursor? _admit = _loadAdmission();

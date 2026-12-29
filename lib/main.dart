@@ -423,6 +423,7 @@ Future<void> _runConestWithProfile(
   File? requiredSavedReceipt,
 }) async {
   final vaultStore = VaultStore(
+    enrollFreshSavedProfiles: const bool.fromEnvironment('CONEST_RAW_CANARY'),
     requiredSavedReceipt: requiredSavedReceipt,
     vaultFileProvider: () async => profile.vaultFile,
     keyProvider: _vaultKeyProviderFor(profile, passphrase: passphrase),
@@ -9229,15 +9230,16 @@ Future<void> _forwardTextMessage(
   ChatMessage message,
 ) async {
   if (message.hasAttachment || message.body.trim().isEmpty) return;
-  await _forwardPlainText(context, controller, palette, message.body);
+  await _forwardPlainText(context, controller, palette, message.body, source: message);
 }
 
 Future<void> _forwardPlainText(
   BuildContext context,
   MessengerController controller,
   ConestPalette palette,
-  String text,
-) async {
+  String text, {
+  ChatMessage? source,
+}) async {
   final profile = controller.nostrSettingsOwner;
   final destination = await _pickForwardDestination(
     context,
@@ -9252,6 +9254,9 @@ Future<void> _forwardPlainText(
     return;
   }
   try {
+    if (source != null && !controller.forwardTextCurrent(source)) {
+      throw StateError('Selected text changed.');
+    }
     await _sendTextTo(controller, destination, text);
     if (context.mounted && identical(profile, controller.nostrSettingsOwner)) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -9368,6 +9373,9 @@ Future<void> forwardSelectedMessages(
         sent++;
         sentIds.add(message.id);
       } else if (message.body.trim().isNotEmpty) {
+        if (!controller.forwardTextCurrent(message)) {
+          throw StateError('Selected text changed.');
+        }
         await _sendTextTo(controller, destination, message.body);
         sent++;
         sentIds.add(message.id);
@@ -24363,12 +24371,18 @@ class _AttachmentRow extends StatelessWidget {
     // or the sender's 60 s stall flipped the state and the bubble should
     // surface that instead of the indefinite spinner that battle tests
     // surfaced in nightly.6.
-    if (outbound &&
+    final showRelayCopy = outbound &&
         messageState.awaitsRecipientAck &&
         snapshot?.phase != TransferPhase.paused &&
         snapshot?.phase != TransferPhase.failed &&
-        controller.relayCopyAnnounced(descriptor.id) &&
-        (progress == null || progress == 0)) {
+        (progress == null || progress == 0);
+    final relayBytes = showRelayCopy
+        ? controller.relayCopyUploadedBytes(descriptor.id)
+        : null;
+    if (relayBytes != null) {
+      statusLine = '${l10nOf(context).uiRelayBD28B2} ↑ · '
+          '${_formatBytes(relayBytes)} / ${_formatBytes(descriptor.sizeBytes)}';
+    } else if (showRelayCopy && controller.relayCopyAnnounced(descriptor.id)) {
       statusLine = l10nOf(context).fileCopyUploaded;
     } else if (snapshot != null && snapshot.phase != TransferPhase.completed) {
       final details = <String>[

@@ -48,6 +48,82 @@ pub extern "C" fn conest_block_choice_v1(flags: u64, a: f64, b: f64, c: f64, d: 
     .map_or(0, |index| index as i64 + 1)
 }
 
+/// Whether to reverse a pair of send routes. Low two flags indicate the
+/// first route's measured/resting state, then two more for the second.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_route_v1(
+    flags: i64,
+    first_rate: f64,
+    first_load: i64,
+    second_rate: f64,
+    second_load: i64,
+) -> i64 {
+    let (Ok(first_load), Ok(second_load)) = (u8::try_from(first_load), u8::try_from(second_load))
+    else {
+        return -1;
+    };
+    if flags & !15 != 0 {
+        return -1;
+    }
+    let source = |bits: i64, rate, load| Source {
+        rate,
+        load,
+        measured: bits & 1 != 0,
+        resting: bits & 2 != 0,
+        ..Source::default()
+    };
+    conest_core::block_schedule::second_route_first(
+        source(flags, first_rate, first_load),
+        source(flags >> 2, second_rate, second_load),
+    )
+    .map_or(-1, i64::from)
+}
+
+/// LAN usable, resting, late, then the transfer's probe was spent. Age
+/// is microseconds since a proven delivery, or -1 for no recent clock.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_relay_v1(flags: i64, age_us: i64) -> i64 {
+    if flags & !15 != 0 || age_us < -1 {
+        return -1;
+    }
+    conest_core::block_schedule::relay_plan(
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        flags & 8 != 0,
+        u64::try_from(age_us).ok(),
+    ) as i64
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::conest_block_relay_v1 as relay;
+    use super::conest_block_route_v1 as swap;
+    #[test]
+    fn relay_decisions_preserve_fallback_and_reject_invalid_facts() {
+        assert_eq!(relay(1, -1), 1);
+        assert_eq!(relay(1, 180_000_000), 0);
+        assert_eq!(relay(1, 180_000_001), 1);
+        assert_eq!(relay(9, -1), 0);
+        for flag in [0, 3, 5, 11, 13] {
+            assert_eq!(relay(flag, 1), 2);
+        }
+        assert_eq!(relay(1, -2), -1);
+        assert_eq!(relay(16, 1), -1);
+    }
+    #[test]
+    fn outbound_route_order_rejects_bad_rates_loads_and_flags() {
+        assert_eq!(swap(1, 1.0, 0, 3.0, 0), 0);
+        assert_eq!(swap(1, 1.0, 1, 3.0, 0), 1);
+        assert_eq!(swap(2, 1.0, 0, 0.1, 0), 1);
+        assert_eq!(swap(8, 1.0, 0, 3.0, 0), 0);
+        assert_eq!(swap(16, 1.0, 0, 3.0, 0), -1);
+        assert_eq!(swap(0, 1.0, -1, 3.0, 0), -1);
+        assert_eq!(swap(0, 1.0, 0, 3.0, 256), -1);
+        assert_eq!(swap(0, 1.0, 0, f64::INFINITY, 0), -1);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_block_hedge_v1(
     sent: i64,

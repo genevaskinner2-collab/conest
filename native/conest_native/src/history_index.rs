@@ -118,3 +118,63 @@ mod tests {
         }
     }
 }
+
+/// 1 folds a batch, 0 requires the complete deployed comparator, -1 rejects.
+///
+/// # Safety
+/// `rows` contains 4 * count initialized words and `state` contains
+/// `state_words` initialized, exclusively held words. The two ranges must
+/// not overlap. Start a projection with zeroed state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_history_read_v1(
+    rows: *const i64,
+    count: usize,
+    state: *mut i64,
+    state_words: usize,
+    previous: i64,
+    now: i64,
+    through: i64,
+) -> i32 {
+    use conest_core::history_index::{
+        READ_BATCH, READ_HEADER, READ_LANE, READ_SENDERS, ReadFold, read_prefix,
+    };
+    if rows.is_null()
+        || state.is_null()
+        || !rows.is_aligned()
+        || !state.is_aligned()
+        || !(1..=READ_BATCH).contains(&count)
+        || !(READ_HEADER..=READ_HEADER + READ_LANE * READ_SENDERS).contains(&state_words)
+    {
+        return -1;
+    }
+    // SAFETY: checked sizes and the caller's separate borrowed buffers.
+    let facts = unsafe { std::slice::from_raw_parts(rows.cast::<[i64; 4]>(), count) };
+    // SAFETY: the initialized result buffer is exclusively held.
+    let summary = unsafe { std::slice::from_raw_parts_mut(state, state_words) };
+    match read_prefix(facts, summary, previous, now, through) {
+        Some(ReadFold::Applied) => 1,
+        Some(ReadFold::CompareTimeline) => 0,
+        None => -1,
+    }
+}
+
+#[test]
+fn rejects_overlong_read_batches_and_undersized_state() {
+    let row = [9, 8, 0, 2];
+    let mut state = [0; 9];
+    let ptr = state.as_mut_ptr();
+    // SAFETY: invalid lengths are rejected before slicing. The last call
+    // uses the exact lengths of these two local arrays.
+    unsafe {
+        assert_eq!(
+            conest_history_read_v1(row.as_ptr(), 513, ptr, 9, 1, 10, 9),
+            -1
+        );
+        assert_eq!(
+            conest_history_read_v1(row.as_ptr(), 1, ptr, 5, 1, 10, 9),
+            -1
+        );
+        assert_eq!(conest_history_read_v1(row.as_ptr(), 1, ptr, 9, 1, 10, 9), 1);
+    }
+    assert_eq!(state, [1, 1, 1, 9, 1, 8, 9, 9, 1]);
+}

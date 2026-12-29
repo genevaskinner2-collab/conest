@@ -687,6 +687,7 @@ class _FakeRelayClient extends RelayClient {
     required String hash,
     required Uint8List bytes,
     required String secret,
+    void Function(int)? onExpiry,
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,

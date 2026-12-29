@@ -325,3 +325,60 @@ fn cursor_retry_refuses_unrepresentable_counts_and_unknown_flags() {
     assert_eq!(retry(1, 2, 0, 2), 0);
     assert_eq!(retry(1, 2, 0, 4), 0);
 }
+
+/// Return the same action codes as history step 9. Malformed input cancels
+/// this particular journal entry, preserving other independent requests.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_restore_v1(
+    generation: i64,
+    attempt: i64,
+    taken: i64,
+    sent_us: i64,
+    checkpoint_us: i64,
+    now_us: i64,
+    flags: i64,
+) -> i64 {
+    use conest_core::history::JournalTurn;
+    let (Ok(generation), Ok(attempt), Ok(taken), Ok(sent_us), Ok(checkpoint_us), Ok(now_us)) = (
+        generation.try_into(),
+        attempt.try_into(),
+        taken.try_into(),
+        sent_us.try_into(),
+        checkpoint_us.try_into(),
+        now_us.try_into(),
+    ) else {
+        return encode(Action::Cancel);
+    };
+    if !(0..128).contains(&flags) {
+        return encode(Action::Cancel);
+    }
+    let turn = JournalTurn {
+        generation,
+        attempt,
+        taken,
+        sent_us,
+        saved: flags & 1 != 0,
+        issue: flags & 2 != 0,
+        cursor: flags & 4 != 0,
+        tagged: flags & 8 != 0,
+    };
+    encode(turn.restore(
+        checkpoint_us,
+        now_us,
+        flags & 16 != 0,
+        flags & 32 != 0,
+        flags & 64 != 0,
+    ))
+}
+
+#[test]
+fn journal_never_narrows_malformed_attempts_or_negative_times() {
+    let restore = conest_history_restore_v1;
+    assert_eq!(restore(1, 1, 0, 1, 1, 1, 80), 5);
+    assert_eq!(restore(1, 1, 0, 1, 1, 1, 16), 0);
+    assert_eq!(restore(1, 1, 0, 1, 1, 1, 88), 6);
+    assert_eq!(restore(1, 1, 0, 1, 1, 1, 128 + 80), 6);
+    assert_eq!(restore(1, (1 << 32) + 1, 0, 1, 1, 1, 80), 6);
+    assert_eq!(restore(1, 1, 0, -1, 1, 1, 80), 6);
+    assert_eq!(restore(1, 1, -1, 1, 1, 1, 80), 6);
+}

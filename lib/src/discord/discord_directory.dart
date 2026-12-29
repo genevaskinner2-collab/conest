@@ -5,13 +5,33 @@ import 'package:ffi/ffi.dart';
 
 import '../native_library.dart';
 
+part 'discord_compat.dart';
+
 enum DiscordRole { owner, administrator, manager, member }
+
+enum DiscordBadge {
+  staff,
+  partner,
+  hypeSquad,
+  bugHunter,
+  bravery,
+  brilliance,
+  balance,
+  earlySupporter,
+  bugHunter2,
+  earlyDeveloper,
+  moderator,
+}
+
+DateTime? _created(Object? ms) =>
+    ms is int ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null;
 
 /// A read-only directory from Discord OAuth. Separate from channel and bot IDs.
 final class DiscordGuild {
   DiscordGuild._(Map<String, dynamic> row)
     : id = row['id'] as String,
       name = row['name'] as String,
+      created = _created(row['created']),
       role = DiscordRole.values.byName(row['role'] as String),
       members = row['members'] as int?,
       online = row['online'] as int?,
@@ -20,6 +40,7 @@ final class DiscordGuild {
 
   final String id;
   final String name;
+  final DateTime? created;
   final DiscordRole role;
   final int? members;
   final int? online;
@@ -34,6 +55,17 @@ final class DiscordDirectory {
     : userId = result['id'] as String,
       username = result['username'] as String,
       displayName = result['display'] as String,
+      accent = result['accent'] as int?,
+      locale = result['locale'] as String?,
+      created = _created(result['created']),
+      badges = List.unmodifiable(
+        (result['badges'] as List? ?? const [])
+            .cast<String>()
+            .map((name) => _badges[name])
+            .whereType<DiscordBadge>(),
+      ),
+      tag = result['tag']?['text'] as String?,
+      _tagId = result['tag']?['id'] as String?,
       guilds = List.unmodifiable(
         (result['guilds'] as List).cast<Map<String, dynamic>>().map(
           DiscordGuild._,
@@ -43,9 +75,22 @@ final class DiscordDirectory {
   final String userId;
   final String username;
   final String displayName;
+  final int? accent;
+  final String? locale;
+  static final _badges = DiscordBadge.values.asNameMap();
+  final DateTime? created;
+  final List<DiscordBadge> badges;
+  final String? tag;
+  final String? _tagId;
   final List<DiscordGuild> guilds;
+  late final DiscordGuild? taggedGuild = _tagId == null
+      ? null
+      : guilds.where((guild) => guild.id == _tagId).firstOrNull;
 
-  static bool get available => _project != null;
+  static final features = DiscordFeatures._read();
+  static bool get available =>
+      features.directory &&
+      (!features.advertised || features.grant && features.requests);
 
   factory DiscordDirectory.fromResponses(
     Object? user,
@@ -61,19 +106,151 @@ final class DiscordDirectory {
   );
 }
 
+enum DiscordRead { authorize, resume, refresh, member, connections }
+
+/// Sequencing, cooldowns and whether to renew and verify the owner again
+/// are native decisions. The adapter supplies a monotonic time snapshot.
+final class DiscordReadPlan {
+  DiscordReadPlan._(Map<String, dynamic> result)
+    : error = result['error'] as String?,
+      exchange = result['exchange'] as String?,
+      identify = result['identify'] as String?,
+      path = result['path'] as String?,
+      query = (result['query'] as Map?)?.cast<String, String>();
+
+  final String? error;
+  final String? exchange;
+  final String? identify;
+  final String? path;
+  final Map<String, String>? query;
+
+  factory DiscordReadPlan({
+    required DiscordRead read,
+    required DiscordDirectory? directory,
+    required String? expected,
+    required String? guildId,
+    required bool connections,
+    required bool renewable,
+    required Duration? renewIn,
+    required Duration? retryIn,
+  }) => DiscordReadPlan._(
+    !DiscordDirectory.features.advertised && !DiscordDirectory.features.requests
+        ? _legacyRead(
+            read: read,
+            directory: directory,
+            expected: expected,
+            guildId: guildId,
+            connections: connections,
+            renewable: renewable,
+            renewIn: renewIn,
+            retryIn: retryIn,
+          )
+        : _projection({
+            'kind': 'request',
+            'read': read.name,
+            'expected': expected,
+            'owner': directory?.userId,
+            'connections': connections,
+            'renewable': renewable,
+            'renewIn': renewIn?.inMicroseconds,
+            'retryIn': retryIn?.inMicroseconds ?? 0,
+            'guild': guildId,
+            'guilds': [
+              if (read == DiscordRead.member && directory != null)
+                for (final guild in directory.guilds) guild.id,
+            ],
+          }, capacity: 512),
+  );
+}
+
+/// Only public grant metadata crosses the projection boundary. Keep the
+/// bearer and refresh values exclusively in the platform HTTP adapter.
+final class DiscordGrant {
+  DiscordGrant._(Map<String, dynamic> result)
+    : connections = result['connections'] as bool,
+      renewAfter = Duration(seconds: result['renewAfter'] as int);
+
+  final bool connections;
+  final Duration renewAfter;
+
+  factory DiscordGrant.fromMetadata({
+    required String type,
+    required String scope,
+    required int seconds,
+    required bool includeConnections,
+  }) => DiscordGrant._(
+    !DiscordDirectory.features.advertised && !DiscordDirectory.features.grant
+        ? _legacyGrant(type, scope, seconds, includeConnections)
+        : _projection({
+            'kind': 'grant',
+            'type': type,
+            'scope': scope,
+            'seconds': seconds,
+            'connections': includeConnections,
+          }, capacity: 256),
+  );
+
+  static List<int?> sessionPlan({
+    required List<Map<String, Object>> saved,
+    required String edit,
+    String? expected,
+    Map<String, Object>? next,
+  }) {
+    final result = _projection({
+      'kind': 'sessions',
+      'saved': saved,
+      'edit': edit,
+      'expected': expected,
+      'next': next,
+    }, capacity: 1024);
+    return (result['plan'] as List).cast<int?>();
+  }
+
+  static ({String error, Duration? retryAfter}) failure({
+    required int status,
+    required bool exchange,
+    double? header,
+    double? body,
+  }) {
+    if (!DiscordDirectory.features.advertised &&
+        !DiscordDirectory.features.grant) {
+      return _legacyFailure(status, exchange, header, body);
+    }
+    final result = _projection({
+      'kind': 'failure',
+      'status': status,
+      'exchange': exchange,
+      'header': header?.isFinite == true ? header : null,
+      'body': body?.isFinite == true ? body : null,
+    }, capacity: 256);
+    final delay = result['seconds'] as int?;
+    return (
+      error: result['error'] as String,
+      retryAfter: delay == null ? null : Duration(seconds: delay),
+    );
+  }
+}
+
 final class DiscordLinkedAccount {
   DiscordLinkedAccount._(Map<String, dynamic> row)
     : provider = row['provider'] as String,
       name = row['name'] as String,
       verified = row['verified'] as bool,
       revoked = row['revoked'] as bool,
-      onProfile = row['public'] as bool;
+      onProfile = row['public'] as bool?,
+      friendSync = row['friends'] as bool?,
+      showActivity = row['activity'] as bool?;
 
   final String provider;
   final String name;
   final bool verified;
   final bool revoked;
-  final bool onProfile;
+  final bool? onProfile;
+  final bool? friendSync;
+  final bool? showActivity;
+
+  late final _folded = '$provider $name'.toLowerCase();
+  bool matches(String query) => _folded.contains(query);
 
   static List<DiscordLinkedAccount> fromResponse(
     Object? data, {
@@ -140,11 +317,13 @@ _Project? _load() {
 
 final _project = _load();
 
-Map<String, dynamic> _projection(Map<String, Object?> request) {
+Map<String, dynamic> _projection(
+  Map<String, Object?> request, {
+  int capacity = 256 * 1024,
+}) {
   final project = _project;
   if (project == null) throw UnsupportedError('Discord client unavailable.');
   final bytes = utf8.encode(jsonEncode(request));
-  const capacity = 256 * 1024;
   if (bytes.length > 2 * 1024 * 1024) throw const FormatException();
   return using((arena) {
     final source = arena<Uint8>(bytes.length);

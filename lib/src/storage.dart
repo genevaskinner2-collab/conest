@@ -12,6 +12,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_storage.dart';
+import 'conversation_json.dart';
 import 'envelope_stage_timing.dart';
 import 'models.dart';
 import 'group_history_journal.dart';
@@ -356,6 +357,7 @@ class VaultStore {
 
   VaultStore({
     this.enableSavedDeletionTrial = false,
+    this.enrollFreshSavedProfiles = false,
     this.requiredSavedReceipt,
     this.enableProviderReservationTrial = false,
     this.requiredProviderReceipt,
@@ -370,6 +372,7 @@ class VaultStore {
   final Future<File> Function()? _vaultFileProvider;
   final VaultKeyProvider _keyProvider;
   final bool enableSavedDeletionTrial;
+  final bool enrollFreshSavedProfiles;
   final bool enableProviderReservationTrial;
   final File? requiredProviderReceipt;
   late final _ProviderProfile? _providerProfile =
@@ -388,6 +391,7 @@ class VaultStore {
   String? _checkedVaultPath;
   String? _founderMarker;
   String? _retiredFor;
+  String? _savedEnrollmentPath;
   bool _canEnrollSaved = false;
   static const _vaultFileName = 'conest.vault';
 
@@ -711,6 +715,11 @@ class VaultStore {
       if (index == null && _savedIndex != null) {
         throw SavedRecoveryRequired();
       }
+      File? creation;
+      if (_savedEnrollmentPath != null && index != null) {
+        if (current != null) throw SavedRecoveryRequired();
+        creation = await _stageSavedCreation(index, snapshotJson);
+      }
       // Never publish the omission of a Saved row before its local marker.
       if (index != null) await _commitSavedIndex(index, snapshot.identity!);
       final saved = await _saveSnapshotJson(
@@ -719,6 +728,10 @@ class VaultStore {
         appendOwner: appendOwner,
         previous: previous,
       );
+      if (creation != null) {
+        await creation.delete();
+        _savedEnrollmentPath = null;
+      }
       // A prepared set alone cannot authorize a retry if the previous
       // account advanced while replacing the primary failed.
       final source = _joiningSavedFrom;
@@ -745,6 +758,9 @@ class VaultStore {
   }) async {
     final file = await _vaultFile();
     if (_savedLocked) throw SavedRecoveryRequired();
+    if (_savedEnrollmentPath != null && _savedEnrollmentPath != file.absolute.path) {
+      throw SavedRecoveryRequired();
+    }
     if (_checkedVaultPath != file.absolute.path) {
       _lastValidated = null;
       previous = null;
@@ -752,6 +768,7 @@ class VaultStore {
       // with the absence of an optional field from an old snapshot.
       if (_savedIndex == null &&
           (_protectedRestore ||
+              await _SavedCreation.pending(file) != null ||
               await _hasSavedReceipt(file) ||
               await Directory('${file.path}.saved').exists() ||
               await Directory('${file.path}.saved-bound').exists())) {
@@ -1006,6 +1023,8 @@ class VaultStore {
     await _deleteTree(Directory('${file.path}.ratchet'));
     await _deleteTree(Directory('${file.path}.matrix'));
     for (final candidate in <File>[
+      _SavedCreation.target(file),
+      File('${_SavedCreation.target(file).path}.tmp'),
       file,
       ..._ProviderProfile.files(file),
       File('${file.path}.tmp'),
@@ -1031,6 +1050,9 @@ class VaultStore {
     _savedProfile = null;
     _checkedVaultPath = null;
     _founderMarker = _retiredFor = null;
+    _savedEnrollmentPath = enrollFreshSavedProfiles && !_protectedRestore
+        ? file.absolute.path
+        : null;
     _canEnrollSaved = true;
   }
 

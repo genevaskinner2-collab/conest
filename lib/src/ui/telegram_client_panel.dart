@@ -6,9 +6,13 @@ import '../../l10n/app_localizations.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
 import '../telegram/telegram_client.dart';
+import '../telegram/telegram_devices.dart';
 import '../telegram/telegram_mods.dart';
+import '../telegram/telegram_profile.dart';
 import '../telegram/telegram_service.dart';
 import 'route_visibility.dart';
+import 'telegram_devices.dart';
+import 'telegram_profile.dart';
 
 typedef _LoginScope = ({
   TelegramService service,
@@ -513,11 +517,58 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
               ListTile(
                 key: const ValueKey('telegram-signed-in'),
                 dense: true,
+                onTap: _busy
+                    ? null
+                    : () {
+                        if (!_visible(view) || _busy) return;
+                        final owner = widget.controller;
+                        final profile = TelegramProfile(client, login);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => TelegramProfileScreen(
+                              profile: profile,
+                              session: owner,
+                              current: () => _current(view),
+                            ),
+                          ),
+                        );
+                      },
                 contentPadding: EdgeInsets.zero,
-                leading: const Icon(
+                leading: Icon(
                   Icons.circle,
                   size: 12,
-                  color: Colors.green,
+                  color: client.connection == TelegramConnection.online
+                      ? Colors.green
+                      : Theme.of(context).disabledColor,
+                ),
+                subtitle: switch (client.connection) {
+                  TelegramConnection.offline => Text(l10n.uiOfflineE01FA7),
+                  TelegramConnection.connecting ||
+                  TelegramConnection.syncing => Text(l10n.telegramConnecting),
+                  _ => null,
+                },
+                trailing: IconButton(
+                  key: const ValueKey('telegram-devices'),
+                  tooltip: l10n.uiDevicesDF485C,
+                  icon: const Icon(Icons.devices_outlined),
+                  onPressed: _busy
+                      ? null
+                      : () {
+                          if (!_visible(view) || _busy) return;
+                          final devices = TelegramDevices(client, login);
+                          final owner = widget.controller;
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(
+                              builder: (_) => TelegramDevicesScreen(
+                                devices: devices,
+                                session: owner,
+                                current: () => _current(view),
+                              ),
+                            ),
+                          );
+                        },
                 ),
                 title: Text(
                   l10n.telegramSignedInAs(

@@ -1,4 +1,4 @@
-use conest_core::mesh::{BudgetSlot, BudgetUse, Mode, Permission};
+use conest_core::mesh::{BindingDelta, BudgetSlot, BudgetUse, Mode, Permission};
 
 /// Reuse = 0, vacant = 1, retire ordinal i = 2+i. Refusal and malformed
 /// requests are distinct, and neither permits a new account allowance.
@@ -64,9 +64,85 @@ pub extern "C" fn conest_mesh_owner_v1(flags: i64, choice: i64) -> i64 {
     }
 }
 
+/// Three-bit change masks only. Never accept account or session material.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_retire_v1(
+    presence: i64,
+    principal: i64,
+    device: i64,
+    login: i64,
+    server: i64,
+    cursor: i64,
+) -> i64 {
+    let (Ok(presence), Ok(principal), Ok(device), Ok(login), Ok(server), Ok(cursor)) = (
+        u8::try_from(presence),
+        u8::try_from(principal),
+        u8::try_from(device),
+        u8::try_from(login),
+        u8::try_from(server),
+        u8::try_from(cursor),
+    ) else {
+        return -2;
+    };
+    BindingDelta {
+        presence,
+        principal,
+        device,
+        login,
+        server,
+        cursor,
+    }
+    .retire()
+    .map_or(-2, i64::from)
+}
+
+/// Relative microseconds only. -1 rejects a malformed projection.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_turn_v1(
+    gap: i64,
+    elapsed: i64,
+    tokens: f64,
+    rest: i64,
+    quota_wait: i64,
+    window: i64,
+    windows: i64,
+    ahead: i64,
+) -> i64 {
+    conest_core::mesh::Turn {
+        gap,
+        elapsed,
+        tokens,
+        rest,
+        quota_wait,
+        window,
+        windows,
+        ahead,
+    }
+    .wait()
+    .unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_pacing_and_bounded_turns() {
+        use super::conest_mesh_turn_v1 as wait;
+        assert_eq!(wait(100, 25, 0.25, 0, 0, 0, 0, 1), 150);
+        assert_eq!(wait(100, -25, 0.25, 25, 0, 10, 3, 0), 155);
+        assert_eq!(wait(100, 25, f64::INFINITY, 0, 0, 0, 0, 0), -1);
+        assert_eq!(wait(100, 25, 0.0, 0, 0, 10, -1, 0), -1);
+    }
+
+    #[test]
+    fn restoration_is_scoped_to_the_actual_provider_change() {
+        assert_eq!(conest_mesh_retire_v1(0, 0, 0, 0, 1, 7), 0);
+        assert_eq!(conest_mesh_retire_v1(0, 0, 0, 2, 5, 0), 6);
+        for bad in [-1, 8, 256, i64::MAX] {
+            assert_eq!(conest_mesh_retire_v1(0, bad, 0, 0, 0, 0), -2);
+        }
+    }
 
     #[test]
     fn rejects_foreign_modes_and_grants_only_current_owner() {

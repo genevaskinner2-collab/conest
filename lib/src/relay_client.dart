@@ -591,7 +591,8 @@ class RelayClient {
 
   /// Uploads [bytes] as a blob named by [hash] (its SHA-256, lowercase
   /// hex), in parts, for up to [ttl]; only whoever shows [secret] may read
-  /// it back. False when the relay refuses.
+  /// it back. False when the relay refuses. A completed PUT may report
+  /// an earlier expiry than requested, especially for a deduplicated blob.
   Future<bool> putBlob({
     required String host,
     required int port,
@@ -599,6 +600,7 @@ class RelayClient {
     required String hash,
     required Uint8List bytes,
     required String secret,
+    void Function(int)? onExpiry,
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
@@ -622,7 +624,11 @@ class RelayClient {
         },
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
-      if (result.body['complete'] == true) return true;
+      if (result.body['complete'] == true) {
+        final expiry = result.body['expires'];
+        if (expiry is int) onExpiry?.call(expiry);
+        return true;
+      }
       offset = end;
     }
     return false;

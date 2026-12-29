@@ -291,9 +291,385 @@ pub fn delivery(rows: &[u8], previous: i64, removed: i32, added: i32) -> Option<
     (valid.contains(&pending) && valid.contains(&awaiting)).then_some((pending << 32) | awaiting)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiptAction {
+    Reject,
+    Control,
+    PriorOnly,
+    Record,
+}
+
+/// Only a direct primary acknowledgement may refer to a non-message
+/// control, such as a call signal. Group entries must have a per-recipient
+/// state and still belong to an active member. Direct attachment completion
+/// has its own protocol. A group file's delivery ACK confirms its download.
+pub fn admit_receipt(flags: u8, state: u8) -> ReceiptAction {
+    use ReceiptAction::*;
+    let group = flags & 1 != 0;
+    let primary = flags & 2 != 0;
+    let read = flags & 4 != 0;
+    let bound = flags & 8 != 0;
+    let known = flags & 16 != 0;
+    let outbound = flags & 32 != 0;
+    let file = flags & 64 != 0;
+    if flags >= 128 || (read && !primary) {
+        return Reject;
+    }
+    if !known {
+        return if bound && !group && primary && !read && !file && !outbound && state == UNCHANGED {
+            Control
+        } else {
+            Reject
+        };
+    }
+    if !bound || !outbound || state > FAILED {
+        return Reject;
+    }
+    if file {
+        if !group && !read {
+            return Reject;
+        }
+        if read
+            && if group {
+                state <= RELAYED
+            } else {
+                !matches!(state, DELIVERED | READ)
+            }
+        {
+            return PriorOnly;
+        }
+    }
+    Record
+}
+
+/// Host-provided facts about one selected row. Timestamps are Unix
+/// microseconds. A missing timestamp uses i64::MIN so epoch edits remain
+/// distinguishable from messages that have never been changed.
+#[derive(Clone, Copy, Debug)]
+pub struct Revision {
+    pub present: bool,
+    pub outbound: bool,
+    pub deleted: bool,
+    pub canceled: bool,
+    pub pending: bool,
+    pub saved: bool,
+    pub blank: bool,
+    pub same_body: bool,
+    pub bound: bool,
+    pub previous_us: i64,
+    pub candidate_us: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edit {
+    Empty,
+    Unavailable,
+    Canceled,
+    Stale,
+    Apply,
+    Local { millis: i64, publish: bool },
+}
+
+const MAX_EDIT_MS: i64 = 8_640_000_000_000_000;
+const EDIT_SKEW_MS: i64 = 300_000;
+
+impl Revision {
+    /// Advance the last observed revision. Only a locally corroborated
+    /// stamp can survive a large clock correction. A legacy timestamp is
+    /// useful within the skew window, even at sub-millisecond precision.
+    pub fn local(self, stamp_ms: i64) -> Option<Edit> {
+        if self.blank {
+            return Some(Edit::Empty);
+        }
+        if !self.present || !self.outbound || self.deleted || !self.bound {
+            return Some(Edit::Unavailable);
+        }
+        if self.canceled {
+            return Some(Edit::Canceled);
+        }
+        if !(0..=MAX_EDIT_MS * 1000).contains(&self.candidate_us) {
+            return None;
+        }
+        let now = self.candidate_us / 1000;
+        let prior = self.previous_us / 1000;
+        let owned = stamp_ms == prior && self.previous_us % 1000 == 0;
+        let advance =
+            self.previous_us >= 0 && prior < MAX_EDIT_MS && (owned || prior <= now + EDIT_SKEW_MS);
+        Some(Edit::Local {
+            millis: if advance { now.max(prior + 1) } else { now },
+            publish: !self.pending && !self.saved,
+        })
+    }
+
+    /// Encrypted controls may arrive repeatedly or out of order.
+    pub fn incoming(self) -> Edit {
+        if !self.present
+            || self.outbound
+            || self.deleted
+            || !self.bound
+            || self.blank
+            || self.candidate_us <= self.previous_us
+        {
+            Edit::Stale
+        } else {
+            Edit::Apply
+        }
+    }
+
+    /// A preview or queued edit authorizes exactly the selected revision.
+    /// New transport evidence alone does not invalidate a forward.
+    pub fn still_current(self, publish: bool) -> Edit {
+        if !self.present
+            || !self.bound
+            || self.deleted
+            || self.blank
+            || !self.same_body
+            || self.previous_us != self.candidate_us
+            || (publish
+                && (!self.outbound
+                    || self.pending
+                    || self.saved
+                    || self.canceled
+                    || self.candidate_us == i64::MIN))
+        {
+            Edit::Stale
+        } else {
+            Edit::Apply
+        }
+    }
+}
+
+/// A local toggle advances one actor and emoji clock. A remote control
+/// carries an absolute state, so replays and earlier stamps are ignored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reaction {
+    Ignore,
+    Hold,
+    Invalid,
+    Unavailable,
+    Apply { active: bool, advance: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReactionInput {
+    pub local: bool,
+    pub present: bool,
+    pub deleted: bool,
+    pub blocked: bool,
+    pub active: bool,
+    pub bound: bool,
+    pub units: usize,
+    pub previous_us: i64,
+    pub offered_us: i64,
+}
+
+impl ReactionInput {
+    pub fn decide(self) -> Reaction {
+        use Reaction::*;
+        let max = MAX_EDIT_MS * 1000;
+        if !(1..=32).contains(&self.units) || !(-max..=max).contains(&self.offered_us) {
+            return Invalid;
+        }
+        if !self.bound || self.deleted || (self.local && (!self.present || self.blocked)) {
+            return if self.local { Unavailable } else { Ignore };
+        }
+        if !self.present {
+            return Hold;
+        }
+        let advance = self.offered_us <= self.previous_us;
+        if self.local {
+            if advance && self.previous_us >= max {
+                return Unavailable;
+            }
+            return Apply {
+                active: !self.active,
+                advance,
+            };
+        }
+        if advance {
+            Ignore
+        } else {
+            Apply {
+                active: self.active,
+                advance: false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaction_clocks_advance_only_here_and_remote_updates_are_idempotent() {
+        use Reaction::*;
+        let row = ReactionInput {
+            local: true,
+            present: true,
+            deleted: false,
+            blocked: false,
+            active: true,
+            bound: true,
+            units: 2,
+            previous_us: 7,
+            offered_us: 7,
+        };
+        assert_eq!(
+            row.decide(),
+            Apply {
+                active: false,
+                advance: true
+            }
+        );
+        assert_eq!(
+            ReactionInput {
+                blocked: true,
+                ..row
+            }
+            .decide(),
+            Unavailable
+        );
+        assert_eq!(ReactionInput { units: 33, ..row }.decide(), Invalid);
+        let remote = ReactionInput {
+            local: false,
+            ..row
+        };
+        assert_eq!(remote.decide(), Ignore);
+        assert_eq!(
+            ReactionInput {
+                present: false,
+                ..remote
+            }
+            .decide(),
+            Hold
+        );
+        assert_eq!(
+            ReactionInput {
+                bound: false,
+                present: false,
+                ..remote
+            }
+            .decide(),
+            Ignore
+        );
+        assert_eq!(
+            ReactionInput {
+                offered_us: 8,
+                ..remote
+            }
+            .decide(),
+            Apply {
+                active: true,
+                advance: false
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_corroborated_local_stamp_survives_clock_rollback() {
+        let row = Revision {
+            present: true,
+            outbound: true,
+            deleted: false,
+            canceled: false,
+            pending: false,
+            saved: false,
+            blank: false,
+            same_body: true,
+            bound: true,
+            previous_us: 400_000_000,
+            candidate_us: 123_000,
+        };
+        let local = |millis| {
+            Some(Edit::Local {
+                millis,
+                publish: true,
+            })
+        };
+        assert_eq!(row.local(-1), local(123));
+        assert_eq!(row.local(400_000), local(400_001));
+        assert_eq!(
+            Revision {
+                previous_us: 400_000_001,
+                ..row
+            }
+            .local(400_000),
+            local(123)
+        );
+        assert_eq!(
+            Revision {
+                previous_us: 123_678,
+                ..row
+            }
+            .local(-1),
+            local(124)
+        );
+        assert_eq!(
+            Revision {
+                previous_us: MAX_EDIT_MS * 1000,
+                ..row
+            }
+            .local(MAX_EDIT_MS),
+            local(123)
+        );
+        assert_eq!(
+            Revision {
+                deleted: true,
+                ..row
+            }
+            .local(-1),
+            Some(Edit::Unavailable)
+        );
+        assert_eq!(row.still_current(false), Edit::Stale);
+        let same = Revision {
+            candidate_us: row.previous_us,
+            ..row
+        };
+        assert_eq!(same.still_current(true), Edit::Apply);
+        assert_eq!(
+            Revision {
+                same_body: false,
+                ..same
+            }
+            .still_current(false),
+            Edit::Stale
+        );
+        let inbound = Revision {
+            outbound: false,
+            ..same
+        };
+        assert_eq!(inbound.incoming(), Edit::Stale);
+        assert_eq!(
+            Revision {
+                candidate_us: row.previous_us + 1,
+                ..inbound
+            }
+            .incoming(),
+            Edit::Apply
+        );
+    }
+
+    #[test]
+    fn only_authorized_messages_can_confirm_routes_and_downloads() {
+        use ReceiptAction::*;
+        let direct = 2 | 8 | 16 | 32;
+        let group = direct | 1;
+        assert_eq!(admit_receipt(direct, PENDING), Record);
+        assert_eq!(admit_receipt(direct ^ 8, PENDING), Reject);
+        assert_eq!(admit_receipt(direct ^ 32, PENDING), Reject);
+        assert_eq!(admit_receipt(2 | 8, UNCHANGED), Control);
+        assert_eq!(admit_receipt(2, UNCHANGED), Reject);
+        assert_eq!(admit_receipt(2 | 8 | 4, UNCHANGED), Reject);
+        assert_eq!(admit_receipt(0, UNCHANGED), Reject);
+        assert_eq!(admit_receipt(group, UNCHANGED), Reject);
+        assert_eq!(admit_receipt(group ^ 8, PENDING), Reject);
+        assert_eq!(admit_receipt(direct | 64, PENDING), Reject);
+        assert_eq!(admit_receipt(direct | 64 | 4, PENDING), PriorOnly);
+        assert_eq!(admit_receipt(group | 64 | 4, PENDING), PriorOnly);
+        assert_eq!(admit_receipt(group | 64, PENDING), Record);
+        assert_eq!(admit_receipt(direct | 64 | 4, DELIVERED), Record);
+    }
 
     #[test]
     fn protected_states_late_receipts_and_unconfirmed_files() {
@@ -398,4 +774,65 @@ mod tests {
         let n = MAX_TEXT + 2;
         assert_eq!(search(&vec![1; n], &[1, n as u32], 1), None);
     }
+}
+
+/// A pending direct text may leave over the linked Matrix room only for
+/// the exact live pairing, login and body confirmed by the sender. Receipt
+/// state received during the send always wins over a relayed status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlainMatrix {
+    Refuse,
+    Claim,
+    Dispatch,
+    Relayed,
+    KeepReceipt,
+    Release,
+}
+
+pub fn plain_matrix(stage: u8, state: u8, flags: u8) -> Option<PlainMatrix> {
+    use PlainMatrix::*;
+    if stage > 3 || state > FAILED || flags >= 64 {
+        return None;
+    }
+    let owned = flags & 1 != 0;
+    let text = flags & 2 != 0;
+    let linked = flags & 4 != 0;
+    let busy = flags & 8 != 0;
+    let plain = flags & 16 != 0;
+    let unchanged = flags & 32 != 0;
+    let claimed = owned && busy && plain;
+    let ready = owned && text && linked && unchanged && state == PENDING;
+    Some(match stage {
+        0 if ready && !busy && !plain => Claim,
+        1 if ready && claimed => Dispatch,
+        2 if claimed && text && unchanged && state == PENDING => Relayed,
+        2 if claimed
+            && text
+            && unchanged
+            && matches!(state, LOCAL | RELAYED | DELIVERED | READ) =>
+        {
+            KeepReceipt
+        }
+        3 if claimed && state == PENDING => Release,
+        _ => Refuse,
+    })
+}
+
+#[test]
+fn plain_matrix_requires_an_exact_live_claim_and_cannot_recreate_a_message() {
+    use PlainMatrix::*;
+    assert_eq!(plain_matrix(0, PENDING, 39), Some(Claim));
+    assert_eq!(plain_matrix(0, PENDING, 63), Some(Refuse));
+    for bit in 0..6 {
+        assert_eq!(plain_matrix(1, PENDING, 63 ^ (1 << bit)), Some(Refuse));
+    }
+    assert_eq!(plain_matrix(1, PENDING, 63), Some(Dispatch));
+    assert_eq!(plain_matrix(1, READ, 63), Some(Refuse));
+    assert_eq!(plain_matrix(2, PENDING, 63), Some(Relayed));
+    assert_eq!(plain_matrix(2, PENDING, 62), Some(Refuse));
+    assert_eq!(plain_matrix(2, READ, 63), Some(KeepReceipt));
+    assert_eq!(plain_matrix(2, CANCELED, 63), Some(Refuse));
+    assert_eq!(plain_matrix(3, PENDING, 25), Some(Release));
+    assert_eq!(plain_matrix(3, PENDING, 24), Some(Refuse));
+    assert_eq!(plain_matrix(4, PENDING, 25), None);
 }

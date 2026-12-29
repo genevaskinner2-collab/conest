@@ -223,6 +223,10 @@ void main() {
   });
 
   test('M29 loads the requested authority backend', () {
+    final live = Platform.environment['CONEST_DEVICE_ADMISSION_NATIVE'];
+    if (live != null) {
+      expect(GroupAuthorityCore.isDeviceAdmissionNative, live == '1');
+    }
     final transition = Platform.environment['CONEST_DEPUTY_CHANGE_NATIVE'];
     if (transition != null) {
       expect(GroupAuthorityCore.isDeputyChangeNative, transition == '1');
@@ -230,6 +234,77 @@ void main() {
     final expected = Platform.environment['CONEST_AUTHORITY_NATIVE'];
     if (expected != null) {
       expect(GroupAuthorityCore.isNative, expected == '1');
+    }
+  });
+
+  test(
+    'M29 competing signed merges have no unique resolution authority',
+    () async {
+      final graph = GroupFixture();
+      final owner = await TestDevice.create('owner', 'owner-account');
+      Future<GroupMembershipRecord> make(
+        String title,
+        List<GroupMembershipRecord> parents,
+      ) => graph.record(
+        owner: owner,
+        author: owner,
+        parents: parents,
+        title: title,
+      );
+      final root = await make('Root', []);
+      final left = await make('Left', [root]);
+      final right = await make('Right', [root]);
+      final first = await make('First', [left, right]);
+      final second = await make('Second', [left, right]);
+      final disputed = await make('Disputed', [first, second]);
+      for (final order in [
+        [root, left, right, first, second],
+        [root, right, left, second, first],
+      ]) {
+        final history = graph.history(owner: owner);
+        for (final record in order) {
+          expect(await history.import(record), GroupMembershipImport.accepted);
+        }
+        expect(history.hasConflict, isTrue);
+        expect(history.mergedHeads(), isNull);
+        expect(history.deputyForkAuthority(), isNull);
+        await expectLater(history.import(disputed), throwsFormatException);
+        expect(history.hasConflict, isTrue);
+      }
+    },
+  );
+
+  test('M29 effective identities, retained pins and pending approvals', () {
+    for (final bit in [1, 8, 32768]) {
+      for (var flags = 0; flags < 128; flags++) {
+        final revoked = flags & 1 != 0;
+        final excluded = flags & 2 != 0;
+        final approved = flags & 4 != 0;
+        final known = flags & 8 != 0;
+        final matches = known && flags & 16 != 0;
+        final confirm = flags & 32 != 0;
+        final compromised = flags & 64 != 0;
+        final eligible = !revoked && !excluded && !compromised;
+        final result = GroupAuthorityCore.deviceAdmission(
+          listed: bit,
+          revoked: revoked ? bit : 0,
+          excluded: excluded ? bit : 0,
+          approved: approved ? bit : 0,
+          known: known ? bit : 0,
+          matching: matches ? bit : 0,
+          confirm: confirm,
+          compromised: compromised,
+        );
+        expect(
+          result.current,
+          eligible && (confirm ? approved : matches) ? bit : 0,
+        );
+        expect(
+          result.retained,
+          eligible && !confirm && known && !matches ? bit : 0,
+        );
+        expect(result.pending, eligible && confirm && !approved ? bit : 0);
+      }
     }
   });
 

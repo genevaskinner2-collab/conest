@@ -29,6 +29,139 @@ _SignedAccounts? _loadSignedAccounts(DynamicLibrary library) {
   }
 }
 
+int _roleWord(GroupAccountRole role) => switch (role) {
+  GroupAccountRole.member => 0,
+  GroupAccountRole.moderator => 1,
+  GroupAccountRole.admin => 2,
+  GroupAccountRole.owner => 3,
+};
+
+_Decide? _loadAccountChange(DynamicLibrary library) {
+  const symbol = 'conest_group_account_change_v1';
+  if (!library.providesSymbol(symbol)) return null;
+  final check = library.lookupFunction<_Native, _Decide>(symbol, isLeaf: true);
+  if (check(2, 2, 2, 2, 4, 0, 5) != 3 ||
+      check(2, 2, 2, 1, 4, 0, 5) != -3 ||
+      check(1, 0, 0, 0, 0, 1, 12) != 1 ||
+      check(1, 2, 2, 2, 4, 0, 5) != -1) {
+    throw StateError('Signed group account change ABI mismatch');
+  }
+  return check;
+}
+
+/// Select the proof requirements for one signed account. The caller
+/// compares the proposed key and admission to every verified parent.
+({bool verifyFold, GroupAccountMember? limitedBy}) classifySignedAccountChange({
+  required GroupAccountMember entry,
+  required GroupAccountMember? authority,
+  required int parents,
+  required int holders,
+  required int matchingKeys,
+  required int matchingGrants,
+  required int folded,
+  required bool limited,
+  required bool banned,
+}) {
+  bool differs(List<String> a, List<String> b) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return true;
+    }
+    return false;
+  }
+
+  final pinChanged =
+      authority != null && entry.listDigest != authority.listDigest;
+  final policyChanged =
+      authority != null &&
+      (differs(entry.approvedDeviceIds, authority.approvedDeviceIds) ||
+          differs(entry.excludedDeviceIds, authority.excludedDeviceIds));
+  final newer = pinChanged && entry.listVersion > authority.listVersion;
+  final roles =
+      _roleWord(entry.role) |
+      (authority == null ? 0 : (_roleWord(authority.role) + 1) << 2);
+  final flags =
+      (limited ? 1 : 0) |
+      (banned ? 2 : 0) |
+      (entry.admission != null ? 4 : 0) |
+      (entry.upgrade != null ? 8 : 0) |
+      (pinChanged ? 16 : 0) |
+      (newer ? 32 : 0) |
+      (policyChanged ? 64 : 0);
+  final check =
+      GroupAuthorityCore._native?.accountChange ?? _legacyAccountChange;
+  final code = check(
+    parents,
+    holders,
+    matchingKeys,
+    matchingGrants,
+    roles,
+    folded,
+    flags,
+  );
+  if (code < 0 || code > 3) {
+    throw FormatException(switch (code) {
+      -2 => 'An account key cannot change.',
+      -3 => 'An admission boundary cannot change for an existing account.',
+      -4 => 'Invalid account admission.',
+      -5 => 'An upgrade proof only folds a member.',
+      -6 => 'Only the owner changes roles.',
+      -7 => 'Only the owner changes an admin account.',
+      -8 => 'A device list cannot go back.',
+      -9 => 'An account with a forked device list cannot rejoin.',
+      -10 => 'Only one member folds into an account.',
+      -11 => 'A new account joins as a member.',
+      -12 => 'Invalid new account entry.',
+      _ => 'Invalid signed account change.',
+    });
+  }
+  return (verifyFold: code == 1, limitedBy: code == 3 ? authority : null);
+}
+
+int _legacyAccountChange(
+  int parents,
+  int holders,
+  int keys,
+  int grants,
+  int roles,
+  int folded,
+  int flags,
+) {
+  final prior = (roles >> 2) - 1;
+  final role = roles & 3;
+  final limited = flags & 1 != 0;
+  if (parents < 1 ||
+      parents > 16 ||
+      holders < 0 ||
+      holders > parents ||
+      keys < 0 ||
+      keys > holders ||
+      grants < 0 ||
+      grants > holders ||
+      (flags & 4 == 0 && grants != 0) ||
+      folded < 0 ||
+      folded > 16 ||
+      (holders != 0 && folded != 0)) {
+    return -1;
+  }
+  if (holders == 0) {
+    if (flags & 2 != 0) return -9;
+    if (folded > 1) return -10;
+    if (folded == 1) return 1;
+    if (limited && role != 0) return -11;
+    return flags & 12 == 0 ? 0 : -12;
+  }
+  if (keys != holders) return -2;
+  if (holders == parents && grants != holders) return -3;
+  if (holders < parents && flags & 4 != 0) return -4;
+  if (flags & 8 != 0) return -5;
+  if (!limited || prior < 0) return 2;
+  if (role != prior) return -6;
+  if (role != 0 && flags & (16 | 64) != 0) return -7;
+  if (flags & (16 | 32) == 16) return -8;
+  return 3;
+}
+
 /// One verified list and the signed facts for its account. The caller has
 /// already checked signer authority, list digests and admission boundaries.
 typedef SignedAccountEvidence = ({
@@ -76,12 +209,7 @@ void validateSignedGroupAccounts({
           (prior?.excludedDeviceIds.length ?? 0) > maxGroupAccountDeviceIds) {
         throw const FormatException('Invalid signed group account.');
       }
-      final role = switch (entry.role) {
-        GroupAccountRole.member => 0,
-        GroupAccountRole.moderator => 1,
-        GroupAccountRole.admin => 2,
-        GroupAccountRole.owner => 3,
-      };
+      final role = _roleWord(entry.role);
       words[start] =
           role | (account.compromised ? 4 : 0) | (prior == null ? 0 : 8);
       words[start + 1] = (1 << devices.length) - 1;

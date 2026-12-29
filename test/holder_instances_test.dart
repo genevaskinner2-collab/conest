@@ -627,6 +627,8 @@ void main() {
             await registry.stop();
           case 'cancel':
             scoped.cancel();
+            expect(original.queueLength, 0);
+            expect(original.burstIsFull, isFalse);
           case 'budget':
             b.limiter = c.limiter;
         }

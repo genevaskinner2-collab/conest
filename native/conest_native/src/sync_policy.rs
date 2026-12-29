@@ -65,6 +65,32 @@ pub extern "C" fn conest_sync_scope_v1(mine: i64, theirs: i64) -> i64 {
     i64::from_le_bytes(result)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_consent_v1(
+    previous_us: i64,
+    wall_us: i64,
+    elapsed_us: i64,
+    window_us: i64,
+) -> i64 {
+    i64::from(conest_core::sync_policy::fast_confirmed(
+        previous_us,
+        wall_us,
+        elapsed_us,
+        window_us,
+    ))
+}
+
+#[test]
+fn fast_consent_requires_both_clocks_and_prior_progress() {
+    use conest_sync_consent_v1 as active;
+    assert_eq!(active(0, 1, 2, 3), 1);
+    assert_eq!(active(2, 1, 2, 3), 0);
+    assert_eq!(active(0, 1, 3, 3), 0);
+    assert_eq!(active(0, 3, 1, 3), 0);
+    assert_eq!(active(0, 0, 0, 0), 0);
+    assert_eq!(active(-1, 0, 0, 1), 0);
+}
+
 /// Relative queue in microseconds. A wait bound of -1 returns the most
 /// recent reservation. -1 as a result refuses work without changing state.
 #[unsafe(no_mangle)]
@@ -173,5 +199,120 @@ mod tests {
             assert_eq!(scope(a, invalid), -1);
             assert_eq!(scope(invalid, a), -1);
         }
+    }
+}
+
+/// 0..4 select explicit two-bit amounts or a preset and return six limit
+/// bytes plus the chosen day window. 5 plans a history settings change.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_preferences_v1(
+    command: i64,
+    packed: i64,
+    days: i64,
+    flags: i64,
+) -> i64 {
+    use conest_core::sync_policy::{Edit, Preferences};
+    if command == 5 {
+        let Some(limits) = decode(packed) else {
+            return -1;
+        };
+        if !(0..8).contains(&flags) {
+            return -1;
+        }
+        let Some(plan) = limits.edit_history(flags & 4 != 0, days, flags & 1 != 0, flags & 2 != 0)
+        else {
+            return 0;
+        };
+        let action = match plan.action {
+            Edit::Unchanged => 1,
+            Edit::Narrow => 2,
+            Edit::Confirm => 3,
+            Edit::Expand => 4,
+        };
+        return action | i64::from(plan.pending_all) << 3 | i64::from(plan.pending_days) << 8;
+    }
+    if flags != 0 || packed >> 12 != 0 || (command != 0 && packed != 0) {
+        return -1;
+    }
+    let pref = match command {
+        0 => Preferences::Explicit(std::array::from_fn(|i| ((packed >> (2 * i)) & 3) as u8)),
+        1 => Preferences::Full,
+        2 => Preferences::ContactsOnly,
+        3 => Preferences::Independent,
+        4 => Preferences::Legacy,
+        _ => return -1,
+    };
+    let Some((scope, window)) = pref.normalize(days) else {
+        return -1;
+    };
+    let mut result = [0u8; 8];
+    result[..6].copy_from_slice(&scope.0);
+    result[6] = window;
+    i64::from_le_bytes(result)
+}
+
+#[test]
+fn preference_wire_commands_keep_day_limits_and_confirmation_separate() {
+    let prefs = conest_sync_preferences_v1;
+    assert_eq!(prefs(0, 3, 7, 0), -1);
+    assert_eq!(prefs(1, 1, 7, 0), -1);
+    assert_eq!(prefs(4, 0, 30, 0), 0x1effffff00001e);
+    assert_eq!(prefs(5, 0xffffff00001e, 7, 5), 0x70a);
+    assert_eq!(prefs(5, 0x07ffff000007, 30, 4), 0x703);
+    assert_eq!(prefs(5, 0, 30, 7), 0);
+    assert_eq!(prefs(5, 1, 7, 7), -1);
+    assert_eq!(prefs(5, 0, 30, 8), -1);
+}
+
+/// Bits 0..1 specify restore, schedule or finish. Higher bits carry only
+/// predicates observed by the caller at that stage. No path or key crosses
+/// the boundary. All counters are exact, including an omitted legacy tally.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_file_recovery_v1(
+    flags: i64,
+    size: i64,
+    bytes: i64,
+    total: i64,
+    received: i64,
+) -> i64 {
+    use conest_core::sync_policy::FileRecovery;
+    let bit = |mask| flags & mask != 0;
+    let step = match flags & 3 {
+        0 if flags & !15 == 0 => {
+            FileRecovery::restore(size, bytes, total, received, bit(4), bit(8))
+        }
+        1 if flags & !127 == 0 && (size | bytes | total | received) == 0 => {
+            FileRecovery::schedule(bit(4), bit(8), bit(16), bit(32), bit(64))
+        }
+        2 if flags & !31 == 0 && (total | received) == 0 => {
+            FileRecovery::finish(size, bytes, bit(4), bit(8), bit(16))
+        }
+        _ => return -1,
+    };
+    match step {
+        FileRecovery::Partial => 0,
+        FileRecovery::Verify => 1,
+        FileRecovery::Hold => 2,
+        FileRecovery::Queue => 3,
+        FileRecovery::Restart => 4,
+        FileRecovery::Promote => 5,
+        FileRecovery::Publish => 6,
+    }
+}
+
+#[test]
+fn file_recovery_distinguishes_stale_callbacks_from_corruption() {
+    use conest_sync_file_recovery_v1 as step;
+    assert_eq!(step(12, 72, 0, 3, 2), 0);
+    assert_eq!(step(12, 72, 0, 3, 3), 1);
+    assert_eq!(step(4, 72, 72, 3, 3), 4);
+    assert_eq!(step(85, 0, 0, 0, 0), 2);
+    assert_eq!(step(117, 0, 0, 0, 0), 3);
+    assert_eq!(step(18, 72, 72, 0, 0), 2);
+    assert_eq!(step(22, 72, 71, 0, 0), 4);
+    assert_eq!(step(22, 72, 72, 0, 0), 5);
+    assert_eq!(step(30, 72, 72, 0, 0), 6);
+    for args in [(32, 0), (1, 1), (2, 1), (3, 0), (-1, 0), (i64::MAX, 0)] {
+        assert_eq!(step(args.0, 0, 0, args.1, 0), -1);
     }
 }

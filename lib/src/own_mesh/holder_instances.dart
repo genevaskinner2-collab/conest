@@ -235,6 +235,7 @@ final class HolderTurn {
   final bool Function()? _issuer;
   bool _queued = false;
   bool _cancelled = false;
+  _HolderWait? _wait;
 
   bool get current {
     if (_valid()) return true;
@@ -281,7 +282,12 @@ final class HolderTurn {
         _registry.adapterForRegistration(registration) != null;
   }
 
-  void cancel() => _cancelled = true;
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    _wait?.abandoned = true;
+    _wait = null;
+  }
 
   void check() {
     if (!current) throw const TransportSendCancelled('Holder retired.');
@@ -310,6 +316,7 @@ final class HolderTurn {
       if (turns == null) {
         throw const TransportSendCancelled('No account budget.');
       }
+      final wait = _wait = _HolderWait(this);
       return await runZoned(
         () => turns.run(
           () {
@@ -320,7 +327,7 @@ final class HolderTurn {
           maxWait: maxWait,
           priority: LimiterPriority.bulk,
         ),
-        zoneValues: {LimiterWaitProbe.zoneKey: _HolderWait(this)},
+        zoneValues: {LimiterWaitProbe.zoneKey: wait},
       );
     } finally {
       cancel();

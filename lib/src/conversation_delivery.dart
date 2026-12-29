@@ -96,8 +96,9 @@ extension _ConversationDelivery on MessengerController {
     String groupId,
     String messageId,
     String recipientDeviceId,
-    DeliveryState state,
-  ) {
+    DeliveryState state, {
+    DateTime? receiptAt,
+  }) {
     if (messageId.isEmpty || recipientDeviceId.isEmpty) return;
     final index = _snapshot.conversations.indexWhere(
       (chat) => chat.kind == ConversationKind.group && chat.id == groupId,
@@ -108,8 +109,15 @@ extension _ConversationDelivery on MessengerController {
               .where((m) => m.id == messageId && m.outbound)
               .firstOrNull
         : null;
-    final readKey = '$groupId|$recipientDeviceId';
-    if (through != null) _noteReadThrough(readKey, through.createdAt);
+    if (through != null && receiptAt != null) {
+      _readThrough.note(
+        groupId,
+        recipientDeviceId,
+        through.createdAt,
+        receiptAt,
+        group: true,
+      );
+    }
     final requested = _receiptState(state);
     final changed = <String>[];
     final group = _groupById(groupId);
@@ -130,7 +138,14 @@ extension _ConversationDelivery on MessengerController {
         file: message.groupFile != null,
         covered:
             state == DeliveryState.delivered &&
-            _readThroughCovers(readKey, message.createdAt),
+            receiptAt != null &&
+            _readThrough.covers(
+              groupId,
+              recipientDeviceId,
+              message.createdAt,
+              receiptAt,
+              group: true,
+            ),
       );
       if (next == null) return message;
       final updatedState = _deliveryState(next);
@@ -163,7 +178,13 @@ extension _ConversationDelivery on MessengerController {
     );
   }
 
-  void _markMessagesReadThroughMessage(String peerDeviceId, String messageId) {
+  void _markMessagesReadThroughMessage(
+    String peerDeviceId,
+    String messageId, {
+    String? reader,
+    DateTime? signed,
+    bool targetOnly = false,
+  }) {
     if (messageId.isEmpty) return;
     final index = _snapshot.conversations.indexWhere(
       (chat) => chat.peerDeviceId == peerDeviceId,
@@ -177,9 +198,15 @@ extension _ConversationDelivery on MessengerController {
     );
     if (found < 0) return;
     final cutoff = chat.messages[found].createdAt;
-    _noteReadThrough(peerDeviceId, cutoff);
+    // A linked local copy or an inferred read carries no new evidence
+    // about when the remote device read the message.
+    if (reader != null && signed != null) {
+      _readThrough.note(peerDeviceId, reader, cutoff, signed);
+    }
     _applyReceiptRows(index, (message) {
-      if (!message.outbound || message.createdAt.isAfter(cutoff)) {
+      if (!message.outbound ||
+          (targetOnly && message.id != messageId) ||
+          message.createdAt.isAfter(cutoff)) {
         return message;
       }
       final next = conversationTransition(

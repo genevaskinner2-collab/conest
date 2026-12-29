@@ -405,7 +405,7 @@ abstract final class _AppendRows {
         if (previous is Uint8List) previous.fillRange(0, previous.length, 0);
       }
     }
-    return utf8.encode(jsonEncode(snapshot));
+    return ConversationJson.snapshot(snapshot, plan.chat);
   }
 
   // Only an encrypted primary admitted by the next rotation can serve as

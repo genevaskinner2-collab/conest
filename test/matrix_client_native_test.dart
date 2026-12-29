@@ -174,6 +174,37 @@ void main() {
     });
   }
 
+  for (final reject in [false, true]) {
+    test(
+      'reader startup binds pending sends to the prior login, reject=$reject',
+      () async {
+        final bridge = _ReaderHarness();
+        final client = bridge.create();
+        await client.request('restore');
+        final previous = bridge.commands.single['clientScope'];
+        final gate = bridge.opening = Completer<void>();
+        bridge.readers.single.exit();
+        await _turn();
+        expect(bridge.starts, 2);
+        bridge.rejectRestore = reject;
+        final replacing = client.request('restore');
+        final sending = client.request('send_raw');
+        final dropped = expectLater(
+          reject ? replacing : sending,
+          throwsA(isA<MatrixClientException>()),
+        );
+        gate.complete();
+        await dropped;
+        expect((await (reject ? sending : replacing))['source'], 'live');
+        expect(bridge.ops, ['restore', reject ? 'send_raw' : 'restore']);
+        expect(
+          bridge.commands.last['clientScope'],
+          reject ? previous : isNot(previous),
+        );
+      },
+    );
+  }
+
   test('Matrix reader retirement wins over an immediate replacement', () async {
     final bridge = _ReaderHarness();
     final first = bridge.create();

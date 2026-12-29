@@ -52,3 +52,32 @@ mod tests {
         assert_eq!(plan(1 << 30), -1);
     }
 }
+
+/// Bit order: fresh enrollment enabled, protected restore, vault present,
+/// identity present, local evidence, pending creation, live lower bound.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_saved_creation_v1(flags: u32) -> i32 {
+    use conest_core::saved_recovery::{Creation, creation};
+    if flags >= 128 {
+        return -1;
+    }
+    let f = |i: u32| flags & (1u32 << i) != 0;
+    match creation(f(0), f(1), f(2), f(3), f(4), f(5), f(6)) {
+        Creation::Lock => 0,
+        Creation::Ordinary => 1,
+        Creation::Eligible => 2,
+        Creation::Resume => 3,
+        Creation::CheckPublished => 4,
+    }
+}
+
+#[test]
+fn creation_never_enrolls_a_declared_restore() {
+    let select = conest_saved_creation_v1;
+    assert_eq!(select(1), 2);
+    assert_eq!(select(5), 1);
+    assert_eq!(select(33), 3);
+    assert_eq!(select(35), 0);
+    assert_eq!(select(60), 4);
+    assert_eq!(select(128), -1);
+}

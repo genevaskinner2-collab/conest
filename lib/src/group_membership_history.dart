@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart' as hashes;
 import 'account/account_model.dart';
 import 'group_account_member.dart';
 import 'group_accounts.dart';
+import 'group_admission_graph.dart';
 import 'group_authority_core.dart';
 import 'group_departure.dart';
 import 'group_history_event.dart';
@@ -387,21 +388,36 @@ class GroupMembershipHistory {
     if (all.length < 2) return all;
     final key = '${all.join(',')}|${view?.epoch}';
     if (_effectiveKey == key) return _effectiveCache;
-    final effective = <String>[];
     // What a record on a branch since the fork shows about its author, over
     // every head's ancestry.
-    var union = <String, AccountFacts>{};
+    final union = <String, AccountFacts>{};
     for (final id in all) {
       for (final entry in (_facts[id]?.accounts ?? const {}).entries) {
         union[entry.key] = union[entry.key]?.merge(entry.value) ?? entry.value;
       }
     }
-    var common = _ancestors(all.first);
-    for (final id in all.skip(1)) {
-      common = common.intersection(_ancestors(id));
+    final local = view;
+    final revoked = <String>{};
+    var compromised = false;
+    void consider(AccountFacts facts) {
+      compromised |= facts.compromised;
+      revoked.addAll(facts.revoked);
     }
+
+    union.values.forEach(consider);
+    if (local != null) {
+      for (final account in local.accountIds) {
+        consider(local.facts(account));
+      }
+    }
+    if (!compromised && revoked.isEmpty) {
+      _effectiveKey = key;
+      return _effectiveCache = all;
+    }
+
     bool revokedAuthor(GroupMembershipRecord record) {
       final author = record.proof.authorDeviceId;
+      if (!compromised && !revoked.contains(author)) return false;
       final groups = [
         groupOf(record),
         for (final parent in record.parents)
@@ -423,12 +439,35 @@ class GroupMembershipHistory {
       return false;
     }
 
-    for (final id in all) {
-      final branch = _ancestors(id).difference(common);
-      if (!branch.any((recordId) => revokedAuthor(_records[recordId]!))) {
-        effective.add(id);
+    if (all.length <= maxMergeParents) {
+      final effective = GroupAdmissionGraph.effectiveHeads(
+        _records,
+        all,
+        (record) => record.parents,
+        revokedAuthor,
+      );
+      if (effective == null) {
+        throw const FormatException('Invalid signed membership graph.');
+      }
+      _effectiveKey = key;
+      return _effectiveCache = effective;
+    }
+
+    // More concurrent heads than one signed merge can cover. Find their
+    // common ancestry without retaining a full set per head, then propagate
+    // only disqualifying evidence in verified parent-before-child order.
+    var common = _ancestors(all.first, retain: false);
+    for (final id in all.skip(1)) {
+      common = common.intersection(_ancestors(id, retain: false));
+    }
+    final excluded = <String>{};
+    for (final record in _records.values) {
+      if (!common.contains(record.id) &&
+          (record.parents.any(excluded.contains) || revokedAuthor(record))) {
+        excluded.add(record.id);
       }
     }
+    final effective = all.where((id) => !excluded.contains(id)).toList();
     _effectiveKey = key;
     return _effectiveCache = effective.isEmpty ? all : effective;
   }
@@ -1475,92 +1514,52 @@ class GroupMembershipHistory {
       final list = lists.get(entry.listDigest)!;
       final accountFacts =
           facts.accounts[entry.accountKeyBase64] ?? AccountFacts.empty;
-      final holders = <(GroupMembershipRecord, GroupAccountMember)>[];
+      var holders = 0;
+      var matchingKeys = 0;
+      var matchingGrants = 0;
       for (var i = 0; i < parents.length; i++) {
         final theirs = parentGroups[i].memberAccounts
             .where((candidate) => candidate.accountId == entry.accountId)
             .firstOrNull;
-        if (theirs != null) holders.add((parents[i], theirs));
+        if (theirs == null) continue;
+        holders++;
+        if (theirs.accountKeyBase64 == entry.accountKeyBase64) matchingKeys++;
+        if (parents[i].accountAdmission(theirs) == entry.admission) {
+          matchingGrants++;
+        }
       }
-      final projected = projectedBy[entry.accountId] ?? const <GroupMemberProfile>[];
+      final projected =
+          projectedBy[entry.accountId] ?? const <GroupMemberProfile>[];
       if (entry.excludedDeviceIds.length > maxGroupAccountDeviceIds ||
           entry.approvedDeviceIds.length > maxGroupAccountDeviceIds) {
         throw const FormatException('Too many approved or excluded devices.');
       }
-      GroupAccountMember? authorityEntry;
-      for (final candidate in prev.memberAccounts) {
-        if (candidate.accountId == entry.accountId) authorityEntry = candidate;
-      }
-      if (holders.isNotEmpty) {
-        for (final (_, theirs) in holders) {
-          if (theirs.accountKeyBase64 != entry.accountKeyBase64) {
-            throw const FormatException('An account key cannot change.');
-          }
-        }
-        if (holders.length == parents.length) {
-          final admissions = {
-            for (final (parent, theirs) in holders)
-              parent.accountAdmission(theirs),
-          };
-          if (admissions.length != 1 || entry.admission != admissions.single) {
-            throw const FormatException(
-              'An admission boundary cannot change for an existing account.',
-            );
-          }
-        } else if (entry.admission != null) {
-          throw const FormatException('Invalid account admission.');
-        }
-        if (entry.upgrade != null) {
-          throw const FormatException('An upgrade proof only folds a member.');
-        }
-        if (limited && authorityEntry != null) {
-          if (entry.role != authorityEntry.role) {
-            throw const FormatException('Only the owner changes roles.');
-          }
-          final pinChanged = entry.listDigest != authorityEntry.listDigest;
-          if (entry.role != GroupAccountRole.member &&
-              (pinChanged ||
-                  canonicalGroupJson(entry.approvedDeviceIds) !=
-                      canonicalGroupJson(authorityEntry.approvedDeviceIds) ||
-                  canonicalGroupJson(entry.excludedDeviceIds) !=
-                      canonicalGroupJson(authorityEntry.excludedDeviceIds))) {
-            throw const FormatException(
-              'Only the owner changes an admin account.',
-            );
-          }
-          if (pinChanged && entry.listVersion <= authorityEntry.listVersion) {
-            throw const FormatException('A device list cannot go back.');
-          }
-        }
-      } else {
-        if (facts.banned.contains(entry.accountKeyBase64)) {
-          throw const FormatException(
-            'An account with a forked device list cannot rejoin.',
-          );
-        }
-        // A device-only member of the previous record that this account
-        // takes over: the fold. It needs the account's proof.
-        final folded = [
-          for (final profile in projected)
-            if (prev.hasActiveMember(profile.deviceId)) profile,
-        ];
-        if (folded.length > 1) {
-          throw const FormatException('Only one member folds into an account.');
-        }
-        if (limited &&
-            folded.isEmpty &&
-            entry.role != GroupAccountRole.member) {
-          throw const FormatException('A new account joins as a member.');
-        }
-        if (folded.length == 1) {
-          await _checkFold(entry, list, folded.single, prev, next, authority);
-        } else if (entry.upgrade != null || entry.admission != null) {
-          throw const FormatException('Invalid new account entry.');
-        }
+      final authorityEntry = prev.memberAccounts
+          .where((candidate) => candidate.accountId == entry.accountId)
+          .firstOrNull;
+      final folded = holders == 0
+          ? [
+              for (final profile in projected)
+                if (prev.hasActiveMember(profile.deviceId)) profile,
+            ]
+          : const <GroupMemberProfile>[];
+      final change = classifySignedAccountChange(
+        entry: entry,
+        authority: authorityEntry,
+        parents: parents.length,
+        holders: holders,
+        matchingKeys: matchingKeys,
+        matchingGrants: matchingGrants,
+        folded: folded.length,
+        limited: limited,
+        banned: facts.banned.contains(entry.accountKeyBase64),
+      );
+      if (change.verifyFold) {
+        await _checkFold(entry, list, folded.single, prev, next, authority);
       }
       evidence.add((
         entry: entry,
-        limitedBy: limited && holders.isNotEmpty ? authorityEntry : null,
+        limitedBy: change.limitedBy,
         list: list,
         revoked: accountFacts.revoked,
         compromised: accountFacts.compromised,
@@ -1612,25 +1611,32 @@ class GroupMembershipHistory {
     }
   }
 
+  // The parents and ancestry of a verified record are immutable. Reuse
+  // only this exact parent set across merge construction and validation.
+  String? _resolutionKey;
+  GroupMembershipRecord? _resolvedAuthority;
+
   GroupMembershipRecord _resolutionAuthority(
     List<GroupMembershipRecord> parents,
   ) {
-    var common = _ancestors(parents.first.id);
-    for (final parent in parents.skip(1)) {
-      common = common.intersection(_ancestors(parent.id));
+    final ids = [for (final parent in parents) parent.id];
+    final key = ids.join(',');
+    if (_resolutionKey != key) {
+      _resolvedAuthority = GroupAdmissionGraph.authority(
+        _records,
+        ids,
+        (record) => record.parents,
+      );
+      _resolutionKey = key;
     }
-    final newest = common
-        .where(
-          (id) => !common.any((other) => other != id && _isAncestor(id, other)),
-        )
-        .toList();
-    if (newest.length != 1) {
+    final authority = _resolvedAuthority;
+    if (authority == null) {
       throw const FormatException('Ambiguous membership resolution authority.');
     }
-    return _records[newest.single]!;
+    return authority;
   }
 
-  Set<String> _ancestors(String id) {
+  Set<String> _ancestors(String id, {bool retain = true}) {
     final cached = _ancestorCache[id];
     if (cached != null) return cached;
     final result = <String>{};
@@ -1640,7 +1646,7 @@ class GroupMembershipHistory {
       if (result.add(next)) pending.addAll(_records[next]?.parents ?? const []);
     }
     // Unknown IDs may still arrive later with parents; only cache records.
-    if (!_records.containsKey(id)) return result;
+    if (!retain || !_records.containsKey(id)) return result;
     return _ancestorCache[id] = Set.unmodifiable(result);
   }
 
@@ -2155,7 +2161,7 @@ class GroupMembershipHistory {
               (local == null || pinned.version > local.version)
           ? pinned
           : local;
-      return facts.compromised ||
+      return lists.compromisedWith(entry, this.lists) ||
           facts.revoked.contains(deviceId) ||
           entry.excludedDeviceIds.contains(deviceId) ||
           (newest != null && newest.deviceFor(deviceId) == null);
@@ -2184,7 +2190,16 @@ class GroupMembershipHistory {
       return projected == null ? null : (profile: projected, suspended: false);
     }
     final lists = view;
-    if (lists != null && lists.factsFor(entry).compromised) return null;
+    if (lists != null) {
+      final latestEntry = groupOf(head).memberAccounts
+          .where(
+            (candidate) =>
+                candidate.accountId == entry.accountId &&
+                candidate.accountKeyBase64 == entry.accountKeyBase64,
+          )
+          .firstOrNull;
+      if (lists.compromisedWith(latestEntry ?? entry, this.lists)) return null;
+    }
     final atEvent = accountFacts(event.membershipId, entry.accountKeyBase64);
     if (atEvent.compromised || atEvent.revoked.contains(deviceId)) return null;
     final latest = accountFacts(head.id, entry.accountKeyBase64);

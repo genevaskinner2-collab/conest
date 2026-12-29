@@ -17,6 +17,10 @@ void main() {
     final backend = Platform.environment['CONEST_BLOCK_SCHEDULE_NATIVE'];
     if (backend != null) expect(BlockSchedule.isNative, backend == '1');
     final live = Platform.environment['CONEST_BLOCK_CHOICE_NATIVE'];
+    final route = Platform.environment['CONEST_BLOCK_ROUTE_NATIVE'];
+    final relay = Platform.environment['CONEST_BLOCK_RELAY_NATIVE'];
+    if (relay != null) expect(BlockSchedule.hasNativeRelay, relay == '1');
+    if (route != null) expect(BlockSchedule.hasNativeRoute, route == '1');
     if (live != null) {
       expect(BlockSchedule.hasNativeChoice, live == '1');
       expect(BlockSchedule.hasNativeHedge, live == '1');
@@ -40,6 +44,50 @@ void main() {
     }
     expect(choose(32), isNull);
   });
+
+  for (final native in [true, false]) {
+    test(
+      'provider cooldown survives peer refills (native allowed $native)',
+      () {
+        var now = DateTime.utc(2026);
+        final set = BlockSourceSet(
+          primary: _sender,
+          blockBytes: _blockBytes,
+          now: () => now,
+          windowPerSource: 2,
+          useNativePlanner: native,
+        )..add(_relay);
+        set
+          ..begin(0, _sender)
+          ..begin(1, _sender)
+          ..begin(2, _relay)
+          ..failed(2, _relay);
+        for (final seconds in [5, 10, 20]) {
+          expect(set.refillAfterFailure(_relay, 2), Duration(seconds: seconds));
+          now = now.add(
+            Duration(seconds: seconds) - const Duration(microseconds: 1),
+          );
+          expect(set.choose(2), isNull);
+          expect(set.planWindow()(2), isNull);
+          expect(set.takeHedges(), isEmpty);
+          now = now.add(const Duration(microseconds: 1));
+          expect(set.choose(2), _relay);
+          set
+            ..begin(2, _relay)
+            ..failed(2, _relay);
+        }
+        set.add(_other);
+        expect(set.refillAfterFailure(_relay, 2), Duration.zero);
+        final pick = set.planWindow();
+        expect(pick(2), _other);
+        set.begin(2, _other);
+        expect(pick(3), _other);
+        expect(set.refillAfterFailure(_relay, 2), isNull);
+        set.resetRoutes();
+        expect(set.refillAfterFailure(_relay, 2), isNull);
+      },
+    );
+  }
 
   test('reconciliation and reissue create a new send identity', () {
     final set = BlockSourceSet(primary: _sender, blockBytes: _blockBytes)
@@ -163,6 +211,41 @@ void main() {
     final next = set.planWindow();
     expect(next(0), set.choose(0), reason: 'hedges use live exclusions');
   });
+
+  test(
+    'a revoked relay cannot refill a full peer window or revive a dropped source',
+    () {
+      for (final native in [true, false]) {
+        final set =
+            BlockSourceSet(
+                primary: _sender,
+                blockBytes: _blockBytes,
+                windowPerSource: 2,
+                useNativePlanner: native,
+              )
+              ..add(_relay)
+              ..begin(0, _sender)
+              ..begin(1, _sender);
+        final choose = set.planWindow();
+        expect(choose(2), _relay);
+        set
+          ..begin(2, _relay)
+          ..begin(0, _relay, hedge: true);
+        final request = set.claimProvider(2, _relay)!;
+        expect(set.updateRelayAvailability(_relay.id, allowed: false), [2]);
+        expect(request.current, isFalse);
+        expect(set.hasRequest(0), isTrue);
+        expect(set.striper.isResting(_relay), isFalse);
+        expect(choose(2), isNull);
+        expect(set.updateRelayAvailability(_relay.id, allowed: true), isEmpty);
+        expect(set.choose(2), _relay);
+        set.drop(_relay);
+        set.updateRelayAvailability(_relay.id, allowed: true);
+        expect(set.contains(_relay), isFalse);
+        expect(set.choose(2), isNull);
+      }
+    },
+  );
 
   test('a refused or different handoff never consumes a planned slot', () {
     final set = BlockSourceSet(primary: _sender, blockBytes: _blockBytes)

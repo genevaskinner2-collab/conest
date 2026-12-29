@@ -8,6 +8,42 @@ final _lanAndIroh = _irohOnlyConnectivity.copyWith(
   },
 );
 
+/// Fail exactly one sealed group piece before it reaches the bridge.
+/// Verify that the next send owns a fresh lease on those same bytes.
+class _GroupRetryAdapter extends IrohTransportAdapter {
+  _GroupRetryAdapter({
+    required super.bridge,
+    required super.secretKeySeed,
+    required super.relayEnabled,
+    required super.expectedEndpointId,
+  });
+
+  AttachmentRange? first;
+  bool? retryAuthorized;
+  bool? retiredBeforeRetry;
+
+  @override
+  Future<DeliveryReceipt> sendAttachmentRange({
+    required TransportPeer peer,
+    required RouteCandidate route,
+    required AttachmentRange range,
+  }) async {
+    if (range.attachmentId.startsWith('group-file:') &&
+        range.bytes.length > 1024 * 1024) {
+      final old = first;
+      if (old == null) {
+        first = range;
+        throw StateError('First group piece lost its socket');
+      }
+      if (identical(old.bytes, range.bytes) && retryAuthorized == null) {
+        retiredBeforeRetry = old.mayRetry?.call() == false;
+        retryAuthorized = range.mayRetry?.call();
+      }
+    }
+    return super.sendAttachmentRange(peer: peer, route: route, range: range);
+  }
+}
+
 class _HeldResetBridge extends _RecordingPlatformBridge {
   Completer<void>? started;
   Completer<void>? release;
@@ -1507,12 +1543,28 @@ void registerMessengerControllerShard02() {
           if (await aliceRoot.exists()) await aliceRoot.delete(recursive: true);
           if (await bobRoot.exists()) await bobRoot.delete(recursive: true);
         });
+        _GroupRetryAdapter? retry;
+        Future<TransportRegistry?> registry(IdentityRecord identity) async {
+          if (lanPolicy != TransportPolicy.askBeforeUse) {
+            return network.registry(identity);
+          }
+          final bridge = _InProcessIrohBridge(network, identity.irohEndpointId!);
+          network.bridges[bridge.endpointId] = bridge;
+          final adapter = retry = _GroupRetryAdapter(
+            bridge: bridge,
+            secretKeySeed: base64Decode(identity.signingPrivateKeyBase64!),
+            relayEnabled: identity.connectivity.irohRelayEnabled,
+            expectedEndpointId: identity.irohEndpointId,
+          );
+          return TransportRegistry([adapter]);
+        }
+
         final alice = await _createController(
           relayClient: relay,
           displayName: 'Alice',
           lanAddresses: const ['192.168.63.10'],
           lanDirectChannel: aliceLan,
-          transportRegistryFactory: network.registry,
+          transportRegistryFactory: registry,
           attachmentRootProvider: () async => aliceRoot,
         );
         final bob = await _createController(
@@ -1606,6 +1658,15 @@ void registerMessengerControllerShard02() {
         );
         expect(lan, striped ? isNotEmpty : isEmpty);
         expect(iroh, isNotEmpty, reason: 'Iroh carried a piece');
+        if (lanPolicy == TransportPolicy.askBeforeUse) {
+          expect(retry?.retiredBeforeRetry, isTrue);
+          expect(retry?.retryAuthorized, isTrue);
+          expect(retry?.first?.mayRetry?.call(), isFalse);
+          expect(
+            retry!.first!.beforeHandoff!,
+            throwsA(isA<TransportSendCancelled>()),
+          );
+        }
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );

@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:conest/src/discord/discord_account.dart';
 import 'package:conest/src/discord/discord_directory.dart';
@@ -8,6 +11,82 @@ import 'package:flutter_test/flutter_test.dart';
 const _app = '100000000000000001';
 const _user = '100000000000000002';
 const _server = '100000000000000003';
+
+class _LocalHeaders implements HttpHeaders {
+  final fields = <String, String>{};
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) =>
+      fields[name] = value.toString();
+  @override
+  List<String>? operator [](String name) =>
+      fields.containsKey(name) ? [fields[name]!] : null;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _LocalResponse extends Stream<List<int>> implements HttpClientResponse {
+  _LocalResponse(this.statusCode, this.data);
+  final Object data;
+  @override
+  final int statusCode;
+  @override
+  final _LocalHeaders headers = _LocalHeaders();
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => Stream<List<int>>.value(utf8.encode(jsonEncode(data))).listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _LocalRequest implements HttpClientRequest {
+  _LocalRequest(this.method, this.uri, this.reply);
+  @override
+  final String method;
+  @override
+  final Uri uri;
+  final _LocalResponse reply;
+  @override
+  final _LocalHeaders headers = _LocalHeaders();
+  @override
+  bool followRedirects = true;
+  final body = BytesBuilder();
+  @override
+  void add(List<int> data) => body.add(data);
+  @override
+  Future<HttpClientResponse> close() async => reply;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _LocalHttp implements HttpClient {
+  _LocalHttp(this.replies);
+  final List<_LocalResponse> replies;
+  final requests = <_LocalRequest>[];
+  @override
+  Duration? connectionTimeout;
+  @override
+  String? userAgent;
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    final next = _LocalRequest(method, url, replies.removeAt(0));
+    requests.add(next);
+    return next;
+  }
+
+  @override
+  void close({bool force = false}) {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _Connection implements DiscordConnection {
   final login = Completer<DiscordDirectory>();
@@ -50,12 +129,87 @@ class _Connection implements DiscordConnection {
   void close() => closed = true;
 }
 
+Map<String, Object?> _stored(
+  String user, {
+  String rotation = 'grant-one',
+  bool links = false,
+  String client = _app,
+}) => {
+  'version': 1,
+  'accounts': [
+    {
+      'id': user,
+      'username': 'user-$user',
+      'refresh': rotation,
+      'connections': links,
+      'application': client,
+    },
+  ],
+};
+
+class _Vault {
+  Map<String, Object?>? data;
+  bool fail = false;
+  int writes = 0;
+  Completer<void>? hold;
+  DiscordSessionStore open() => DiscordSessionStore(
+    read: () => data,
+    write: (next, current) async {
+      if (hold != null) await hold!.future;
+      if (fail || !current()) throw StateError('unavailable');
+      data = next;
+      writes++;
+    },
+  );
+}
+
+class _Resuming extends _Connection implements DiscordPersistentConnection {
+  _Resuming(
+    String id, {
+    String rotation = 'grant-one',
+    bool links = false,
+    String client = _app,
+  }) {
+    final vault = _Vault()
+      ..data = _stored(id, rotation: rotation, links: links, client: client);
+    checkpointValue = vault.open().saved.single;
+  }
+  late DiscordSavedLogin checkpointValue;
+  DiscordSavedLogin? resumed;
+  @override
+  Future<void> Function(DiscordSavedLogin)? onVerified;
+
+  Future<DiscordDirectory> _verified() async {
+    final value = await login.future;
+    await onVerified?.call(checkpointValue);
+    return value;
+  }
+
+  @override
+  Future<DiscordDirectory> resume(DiscordSavedLogin saved) {
+    resumed = saved;
+    return _verified();
+  }
+
+  @override
+  Future<DiscordDirectory> authorize(
+    String applicationId,
+    DiscordBrowser open, {
+    required bool includeConnections,
+  }) => _verified();
+}
+
+DiscordDirectory _userDirectory(String id) =>
+    DiscordDirectory.fromResponses({'id': id, 'username': 'user-$id'}, []);
+
 Future<void> _signIn(
   DiscordAccount account, {
   Object? owner,
   bool accepted = true,
   bool includeConnections = false,
+  bool remember = false,
 }) => account.connect(
+  remember: remember,
   clientId: _app,
   owner: owner ?? account.selection,
   acceptedRisk: accepted,
@@ -64,6 +218,498 @@ Future<void> _signIn(
 );
 
 void main() {
+  test(
+    'native capability announcements require each supported v1 operation',
+    () {
+      final features = DiscordDirectory.features;
+      expect(features.directory, isTrue);
+      if (features.advertised) {
+        expect(features.grant, isTrue);
+        expect(features.connections, isTrue);
+        expect(features.requests, isTrue);
+        expect(features.sessions, isTrue);
+        expect(features.sharing, isTrue);
+        expect(features.badges, isTrue);
+        expect(features.appearance, isTrue);
+      }
+      DiscordReadPlan plan(
+        DiscordRead read, {
+        String? guild,
+        bool allowed = false,
+        Duration? blocked,
+      }) {
+        final directory = DiscordDirectory.fromResponses(
+          {'id': _user, 'username': 'me'},
+          [
+            {
+              'id': _server,
+              'name': 'guild',
+              'owner': false,
+              'permissions': '0',
+            },
+          ],
+        );
+        return DiscordReadPlan(
+          read: read,
+          directory: directory,
+          expected: _user,
+          guildId: guild,
+          connections: allowed,
+          renewable: true,
+          renewIn: Duration.zero,
+          retryIn: blocked,
+        );
+      }
+
+      expect(plan(DiscordRead.connections).error, 'denied');
+      expect(plan(DiscordRead.member, guild: _user).error, 'invalid');
+      expect(
+        plan(
+          DiscordRead.refresh,
+          blocked: const Duration(microseconds: 1),
+        ).error,
+        'rateLimited',
+      );
+      final accepted = plan(DiscordRead.member, guild: _server);
+      expect(accepted.exchange, 'refresh_token');
+      expect(accepted.identify, '/api/v10/users/@me');
+      expect(accepted.path, '/api/v10/users/@me/guilds/$_server/member');
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'the native request sequence dispatches directory reads and honors the server cooldown',
+    () async {
+      final vault = _Vault()..data = _stored(_user, links: true);
+      final http = _LocalHttp([
+        _LocalResponse(200, {
+          'token_type': 'Bearer',
+          'scope': 'identify guilds guilds.members.read connections',
+          'access_token': 'temporary-access',
+          'expires_in': 3600,
+        }),
+        _LocalResponse(200, {'id': _user, 'username': 'user-$_user'}),
+        _LocalResponse(200, [
+          {'id': _server, 'name': 'Acacia', 'owner': false, 'permissions': '0'},
+        ]),
+        _LocalResponse(200, {
+          'user': {'id': _user},
+          'roles': [_server, '44'],
+          'nick': 'alias',
+        }),
+        _LocalResponse(200, [
+          {
+            'id': 'service-id',
+            'name': 'linked',
+            'type': 'github',
+            'verified': true,
+            'visibility': 0,
+          },
+        ]),
+        _LocalResponse(429, {'retry_after': 180}),
+      ]);
+      await HttpOverrides.runZoned(() async {
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          store: vault.open(),
+        );
+        final current = accounts.current;
+        await current.resume(
+          current.selection,
+          accounts.saved.single,
+          acceptedRisk: true,
+        );
+        final directory = current.directory!;
+        final member = await current.membership(
+          directory,
+          directory.guilds.single,
+        );
+        expect(member?.nickname, 'alias');
+        expect(member?.roleCount, 1);
+        expect((await current.connections(directory))?.single.name, 'linked');
+        expect(await current.connections(directory), isNull);
+        expect(current.error, DiscordSignInError.rateLimited);
+        await current.refresh(directory);
+        expect(current.error, DiscordSignInError.rateLimited);
+        expect(current.directory, same(directory));
+        accounts.dispose();
+      }, createHttpClient: (_) => http);
+      expect(vault.writes, 0);
+      expect(http.requests.map((req) => req.uri.path), [
+        '/api/oauth2/token',
+        '/api/v10/users/@me',
+        '/api/v10/users/@me/guilds',
+        '/api/v10/users/@me/guilds/$_server/member',
+        '/api/v10/users/@me/connections',
+        '/api/v10/users/@me/connections',
+      ]);
+      expect(http.requests[2].uri.queryParameters, {
+        'with_counts': 'true',
+        'limit': '200',
+      });
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'renewal survives a failed guild fetch only for the verified person',
+    () async {
+      for (final verified in [true, false]) {
+        final vault = _Vault()..data = _stored(_user);
+        final http = _LocalHttp([
+          _LocalResponse(200, {
+            'token_type': 'Bearer',
+            'scope': 'identify guilds guilds.members.read',
+            'access_token': 'temporary-access',
+            'refresh_token': 'grant-two',
+            'expires_in': 3600,
+          }),
+          _LocalResponse(200, {
+            'id': verified ? _user : _server,
+            'username': 'user-$_user',
+          }),
+          _LocalResponse(503, {}),
+        ]);
+        await HttpOverrides.runZoned(() async {
+          final accounts = DiscordAccounts(
+            canConnect: () => true,
+            changed: () {},
+            store: vault.open(),
+          );
+          final current = accounts.current;
+          await current.resume(
+            current.selection,
+            accounts.saved.single,
+            acceptedRisk: true,
+          );
+          expect(current.directory, isNull);
+          expect(
+            current.error,
+            verified
+                ? DiscordSignInError.unavailable
+                : DiscordSignInError.invalid,
+          );
+          accounts.dispose();
+        }, createHttpClient: (_) => http);
+        expect(http.requests.map((r) => r.uri.path), [
+          '/api/oauth2/token',
+          '/api/v10/users/@me',
+          if (verified) '/api/v10/users/@me/guilds',
+        ]);
+        expect(
+          http.requests.every(
+            (r) => !r.followRedirects && r.uri.origin == 'https://discord.com',
+          ),
+          isTrue,
+        );
+        final first = http.requests.first;
+        expect(first.method, 'POST');
+        expect(
+          first.headers.fields.containsKey(HttpHeaders.authorizationHeader),
+          isFalse,
+        );
+        expect(Uri.splitQueryString(utf8.decode(first.body.takeBytes())), {
+          'client_id': _app,
+          'grant_type': 'refresh_token',
+          'refresh_token': 'grant-one',
+        });
+        for (final req in http.requests.skip(1)) {
+          expect(req.method, 'GET');
+          expect(
+            req.headers.fields[HttpHeaders.authorizationHeader],
+            'Bearer temporary-access',
+          );
+        }
+        expect(
+          vault.data,
+          _stored(_user, rotation: verified ? 'grant-two' : 'grant-one'),
+        );
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'opt-in restart requires explicit selection and replaces only the verified grant',
+    () async {
+      final vault = _Vault();
+      var online = true;
+      final initial = _Resuming(_user, links: true);
+      final first = DiscordAccounts(
+        canConnect: () => online,
+        changed: () {},
+        connection: () => initial,
+        store: vault.open(),
+      );
+      initial.login.complete(_userDirectory(_user));
+      await _signIn(first.current, includeConnections: true, remember: true);
+      expect(vault.data, _stored(_user, links: true));
+      expect(first.current.remembered, isTrue);
+      expect(first.saved, isEmpty);
+      first.dispose();
+      expect(initial.closed, isTrue);
+      final second = _Resuming(_user, rotation: 'grant-two', links: true);
+      final reopened = DiscordAccounts(
+        canConnect: () => online,
+        changed: () {},
+        connection: () => second,
+        store: vault.open(),
+      );
+      final account = reopened.current;
+      final saved = reopened.saved.single;
+      expect(saved.username, 'user-$_user');
+      expect(second.resumed, isNull);
+      await account.resume(account.selection, saved, acceptedRisk: false);
+      online = false;
+      await account.resume(account.selection, saved, acceptedRisk: true);
+      online = true;
+      await account.resume(Object(), saved, acceptedRisk: true);
+      expect(second.resumed, isNull);
+      second.login.complete(_userDirectory(_user));
+      await account.resume(account.selection, saved, acceptedRisk: true);
+      expect(second.resumed, same(saved));
+      expect(account.canReadConnections, isTrue);
+      expect(vault.data, _stored(_user, rotation: 'grant-two', links: true));
+      second.update.complete(_userDirectory(_user));
+      await account.refresh(account.directory!);
+      expect(vault.writes, 2);
+      await account.disconnect(account.selection);
+      expect(vault.data, isNull);
+      expect(second.closed, isTrue);
+      reopened.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'profile retirement during persistence cannot populate another vault',
+    () async {
+      final vault = _Vault()..hold = Completer<void>();
+      final initial = _Resuming(_user);
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => initial,
+        store: vault.open(),
+      );
+      initial.login.complete(_userDirectory(_user));
+      final pending = _signIn(accounts.current, remember: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(accounts.current.committing, isTrue);
+      accounts.retire();
+      vault.data = _stored(_server);
+      vault.hold!.complete();
+      await pending;
+      expect(vault.writes, 0);
+      expect(accounts.saved.single.userId, _server);
+      expect(accounts.current.directory, isNull);
+      expect(accounts.current.error, isNull);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'a saved login can never change person or OAuth application on resume',
+    () async {
+      for (final wrongPerson in [true, false]) {
+        final vault = _Vault()..data = _stored(_user);
+        final client = _Resuming(
+          wrongPerson ? _server : _user,
+          client: wrongPerson ? _app : _server,
+        );
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          connection: () => client,
+          store: vault.open(),
+        );
+        final current = accounts.current;
+        client.login.complete(_userDirectory(wrongPerson ? _server : _user));
+        await current.resume(
+          current.selection,
+          accounts.saved.single,
+          acceptedRisk: true,
+        );
+        expect(client.closed, isTrue);
+        expect(current.directory, isNull);
+        expect(
+          current.error,
+          wrongPerson ? DiscordSignInError.invalid : DiscordSignInError.storage,
+        );
+        expect(vault.writes, 0);
+        expect(vault.data, _stored(_user));
+        accounts.dispose();
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'forget survives failed storage, then removes only the reviewed login',
+    () async {
+      final vault = _Vault();
+      final clients = [_Resuming(_user), _Resuming(_server), _Resuming(_app)];
+      var index = 0;
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients[index++],
+        store: vault.open(),
+      );
+      for (final id in [_user, _server, _app]) {
+        clients[index].login.complete(_userDirectory(id));
+        await _signIn(accounts.current, remember: id != _app);
+        accounts.add(accounts.current.selection);
+      }
+      expect(vault.writes, 2);
+      accounts.retire();
+      expect(accounts.saved.map((s) => s.userId), [_server, _user]);
+      final saved = accounts.saved.first;
+      final active = accounts.current;
+      vault.fail = true;
+      await active.forget(active.selection, saved);
+      expect(active.error, DiscordSignInError.storage);
+      expect(accounts.saved, hasLength(2));
+      vault.fail = false;
+      await active.forget(active.selection, saved);
+      expect(vault.data, _stored(_user));
+      expect(active.error, isNull);
+      await accounts.signOutAll(active.selection);
+      expect(vault.data, isNull);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'damaged or unfamiliar sign-ins stay untouched',
+    () async {
+      final vault = _Vault()..data = {..._stored(_user), 'version': 2};
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        store: vault.open(),
+      );
+      expect(accounts.saved, isEmpty);
+      expect(accounts.canRemember, isFalse);
+      expect(accounts.savedDamaged, isTrue);
+      await accounts.signOutAll(accounts.current.selection);
+      expect(vault.writes, 0);
+      expect(vault.data?['version'], 2);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'fast account changes preserve separate grants and retire old routes',
+    () async {
+      final clients = [_Connection(), _Connection()];
+      var index = 0;
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients[index++],
+      );
+      final first = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'first',
+      }, []);
+      final second = DiscordDirectory.fromResponses({
+        'id': _app,
+        'username': 'second',
+      }, []);
+      final original = accounts.current;
+      final a = _signIn(original, includeConnections: true);
+      clients.first.login.complete(first);
+      await a;
+      final owner = original.incarnation!;
+      accounts.add(owner);
+      expect(original.canConnect(), isFalse);
+      expect(accounts.signedIn, isTrue);
+      expect(accounts.others.single, same(first));
+      final other = accounts.current;
+      final b = _signIn(other);
+      accounts.select(other.selection, first);
+      expect(accounts.current, same(other));
+      clients.last.login.complete(second);
+      await b;
+      expect(accounts.current.canReadConnections, isFalse);
+      expect(await original.connections(first), isNull);
+      expect(clients.first.linkRequests, 0);
+      final previous = other.selection;
+      accounts.select(previous, first);
+      expect(accounts.current, same(original));
+      expect(accounts.current.incarnation, isNot(same(owner)));
+      expect(accounts.current.canReadConnections, isTrue);
+      expect(accounts.others.single, same(second));
+      accounts.signOutAll(previous);
+      original.disconnect(owner);
+      accounts.select(owner, second);
+      expect(accounts.current.directory, same(first));
+      expect(clients.first.closed, isFalse);
+      expect(clients.last.closed, isFalse);
+      final pending = original.connections(first);
+      expect(clients.first.linkRequests, 1);
+      accounts.retire();
+      clients.first.links.complete([]);
+      expect(await pending, isNull);
+      expect(accounts.signedIn, isFalse);
+      expect(accounts.others, isEmpty);
+      expect(clients.first.closed, isTrue);
+      expect(clients.last.closed, isTrue);
+      expect(original.canConnect(), isFalse);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'authorizing the same Discord user replaces the old grant without merging',
+    () async {
+      final clients = [_Connection(), _Connection(), _Connection()];
+      var index = 0;
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients[index++],
+      );
+      final first = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'first',
+      }, []);
+      final updated = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'renamed',
+      }, []);
+      final a = _signIn(accounts.current, includeConnections: true);
+      clients.first.login.complete(first);
+      await a;
+      accounts.add(accounts.current.selection);
+      final b = _signIn(accounts.current);
+      clients[1].login.complete(updated);
+      await b;
+      expect(clients.first.closed, isTrue);
+      expect(accounts.others, isEmpty);
+      expect(accounts.current.directory, same(updated));
+      expect(accounts.current.canReadConnections, isFalse);
+      accounts.add(accounts.current.selection);
+      final pending = _signIn(accounts.current);
+      accounts.signOutAll(accounts.current.selection);
+      clients.last.login.complete(first);
+      await pending;
+      expect(accounts.signedIn, isFalse);
+      expect(accounts.current.directory, isNull);
+      expect(accounts.others, isEmpty);
+      expect(clients.every((client) => client.closed), isTrue);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
   test(
     'linked accounts require a separate scope and explicit request',
     () async {
@@ -110,6 +756,8 @@ void main() {
         'id': 'same',
         'name': 'name',
         'type': 'steam',
+        'friend_sync': true,
+        'show_activity': false,
         'visibility': 1,
         'verified': true,
       };
@@ -123,10 +771,67 @@ void main() {
       expect(result.first.onProfile, isFalse);
       expect(result.last.verified, isTrue);
       expect(result.last.onProfile, isTrue);
+      expect(result.first.friendSync, isNull);
+      expect(result.first.showActivity, isNull);
+      if (DiscordDirectory.features.sharing) {
+        expect(result.last.friendSync, isTrue);
+        expect(result.last.showActivity, isFalse);
+      } else {
+        expect(result.last.friendSync, isNull);
+        expect(result.last.showActivity, isNull);
+      }
+      expect(result.last.matches('steam'), isTrue);
+      final unknown = DiscordLinkedAccount.fromResponse([
+        {...row, 'visibility': 7},
+      ], expected: _user);
+      if (DiscordDirectory.features.sharing) {
+        expect(unknown.single.onProfile, isNull);
+      } else {
+        expect(unknown.single.onProfile, isFalse);
+      }
       expect(
         () => DiscordLinkedAccount.fromResponse([row, row], expected: _user),
         throwsFormatException,
       );
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'the native grant requires the requested scopes and owns renewal',
+    () {
+      for (final linked in [false, true]) {
+        final request = DiscordAuthorization(_app, includeConnections: linked);
+        final scopes = request.url.queryParameters['scope']!;
+        DiscordGrant admit(String scope) => DiscordGrant.fromMetadata(
+          type: 'Bearer',
+          scope: scope,
+          seconds: 3600,
+          includeConnections: linked,
+        );
+        final grant = admit(scopes.split(' ').reversed.join(' '));
+        expect(grant.renewAfter, const Duration(seconds: 3570));
+        expect(grant.connections, linked);
+        for (final value in [
+          'identify',
+          '$scopes bot',
+          '$scopes connections',
+          '$scopes guilds',
+        ]) {
+          expect(() => admit(value), throwsFormatException);
+        }
+      }
+      final limited = DiscordGrant.failure(
+        status: 429,
+        exchange: true,
+        header: 2,
+        body: 2.4,
+      );
+      expect(limited.error, DiscordSignInError.rateLimited.name);
+      expect(limited.retryAfter, const Duration(seconds: 3));
+      final expired = DiscordGrant.failure(status: 401, exchange: false);
+      expect(expired.error, DiscordSignInError.expired.name);
+      expect(expired.retryAfter, isNull);
     },
     skip: !DiscordDirectory.available,
   );
@@ -240,6 +945,51 @@ void main() {
     expect(account.busy, isFalse);
     account.dispose();
   });
+
+  test(
+    'profile shows only active server tags and public badges',
+    () {
+      final tag = {
+        'identity_guild_id': _server,
+        'identity_enabled': true,
+        'tag': 'ME',
+      };
+      final user = {
+        'id': '4194304',
+        'username': 'me',
+        'flags': 1,
+        'public_flags': 64,
+        'locale': 'en-GB',
+        'accent_color': 0xab1212,
+        'primary_guild': tag,
+      };
+      final guilds = [
+        {'id': _server, 'name': 'Tagged', 'owner': false, 'permissions': '0'},
+      ];
+      final directory = DiscordDirectory.fromResponses(user, guilds);
+      expect(directory.created, DateTime.utc(2015, 1, 1, 0, 0, 0, 1));
+      expect(directory.badges, [DiscordBadge.bravery]);
+      if (DiscordDirectory.features.appearance) {
+        expect(directory.accent, 0xab1212);
+        expect(directory.locale, 'en-GB');
+      } else {
+        expect(directory.accent, isNull);
+        expect(directory.locale, isNull);
+      }
+      expect(directory.taggedGuild, same(directory.guilds.single));
+      expect(directory.tag, 'ME');
+      expect(DiscordDirectory.fromResponses(user, []).taggedGuild, isNull);
+      for (final enabled in [null, false]) {
+        final updated = DiscordDirectory.fromResponses({
+          ...user,
+          'primary_guild': {...tag, 'identity_enabled': enabled},
+        }, guilds);
+        expect(updated.tag, isNull);
+        expect(updated.taggedGuild, isNull);
+      }
+    },
+    skip: !DiscordDirectory.available,
+  );
 
   test(
     'native directory owns account binding, guild order and roles',

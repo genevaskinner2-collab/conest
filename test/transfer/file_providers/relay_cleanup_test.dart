@@ -1,10 +1,228 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
-import 'package:conest/src/models.dart' show PeerEndpoint, PeerRouteKind;
+import 'package:conest/src/models.dart'
+    show AttachmentDescriptor, PeerEndpoint, PeerRouteKind;
 import 'package:conest/src/transfer/relay_blobs.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _ExpiryTimer implements Timer {
+  _ExpiryTimer(this.wait, this.callback);
+  final Duration wait;
+  final void Function() callback;
+  @override
+  bool isActive = true;
+  @override
+  int get tick => 0;
+  @override
+  void cancel() => isActive = false;
+}
+
 void main() {
+  test(
+    'a restored deletion list belongs to the exact spool and still-pinned destinations',
+    () {
+      const block = 131072;
+      final key = Uint8List(32);
+      final saved = [
+        for (final host in ['a', 'b', 'c', 'd'])
+          PeerEndpoint(kind: PeerRouteKind.relay, host: host, port: 1),
+      ];
+      final a = saved.first.routeKey;
+      final c = saved[2].routeKey;
+      final offer = BlobAnnouncement(
+        attachmentId: 'original',
+        relays: [a, c],
+        blobHashes: ['a' * 64],
+        plainHashes: [Uint8List(32)],
+        readSecret: deriveReadSecret(key, 'original'),
+      );
+      bool matches({
+        String id = 'original',
+        int size = 5,
+        String? encoded,
+        int chunks = 1,
+      }) => offer.matchesSavedUpload(
+        AttachmentDescriptor(
+          id: id,
+          fileName: 'file',
+          mimeType: 'application/octet-stream',
+          sizeBytes: size,
+          chunkSize: block,
+          chunkCount: chunks,
+          chunkHashes: const [],
+          encryptionKeyBase64: encoded ?? base64Encode(key),
+          createdAt: DateTime.utc(2026),
+        ),
+        blockBytes: block,
+      );
+      expect(matches(), isTrue);
+      expect(matches(id: 'another'), isFalse);
+      expect(matches(size: block + 1), isFalse);
+      expect(matches(chunks: 2), isFalse);
+      expect(matches(encoded: '?'), isFalse);
+      expect(matches(encoded: base64Encode(Uint8List(32)..last = 1)), isFalse);
+      final pins = {a: 'pin-a', c: 'pin-c', saved.last.routeKey: 'extra'};
+      expect(offer.savedEndpoints(saved, pins, (r) => pins[r.routeKey]), [
+        saved[0],
+        saved[2],
+      ]);
+      expect(
+        offer.savedEndpoints(
+          saved,
+          pins,
+          (r) => r.routeKey == a ? 'new' : pins[r.routeKey],
+        ),
+        [saved[2]],
+      );
+      expect(offer.savedEndpoints(saved, pins, (_) => null), isEmpty);
+      expect(
+        offer.savedEndpoints(saved.sublist(1), pins, (r) => pins[r.routeKey]),
+        [saved[2]],
+      );
+    },
+  );
+
+  test('legacy offers omit expiry and expiry can only narrow known routes', () {
+    final old = BlobAnnouncement(
+      attachmentId: 'file',
+      relays: const ['a', 'b'],
+      blobHashes: ['a' * 64],
+      plainHashes: [Uint8List(32)],
+      readSecret: 's' * 32,
+    );
+    expect(old.toJson().containsKey('relayExpiryMs'), isFalse);
+    expect(old.expired('a', 100), isFalse);
+    BlobAnnouncement? parse(Object? value) => BlobAnnouncement.parse({
+      ...old.toJson(),
+      'relayExpiryMs': value,
+    }, blocks: 1);
+    final newer = parse({'a': 12})!;
+    expect(newer.expired('a', 11), isFalse);
+    expect(newer.expired('a', 12), isTrue);
+    expect(newer.expired('b', 99), isFalse);
+    expect(newer.sameOffer(old), isFalse);
+    expect(
+      newer.sameOffer(BlobAnnouncement.parse(newer.toJson(), blocks: 1)!),
+      isTrue,
+    );
+    for (final invalid in [
+      null,
+      [],
+      {'c': 12},
+      {'a': '12'},
+      {'a': 1.5},
+      {'a': 0},
+      {'a': -1},
+      {'a': 9007199254740992},
+    ]) {
+      expect(parse(invalid), isNull);
+    }
+  });
+
+  test('each destination expires at its first unavailable block', () {
+    const relayA = PeerEndpoint(kind: PeerRouteKind.relay, host: 'a', port: 1);
+    const relayB = PeerEndpoint(kind: PeerRouteKind.relay, host: 'b', port: 2);
+    final a = relayA.routeKey;
+    final b = relayB.routeKey;
+    final copy =
+        LeftBlobs(
+            peerDeviceId: 'peer',
+            relays: {
+              a: (endpoint: relayA, key: 'a'),
+              b: (endpoint: relayB, key: 'b'),
+            },
+          )
+          ..note(a, 'first')
+          ..note(b, 'first')
+          ..note(a, 'second')
+          ..noteExpiry(a, 100)
+          ..noteExpiry(a, 50)
+          ..noteExpiry(a, 200);
+    expect(copy.finalExpiry, isNull);
+    expect(copy.hasCandidate(500), isTrue, reason: 'b is a legacy relay');
+    copy.noteExpiry(b, 70);
+    expect(copy.finalExpiry, 70);
+    expect(copy.hasCandidate(69), isTrue);
+    expect(copy.hasCandidate(70), isFalse);
+    expect(copy.expiryFor([a]), {a: 50});
+    expect(copy.takePartial({a}).finalExpiry, 70);
+    expect(copy.finalExpiry, 50);
+  });
+
+  test(
+    'one UI timer coalesces expiries and ignores old callbacks after clear',
+    () {
+      var now = 0;
+      var updates = 0;
+      final timers = <_ExpiryTimer>[];
+      final queue = RelayExpiryQueue(
+        () => now,
+        () => updates++,
+        timer: (wait, fire) {
+          final timer = _ExpiryTimer(wait, fire);
+          timers.add(timer);
+          return timer;
+        },
+      );
+      queue.schedule('old', 20);
+      for (var index = 0; index < 64; index++) {
+        queue.schedule('file-$index', 30);
+      }
+      expect(timers.length, 1);
+      queue.schedule('old', null);
+      expect(timers.first.isActive, isFalse);
+      expect(timers.last.wait.inMilliseconds, 30);
+      now = 30;
+      timers.first.callback();
+      expect(updates, 0);
+      timers.last.callback();
+      expect(updates, 1);
+      queue.schedule('reused', 50);
+      final stale = timers.last;
+      queue.clear();
+      queue.schedule('reused', 70);
+      now = 70;
+      stale.callback();
+      expect(updates, 1);
+      timers.last.callback();
+      expect(updates, 2);
+    },
+  );
+
+  test('only an exact replay can keep the active relay reads', () {
+    final first = BlobAnnouncement(
+      attachmentId: 'file',
+      relays: const ['a', 'b'],
+      blobHashes: ['a' * 64, 'b' * 64],
+      plainHashes: [Uint8List(32), Uint8List(32)..last = 1],
+      readSecret: 's' * 32,
+    );
+    BlobAnnouncement replay() =>
+        BlobAnnouncement.parse(first.toJson(), blocks: 2)!;
+    expect(first.sameOffer(replay()), isTrue);
+    final altered = replay();
+    altered.plainHashes.last.last = 0;
+    expect(first.sameOffer(altered), isFalse);
+    final replaced = replay();
+    replaced.blobHashes.last = 'c' * 64;
+    expect(first.sameOffer(replaced), isFalse);
+    for (final fields in [
+      {'secret': 'x' * 32},
+      {'attachmentId': 'other'},
+      {
+        'relays': ['b', 'a'],
+      },
+    ]) {
+      final next = BlobAnnouncement.parse({
+        ...first.toJson(),
+        ...fields,
+      }, blocks: 2)!;
+      expect(first.sameOffer(next), isFalse);
+    }
+  });
+
   test(
     'replacement waits for accepted deletes, retires busy retries and leaves other files alone',
     () async {
@@ -44,6 +262,34 @@ void main() {
   );
 
   test(
+    'retiring a profile cancels waits but retains pending delete barriers',
+    () async {
+      final cleanup = RelayCleanupBarrier();
+      final wire = Completer<void>();
+      final active = cleanup.clean('live', (current, _) async {
+        await wire.future;
+        expect(current(), isFalse);
+      });
+      final sleeping = cleanup.clean('sleeping', (current, retryAfter) async {
+        expect(await retryAfter(const Duration(hours: 1)), isFalse);
+        expect(current(), isFalse);
+      });
+      cleanup.retireAll();
+      cleanup.retireAll();
+      await sleeping;
+      expect(cleanup.pending('sleeping'), isFalse);
+      expect(cleanup.pending('live'), isTrue);
+      final drained = cleanup.drain('live');
+      wire.complete();
+      await Future.wait([active, drained]);
+      expect(cleanup.pending('live'), isFalse);
+      await cleanup.clean('live', (current, _) async {
+        expect(current(), isTrue);
+      });
+    },
+  );
+
+  test(
     'busy delete retries at most once and failure releases ownership',
     () async {
       final barrier = RelayCleanupBarrier();
@@ -58,6 +304,89 @@ void main() {
         throwsStateError,
       );
       expect(barrier.pending('a'), isFalse);
+    },
+  );
+
+  test(
+    'one upload per pinned relay with a shared path and bounded fallback',
+    () {
+      const a = PeerEndpoint(kind: PeerRouteKind.relay, host: 'a', port: 1);
+      const b = PeerEndpoint(kind: PeerRouteKind.relay, host: 'b', port: 2);
+      const c = PeerEndpoint(kind: PeerRouteKind.relay, host: 'c', port: 3);
+      const tcp = PeerEndpoint(kind: PeerRouteKind.relay, host: 'a', port: 4);
+      const hidden = PeerEndpoint(
+        kind: PeerRouteKind.relay,
+        host: 'a',
+        port: 5,
+      );
+      const foreign = PeerEndpoint(
+        kind: PeerRouteKind.relay,
+        host: 'x',
+        port: 6,
+      );
+      RelayUploadPlan plan(int attempt) => RelayUploadPlan(
+        [a, a, tcp, hidden, b, c],
+        (route) => route.host,
+        peerHints: [foreign, hidden],
+        priorFailures: attempt,
+      );
+      final first = plan(0);
+      expect(first.primaries, {hidden, b});
+      expect(first.fallback, {hidden: a});
+      expect(first.pins, {hidden: 'a', a: 'a', b: 'b'});
+      final retry = plan(1);
+      expect(retry.primaries, {a, b});
+      expect(retry.fallback, {a: hidden});
+      final aliases = RelayUploadPlan(
+        [a, tcp, hidden],
+        (_) => 'relay',
+        peerHints: const [],
+        priorFailures: 0,
+      );
+      expect(aliases.primaries, {a});
+      expect(aliases.fallback, {a: tcp});
+    },
+  );
+
+  test(
+    'cleanup by a second address cannot delete the advertised relay copy',
+    () {
+      const first = PeerEndpoint(kind: PeerRouteKind.relay, host: 'a', port: 1);
+      const second = PeerEndpoint(
+        kind: PeerRouteKind.relay,
+        host: 'b',
+        port: 2,
+      );
+      final a = first.routeKey;
+      final b = second.routeKey;
+      final active =
+          LeftBlobs(
+              peerDeviceId: 'peer',
+              relays: {
+                a: (endpoint: first, key: 'one'),
+                b: (endpoint: second, key: 'one'),
+              },
+            )
+            ..note(a, 'present')
+            ..note(b, 'present')
+            ..note(b, 'abandoned');
+      final partial = active.takePartial({a});
+      expect(active.uploads, {
+        a: {'present'},
+      });
+      expect(partial.uploads, {
+        b: {'abandoned'},
+      });
+
+      final retry = LeftBlobs(
+        peerDeviceId: 'peer',
+        relays: {b: (endpoint: second, key: 'one')},
+      )..note(b, 'present');
+      retry.preserve(active);
+      expect(retry.uploads, isEmpty);
+      // Matching identities can narrow a deletion. They cannot grant it.
+      retry.include(active);
+      expect(retry.uploads, isEmpty);
     },
   );
 

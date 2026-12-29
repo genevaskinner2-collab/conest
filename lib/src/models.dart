@@ -5071,11 +5071,12 @@ class TransferSession {
   }
 
   factory TransferSession.fromJson(Map<String, dynamic> json) {
+    final attachment = AttachmentDescriptor.fromJson(
+      json['attachment'] as Map<String, dynamic>,
+    );
     return TransferSession(
       id: json['id'] as String,
-      attachment: AttachmentDescriptor.fromJson(
-        json['attachment'] as Map<String, dynamic>,
-      ),
+      attachment: attachment,
       recipientBinding: json.containsKey('recipientBinding')
           ? (json['recipientBinding'] is String ? json['recipientBinding'] as String : '')
           : null,
@@ -5083,7 +5084,10 @@ class TransferSession {
           .cast<String>(),
       state: TransferState.values.byName(json['state'] as String),
       completedChunks: json['completedRanges'] is List<dynamic>
-          ? _decodeChunkRanges(json['completedRanges'] as List<dynamic>)
+          ? _decodeChunkRanges(
+              json['completedRanges'] as List<dynamic>,
+              attachment,
+            )
           : (json['completedChunks'] as List<dynamic>? ?? const [])
                 .whereType<num>()
                 .map((value) => value.toInt())
@@ -5120,6 +5124,10 @@ class TransferSession {
   }
 }
 
+// Older readers reject long runs even for valid, larger descriptors.
+const _chunkRunSize = 8192;
+const _maxJournalChunks = 16384;
+
 List<List<int>> _encodeChunkRanges(List<int> chunks) {
   if (chunks.isEmpty) return const <List<int>>[];
   final sorted = chunks.toSet().toList()..sort();
@@ -5127,7 +5135,7 @@ List<List<int>> _encodeChunkRanges(List<int> chunks) {
   var start = sorted.first;
   var end = start;
   for (final value in sorted.skip(1)) {
-    if (value == end + 1) {
+    if (value == end + 1 && value - start < _chunkRunSize) {
       end = value;
       continue;
     }
@@ -5139,18 +5147,36 @@ List<List<int>> _encodeChunkRanges(List<int> chunks) {
   return ranges;
 }
 
-List<int> _decodeChunkRanges(List<dynamic> raw) {
+List<int> _decodeChunkRanges(
+  List<dynamic> raw,
+  AttachmentDescriptor attachment,
+) {
   final values = <int>[];
   for (final item in raw) {
     if (item is! List<dynamic> || item.length != 2) continue;
     final start = (item[0] as num?)?.toInt();
     final end = (item[1] as num?)?.toInt();
     if (start == null || end == null || start < 0 || end < start) continue;
-    if (end - start > 8192) {
+    final span = end - start;
+    if (span >= _maxJournalChunks - values.length) {
       throw const FormatException('Transfer chunk range is too large.');
     }
-    for (var value = start; value <= end; value++) {
-      values.add(value);
+    // A previous writer could emit one run for the whole attachment.
+    // Accept that form only when the descriptor accounts for the run.
+    if (span > _chunkRunSize) {
+      final count = attachment.effectiveChunkCount;
+      final size = attachment.sizeBytes;
+      final chunk = attachment.chunkSize;
+      if (end >= count ||
+          count > _maxJournalChunks ||
+          size <= 0 ||
+          chunk <= 0 ||
+          (size - 1) ~/ chunk != count - 1) {
+        throw const FormatException('Invalid transfer chunk range.');
+      }
+    }
+    for (var offset = 0; offset <= span; offset++) {
+      values.add(start + offset);
     }
   }
   return values;

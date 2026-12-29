@@ -209,6 +209,126 @@ void main() {
     },
   );
 
+  test(
+    'M29 owner merge refuses a late branch and an expired writer at append',
+    () async {
+      final graph = GroupFixture(groupId: 'offline-merge');
+      final id = graph.groupId;
+      final initial = await graph.record(
+        owner: owner,
+        author: owner,
+        deviceOnly: [carrier],
+      );
+      final spec = AccountSpec(account, view.current(account.id)!, [
+        desk,
+        phone,
+      ]);
+      final admitted = await graph.record(
+        owner: owner,
+        author: owner,
+        parents: [initial],
+        deviceOnly: [carrier],
+        accounts: [spec],
+      );
+      Future<GroupMembershipRecord> branch(String title, {bool drop = false}) =>
+          graph.record(
+            owner: owner,
+            author: owner,
+            parents: [admitted],
+            deviceOnly: [if (!drop) carrier],
+            removed: [if (drop) carrier.id],
+            title: title,
+            accounts: [spec],
+          );
+      final first = await branch('First');
+      final second = await branch('Second');
+      final third = await branch('Third', drop: true);
+      final vault = VaultStore(
+        vaultFileProvider: () async => File('${dir.path}/merge.vault'),
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File('${dir.path}/merge.key'),
+        ),
+      );
+      final journal = await vault.openGroupHistory(id);
+      for (final record in [initial, admitted, first, second]) {
+        await journal.append(record.proof);
+      }
+      final me = _identity(owner);
+      var stored = first.group;
+      var session = 0;
+      var replaceOnSave = false;
+      final coordinator = GroupHistoryCoordinator(
+        vault: vault,
+        identity: () => me,
+        group: (_) => stored,
+        lists: graph.lists,
+        persistLists: () async {
+          if (replaceOnSave) {
+            replaceOnSave = false;
+            session++;
+          }
+        },
+        send: (_, _, _) async => fail('Unexpected network'),
+        onMessage: (_, _) => fail('Unexpected projection'),
+        retainedMessages: (_) => const [],
+      );
+      addTearDown(coordinator.close);
+      Future<GroupOwnerMerge> proposal() async {
+        final captured = session;
+        return (await coordinator.ownerMerge(
+          id,
+          current: () => captured == session,
+        ))!;
+      }
+
+      Future<GroupHistoryEvent?> write(GroupOwnerMerge merge) =>
+          coordinator.prepareMembership(merge.group, merge: merge);
+      final old = await proposal();
+      expect(old.group.hasActiveMember(carrier.id), isTrue);
+      expect(
+        await coordinator.importMembership(id, third.proof.encode()),
+        GroupMembershipImport.accepted,
+      );
+      await expectLater(write(old), throwsStateError);
+      await expectLater(
+        coordinator.prepareMembership(old.group),
+        throwsStateError,
+      );
+      final expiring = await proposal();
+      expect(expiring.group.membershipVersion, old.group.membershipVersion);
+      await expectLater(
+        coordinator.prepareMembership(old.group, merge: expiring),
+        throwsStateError,
+      );
+      replaceOnSave = true;
+      await expectLater(write(expiring), throwsStateError);
+      expect(session, 1);
+      expect((await journal.authorHead(owner.id))?.eventId, third.id);
+      expect(await coordinator.hasConflict(id), isTrue);
+      final fresh = await proposal();
+      expect(fresh.members, contains(carrier.id));
+      final proof = await write(fresh);
+      final accepted = GroupMembershipRecord.fromEvent(proof!);
+      expect(
+        accepted.parents,
+        unorderedEquals([first.id, second.id, third.id]),
+      );
+      expect(accepted.group.hasActiveMember(carrier.id), isFalse);
+      expect(accepted.group.title, 'Third');
+      stored = accepted.group;
+      expect(await coordinator.hasConflict(id), isFalse);
+      await expectLater(write(fresh), throwsStateError);
+      final replay = await GroupHistoryReplica.restore(
+        journal: journal,
+        groupId: id,
+        localDeviceId: owner.id,
+        trustedOwner: owner.profile(),
+        lists: graph.lists,
+      );
+      expect(replay.membership.current?.id, proof.eventId);
+    },
+  );
+
   Future<GroupHistoryJournal> open(String name) async {
     final journal = await GroupHistoryJournal.open(
       file: File('${dir.path}/$name.journal'),

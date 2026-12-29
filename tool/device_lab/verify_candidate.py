@@ -29,19 +29,20 @@ MAX_EXPANDED = 1024**3
 # Keep these in sync with the production Dart adapters. Older libraries can
 # trigger compatibility fallbacks and invalidate native performance evidence.
 CORE = {'conest_' + name for name in """
-    build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 vault_append_rows_v2 saved_recovery_v1
-    scheduled_recovery_v1 cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 block_schedule_v1
-    block_choice_v1 block_hedge_v1 cable_probe_v1 cable_endpoint_v1 cable_outcome_v1
-    conversation_search_v1 conversation_preview_v1 discord_directory_v1 telegram_directory_v1 telegram_history_v1 telegram_dialogs_v1
-    conversation_delivery_v1 conversation_transition_v1 conversation_aggregate_v1
-    history_digest_v1 history_order_v1 history_ties_v1 history_service_v1 history_step_v1 history_window_v1 history_wait_v1 history_late_v1 history_cursor_v1
-    contact_cursor_v1 contact_held_v1 contact_inbox_space_v1 contact_link_v1
-    contact_page_v1 contact_page_v2 contact_roster_v1 sibling_protocols_v1
+    build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 vault_append_rows_v2 saved_recovery_v1 saved_creation_v1
+    scheduled_recovery_v1 cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 content_routes_v1 block_schedule_v1
+    block_choice_v1 block_hedge_v1 block_route_v1 block_relay_v1 cable_probe_v1 cable_endpoint_v1 cable_outcome_v1 cable_hints_v1
+    conversation_search_v1 conversation_preview_v1 discord_directory_v1 telegram_directory_v1 telegram_history_v1 telegram_dialogs_v1 telegram_delivery_v1 telegram_waveform_v1 telegram_unread_v1 telegram_sessions_v1 telegram_inbox_v1 telegram_invites_v1 telegram_bridge_v1 telegram_rules_v1 telegram_photo_v1 telegram_notices_v1
+    conversation_delivery_v1 conversation_transition_v1 conversation_aggregate_v1 conversation_admit_receipt_v1 conversation_edit_v1 conversation_reaction_v1 plain_matrix_v1 conversation_json_v1
+    history_digest_v1 history_read_v1 history_order_v1 history_ties_v1 history_service_v1 history_step_v1 history_window_v1 history_wait_v1 history_late_v1 history_cursor_v1 history_restore_v1
+    contact_cursor_v1 contact_held_v1 contact_inbox_space_v1 contact_link_v1 contact_lifecycle_v1 contact_notice_v1 contact_receipt_v1
+    contact_page_v1 contact_page_v2 contact_roster_v1 contact_turn_v1 sibling_protocols_v1
     settings_merge_v1 settings_next_v1 sync_pace_v1 sync_quota_permit_v1
-    sync_quota_v1 sync_quota_v2 sync_quota_day_v1 sync_resources_v1 sync_scope_v1 sync_queue_v1
-    receipt_next_v1 forward_batch_v1 holder_plan_v1 mesh_budget_v1 mesh_owner_v1 provider_claim_v1
+    sync_quota_v1 sync_quota_v2 sync_quota_day_v1 sync_resources_v1 sync_scope_v1 sync_preferences_v1 sync_queue_v1 sync_file_recovery_v1 sync_consent_v1
+    receipt_next_v1 receipt_retry_v1 receipt_settle_v1 read_through_v1 forward_batch_v1 holder_plan_v1 mesh_budget_v1 mesh_owner_v1 mesh_turn_v1 mesh_retire_v1 provider_claim_v1
     provider_plan_v1 provider_retry_v1 provider_dispatch_v1 group_owner_projection_v1 group_schedule_v1
-    group_admin_v1 group_deputy_v1 group_deputy_change_v1 group_departure_v1 group_signed_accounts_v1
+    group_admin_v1 group_deputy_v1 group_deputy_change_v1 group_device_admission_v1 group_resolution_v1 group_effective_heads_v1 group_departure_v1 group_signed_accounts_v1 group_account_change_v1
+    transfer_coverage_v1 transfer_checkpoint_us_v1
     attachment_block_apply_v2 attachment_source_release_v2 attachment_source_reserve_v2
     sealed_output_apply_v1 sealed_output_release_v1 sealed_output_reserve_v1
     sealed_output_take_v1 iroh_send_v3 iroh_start_v2 matrix_call matrix_next_event

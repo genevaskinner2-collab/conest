@@ -123,6 +123,54 @@ bool _accepts(
 }
 
 void main() {
+  test('M29 changes require the admission held by every signed parent', () {
+    final mode = Platform.environment['CONEST_GROUP_ACCOUNT_CHANGE_NATIVE'];
+    if (mode != null) {
+      expect(GroupAuthorityCore.isAccountChangeNative, mode == '1');
+    }
+    final prior = _account().entry;
+    final retained = prior.copyWith(admission: 'grant');
+    ({bool verifyFold, GroupAccountMember? limitedBy}) change(
+      GroupAccountMember entry, {
+      int holders = 16,
+      int? keys,
+      int? grants,
+      int folded = 0,
+      bool banned = false,
+    }) => classifySignedAccountChange(
+      entry: entry,
+      authority: prior,
+      parents: 16,
+      holders: holders,
+      matchingKeys: keys ?? holders,
+      matchingGrants: grants ?? (entry.admission == null ? 0 : holders),
+      folded: folded,
+      limited: true,
+      banned: banned,
+    );
+    expect(change(retained).limitedBy, same(prior));
+    expect(() => change(retained, keys: 15), throwsFormatException);
+    expect(() => change(retained, grants: 15), throwsFormatException);
+    expect(() => change(retained, holders: 15), throwsFormatException);
+    expect(change(prior, holders: 15).limitedBy, same(prior));
+    expect(
+      () => change(retained.copyWith(listDigest: 'other')),
+      throwsFormatException,
+    );
+    expect(
+      () => change(retained.copyWith(role: GroupAccountRole.admin)),
+      throwsFormatException,
+    );
+    final fold = retained.copyWith(upgrade: const {'proof': 'unchecked'});
+    expect(change(fold, holders: 0, folded: 1).verifyFold, isTrue);
+    expect(() => change(fold), throwsFormatException);
+    expect(() => change(fold, holders: 0, folded: 2), throwsFormatException);
+    expect(
+      () => change(fold, holders: 0, folded: 1, banned: true),
+      throwsFormatException,
+    );
+  });
+
   test('M29 signed account validator uses the selected library generation', () {
     final mode = Platform.environment['CONEST_SIGNED_ACCOUNTS_NATIVE'];
     if (mode != null) expect(GroupAuthorityCore.isSignedNative, mode == '1');

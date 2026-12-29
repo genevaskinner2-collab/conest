@@ -372,10 +372,16 @@ extension OwnContactRepair on MessengerController {
         : ProposalState.currentPreferred;
   }
 
-  String? _knownPage(Map<String, dynamic> state, int offset) {
+  // The wire stamp already covers the terminal bit. An unchanged reply
+  // has no rows to recompute it from, so retain that bit with the digest
+  // inside the vault. Older bare digests cause one full page refresh.
+  static final _pageProof = RegExp(r'^[01][0-9a-f]{64}$');
+
+  ({String stamp, bool end})? _knownPage(Map<String, dynamic> state, int offset) {
     final pages = state['pages'];
     final value = pages is Map ? pages['$offset'] : null;
-    return value is String && _hash.hasMatch(value) ? value : null;
+    if (value is! String || !_pageProof.hasMatch(value)) return null;
+    return (stamp: value.substring(1), end: value.startsWith('1'));
   }
 
   void _advertiseOwnCapabilities(ContactRecord peer) {
@@ -509,7 +515,7 @@ extension OwnContactRepair on MessengerController {
       'offset': 0,
       if (prior != null)
         for (final name in ['requestAt', 'sentAt', 'receivedAt'])
-          if (prior[name] is int) name: prior[name],
+          if (prior.containsKey(name)) name: prior[name],
     };
   }
 
@@ -524,14 +530,42 @@ extension OwnContactRepair on MessengerController {
     peer: next,
   };
 
+  // A sibling may ask us for a page while our own pull is being saved.
+  // Match only the reservation being used. The opposite direction has
+  // separate tickets and debits in the same encrypted peer record.
+  bool _sameRepairTurn(
+    Map<String, dynamic>? live,
+    Map<String, dynamic> expected, {
+    bool serving = false,
+  }) {
+    if (live == null || live['scope'] != expected['scope']) return false;
+    if (serving) {
+      return live['response'] == expected['response'] &&
+          live['sentAt'] == expected['sentAt'] &&
+          live['responseOffset'] == expected['responseOffset'] &&
+          live['responseBinding'] == expected['responseBinding'];
+    }
+    return live['ticket'] == expected['ticket'] &&
+        live['requestAt'] == expected['requestAt'] &&
+        live['receivedAt'] == expected['receivedAt'] &&
+        live['offset'] == expected['offset'] &&
+        live['binding'] == expected['binding'] &&
+        identical(live['pages'], expected['pages']);
+  }
+
   // Reserve the outgoing turn before another caller can offer it. Nothing
   // is sent until the debit is durable and still belongs to this link.
   Future<bool> _reserveContactTurn(
     String peer,
     Map<String, dynamic> prior,
-    Map<String, dynamic> next,
-  ) async {
+    Map<String, dynamic> next, {
+    bool serving = false,
+  }) async {
     final owner = _contactApprovalOwner;
+    final scope = _historyScope(peer);
+    if (owner == null || scope == null || scope != next['scope']) return false;
+    final live = _repairState(peer, scope);
+    if (!_sameRepairTurn(live, prior, serving: serving)) return false;
     final states = _repairStates(_snapshot, peer, next);
     if (states.length > maxAccountDevices) return false;
     _snapshot = _snapshot.copyWith(contactRepair: states);
@@ -546,18 +580,20 @@ extension OwnContactRepair on MessengerController {
       }
       rethrow;
     }
-    return identical(owner, _contactApprovalOwner) &&
-        identical(_snapshot.contactRepair[peer], next) &&
-        _repairAllowed(peer) &&
-        next['scope'] == _historyScope(peer);
+    return _repairAllowed(peer) &&
+        identical(owner, _contactApprovalOwner) &&
+        next['scope'] == _historyScope(peer) &&
+        _sameRepairTurn(_snapshot.contactRepair[peer], next, serving: serving);
   }
 
   Future<void> _pullContacts(String peer) async {
     if (!_repairAllowed(peer)) return;
     final scope = _historyScope(peer);
     if (scope == null) return;
-    final state = _repairState(peer, scope);
+    final owner = _contactApprovalOwner;
     final now = _now().millisecondsSinceEpoch;
+    if (!identical(owner, _contactApprovalOwner)) return;
+    final state = _repairState(peer, scope);
     final binding = _mutationBinding(peer);
     final offset = ContactCore.cursor(
       ContactTurn.pull,
@@ -576,7 +612,7 @@ extension OwnContactRepair on MessengerController {
       'offset': offset,
       'binding': binding,
     };
-    final known = binding == null ? null : _knownPage(state, offset);
+    final known = binding == null ? null : _knownPage(state, offset)?.stamp;
     if (!await _reserveContactTurn(peer, state, next)) return;
     _syncToOwnDevices({
       'type': _contactPull,
@@ -677,22 +713,33 @@ extension OwnContactRepair on MessengerController {
     }
     final scope = _historyScope(peer);
     if (scope == null || scope != event['scope']) return false;
-    final state = _repairState(peer, scope);
+    final owner = _contactApprovalOwner;
     final now = _now().millisecondsSinceEpoch;
-    final at = state[event['type'] == _contactPull ? 'requestAt' : 'sentAt'];
+    if (!identical(owner, _contactApprovalOwner) || scope != _historyScope(peer)) return false;
+    final state = _repairState(peer, scope);
+    final pull = event['type'] == _contactPull;
     final binding = event['binding'];
-    if (ContactCore.cursor(
-          ContactTurn.retry, now, at, null, offset, binding != null,
+    if (binding != null && binding != _mutationBinding(peer)) return false;
+    if (state[pull ? 'ticket' : 'response'] != event['ticket']) return false;
+    // Older response journals had no explicit range. Their original
+    // projection and receipt still have to match below.
+    final legacy = !pull && !state.containsKey('responseOffset') &&
+        !state.containsKey('responseBinding');
+    if (!legacy && binding != state[pull ? 'binding' : 'responseBinding']) return false;
+    if (ContactCore.finish(
+          now: now,
+          debit: state[pull ? 'requestAt' : 'sentAt'],
+          offset: offset,
+          reserved: legacy ? offset : state[pull ? 'offset' : 'responseOffset'],
+          mutations: binding != null,
         ) == null) {
       return false;
     }
-    if (binding != null && binding != _mutationBinding(peer)) return false;
-    if (event['type'] == _contactPull) {
-      return binding == state['binding'] &&
-          state['ticket'] == event['ticket'] &&
-          state['offset'] == offset;
+    if (pull) {
+      final known = event['known'];
+      return known == null ||
+          (binding != null && known == _knownPage(state, offset)?.stamp);
     }
-    if (state['response'] != event['ticket']) return false;
     final same = event['same'];
     final rows = event['items'];
     if (rows is! List ||
@@ -730,18 +777,24 @@ extension OwnContactRepair on MessengerController {
         scope == null) {
       return;
     }
-    final state = _repairState(peer, scope);
     final now = _now().toUtc();
     final ms = now.millisecondsSinceEpoch;
     if (!current()) return;
+    final state = _repairState(peer, scope);
     if (event['type'] == _contactPull) {
       if (ContactCore.cursor(
             ContactTurn.serve, ms, state['sentAt'], null, offset, binding != null,
           ) == null) {
         return;
       }
-      final next = {...state, 'response': ticket, 'sentAt': ms};
-      if (!await _reserveContactTurn(peer, state, next) || !current()) return;
+      final next = {
+        ...state,
+        'response': ticket,
+        'sentAt': ms,
+        'responseOffset': offset,
+        'responseBinding': binding,
+      };
+      if (!await _reserveContactTurn(peer, state, next, serving: true) || !current()) return;
       if (binding != null && binding != _mutationBinding(peer)) return;
       final (:items, :end) = _projectContacts(offset, binding != null);
       final stamp = binding == null
@@ -786,13 +839,20 @@ extension OwnContactRepair on MessengerController {
     final removals = _snapshot.contactRemovalTombstones;
     final drafts = _snapshot.contactProposals;
     final stamp = event['stamp'];
+    if (stamp != null && (stamp is! String || !_hash.hasMatch(stamp))) return;
+    if (event['same'] != null && event['same'] is! bool) return;
     final same = event['same'] == true;
-    if (binding != null) {
-      if (stamp is! String || !_hash.hasMatch(stamp)) return;
-      if (same) {
-        if (rows.isNotEmpty || stamp != _knownPage(state, offset)) return;
-      }
-    } else if (same || stamp != null) {
+    final proof = same ? _knownPage(state, offset) : null;
+    final end = event['end'] as bool;
+    if (!ContactCore.receipt(
+      offset: offset,
+      count: rows.length,
+      mutations: binding != null,
+      stamped: stamp != null,
+      same: same,
+      end: end,
+      rememberedEnd: stamp == proof?.stamp ? proof?.end : null,
+    )) {
       return;
     }
     if (held.length > _slots || drafts.length > _slots) return;
@@ -864,7 +924,7 @@ extension OwnContactRepair on MessengerController {
     // Validate every row before re-encoding the page for a receipt.
     if (binding != null &&
         !same &&
-        stamp != _historyStamp([binding, offset, event['end'], rows])) {
+        stamp != _historyStamp([binding, offset, end, rows])) {
       return;
     }
     if (!_recordReceivedPage(_contactByDeviceId(peer)!, utf8.encode(jsonEncode(event)).length)) return;
@@ -940,8 +1000,18 @@ extension OwnContactRepair on MessengerController {
       for (final row in changes.entries)
         if (observed[row.key] == null && row.value != null) row.key,
     };
-    final next = {
-      ...state,
+    final progress = ContactCore.finish(
+      now: ms,
+      debit: requestAt,
+      received: state['receivedAt'],
+      offset: offset,
+      reserved: state['offset'],
+      mutations: binding != null,
+      end: end,
+      deferred: retryPage,
+    );
+    if (progress == null) return;
+    final updates = {
       if (binding != null)
         'pages': {
           if (state['pages'] case final Map pages)
@@ -950,19 +1020,15 @@ extension OwnContactRepair on MessengerController {
                   e.key != '$offset' &&
                   (e.key as String).length <= 4 &&
                   e.value is String &&
-                  _hash.hasMatch(e.value as String))
+                  _pageProof.hasMatch(e.value as String))
                 e.key as String: e.value as String,
           // Revisit deferred rows when space opens up or an invitation
           // expires. A receipt would suppress that page indefinitely.
-          if (!retryPage) '$offset': stamp,
+          if (progress.remember) '$offset': '${end ? 1 : 0}$stamp',
         },
       'receivedAt': ms,
-      'offset':
-          event['end'] == true ||
-              offset + _count >= (binding == null ? _slots : 2 * _slots)
-          ? 0
-          : offset + _count,
-    }..remove('ticket');
+      'offset': progress.offset,
+    };
     bool authorized() {
       if (!identical(owner, _contactApprovalOwner) ||
           !current() ||
@@ -975,7 +1041,7 @@ extension OwnContactRepair on MessengerController {
                 (r) => changes.containsKey(r.senderDeviceId),
               )) ||
           !identical(removals, _snapshot.contactRemovalTombstones) ||
-          !identical(state, _snapshot.contactRepair[peer]) ||
+          !_sameRepairTurn(_snapshot.contactRepair[peer], state) ||
           _snapshot.contacts.length + adding.length > _slots) {
         return false;
       }
@@ -999,6 +1065,8 @@ extension OwnContactRepair on MessengerController {
         binding != null,
       ) != null,
       apply: (source) {
+        // Preserve a sibling response reserved during the local commit.
+        final next = {...source.contactRepair[peer]!, ...updates}..remove('ticket');
         final states = _repairStates(source, peer, next);
         if (states.length > maxAccountDevices) {
           throw StateError('Too many contact repair sources.');

@@ -3,15 +3,135 @@ import 'dart:async';
 import 'discord_directory.dart';
 import 'discord_oauth.dart';
 
-/// One local profile's browser grant. Logout, going offline, or changing the
-/// vault discards the entire in-memory session, including any refresh token.
+/// Discord browser grants owned by one open Conest profile. A parked
+/// account keeps its own in-memory directory and client, but cannot make
+/// requests. Only an explicit switch activates it again.
+final class DiscordAccounts {
+  DiscordAccounts({
+    required this.canConnect,
+    required this.changed,
+    DiscordConnection Function()? connection,
+    DiscordSessionStore? store,
+  }) : _connection = connection,
+       _store = store;
+
+  final bool Function() canConnect;
+  final void Function() changed;
+  final DiscordConnection Function()? _connection;
+  final DiscordSessionStore? _store;
+
+  bool get savedDamaged => _store?.damaged == true;
+  bool get canRemember => _store != null && !savedDamaged;
+  Iterable<DiscordSavedLogin> get saved =>
+      (_store?.saved ?? const <DiscordSavedLogin>[]).where(
+        (entry) =>
+            entry.userId != _current.directory?.userId &&
+            !_parked.containsKey(entry.userId),
+      );
+  final _parked = <String, DiscordAccount>{};
+  late DiscordAccount _current = _newAccount();
+  bool _disposed = false;
+
+  DiscordAccount get current => _current;
+  bool get signedIn => _parked.isNotEmpty || _current.directory != null;
+  Iterable<DiscordDirectory> get others =>
+      _parked.values.map((account) => account.directory!);
+
+  DiscordAccount _newAccount() {
+    late final DiscordAccount account;
+    account = DiscordAccount(
+      connection: _connection,
+      store: _store,
+      canConnect: () =>
+          !_disposed && identical(_current, account) && canConnect(),
+      changed: () {
+        if (_disposed || !identical(_current, account)) return;
+        // A reauthorization may return the same person with a different
+        // grant. Replace it atomically, never union the two sets of scopes.
+        final id = account.directory?.userId;
+        if (id != null) _parked.remove(id)?.dispose();
+        changed();
+      },
+    );
+    return account;
+  }
+
+  bool _canSwitch(Object owner) =>
+      !_disposed &&
+      identical(owner, _current.selection) &&
+      !_current.busy &&
+      canConnect();
+
+  void add(Object owner) {
+    if (!_canSwitch(owner) || _current.directory == null) return;
+    _activate(_newAccount());
+  }
+
+  void select(Object owner, DiscordDirectory target) {
+    if (!_canSwitch(owner)) return;
+    final next = _parked[target.userId];
+    if (next == null || !identical(next.directory, target)) return;
+    _parked.remove(target.userId);
+    _activate(next);
+  }
+
+  void _activate(DiscordAccount next) {
+    final previous = _current;
+    final id = previous.directory?.userId;
+    if (id == null) {
+      previous.dispose();
+    } else {
+      previous._selection = Object();
+      _parked[id] = previous;
+    }
+    // Returning to A after A -> B must not reactivate A's old route.
+    next._selection = Object();
+    _current = next;
+    changed();
+  }
+
+  Future<void> signOutAll(Object owner) async {
+    if (_disposed ||
+        !identical(owner, _current.selection) ||
+        _current._committing) {
+      return;
+    }
+    retire();
+    if (_store == null) {
+      changed();
+    } else {
+      await _current._forget(null);
+    }
+  }
+
+  void retire() {
+    _current.dispose();
+    for (final account in _parked.values) {
+      account.dispose();
+    }
+    _parked.clear();
+    _store?.retire();
+    if (!_disposed) _current = _newAccount();
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    retire();
+  }
+}
+
+/// One local profile's browser grant. Going offline or changing vaults
+/// retires the in-memory session. Explicit logout also forgets the grant.
 /// The bot carrier, dormant account and preview stores are never consulted.
 final class DiscordAccount {
   DiscordAccount({
     required this.canConnect,
     required this.changed,
     DiscordConnection Function()? connection,
-  }) : _connection = connection ?? DiscordConnection.new;
+    DiscordSessionStore? store,
+  }) : _connection = connection ?? DiscordConnection.new,
+       _store = store;
 
   static const applicationId = String.fromEnvironment(
     'CONEST_DISCORD_CLIENT_ID',
@@ -21,6 +141,13 @@ final class DiscordAccount {
   final bool Function() canConnect;
   final void Function() changed;
   final DiscordConnection Function() _connection;
+  final DiscordSessionStore? _store;
+  DiscordSavedLogin? _saved;
+  bool _remember = false;
+  bool _committing = false;
+
+  bool get committing => _committing;
+  bool get remembered => _saved != null;
 
   Object _selection = Object();
   DiscordConnection? _active;
@@ -42,6 +169,9 @@ final class DiscordAccount {
     _selection = Object();
     final retired = _active;
     _active = null;
+    _remember = false;
+    _committing = false;
+    _saved = null;
     _directory = null;
     _readConnections = false;
     _busy = false;
@@ -54,10 +184,85 @@ final class DiscordAccount {
     retire();
   }
 
-  void disconnect(Object owner) {
-    if (_disposed || !identical(owner, _selection)) return;
+  Future<void> disconnect(Object owner) async {
+    if (_disposed || _committing || !identical(owner, _selection)) return;
+    // Cancelling a resume keeps the saved login. Signing out of an
+    // established directory forgets it, including earlier grants for this ID.
+    final id = _directory?.userId;
+    final saved = id == null
+        ? null
+        : _store?.saved.where((s) => s.userId == id).firstOrNull;
     retire();
-    changed();
+    if (saved == null) {
+      changed();
+    } else {
+      await _forget(saved);
+    }
+  }
+
+  Future<void> forget(Object owner, DiscordSavedLogin entry) async {
+    if (_disposed ||
+        _busy ||
+        !identical(owner, _selection) ||
+        _store?.saved.contains(entry) != true ||
+        _directory != null) {
+      return;
+    }
+    await _forget(entry);
+  }
+
+  Future<void> _forget(DiscordSavedLogin? entry) async {
+    final owner = _selection;
+    bool current() => !_disposed && identical(owner, _selection);
+    _error = null;
+    _busy = true;
+    _committing = true;
+    try {
+      changed();
+      if (!current()) return;
+      if (entry == null) {
+        await _store!.clear(current);
+      } else {
+        await _store!.replace(entry, null, current);
+      }
+    } catch (_) {
+      if (current()) _error = DiscordSignInError.storage;
+    } finally {
+      if (current()) {
+        _committing = false;
+        _busy = false;
+        changed();
+      }
+    }
+  }
+
+  Future<void> resume(
+    Object owner,
+    DiscordSavedLogin saved, {
+    required bool acceptedRisk,
+  }) async {
+    if (!acceptedRisk ||
+        _disposed ||
+        _busy ||
+        _active != null ||
+        !identical(owner, _selection) ||
+        !canConnect() ||
+        _store?.saved.contains(saved) != true) {
+      return;
+    }
+    final client = _connection();
+    if (client is! DiscordPersistentConnection) {
+      client.close();
+      _error = DiscordSignInError.storage;
+      changed();
+      return;
+    }
+    _active = client;
+    _selection = Object();
+    _readConnections = saved.connections;
+    _saved = saved;
+    _remember = true;
+    await _run((_) => client.resume(saved));
   }
 
   Future<void> connect({
@@ -66,6 +271,7 @@ final class DiscordAccount {
     required bool acceptedRisk,
     required DiscordBrowser open,
     bool includeConnections = false,
+    bool remember = false,
   }) async {
     if (!acceptedRisk ||
         _disposed ||
@@ -73,12 +279,14 @@ final class DiscordAccount {
         _active != null ||
         !identical(_selection, owner) ||
         !canConnect() ||
+        (remember && (_store == null || _store.damaged)) ||
         !validDiscordApplicationId(clientId)) {
       return;
     }
     _active = _connection();
     _selection = Object();
     _readConnections = includeConnections;
+    _remember = remember;
     await _run(
       (client) => client.authorize(
         clientId,
@@ -117,26 +325,61 @@ final class DiscordAccount {
     return result;
   }
 
+  Future<void> _checkpoint(
+    DiscordSavedLogin saved,
+    bool Function() current,
+  ) async {
+    if (!current() || !canConnect()) throw DiscordSignInError.cancelled;
+    final expected = _directory?.userId ?? _saved?.userId;
+    if ((expected != null && saved.userId != expected) ||
+        saved.connections != _readConnections) {
+      throw DiscordSignInError.invalid;
+    }
+    final store = _store!;
+    _committing = true;
+    try {
+      changed();
+      await store.replace(_saved, saved, () => current() && canConnect());
+      if (!current()) return;
+      _saved = store.saved.singleWhere((s) => s.userId == saved.userId);
+    } catch (_) {
+      throw DiscordSignInError.storage;
+    } finally {
+      if (current()) {
+        _committing = false;
+        changed();
+      }
+    }
+  }
+
   Future<T?> _run<T>(
     Future<T> Function(DiscordConnection client) action,
   ) async {
     final client = _active;
     final owner = _selection;
-    if (_disposed || _busy || client == null) return null;
+    if (_disposed || _busy || client == null || !canConnect()) return null;
     bool current() => !_disposed && identical(owner, _selection);
     _busy = true;
     _error = null;
     try {
       changed();
       if (!current() || !canConnect()) return null;
+      if (_remember) {
+        if (client is! DiscordPersistentConnection) {
+          throw DiscordSignInError.storage;
+        }
+        client.onVerified = (saved) => _checkpoint(saved, current);
+      }
       final value = await action(client);
       if (!current() || !canConnect()) return null;
       if (value is DiscordDirectory) {
-        if (_directory != null && _directory!.userId != value.userId) {
+        final expected = _directory?.userId ?? _saved?.userId;
+        if (expected != null && expected != value.userId) {
           throw DiscordSignInError.invalid;
         }
-        _directory = value;
       }
+      if (_remember && _saved == null) throw DiscordSignInError.storage;
+      if (value is DiscordDirectory) _directory = value;
       return value;
     } catch (error) {
       if (!current()) return null;
@@ -158,6 +401,7 @@ final class DiscordAccount {
       }
       return null;
     } finally {
+      if (client is DiscordPersistentConnection) client.onVerified = null;
       if (current()) {
         if (!canConnect()) retire();
         _busy = false;

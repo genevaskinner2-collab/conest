@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
-
 import 'provider.dart';
+import 'provider_digest.dart';
 
 /// Dormant, single-use GET. A fresh reader requires fresh authorization.
 /// Cancel on revocation. No slot URL or partial bytes enter a checkpoint.
@@ -115,14 +113,9 @@ final class XmppSlotRead {
     }
     if (!authorized() || offset != length) return null;
     _close();
-    final hash = length <= 64 * 1024
-        ? _hash(bytes)
-        : await _backgroundHash(bytes);
+    final hash = length <= ProviderDigest.inlineLimit
+        ? ProviderDigest.name(bytes)
+        : await ProviderDigest.onWorker(bytes);
     return hash == descriptor.digest ? bytes : null;
   }
-
-  static String _hash(Uint8List bytes) => sha256.convert(bytes).toString();
-
-  static Future<String> _backgroundHash(Uint8List bytes) =>
-      Isolate.run(() => _hash(bytes));
 }

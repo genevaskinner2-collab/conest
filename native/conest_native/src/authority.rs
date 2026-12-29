@@ -1,4 +1,4 @@
-use conest_core::authority::{Account, DeputyChange, Projection, Roles};
+use conest_core::authority::{Account, DeputyChange, DeviceEvidence, Projection, Roles};
 
 /// One leaf call per attempted deputy change. Device masks are 16 bits.
 /// -1 means malformed input, 0 means no authority. A grant carries the
@@ -86,6 +86,70 @@ pub extern "C" fn conest_group_deputy_change_v1(
     i64::from(before.permits_deputy_change(account, (roles >> 32) as u16, change))
 }
 
+/// At most 16 live certificates. Three result masks select their current
+/// identities, retained identities and pending owner decisions.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_device_admission_v1(
+    listed: i64,
+    revoked: i64,
+    excluded: i64,
+    approved: i64,
+    known: i64,
+    matches: i64,
+    flags: i64,
+) -> i64 {
+    if (listed | revoked | excluded | approved | known | matches) >> 16 != 0
+        || !(0..=3).contains(&flags)
+    {
+        return -1;
+    }
+    DeviceEvidence {
+        listed: listed as u16,
+        revoked: revoked as u16,
+        excluded: excluded as u16,
+        approved: approved as u16,
+        known: known as u16,
+        matches: matches as u16,
+    }
+    .classify(flags & 1 != 0, flags & 2 != 0)
+    .map_or(-1, |grant| {
+        i64::from(grant.current)
+            | (i64::from(grant.retained) << 16)
+            | (i64::from(grant.pending) << 32)
+    })
+}
+
+/// An ordinal DAG with no profile data. -1 rejects a malformed graph.
+///
+/// # Safety
+/// The caller lends exactly `len` initialized, aligned u32 values until
+/// this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_resolution_v1(input: *const u32, len: usize) -> i32 {
+    use conest_core::authority::{RESOLUTION_WORDS, resolution};
+    if input.is_null() || !input.is_aligned() || !(5..=RESOLUTION_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller supplies the initialized slice and length above.
+    resolution(unsafe { std::slice::from_raw_parts(input, len) }).map_or(-1, |id| id as i32)
+}
+
+/// Return the one-bit-per-head effective branch mask, or -1 on invalid input.
+///
+/// # Safety
+/// The caller lends exactly `len` initialized, aligned u32 values until
+/// this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_effective_heads_v1(input: *const u32, len: usize) -> i32 {
+    use conest_core::authority::{RESOLUTION_WORDS, effective_heads};
+    if input.is_null() || !input.is_aligned() || !(5..=RESOLUTION_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller supplies the initialized slice and length above.
+    effective_heads(unsafe { std::slice::from_raw_parts(input, len) })
+        .map_or(-1, |mask| mask as i32)
+}
+
 /// All active roles of both signed groups fit in 32 positions. A single
 /// bounded command covers all additions, removals and retained roles.
 #[unsafe(no_mangle)]
@@ -128,6 +192,18 @@ pub extern "C" fn conest_group_admin_v1(
 #[cfg(test)]
 mod tests {
     use super::conest_group_admin_v1 as edit;
+    use super::conest_group_device_admission_v1 as admit;
+
+    #[test]
+    fn device_admission_keeps_all_sixteen_positions_and_rejects_bad_flags() {
+        assert_eq!(admit(65535, 2, 4, 1, 0, 0, 1), 1 | (65528 << 32));
+        assert_eq!(admit(65535, 2, 4, 1, 32769, 1, 0), 1 | (32768 << 16));
+        assert_eq!(admit(65535, 2, 4, 1, 32769, 1, 2), 0);
+        assert_eq!(admit(65535, 2, 4, 1, 32769, 1, 4), -1);
+        assert_eq!(admit(65535, 2, 4, 1, -1, 1, 0), -1);
+        assert_eq!(admit(65536, 2, 4, 1, 0, 1, 0), -1);
+        assert_eq!(admit(1, 0, 0, 0, 0, 1, 0), -1);
+    }
     use super::conest_group_deputy_change_v1 as change;
     use super::conest_group_deputy_v1 as elect;
 
@@ -146,6 +222,36 @@ mod tests {
         assert_eq!(change(all, old, account, proposal, new | 1 << 48, 0, 3), -1);
         assert_eq!(change(all, old, account, -1, new, 0, 3), -1);
         assert_eq!(change(all ^ 1, old, account, proposal, new, 0, 3), -1);
+    }
+
+    #[test]
+    fn resolution_abi_rejects_invalid_lengths_and_null() {
+        let words = [3_u32, 2, 33, 0, 33, 0, 0];
+        // SAFETY: valid slice and prefixes. A null pointer is rejected
+        // before any borrow.
+        unsafe {
+            assert_eq!(
+                super::conest_group_resolution_v1(words.as_ptr(), words.len()),
+                1
+            );
+            assert_eq!(
+                super::conest_group_resolution_v1(words.as_ptr(), words.len() - 1),
+                -1
+            );
+            assert_eq!(super::conest_group_resolution_v1(std::ptr::null(), 7), -1);
+        }
+    }
+
+    #[test]
+    fn effective_heads_abi_preserves_mask_order() {
+        use super::conest_group_effective_heads_v1 as heads;
+        let words = [3_u32, 2, 97, 0, 33, 0, 0];
+        // SAFETY: valid slice and prefix. Null is rejected before use.
+        unsafe {
+            assert_eq!(heads(words.as_ptr(), words.len()), 2);
+            assert_eq!(heads(words.as_ptr(), words.len() - 1), -1);
+            assert_eq!(heads(std::ptr::null(), 7), -1);
+        }
     }
 
     #[test]

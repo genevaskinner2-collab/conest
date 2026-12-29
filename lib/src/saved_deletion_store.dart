@@ -202,6 +202,36 @@ class _SavedIndex {
     return true;
   }
 
+  // The vault can be older than a committed deletion. A retry of its old
+  // Saved copy would re-publish precisely the note suppressed on open.
+  // Only a single, identified Saved send is safe to remove wholesale.
+  bool _deletedCopy(PendingAckDelivery entry, String owner) {
+    final payload = entry.payload;
+    if (entry.kind != PendingAckKind.accountSync ||
+        payload == null ||
+        payload.kind != 'account_sync' ||
+        payload.messageId != entry.acknowledgedMessageId ||
+        payload.conversationId != entry.conversationId) {
+      return false;
+    }
+    final text = payload.plaintext;
+    if (!text.contains('"sent"')) return false;
+    try {
+      final bundle = jsonDecode(text);
+      if (bundle is! Map || bundle.length != 1) return false;
+      final events = bundle['events'];
+      if (events is! List || events.length != 1) return false;
+      final copy = events.single;
+      return copy is Map &&
+          copy['type'] == 'sent' &&
+          (copy['chat'] == 'saved' || copy['chat'] == owner) &&
+          copy['payload'] is String &&
+          ids.contains(copy['id']);
+    } on FormatException {
+      return false;
+    }
+  }
+
   VaultSnapshot filter(VaultSnapshot snapshot) {
     if (ids.isEmpty) return snapshot;
     final me = snapshot.identity!;
@@ -219,9 +249,18 @@ class _SavedIndex {
       changed ??= snapshot.conversations.toList();
       changed[i] = chat.copyWith(messages: kept);
     }
-    return changed == null
+    final pending = snapshot.pendingAckDeliveries;
+    List<PendingAckDelivery>? kept;
+    for (var i = 0; i < pending.length; i++) {
+      if (_deletedCopy(pending[i], me.deviceId)) {
+        kept ??= pending.sublist(0, i);
+      } else {
+        kept?.add(pending[i]);
+      }
+    }
+    return changed == null && kept == null
         ? snapshot
-        : snapshot.copyWith(conversations: changed);
+        : snapshot.copyWith(conversations: changed, pendingAckDeliveries: kept);
   }
 }
 
@@ -686,13 +725,33 @@ extension SavedDeletionStore on VaultStore {
         await _hasSavedReceipt(file) ||
         await Directory('${file.path}.saved').exists() ||
         await Directory('${file.path}.saved-bound').exists();
+    final opening = await _SavedCreation.pending(file);
+    if (enrollFreshSavedProfiles && me == null && opening == null) {
+      await _SavedCreation.requireUnclaimed(file);
+    }
+    final creation = SavedCreationPlan.resolve(
+      sandbox: enrollFreshSavedProfiles,
+      protected: _protectedRestore,
+      hasVault: me != null || await _savedVaultPresent(file),
+      identity: me != null,
+      evidence: found,
+      pending: opening != null,
+      live: unverified || _savedIndex != null || _storedSavedIndex != null,
+    );
+    if (creation == SavedCreation.lock) throw SavedRecoveryRequired();
+    if (creation == SavedCreation.resume) {
+      return _resumeSavedCreation(file, opening!);
+    }
+    _savedEnrollmentPath = creation == SavedCreation.eligible ? file.absolute.path : null;
     if (me == null) {
       if (found) throw SavedRecoveryRequired();
-      _canEnrollSaved = true;
+      _canEnrollSaved = _savedEnrollmentPath != null || enableSavedDeletionTrial;
       _savedLocked = false;
       _savedIndex = _storedSavedIndex = null;
       _savedProfile = null;
-      _checkedVaultPath = null;
+      _checkedVaultPath = enrollFreshSavedProfiles && !_canEnrollSaved
+          ? file.absolute.path
+          : null;
       return snapshot;
     }
     final owner = _SavedIndex.scope(me);
@@ -734,6 +793,14 @@ extension SavedDeletionStore on VaultStore {
           }
         }
       }
+      if (opening != null) {
+        final (initial, empty) = await _readSavedCreation(opening);
+        if (loaded == null || marker == null ||
+            me.createdAt != initial.identity!.createdAt ||
+            !loaded.covers(empty)) {
+          throw SavedRecoveryRequired();
+        }
+      }
       if (loaded != null) {
         final current = await files!.verifyReceipt(
           loaded,
@@ -747,6 +814,7 @@ extension SavedDeletionStore on VaultStore {
         if (repair) await files.persist(loaded);
         if (!current) await files.publishReceipt(loaded);
         await _retireFounderIndex(loaded, me);
+        if (opening != null) await opening.delete();
       }
       _founderMarker = null;
       _joiningSavedFrom = null;
@@ -781,7 +849,7 @@ extension SavedDeletionStore on VaultStore {
     }
     if (index == null &&
         !_protectedRestore &&
-        enableSavedDeletionTrial &&
+        (enableSavedDeletionTrial || _savedEnrollmentPath != null) &&
         _canEnrollSaved) {
       index = _SavedIndex.empty(_SavedIndex.scope(me));
       _savedIndex = index;
@@ -798,6 +866,7 @@ extension SavedDeletionStore on VaultStore {
     if ((index == null &&
             (_protectedRestore ||
                 enableSavedDeletionTrial ||
+                (enrollFreshSavedProfiles && _checkedVaultPath == null) ||
                 snapshot.savedDeletionMarker != null)) ||
         (index != null && !index.matches(me))) {
       throw SavedRecoveryRequired();
@@ -989,5 +1058,231 @@ extension SavedDeletionStore on VaultStore {
     await files.persist(index);
     if (!current && !upgrading) await files.publishReceipt(index);
     _storedSavedIndex = index;
+  }
+}
+
+// This intent is written once, before the first sidecar. It is not a
+// vault backup. Its authenticated payload has a distinct top-level shape
+// and includes the exact first empty sequence, never a later snapshot.
+abstract final class _SavedCreation {
+  static const _kind = 'conest.saved.creation.v1';
+  static File target(File file) => File('${file.path}.saved-opening');
+
+  // The key can also open a second profile path on the same host. Bind only
+  // this short-lived creation intent, never the portable recovery set.
+  static String _location(String path) {
+    final target = path.endsWith('.tmp')
+        ? path.substring(0, path.length - 4)
+        : path;
+    return hashes.sha256.convert(utf8.encode(target)).toString();
+  }
+
+  static Future<void> requireUnclaimed(File file) async {
+    // A staged vault with no opening intent may belong to another writer.
+    // Once our authenticated intent exists, a partial primary is expected.
+    final temporary = File('${file.path}.tmp');
+    if (await temporary.exists() ||
+        await FileSystemEntity.isLink(temporary.path)) {
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  static Future<File?> pending(File file) async {
+    final path = target(file).path;
+    File? result;
+    for (final suffix in ['', '.tmp']) {
+      final item = File('$path$suffix');
+      final type = await FileSystemEntity.type(item.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type != FileSystemEntityType.file || result != null) {
+        throw SavedRecoveryRequired();
+      }
+      result = item;
+    }
+    return result;
+  }
+
+  static Future<void> write(
+    (String, List<int>, List<Object>, Map<String, dynamic>) args,
+  ) async {
+    final (path, key, initial, snapshot) = args;
+    final clear = utf8.encode(
+      jsonEncode([_kind, _location(path), initial, snapshot]),
+    );
+    try {
+      if (clear.length > VaultEnvelope.maxClear) throw SavedRecoveryRequired();
+      final sealed = await VaultEnvelope.encode(
+        clear,
+        key: key,
+        nonce: _secureRandomBytes(12),
+      );
+      final tmp = File('$path.tmp');
+      await VaultStore._writeBytesFlushed(tmp, sealed);
+      await VaultStore._atomicReplace(tmp, File(path));
+    } finally {
+      clear.fillRange(0, clear.length, 0);
+    }
+  }
+
+  static Future<(VaultSnapshot, _SavedIndex)> read(
+    (String, List<int>) args,
+  ) async {
+    final file = File(args.$1);
+    if (await file.length() > VaultEnvelope.maxClear * 2) {
+      throw SavedRecoveryRequired();
+    }
+    final clear = await VaultEnvelope.decode(
+      await file.readAsBytes(),
+      key: args.$2,
+    );
+    final Object? raw;
+    try {
+      raw = jsonDecode(utf8.decode(clear));
+    } finally {
+      clear.fillRange(0, clear.length, 0);
+    }
+    if (raw is! List ||
+        raw.length != 4 ||
+        raw.first != _kind ||
+        raw[1] != _location(file.absolute.path) ||
+        raw[3] is! Map<String, dynamic>) {
+      throw SavedRecoveryRequired();
+    }
+    final snapshot = VaultSnapshot.fromJson(raw[3]);
+    final me = snapshot.identity;
+    if (me == null) throw SavedRecoveryRequired();
+    final index = _SavedIndex.decode(
+      _SavedIndex.scope(me),
+      raw[2],
+      legacy: false,
+    );
+    if (index.generation != 1 ||
+        index.ids.isNotEmpty ||
+        snapshot.savedDeletionMarker != index.marker) {
+      throw SavedRecoveryRequired();
+    }
+    return (snapshot, index);
+  }
+
+  // A fresh creation has no earlier authorizations. Reject all unrelated,
+  // unreadable, advanced or extra evidence before publishing any repair.
+  static Future<void> checkInitial(
+    _SavedFiles files,
+    _SavedIndex initial,
+  ) async {
+    final allowed = <String, bool>{
+      for (final suffix in ['', '.tmp'])
+        for (final f in [files.primary, files.mirror, files.floor])
+          '${f.path}$suffix': f.path == files.floor.path,
+    };
+    for (final dir in [files.primary.parent, files.floor.parent]) {
+      final type = await FileSystemEntity.type(dir.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type != FileSystemEntityType.directory) throw SavedRecoveryRequired();
+      await for (final f in dir.list(followLinks: false)) {
+        final bound = allowed[f.path];
+        if (bound == null || f is! File) throw SavedRecoveryRequired();
+        final (raw, _) = await files.read(f, bound: bound, allowV1: false);
+        if (bound) {
+          initial.requireMarker(raw);
+        } else {
+          final other = _SavedIndex.decode(initial.owner, raw, legacy: false);
+          if (other.marker != initial.marker) throw SavedRecoveryRequired();
+        }
+      }
+    }
+  }
+}
+
+extension _SavedInstallation on VaultStore {
+  Future<File> _stageSavedCreation(
+    _SavedIndex index,
+    Map<String, dynamic> snapshot,
+  ) async {
+    final file = await _vaultFile();
+    if (file.absolute.path != _savedEnrollmentPath ||
+        !enrollFreshSavedProfiles ||
+        _protectedRestore ||
+        index.generation != 1 ||
+        index.ids.isNotEmpty ||
+        _storedSavedIndex != null ||
+        _savedLocked ||
+        await _SavedCreation.pending(file) != null ||
+        await _savedVaultPresent(file) ||
+        await _hasSavedReceipt(file) ||
+        await Directory('${file.path}.saved').exists() ||
+        await Directory('${file.path}.saved-bound').exists()) {
+      throw SavedRecoveryRequired();
+    }
+    await _SavedCreation.requireUnclaimed(file);
+    final target = _SavedCreation.target(file);
+    await compute(_SavedCreation.write, (
+      target.absolute.path,
+      await _readOrCreateVaultKey(),
+      index.body,
+      snapshot,
+    ), debugLabel: 'conest-saved-new');
+    return target;
+  }
+
+  Future<bool> _savedVaultPresent(File file) async {
+    for (final suffix in [
+      '',
+      '.bak',
+      '.replace-old',
+      '.bak.tmp',
+      '.recover.tmp',
+    ]) {
+      final kind = await FileSystemEntity.type(
+        '${file.path}$suffix',
+        followLinks: false,
+      );
+      if (kind != FileSystemEntityType.notFound) return true;
+    }
+    return false;
+  }
+
+  Future<(VaultSnapshot, _SavedIndex)> _readSavedCreation(File pending) async {
+    try {
+      return await compute(_SavedCreation.read, (
+        pending.absolute.path,
+        await _readOrCreateVaultKey(),
+      ), debugLabel: 'conest-saved-resume');
+    } catch (_) {
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  Future<VaultSnapshot> _resumeSavedCreation(File file, File pending) async {
+    final (image, index) = await _readSavedCreation(pending);
+    final me = image.identity!;
+    final files = await _savedFiles(me, index.owner);
+    try {
+      if (file.absolute.path != files.file.absolute.path ||
+          await _savedVaultPresent(file)) {
+        throw SavedRecoveryRequired();
+      }
+      await _SavedCreation.checkInitial(files, index);
+      final current = await files.verifyReceipt(index, me, requireLocal: false);
+      await files.persist(index);
+      if (!current) await files.publishReceipt(index);
+      if (await _savedVaultPresent(file)) throw SavedRecoveryRequired();
+      await compute(
+        VaultStore._commitVault,
+        _VaultEncryptRequest(
+          path: file.absolute.path,
+          snapshotJson: image.toJson(),
+          previousRows: null,
+          append: null,
+          key: await _readOrCreateVaultKey(),
+          nonce: _secureRandomBytes(12),
+        ),
+        debugLabel: 'conest-saved-complete',
+      );
+    } catch (_) {
+      throw SavedRecoveryRequired();
+    }
+    // Reopen through the same admission path as every existing vault.
+    return _loadSavedIndex(image);
   }
 }

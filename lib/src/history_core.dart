@@ -1,6 +1,6 @@
 import 'dart:ffi';
 
-import 'matrix_native.dart' show conestNativeLibraryCandidates;
+import 'native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _Native =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
@@ -32,6 +32,28 @@ _Step? _load() {
     );
     if (step(0, 0, 0, 0, 0, 0, 0) != 1) {
       throw StateError('History ABI mismatch');
+    }
+    return step;
+  }
+  return null;
+}
+
+_Step? _loadRestore() {
+  const name = 'conest_history_restore_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final step = library.lookupFunction<_Native, _Step>(name, isLeaf: true);
+    if (step(1, 1, 0, 1, 1, 1, 80) != 5 ||
+        step(1, 1, 0, 1, 1, 1, 16) != 0 ||
+        step(1, 1, 0, 1, 1, 1, 88) != 6 ||
+        step(1, 1, 0, 1, 1, 1, 126) != 6) {
+      throw StateError('History restore ABI mismatch');
     }
     return step;
   }
@@ -148,6 +170,75 @@ class HistoryCore {
       marker,
       (current ? 1 : 0) | (last ? 2 : 0),
     )];
+  }
+
+  static final _restore = _loadRestore();
+  static bool get restoreNative => _restore != null;
+
+  /// A restored slot can update the local generation only after its full
+  /// journal state has been admitted. Older binaries retain step 9.
+  HistoryAction restore({
+    required int generation,
+    required int attempt,
+    required int taken,
+    required int sentUs,
+    required int checkpointUs,
+    required int nowUs,
+    required bool saved,
+    required bool issue,
+    required bool cursor,
+    required bool tagged,
+    required bool current,
+    required bool negotiated,
+    required bool allowed,
+  }) {
+    final native = _restore;
+    if (native == null) {
+      if (generation < 1 ||
+          generation > 0x1fffffffffffff ||
+          attempt < 1 ||
+          attempt > 3 ||
+          taken < 0 ||
+          taken >= (saved ? 5000 : 500) ||
+          sentUs < 0 ||
+          sentUs > checkpointUs ||
+          checkpointUs > nowUs ||
+          (issue && (attempt != 1 || !cursor || tagged)) ||
+          (tagged && !negotiated)) {
+        return HistoryAction.cancel;
+      }
+      return recover(
+        generation,
+        attempt,
+        Duration(microseconds: nowUs - sentUs),
+        current,
+        allowed,
+      );
+    }
+    commands++;
+    final answer = native(
+      generation,
+      attempt,
+      taken,
+      sentUs,
+      checkpointUs,
+      nowUs,
+      (saved ? 1 : 0) |
+          (issue ? 2 : 0) |
+          (cursor ? 4 : 0) |
+          (tagged ? 8 : 0) |
+          (current ? 16 : 0) |
+          (negotiated ? 32 : 0) |
+          (allowed ? 64 : 0),
+    );
+    if (answer != 0 && answer != 5 && answer != 6) {
+      throw StateError('Invalid history restore action');
+    }
+    final action = HistoryAction.values[answer];
+    if (action != HistoryAction.cancel && generation > _serial) {
+      _serial = generation;
+    }
+    return action;
   }
 
   HistoryAction recover(

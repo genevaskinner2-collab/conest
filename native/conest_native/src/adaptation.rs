@@ -91,6 +91,48 @@ pub extern "C" fn conest_energy_plan_v1(bits: u32) -> i64 {
     result
 }
 
+/// Append-only ContentClass ordinal and six masks in TransportKind order.
+/// Only the local registry supplies capabilities. Return -1 on invalid input.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_content_routes_v1(
+    content: u32,
+    all: u32,
+    bulk: u32,
+    direct: u32,
+    device: u32,
+    contact: u32,
+    peer: u32,
+) -> i64 {
+    use conest_core::adaptation::{ContentRoutes, Payload};
+    let payload = match content {
+        1 | 2 => Payload::Control,
+        0 | 3 | 4 | 8 => Payload::Ordinary,
+        5 | 6 => Payload::File,
+        7 => Payload::LargeFile,
+        _ => return -1,
+    };
+    ContentRoutes { all, bulk, direct }
+        .allowed(payload, device, contact, peer)
+        .map_or(-1, i64::from)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::conest_content_routes_v1 as routes;
+    #[test]
+    fn content_wire_order_and_invalid_masks() {
+        let expected = [10, 15, 15, 10, 10, 2, 2, 2, 10];
+        for (index, value) in expected.into_iter().enumerate() {
+            assert_eq!(routes(index as u32, 15, 7, 3, 1, 4, 0), value);
+        }
+        assert_eq!(routes(7, 15, 7, 3, 0, 0, 0), 3);
+        assert_eq!(routes(9, 15, 7, 3, 0, 0, 0), -1);
+        assert_eq!(routes(0, 15, 7, 8, 0, 0, 0), -1);
+        assert_eq!(routes(0, 15, 16, 0, 0, 0, 0), -1);
+        assert_eq!(routes(1, 15, 7, 3, 0, 0, 16), -1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::conest_energy_plan_v1 as plan;

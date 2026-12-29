@@ -356,3 +356,137 @@ mod roster_tests {
         assert_eq!(action(2, 1, 3), 2);
     }
 }
+
+/// Flags indicate the negotiated format, stamp, unchanged reply, end bit
+/// and a matching local stamp's boundary (absent, more pages, terminal).
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_receipt_v1(offset: i64, count: i64, flags: i64) -> i64 {
+    let (Ok(offset), Ok(count)) = (offset.try_into(), count.try_into()) else {
+        return 0;
+    };
+    let remembered = match flags >> 4 {
+        0 => None,
+        1 => Some(false),
+        2 => Some(true),
+        _ => return 0,
+    };
+    i64::from(conest_core::contacts::receipt(
+        offset,
+        count,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        flags & 8 != 0,
+        remembered,
+    ))
+}
+
+#[test]
+fn receipt_rejects_mismatched_terminal_and_noncanonical_flags() {
+    let accept = conest_contact_receipt_v1;
+    assert_eq!(accept(0, 20, 0), 1);
+    assert_eq!(accept(20, 0, 23), 1);
+    assert_eq!(accept(20, 0, 47), 1);
+    assert_eq!(accept(20, 0, 31), 0);
+    assert_eq!(accept(20, 0, 63), 0);
+    assert_eq!(accept(20, 0, -1), 0);
+    assert_eq!(accept(65556, 1, 3), 0);
+    assert_eq!(accept(0, 65536, 3), 0);
+}
+
+/// Low bit permits a page receipt. Remaining bits are the next offset.
+/// -1 rejects a mismatched reservation, malformed state, or expired turn.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_turn_v1(
+    now: i64,
+    debit: i64,
+    received: i64,
+    offset: i64,
+    reserved: i64,
+    flags: i64,
+) -> i64 {
+    use conest_core::contacts::{Finish, finish};
+    if !(0..16).contains(&flags) || received < -1 {
+        return -1;
+    }
+    let (Ok(offset), Ok(reserved)) = (offset.try_into(), reserved.try_into()) else {
+        return -1;
+    };
+    let kind = if flags & 2 != 0 {
+        Finish::Page {
+            end: flags & 4 != 0,
+            deferred: flags & 8 != 0,
+        }
+    } else if flags < 2 && received == -1 {
+        Finish::Handoff
+    } else {
+        return -1;
+    };
+    finish(
+        now,
+        debit,
+        (received >= 0).then_some(received),
+        offset,
+        reserved,
+        flags & 1 != 0,
+        kind,
+    )
+    .map_or(-1, |plan| {
+        i64::from(plan.offset) * 2 + i64::from(plan.remember)
+    })
+}
+
+#[test]
+fn no_receipt_for_a_handoff_or_a_deferred_page() {
+    let finish = conest_contact_turn_v1;
+    assert_eq!(finish(10, 10, -1, 20, 20, 1), 40);
+    assert_eq!(finish(10, 10, -1, 20, 20, 3), 81);
+    assert_eq!(finish(10, 10, -1, 20, 20, 11), 80);
+    assert_eq!(finish(10, 10, -1, 20, 20, 5), -1);
+    assert_eq!(finish(10, 10, -1, 20, 20, 16), -1);
+    assert_eq!(finish(10, 10, -2, 20, 20, 3), -1);
+    assert_eq!(finish(10, 10, -1, 20, 65556, 3), -1);
+}
+
+/// Bits 0..4 select revive, restart, retry, accept traffic and archive.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_lifecycle_v1(phase: u8, flags: u8, elapsed_us: i64) -> i32 {
+    use conest_core::contacts::{Pairing, PairingPhase};
+    let phase = match phase {
+        0 => PairingPhase::Waiting,
+        1 => PairingPhase::Active,
+        2 => PairingPhase::Closed,
+        _ => return -1,
+    };
+    let plan = Pairing {
+        phase,
+        removed: flags & 1 != 0,
+        blocked: flags & 2 != 0,
+        own: flags & 4 != 0,
+        pinned: flags & 8 != 0,
+        current: flags & 16 != 0,
+        retired_id: flags & 32 != 0,
+    }
+    .plan(elapsed_us, flags & 64 != 0, flags & 128 != 0);
+    i32::from(plan.revive)
+        | (i32::from(plan.restart) << 1)
+        | (i32::from(plan.retry) << 2)
+        | (i32::from(plan.accept_traffic) << 3)
+        | (i32::from(plan.archive) << 4)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_notice_v1(
+    flags: u8,
+    age_us: i64,
+    since_reply_us: i64,
+    window_us: i64,
+) -> i32 {
+    use conest_core::contacts::{Notice, notice};
+    match notice(flags, age_us, since_reply_us, window_us) {
+        Some(Notice::Skip) => 0,
+        Some(Notice::Repeat) => 1,
+        Some(Notice::Prune) => 2,
+        None => -1,
+    }
+}

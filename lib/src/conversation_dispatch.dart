@@ -1,0 +1,412 @@
+part of 'messenger_controller.dart';
+
+extension _ConversationDispatch on MessengerController {
+  /// Sends what is queued for one contact and conversation: the delivered
+  /// receipts as one envelope when the contact takes it
+  /// ([ApplicationCapability.batchedAcksV1]), then the read receipts. What
+  /// is queued while a send waits goes in the next send. A pass does at most
+  /// a few sends, or runs a few seconds, and then gives its place in the
+  /// queue to the next contact; one whose send fails stops the pass and
+  /// leaves the rest to the retry loop for a while.
+  Future<void> _sendQueuedReceipts(
+    String targetDeviceId,
+    String conversationId,
+    String queueKey, {
+    required bool groupFilesOnly,
+  }) async {
+    final owner = _directInboxOwner;
+    bool current() => !_disposed && identical(owner, _directInboxOwner);
+    final receiptTrace = _receiptDiagnostics;
+    final skipped = <String>{};
+    final clock = Stopwatch()..start();
+    var sends = 0;
+    var yielded = false;
+    while (current()) {
+      if (sends >= MessengerController._receiptSendsPerPass ||
+          clock.elapsed > MessengerController._receiptPassTime) {
+        yielded = true;
+        break;
+      }
+      final me = _snapshot.identity;
+      if (me == null) return;
+      final failure = _receiptFailedAt[targetDeviceId];
+      final resting =
+          failure != null &&
+          _now().difference(failure.restedAt) <
+              MessengerController._receiptFailureRest;
+      // New obligations only: one that was tried (and failed) waits for the
+      // retry loop, which marks it due.
+      final fresh = _snapshot.pendingAckDeliveries
+          .where((entry) {
+            if (entry.targetDeviceId != targetDeviceId ||
+                entry.conversationId != conversationId) {
+              return false;
+            }
+            if (entry.kind != PendingAckKind.delivered &&
+                entry.kind != PendingAckKind.read) {
+              return false;
+            }
+            if (groupFilesOnly &&
+                (entry.kind != PendingAckKind.delivered ||
+                    _groupFileSessions[entry.acknowledgedMessageId]
+                            ?.event
+                            .groupId !=
+                        conversationId)) {
+              return false;
+            }
+            final key = MessengerController._receiptKey(entry);
+            final due = _receiptRetryDue.contains(key);
+            if (resting && !due && failure.recoveryKey != key) {
+              // This conversation's worker may finish before a different
+              // conversation successfully probes the same peer.
+              if (entry.attempts <= 1 &&
+                  !entry.requiresPeerUpdate &&
+                  failure.deferredChats.length <
+                      MessengerController._receiptSendsPerPass) {
+                failure.deferredChats.add(conversationId);
+              }
+              receiptTrace?.rest(
+                key,
+                failure,
+                MessengerController._receiptFailureRest -
+                    _now().difference(failure.restedAt),
+              );
+            }
+            return (due ||
+                    (entry.attempts <= 1 && !resting) ||
+                    (resting && failure.recoveryKey == key)) &&
+                !entry.requiresPeerUpdate &&
+                !_receiptsInFlight.contains(key) &&
+                !skipped.contains(key);
+          })
+          .toList(growable: false);
+      if (fresh.isEmpty) break;
+      // The contact as it is now, before every send: it may have been
+      // removed or have a new key since the last one.
+      final group = _groupById(conversationId);
+      final contact = group == null
+          ? _contactByDeviceId(targetDeviceId)
+          : group.hasActiveMember(me.deviceId) &&
+                group.hasActiveMember(targetDeviceId)
+          ? _groupMemberContact(group, targetDeviceId)
+          : null;
+      if (contact == null || contact.isArchived) {
+        for (final entry in fresh) {
+          _clearPendingAckDelivery(
+            targetDeviceId: entry.targetDeviceId,
+            acknowledgedMessageId: entry.acknowledgedMessageId,
+            kind: entry.kind,
+            expected: entry,
+          );
+        }
+        continue;
+      }
+      if (contact.pendingVerification || !contact.canSendOutbound) {
+        // Held until the contact is confirmed (see the retry loop).
+        skipped.addAll(fresh.map(MessengerController._receiptKey));
+        continue;
+      }
+      final unit = ReceiptCore.next(
+        fresh,
+        urgentKeys: _urgentReceiptKeys,
+        batched: contact.featureCapabilities.contains(
+          ApplicationCapability.batchedAcksV1,
+        ),
+        batchLimit: MessengerController.receiptBatchLimit,
+      );
+      if (unit.isEmpty) {
+        skipped.addAll(fresh.map(MessengerController._receiptKey));
+        continue;
+      }
+      final unitKeys = unit
+          .map(MessengerController._receiptKey)
+          .toList(growable: false);
+      final recovery = resting && unitKeys.contains(failure.recoveryKey)
+          ? failure
+          : null;
+      // Spend the one permit before awaiting: other successful sends cannot
+      // queue another probe, even while this one is still being encrypted.
+      if (recovery != null) {
+        final proof = recovery.recoveryProof;
+        recovery.recoveryKey = null;
+        recovery.recoveryProof = null;
+        // A queue wait may have outlived a policy/key/membership change.
+        if (proof == null ||
+            unit.any((entry) => entry.attempts >= 30) ||
+            !_receiptRecoveryRouteAllowed(
+              proof.contact,
+              proof.route,
+              unit.first,
+            )) {
+          skipped.addAll(unitKeys);
+          continue;
+        }
+      }
+      final now = _now();
+      if (!current()) return;
+      final reading = unit.first.kind == PendingAckKind.read;
+      final batch = ReceiptBatch<PendingAckDelivery>();
+      final queued = batch.begin(
+        _snapshot.pendingAckDeliveries,
+        unit,
+        attempt: (entry) =>
+            entry.copyWith(lastAttemptedAt: now, attempts: entry.attempts + 1),
+        covered: !reading
+            ? null
+            : (entry) =>
+                  entry.kind == PendingAckKind.delivered &&
+                  entry.targetDeviceId == targetDeviceId &&
+                  entry.conversationId == conversationId &&
+                  entry.acknowledgedMessageId ==
+                      unit.first.acknowledgedMessageId,
+      );
+      if (queued == null) continue;
+      for (final entry in unit) {
+        _observeReceipt(entry, preexisting: true);
+      }
+      _snapshot = _snapshot.copyWith(pendingAckDeliveries: queued);
+      _receiptRetryDue.removeAll(unitKeys);
+      _receiptsInFlight.addAll(unitKeys);
+      final observation = receiptTrace?.attempt(queueKey, unitKeys);
+      Object? failureReason;
+      try {
+        if (reading) {
+          await _deliverReadReceipt(
+            me: me,
+            contact: contact,
+            conversationId: conversationId,
+            acknowledgedMessageId: unit.first.acknowledgedMessageId,
+            observation: observation,
+          );
+        } else {
+          await _sendDeliveredReceipts(
+            me,
+            contact,
+            conversationId,
+            unit,
+            observation,
+          );
+        }
+      } catch (error) {
+        failureReason = error;
+      } finally {
+        observation?.finish(failureReason);
+        if (current()) {
+          _receiptsInFlight.removeAll(unitKeys);
+          for (final entry in unit) {
+            _urgentReceiptKeys.remove(
+              '${entry.targetDeviceId}|${entry.acknowledgedMessageId}',
+            );
+          }
+        }
+      }
+      if (!current()) return;
+      final outcome = switch (failureReason) {
+        null => ReceiptOutcome.accepted,
+        LimiterRefused(sendAttempted: false) => ReceiptOutcome.refused,
+        LimiterRefused() => ReceiptOutcome.attemptedRefusal,
+        _ => ReceiptOutcome.failed,
+      };
+      final sent = outcome == ReceiptOutcome.accepted;
+      final result = finishReceipt(
+        outcome,
+        sameFailure: identical(_receiptFailedAt[targetDeviceId], failure),
+        recovery: recovery != null,
+        maximum: MessengerController._receiptFailureRest,
+        retryIn: failureReason is LimiterRefused ? failureReason.retryIn : null,
+      );
+      final delivered = <PendingAckDelivery>[];
+      final next = batch.finish(
+        _snapshot.pendingAckDeliveries,
+        sent: sent,
+        refund: result.restore
+            ? (before, attempted) =>
+                  attempted.copyWith(attempts: before.attempts)
+            : null,
+        removed: (entry) {
+          receiptTrace?.clear(MessengerController._receiptKey(entry));
+          if (!reading) delivered.add(entry);
+        },
+      );
+      if (next != null) {
+        _snapshot = _snapshot.copyWith(pendingAckDeliveries: next);
+      }
+      if (sent) receiptEnvelopesSent++;
+      sends++;
+      skipped.addAll(unitKeys);
+      if (delivered.isNotEmpty) {
+        _sendRouteFollowUps(delivered, conversationId);
+      } else if (reading || !sent) {
+        for (final entry in unit) {
+          _routeReceiptAfterFlight.remove(entry.acknowledgedMessageId);
+        }
+      }
+      if (!sent) {
+        if (result.rest > Duration.zero) {
+          final now = _now();
+          if (!current()) return;
+          final epoch = _ReceiptFailure(
+            failedAt: now,
+            restedAt: now.subtract(
+              MessengerController._receiptFailureRest - result.rest,
+            ),
+          );
+          _receiptFailedAt[targetDeviceId] = epoch;
+          receiptTrace?.failure(epoch, targetDeviceId, result.rest);
+        }
+        while (_receiptFailedAt.length > 256) {
+          _receiptFailedAt.remove(_receiptFailedAt.keys.first);
+        }
+        break;
+      }
+      if (result.recover) {
+        if (failure != null) receiptTrace?.recovered(failure);
+        _receiptFailedAt.remove(targetDeviceId);
+        if (!_disposed && result.wake && recovery != null) {
+          // A successful recovery ends the peer-wide rest. Wake other
+          // deferred chats through the usual queue, which rechecks current
+          // membership and policy. Overflow keeps the normal retry cadence.
+          for (final chat in recovery.deferredChats) {
+            if (chat != conversationId) {
+              _scheduleReceiptSend(targetDeviceId, chat);
+            }
+          }
+        }
+      }
+    }
+    if (!current()) return;
+    // Still more to send: back of the queue, so other contacts go first.
+    if (yielded) {
+      final prefix = '$targetDeviceId|';
+      _scheduleReceiptSend(
+        targetDeviceId,
+        conversationId,
+        urgent: _urgentReceiptKeys.any((k) => k.startsWith(prefix)),
+        groupFile: groupFilesOnly,
+      );
+    }
+    try {
+      await _saveSnapshotSilently(notify: false, debounce: true);
+    } catch (error) {
+      // The queue is saved with the next change.
+      recordError('vault', 'Receipt queue not saved: $error');
+    }
+  }
+
+  Future<void> _sendDeliveredReceipts(
+    IdentityRecord me,
+    ContactRecord contact,
+    String conversationId,
+    List<PendingAckDelivery> entries,
+    ReceiptDiagnosticAttempt? observation,
+  ) async {
+    List<String>? routesOf(String id) {
+      final arrivals = _arrivals[id];
+      if (arrivals == null || arrivals.arrived.isEmpty) return null;
+      arrivals.acked.addAll(arrivals.arrived.keys);
+      final names = [for (final route in arrivals.arrived.keys) route.name];
+      _receiptRoutesNamed.remove(id);
+      _receiptRoutesNamed[id] = names.toSet();
+      while (_receiptRoutesNamed.length > 512) {
+        _receiptRoutesNamed.remove(_receiptRoutesNamed.keys.first);
+      }
+      return names;
+    }
+
+    final first = entries.first.acknowledgedMessageId;
+    final firstRoutes = routesOf(first);
+    final Map<String, Object?> plaintext = {
+      'receipt': 'delivered',
+      'acknowledgedMessageId': first,
+      'routes': ?firstRoutes,
+      'arrivedAt': ?_arrivedAtOf(contact, conversationId, first),
+    };
+    if (entries.length > 1) {
+      plaintext['acknowledgedMessageIds'] = [
+        for (final entry in entries) entry.acknowledgedMessageId,
+      ];
+      final routes = <String, List<String>?>{
+        for (final entry in entries.skip(1))
+          entry.acknowledgedMessageId: routesOf(entry.acknowledgedMessageId),
+      }..removeWhere((_, named) => named == null);
+      if (routes.isNotEmpty) plaintext['routesById'] = routes;
+      final arrived = <String, String>{
+        for (final entry in entries.skip(1))
+          entry.acknowledgedMessageId: ?_arrivedAtOf(
+            contact,
+            conversationId,
+            entry.acknowledgedMessageId,
+          ),
+      };
+      if (arrived.isNotEmpty) plaintext['arrivedAtById'] = arrived;
+    }
+    final guard = _receiptGuard(contact, conversationId);
+    guard();
+    final nonce = _randomId('ack');
+    final returns = _fileReturns;
+    if (returns != null) {
+      for (final entry in entries) {
+        returns.link(nonce, entry.acknowledgedMessageId, group: true);
+      }
+    }
+    final ack = await _crypto.encryptPayloadEnvelope(
+      kind: 'ack',
+      messageId: nonce,
+      conversationId: conversationId,
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: contact.deviceId,
+      contact: contact,
+      plaintext: jsonEncode(plaintext),
+      createdAt: _now().toUtc(),
+      acknowledgedMessageId: first,
+    );
+    observation?.encrypted();
+    observation?.transport();
+    await _deliverToContact(
+      contact: contact,
+      recipientDeviceId: contact.deviceId,
+      envelope: ack,
+      beforeHandoff: guard,
+    );
+    guard();
+  }
+
+  Future<void> _deliverReadReceipt({
+    required IdentityRecord me,
+    required ContactRecord contact,
+    required String conversationId,
+    required String acknowledgedMessageId,
+    ReceiptDiagnosticAttempt? observation,
+  }) async {
+    final guard = _receiptGuard(contact, conversationId);
+    guard();
+    final receipt = await _crypto.encryptPayloadEnvelope(
+      kind: 'ack',
+      messageId: _randomId('read'),
+      conversationId: conversationId,
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: contact.deviceId,
+      contact: contact,
+      plaintext: jsonEncode({
+        'receipt': 'read',
+        'acknowledgedMessageId': acknowledgedMessageId,
+        if (_arrivals[acknowledgedMessageId]?.arrived.keys case final routes?
+            when routes.isNotEmpty)
+          'routes': [for (final route in routes) route.name],
+      }),
+      createdAt: _now().toUtc(),
+      acknowledgedMessageId: acknowledgedMessageId,
+    );
+    observation?.encrypted();
+    observation?.transport();
+    await _deliverToContact(
+      contact: contact,
+      recipientDeviceId: contact.deviceId,
+      envelope: receipt,
+      beforeHandoff: guard,
+    );
+    guard();
+  }
+}

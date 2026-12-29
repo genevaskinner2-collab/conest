@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:conest/src/models.dart';
 import 'package:conest/src/net/cable_links.dart';
 import 'package:conest/src/net/cable_policy.dart';
+import 'package:conest/src/net/cable_v6.dart';
 import 'package:conest/src/net/iroh_hint_book.dart';
 import 'package:conest/src/net/link_interfaces.dart';
 import 'package:conest/src/net/link_table.dart';
@@ -139,6 +140,78 @@ class Rig {
 }
 
 void main() {
+  test(
+    'a scoped cable needs a live interface and an authenticated port',
+    () async {
+      var address = 'fe80::1';
+      final seen = <String>[];
+      final links = CableLinks(
+        now: () => DateTime.utc(2026, 12, 29),
+        interfaceSource: ({required includeLinkLocal}) async => [
+          RawInterface(name: 'usb0', index: 3, addresses: [address]),
+        ],
+        ipv6: CableV6(
+          port: () => 7667,
+          enabled: () => true,
+          accept: (_) => fail('no OS adapter'),
+          payload: (_) async => fail('no OS adapter'),
+          receive: (_, _, _) => fail('no OS adapter'),
+        ),
+        pingSockets: (_) async => fail('not an IPv4 interface'),
+        buildPing: () async => fail('IPv4 ping'),
+        isKnownDevice: (device) => device == 'known',
+        feedBeacon: (_, _) => fail('no real packets'),
+        newProbeId: () => 'check',
+        sendProbe: (entry, id) async {
+          seen.add(entry.address);
+          return true;
+        },
+      );
+      addTearDown(links.dispose);
+      await links.onLinksChanged();
+      expect(links.ownsAddress('fe80::1'), isTrue);
+      bool observe(String host) => links.observeBeacon(
+        deviceId: 'known',
+        address: host,
+        relayPort: 7667,
+        ifIndex: 3,
+      );
+      expect(observe('fe80::2%4'), isFalse);
+      expect(observe('fe80::2'), isFalse);
+      expect(observe('fe80::1%3'), isFalse);
+      expect(observe('fe80::2%3'), isTrue);
+      expect(seen, ['fe80::2%3']);
+      expect(links.table.candidateRoutes('known'), isEmpty);
+      expect(
+        links.onProbeReply(
+          'check',
+          'known',
+          replyPorts: const LinkPorts(iroh6: 3210, direct: 7667, binary: 1),
+        ),
+        isTrue,
+      );
+      expect(links.table.candidateRoutes('known').single.host, 'fe80::2%3');
+      expect(links.allowsScopedFile('fe80::2%3', 7667), isTrue);
+      expect(links.allowsScopedFile('fe80::2%3', 7666), isFalse);
+      expect(links.allowsScopedFile('fe80::2%253', 7667), isFalse);
+      links.notePorts('known', {'iroh6': 9999});
+      expect(
+        links.irohHints(
+          deviceId: 'known',
+          stored: const [],
+          lanHints: const [],
+          healthOf: (_) => null,
+        ),
+        ['[fe80::2%3]:3210'],
+      );
+      address = 'fe80::9';
+      await links.onLinksChanged();
+      expect(links.table.candidateRoutes('known'), isEmpty);
+      expect(links.ownsAddress('fe80::1'), isFalse);
+      expect(links.allowsScopedFile('fe80::2%3', 7667), isFalse);
+    },
+  );
+
   test('cable admission keeps authenticated paths through bounded retries', () {
     final mode = Platform.environment['CONEST_CABLE_NATIVE'];
     if (mode != null) expect(CablePolicy.isNative, mode == '1');
@@ -643,10 +716,22 @@ void main() {
       expect(rig.links.probesInFlight, 1);
       expect(rig.retired, [(old, 'dev-peer')]);
       expect(rig.links.awaitingReply(old, 'dev-peer'), isFalse);
-      expect(rig.links.onProbeReply(current, 'dev-peer',
-          replyPorts: const LinkPorts(direct: 6767)), isTrue);
-      expect(rig.links.onProbeReply(old, 'dev-peer',
-          replyPorts: const LinkPorts(direct: 6868)), isFalse);
+      expect(
+        rig.links.onProbeReply(
+          current,
+          'dev-peer',
+          replyPorts: const LinkPorts(direct: 6767),
+        ),
+        isTrue,
+      );
+      expect(
+        rig.links.onProbeReply(
+          old,
+          'dev-peer',
+          replyPorts: const LinkPorts(direct: 6868),
+        ),
+        isFalse,
+      );
       expect(rig.links.filePortsFor(rig.confirmed.single)?.direct, 6767);
       rig.links.dispose();
     });
@@ -656,8 +741,11 @@ void main() {
     ) async {
       await rig.links.onLinksChanged();
       await settle(tester);
-      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer',
-          replyPorts: const LinkPorts(direct: 6767));
+      rig.links.onProbeReply(
+        rig.probes.single.$3,
+        'dev-peer',
+        replyPorts: const LinkPorts(direct: 6767),
+      );
       final entry = rig.confirmed.single;
       rig.now = rig.now.add(const Duration(minutes: 11));
       expect(rig.links.filePortsFor(entry), isNull);
@@ -671,8 +759,14 @@ void main() {
       }
       expect(rig.probes, hasLength(2));
       expect(entry.relayPort, 7667);
-      expect(rig.links.onProbeReply(rig.probes.last.$3, 'dev-peer',
-          replyPorts: const LinkPorts(iroh4: 45678)), isTrue);
+      expect(
+        rig.links.onProbeReply(
+          rig.probes.last.$3,
+          'dev-peer',
+          replyPorts: const LinkPorts(iroh4: 45678),
+        ),
+        isTrue,
+      );
       expect(rig.withdrawn, [(entry, 6767)]);
       expect(rig.links.filePortsFor(entry)?.direct, isNull);
       expect(rig.links.candidateRoutes('dev-peer'), isNotEmpty);
@@ -1257,8 +1351,11 @@ void main() {
       ];
       await rig.links.onLinksChanged();
       await settle(tester);
-      rig.links.onProbeReply(rig.probes.single.$3, 'dev-peer',
-          replyPorts: const LinkPorts(iroh4: 41234));
+      rig.links.onProbeReply(
+        rig.probes.single.$3,
+        'dev-peer',
+        replyPorts: const LinkPorts(iroh4: 41234),
+      );
       rig.now = rig.now.add(const Duration(seconds: 1));
       rig.links.observeBeacon(
         deviceId: 'dev-peer',
@@ -1266,15 +1363,26 @@ void main() {
         relayPort: 7667,
         ifIndex: 8,
       );
-      rig.links.onProbeReply(rig.probes.last.$3, 'dev-peer',
-          replyPorts: const LinkPorts(iroh4: 42345));
+      rig.links.onProbeReply(
+        rig.probes.last.$3,
+        'dev-peer',
+        replyPorts: const LinkPorts(iroh4: 42345),
+      );
       rig.links.notePorts('dev-peer', {'iroh4': 43456});
       List<String> dial() => rig.links.irohHints(
         deviceId: 'dev-peer',
         stored: const [],
         lanHints: [
-          const PeerEndpoint(kind: PeerRouteKind.lan, host: '169.254.20.2', port: 7667),
-          const PeerEndpoint(kind: PeerRouteKind.lan, host: '192.168.77.1', port: 7667),
+          const PeerEndpoint(
+            kind: PeerRouteKind.lan,
+            host: '169.254.20.2',
+            port: 7667,
+          ),
+          const PeerEndpoint(
+            kind: PeerRouteKind.lan,
+            host: '192.168.77.1',
+            port: 7667,
+          ),
         ],
         healthOf: (route) => PeerRouteHealth(
           route: route,

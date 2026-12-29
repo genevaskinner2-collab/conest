@@ -113,21 +113,41 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   bool hasDeputyHeads(List<String> heads) =>
       !behind && _membership.hasExactHeads(heads);
 
+  /// A merge can cover only a bounded subset of the effective heads.
+  /// Pin the whole replica state, including any heads outside that subset.
+  bool Function() membershipGuard() {
+    final history = _membership;
+    final epoch = history.view?.epoch;
+    return () =>
+        !behind &&
+        identical(history, _membership) &&
+        epoch == history.view?.epoch;
+  }
+
   /// A projection may span several journal reads. Keep one authority for
   /// the original and its mutations, including changes to the live view
   /// that do not append a new membership record.
   bool Function()? projectionAuthority(DeviceListView? expected) {
     final history = _membership;
-    final epoch = history.view?.epoch;
     if (behind ||
         !identical(history.view, expected) ||
         !history.isActiveOrSibling(localDeviceId)) {
       return null;
     }
-    return () =>
-        !behind &&
-        identical(history, _membership) &&
-        epoch == history.view?.epoch;
+    return membershipGuard();
+  }
+
+  /// A list-only sibling leaves under its account's admission. A
+  /// device-only member leaves under the grant for that exact device.
+  ({String grant, String? head})? departureAuthority(
+    String deviceId,
+    String? accountId,
+  ) {
+    if (behind) return null;
+    final grant = accountId == null
+        ? _membership.nextAdmission(deviceId)
+        : _membership.nextAccountAdmission(accountId);
+    return grant == null ? null : (grant: grant, head: _membership.current?.id);
   }
 
   Future<bool> canProject(GroupHistoryEvent event) => behind

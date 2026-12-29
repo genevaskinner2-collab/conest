@@ -8,25 +8,49 @@ extension OwnDeviceSyncController on MessengerController {
 
   // The final bitmap is persisted before verification and cache promotion.
   // A full journal has no missing block to trigger the normal finalizer.
-  bool _completeFileCheckpoint(TransferSession session) {
+  FileRecovery _restoreFileCheckpoint(TransferSession session) {
     final file = session.attachment;
-    if (session.direction != TransferDirection.inbound ||
-        session.peerDeviceIds.length != 1 ||
-        session.sourceKind != TransferSourceKind.partialFile ||
-        (session.chatDeviceId != null && session.relayBlobOffer != null) ||
-        session.id != file.id ||
-        session.relativePath != p.join('partial', '${attachmentStorageKey(file.id)}.part') ||
-        file.effectiveChunkCount <= 0 ||
-        session.completedChunks.length != file.effectiveChunkCount ||
-        session.bytesTransferred != file.sizeBytes) {
-      return false;
+    final total = file.effectiveChunkCount;
+    final chunks = session.completedChunks;
+    final bound = chunks.length == total &&
+        session.direction == TransferDirection.inbound &&
+        session.peerDeviceIds.length == 1 &&
+        session.sourceKind == TransferSourceKind.partialFile &&
+        (session.chatDeviceId == null || session.relayBlobOffer == null) &&
+        session.id == file.id &&
+        session.relativePath ==
+            p.join('partial', '${attachmentStorageKey(file.id)}.part');
+    // Count alone cannot prove coverage. Check only a prospective final
+    // bitmap and leave the ordinary partial-transfer path constant-time.
+    var sequential = bound;
+    if (bound) {
+      for (var i = 0; i < chunks.length; i++) {
+        if (chunks[i] != i) {
+          sequential = false;
+          break;
+        }
+      }
     }
-    // Checkpoint writers always sort the verified indexes.
-    for (var i = 0; i < session.completedChunks.length; i++) {
-      if (session.completedChunks[i] != i) return false;
-    }
-    return true;
+    return FileRecovery.restore(
+      size: file.sizeBytes,
+      recorded: session.bytesTransferred,
+      total: total,
+      received: chunks.length,
+      bound: bound,
+      sequential: sequential,
+    );
   }
+
+  TransferSession _restartFileCheckpoint(TransferSession session) =>
+      session.copyWith(
+        state: TransferState.pending,
+        completedChunks: const [],
+        bytesTransferred: 0,
+        relativePath: '',
+        updatedAt: _now().toUtc(),
+        automaticAdmission: false,
+        lastError: TransferSession.verifyDownload,
+      );
 
   void _resumeFileCheckpoints() {
     _resumeHistoryRecovery();
@@ -41,14 +65,19 @@ extension OwnDeviceSyncController on MessengerController {
   }) {
     // A real resume invalidates the running verification's journal.
     // Keep at most one follow-up, still behind the active disk read.
-    if (_contactApprovalOwner == null || _disposed || state.paused ||
-        (state.finalizing && !resumed) ||
-        (state.fromOwnDevice
-            ? !_ownTransferAllowed(state)
-            : !conestActive) ||
-        !_fileRecoveries.add(state)) {
-      return;
-    }
+    final current = _contactApprovalOwner != null &&
+        !_disposed &&
+        conestActive &&
+        state.recoverCheckpoint &&
+        identical(_inboundAttachments[state.descriptor.id], state);
+    final step = FileRecovery.schedule(
+      current: current,
+      paused: state.paused,
+      active: state.finalizing,
+      resumed: resumed,
+      allowed: current && (!state.fromOwnDevice || _ownTransferAllowed(state)),
+    );
+    if (step != FileRecovery.queue || !_fileRecoveries.add(state)) return;
     if (!_recoveringFile) unawaited(_drainFileCheckpoints());
   }
 
@@ -123,12 +152,25 @@ extension OwnDeviceSyncController on MessengerController {
           message.state != DeliveryState.canceled;
     }
 
-    bool current() => !_disposed && identical(owner, _contactApprovalOwner) &&
-        identical(_inboundAttachments[id], state) && state.recoverCheckpoint &&
-        !state.paused && state.accepted && !state.awaitingAcceptance &&
-        authorized() &&
-        identical(_messageById(state.chatId, state.messageId)?.attachment, message.attachment) &&
-        identical(_transferSessionById(id), session);
+    bool current() {
+      if (_disposed ||
+          !conestActive ||
+          !identical(owner, _contactApprovalOwner) ||
+          !identical(_inboundAttachments[id], state) ||
+          !state.recoverCheckpoint ||
+          state.paused ||
+          !state.accepted ||
+          state.awaitingAcceptance ||
+          !authorized() ||
+          !identical(_transferSessionById(id), session)) {
+        return false;
+      }
+      final latest = _messageById(state.chatId, state.messageId);
+      return latest != null &&
+          !latest.deleted &&
+          latest.state != DeliveryState.canceled &&
+          identical(latest.attachment, message.attachment);
+    }
     if (!current()) return;
     final root = await _attachmentRoot();
     final partial = File(p.join(root.path, session.relativePath));
@@ -150,9 +192,15 @@ extension OwnDeviceSyncController on MessengerController {
         await source.length() == state.descriptor.sizeBytes && current()
         ? await hashAttachmentFile(source.path)
         : null;
-    if (!current()) return;
-    if (digest == null || digest.sizeBytes != state.descriptor.sizeBytes ||
-        digest.sha256Base64 != state.descriptor.fileHashBase64) {
+    final step = FileRecovery.finish(
+      size: state.descriptor.sizeBytes,
+      read: digest?.sizeBytes ?? -1,
+      current: current(),
+      cached: promoted,
+      matches: digest?.sha256Base64 == state.descriptor.fileHashBase64,
+    );
+    if (step == FileRecovery.hold) return;
+    if (step == FileRecovery.restart) {
       // Never reuse a full bitmap after corruption, or silently download a
       // replacement. Keep the parent message and require explicit consent.
       state
@@ -161,13 +209,9 @@ extension OwnDeviceSyncController on MessengerController {
         ..clearVerifiedProgress()
         ..accepted = false
         ..awaitingAcceptance = true;
-      _upsertTransferSession(session.copyWith(
-        state: TransferState.pending, completedChunks: const [],
-        bytesTransferred: 0, relativePath: '', updatedAt: _now().toUtc(),
-        lastError: TransferSession.verifyDownload,
-      ));
+      _upsertTransferSession(_restartFileCheckpoint(session));
     } else {
-      if (!promoted) {
+      if (step == FileRecovery.promote) {
         if (await type(cache.path) != FileSystemEntityType.notFound || !current()) return;
         await partial.rename(cache.path);
         if (!current()) return;
@@ -644,9 +688,11 @@ extension OwnDeviceSyncController on MessengerController {
   }
 
   bool _hasHistoryPageCapacity(String deviceId) =>
-      _historyPageTimers.length < MessengerController._maxHistoryPageTimers &&
-      _historyPageTimers.values.where((id) => id == deviceId).length <
-          MessengerController._maxHistoryPageTimersPerDevice;
+      conestActive &&
+      _historyCore.waitCapacity(
+        _historyPageTimers.length,
+        _historyPageTimers.values.where((id) => id == deviceId).length,
+      ) > 0;
 
   // The vault alone cannot prove an intent is unsent. An interrupted
   // post-handoff write can leave a zero-attempt record on disk.
@@ -1044,9 +1090,8 @@ extension OwnDeviceSyncController on MessengerController {
     final rows = event['messages'];
     if (rows == null || (rows is List && rows.isEmpty)) return null;
     if (chat is! String || chat.isEmpty) return _denyHistory;
-    if (chat.startsWith('group:')) {
-      return () => _allowDelegatedHistory(chat, peer: peer);
-    }
+    final group = chat.startsWith('group:');
+    if (group && !_allowDelegatedHistory(chat, peer: peer)) return _denyHistory;
     final held = _historyMessages(chat);
     final queued = _HistoryRetryIndex.decode(rows);
     if (held == null || queued == null) return _denyHistory;
@@ -1060,8 +1105,10 @@ extension OwnDeviceSyncController on MessengerController {
         return _denyHistory;
       }
       final message = held[offset];
-      if (!_HistoryRowCheck.matches(message, entry.value)) return _denyHistory;
-      checks.add(_HistoryRowCheck(offset, message));
+      if (!_HistoryRowCheck.matches(message, entry.value, group: group)) {
+        return _denyHistory;
+      }
+      checks.add(_HistoryRowCheck(offset, message, group: group));
       if (oldest == null || message.createdAt.isBefore(oldest)) {
         oldest = message.createdAt;
       }
@@ -1081,6 +1128,7 @@ extension OwnDeviceSyncController on MessengerController {
       if (current == null ||
           current.length != length ||
           identity?.deviceId != owner ||
+          (group && !_allowDelegatedHistory(chat, peer: peer)) ||
           (first != null && window != null && sampled != null && sampled.difference(first) >= window)) {
         return false;
       }
@@ -1210,7 +1258,8 @@ extension OwnDeviceSyncController on MessengerController {
     };
 
     for (final message in candidates.take(limit)) {
-      final json = jsonEncode(message.toJson(forSync: true));
+      final encoded = ConversationJson.sync(message);
+      final json = encoded.json;
       // Preserve the legacy oversized-row exception, but never skip a
       // previously sendable row that grew while it was waiting.
       final tooLarge = json.length > MessengerController._historyPageChars;
@@ -1225,7 +1274,8 @@ extension OwnDeviceSyncController on MessengerController {
       // array in the header already accounts for the two brackets.
       final added = tooLarge
           ? 0
-          : utf8.encode(jsonEncode(json)).length + (page.isEmpty ? 0 : 1);
+          : (encoded.quotedBytes ?? utf8.encode(jsonEncode(json)).length) +
+                (page.isEmpty ? 0 : 1);
       if (reserved != null) {
         final header = eventFor(message, considered + 1 < candidates.length);
         if (utf8.encode(jsonEncode(header)).length + payloadBytes + added >
@@ -1311,10 +1361,14 @@ extension OwnDeviceSyncController on MessengerController {
     Map<String, Object?>? authorizedList,
   ) =>
       !_disposed &&
+      conestActive &&
       authorizedList != null &&
       identical(identity?.accountDeviceList, authorizedList) &&
       !isOwnDeviceUnconfirmed(requester) &&
-      ownDeviceSyncPolicy.permitFor(SyncTraffic.files, _syncConditions).allowed;
+      _fileSyncPermission.allowed &&
+      !_disposed &&
+      conestActive &&
+      identical(identity?.accountDeviceList, authorizedList);
 
   // The pending list holds only the fields needed to retry one request.
   // Never occupy the inbound handler while waiting for the device's turn.
@@ -1326,12 +1380,21 @@ extension OwnDeviceSyncController on MessengerController {
     Duration wait,
   ) {
     final deviceId = requester.deviceId;
-    if (_ownServeTimers.length >= 64 ||
+    final profile = _contactApprovalOwner;
+    final roster = identity?.accountDeviceList;
+    if (_disposed || !conestActive || profile == null || roster == null ||
         _ownServeTimers.containsKey(key) ||
-        _ownServeTimers.values.where((e) => e.turn.deviceId == deviceId).length >=
-            8) {
+        _historyCore.waitCapacity(
+          _ownServeTimers.length,
+          _ownServeTimers.values.where((e) => e.turn.deviceId == deviceId).length,
+        ) == 0) {
       return;
     }
+    bool authorized() =>
+        !_disposed &&
+        conestActive &&
+        identical(profile, _contactApprovalOwner) &&
+        identical(roster, identity?.accountDeviceList);
     final request = <String, dynamic>{
       'attachmentId': payload['attachmentId'],
       'index': payload['index'],
@@ -1339,14 +1402,13 @@ extension OwnDeviceSyncController on MessengerController {
         'senderIrohBinaryVersion': version,
       if (payload['maxIrohBytes'] case final int limit) 'maxIrohBytes': limit,
     };
-    turn.deferred = true;
     late final Timer timer;
     timer = (ownServeTimerForTesting ?? Timer.new)(wait, () {
       if (!identical(_ownServeTimers[key]?.timer, timer)) return;
       _ownServeTimers.remove(key);
       turn.deferred = false;
       final current = _contactByDeviceId(deviceId);
-      if (_disposed ||
+      if (!authorized() ||
           current == null ||
           !current.ownDevice ||
           !MessengerController._sameKeys(current, requester)) {
@@ -1363,7 +1425,19 @@ extension OwnDeviceSyncController on MessengerController {
         }),
       );
     });
+    if (!authorized()) {
+      timer.cancel();
+      return;
+    }
+    turn.deferred = true;
     _ownServeTimers[key] = (timer: timer, turn: turn);
+  }
+
+  // Leaving Conest retires outstanding work. Switching modes cannot
+  // refund blocks already handed to a transport or reset today's quota.
+  void _suspendOwnServing() {
+    _cancelHistoryPages();
+    _clearOwnServing(keepPacing: true);
   }
 
   /// Invalidate cached handles and pending turns at the same time.
@@ -1371,6 +1445,7 @@ extension OwnDeviceSyncController on MessengerController {
     String? deviceId,
     String? attachmentId,
     List<Future<void>>? retiring,
+    bool keepPacing = false,
   }) {
     _ownServeTimers.removeWhere((_, entry) {
       final turn = entry.turn;
@@ -1394,7 +1469,7 @@ extension OwnDeviceSyncController on MessengerController {
       return true;
     });
     // Removing one file must leave other files' reservations intact.
-    if (attachmentId != null) return;
+    if (attachmentId != null || keepPacing) return;
     if (deviceId == null) {
       _ownServeGate.clear();
     } else {
@@ -1515,6 +1590,15 @@ extension OwnDeviceSyncController on MessengerController {
       return active != null && _ownTransferAllowed(active);
     }
     final chat = event?['chat'];
+    if (kind == 'sent') {
+      final me = identity;
+      final id = event?['id'];
+      if (me != null && id is String &&
+          (chat == 'saved' || chat == me.deviceId) &&
+          _vaultStore.suppressSaved(me, id)) {
+        return false;
+      }
+    }
     if (chat is! String) return true;
     if (peer != null) {
       final type = event?['type'];
@@ -1546,6 +1630,7 @@ extension OwnDeviceSyncController on MessengerController {
   /// Recheck a queued history transfer at retry time. Live updates remain
   /// eligible when only background or battery limits hold bulk work.
   bool _syncRetryAllowed(Map<String, Object?>? event, String peer) =>
+      conestActive &&
       !_liveSyncHeld &&
       _syncTrafficAllowed(event?['type']) &&
       _syncContentAllowed(event, peer: peer);
@@ -1561,18 +1646,15 @@ extension OwnDeviceSyncController on MessengerController {
 
   /// Whether the fast sync the user confirmed still counts.
   bool get _fastSyncConfirmedNow {
-    final until = _fastSyncUntil;
-    if (until == null) return false;
+    final consent = _fastSyncConsent;
+    if (consent == null) return false;
     final now = _now();
-    if (!identical(until, _fastSyncUntil)) return false;
-    // Not past its end, and not further off than it was given (a clock that
-    // was set back must not stretch it).
-    if (!now.isBefore(until) ||
-        until.difference(now) > OwnDeviceSyncPolicy.fastConfirmationLasts) {
-      _fastSyncUntil = null;
-      return false;
+    if (!identical(consent, _fastSyncConsent)) return false;
+    if (consent.current(now, OwnDeviceSyncPolicy.fastConfirmationLasts)) {
+      return true;
     }
-    return true;
+    _fastSyncConsent = null;
+    return false;
   }
 
   /// What was held while paused goes now: its lifetime counts from here (it
@@ -1722,7 +1804,9 @@ final class SyncSpeedSelection {
       identical(_devices, _controller.identity?.accountDeviceList);
 
   bool get current =>
-      sameChoice && identical(_network, _controller._fastNetworkTurn);
+      sameChoice &&
+      _controller.conestActive &&
+      identical(_network, _controller._fastNetworkTurn);
 }
 
 /// The snapshot may be refreshed only for its original profile and device list.
@@ -1899,9 +1983,7 @@ class _HistoryRetryIndex {
       }
       final event = MessengerController._queuedSyncEvent(entry);
       final chat = event?['chat'];
-      if (event?['type'] != 'history_page' ||
-          chat is! String ||
-          chat.startsWith('group:')) {
+      if (event?['type'] != 'history_page' || chat is! String) {
         continue;
       }
       final rows = decode(event!['messages']);
@@ -1937,11 +2019,34 @@ class _HistoryRetryIndex {
   }
 }
 
+/// Only mutable nested values need a copy during a slow group handoff.
+class _GroupRowCheck {
+  _GroupRowCheck(ChatMessage row)
+    : waveform = row.groupFile?.voiceMetadata?.waveform.toList(growable: false),
+      options = row.poll?.options.toList(growable: false),
+      votes = row.pollVote?.optionIndexes.toList(growable: false),
+      closed = row.pollClosedCheckpoint.isEmpty
+          ? const {}
+          : Map.of(row.pollClosedCheckpoint);
+
+  final List<int>? waveform;
+  final List<String>? options;
+  final List<String>? votes;
+  final Map<String, String> closed;
+
+  bool current(ChatMessage row) =>
+      listEquals(waveform, row.groupFile?.voiceMetadata?.waveform) &&
+      listEquals(options, row.poll?.options) &&
+      listEquals(votes, row.pollVote?.optionIndexes) &&
+      mapEquals(closed, row.pollClosedCheckpoint);
+}
+
 /// Compare authored fields once per attempt. Delivery state, read marks
 /// and route changes do not create a new authored revision.
 class _HistoryRowCheck {
-  _HistoryRowCheck(this.offset, this.message)
-    : thumbnail = message.linkPreview?.image?.sublist(0),
+  _HistoryRowCheck(this.offset, this.message, {required bool group})
+    : groupState = group ? _GroupRowCheck(message) : null,
+      thumbnail = message.linkPreview?.image?.sublist(0),
       hashes = message.attachment?.chunkHashes.toList(growable: false),
       waveform = message.attachment?.voiceMetadata?.waveform
           .take(256)
@@ -1951,12 +2056,14 @@ class _HistoryRowCheck {
   final List<int>? thumbnail;
   final List<ChunkHash>? hashes;
   final List<int>? waveform;
+  final _GroupRowCheck? groupState;
 
   bool current(List<ChatMessage> held) =>
       identical(message, held[offset]) &&
       listEquals(thumbnail, message.linkPreview?.image) &&
       listEquals(hashes, message.attachment?.chunkHashes) &&
-      listEquals(waveform, message.attachment?.voiceMetadata?.waveform);
+      listEquals(waveform, message.attachment?.voiceMetadata?.waveform) &&
+      (groupState?.current(message) ?? true);
 
   // Walk only the known descriptor shape. The queued page bounds the
   // number of chunks. Do not encode an arbitrarily large replacement
@@ -1982,8 +2089,30 @@ class _HistoryRowCheck {
     return current == queued;
   }
 
-  static bool matches(ChatMessage m, Map<String, dynamic> row) {
-    if (m.deleted ||
+  static bool matches(
+    ChatMessage m,
+    Map<String, dynamic> row, {
+    required bool group,
+  }) {
+    if (group) {
+      // Mirrored legacy rooms may include tombstones, manifests and polls.
+      // Compare their authored revision without requiring delivery metadata
+      // or read receipts to remain unchanged.
+      if (m.deleted != (row['deleted'] ?? false) ||
+          m.groupHistoryLamport != row['groupHistoryLamport'] ||
+          m.groupHistoryAuthorDeviceId != row['groupHistoryAuthorDeviceId'] ||
+          m.groupHistorySequence != row['groupHistorySequence'] ||
+          m.groupHistoryEventId != row['groupHistoryEventId'] ||
+          m.groupHistoryClaimed != (row['groupHistoryClaimed'] ?? false) ||
+          m.pollClosed != (row['pollClosed'] ?? false) ||
+          (m.groupFile?.voiceMetadata?.waveform.length ?? 0) > 256 ||
+          !_sameDescriptor(m.groupFile?.toPayload(), row['groupFile']) ||
+          !_sameDescriptor(m.poll?.toJson(), row['poll']) ||
+          !_sameDescriptor(m.pollVote?.toJson(), row['pollVote']) ||
+          !_sameDescriptor(m.pollClosedCheckpoint, row['pollClosedCheckpoint'] ?? const {})) {
+        return false;
+      }
+    } else if (m.deleted ||
         m.poll != null ||
         m.groupFile != null ||
         row['deleted'] == true ||

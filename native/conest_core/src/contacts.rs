@@ -617,3 +617,334 @@ mod roster_tests {
         assert_eq!(classify(u32::MAX, 1, true, true, false), None);
     }
 }
+
+/// A pull and the response to a sibling's pull own independent reservations.
+/// The caller matches the owner and opaque ticket in just that direction.
+/// A response never advances the local pull. Only a committed accepted page
+/// can do that, and provisional rows must not suppress a later full page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Finish {
+    Handoff,
+    Page { end: bool, deferred: bool },
+}
+
+/// A digest-only reply cannot change the prior end-of-list bit. Full
+/// pages are validated against their digest by the caller before commit.
+pub fn receipt(
+    offset: u16,
+    count: u16,
+    mutations: bool,
+    stamped: bool,
+    same: bool,
+    end: bool,
+    remembered_end: Option<bool>,
+) -> bool {
+    let limit = if mutations { CONTACTS * 2 } else { CONTACTS };
+    if offset >= limit
+        || !offset.is_multiple_of(PAGE)
+        || count > PAGE.min(limit - offset)
+        || (!end && offset + PAGE >= limit)
+        || stamped != mutations
+    {
+        return false;
+    }
+    if same {
+        stamped && count == 0 && remembered_end == Some(end)
+    } else {
+        remembered_end.is_none()
+    }
+}
+
+#[test]
+fn unchanged_pages_preserve_the_authenticated_boundary() {
+    for end in [true, false] {
+        let known = |count, prior| receipt(20, count, true, true, true, end, prior);
+        assert!(known(0, Some(end)));
+        assert!(!known(0, Some(!end)));
+        assert!(!known(0, None));
+        assert!(!known(1, Some(end)));
+        assert!(!receipt(20, 0, false, false, true, end, Some(end)));
+    }
+    assert!(receipt(4080, 16, false, false, false, true, None));
+    assert!(!receipt(4080, 17, false, false, false, true, None));
+    assert!(receipt(8180, 12, true, true, false, true, None));
+    assert!(!receipt(8180, 12, true, true, false, false, None));
+    assert!(!receipt(8180, 13, true, true, false, true, None));
+    assert!(!receipt(u16::MAX, 20, true, true, false, true, None));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    pub offset: u16,
+    pub remember: bool,
+}
+
+pub fn finish(
+    now: i64,
+    debit: i64,
+    received: Option<i64>,
+    offset: u16,
+    reserved: u16,
+    mutations: bool,
+    kind: Finish,
+) -> Option<Progress> {
+    if reserved != offset {
+        return None;
+    }
+    let turn = match kind {
+        Finish::Handoff => Turn::Retry,
+        Finish::Page { .. } => Turn::Accept,
+    };
+    cursor(turn, now, Some(debit), received, offset, mutations)?;
+    match kind {
+        Finish::Handoff => Some(Progress {
+            offset,
+            remember: false,
+        }),
+        Finish::Page { end, deferred } => {
+            let limit = if mutations { CONTACTS * 2 } else { CONTACTS };
+            Some(Progress {
+                offset: if end || offset + PAGE >= limit {
+                    0
+                } else {
+                    offset + PAGE
+                },
+                remember: mutations && !deferred,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    #[test]
+    fn handoff_requires_an_unexpired_reservation_for_this_offset() {
+        let run = |now, offset| finish(now, 10, None, 20, offset, true, Finish::Handoff);
+        assert_eq!(run(9, 20), None);
+        assert_eq!(run(10, 40), None);
+        assert_eq!(
+            run(10, 20),
+            Some(Progress {
+                offset: 20,
+                remember: false
+            })
+        );
+        assert_eq!(run(10 + WINDOW_MS, 20), None);
+    }
+    #[test]
+    fn partial_pages_advance_without_suppressing_a_future_repair() {
+        let run = |offset, mutations, end, deferred| {
+            finish(
+                10,
+                10,
+                None,
+                offset,
+                offset,
+                mutations,
+                Finish::Page { end, deferred },
+            )
+        };
+        assert_eq!(
+            run(20, true, false, true),
+            Some(Progress {
+                offset: 40,
+                remember: false
+            })
+        );
+        assert_eq!(
+            run(20, true, true, false),
+            Some(Progress {
+                offset: 0,
+                remember: true
+            })
+        );
+        assert_eq!(
+            run(4080, false, false, false),
+            Some(Progress {
+                offset: 0,
+                remember: false
+            })
+        );
+        assert_eq!(
+            run(4080, true, false, false),
+            Some(Progress {
+                offset: 4100,
+                remember: true
+            })
+        );
+        assert_eq!(
+            run(8180, true, false, false),
+            Some(Progress {
+                offset: 0,
+                remember: true
+            })
+        );
+        assert_eq!(
+            finish(
+                10,
+                10,
+                Some(9),
+                0,
+                0,
+                false,
+                Finish::Page {
+                    end: true,
+                    deferred: false
+                }
+            ),
+            None
+        );
+    }
+}
+
+/// Pairing generation facts verified by the profile owner. No invitation
+/// or remote clock can grant trust on its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairingPhase {
+    Waiting,
+    Active,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pairing {
+    pub phase: PairingPhase,
+    pub removed: bool,
+    pub blocked: bool,
+    pub own: bool,
+    pub pinned: bool,
+    pub current: bool,
+    pub retired_id: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContactPlan {
+    pub revive: bool,
+    pub restart: bool,
+    pub retry: bool,
+    pub accept_traffic: bool,
+    pub archive: bool,
+}
+
+impl Pairing {
+    /// Force affects retry pacing alone. Simultaneous invitations can have
+    /// distinct active request IDs. A retired ID cannot archive a re-pair.
+    pub fn plan(self, since_attempt_us: i64, force: bool, after_revival: bool) -> ContactPlan {
+        let open = !self.blocked && !self.removed;
+        let waiting = open && self.phase == PairingPhase::Waiting;
+        let closed = self.phase == PairingPhase::Closed;
+        ContactPlan {
+            revive: !self.own && !self.blocked && self.pinned && (self.removed || closed),
+            restart: open && closed,
+            retry: waiting && (force || since_attempt_us >= 30_000_000),
+            accept_traffic: waiting && self.current && after_revival,
+            archive: !self.own && !self.blocked && self.current && !self.retired_id,
+        }
+    }
+}
+
+/// Keep the local refusal after expiry. Only the retained address is pruned.
+/// A direct message from a shared-group member may prompt a reminder. A
+/// shared group's acknowledgements and session traffic never do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Notice {
+    Skip,
+    Repeat,
+    Prune,
+}
+
+pub fn notice(flags: u8, age_us: i64, since_reply_us: i64, window_us: i64) -> Option<Notice> {
+    if flags >= 16 || window_us < 0 {
+        return None;
+    }
+    let retained = flags & 1 != 0;
+    let bound = flags & 2 != 0;
+    let group = flags & 4 != 0;
+    let shared_control = flags & 8 != 0;
+    Some(if !retained {
+        Notice::Skip
+    } else if age_us > window_us {
+        Notice::Prune
+    } else if bound && !group && !shared_control && since_reply_us >= 600_000_000 {
+        Notice::Repeat
+    } else {
+        Notice::Skip
+    })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_current_pairing_can_accept_traffic_or_archive_the_contact() {
+        let waiting = Pairing {
+            phase: PairingPhase::Waiting,
+            removed: false,
+            blocked: false,
+            own: false,
+            pinned: true,
+            current: true,
+            retired_id: false,
+        };
+        let late = waiting.plan(29_999_999, false, false);
+        assert!(!late.retry && !late.accept_traffic);
+        assert!(waiting.plan(30_000_000, false, true).retry);
+        let old = Pairing {
+            current: false,
+            ..waiting
+        }
+        .plan(0, true, true);
+        assert!(!old.accept_traffic && !old.archive);
+        assert!(
+            !Pairing {
+                retired_id: true,
+                ..waiting
+            }
+            .plan(0, true, true)
+            .archive
+        );
+        let removed = Pairing {
+            removed: true,
+            ..waiting
+        };
+        let plan = removed.plan(0, true, true);
+        assert!(plan.revive && !plan.restart && !plan.retry && !plan.accept_traffic);
+        assert!(
+            !Pairing {
+                pinned: false,
+                ..removed
+            }
+            .plan(0, true, true)
+            .revive
+        );
+        assert!(
+            !Pairing {
+                blocked: true,
+                ..removed
+            }
+            .plan(0, true, true)
+            .revive
+        );
+        assert!(
+            !Pairing {
+                own: true,
+                ..removed
+            }
+            .plan(0, true, true)
+            .archive
+        );
+    }
+
+    #[test]
+    fn notice_expiry_and_group_traffic_are_independent() {
+        assert_eq!(notice(3, 10, 600_000_000, 10), Some(Notice::Repeat));
+        assert_eq!(notice(3, 10, 599_999_999, 10), Some(Notice::Skip));
+        assert_eq!(notice(7, 10, i64::MAX, 10), Some(Notice::Skip));
+        assert_eq!(notice(11, 10, i64::MAX, 10), Some(Notice::Skip));
+        assert_eq!(notice(1, 11, 0, 10), Some(Notice::Prune));
+        assert_eq!(notice(0, 11, 0, 10), Some(Notice::Skip));
+        assert_eq!(notice(16, 11, 0, 10), None);
+    }
+}

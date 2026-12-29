@@ -1,9 +1,258 @@
-//! Personal Discord directory policy. Operates on profile and server data
-//! only. OAuth credentials and the bot carrier never enter this module.
+//! Personal Discord directory and access policy. Credentials and the bot
+//! carrier never enter this module.
 
 use std::collections::HashSet;
 
 pub const MAX_GUILDS: usize = 200;
+pub const MAX_SESSIONS: usize = 64;
+
+/// The refresh credential never crosses this boundary. A slot identifies
+/// one grant for one person, even after an application or consent change.
+#[derive(Clone, Copy)]
+pub struct Session<'a> {
+    pub id: &'a str,
+    pub username: &'a str,
+    pub application: &'a str,
+    pub connections: bool,
+}
+
+impl Session<'_> {
+    fn valid(&self) -> bool {
+        self.application.len() >= 15
+            && snowflake(self.application).is_some()
+            && snowflake(self.id).is_some()
+            && label(self.username) == Some(self.username)
+    }
+}
+
+pub enum SessionEdit<'a> {
+    Open,
+    Forget(&'a str),
+    Authorize(Session<'a>),
+    Renew {
+        expected: &'a str,
+        next: Session<'a>,
+    },
+}
+
+/// Returns the source indexes for the next vault record. None means insert
+/// the newly issued grant. The newest authorization appears first. Refresh
+/// retains its slot and cannot silently change owner, app or consent.
+pub fn session_plan(saved: &[Session<'_>], edit: SessionEdit<'_>) -> Option<Vec<Option<usize>>> {
+    if saved.len() > MAX_SESSIONS {
+        return None;
+    }
+    let mut ids = HashSet::with_capacity(saved.len());
+    if !saved.iter().all(|s| s.valid() && ids.insert(s.id)) {
+        return None;
+    }
+    let mut plan: Vec<_> = (0..saved.len()).map(Some).collect();
+    let find = |id: &str| saved.iter().position(|s| s.id == id);
+    match edit {
+        SessionEdit::Open => {}
+        SessionEdit::Forget(id) => {
+            plan.remove(find(id)?);
+        }
+        SessionEdit::Authorize(next) => {
+            if !next.valid() {
+                return None;
+            }
+            if let Some(index) = find(next.id) {
+                plan.remove(index);
+            } else if plan.len() == MAX_SESSIONS {
+                return None;
+            }
+            plan.insert(0, None);
+        }
+        SessionEdit::Renew { expected, next } => {
+            let index = find(expected)?;
+            let previous = saved[index];
+            if !next.valid()
+                || next.id != expected
+                || next.application != previous.application
+                || next.connections != previous.connections
+            {
+                return None;
+            }
+            plan[index] = None;
+        }
+    }
+    Some(plan)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Read<'a> {
+    Authorize,
+    Resume,
+    Refresh,
+    Member(&'a str),
+    Connections,
+}
+
+pub struct Access<'a> {
+    pub owner: Option<&'a str>,
+    pub connections: bool,
+    pub can_refresh: bool,
+    pub renew_in_us: Option<i64>,
+    pub retry_in_us: i64,
+    pub guilds: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Block {
+    Invalid,
+    Expired,
+    RateLimited,
+    Denied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exchange {
+    AuthorizationCode,
+    Refresh,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub struct Request<'a> {
+    pub exchange: Option<Exchange>,
+    pub identify: bool,
+    pub target: Listing<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Listing<'a> {
+    Guilds,
+    Connections,
+    Member(&'a str),
+}
+
+/// Decide the complete request sequence before touching a provider endpoint.
+/// A scope or membership mismatch cannot consume a renewal. Every renewal
+/// must verify the subject before the requested read is admitted.
+pub fn request<'a>(
+    access: &Access<'_>,
+    expected: Option<&str>,
+    action: Read<'a>,
+) -> Result<Request<'a>, Block> {
+    if access.retry_in_us > 0 {
+        return Err(Block::RateLimited);
+    }
+    if expected.is_some_and(|id| snowflake(id).is_none()) || access.guilds.len() > MAX_GUILDS {
+        return Err(Block::Invalid);
+    }
+    let initial = matches!(action, Read::Authorize | Read::Resume);
+    if initial {
+        if access.owner.is_some()
+            || access.renew_in_us.is_some()
+            || !access.guilds.is_empty()
+            || expected.is_some() != (action == Read::Resume)
+        {
+            return Err(Block::Invalid);
+        }
+    } else if access.owner.is_none() || expected != access.owner {
+        return Err(Block::Invalid);
+    }
+    let target = match action {
+        Read::Member(id) if snowflake(id).is_some() && access.guilds.contains(&id) => {
+            Listing::Member(id)
+        }
+        Read::Member(_) => return Err(Block::Invalid),
+        Read::Connections if access.connections => Listing::Connections,
+        Read::Connections => return Err(Block::Denied),
+        _ => Listing::Guilds,
+    };
+    let exchange = if action == Read::Authorize {
+        Some(Exchange::AuthorizationCode)
+    } else if action == Read::Resume || access.renew_in_us.ok_or(Block::Expired)? <= 0 {
+        if !access.can_refresh {
+            return Err(Block::Expired);
+        }
+        Some(Exchange::Refresh)
+    } else {
+        None
+    };
+    Ok(Request {
+        exchange,
+        identify: exchange.is_some() || target == Listing::Guilds,
+        target,
+    })
+}
+
+pub struct Grant {
+    pub renew_after_seconds: u64,
+    pub connections: bool,
+}
+
+/// A replacement grant needs exactly the same consent as the first one.
+/// Keep secrets with the platform HTTP client. Only non-secret metadata
+/// participates in admission or scheduling decisions.
+pub fn grant(
+    include_connections: bool,
+    token_type: &str,
+    scope: &str,
+    lifetime_seconds: u64,
+) -> Option<Grant> {
+    if !token_type.eq_ignore_ascii_case("bearer")
+        || !(1..=31_536_000).contains(&lifetime_seconds)
+        || scope.len() > 256
+    {
+        return None;
+    }
+    let mut remaining = 0b0111;
+    if include_connections {
+        remaining |= 0b1000;
+    }
+    for value in scope.split_ascii_whitespace() {
+        let bit = match value {
+            "identify" => 1,
+            "guilds" => 2,
+            "guilds.members.read" => 4,
+            "connections" => 8,
+            _ => return None,
+        };
+        if remaining & bit == 0 {
+            return None;
+        }
+        remaining &= !bit;
+    }
+    (remaining == 0).then_some(Grant {
+        renew_after_seconds: lifetime_seconds.saturating_sub(30.min(lifetime_seconds / 2)),
+        connections: include_connections,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Expired,
+    Denied,
+    Limited(u32),
+    Unavailable,
+}
+
+/// A failed membership lookup need not invalidate other guilds. A revoked
+/// grant must end the session. Respect both sources of Discord retry timing.
+pub fn failure(
+    status: u16,
+    exchange: bool,
+    header_retry: Option<f64>,
+    body_retry: Option<f64>,
+) -> Failure {
+    match status {
+        401 => Failure::Expired,
+        400 if exchange => Failure::Expired,
+        403 => Failure::Denied,
+        429 => {
+            let seconds = [header_retry, body_retry]
+                .into_iter()
+                .flatten()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .reduce(f64::max)
+                .unwrap_or(60.0);
+            Failure::Limited(seconds.ceil().clamp(1.0, 86400.0) as u32)
+        }
+        _ => Failure::Unavailable,
+    }
+}
 
 pub fn snowflake(id: &str) -> Option<u64> {
     if id.is_empty()
@@ -14,6 +263,15 @@ pub fn snowflake(id: &str) -> Option<u64> {
         return None;
     }
     id.parse().ok()
+}
+
+pub fn locale(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 32
+        && value.split('-').all(|segment| {
+            !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+        }))
+    .then_some(value)
 }
 
 pub fn label(text: &str) -> Option<&str> {
@@ -96,6 +354,48 @@ pub fn directory<'a>(
     })
 }
 
+/// Discord snowflakes record creation in milliseconds since 2015-01-01.
+pub fn created_at_ms(id: &str) -> Option<u64> {
+    Some(1_420_070_400_000 + (snowflake(id)? >> 22))
+}
+
+/// Project recognized public profile badges only. Private flags, team
+/// accounts and bot-only attributes are not personal badges.
+pub fn public_badges(flags: u64) -> Vec<&'static str> {
+    [
+        (0, "staff"),
+        (1, "partner"),
+        (2, "hypeSquad"),
+        (3, "bugHunter"),
+        (6, "bravery"),
+        (7, "brilliance"),
+        (8, "balance"),
+        (9, "earlySupporter"),
+        (14, "bugHunter2"),
+        (17, "earlyDeveloper"),
+        (18, "moderator"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| (flags & (1 << bit) != 0).then_some(name))
+    .collect()
+}
+
+impl Directory<'_> {
+    /// A tag may be cleared or hidden while Discord still returns the
+    /// previous tag and server ID. Never link to an unlisted server.
+    pub fn server_tag<'a>(
+        &self,
+        enabled: bool,
+        id: Option<&'a str>,
+        tag: Option<&'a str>,
+    ) -> Option<(&'a str, &'a str)> {
+        let id = id?;
+        let tag = label(tag?)?;
+        (enabled && tag.chars().count() <= 4 && self.guilds.iter().any(|g| g.id == id))
+            .then_some((id, tag))
+    }
+}
+
 pub struct Membership<'a> {
     pub nickname: Option<&'a str>,
     pub role_count: usize,
@@ -129,7 +429,8 @@ pub fn membership<'a>(
 
 /// Read-only summary of third-party accounts linked to the active user.
 /// The service-local ID only participates in deduplication. Never project
-/// integrations, synchronization settings or account IDs into the view.
+/// integration payloads or account IDs into the view. Report sharing
+/// preferences only when Discord actually supplies them for a live link.
 pub const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -140,6 +441,8 @@ pub struct Connection<'a> {
     pub verified: bool,
     pub revoked: bool,
     pub visibility: u64,
+    pub friend_sync: Option<bool>,
+    pub activity: Option<bool>,
 }
 
 pub struct LinkedAccount<'a> {
@@ -147,7 +450,9 @@ pub struct LinkedAccount<'a> {
     pub name: &'a str,
     pub verified: bool,
     pub revoked: bool,
-    pub public: bool,
+    pub public: Option<bool>,
+    pub friend_sync: Option<bool>,
+    pub activity: Option<bool>,
 }
 
 pub fn connections<'a>(expected: &str, rows: &[Connection<'a>]) -> Option<Vec<LinkedAccount<'a>>> {
@@ -168,7 +473,13 @@ pub fn connections<'a>(expected: &str, rows: &[Connection<'a>]) -> Option<Vec<Li
             name: label(row.name)?,
             verified: row.verified && !row.revoked,
             revoked: row.revoked,
-            public: row.visibility == 1,
+            public: match row.visibility {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            friend_sync: if row.revoked { None } else { row.friend_sync },
+            activity: if row.revoked { None } else { row.activity },
         });
     }
     accounts.sort_by_cached_key(|c| (c.provider, c.name.to_lowercase()));
@@ -178,6 +489,144 @@ pub fn connections<'a>(expected: &str, rows: &[Connection<'a>]) -> Option<Vec<Li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_operations_require_an_authorized_target_before_renewal() {
+        let mut state = Access {
+            owner: None,
+            connections: false,
+            can_refresh: false,
+            renew_in_us: None,
+            retry_in_us: 0,
+            guilds: &[],
+        };
+        let login = request(&state, None, Read::Authorize).unwrap();
+        assert_eq!(login.exchange, Some(Exchange::AuthorizationCode));
+        assert!(login.identify);
+        assert_eq!(
+            request(&state, Some("1"), Read::Resume),
+            Err(Block::Expired)
+        );
+        state.can_refresh = true;
+        assert_eq!(
+            request(&state, Some("1"), Read::Resume).unwrap().exchange,
+            Some(Exchange::Refresh)
+        );
+        state.owner = Some("1");
+        state.renew_in_us = Some(0);
+        state.guilds = &["3"];
+        assert_eq!(request(&state, None, Read::Authorize), Err(Block::Invalid));
+        assert_eq!(
+            request(&state, Some("1"), Read::Connections),
+            Err(Block::Denied)
+        );
+        assert_eq!(
+            request(&state, Some("2"), Read::Member("3")),
+            Err(Block::Invalid)
+        );
+        assert_eq!(
+            request(&state, Some("1"), Read::Member("4")),
+            Err(Block::Invalid)
+        );
+        assert_eq!(
+            request(&state, Some("1"), Read::Member("3")),
+            Ok(Request {
+                exchange: Some(Exchange::Refresh),
+                identify: true,
+                target: Listing::Member("3")
+            })
+        );
+        state.connections = true;
+        state.renew_in_us = Some(1);
+        assert_eq!(
+            request(&state, Some("1"), Read::Connections),
+            Ok(Request {
+                exchange: None,
+                identify: false,
+                target: Listing::Connections
+            })
+        );
+        assert_eq!(
+            request(&state, Some("1"), Read::Refresh),
+            Ok(Request {
+                exchange: None,
+                identify: true,
+                target: Listing::Guilds
+            })
+        );
+        state.retry_in_us = 1;
+        assert_eq!(
+            request(&state, Some("1"), Read::Refresh),
+            Err(Block::RateLimited)
+        );
+    }
+
+    #[test]
+    fn renewal_is_bound_to_person_application_and_consent() {
+        let first = Session {
+            id: "1",
+            application: "100000000000000001",
+            username: "someone",
+            connections: false,
+        };
+        let second = Session {
+            id: "2",
+            connections: true,
+            ..first
+        };
+        let saved = [first, second];
+        let renew = |next| {
+            session_plan(
+                &saved,
+                SessionEdit::Renew {
+                    expected: "1",
+                    next,
+                },
+            )
+        };
+        assert_eq!(
+            renew(Session {
+                username: "renamed",
+                ..first
+            }),
+            Some(vec![None, Some(1)])
+        );
+        assert!(
+            renew(Session {
+                connections: true,
+                ..first
+            })
+            .is_none()
+        );
+        assert!(
+            renew(Session {
+                application: "100000000000000002",
+                ..first
+            })
+            .is_none()
+        );
+        assert!(renew(second).is_none());
+        assert_eq!(
+            session_plan(&saved, SessionEdit::Forget("1")),
+            Some(vec![Some(1)])
+        );
+        assert!(session_plan(&saved, SessionEdit::Forget("3")).is_none());
+        assert!(session_plan(&[first, first], SessionEdit::Open).is_none());
+        assert_eq!(
+            session_plan(&saved, SessionEdit::Authorize(second)),
+            Some(vec![None, Some(0)])
+        );
+        assert!(
+            session_plan(
+                &[],
+                SessionEdit::Authorize(Session {
+                    application: "123",
+                    ..first
+                })
+            )
+            .is_none()
+        );
+    }
 
     fn guild(id: &'static str, name: &'static str) -> Guild<'static> {
         Guild {
@@ -190,6 +639,62 @@ mod tests {
             verified: false,
             community: false,
         }
+    }
+
+    #[test]
+    fn admission_requires_the_exact_consent_and_a_positive_lifetime() {
+        let scopes = "guilds.members.read identify guilds";
+        let extra = format!("{scopes} connections");
+        let limited = grant(false, "Bearer", scopes, 3600).unwrap();
+        assert_eq!(limited.renew_after_seconds, 3570);
+        assert!(!limited.connections);
+        let full = grant(true, "bearer", &extra, 10).unwrap();
+        assert_eq!(full.renew_after_seconds, 5);
+        assert!(full.connections);
+        assert!(grant(true, "Bearer", scopes, 3600).is_none());
+        for invalid in [
+            extra,
+            "identify guilds".into(),
+            format!("{scopes} guilds"),
+            format!("{scopes} bot"),
+        ] {
+            assert!(grant(false, "Bearer", &invalid, 3600).is_none());
+        }
+        assert!(grant(false, "Bot", scopes, 3600).is_none());
+        assert!(grant(false, "Bearer", scopes, 0).is_none());
+        assert!(grant(false, "Bearer", scopes, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn retry_and_session_decisions() {
+        let delay = |header, body| failure(429, false, header, body);
+        assert_eq!(delay(Some(2.0), Some(2.1)), Failure::Limited(3));
+        assert_eq!(delay(Some(2.0), Some(1.0)), Failure::Limited(2));
+        assert_eq!(delay(None, Some(0.0)), Failure::Limited(1));
+        assert_eq!(delay(None, Some(-1.0)), Failure::Limited(60));
+        assert_eq!(delay(None, Some(f64::NAN)), Failure::Limited(60));
+        assert_eq!(delay(Some(1e8), None), Failure::Limited(86400));
+        assert_eq!(failure(400, true, None, None), Failure::Expired);
+        assert_eq!(failure(400, false, None, None), Failure::Unavailable);
+        assert_eq!(failure(401, false, None, None), Failure::Expired);
+        assert_eq!(failure(403, false, None, None), Failure::Denied);
+    }
+
+    #[test]
+    fn profile_uses_only_public_badges_and_visible_tags_for_current_guilds() {
+        let me = directory(None, "1", "handle", None, false, vec![guild("3", "server")]).unwrap();
+        assert_eq!(
+            me.server_tag(true, Some("3"), Some("TAG")),
+            Some(("3", "TAG"))
+        );
+        assert!(me.server_tag(false, Some("3"), Some("TAG")).is_none());
+        assert!(me.server_tag(true, Some("4"), Some("TAG")).is_none());
+        assert!(me.server_tag(true, Some("3"), Some("LONG!")).is_none());
+        assert!(me.server_tag(true, Some("3"), None).is_none());
+        assert_eq!(created_at_ms("4194304"), Some(1_420_070_400_001));
+        assert_eq!(created_at_ms("01"), None);
+        let flags = (1 << 10) | (1 << 16) | (1 << 6) | (1 << 63);
+        assert_eq!(public_badges(flags), ["bravery"]);
     }
 
     #[test]
@@ -219,6 +724,8 @@ mod tests {
             verified: true,
             revoked: false,
             visibility: 9,
+            friend_sync: Some(true),
+            activity: Some(false),
         };
         let other = Connection {
             provider: "steam",
@@ -228,8 +735,11 @@ mod tests {
         };
         let links = connections("1", &[other, row]).unwrap();
         assert_eq!(links[0].provider, "github");
-        assert!(!links[0].public && links[0].verified);
-        assert!(links[1].public && links[1].revoked && !links[1].verified);
+        assert!(links[0].public.is_none() && links[0].verified);
+        assert_eq!(links[0].friend_sync, Some(true));
+        assert_eq!(links[0].activity, Some(false));
+        assert!(links[1].public == Some(true) && links[1].revoked && !links[1].verified);
+        assert!(links[1].friend_sync.is_none() && links[1].activity.is_none());
         assert!(connections("1", &[row, row]).is_none());
         assert!(connections("1", &[row; MAX_CONNECTIONS + 1]).is_none());
     }

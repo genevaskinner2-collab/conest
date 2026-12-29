@@ -5,6 +5,76 @@ import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('unchanged contact receipts preserve the page boundary', () {
+    final expected = Platform.environment['CONEST_CONTACT_RECEIPT_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeReceipt, expected == '1');
+    for (final end in [true, false]) {
+      bool known(int count, bool? prior) => ContactCore.receipt(
+        offset: 20,
+        count: count,
+        mutations: true,
+        stamped: true,
+        same: true,
+        end: end,
+        rememberedEnd: prior,
+      );
+      expect(known(0, end), isTrue);
+      expect(known(0, !end), isFalse);
+      expect(known(0, null), isFalse);
+      expect(known(1, end), isFalse);
+    }
+    for (final extended in [true, false]) {
+      final limit = extended ? 8192 : 4096;
+      final count = limit % 20;
+      bool last(int n, bool end) => ContactCore.receipt(
+        offset: limit - count,
+        count: n,
+        mutations: extended,
+        stamped: extended,
+        same: false,
+        end: end,
+      );
+      expect(last(count, true), isTrue);
+      expect(last(count + 1, true), isFalse);
+      expect(last(count, false), isFalse);
+    }
+  });
+
+  test('contact handoffs and page receipts use only the reserved turn', () {
+    final expected = Platform.environment['CONEST_CONTACT_TURN_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeFinish, expected == '1');
+    const window = 5 * 60 * 60 * 1000;
+    for (final offset in [0, 20, 4080, 4100, 8180]) {
+      for (final mutations in [false, true]) {
+        final limit = mutations ? 8192 : 4096;
+        for (final end in [null, true, false]) {
+          for (final age in [-1, 0, window - 1, window]) {
+            final plan = ContactCore.finish(
+              now: 1 + age,
+              debit: 1,
+              offset: offset,
+              reserved: offset,
+              mutations: mutations,
+              end: end,
+            );
+            if (offset >= limit || age < 0 || age >= window) {
+              expect(plan, isNull);
+            } else {
+              expect(plan!.remember, mutations && end != null);
+              expect(plan.offset, end == null ? offset :
+                  end || offset + 20 >= limit ? 0 : offset + 20);
+            }
+          }
+        }
+      }
+    }
+    expect(ContactCore.finish(now: 0, debit: 0, offset: 0,
+        reserved: 20, mutations: true), isNull);
+    expect(ContactCore.finish(now: 0, debit: 0, offset: 0, reserved: 0,
+        mutations: true, end: false, deferred: true),
+        (offset: 20, remember: false));
+  });
+
   test('contact roster decisions use the selected backend', () {
     final expected = Platform.environment['CONEST_CONTACT_ROSTER_NATIVE'];
     if (expected != null) expect(ContactCore.nativeRoster, expected == '1');

@@ -67,6 +67,26 @@ void main() {
   });
 
   group('listLinkInterfaces', () {
+    test('a wired IPv6-only interface has a verified local zone', () async {
+      final source = StrictInterfaceSource([
+        raw('usb0', 3, [
+          'fe80::2%usb0',
+          'fe80::2',
+          'fe80::4%7',
+          'fe80::5%wifi',
+          '2001:db8::1',
+        ]),
+        raw('wlan0', 4, ['fe80::1']),
+        raw('tun0', 6, ['fe80::7']),
+      ]);
+      final links = await listLinkInterfaces(source: source.call);
+      expect(links.single.v4, isEmpty);
+      expect(links.single.v6, ['fe80::2%3']);
+      expect(links.single.pingable, isTrue);
+      expect(localCableV6('fe80::1%12', 3, 'usb0'), isNull);
+      expect(localCableV6('fe80::1', 0, 'usb0'), isNull);
+    });
+
     test(
       'collects 169.254 (the system listing hides it unless asked)',
       () async {

@@ -23,6 +23,7 @@ mod cache_inventory;
 mod cable;
 mod contacts;
 mod conversation;
+mod conversation_json;
 mod departure;
 mod discord;
 mod forwarding;

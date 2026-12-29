@@ -2,7 +2,7 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
-import '../native_library.dart';
+import 'telegram_native.dart';
 import 'telegram_models.dart';
 
 typedef _HistoryNative = Int32 Function(Pointer<Int64>, Size, Pointer<Uint32>);
@@ -25,30 +25,23 @@ abstract final class TelegramPolicy {
   static ({_Directory directory, _History history})? _load() {
     const directory = 'conest_telegram_directory_v1';
     const history = 'conest_telegram_history_v1';
-    for (final path in conestNativeLibraryCandidates()) {
-      final DynamicLibrary library;
-      try {
-        library = DynamicLibrary.open(path);
-      } on ArgumentError {
-        continue;
-      }
-      final available = library.providesSymbol(directory);
-      if (available != library.providesSymbol(history)) {
-        throw StateError('Incomplete Telegram selection ABI');
-      }
-      if (!available) return null;
-      return (
-        directory: library.lookupFunction<_DirectoryNative, _Directory>(
-          directory,
-          isLeaf: true,
-        ),
-        history: library.lookupFunction<_HistoryNative, _History>(
-          history,
-          isLeaf: true,
-        ),
-      );
+    final library = telegramNativeLibrary;
+    if (library == null) return null;
+    final available = library.providesSymbol(directory);
+    if (available != library.providesSymbol(history)) {
+      throw StateError('Incomplete Telegram selection ABI');
     }
-    return null;
+    if (!available) return null;
+    return (
+      directory: library.lookupFunction<_DirectoryNative, _Directory>(
+        directory,
+        isLeaf: true,
+      ),
+      history: library.lookupFunction<_HistoryNative, _History>(
+        history,
+        isLeaf: true,
+      ),
+    );
   }
 
   static TelegramSelection _select(List<int> ids, int max, _History select) {

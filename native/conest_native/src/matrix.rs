@@ -6,8 +6,14 @@
 //! queueing the command. The SDK store keeps sessions, sync position and
 //! encryption keys; Dart owns only the access token copy in its vault.
 
+mod draft;
 mod event_queue;
+mod outbound;
+mod private_room;
+mod room_address;
+mod room_order;
 mod sync_task;
+mod typing;
 
 use self::event_queue::{EventQueue, SessionNotice, watch_session};
 use self::sync_task::SyncTask;
@@ -577,6 +583,67 @@ fn room(client: &Client, request: &Value) -> Result<matrix_sdk::Room> {
     client.get_room(&room_id).context("unknown Matrix room")
 }
 
+async fn join_address(scope: ClientScope, value: &str) -> Result<Value> {
+    use room_address::Address;
+    let address = Address::parse(value).context("invalid Matrix room alias or ID")?;
+    let client = scope.client()?;
+    let (id, servers) = match address {
+        Address::Id(id) => (id, vec![]),
+        Address::Alias(alias) => {
+            let resolved = client.resolve_room_alias(&alias).await?;
+            (resolved.room_id, resolved.servers)
+        }
+    };
+    scope.require()?;
+    // Pin the resolved room ID. A changed alias must not redirect the join.
+    if !client
+        .get_room(&id)
+        .is_some_and(|room| room.state() == RoomState::Joined)
+    {
+        let via = room_address::routes(&id, servers);
+        let room = client.join_room_by_id_or_alias((&*id).into(), &via).await?;
+        scope.require()?;
+        if room.room_id() != &*id || room.state() != RoomState::Joined {
+            return Err(anyhow!("Matrix room membership not confirmed"));
+        }
+    }
+    Ok(json!({"roomId":id.as_str()}))
+}
+
+async fn change_room_priority(scope: ClientScope, request: &Value) -> Result<Value> {
+    use room_order::Priority;
+    let room = room(&scope.client()?, request)?;
+    if room.state() != RoomState::Joined {
+        return Err(anyhow!("Matrix room is no longer joined"));
+    }
+    let favorite = room.is_favourite();
+    let low = room.is_low_priority();
+    let current = Priority::from_tags(favorite, low);
+    let next = current
+        .requested(request)
+        .context("Matrix room priority changed")?;
+    if next != current {
+        scope.require()?;
+        // These SDK setters leave custom tags alone and remove the opposite
+        // priority. The subsequent sync is authoritative for local state.
+        match next {
+            Priority::Favorite => room.set_is_favourite(true, None).await?,
+            Priority::Low => room.set_is_low_priority(true, None).await?,
+            Priority::Normal => {
+                if favorite {
+                    room.set_is_favourite(false, None).await?;
+                }
+                if low {
+                    scope.require()?;
+                    room.set_is_low_priority(false, None).await?;
+                }
+            }
+        }
+        scope.require()?;
+    }
+    Ok(json!({}))
+}
+
 async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
     let counts = room.unread_notification_counts();
     json!({
@@ -585,6 +652,9 @@ async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
         "direct": room.is_direct().await.unwrap_or(false),
         "encrypted": room.encryption_state().is_encrypted(),
         "invited": invited,
+        "priority": room_order::Priority::from_tags(room.is_favourite(), room.is_low_priority()).label(),
+        "alias": room.canonical_alias().map(|id| id.to_string()),
+        "public": room.is_public(),
         "unread": counts.notification_count,
         "highlight": counts.highlight_count,
         "members": room.joined_members_count(),
@@ -700,7 +770,7 @@ async fn run(
             let _owner = scope.guard()?;
             let client = client()?;
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
-            Ok(json!({}))
+            Ok(json!({"messageCommands":1, "privateRooms":1, "localDrafts":1}))
         }
         "stop_sync" => {
             let _owner = scope.guard()?;
@@ -716,7 +786,8 @@ async fn run(
             for room in client.invited_rooms() {
                 rooms.push(room_summary(&room, true).await);
             }
-            let mut result = json!({});
+            room_order::order(&mut rooms);
+            let mut result = json!({"roomOrder":1});
             result["rooms"] = Value::Array(rooms);
             Ok(result)
         }
@@ -738,6 +809,18 @@ async fn run(
             let sent = room
                 .send(RoomMessageEventContent::text_plain(text(request, "body")?))
                 .await?;
+            Ok(json!({"eventId": sent.response.event_id.to_string()}))
+        }
+        "draft_read" | "draft_write" => draft::access(scope, op == "draft_write", request).await,
+        "send_message" => {
+            let room = room(&scope.client()?, request)?;
+            let message = outbound::compose(request).context("invalid Matrix message")?;
+            let mut send = room.send_raw(message.event_type, message.content);
+            if let Some(transaction) = message.transaction {
+                send = send.with_transaction_id(&transaction);
+            }
+            scope.require()?;
+            let sent = send.await?;
             Ok(json!({"eventId": sent.response.event_id.to_string()}))
         }
         "send_raw" => {
@@ -990,6 +1073,27 @@ async fn run(
             verification_request(scope, request).await?.cancel().await?;
             Ok(json!({}))
         }
+        "review_group" | "create_group" => {
+            let client = scope.client()?;
+            let owner = client.user_id().context("missing Matrix user")?;
+            let plan =
+                private_room::request(request, owner).context("invalid Matrix room details")?;
+            if op == "review_group" {
+                return Ok(json!({"name":plan.name, "owner":owner, "invite":plan.invite}));
+            }
+            scope.require()?;
+            let created = client.create_room(plan).await?;
+            scope.require()?;
+            // The SDK may return before the next sync has seen room state.
+            created.request_encryption_state().await?;
+            scope.require()?;
+            if created.state() != RoomState::Joined || !created.encryption_state().is_encrypted() {
+                return Err(anyhow!("Matrix room encryption is not confirmed"));
+            }
+            Ok(json!({"roomId":created.room_id().as_str()}))
+        }
+        "room_priority" => change_room_priority(scope, request).await,
+        "join_address" => join_address(scope, text(request, "address")?).await,
         "join" => {
             room(&scope.client()?, request)?.join().await?;
             Ok(json!({}))
@@ -1018,10 +1122,12 @@ async fn run(
                     existing = Some(room);
                 }
             }
+            scope.require()?;
             let room = match existing {
                 Some(room) => room,
                 None => client.create_dm(&user_id).await?,
             };
+            scope.require()?;
             Ok(json!({"roomId": room.room_id().to_string()}))
         }
         "logout" => {
@@ -1195,8 +1301,17 @@ async fn sync_loop(scope: ClientScope, client: Client) {
         match client.sync_once(settings).await {
             Ok(response) => {
                 backoff = Duration::from_secs(2);
+                // Piggyback typing snapshots on the existing sync notice.
+                // No extra queue tickets or callbacks for notification-only rooms.
+                let mut typing = serde_json::Map::new();
                 // New timeline events, already decrypted where keys exist.
                 for (room_id, update) in &response.rooms.joined {
+                    if !update.ephemeral.is_empty()
+                        && let Some(owner) = client.user_id()
+                        && let Some(users) = typing::snapshot(&update.ephemeral, owner)
+                    {
+                        typing.insert(room_id.to_string(), users);
+                    }
                     let events: Vec<Value> = update
                         .timeline
                         .events
@@ -1238,6 +1353,9 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                     .collect();
                 let mut frame = json!({"type": "sync"});
                 frame["rooms"] = Value::Array(changed);
+                if !typing.is_empty() {
+                    frame["typing"] = Value::Object(typing);
+                }
                 scope.emit(frame).await;
             }
             Err(error) => {
@@ -1375,6 +1493,14 @@ mod tests {
             "forget",
             "oauth_finish",
             "send_to_device",
+            "join_address",
+            "room_priority",
+            "review_group",
+            "create_group",
+            "send_message",
+            "draft_read",
+            "draft_write",
+            "create_dm",
         ] {
             assert!(
                 empty

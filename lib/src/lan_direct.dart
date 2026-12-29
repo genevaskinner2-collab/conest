@@ -112,6 +112,53 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
   LanIngress? _ingress;
   HttpServer? _server;
   HttpClient? _outboundClient;
+
+  // A zone belongs to this machine. Only the local discovery table may
+  // authorize one, and only for the exact port from a peer's probe reply.
+  bool Function(String, int)? allowCableEndpoint;
+  final _cableClients = <String, HttpClient>{};
+
+  void retireCableHost(String host) {
+    _cableClients.remove(host)?.close(force: true);
+  }
+
+  int? _cableZone(String host, int port) {
+    final separator = host.indexOf('%');
+    if (separator <= 0) return null;
+    final zone = int.tryParse(host.substring(separator + 1));
+    if (zone == null || zone < 1 || zone > 0xffffffff) return null;
+    final address = InternetAddress.tryParse(host.substring(0, separator));
+    if (address == null ||
+        address.type != InternetAddressType.IPv6 ||
+        !address.isLinkLocal ||
+        host != '${address.address}%$zone' ||
+        allowCableEndpoint?.call(host, port) != true) {
+      return null;
+    }
+    return zone;
+  }
+
+  HttpClient _client(int? zone) {
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 30)
+      ..maxConnectionsPerHost = 16;
+    if (zone != null) {
+      // Dart escapes % to %25 in Uri.host. Connecting using that result
+      // would silently turn interface 3 into 253. Keep the scope on the
+      // native socket only, and use separate pools on different cables.
+      client.connectionFactory = (uri, _, _) async {
+        final host = '${uri.host}%$zone';
+        if (_cableZone(host, uri.port) != zone) {
+          throw const SocketException('Cable route retired');
+        }
+        return Socket.startConnect(InternetAddress(host), uri.port);
+      };
+    }
+    return client;
+  }
+
   Future<void> Function(RelayEnvelope envelope)? _handler;
   Future<void> Function(LanAttachmentBlock block)? _blockHandler;
   final Map<String, _LanRateBucket> _rateBuckets = <String, _LanRateBucket>{};
@@ -179,6 +226,11 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     _pendingBlocks.clear();
     _outboundClient?.close(force: true);
     _outboundClient = null;
+    allowCableEndpoint = null;
+    for (final client in _cableClients.values) {
+      client.close(force: true);
+    }
+    _cableClients.clear();
     // HttpServer.listenOn leaves the supplied ServerSocket to its owner.
     try {
       await ingress?.close();
@@ -368,11 +420,16 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     required int port,
     Duration timeout = const Duration(milliseconds: 500),
   }) async {
-    if (!isValidLanDirectHost(host) || !isValidPeerEndpointPort(port)) {
+    if (!isValidPeerEndpointPort(port) ||
+        (!isValidLanDirectHost(host) && _cableZone(host, port) == null)) {
       return false;
     }
     try {
-      final socket = await Socket.connect(host, port, timeout: timeout);
+      final socket = await Socket.connect(
+        InternetAddress(host.trim()),
+        port,
+        timeout: timeout,
+      );
       socket.destroy();
       return true;
     } catch (_) {
@@ -389,34 +446,31 @@ class HttpLanDirectChannel implements LanDirectChannel, BinaryLanDirectChannel {
     required List<List<int>> segments,
     required Duration timeout,
   }) async {
-    if (!isValidLanDirectHost(host) || !isValidPeerEndpointPort(port)) {
-      return false;
-    }
+    if (!isValidPeerEndpointPort(port)) return false;
+    final zone = _cableZone(host, port);
+    if (zone == null && !isValidLanDirectHost(host)) return false;
     final length = segments.fold<int>(0, (sum, bytes) => sum + bytes.length);
     if (length > _maxRequestBytes) return false;
-    final client = _outboundClient ??= HttpClient()
-      // A Wi-Fi handoff can take longer than the old 1.5 s setup window even
-      // while the peer's LAN listener remains healthy. Let the per-request
-      // timeout handle a genuinely stalled upload instead of demoting a
-      // briefly slow connection before the retry logic can run.
-      ..connectionTimeout = const Duration(seconds: 5)
-      ..idleTimeout = const Duration(seconds: 30)
-      ..maxConnectionsPerHost = 16;
+    final client = zone == null
+        ? (_outboundClient ??= _client(null))
+        : (_cableClients[host] ??= _client(zone));
+    final authority = zone == null ? host.trim() : host.split('%').first;
     HttpClientRequest? request;
     var expired = false;
     var finished = false;
     try {
       final accepted = await (() async {
         final opened = await client.putUrl(
-          Uri(scheme: 'http', host: host, port: port, path: path),
+          Uri(scheme: 'http', host: authority, port: port, path: path),
         );
         request = opened;
         // Future.timeout does not cancel putUrl while it waits for a pooled
         // connection. Abort late arrivals as well as the current upload.
-        if (expired) {
+        if (expired || (zone != null && _cableZone(host, port) != zone)) {
           opened.abort();
           return false;
         }
+        opened.followRedirects = false;
         opened.headers.contentType = ContentType('application', 'octet-stream');
         opened.contentLength = length;
         for (final segment in segments) {

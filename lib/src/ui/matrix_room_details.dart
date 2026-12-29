@@ -1,0 +1,173 @@
+import 'package:flutter/material.dart';
+
+import '../app_locales.dart';
+import '../matrix_service.dart';
+import 'route_visibility.dart';
+
+/// Only confirm a change for the same room membership and priority the
+/// person reviewed. The server's next sync supplies the new list order.
+class MatrixRoomDetails extends StatefulWidget {
+  const MatrixRoomDetails({
+    super.key,
+    required this.client,
+    required this.roomId,
+    required this.membership,
+    required this.current,
+  });
+
+  final MatrixClientService client;
+  final String roomId;
+  final Object membership;
+  final bool Function() current;
+
+  @override
+  State<MatrixRoomDetails> createState() => _MatrixRoomDetailsState();
+}
+
+class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
+  MatrixRoomPriority? _choice;
+  bool _busy = false;
+  bool _failed = false;
+  late final _original = _room?.priority;
+
+  MatrixRoom? get _room =>
+      widget.current() &&
+          identical(
+            widget.membership,
+            widget.client.roomIncarnation(widget.roomId),
+          )
+      ? widget.client.room(widget.roomId)
+      : null;
+
+  bool get _visible =>
+      mounted &&
+      !_busy &&
+      _room != null &&
+      allContainingRoutesCurrent(context) &&
+      TickerMode.valuesOf(context).enabled &&
+      (WidgetsBinding.instance.lifecycleState == null ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+
+  Future<void> _save(
+    MatrixRoomPriority expected,
+    MatrixRoomPriority next,
+  ) async {
+    if (!_visible ||
+        _room?.priority != expected ||
+        _choice != next ||
+        next == expected) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    try {
+      await widget.client.setRoomPriority(
+        widget.roomId,
+        widget.membership,
+        expected,
+        next,
+      );
+      if (!mounted || _room == null || !allContainingRoutesCurrent(context)) {
+        return;
+      }
+      Navigator.of(context).pop(true);
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.client,
+    builder: (context, _) {
+      final room = _room;
+      final labels = l10nOf(context);
+      if (room == null) return const SizedBox.shrink();
+      final expected = _original;
+      final changed = room.priority != expected;
+      final choice = _choice ?? expected;
+      return AlertDialog(
+        title: Text(room.name, maxLines: 3, overflow: TextOverflow.ellipsis),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (room.alias case final alias?) SelectableText(alias),
+            SelectableText(room.roomId),
+            if (room.members > 0) Text('Members · ${room.members}'),
+            if (room.public == true) const Text('Anyone can join'),
+            if (room.public == false) const Text('Joining is restricted'),
+            Text(
+              room.encrypted
+                  ? labels.uiEndToEndEncryptedMatrix9E4418
+                  : labels.uiThisChatIsNotEncrypted799D99,
+            ),
+            if (!room.invited && expected != null) ...[
+              const Divider(height: 32),
+              Text(
+                'Room priority',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const Text('Sync this preference with your Matrix account.'),
+              if (changed && !_busy)
+                const Text('Priority changed. Reopen this panel to review it.')
+              else
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final priority in MatrixRoomPriority.values)
+                      ChoiceChip(
+                        key: ValueKey('matrix-priority-${priority.name}'),
+                        selected: choice == priority,
+                        label: Text(switch (priority) {
+                          MatrixRoomPriority.favorite => 'Favorite',
+                          MatrixRoomPriority.normal => 'Normal',
+                          MatrixRoomPriority.low => 'Low priority',
+                        }),
+                        onSelected: _busy
+                            ? null
+                            : (selected) {
+                                if (!_visible || !selected) return;
+                                setState(() {
+                                  _choice = priority;
+                                  _failed = false;
+                                });
+                              },
+                      ),
+                  ],
+                ),
+              if (_failed)
+                Text(
+                  'Could not save room priority. Check your connection.',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              if (allContainingRoutesCurrent(context)) {
+                Navigator.of(context).pop();
+              }
+            },
+            child: Text(labels.actionClose),
+          ),
+          if (!room.invited && !changed && expected != null && choice != null)
+            FilledButton(
+              key: const ValueKey('matrix-priority-save'),
+              onPressed: _busy || choice == expected
+                  ? null
+                  : () => _save(expected, choice),
+              child: Text(labels.actionSave),
+            ),
+        ],
+      );
+    },
+  );
+}

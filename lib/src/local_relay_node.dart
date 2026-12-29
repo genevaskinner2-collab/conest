@@ -209,6 +209,19 @@ class LocalRelayNode {
     _attachmentSockets.clear();
   }
 
+  /// A cable listener belongs to one live, locally scoped interface.
+  void acceptCableSocket(Socket socket) {
+    if (_server == null ||
+        socket.port != _port ||
+        socket.address.type != InternetAddressType.IPv6 ||
+        !socket.address.isLinkLocal ||
+        !socket.remoteAddress.isLinkLocal) {
+      socket.destroy();
+      return;
+    }
+    unawaited(_handleClient(socket));
+  }
+
   Future<void> _acceptLoop(ServerSocket server) async {
     await for (final socket in server) {
       unawaited(_handleClient(socket));

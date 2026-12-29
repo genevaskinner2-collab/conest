@@ -11,6 +11,33 @@ class _Pushback implements ServerSlowDown {
 }
 
 void main() {
+  test('M45 turn delay uses bounded relative times and preserves a rest', () {
+    final mode = Platform.environment['CONEST_MESH_TURN_NATIVE'];
+    if (mode != null) expect(MeshOwner.isTurnNative, mode == '1');
+    int delay({int ahead = 3, int windows = 2}) => MeshOwner.turn(
+      gap: 100,
+      elapsed: -900,
+      tokens: 4,
+      rest: 900,
+      quotaWait: 600,
+      window: 10000,
+      windows: windows,
+      ahead: ahead,
+    );
+    expect(delay(), 21300);
+    expect(delay(ahead: MeshOwner.maxDelay), MeshOwner.maxDelay);
+    expect(delay(windows: MeshOwner.maxDelay), MeshOwner.maxDelay);
+    expect(() => delay(ahead: -1), throwsStateError);
+    final turns = NetworkLimiter(
+      const LimiterBudget(name: 'project', gap: Duration(seconds: 1)),
+    );
+    expect(
+      turns.projectedWaitFor(MeshOwner.maxDelay).inMicroseconds,
+      MeshOwner.maxDelay,
+    );
+    turns.close();
+  });
+
   test('M45 real holder owner and account budget binding', () {
     final expected = Platform.environment['CONEST_MESH_NATIVE'];
     if (expected != null) expect(MeshOwner.isNative, expected == '1');
@@ -33,6 +60,37 @@ void main() {
         );
       }
     }
+  });
+
+  test('M45 retirement distinguishes login changes from sync progress', () {
+    final expected = Platform.environment['CONEST_MESH_RETIRE_NATIVE'];
+    if (expected != null) expect(MeshOwner.isRetireNative, expected == '1');
+    int retire({
+      int presence = 0,
+      int principal = 0,
+      int device = 0,
+      int login = 0,
+      int server = 0,
+      int cursor = 0,
+    }) => MeshOwner.retire(
+      presence: presence,
+      principal: principal,
+      device: device,
+      login: login,
+      server: server,
+      cursor: cursor,
+    );
+    for (var mask = 0; mask <= 7; mask++) {
+      expect(retire(presence: mask), mask);
+      expect(retire(principal: mask), mask);
+      expect(retire(device: mask), mask);
+      expect(retire(login: mask), mask);
+      expect(retire(server: mask), mask & 6);
+      expect(retire(cursor: mask), 0);
+    }
+    expect(retire(device: 1, login: 2, server: 5, cursor: 7), 7);
+    expect(() => retire(cursor: -1), throwsArgumentError);
+    expect(() => retire(login: 8), throwsArgumentError);
   });
 
   test('M45 budget slots protect each debt class in LRU order', () {
@@ -78,6 +136,88 @@ void main() {
     expect(turns.burstIsFull, isFalse);
     now = now.add(const Duration(microseconds: 1));
     expect(turns.burstIsFull, isTrue);
+  });
+
+  test(
+    'M45 estimates do not change a deadline or spend on clock jumps',
+    () async {
+      final origin = DateTime.utc(2026, 12, 27);
+      var now = origin;
+      const second = Duration(seconds: 1);
+      final turns = NetworkLimiter(
+        const LimiterBudget(
+          name: 'local',
+          gap: second,
+          maxRest: Duration(seconds: 10),
+          quota: 1,
+          window: Duration(seconds: 5),
+        ),
+        now: () => now,
+      );
+      addTearDown(turns.close);
+      await turns.acquire();
+      turns.pushedBack(retryAfter: second * 7);
+      now = origin.subtract(const Duration(hours: 1));
+      expect(turns.restRemaining, second * 10);
+      expect(turns.projectedWaitFor(1), second * 11);
+      expect(turns.isResting, isTrue);
+      now = origin.add(const Duration(hours: 1));
+      expect(turns.usedShare, 0);
+      expect(turns.projectedWait, Duration.zero);
+      now = origin;
+      expect(turns.usedShare, 1);
+      expect(turns.restRemaining, second * 7);
+      expect(turns.projectedWait, second * 8);
+    },
+  );
+
+  test('M45 late outcomes cannot refill a burst during a named wait', () {
+    var now = DateTime.utc(2026, 12, 27);
+    const second = Duration(seconds: 1);
+    final turns = NetworkLimiter(
+      const LimiterBudget(name: 'local', gap: second, burst: 2),
+      now: () => now,
+    );
+    addTearDown(turns.close);
+    turns.pushedBack();
+    turns.pushedBack(retryAfter: second * 10);
+    now = now.add(second);
+    turns.succeeded();
+    expect(turns.restRemaining, second * 9);
+    expect(turns.projectedWait, second * 9 + turns.currentGap);
+    now = now.add(second * 9);
+    expect(turns.isResting, isFalse);
+    expect(turns.burstIsFull, isFalse);
+    expect(turns.projectedWait, turns.currentGap);
+  });
+
+  test('M45 bounded history preserves quota beyond 4096 timestamps', () async {
+    final origin = DateTime.utc(2026, 12, 27);
+    var now = origin;
+    const window = Duration(minutes: 1);
+    final turns = NetworkLimiter(
+      const LimiterBudget(
+        name: 'local',
+        quota: 8192,
+        window: window,
+        maxWait: Duration.zero,
+      ),
+      now: () => now,
+    );
+    addTearDown(turns.close);
+    for (var i = 0; i < 8192; i++) {
+      now = origin.add(Duration(microseconds: i));
+      await turns.acquire();
+    }
+    expect(turns.usedShare, 1);
+    await expectLater(turns.acquire(), throwsA(isA<LimiterRefused>()));
+    now = origin.add(window);
+    expect(turns.projectedWait, greaterThan(Duration.zero));
+    now = now.add(const Duration(microseconds: 8191));
+    expect(turns.usedShare, 0);
+    expect(turns.projectedWait, Duration.zero);
+    await turns.acquire();
+    expect(turns.usedShare, 1 / 8192);
   });
 
   test('M45 an outstanding turn can still establish a server wait', () async {

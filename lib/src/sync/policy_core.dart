@@ -7,7 +7,13 @@ typedef _Resources = int Function(int);
 typedef _Scope = int Function(int, int);
 typedef _Pace = int Function(int, int, int, int);
 typedef _PaceNative = Int64 Function(Int64, Int64, Int64, Int64);
-typedef _NativePlan = ({_Resources resources, _Scope scope, _Pace? pace});
+typedef _NativePlan = ({
+  _Resources resources,
+  _Scope scope,
+  _Pace? pace,
+  _Pace? consent,
+  _Pace? preferences,
+});
 
 _NativePlan? _bind() {
   const resources = 'conest_sync_resources_v1';
@@ -48,7 +54,36 @@ _NativePlan? _bind() {
             pace(11, 1, 262144, -1) != 7)) {
       throw StateError('Sync pacing ABI mismatch');
     }
-    return (resources: plan, scope: intersect, pace: pace);
+    const confirmation = 'conest_sync_consent_v1';
+    final consent = library.providesSymbol(confirmation)
+        ? library.lookupFunction<_PaceNative, _Pace>(confirmation, isLeaf: true)
+        : null;
+    if (consent != null &&
+        (consent(0, 1, 2, 3) != 1 ||
+            consent(2, 1, 2, 3) != 0 ||
+            consent(0, 1, 3, 3) != 0 ||
+            consent(0, 3, 1, 3) != 0)) {
+      throw StateError('Sync consent ABI mismatch');
+    }
+    const prefs = 'conest_sync_preferences_v1';
+    final preferences = library.providesSymbol(prefs)
+        ? library.lookupFunction<_PaceNative, _Pace>(prefs, isLeaf: true)
+        : null;
+    if (preferences != null &&
+        (preferences(0, 3, 7, 0) != -1 ||
+            preferences(4, 0, 30, 0) != 0x1effffff00001e ||
+            preferences(5, 0xffffff00001e, 7, 5) != 0x70a ||
+            preferences(5, 0x07ffff000007, 30, 4) != 0x703 ||
+            preferences(5, 0, 30, 7) != 0)) {
+      throw StateError('Sync preferences ABI mismatch');
+    }
+    return (
+      resources: plan,
+      scope: intersect,
+      pace: pace,
+      consent: consent,
+      preferences: preferences,
+    );
   }
   return null;
 }
@@ -59,6 +94,18 @@ abstract final class SyncPolicyCore {
   static final _native = _bind();
   static bool get isNative => _native != null;
   static final _plans = Uint16List(512);
+
+  static bool get hasNativeConsent => _native?.consent != null;
+
+  static bool confirmed(int previous, int wall, int elapsed, int window) {
+    final native = _native?.consent;
+    if (native != null) return native(previous, wall, elapsed, window) == 1;
+    return previous >= 0 &&
+        previous <= wall &&
+        wall < window &&
+        elapsed >= 0 &&
+        elapsed < window;
+  }
 
   static bool get hasNativePacing => _native?.pace != null;
 
@@ -115,6 +162,92 @@ abstract final class SyncPolicyCore {
     return result;
   }
 
+  static bool get hasNativePreferences => _native?.preferences != null;
+
+  // Explicit category amounts are two bits each, in wire order. Presets
+  // are selected only on a user action, never while decoding saved rows.
+  static int preferences(int preset, int amounts, int days) {
+    final native = _native?.preferences;
+    if (native != null) {
+      final result = native(preset, amounts, days, 0);
+      if (result < 0 || !const {7, 30, 90}.contains(result >> 48)) {
+        throw StateError('Invalid sync preference limits');
+      }
+      return result;
+    }
+    final window = days <= 18
+        ? 7
+        : days <= 60
+        ? 30
+        : 90;
+    final values = switch (preset) {
+      0 => amounts,
+      1 => 0xa95,
+      2 => 0x280,
+      3 => 0,
+      4 => 0xa81,
+      _ => throw ArgumentError.value(preset),
+    };
+    var result = window << 48;
+    for (var i = 0; i < 6; i++) {
+      final limit = switch ((values >> (2 * i)) & 3) {
+        0 => 0,
+        1 => window,
+        2 => 255,
+        _ => throw ArgumentError.value(amounts),
+      };
+      result |= limit << (8 * i);
+    }
+    return result;
+  }
+
+  static int historyEdit(
+    int limits,
+    int days, {
+    required bool custom,
+    required bool all,
+    required bool confirmed,
+  }) {
+    final native = _native?.preferences;
+    if (native != null) {
+      final result = native(
+        5,
+        limits,
+        days,
+        (custom ? 4 : 0) | (confirmed ? 2 : 0) | (all ? 1 : 0),
+      );
+      if (result == 0) return 0;
+      if ((result & 7) < 1 ||
+          (result & 7) > 4 ||
+          (result & 240) != 0 ||
+          !const {7, 30}.contains(result >> 8)) {
+        throw StateError('Invalid history edit decision');
+      }
+      return result;
+    }
+    final was = limits & 255;
+    final saved = limits >> 40;
+    if (!custom ||
+        (was != 7 && was != 30) ||
+        (days != 7 && days != 30) ||
+        (saved != 255 && saved != was)) {
+      return 0;
+    }
+    for (var i = 1; i < 5; i++) {
+      final item = (limits >> (8 * i)) & 255;
+      if (item != 0 && item != 255) return 0;
+    }
+    final prior = saved == 255;
+    final action = was == days && prior == all
+        ? 1
+        : days > was || (all && !prior)
+        ? confirmed
+              ? 4
+              : 3
+        : 2;
+    return action | (prior && all ? 8 : 0) | (days < was ? days : was) << 8;
+  }
+
   /// Each input byte is the retention limit for one category.
   static int intersect(int mine, int theirs) {
     final native = _native;
@@ -130,5 +263,27 @@ abstract final class SyncPolicyCore {
       result |= (a < b ? a : b) << shift;
     }
     return result;
+  }
+}
+
+/// A consent is never serialized. Dropping it also retires both clocks.
+final class FastSyncConsent {
+  FastSyncConsent(DateTime start) : _start = start.microsecondsSinceEpoch;
+
+  final int _start;
+  final _clock = Stopwatch()..start();
+  int _previous = 0;
+
+  bool current(DateTime now, Duration lifetime) {
+    final age = now.microsecondsSinceEpoch - _start;
+    final active = SyncPolicyCore.confirmed(
+      _previous,
+      age,
+      _clock.elapsedMicroseconds,
+      lifetime.inMicroseconds,
+    );
+    // An observed expiry, including a backwards adjustment, is final.
+    _previous = active ? age : -1;
+    return active;
   }
 }

@@ -440,6 +440,121 @@ void main() {
       );
     });
 
+    test(
+      'M29 conflicting signed pin suspends the whole account before absorption',
+      () async {
+        final first = await root();
+        final pinned = await bobAcc.list(2, [bob1], revoked: [bob2.id]);
+        final admitted = await pinBob(first, pinned, [bob1]);
+        final contrary = await bobAcc.list(3, [bob1, bob2, bob3]);
+        final key = bobAcc.keys.publicKeyBase64;
+        expect(await contrary.verify(key), isTrue);
+        final view = DeviceListView(groupId: fx.groupId)
+          ..offerVerified(contrary, accountKey: key);
+        final history = fx.history(owner: alice, view: view);
+        await importAll(history, [first, admitted]);
+        expect(history.current?.id, admitted.id);
+        final message = await fx.message(admitted, alice);
+        final outgoing = await fx.message(admitted, bob1);
+        Future<void> check() async {
+          final resolved = resolveGroup(
+            admitted.group,
+            view,
+            pinnedLists: fx.lists,
+          );
+          expect(resolved.compromisedAccountIds, [bobAcc.id]);
+          expect(
+            view.canPinCurrent(admitted.group.memberAccounts.single, fx.lists),
+            isFalse,
+          );
+          for (final device in [bob1, bob2, bob3]) {
+            expect(resolved.group.hasActiveMember(device.id), isFalse);
+            expect(history.isActiveOrSibling(device.id), isFalse);
+            expect(
+              await history.canReceive(message, recipientDeviceId: device.id),
+              isFalse,
+            );
+          }
+          expect(
+            await history.canReceive(outgoing, recipientDeviceId: carol.id),
+            isFalse,
+          );
+        }
+
+        expect(view.compromised(bobAcc.id), isFalse);
+        await check();
+        expect(view.compromised(bobAcc.id), isFalse);
+        view.absorbPinned(pinned, accountKey: key);
+        expect(view.compromised(bobAcc.id), isTrue);
+        await check();
+      },
+    );
+
+    test(
+      'M29 a stale review cannot outlive a newer signed device list',
+      () async {
+        final first = await root();
+        final before = await bobAcc.list(1, [bob1]);
+        final older = await bobAcc.list(2, [bob1, bob2]);
+        final pinned = await bobAcc.list(3, [bob1, bob3]);
+        final admitted = await pinBob(first, before, [bob1]);
+        final enabled = await pinBob(
+          admitted,
+          before,
+          [bob1],
+          confirm: true,
+          approved: [bob1.id],
+        );
+        final approved = await pinBob(
+          enabled,
+          pinned,
+          [bob1],
+          confirm: true,
+          approved: [bob1.id],
+        );
+        final key = bobAcc.keys.publicKeyBase64;
+        final view = DeviceListView(groupId: fx.groupId)
+          ..offerVerified(older, accountKey: key);
+        final history = fx.history(owner: alice, view: view);
+        await importAll(history, [first, admitted, enabled, approved]);
+        expect(history.current?.id, approved.id);
+        final entry = approved.group.memberAccounts.single;
+        expect(view.pendingCerts(entry, pins: fx.lists), isEmpty);
+        expect(
+          resolveGroup(
+            approved.group,
+            view,
+            pinnedLists: fx.lists,
+          ).pendingDeviceIds,
+          isEmpty,
+        );
+        view.absorbPinned(pinned, accountKey: key);
+        expect(
+          view.pendingCerts(entry, pins: fx.lists).map((cert) => cert.deviceId),
+          [bob3.id],
+        );
+      },
+    );
+
+    test(
+      'M29 saturation is detected even if all revocations were seen',
+      () async {
+        final ids = List.generate(maxRevokedDevices, (i) => 'retired-$i');
+        final key = bobAcc.keys.publicKeyBase64;
+        final view = DeviceListView(groupId: fx.groupId);
+        for (final part in [
+          ids.take(512).toList(),
+          ids.skip(512).toList(),
+          ids,
+        ]) {
+          final list = await bobAcc.list(2, [bob1], revoked: part);
+          expect(await list.verify(key), isTrue);
+          view.offerVerified(list, accountKey: key);
+          expect(view.compromised(bobAcc.id), part.length == maxRevokedDevices);
+        }
+      },
+    );
+
     test('the view is the same whatever order lists arrive in', () async {
       final l1 = await bobAcc.list(1, [bob1, bob2]);
       final l2 = await bobAcc.list(2, [bob1], revoked: ['bob2']);
