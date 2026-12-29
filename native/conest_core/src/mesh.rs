@@ -143,7 +143,15 @@ pub struct Turn {
 
 impl Turn {
     pub fn wait(self) -> Option<i64> {
-        if self.gap < 0
+        self.wait_with_burst(1)
+    }
+
+    /// The queue may already fit in a refilled bucket. Count only the
+    /// uncovered frames and retain fractional credit through the next gap.
+    /// The old ABI has no capacity argument and remains single-token.
+    pub fn wait_with_burst(self, burst: i64) -> Option<i64> {
+        if !(1..=i64::from(u32::MAX)).contains(&burst)
+            || self.gap < 0
             || self.rest < 0
             || self.quota_wait < 0
             || self.window < 0
@@ -154,11 +162,23 @@ impl Turn {
         {
             return None;
         }
+        let mut ahead = self.ahead;
+        let mut partial = 0;
         let first = if self.rest > 0 {
             // A named server wait drains the burst and pauses refills.
             self.rest.saturating_add(self.gap)
         } else if self.gap > 0 {
-            let available = self.tokens + self.elapsed.max(0) as f64 / self.gap as f64;
+            let available =
+                (self.tokens + self.elapsed.max(0) as f64 / self.gap as f64).min(burst as f64);
+            if available > 1.0 && ahead > 0 {
+                let whole = available as i64;
+                if whole > ahead {
+                    ahead = 0;
+                } else {
+                    ahead -= whole;
+                    partial = ((1.0 - available.fract()) * self.gap as f64).ceil() as i64;
+                }
+            }
             ((1.0 - available).max(0.0) * self.gap as f64).ceil() as i64
         } else {
             0
@@ -169,7 +189,8 @@ impl Turn {
             first
                 .max(self.quota_wait)
                 .saturating_add(self.window.saturating_mul(self.windows))
-                .saturating_add(self.gap.saturating_mul(self.ahead)),
+                .saturating_add(partial)
+                .saturating_add(self.gap.saturating_mul(ahead)),
         )
     }
 }
@@ -218,6 +239,50 @@ mod tests {
             assert_eq!(changed.current(2), Some(false));
         }
         assert_eq!(local.current(3), None);
+    }
+
+    #[test]
+    fn projections_apply_only_credit_within_the_actual_burst() {
+        let turn = Turn {
+            tokens: 10.0,
+            gap: 200_000,
+            ahead: 9,
+            ..Turn::default()
+        };
+        assert_eq!(turn.wait(), Some(1_800_000));
+        assert_eq!(turn.wait_with_burst(10), Some(0));
+        assert_eq!(turn.wait_with_burst(5), Some(1_000_000));
+        assert_eq!(turn.wait_with_burst(0), None);
+        assert_eq!(turn.wait_with_burst(i64::MAX), None);
+        let half = Turn {
+            tokens: 2.0,
+            elapsed: 100_000,
+            ahead: 3,
+            ..turn
+        };
+        assert_eq!(half.wait_with_burst(10), Some(300_000));
+        assert_eq!(
+            Turn { rest: 750, ..half }.wait_with_burst(10),
+            Some(800_750)
+        );
+        assert_eq!(
+            Turn {
+                quota_wait: 600,
+                windows: 1,
+                window: 4_000,
+                ..half
+            }
+            .wait_with_burst(10),
+            Some(304_600)
+        );
+        assert_eq!(
+            Turn {
+                ahead: i64::MAX,
+                ..half
+            }
+            .wait_with_burst(10),
+            Some(i64::MAX)
+        );
     }
 
     #[test]

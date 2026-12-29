@@ -70,6 +70,60 @@ void main() {
     }
   });
 
+  test('M29 signed grant changes only affect their own descendants', () {
+    final native = Platform.environment['CONEST_GROUP_EPOCH_NATIVE'];
+    if (native != null) {
+      expect(GroupAdmissionGraph.epochsNatively, native == '1');
+    }
+    final random = Random(295);
+    for (var sample = 0; sample < 256; sample++) {
+      final graph = <String, _Node>{};
+      final ancestors = <String, Set<String>>{};
+      for (var i = 0; i < 1 + sample % 64; i++) {
+        final parents = <String>{
+          if (i > 0) random.nextInt(i).toString(),
+          if (i > 2 && random.nextBool()) random.nextInt(i).toString(),
+        };
+        final id = i.toString();
+        graph[id] = (id: id, parents: parents.toList());
+        ancestors[id] = {
+          id,
+          for (final parent in parents) ...ancestors[parent]!,
+        };
+      }
+      final origin = random.nextInt(graph.length).toString();
+      final changed = {
+        for (final id in graph.keys)
+          if (random.nextInt(3) == 0) id,
+      };
+      final expected = <String, GroupGrantPhase>{};
+      for (final id in graph.keys) {
+        final affected = ancestors[id]!.where(
+          (other) =>
+              other != origin &&
+              changed.contains(other) &&
+              ancestors[other]!.contains(origin),
+        );
+        expected[id] = !ancestors[id]!.contains(origin)
+            ? GroupGrantPhase.unrelated
+            : affected.any((other) => other != id)
+            ? GroupGrantPhase.afterChange
+            : affected.isEmpty
+            ? GroupGrantPhase.uninterrupted
+            : GroupGrantPhase.changedHere;
+      }
+      expect(
+        GroupAdmissionGraph.epoch(
+          graph,
+          origin,
+          (node) => node.parents,
+          (node) => changed.contains(node.id),
+        ),
+        expected,
+      );
+    }
+  });
+
   test('M29 wide head filters retain shared ancestry across batches', () {
     final native = Platform.environment['CONEST_GROUP_EFFECTIVE_ROWS_NATIVE'];
     if (native != null) {
@@ -119,6 +173,15 @@ void main() {
       ['missing'],
     ]) {
       graph['b'] = (id: 'b', parents: bad);
+      expect(
+        GroupAdmissionGraph.epoch(
+          graph,
+          'a',
+          (node) => node.parents,
+          (_) => true,
+        ),
+        isNull,
+      );
       expect(
         GroupAdmissionGraph.effectiveHeads(
           graph,

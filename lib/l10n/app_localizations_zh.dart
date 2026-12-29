@@ -6230,6 +6230,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramDownloads => '下载';
 
   @override
+  String get telegramUnreadMentions => '未读提及和回复';
+
+  @override
+  String get telegramUnreadReactions => '未读回应';
+
+  @override
+  String get telegramMarkUnread => '标记为未读';
+
+  @override
   String get telegramLatestMessages => '转到最新消息';
 
   @override

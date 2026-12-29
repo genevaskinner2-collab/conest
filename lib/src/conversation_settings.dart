@@ -21,7 +21,11 @@ extension _ConversationSettings on MessengerController {
     if (!active()) return;
     final source = _snapshot.conversations;
     final current = _draftConversation(kind, id);
-    if (!active() || !identical(source, _snapshot.conversations)) return;
+    if (!active() ||
+        !identical(source, _snapshot.conversations) ||
+        (kind == ConversationKind.group && _groupChatHidden(id))) {
+      return;
+    }
     final index = source.indexWhere(
       (entry) => entry.kind == kind && entry.id == current.id,
     );

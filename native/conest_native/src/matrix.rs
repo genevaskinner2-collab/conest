@@ -6,11 +6,13 @@
 //! queueing the command. The SDK store keeps sessions, sync position and
 //! encryption keys; Dart owns only the access token copy in its vault.
 
+mod account_store;
 mod departure;
 mod direct;
 mod direct_pair;
 mod draft;
 mod event_queue;
+mod notifications;
 mod outbound;
 mod private_room;
 mod room_address;
@@ -19,6 +21,7 @@ mod sync_task;
 mod typing;
 mod upload;
 
+use self::account_store::AccountStore;
 use self::event_queue::{EventQueue, SessionNotice, watch_session};
 use self::sync_task::SyncTask;
 use std::{
@@ -81,13 +84,11 @@ static RUNTIME: LazyLock<Runtime> =
 static CLIENT: LazyLock<Mutex<Option<Client>>> = LazyLock::new(|| Mutex::new(None));
 static SYNC_TASK: SyncTask = SyncTask::new();
 static SESSION_TASK: LazyLock<Mutex<Option<JoinHandle<()>>>> = LazyLock::new(|| Mutex::new(None));
-/// A browser sign-in between `oauth_start` and `oauth_finish`, with the
-/// name of the store it opened.
-static PENDING_OAUTH: LazyLock<Mutex<Option<(Client, CsrfToken, String)>>> =
-    LazyLock::new(|| Mutex::new(None));
-/// The store of the installed client, relative to the caller's store root.
-/// Empty for a session from before per-login stores (the root itself).
-static STORE_NAME: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+type PendingOAuth = (Client, CsrfToken, LoginStore);
+static PENDING_OAUTH: Mutex<Option<PendingOAuth>> = Mutex::new(None);
+/// The installed session owns its exact SDK location. A later caller's
+/// profile root cannot redirect logout into another account's store.
+static ACTIVE_STORE: Mutex<Option<AccountStore>> = Mutex::new(None);
 static EVENTS: LazyLock<EventQueue> = LazyLock::new(EventQueue::new);
 
 /// An invocation belongs to the exact login that accepted it. A local
@@ -195,7 +196,7 @@ impl ClientScope {
         client()
     }
 
-    fn pending_oauth(self) -> Result<Option<(Client, CsrfToken, String)>> {
+    fn pending_oauth(self) -> Result<Option<PendingOAuth>> {
         let _owner = self.guard()?;
         Ok(take_pending_oauth())
     }
@@ -227,8 +228,8 @@ fn detach_client() {
     if let Ok(mut client) = CLIENT.lock() {
         *client = None;
     }
-    if let Ok(mut name) = STORE_NAME.lock() {
-        name.clear();
+    if let Ok(mut store) = ACTIVE_STORE.lock() {
+        *store = None;
     }
     drop(take_pending_oauth());
 }
@@ -343,53 +344,52 @@ fn text<'a>(request: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("missing Matrix field {field}"))
 }
 
-/// Each fresh login gets its own store under the root: the crypto store is
-/// bound to one account and device, and a store left by an earlier session
-/// would refuse the new one.
-fn fresh_store(scope: ClientScope, request: &Value) -> Result<String> {
-    let _edit = STORE_EDITS
-        .lock()
-        .map_err(|_| anyhow!("Matrix store closed"))?;
-    scope.require()?;
-    let root = Path::new(text(request, "storePath")?);
-    let name = format!("s{}", TransactionId::new());
-    std::fs::create_dir_all(root.join(&name))?;
-    Ok(name)
+/// Until installation only a newly created database is disposable. A
+/// restore or an account switch must preserve the previous login even
+/// when installation or the following vault write fails.
+struct LoginStore {
+    store: Option<AccountStore>,
+    fresh: bool,
 }
 
-/// Removes every store under the root except `keep`. Best effort: a store
-/// still open on some platforms is retried at the next login.
-fn prune_stores(scope: ClientScope, request: &Value, keep: &str) {
-    let Ok(_edit) = STORE_EDITS.lock() else {
-        return;
-    };
-    if !scope.current() {
-        return;
-    }
-    let Ok(root) = text(request, "storePath") else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !scope.current() {
-            break;
-        }
-        if entry.file_name().to_str() == Some(keep) {
-            continue;
-        }
-        let path = entry.path();
-        let _ = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
+impl LoginStore {
+    fn open(scope: ClientScope, request: &Value, fresh: bool) -> Result<Self> {
+        let _edit = STORE_EDITS
+            .lock()
+            .map_err(|_| anyhow!("Matrix store closed"))?;
+        scope.require()?;
+        let root = Path::new(text(request, "storePath")?);
+        let store = if fresh {
+            AccountStore::fresh(root)?
         } else {
-            std::fs::remove_file(&path)
+            AccountStore::restore(root, request["session"].get("store"))?
         };
+        Ok(Self {
+            store: Some(store),
+            fresh,
+        })
     }
 }
 
-async fn build_client(request: &Value, homeserver: &str, store: &str) -> Result<Client> {
-    let path = Path::new(text(request, "storePath")?).join(store);
+impl Drop for LoginStore {
+    fn drop(&mut self) {
+        if self.fresh
+            && let Some(store) = self.store.take()
+        {
+            // Profile replacement may drop a pending browser flow from
+            // the admission thread. Never traverse the filesystem there.
+            RUNTIME.spawn_blocking(move || {
+                let Ok(_edit) = STORE_EDITS.lock() else {
+                    return;
+                };
+                store.abandon();
+            });
+        }
+    }
+}
+
+async fn build_client(request: &Value, homeserver: &str, store: &LoginStore) -> Result<Client> {
+    let path = store.store.as_ref().context("missing Matrix store")?.path();
     Ok(Client::builder()
         .homeserver_url(homeserver)
         .sqlite_store(path, Some(text(request, "passphrase")?))
@@ -408,8 +408,10 @@ fn session_json(client: &Client) -> Result<Value> {
         "accessToken": tokens.access_token,
         "refreshToken": tokens.refresh_token,
     });
-    if let Ok(store) = STORE_NAME.lock() {
-        session["store"] = json!(*store);
+    if let Ok(store) = ACTIVE_STORE.lock()
+        && let Some(store) = store.as_ref()
+    {
+        session["store"] = json!(store.name());
     }
     // Browser sign-ins also need the registered client to refresh tokens.
     if let Some(client_id) = client.oauth().client_id().map(|id| id.as_str().to_owned()) {
@@ -435,15 +437,15 @@ fn oauth_registration(redirect_uri: &Url) -> Result<ClientRegistrationData> {
 fn install(
     scope: ClientScope,
     client: Client,
-    store: String,
+    mut store: LoginStore,
     changes: broadcast::Receiver<SessionChange>,
     installed: &mut Option<oneshot::Sender<()>>,
 ) -> Result<()> {
     let _owner = scope.guard()?;
     stop_sync();
-    *STORE_NAME
+    *ACTIVE_STORE
         .lock()
-        .map_err(|_| anyhow!("Matrix store lock poisoned"))? = store;
+        .map_err(|_| anyhow!("Matrix store lock poisoned"))? = store.store.take();
     // Another of the user's sessions asks to verify this one. Other people
     // ask in a direct chat (below), never this way.
     client.add_event_handler(
@@ -536,7 +538,7 @@ fn replace_task(slot: &Mutex<Option<JoinHandle<()>>>, next: Option<JoinHandle<()
     }
 }
 
-fn take_pending_oauth() -> Option<(Client, CsrfToken, String)> {
+fn take_pending_oauth() -> Option<PendingOAuth> {
     PENDING_OAUTH.lock().ok()?.take()
 }
 
@@ -557,15 +559,12 @@ async fn forget(scope: ClientScope, request: &Value) -> Result<()> {
         if let Ok(mut client) = CLIENT.lock() {
             *client = None;
         }
-        let store = STORE_NAME
-            .lock()
-            .map(|mut name| std::mem::take(&mut *name))
-            .unwrap_or_default();
+        let store = ACTIVE_STORE.lock().ok().and_then(|mut store| store.take());
         drop(owner);
-        if !store.is_empty() {
-            if let Ok(root) = text(request, "storePath") {
-                let _ = std::fs::remove_dir_all(Path::new(root).join(store));
-            }
+        if let Some(store) = store
+            && let Some(root) = request["storePath"].as_str()
+        {
+            let _ = store.remove(Path::new(root));
         }
         pending
     };
@@ -732,7 +731,7 @@ async fn run(
     scope.require()?;
     match op {
         "login_password" => {
-            let store = fresh_store(scope, request)?;
+            let store = LoginStore::open(scope, request, true)?;
             let client = build_client(request, text(request, "homeserver")?, &store).await?;
             let mut login = client
                 .matrix_auth()
@@ -746,15 +745,14 @@ async fn run(
             // returns. Subscribe before that work can refresh or reject a token.
             let changes = client.subscribe_to_session_changes();
             login.send().await?;
-            install(scope, client.clone(), store.clone(), changes, installed)?;
-            prune_stores(scope, request, &store);
+            install(scope, client.clone(), store, changes, installed)?;
             session_json(&client)
         }
         "oauth_start" => {
             if let Some((pending, state, _)) = scope.pending_oauth()? {
                 pending.oauth().abort_login(&state).await;
             }
-            let store = fresh_store(scope, request)?;
+            let store = LoginStore::open(scope, request, true)?;
             let client = build_client(request, text(request, "homeserver")?, &store).await?;
             let redirect_uri = Url::parse(text(request, "redirectUri")?)?;
             let device_id = request["deviceId"].as_str().map(OwnedDeviceId::from);
@@ -779,8 +777,7 @@ async fn run(
             let callback = Url::parse(text(request, "callbackUrl")?)?;
             let changes = client.subscribe_to_session_changes();
             client.oauth().finish_login(callback.into()).await?;
-            install(scope, client.clone(), store.clone(), changes, installed)?;
-            prune_stores(scope, request, &store);
+            install(scope, client.clone(), store, changes, installed)?;
             session_json(&client)
         }
         "oauth_abort" => {
@@ -790,14 +787,8 @@ async fn run(
             Ok(json!({}))
         }
         "restore" => {
-            {
-                let _edit = STORE_EDITS
-                    .lock()
-                    .map_err(|_| anyhow!("Matrix store closed"))?;
-                scope.require()?;
-            }
             let session = &request["session"];
-            let store = session["store"].as_str().unwrap_or_default().to_owned();
+            let store = LoginStore::open(scope, request, false)?;
             let client = build_client(request, text(session, "homeserver")?, &store).await?;
             let user_id: OwnedUserId = text(session, "userId")?.parse()?;
             let device_id: OwnedDeviceId = text(session, "deviceId")?.into();
@@ -827,7 +818,7 @@ async fn run(
             let client = client()?;
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
             Ok(
-                json!({"messageCommands":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
+                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
             )
         }
         "stop_sync" => {
@@ -1345,6 +1336,7 @@ async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) ->
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
 async fn sync_loop(scope: ClientScope, client: Client) {
+    let mut notices = notifications::Notices::default();
     let mut backoff = Duration::from_secs(2);
     while scope.current() {
         let settings = SyncSettings::default().timeout(Duration::from_secs(30));
@@ -1362,23 +1354,39 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                     {
                         typing.insert(room_id.to_string(), users);
                     }
-                    let events: Vec<Value> = update
-                        .timeline
-                        .events
-                        .iter()
-                        .filter_map(|event| serde_json::from_str(event.raw().json().get()).ok())
-                        .collect();
-                    if !events.is_empty() || update.timeline.limited {
-                        scope
-                            .emit(timeline_frame(
-                                room_id.as_str(),
-                                events,
+                    let mut notice = None;
+                    let mut events = Vec::with_capacity(update.timeline.events.len());
+                    for event in &update.timeline.events {
+                        let Ok(raw) = serde_json::from_str(event.raw().json().get()) else {
+                            continue;
+                        };
+                        if let Some(owner) = client.user_id()
+                            && let Some(candidate) = notices.candidate(
+                                owner,
+                                &raw,
+                                event.push_actions(),
+                                update.unread_notifications.notification_count > 0,
                                 update.timeline.limited,
-                                update.timeline.prev_batch.as_deref(),
-                            ))
-                            .await;
+                            )
+                        {
+                            notice = Some(candidate);
+                        }
+                        events.push(raw);
+                    }
+                    if !events.is_empty() || update.timeline.limited {
+                        let mut frame = timeline_frame(
+                            room_id.as_str(),
+                            events,
+                            update.timeline.limited,
+                            update.timeline.prev_batch.as_deref(),
+                        );
+                        if let Some(notice) = notice {
+                            frame["notice"] = notice;
+                        }
+                        scope.emit(frame).await;
                     }
                 }
+                notices.end_initial_sync();
                 // Custom to-device messages (the Conest carrier); the SDK
                 // consumes its own key-sharing traffic.
                 for event in &response.to_device {

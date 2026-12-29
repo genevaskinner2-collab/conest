@@ -1,5 +1,29 @@
 use conest_core::cable::{self, Endpoint, Probe};
 
+/// Relative ages in microseconds. The caller retains the interface,
+/// endpoint and group capability and checks their current ownership.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_proof_v1(proof: i64, seen: i64, group: i32) -> i32 {
+    if !matches!(group, 0 | 1) {
+        return -1;
+    }
+    let uses = cable::proof_use(proof, seen, group == 1);
+    i32::from(uses.route)
+        | i32::from(uses.file) << 1
+        | i32::from(uses.host) << 2
+        | i32::from(uses.port) << 3
+        | i32::from(uses.renew) << 4
+}
+
+#[test]
+fn cable_proof_mask_distinguishes_group_and_contact() {
+    assert_eq!(conest_cable_proof_v1(0, 0, 1), 15);
+    assert_eq!(conest_cable_proof_v1(540_000_000, 0, 1), 31);
+    assert_eq!(conest_cable_proof_v1(600_000_001, 0, 1), 16);
+    assert_eq!(conest_cable_proof_v1(600_000_001, 0, 0), 29);
+    assert_eq!(conest_cable_proof_v1(0, 0, 2), -1);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_cable_probe_v1(age: i64, active: i32, queued: i32, waiting: i32) -> i32 {
     if active < 0 || queued < 0 || !(0..=1).contains(&waiting) {

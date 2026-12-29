@@ -45,6 +45,8 @@ class _Native extends FakeMatrixNative {
   final cursors = <Object?>[];
   final joins = <String>[];
   bool messageCommands = false;
+  bool threads = false;
+  final commands = <Map<String, Object?>>[];
   bool privateRooms = false;
   bool reviewedLeave = false;
   bool localDrafts = false;
@@ -79,6 +81,7 @@ class _Native extends FakeMatrixNative {
       ops.add(op);
       return {
         if (messageCommands) 'messageCommands': 1,
+        if (threads) 'threads': 1,
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
@@ -100,6 +103,7 @@ class _Native extends FakeMatrixNative {
     }
     if (op == 'send_message') {
       transactions.add(parameters['transaction'] as String);
+      commands.add(parameters);
     }
     if (op == 'join_address') joins.add(parameters['address'] as String);
     final held = _held.remove(op);
@@ -383,6 +387,103 @@ void main() {
       expect(find.text('other room'), findsOneWidget);
     },
   );
+
+  for (final action in [
+    'start',
+    'continue',
+    'quote',
+    'sign out',
+    'older native',
+  ]) {
+    testWidgets('Matrix thread handles $action', (tester) async {
+      final native = _Native()
+        ..messageCommands = true
+        ..threads = action != 'older native';
+      final client = await _client(native);
+      client.timeline(_roomId).appendAll([
+        {..._message, 'event_id': r'$root'},
+        if (action != 'start')
+          {
+            ..._message,
+            'event_id': r'$child',
+            'content': {
+              'msgtype': 'm.text',
+              'body': 'Child',
+              'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+            },
+          },
+      ]);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      if (action == 'start') {
+        tester
+            .widget<CourierRoomBubble>(find.byType(CourierRoomBubble))
+            .onMenu!();
+        await tester.pumpAndSettle();
+        await tester.tap(key('matrix-thread-start'));
+      } else {
+        await tester.tap(key(r'matrix-thread-$child'));
+        await tester.pumpAndSettle();
+        expect(find.text('Loaded replies · 1'), findsOneWidget);
+        final write = key('matrix-thread-compose');
+        if (action == 'older native') {
+          expect(write, findsNothing);
+          expect(
+            find.text('Update Conest to send messages in threads.'),
+            findsOneWidget,
+          );
+          expect(native.commands, isEmpty);
+          return;
+        }
+        if (action == 'sign out') {
+          final stale = tester.widget<FilledButton>(write).onPressed!;
+          await client.signOut();
+          await tester.pumpAndSettle();
+          stale();
+          await tester.pumpAndSettle();
+          expect(find.text('Child'), findsNothing);
+          expect(write, findsNothing);
+          expect(native.commands, isEmpty);
+          return;
+        }
+        await tester.tap(
+          action == 'quote' ? key(r'matrix-thread-quote-$child') : write,
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          action == 'quote' ? 'Reply in thread · Child' : 'Thread · Hello',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.attach_file),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.enterText(field, 'reply here');
+      final result = native.hold('send_message');
+      await tester.tap(send);
+      await tester.pump();
+      result.complete({'eventId': r'$sent'});
+      await tester.pumpAndSettle();
+      expect(native.commands.single, {
+        'kind': 'thread',
+        'roomId': _roomId,
+        'body': 'reply here',
+        'root': r'$root',
+        'target': action == 'start' ? r'$root' : r'$child',
+        'fallback': action != 'quote',
+        'transaction': native.transactions.single,
+      });
+      expect(native.ops, isNot(contains('send_raw')));
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    });
+  }
 
   for (final outcome in ['reply', 'redaction', 'sign out']) {
     testWidgets('Matrix local history search handles $outcome', (tester) async {

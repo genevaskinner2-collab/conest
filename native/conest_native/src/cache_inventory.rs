@@ -78,3 +78,60 @@ mod tests {
         }
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cache_retention_v1(
+    flags: u8,
+    age_us: i64,
+    used: i64,
+    free: i64,
+    reserve: i64,
+) -> i32 {
+    use cache_inventory::{CacheEntry, Retention::*};
+    if flags & !63 != 0 {
+        return -1;
+    }
+    let entry = CacheEntry {
+        android: flags & 1 != 0,
+        manual: flags & 2 != 0,
+        pinned: flags & 4 != 0,
+        archived: flags & 8 != 0,
+        active: flags & 16 != 0,
+        incomplete: flags & 32 != 0,
+        age_us,
+        used,
+        free,
+        reserve,
+    };
+    match entry.retention() {
+        Keep => 0,
+        Evict => 1,
+        Pinned => 2,
+        Archived => 3,
+        Active => 4,
+        Partial => 5,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cache_startup_v1(flags: u8, modified_us: i64, before_us: i64) -> i32 {
+    use cache_inventory::{StartupAction::*, StartupFile};
+    if flags & 128 != 0 {
+        return -1;
+    }
+    let file = StartupFile {
+        managed: flags & 1 != 0,
+        cache: flags & 2 != 0,
+        claimed: flags & 4 != 0,
+        reserved: flags & 8 != 0,
+        temporary: flags & 16 != 0,
+        retired: flags & 32 != 0,
+        modified_us: (flags & 64 != 0).then_some(modified_us),
+    };
+    match file.action(before_us) {
+        Keep => 0,
+        Verify => 1,
+        Inspect => 2,
+        Purge => 3,
+    }
+}

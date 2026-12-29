@@ -3961,8 +3961,14 @@ class GroupRecord {
               profile.deviceId,
         ];
 
+  // A single-identity check should not materialize every device or
+  // revisit the suppression lists once per member.
   bool hasActiveMember(String deviceId) =>
-      activeMemberDeviceIds.contains(deviceId);
+      !isDissolved &&
+      !removedDeviceIds.contains(deviceId) &&
+      !suppressedDeviceIds.contains(deviceId) &&
+      (memberDeviceIds.contains(deviceId) ||
+          siblingProfiles.any((profile) => profile.deviceId == deviceId));
 
   GroupMemberRole? roleFor(String deviceId) {
     if (!hasActiveMember(deviceId)) {

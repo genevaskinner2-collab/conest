@@ -343,7 +343,63 @@ void main() {
       expect(registry.adapterForInstance(alias.key), isNull);
     });
 
-    for (final change in ['profile', 'revoke', 'registration']) {
+    testWidgets('holder withdrawals drop only the retired queued grant', (
+      tester,
+    ) async {
+      final turns = primary.limiter!;
+      await turns.acquire();
+      final old = Object();
+      final fresh = Object();
+      final declined = <Future<void>>[];
+      HolderTurn queue(String peer, String recipient, Object choice) {
+        final grant = registry.holderTurn(
+          primary.key,
+          authorized: () => true,
+          privateRoute: (peer: peer, recipient: recipient, choice: choice),
+        )!;
+        declined.add(
+          expectLater(
+            grant.withAccountTurn((_) async => fail('retired grant issued')),
+            throwsA(isA<TransportSendCancelled>()),
+          ),
+        );
+        return grant;
+      }
+
+      final previous = queue('sibling', 'recipient', old);
+      final replacement = queue('sibling', 'recipient', fresh);
+      final other = queue('later', 'sibling', old);
+      final ordinary = turns.acquire();
+      expect(turns.queueLength, 4);
+      registry.withdrawQueuedHolders(
+        (id) => id == 'sibling',
+        previousChoice: old,
+      );
+      expect(turns.queueLength, 3);
+      expect(previous.current, isFalse);
+      expect(replacement.current, isTrue);
+      expect(other.current, isTrue);
+      registry.withdrawQueuedHolders((id) => id == 'sibling');
+      expect(turns.queueLength, 2);
+      expect(replacement.current, isFalse);
+      expect(other.current, isTrue);
+      registry.withdrawQueuedHolders(
+        (id) => id == 'sibling',
+        destinations: true,
+      );
+      expect(turns.queueLength, 1);
+      expect(other.current, isFalse);
+      queue('later', 'recipient', fresh);
+      registry.clearLocalHolders();
+      expect(turns.queueLength, 1);
+      expect(turns.burstIsFull, isFalse);
+      primary.now = primary.now.add(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await Future.wait([...declined, ordinary]);
+      expect(turns.queueLength, 0);
+    });
+
+    for (final change in ['profile', 'revoke', 'registration', 'cancel']) {
       testWidgets('a queued carrier frame is free after $change', (
         tester,
       ) async {
@@ -373,6 +429,12 @@ void main() {
             account.eligible = false;
           case 'registration':
             registry.register(account);
+          case 'cancel':
+            permission.cancel();
+        }
+        if (change != 'revoke') {
+          expect(turns.queueLength, 0);
+          expect(turns.burstIsFull, isFalse);
         }
         account.now = account.now.add(const Duration(seconds: 1));
         await tester.pump(const Duration(seconds: 1));
@@ -631,6 +693,10 @@ void main() {
             expect(original.burstIsFull, isFalse);
           case 'budget':
             b.limiter = c.limiter;
+        }
+        if (change == 'replace' || change == 'stop') {
+          expect(original.queueLength, 0);
+          expect(original.burstIsFull, isFalse);
         }
         b.now = b.now.add(const Duration(seconds: 1));
         await tester.pump(const Duration(seconds: 1));

@@ -19,6 +19,18 @@ class _ContactWriteBarrier extends _MemoryVaultStore {
   }
 }
 
+class _GroupRemovalVault extends _MemoryVaultStore {
+  bool failRemoval = true;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    if (failRemoval && snapshot.groups.any((g) => g.localRemovedAt != null)) {
+      throw const FileSystemException('disk full');
+    }
+    await super.save(snapshot);
+  }
+}
+
 class _GroupPublicationVault extends _MemoryVaultStore {
   int publicationWrites = 0;
   Future<void> Function(GroupFilePreference)? beforePublication;
@@ -4504,9 +4516,11 @@ void registerMessengerControllerShard04() {
         relayClient: relayClient,
         displayName: 'Alice',
       );
+      final vault = _GroupRemovalVault();
       final bob = await _createController(
         relayClient: relayClient,
         displayName: 'Bob',
+        vaultStore: vault,
       );
       addTearDown(alice.dispose);
       addTearDown(bob.dispose);
@@ -4521,8 +4535,31 @@ void registerMessengerControllerShard04() {
       expect(bob.messagesForGroup(group.groupId), hasLength(1));
 
       await bob.leaveGroup(group.groupId);
+      await expectLater(
+        bob.removeGroupFromList(group.groupId),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(bob.visibleGroups, hasLength(1));
+      expect(bob.messagesForGroup(group.groupId).single.body, 'hello');
+      vault.failRemoval = false;
       await bob.removeGroupFromList(group.groupId);
-
+      await bob.setConversationDraft(
+        ConversationKind.group,
+        group.groupId,
+        'a late draft',
+      );
+      await bob.updateConversationPreferences(
+        ConversationKind.group,
+        group.groupId,
+        pinned: true,
+      );
+      await bob.flushPendingChanges();
+      expect(
+        vault._snapshot.conversations.where(
+          (c) => c.kind == ConversationKind.group && c.id == group.groupId,
+        ),
+        isEmpty,
+      );
       expect(bob.visibleGroups, isEmpty);
       expect(bob.groups, hasLength(1));
       expect(bob.groups.single.localRemovedAt, isNotNull);
@@ -6135,6 +6172,15 @@ void registerMessengerControllerShard04() {
       await carol.pollNow();
       expect(carol.messagesFor(alice.identity!.deviceId).map((m) => m.body),
           localDelete ? isEmpty : ['still owed']);
+      if (!localDelete) {
+        // Only the old route completion was ambiguous. Carol's own
+        // authenticated receipt still retires this pending send.
+        await alice.pollNow();
+        expect(
+          alice.messagesFor(destination.deviceId).single.state,
+          DeliveryState.delivered,
+        );
+      }
     });
   }
 

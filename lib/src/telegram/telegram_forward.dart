@@ -45,12 +45,8 @@ final class TelegramForward {
     final origin = client.chats[source.chatId];
     if (login == null ||
         origin == null ||
-        origin.kind == TgChatKind.secret ||
-        origin.kind == TgChatKind.other ||
+        !origin.access(source).forward ||
         source.id <= 0 ||
-        source.sendState != TgSendState.sent ||
-        source.scheduled ||
-        source.content.kind == TgContentKind.deleted ||
         !client.hasCurrentTarget(source)) {
       return null;
     }
@@ -60,6 +56,7 @@ final class TelegramForward {
   bool get current =>
       identical(client.bridgeLogin, _login) &&
       identical(client.chats[source.chatId], _origin) &&
+      _origin.access(source).forward &&
       client.hasCurrentTarget(source);
 
   List<TelegramDestination> destinations() {

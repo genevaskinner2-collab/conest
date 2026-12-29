@@ -262,3 +262,24 @@ pub extern "C" fn conest_membership_change_v1(previous: i64, incoming: i64, flag
         flags & 2 != 0,
     ))
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_access_v1(flags: u8) -> i32 {
+    use conest_core::receipts::{GroupAccess, GroupView};
+    let group = GroupView {
+        hidden: flags & 1 != 0,
+        dissolved: flags & 2 != 0,
+        removed: flags & 4 != 0,
+        active: flags & 8 != 0,
+        account: flags & 16 != 0,
+        gateway_member: flags & 32 != 0,
+        gateway_linked: flags & 64 != 0,
+        newer_membership: flags & 128 != 0,
+    };
+    match group.access() {
+        GroupAccess::Hidden => 0,
+        GroupAccess::History => 1,
+        GroupAccess::Member => 2,
+        GroupAccess::Gateway => 3,
+    }
+}

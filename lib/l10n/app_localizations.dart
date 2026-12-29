@@ -10528,6 +10528,24 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Open Telegram messages with unread mentions or replies.
+  ///
+  /// In en, this message translates to:
+  /// **'Unread mentions and replies'**
+  String get telegramUnreadMentions;
+
+  /// Open Telegram messages with unread reactions.
+  ///
+  /// In en, this message translates to:
+  /// **'Unread reactions'**
+  String get telegramUnreadReactions;
+
+  /// Toggle the unread reminder on a Telegram chat independently of message receipts.
+  ///
+  /// In en, this message translates to:
+  /// **'Mark as unread'**
+  String get telegramMarkUnread;
+
   /// Return to the latest messages in the live Telegram chat.
   ///
   /// In en, this message translates to:

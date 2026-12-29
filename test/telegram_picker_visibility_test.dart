@@ -37,6 +37,20 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'searchChatMessages') {
+      requests.add(request);
+      return {
+        '@type': 'foundChatMessages',
+        'total_count': 1,
+        'messages': [
+          {
+            ...FakeTdEngine.message(id: 42, chatId: 10, text: 'Pinned note'),
+            'is_pinned': true,
+          },
+        ],
+        'next_from_message_id': 0,
+      };
+    }
     if (request['@type'] == 'sendMessage') {
       sends++;
       await upload.future;
@@ -94,7 +108,7 @@ void main() {
   late Completer<Object?> result;
   late List<String> launches;
 
-  Future<void> start(WidgetTester tester, {bool export = false}) async {
+  Future<void> startChat(WidgetTester tester) async {
     engine = _Engine();
     client = TelegramClient(
       engine: engine,
@@ -129,6 +143,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.reads, [1]);
     labels = AppLocalizations.of(tester.element(field));
+  }
+
+  testWidgets(
+    'M30 chat menu opens current pins without advancing live receipts',
+    (tester) async {
+      await startChat(tester);
+      await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-pinned-list')));
+      await tester.pumpAndSettle();
+      expect(find.text('Pinned note'), findsOneWidget);
+      expect(engine.reads, [1]);
+      engine.emit({
+        '@type': 'updateMessageIsPinned',
+        'chat_id': 10,
+        'message_id': 42,
+        'is_pinned': false,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Pinned note'), findsNothing);
+      expect(find.text(labels.uiUnavailable2C9C1F), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  Future<void> start(WidgetTester tester, {bool export = false}) async {
+    await startChat(tester);
     await tester.enterText(field, 'My caption');
     if (export) {
       await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));

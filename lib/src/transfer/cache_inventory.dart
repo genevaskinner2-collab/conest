@@ -7,6 +7,9 @@ import 'package:ffi/ffi.dart';
 
 import '../native_library.dart';
 
+export '../conversation_cache_plan.dart'
+    show CacheRetention, cacheRetention, CacheStartup, cacheStartup;
+
 typedef _ProbeNative =
     Int32 Function(
       Pointer<Uint8>,

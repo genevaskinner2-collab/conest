@@ -1176,6 +1176,72 @@ void main() {
     },
   );
 
+  for (final early in [false, true]) {
+    test(
+      'M29 legacy cutoff cannot cross a merged readmission, early=$early',
+      () async {
+        final message = await fx.message(joined, phone);
+        final cutoff = {
+          phone.id: GroupHistoryCheckpoint(
+            sequence: message.sequence,
+            eventId: message.eventId,
+          ),
+        };
+        final removed = await fx.record(
+          owner: owner,
+          author: owner,
+          parents: [joined],
+          deviceOnly: [carrier],
+        );
+        final uninterrupted = await fx.record(
+          owner: owner,
+          author: owner,
+          parents: [removed],
+          deviceOnly: [carrier],
+          checkpoints: early ? cutoff : const {},
+        );
+        final restored = await fx.record(
+          owner: owner,
+          author: owner,
+          parents: [removed],
+          deviceOnly: [carrier],
+          accounts: [
+            AccountSpec(account, view.current(account.id)!, [desk, phone]),
+          ],
+        );
+        // The merge may attest the second removal directly. Only the
+        // uninterrupted branch could have repaired the original departure.
+        final merge = await fx.record(
+          owner: owner,
+          author: owner,
+          parents: [uninterrupted, restored],
+          deviceOnly: [carrier],
+          checkpoints: cutoff,
+        );
+        for (final pair in [
+          [uninterrupted, restored],
+          [restored, uninterrupted],
+        ]) {
+          final history = fx.history(owner: owner, view: view);
+          for (final record in [root, joined, removed, ...pair, merge]) {
+            expect(
+              await history.import(record),
+              GroupMembershipImport.accepted,
+            );
+          }
+          expect(
+            history.departuresMissingCheckpoints(),
+            isNot(contains(phone.id)),
+          );
+          expect(
+            await history.canReceive(message, recipientDeviceId: owner.id),
+            early,
+          );
+        }
+      },
+    );
+  }
+
   test('M29 moving a sibling out of projection retains its grant', () async {
     final old = await fx.message(joined, phone);
     final compact = await fx.record(

@@ -205,6 +205,95 @@ void main() {
     },
   );
 
+  test(
+    'M30 sender updates use a scoped signal and skip unrelated inbox refreshes',
+    () async {
+      engine.addChat(24, 'Contact', userId: 34);
+      await client.start();
+      await Future<void>.delayed(Duration.zero);
+      var full = 0;
+      var visible = 0;
+      client.addListener(() => full++);
+      final sender = client.senderName(42);
+      void changed() => visible++;
+      sender.addListener(changed);
+      expect(client.senderName(42), same(sender));
+      void name(int id, String text) => engine.emit({
+        '@type': 'updateUser',
+        'user': {'@type': 'user', 'id': id, 'first_name': text},
+      });
+      for (var i = 100; i < 1100; i++) {
+        name(i, 'User $i');
+      }
+      name(42, 'Active sender');
+      name(42, 'Active sender');
+      await Future<void>.delayed(Duration.zero);
+      expect(sender.value, 'Active sender');
+      expect(client.nameOf(1099), 'User 1099');
+      expect(visible, 1);
+      expect(full, 0);
+      name(34, 'Contact');
+      name(34, 'Renamed');
+      name(34, 'Renamed');
+      await Future<void>.delayed(Duration.zero);
+      expect(client.chats[24]!.title, 'Renamed');
+      expect(full, 1);
+      engine.emit({
+        '@type': 'updateNewChat',
+        'chat': engine.addChat(24, 'Other', userId: 35),
+      });
+      await Future<void>.delayed(Duration.zero);
+      full = 0;
+      name(34, 'Old title');
+      name(35, 'Current');
+      await Future<void>.delayed(Duration.zero);
+      expect(client.chats[24]!.title, 'Current');
+      expect(full, 1);
+      sender.removeListener(changed);
+      final replacement = client.senderName(42);
+      expect(replacement, isNot(same(sender)));
+      replacement.addListener(changed);
+      client.retireSession();
+      expect(replacement.value, isEmpty);
+      name(42, 'Stale');
+      await Future<void>.delayed(Duration.zero);
+      expect(visible, 1);
+      replacement.removeListener(changed);
+    },
+  );
+
+  testWidgets(
+    'M30 visible group sender changes do not refresh the whole inbox',
+    (tester) async {
+      engine.history[10]!.add(
+        FakeTdEngine.message(id: 42, chatId: 10, text: 'Hello', sender: 7),
+      );
+      await client.start();
+      await tester.pump();
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(controller: _Owner(client), chatId: 10),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Hello'), findsOneWidget);
+      var refreshes = 0;
+      client.addListener(() => refreshes++);
+      for (final name in ['Author A', 'Author B']) {
+        engine.emit({
+          '@type': 'updateUser',
+          'user': {'@type': 'user', 'id': 7, 'first_name': name},
+        });
+        await tester.pumpAndSettle();
+        expect(find.text(name), findsOneWidget);
+        expect(refreshes, 0);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'M30 chat menu opens a member dialog without joining or messaging',
     (tester) async {

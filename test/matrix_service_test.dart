@@ -357,6 +357,277 @@ void main() {
     'accessToken': 'initial',
   };
 
+  const unread = {
+    'roomId': '!r:x',
+    'name': 'Room',
+    'unread': 1,
+    'members': 2,
+    'direct': true,
+    'directTargets': ['@b:x'],
+  };
+  Future<MatrixClientService> alerts(
+    List<(String, bool, bool)> shown,
+    List<String> removed, {
+    bool modern = true,
+    bool Function()? allowed,
+    Completer<void>? platform,
+    Future<void> Function(Map<String, dynamic>?)? save,
+  }) async {
+    final client = MatrixClientService(
+      api: api,
+      store: () async => (path: '/store', passphrase: 'fixture'),
+      onSession: save ?? (data) async => sessions.add(data),
+      notificationsAllowed: allowed ?? () => true,
+      showNotification: (token, silent, group) async {
+        shown.add((token, silent, group));
+        await platform?.future;
+      },
+      dismissNotification: (token) async => removed.add(token),
+    );
+    addTearDown(client.dispose);
+    api.respond('restore', restored);
+    api.respond('start_sync', modern ? {'notifications': 1} : {});
+    api.respond('rooms', {
+      'rooms': [unread],
+    });
+    await client.restore(restored);
+    return client;
+  }
+
+  Future<void> announce(
+    String id, {
+    bool limited = false,
+    String? sender,
+  }) async {
+    api.emit({
+      'type': 'timeline',
+      'roomId': '!r:x',
+      'limited': limited,
+      'notice': {'eventId': id, 'silent': true},
+      'events': [
+        {..._message(id, 'private', 1), 'sender': ?sender},
+      ],
+    });
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  test(
+    'Matrix notification consent follows only the matching saved login',
+    () async {
+      final shown = <(String, bool, bool)>[];
+      final client = await alerts(shown, []);
+      final owner = client.sessionIncarnation!;
+      expect(client.notificationsEnabled, isFalse);
+      await announce(r'$old');
+      await client.setNotificationsEnabled(owner, true);
+      expect(client.notificationsEnabled, isTrue);
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': 'latest'},
+      });
+      await Future<void>.delayed(Duration.zero);
+      final persisted = sessions.last!;
+      expect(persisted, {
+        ...restored,
+        'accessToken': 'latest',
+        'localAlerts': true,
+      });
+      await client.restore(persisted);
+      expect(client.notificationsEnabled, isTrue);
+      await client.setNotificationsEnabled(owner, false);
+      expect(client.notificationsEnabled, isTrue);
+      api.responses['restore'] = [
+        {...restored, 'deviceId': 'new'},
+      ];
+      await client.restore(persisted);
+      expect(client.notificationsEnabled, isFalse);
+      expect(client.session!['localAlerts'], isNull);
+      expect(shown, isEmpty);
+    },
+  );
+
+  test(
+    'Matrix notification opt-in waits for concurrent vault rotation',
+    () async {
+      final gate = Completer<void>();
+      final shown = <(String, bool, bool)>[];
+      final client = await alerts(
+        shown,
+        [],
+        save: (data) async {
+          if (data?['accessToken'] == 'next') await gate.future;
+          sessions.add(data);
+        },
+      );
+      api.emit({
+        'type': 'session',
+        'session': {...restored, 'accessToken': 'next'},
+      });
+      await Future<void>.delayed(Duration.zero);
+      final pending = client.setNotificationsEnabled(
+        client.sessionIncarnation!,
+        true,
+      );
+      await announce(r'$early');
+      expect(shown, isEmpty);
+      expect(client.notificationsEnabled, isFalse);
+      gate.complete();
+      await pending;
+      expect(client.notificationsEnabled, isTrue);
+      expect(sessions.last, {
+        ...restored,
+        'accessToken': 'next',
+        'localAlerts': true,
+      });
+      await announce(r'$live');
+      expect(shown, hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix notification storage failure and old SDK stay opted out',
+    () async {
+      final old = await alerts([], [], modern: false);
+      expect(old.supportsNotifications, isFalse);
+      await old.setNotificationsEnabled(old.sessionIncarnation!, true);
+      expect(old.notificationsEnabled, isFalse);
+      api.responses.clear();
+      final client = await alerts(
+        [],
+        [],
+        save: (data) async {
+          if (data?['localAlerts'] == true) throw StateError('unavailable');
+        },
+      );
+      await expectLater(
+        client.setNotificationsEnabled(client.sessionIncarnation!, true),
+        throwsStateError,
+      );
+      expect(client.notificationsEnabled, isFalse);
+      expect(client.session, restored);
+    },
+  );
+
+  test(
+    'Matrix notification taps are opaque, single use and never revive read messages',
+    () async {
+      var allowed = false;
+      final shown = <(String, bool, bool)>[];
+      final removed = <String>[];
+      final client = await alerts(shown, removed, allowed: () => allowed);
+      final session = client.sessionIncarnation!;
+      await client.setNotificationsEnabled(session, true);
+      await announce(r'$front');
+      allowed = true;
+      await announce(r'$front');
+      await announce(r'$gap', limited: true);
+      await announce(r'$own', sender: client.userId);
+      expect(shown, isEmpty);
+      await announce(r'$live');
+      final (token, silent, group) = shown.single;
+      expect(token, matches(RegExp(r'^mx-notice-[a-f0-9]{32}$')));
+      expect(silent, isTrue);
+      expect(group, isFalse);
+      allowed = false; // Returning to the foreground by tapping the alert.
+      final opened = client.takeNotification(token)!;
+      expect(opened.session, same(session));
+      expect(opened.roomId, '!r:x');
+      expect(opened.membership, same(client.roomIncarnation('!r:x')));
+      expect(client.takeNotification(token), isNull);
+      expect(removed, [token]);
+      allowed = true;
+      await announce(r'$live');
+      expect(shown, hasLength(1));
+      await announce(r'$read');
+      final read = shown.last.$1;
+      await client.markRead('!r:x', r'$read');
+      expect(client.takeNotification(read), isNull);
+      expect(removed, [token, read]);
+    },
+  );
+
+  for (final end in [
+    'removed',
+    'read elsewhere',
+    'replaced',
+    'revoked',
+    'logout',
+    'hidden',
+    'redacted',
+  ]) {
+    test(
+      'Matrix notification never reappears after $end during display',
+      () async {
+        final shown = <(String, bool, bool)>[];
+        final removed = <String>[];
+        final pending = Completer<void>();
+        final client = await alerts(shown, removed, platform: pending);
+        await client.setNotificationsEnabled(client.sessionIncarnation!, true);
+        await announce(r'$live');
+        final token = shown.single.$1;
+        switch (end) {
+          case 'removed':
+            api.responses['rooms'] = [
+              {'rooms': []},
+            ];
+            await client.refreshRooms();
+          case 'read elsewhere':
+            api.responses['rooms'] = [
+              {
+                'rooms': [
+                  {...unread, 'unread': 0},
+                ],
+              },
+            ];
+            await client.refreshRooms();
+          case 'replaced':
+            await client.restore(restored);
+          case 'revoked':
+            api.emit({'type': 'session_revoked'});
+            await Future<void>.delayed(Duration.zero);
+          case 'logout':
+            await client.signOut();
+          case 'hidden':
+            client.retireNotifications();
+          case 'redacted':
+            api.emit({
+              'type': 'timeline',
+              'roomId': '!r:x',
+              'events': [
+                {
+                  'type': 'm.room.redaction',
+                  'event_id': r'$redact',
+                  'redacts': r'$live',
+                },
+              ],
+            });
+            await Future<void>.delayed(Duration.zero);
+        }
+        expect(removed, [token]);
+        expect(client.takeNotification(token), isNull);
+        pending.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(removed, [token, token]);
+        expect(client.takeNotification(token), isNull);
+      },
+    );
+  }
+
+  test('Matrix store rejects a malformed path before replacing an active login', () async {
+    api.respond('restore', restored);
+    await service.restore(restored);
+    final owner = service.sessionIncarnation;
+    for (final name in ['..', 'a/b', r'a\b', '/file', 1, 'a' * 256]) {
+      await expectLater(
+        service.restore({...restored, 'store': name}),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(service.sessionIncarnation, same(owner));
+      expect(service.session, restored);
+    }
+    expect(api.ops.where((op) => op == 'restore'), hasLength(1));
+  });
+
   test('startup refresh is coalesced during the first vault write', () async {
     final gate = Completer<void>();
     final saved = <Object?>[];
@@ -1116,13 +1387,79 @@ void main() {
     expect(api.ops.where((op) => op == 'draft_write'), hasLength(2));
   });
 
-  Future<void> startMessageCommands() async {
+  Future<void> startMessageCommands({bool threads = false}) async {
     api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
-    api.respond('start_sync', {'messageCommands': 1});
+    api.respond('start_sync', {'messageCommands': 1, if (threads) 'threads': 1});
     api.respond('send_message', {'eventId': r'$sent'});
     api.respond('rooms', {'rooms': [{'roomId': '!r:x', 'name': 'Room'}]});
     await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
   }
+
+  MatrixTimeline loadThread() => service.timeline('!r:x')
+    ..appendAll([
+      _message(r'$root', 'subject', 1),
+      {
+        ..._message(r'$child', 'earlier', 2),
+        'content': {
+          'msgtype': 'm.text',
+          'body': 'earlier',
+          'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+        },
+      },
+    ]);
+
+  test('Matrix thread retries keep their selected target and never become room sends', () async {
+    await startMessageCommands(threads: true);
+    final room = loadThread();
+    final selected = MatrixThreadReply.select(room, room[r'$root']!)!;
+    final first = service.prepareText('!r:x', 'answer', thread: selected);
+    api.failures['send_message'] = [StateError('timeout')];
+    await expectLater(first.send(), throwsStateError);
+    final transaction = api.last('send_message')['transaction'] as String;
+    final retry = service.prepareText('!r:x', 'answer', retry: first, thread: selected);
+    expect(retry, same(first));
+    final quote = MatrixThreadReply.select(room, room[r'$child']!)!;
+    final other = service.prepareText('!r:x', 'answer', retry: first, thread: quote);
+    expect(other, isNot(same(first)));
+    expect(service.prepareText('!r:x', 'answer', retry: first), isNot(same(first)));
+    await retry.send();
+    expect(api.last('send_message'), {
+      'kind': 'thread', 'roomId': '!r:x', 'body': 'answer', 'transaction': transaction,
+      'root': r'$root', 'target': r'$child', 'fallback': true,
+    });
+    await other.send();
+    expect(api.last('send_message')['transaction'], isNot(transaction));
+    expect(api.last('send_message')['fallback'], isFalse);
+    final pending = service.prepareText('!r:x', 'after', thread: selected);
+    room.appendAll([{
+      'type': 'm.room.redaction', 'event_id': r'$gone', 'redacts': r'$root',
+    }]);
+    await expectLater(pending.send(), throwsStateError);
+    await expectLater(Future.sync(() => service.prepareText('!r:x', 'after', thread: selected)),
+        throwsStateError);
+    expect(api.ops.where((op) => op == 'send_message'), hasLength(3));
+    expect(api.ops, isNot(contains('send_raw')));
+  });
+
+  test('Matrix thread sends refuse unsupported binaries and stale timelines', () async {
+    await startMessageCommands();
+    final room = loadThread();
+    final selected = MatrixThreadReply.select(room, room[r'$child']!)!;
+    expect(service.supportsThreads, isFalse);
+    await expectLater(Future.sync(() => service.prepareText('!r:x', 'answer', thread: selected)),
+        throwsStateError);
+    expect(api.ops, isNot(contains('send_raw')));
+    expect(api.ops, isNot(contains('send_message')));
+    expect(await service.prepareText('!r:x', 'regular').send(), r'$sent');
+    await service.signOut();
+    api.responses['start_sync'] = [{'messageCommands': 1, 'threads': 1}];
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    expect(service.supportsThreads, isTrue);
+    loadThread();
+    await expectLater(Future.sync(() => service.prepareText('!r:x', 'answer', thread: selected)),
+        throwsStateError);
+    expect(api.ops.where((op) => op == 'send_message'), hasLength(1));
+  });
 
   test('native composer reuses only the failed submission transaction', () async {
     await startMessageCommands();

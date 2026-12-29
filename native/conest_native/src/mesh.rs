@@ -126,6 +126,24 @@ pub extern "C" fn conest_mesh_turn_v1(
     windows: i64,
     ahead: i64,
 ) -> i64 {
+    conest_mesh_turn_v2(
+        gap, elapsed, tokens, rest, quota_wait, window, windows, ahead, 1,
+    )
+}
+
+/// Burst-aware projection, still entirely relative to the caller's clock.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_turn_v2(
+    gap: i64,
+    elapsed: i64,
+    tokens: f64,
+    rest: i64,
+    quota_wait: i64,
+    window: i64,
+    windows: i64,
+    ahead: i64,
+    burst: i64,
+) -> i64 {
     conest_core::mesh::Turn {
         gap,
         elapsed,
@@ -136,7 +154,7 @@ pub extern "C" fn conest_mesh_turn_v1(
         windows,
         ahead,
     }
-    .wait()
+    .wait_with_burst(burst)
     .unwrap_or(-1)
 }
 
@@ -154,6 +172,18 @@ mod tests {
         for (carrier, facts) in [(0, 15), (3, 15), (4, 31), (257, 15), (1, -1), (2, 32)] {
             assert_eq!(active(carrier, facts), -2);
         }
+    }
+
+    #[test]
+    fn burst_abi_keeps_v1_single_token_and_rejects_bad_capacity() {
+        use super::conest_mesh_turn_v2 as wait;
+        assert_eq!(
+            super::conest_mesh_turn_v1(100, 25, 2.25, 0, 0, 0, 0, 2),
+            200
+        );
+        assert_eq!(wait(100, 25, 2.25, 0, 0, 0, 0, 2, 4), 50);
+        assert_eq!(wait(100, 25, 2.25, 0, 0, 0, 0, 2, 0), -1);
+        assert_eq!(wait(100, 25, 2.25, 0, 0, 0, 0, 2, -1), -1);
     }
 
     #[test]

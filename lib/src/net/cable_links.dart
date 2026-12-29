@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart'
     show ValueNotifier, listEquals, visibleForTesting;
 
+import '../lan_direct.dart' show LanDirectEndpoint;
 import '../local_relay_node.dart' show isLanDiscoveryAddress;
 import '../models.dart';
 import 'cable_policy.dart';
@@ -16,6 +17,20 @@ import 'link_watcher.dart';
 
 /// A datagram a ping socket received: bytes, source address, source port.
 typedef PingDatagram = (Uint8List data, String address, int port);
+
+/// One group-only binary endpoint belongs to exactly one challenge reply.
+/// A renewed proof at the same socket starts with a fresh outcome history.
+final class GroupCableFileEndpoint extends LanDirectEndpoint {
+  GroupCableFileEndpoint._(this._entry, int port)
+    : super(
+        host: _entry.address,
+        port: port,
+        cachedAt: _entry.confirmedAt!,
+        binaryBlockVersion: 1,
+      );
+
+  final LinkEntry _entry;
+}
 
 /// The short-lived socket a cable ping is sent from. It is bound to the
 /// interface's own IPv4 address (so a broadcast leaves on that link) and
@@ -118,12 +133,14 @@ class CableLinkEnvironment {
 }
 
 class _PendingProbe {
-  _PendingProbe(this.entry, this.at, this.link) : relayPort = entry.relayPort;
+  _PendingProbe(this.entry, this.at, this.link, this.groupAuthority)
+    : relayPort = entry.relayPort;
   // A later unauthenticated beacon can edit an unconfirmed entry's port.
   final int relayPort;
   final LinkInterface link;
   final LinkEntry entry;
   final DateTime at;
+  final Object? groupAuthority;
 }
 
 /// Finding contacts on cables and tethering links, with no router and no
@@ -141,6 +158,7 @@ class CableLinks {
     required PingSocketFactory pingSockets,
     required Future<List<Uint8List>> Function() buildPing,
     required bool Function(String deviceId) isKnownDevice,
+    this.groupAuthority,
     required void Function(Datagram datagram, int ifIndex) feedBeacon,
     required Future<bool> Function(LinkEntry entry, String probeId) sendProbe,
     required String Function() newProbeId,
@@ -182,6 +200,62 @@ class CableLinks {
   final PingSocketFactory _pingSockets;
   final Future<List<Uint8List>> Function() _buildPing;
   final bool Function(String deviceId) _isKnownDevice;
+
+  /// A separate, runtime-only proof for members without a direct contact.
+  /// Its token changes with membership or the peer's authenticated keys.
+  final Object? Function(String deviceId)? groupAuthority;
+  final _groupProofs = Expando<Object>();
+  final _groupFiles = Expando<GroupCableFileEndpoint>();
+
+  bool _eligible(String id) =>
+      _isKnownDevice(id) || groupAuthority?.call(id) != null;
+
+  bool _authorized(String id, Object? proof) => proof == null
+      ? _isKnownDevice(id)
+      : !_isKnownDevice(id) && groupAuthority?.call(id) == proof;
+
+  bool isGroupEntry(LinkEntry entry) => _groupProofs[entry] != null;
+
+  bool _current(LinkEntry entry) =>
+      _authorized(entry.deviceId, _groupProofs[entry]);
+
+  final _renewalRequested = Expando<DateTime>();
+
+  /// Demand-driven renewal on an active group route. Opening a settings
+  /// page or leaving a cable idle does not start a periodic timer.
+  CableProof _proofUse(
+    LinkEntry entry,
+    DateTime now, {
+    DateTime? seen,
+    bool active = false,
+  }) {
+    final group = isGroupEntry(entry);
+    final proof = entry.confirmedAt!;
+    final plan = CablePolicy.proof(
+      now.difference(proof).inMicroseconds,
+      now.difference(seen ?? entry.seenAt).inMicroseconds,
+      group: group,
+    );
+    if (active && group && plan.renew) {
+      final last = _renewalRequested[entry];
+      if (last == null ||
+          last.isAfter(now) ||
+          now.difference(last) >= _probeGap) {
+        _renewalRequested[entry] = now;
+        scheduleMicrotask(() {
+          if (!_disposed &&
+              _enabled() &&
+              identical(proof, entry.confirmedAt) &&
+              table.contains(entry) &&
+              _current(entry)) {
+            _probe(entry);
+          }
+        });
+      }
+    }
+    return plan;
+  }
+
   final void Function(Datagram datagram, int ifIndex) _feedBeacon;
   final Future<bool> Function(LinkEntry entry, String probeId) _sendProbe;
   final String Function() _newProbeId;
@@ -203,7 +277,7 @@ class CableLinks {
   /// Release the route-update correlation for a probe retired locally.
   final void Function(String probeId, String deviceId)? onProbeRetired;
 
-  /// A link that mattered vanished: Iroh should look at its paths again.
+  /// A cable appeared, changed or vanished after the initial listing.
   final Future<void> Function()? networkChanged;
   final void Function(String message)? log;
 
@@ -227,6 +301,9 @@ class CableLinks {
   // interface can continue to receive answers until its ping window closes.
   Object _lifetime = Object();
   Object? _listing;
+  bool _listed = false;
+  bool _listingChanged = false;
+  Object? _networkNotified;
   Map<int, LinkInterface> _links = {};
 
   LinkInterface _reuseUnchangedLink(LinkInterface next) {
@@ -276,22 +353,32 @@ class CableLinks {
         addresses: [...link.v4, ...link.v6],
         contactDeviceIds: [
           for (final entry in table.entriesOnLink(link.index))
-            if (entry.confirmed) entry.deviceId,
+            if (entry.confirmed && _current(entry)) entry.deviceId,
         ],
         pingable: link.pingable,
       ),
   ];
 
   /// Something about the links may have changed (a platform event).
-  void note(LinkEventSource source) => watcher.note(source);
+  void note(LinkEventSource source, {bool networkNotified = false}) {
+    if (_disposed) return;
+    // The default-network callback has its own immediate Iroh refresh.
+    // Its corresponding link listing must still update proofs and ports.
+    if (networkNotified && _enabled()) _networkNotified = Object();
+    watcher.note(source);
+  }
 
   /// Lists the links again: pings the new ones, forgets those that went.
   Future<void> onLinksChanged() async {
     if (_disposed || !_enabled()) return;
     final turn = _listing = Object();
+    final notified = _networkNotified;
     bool current() => !_disposed && identical(_listing, turn) && _enabled();
     final listed = await listLinkInterfaces(source: _source);
     if (!current()) return;
+    final initial = !_listed;
+    _listed = true;
+    if (identical(notified, _networkNotified)) _networkNotified = null;
     final previous = _links;
     _links = {
       for (final link in listed)
@@ -311,7 +398,19 @@ class CableLinks {
     final vanished = previous.values.any(
       (link) => link.pingable && !retained.contains(link.index),
     );
+    final appeared =
+        !initial &&
+        _links.values.any(
+          (link) => link.pingable && !retained.contains(link.index),
+        );
     final removed = table.dropMissingLinks(retained);
+    // A newer identical listing can supersede this one while the network
+    // callback is pending. The newest listing publishes the change once.
+    _listingChanged |=
+        initial ||
+        previous.length != retained.length ||
+        _links.length != retained.length ||
+        removed.isNotEmpty;
     _pingedAddresses.removeWhere((index, _) => !retained.contains(index));
     if (retained.length < previous.length) {
       _binding.removeWhere((index, _) => !retained.contains(index));
@@ -330,6 +429,8 @@ class CableLinks {
     if (!current()) return;
     if (vanished || removed.isNotEmpty) {
       log?.call('A cable link went; its contacts are no longer reached there.');
+    }
+    if (notified == null && (appeared || vanished || removed.isNotEmpty)) {
       try {
         await networkChanged?.call();
       } catch (error) {
@@ -344,7 +445,12 @@ class CableLinks {
       _pingedAddresses[link.index] = addresses;
       unawaited(_ping(link));
     }
-    revision.value++;
+    // The Android bounded fallback can observe the same listing many
+    // times. Retry unbound sockets above without redrawing an unchanged UI.
+    if (_listingChanged && current()) {
+      _listingChanged = false;
+      revision.value++;
+    }
   }
 
   /// A contact or group member was just added: ping the cable links that
@@ -485,10 +591,11 @@ class CableLinks {
     required int relayPort,
     int? ifIndex,
   }) {
-    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return false;
+    if (_disposed || !_enabled() || !_eligible(deviceId)) return false;
     if (relayPort < 1 || relayPort > 65535) return false;
     final v6 = address.contains(':');
     if (v6) {
+      if (!_isKnownDevice(deviceId)) return false;
       if (ifIndex == null || !address.endsWith('%$ifIndex')) return false;
     } else if (InternetAddress.tryParse(address)?.type !=
             InternetAddressType.IPv4 ||
@@ -510,6 +617,13 @@ class CableLinks {
     }
     if (link.v4.contains(address)) return false;
     if (link.kind != LinkKind.cable && !isLinkScopedHost(address)) return false;
+    final old = table.confirmedAddress(deviceId, address);
+    if (old != null && !_current(old)) {
+      forgetDevice(deviceId);
+      if (_disposed || !_enabled() || !identical(link, _links[link.index])) {
+        return false;
+      }
+    }
     final dropped = <LinkEntry>[];
     final entry = table.observe(
       deviceId: deviceId,
@@ -521,10 +635,7 @@ class CableLinks {
     );
     if (dropped.isNotEmpty) _retireRoutes(dropped);
     if (entry == null) return false;
-    final confirmed = entry.confirmedAt;
-    if (confirmed == null ||
-        confirmed.isAfter(entry.seenAt) ||
-        entry.seenAt.difference(confirmed) > _freshFor) {
+    if (!entry.confirmed || _proofUse(entry, entry.seenAt).renew) {
       _probe(entry);
     }
     revision.value++;
@@ -537,11 +648,13 @@ class CableLinks {
   ];
 
   /// Whether [address] is a confirmed address of [deviceId].
-  bool isConfirmedAddress(String deviceId, String address) =>
-      !_disposed &&
-      _enabled() &&
-      _isKnownDevice(deviceId) &&
-      table.confirmedAddress(deviceId, address) != null;
+  bool isConfirmedAddress(String deviceId, String address) {
+    if (_disposed || !_enabled()) return false;
+    final entry = table.confirmedAddress(deviceId, address);
+    return entry != null &&
+        _current(entry) &&
+        (!isGroupEntry(entry) || _proofUse(entry, _now()).route);
+  }
 
   /// The direct port in the authenticated answer that proved this address.
   /// Older in-process callers can supply the peer's current port separately.
@@ -549,7 +662,7 @@ class CableLinks {
   LinkPorts? filePortsFor(LinkEntry entry) {
     if (_disposed ||
         !_enabled() ||
-        !_isKnownDevice(entry.deviceId) ||
+        !_current(entry) ||
         !entry.confirmed ||
         !identical(
           table.confirmedAddress(entry.deviceId, entry.address),
@@ -557,22 +670,25 @@ class CableLinks {
         )) {
       return null;
     }
-    final age = _now().difference(entry.confirmedAt!);
-    if (age.isNegative || age > _freshFor) return null;
+    if (!_proofUse(entry, _now(), active: true).file) return null;
     return _linkProofs[entry] ?? hints.portsFor(entry.deviceId);
   }
 
-  /// Only the freshest surviving interface proof can replace a lost file
-  /// endpoint. A later unauthenticated beacon cannot affect this ordering.
-  LinkEntry? replacementFileEntry(String deviceId) {
-    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return null;
+  LinkEntry? _fileEntry(String deviceId, {required bool groupBinary}) {
+    if (_disposed || !_enabled() || table.isEmpty) return null;
     LinkEntry? best;
+    final now = groupBinary ? _now() : null;
     for (final entry in table.confirmedFor(deviceId)) {
       final link = _links[entry.ifIndex];
       if (link == null ||
           !link.pingable ||
           link.name != entry.ifName ||
           _linkProofs[entry]?.direct == null ||
+          groupBinary &&
+              (!isGroupEntry(entry) ||
+                  entry.address.contains(':') ||
+                  _linkProofs[entry]?.binary != 1 ||
+                  _groupFiles[entry]?.demotedUntil?.isAfter(now!) == true) ||
           filePortsFor(entry)?.direct == null) {
         continue;
       }
@@ -581,6 +697,42 @@ class CableLinks {
       }
     }
     return best;
+  }
+
+  /// Only the freshest surviving interface proof can replace a lost file
+  /// endpoint. A later unauthenticated beacon cannot affect this ordering.
+  LinkEntry? replacementFileEntry(String deviceId) =>
+      _fileEntry(deviceId, groupBinary: false);
+
+  GroupCableFileEndpoint? groupFileEndpoint(String deviceId) {
+    final entry = _fileEntry(deviceId, groupBinary: true);
+    if (entry == null) return null;
+    return _groupFiles[entry] ??= GroupCableFileEndpoint._(
+      entry,
+      _linkProofs[entry]!.direct!,
+    );
+  }
+
+  /// A failed file PUT need not evict working messaging or Iroh routes.
+  /// Do not punish a renewed proof or a successful concurrent PUT.
+  bool recordGroupFileOutcome(
+    GroupCableFileEndpoint endpoint, {
+    required int generation,
+    required bool accepted,
+    required Duration cooldown,
+  }) {
+    final entry = endpoint._entry;
+    if (!identical(_groupFiles[entry], endpoint) ||
+        filePortsFor(entry)?.direct != endpoint.port) {
+      return false;
+    }
+    if (accepted) {
+      endpoint.successGeneration++;
+      endpoint.demotedUntil = null;
+    } else if (endpoint.successGeneration == generation) {
+      endpoint.demotedUntil = _now().add(cooldown);
+    }
+    return true;
   }
 
   /// Whether this file endpoint still matches a recent peer proof on a
@@ -611,7 +763,7 @@ class CableLinks {
 
   List<LinkEntry> get confirmedEntries => [
     for (final entry in table.all)
-      if (entry.confirmed) entry,
+      if (entry.confirmed && _current(entry)) entry,
   ];
 
   /// Asks every confirmed entry again (one probe each, at most one in 30 s
@@ -659,7 +811,10 @@ class CableLinks {
     final now = _now();
     _retireProbes((probe) {
       final age = now.difference(probe.at);
-      return age.isNegative || age >= _probeLife;
+      return age.isNegative ||
+          age >= _probeLife ||
+          (probe.groupAuthority != null &&
+              !_authorized(probe.entry.deviceId, probe.groupAuthority));
     });
   }
 
@@ -677,11 +832,12 @@ class CableLinks {
   /// Validate the lifetime of an authenticated answer before using its
   /// endpoint fields. Old and duplicate replies are not a fresh port hint.
   bool awaitingReply(String probeId, String deviceId) {
-    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return false;
+    if (_disposed || !_enabled()) return false;
     _expirePending();
     final pending = _pending[probeId];
     return pending != null &&
         pending.entry.deviceId == deviceId &&
+        _authorized(deviceId, pending.groupAuthority) &&
         table.matchesProbe(pending.entry, pending.relayPort) &&
         identical(pending.link, _links[pending.link.index]);
   }
@@ -752,7 +908,9 @@ class CableLinks {
       if (_probedAt.length >= _maxProbeHistory) return;
     }
     final id = _newProbeId();
-    if (!_isKnownDevice(entry.deviceId) ||
+    final contact = _isKnownDevice(entry.deviceId);
+    final group = contact ? null : groupAuthority?.call(entry.deviceId);
+    if ((!contact && (group == null || entry.address.contains(':'))) ||
         !_enabled() ||
         _disposed ||
         !identical(owner, _lifetime) ||
@@ -760,7 +918,7 @@ class CableLinks {
       return;
     }
     _probedAt[key] = now;
-    final pending = _PendingProbe(entry, now, link);
+    final pending = _PendingProbe(entry, now, link, group);
     _pending[id] = pending;
     void failed() {
       if (!identical(_pending[id], pending)) return;
@@ -803,11 +961,20 @@ class CableLinks {
   /// The authenticated answer to probe [probeId] came from [deviceId]:
   /// the entry it was sent to is real. False for an unknown probe or
   /// another sender.
-  bool onProbeReply(String probeId, String deviceId, {LinkPorts? replyPorts}) {
+  bool onProbeReply(
+    String probeId,
+    String deviceId, {
+    LinkPorts? replyPorts,
+    Object? groupProof,
+  }) {
     if (_disposed) return false;
     _expirePending();
     final pending = _pending[probeId];
-    if (pending == null || pending.entry.deviceId != deviceId) return false;
+    if (pending == null ||
+        pending.entry.deviceId != deviceId ||
+        pending.groupAuthority != groupProof) {
+      return false;
+    }
     final owner = _lifetime;
     _pending.remove(probeId);
     _drainWaiting();
@@ -817,13 +984,15 @@ class CableLinks {
       pending.relayPort,
       dropped: dropped,
       current: () =>
-          _isKnownDevice(deviceId) &&
+          _authorized(deviceId, groupProof) &&
           _enabled() &&
           !_disposed &&
           identical(owner, _lifetime) &&
           identical(_links[pending.link.index], pending.link),
     );
     if (entry == null) return false;
+    _groupProofs[entry] = groupProof;
+    _groupFiles[entry] = null;
     final oldPort = _linkProofs[entry]?.direct;
     _linkProofs[entry] = replyPorts;
     if (dropped.isNotEmpty) _retireRoutes(dropped);
@@ -839,14 +1008,26 @@ class CableLinks {
   }
 
   /// Relay routes to [deviceId] over confirmed links (never unconfirmed).
-  List<PeerEndpoint> candidateRoutes(String deviceId) =>
-      _disposed || !_enabled() || !_isKnownDevice(deviceId)
-      ? const []
-      : table.candidateRoutes(deviceId);
+  List<PeerEndpoint> candidateRoutes(String deviceId) {
+    if (_disposed || !_enabled() || table.isEmpty) return const [];
+    final routes = table.candidateRoutes(deviceId);
+    if (routes.isEmpty) return routes;
+    final contact = _isKnownDevice(deviceId);
+    final proof = contact ? null : groupAuthority?.call(deviceId);
+    if (!contact && proof == null) return const [];
+    final now = contact ? null : _now();
+    routes.removeWhere((route) {
+      final entry = table.confirmedAddress(deviceId, route.host);
+      return entry == null ||
+          _groupProofs[entry] != proof ||
+          (now != null && !_proofUse(entry, now, active: true).route);
+    });
+    return routes;
+  }
 
   /// Where to answer a cable probe: every entry held for [deviceId].
   List<PeerEndpoint> replyRoutes(String deviceId) =>
-      _disposed || !_enabled() || !_isKnownDevice(deviceId)
+      _disposed || !_enabled() || !_eligible(deviceId)
       ? const []
       : table.replyRoutes(deviceId);
 
@@ -857,10 +1038,11 @@ class CableLinks {
     String deviceId, {
     DateTime? Function(PeerEndpoint route)? healthyAt,
   }) {
-    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return const [];
+    if (_disposed || !_enabled() || table.isEmpty) return const [];
     final now = _now();
     final fresh = <FreshHost>[];
     for (final entry in table.confirmedFor(deviceId)) {
+      if (!_current(entry)) continue;
       var at = entry.seenAt;
       final healthy = healthyAt?.call(entry.route);
       // Discard a clock-skewed health check before comparing evidence.
@@ -868,21 +1050,16 @@ class CableLinks {
       if (healthy != null && !healthy.isAfter(now) && healthy.isAfter(at)) {
         at = healthy;
       }
-      final age = now.difference(at);
-      if (!age.isNegative && age <= _freshFor) {
+      final plan = _proofUse(entry, now, seen: at, active: true);
+      if (plan.host) {
         // A separate cable may have proved a different Iroh port more
         // recently. Keep this address paired with its own reply.
-        final proof = entry.confirmedAt;
-        final recent =
-            proof != null &&
-            !proof.isAfter(now) &&
-            now.difference(proof) <= IrohHintBook.portsTtl;
         fresh.add(
           FreshHost(
             entry.address,
             at,
-            iroh4: recent ? _linkProofs[entry]?.iroh4 : null,
-            iroh6: recent ? _linkProofs[entry]?.iroh6 : null,
+            iroh4: plan.port ? _linkProofs[entry]?.iroh4 : null,
+            iroh6: plan.port ? _linkProofs[entry]?.iroh6 : null,
           ),
         );
       }
@@ -1020,6 +1197,9 @@ class CableLinks {
   void _clear() {
     _lifetime = Object();
     _listing = null;
+    _listed = false;
+    _listingChanged = false;
+    _networkNotified = null;
     ipv6?.clear();
     _links = {};
     _binding.clear();
@@ -1043,7 +1223,12 @@ class CableLinks {
   void reset() {
     if (_disposed) return;
     watcher.cancelPending();
-    final removed = confirmedEntries;
+    // A settings change may have *just* withdrawn consent. The filtered
+    // live view would hide precisely the file endpoints we must retire.
+    final removed = [
+      for (final entry in table.all)
+        if (entry.confirmed) entry,
+    ];
     _clear();
     if (removed.isNotEmpty) onDropped?.call(removed);
     if (!_disposed) revision.value++;

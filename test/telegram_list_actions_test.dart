@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_inbox.dart';
 import 'package:conest/src/telegram/telegram_list_actions.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_outbox.dart';
@@ -21,7 +22,8 @@ class _Engine extends FakeTdEngine {
     Duration timeout = const Duration(seconds: 60),
   }) async {
     if (request['@type'] == 'addChatToList' ||
-        request['@type'] == 'toggleChatIsPinned') {
+        request['@type'] == 'toggleChatIsPinned' ||
+        request['@type'] == 'toggleChatIsMarkedAsUnread') {
       edits.add(request);
       return {'@type': 'ok'};
     }
@@ -141,6 +143,103 @@ void main() {
         TelegramReceipt.read,
       );
     });
+
+    test(
+      'M30 scoped unread activity never clears unrelated counters or sends receipts',
+      () async {
+        final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+        if (mode != null) expect(TelegramActivity.native, mode == '1');
+        final first = action();
+        expect(
+          await first.apply(
+            TelegramListAction.toggleUnread,
+            stillCurrent: current,
+          ),
+          isTrue,
+        );
+        expect(chat.markedUnread, isFalse);
+        expect(engine.edits.single, {
+          '@type': 'toggleChatIsMarkedAsUnread',
+          'chat_id': 2,
+          'is_marked_as_unread': true,
+        });
+        final stale = action();
+        void update(String type, Map<String, Object?> fields) {
+          engine.emit({'@type': type, 'chat_id': 2, ...fields});
+        }
+
+        update('updateChatIsMarkedAsUnread', {'is_marked_as_unread': true});
+        update('updateChatUnreadMentionCount', {'unread_mention_count': 4});
+        update('updateChatUnreadReactionCount', {'unread_reaction_count': 12});
+        update('updateMessageMentionRead', {
+          'message_id': 9,
+          'unread_mention_count': 3,
+          'unread_reaction_count': 0,
+        });
+        update('updateMessageUnreadReactions', {
+          'message_id': 8,
+          'unread_reaction_count': 7,
+          'is_marked_as_unread': false,
+        });
+        update('updateChatUnreadReactionCount', {
+          'chat_id': '0x2',
+          'unread_reaction_count': 0,
+        });
+        update('updateMessageMentionRead', {
+          'message_id': 0,
+          'unread_mention_count': 0,
+        });
+        update('updateChatUnreadReactionCount', {
+          'unread_reaction_count': 1 << 31,
+        });
+        update('updateChatIsMarkedAsUnread', {'is_marked_as_unread': 0});
+        await Future<void>.delayed(Duration.zero);
+        expect(chat.markedUnread, isTrue);
+        expect(chat.unread, 0);
+        expect(chat.unreadMentions, 3);
+        expect(chat.unreadReactions, 7);
+        expect(
+          await stale.apply(
+            TelegramListAction.toggleUnread,
+            stillCurrent: current,
+          ),
+          isFalse,
+        );
+        expect(
+          await action().apply(
+            TelegramListAction.toggleUnread,
+            stillCurrent: current,
+          ),
+          isTrue,
+        );
+        expect(engine.edits.last['is_marked_as_unread'], isFalse);
+        expect(chat.markedUnread, isTrue);
+        final raw = engine.chats[2]!;
+        final next = TgChat.parse(
+          {...raw, 'unread_mention_count': 0},
+          selfUserId: 1,
+          previous: chat,
+        )!;
+        expect(next.markedUnread, isTrue);
+        expect(next.unreadMentions, 0);
+        expect(next.unreadReactions, 7);
+        final replaced = TgChat.parse(
+          {
+            ...raw,
+            'type': {'@type': 'chatTypePrivate', 'user_id': 3},
+          },
+          selfUserId: 1,
+          previous: chat,
+        )!;
+        expect(replaced.markedUnread, isFalse);
+        expect(replaced.unreadMentions, 0);
+        expect(replaced.unreadReactions, 0);
+        expect(
+          engine.requests.where((r) => r['@type'] == 'viewMessages'),
+          isEmpty,
+        );
+      },
+    );
 
     test('archive and restore wait for server position updates', () async {
       final archive = action();

@@ -197,33 +197,13 @@ class RouteHealthTracker {
 
   bool isEligibleNow(PeerEndpoint route) => !isBackedOff(route);
 
+  static PathBackoff _backoff(PeerEndpoint route) =>
+      route.kind == PeerRouteKind.lan ? PathBackoff.lan : PathBackoff.internet;
+
   Duration backoffDurationFor(
     PeerEndpoint route, {
     required int failureStreak,
-  }) {
-    if (route.kind == PeerRouteKind.lan) {
-      if (failureStreak <= 1) {
-        return const Duration(seconds: 5);
-      }
-      if (failureStreak == 2) {
-        return const Duration(seconds: 15);
-      }
-      if (failureStreak == 3) {
-        return const Duration(seconds: 30);
-      }
-      return const Duration(seconds: 60);
-    }
-    if (failureStreak <= 1) {
-      return const Duration(seconds: 15);
-    }
-    if (failureStreak == 2) {
-      return const Duration(seconds: 60);
-    }
-    if (failureStreak == 3) {
-      return const Duration(seconds: 300);
-    }
-    return const Duration(seconds: 600);
-  }
+  }) => PathStats.cooldownFor(_backoff(route), failureStreak);
 
   void recordSuccess(
     PeerEndpoint route, {
@@ -262,13 +242,7 @@ class RouteHealthTracker {
     if (pausedUntil != null && pausedUntil.isAfter(timestamp)) {
       state.stats.recordFailure(timestamp, until: pausedUntil, grow: false);
     } else {
-      state.stats.recordFailure(
-        timestamp,
-        cooldown: backoffDurationFor(
-          route,
-          failureStreak: state.stats.failureStreak + 1,
-        ),
-      );
+      state.stats.recordFailure(timestamp, backoff: _backoff(route));
     }
     _health[route.routeKey] = PeerRouteHealth(
       route: route,

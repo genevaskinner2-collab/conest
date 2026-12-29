@@ -8,10 +8,13 @@ typedef _RetryNative = Int32 Function(Int64, Int64, Int64, Int64, Uint8);
 typedef _Retry = int Function(int, int, int, int, int);
 typedef _ChangeNative = Int32 Function(Int64, Int64, Uint8);
 typedef _Change = int Function(int, int, int);
-typedef _Calls = ({_Retry retry, _Change change});
+typedef _ViewNative = Int32 Function(Uint8);
+typedef _View = int Function(int);
+typedef _Calls = ({_Retry retry, _Change change, _View? view});
 final _calls = _load();
 
 _Calls? _load() {
+  const view = 'conest_group_access_v1';
   const retry = 'conest_membership_retry_v1';
   const change = 'conest_membership_change_v1';
   for (final path in conestNativeLibraryCandidates()) {
@@ -24,7 +27,18 @@ _Calls? _load() {
     if (!library.providesSymbol(retry) || !library.providesSymbol(change)) {
       return null;
     }
+    final access = library.providesSymbol(view)
+        ? library.lookupFunction<_ViewNative, _View>(view, isLeaf: true)
+        : null;
+    if (access != null &&
+        (access(9) != 0 ||
+            access(112) != 1 ||
+            access(137) != 2 ||
+            access(96) != 3)) {
+      throw StateError('Group visibility ABI mismatch.');
+    }
     final calls = (
+      view: access,
       retry: library.lookupFunction<_RetryNative, _Retry>(retry, isLeaf: true),
       change: library.lookupFunction<_ChangeNative, _Change>(
         change,
@@ -114,4 +128,41 @@ bool changeMembershipTicket({
   }
   if (ack) return exact && previous == incoming;
   return previous == null || previous <= incoming;
+}
+
+enum GroupAccess { hidden, history, member, gateway }
+
+bool get nativeGroupAccessAvailable => _calls?.view != null;
+
+GroupAccess groupAccess({
+  required bool hidden,
+  required bool dissolved,
+  required bool removed,
+  required bool active,
+  required bool account,
+  required bool gatewayMember,
+  required bool gatewayLinked,
+  bool newerMembership = false,
+}) {
+  final view = _calls?.view;
+  if (view != null) {
+    final flags =
+        (hidden ? 1 : 0) |
+        (dissolved ? 2 : 0) |
+        (removed ? 4 : 0) |
+        (active ? 8 : 0) |
+        (account ? 16 : 0) |
+        (gatewayMember ? 32 : 0) |
+        (gatewayLinked ? 64 : 0) |
+        (newerMembership ? 128 : 0);
+    return GroupAccess.values[view(flags)];
+  }
+  final eligible = !removed && !dissolved;
+  if (hidden && !(eligible && active && newerMembership)) {
+    return GroupAccess.hidden;
+  }
+  if (!eligible) return GroupAccess.history;
+  if (active) return GroupAccess.member;
+  if (!account && gatewayMember && gatewayLinked) return GroupAccess.gateway;
+  return GroupAccess.history;
 }

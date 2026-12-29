@@ -244,7 +244,8 @@ class FakeTdEngine implements TdEngine {
           {
             '@type': 'inputDocument',
             'document': {'@type': 'inputFileLocal', 'path': final String path},
-          } => path,
+          } =>
+            path,
           _ => null,
         };
         if (isFile && path == null) {
@@ -328,6 +329,18 @@ class FakeTdEngine implements TdEngine {
           'edit_date': 1790000999,
         });
         return {'@type': 'ok'};
+      case 'getMessageProperties':
+        final target = history[request['chat_id']]
+            ?.where((row) => row['id'] == request['message_id'])
+            .firstOrNull;
+        if (target == null) throw const TdError(404, 'Unknown message.');
+        final kind = chats[request['chat_id']]?['type']?['@type'];
+        return {
+          '@type': 'messageProperties',
+          'can_be_deleted_only_for_self':
+              kind == 'chatTypePrivate' || kind == 'chatTypeBasicGroup',
+          'can_be_deleted_for_all_users': target['is_outgoing'] == true,
+        };
       case 'deleteMessages':
         emit({
           '@type': 'updateDeleteMessages',

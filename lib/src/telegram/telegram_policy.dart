@@ -11,6 +11,8 @@ typedef _DirectoryNative =
     Int32 Function(Int64, Size, Pointer<Int64>, Size, Pointer<Uint32>);
 typedef _Directory =
     int Function(int, int, Pointer<Int64>, int, Pointer<Uint32>);
+typedef _CursorNative = Int64 Function(Int64, Int64, Pointer<Int64>, Size);
+typedef _Cursor = int Function(int, int, Pointer<Int64>, int);
 typedef TelegramSelection = ({List<int> positions, bool more});
 
 /// TDLib owns the full data. The core selects rows using only numeric IDs.
@@ -98,6 +100,58 @@ abstract final class TelegramPolicy {
       result.add(i);
     }
     return (positions: result, more: false);
+  }
+
+  static final _cursor = _loadCursor();
+  static bool get nativeCursor => _cursor != null;
+  static _Cursor? _loadCursor() {
+    const symbol = 'conest_telegram_cursor_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_CursorNative, _Cursor>(symbol, isLeaf: true);
+  }
+
+  /// Pin results include the next start position. Older history can repeat
+  /// its anchor. Invalid pages leave the last accepted cursor untouched.
+  static ({bool skip, int next})? cursor(
+    int before,
+    List<TgMessage> rows, {
+    int? continuation,
+  }) {
+    if (rows.length > 100 || (continuation != null && continuation < 0)) {
+      return null;
+    }
+    final native = _cursor;
+    if (native != null) {
+      final result = using((arena) {
+        final ids = rows.isEmpty
+            ? nullptr.cast<Int64>()
+            : arena<Int64>(rows.length);
+        for (var i = 0; i < rows.length; i++) {
+          ids[i] = rows[i].id;
+        }
+        return native(before, continuation ?? -1, ids, rows.length);
+      });
+      if (result < 0 || result >= 1 << 54) return null;
+      return (skip: result > maxUser, next: result & maxUser);
+    }
+    if (before < 0 || before > maxUser || before == 0 && continuation == null) {
+      return null;
+    }
+    var previous = maxUser + 1;
+    for (final row in rows) {
+      final id = row.id;
+      if (id <= 0 || id >= previous || before != 0 && id > before) return null;
+      previous = id;
+    }
+    if (continuation != null) {
+      if (continuation >= previous || before > 0 && continuation >= before) {
+        return null;
+      }
+      return (skip: false, next: continuation);
+    }
+    final skip = rows.firstOrNull?.id == before;
+    return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
   }
 
   static TelegramSelection history(List<int> ids) {

@@ -111,12 +111,20 @@ extension _HistoryCorrelation on MessengerController {
     };
   }
 
-  bool _matchesHistoryId(String peer, String? expected, Map event, int? days) {
+  bool _matchesHistoryId(
+    String peer,
+    String? expected,
+    Map event,
+    int? days,
+    String? scope,
+  ) {
     if (!_validHistoryWindow(peer, event) || days != event['windowDays']) return false;
     if (expected == null) return !event.containsKey('rid');
     return expected == event['rid'] &&
         _taggedHistory(peer) &&
-        _historyScope(peer) == _historyScopes[peer];
+        scope != null &&
+        scope == _historyScopes[peer] &&
+        scope == _historyScope(peer);
   }
 
   // A queued request can outlive a slot or the entire account. Check
@@ -169,6 +177,8 @@ extension _HistoryCorrelation on MessengerController {
       }
       if (slot != null) {
         if (slot.requestId != item['rid'] ||
+            slot.scope == null ||
+            slot.scope != _historyScopes[peer] ||
             slot.windowDays != item['windowDays'] ||
             slot.binding != _historyBinding(chat) ||
             !_sameHistoryCursor(slot.cursor, item['cursor'])) {
@@ -200,6 +210,7 @@ class _HistoryAsk {
     this.binding,
     this.requestId,
     this.windowDays,
+    this.scope,
   );
   final DateTime sentAt;
   final Object? cursor;
@@ -208,6 +219,9 @@ class _HistoryAsk {
   final String? binding;
   final String? requestId;
   final int? windowDays;
+  // Another chat for the same peer may retry under a newer sharing policy.
+  // Its refreshed recovery fingerprint cannot authorize this request.
+  final String? scope;
   int? dirty;
 
   // Deletions made while this pull was outstanding travel with the
@@ -474,6 +488,7 @@ extension _HistoryContinuation on MessengerController {
       binding,
       tagged ? _randomId('req') : null,
       tagged ? _requestedHistoryDays(deviceId, chat) : null,
+      scope,
     );
     if (tries > 1 && prior?.dirty != null && identical(prior!.cursor, cursor)) {
       turn.dirty = _historyCore.nextGeneration();
@@ -596,6 +611,7 @@ extension _HistoryContinuation on MessengerController {
       original?.requestId ?? late?.requestId,
       event,
       original?.windowDays ?? late?.windowDays,
+      original?.scope ?? late?.scope,
     )) {
       return false;
     }

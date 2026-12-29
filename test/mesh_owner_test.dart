@@ -38,6 +38,37 @@ void main() {
     turns.close();
   });
 
+  test('M45 batch estimates honor fractional credit and named waits', () {
+    final mode = Platform.environment['CONEST_MESH_BURST_NATIVE'];
+    if (mode != null) expect(MeshOwner.isBurstNative, mode == '1');
+    int delay({
+      int ahead = 3,
+      int burst = 10,
+      int rest = 0,
+      int quotaWait = 0,
+    }) => MeshOwner.turn(
+      gap: 200000,
+      tokens: 2,
+      elapsed: 100000,
+      rest: rest,
+      quotaWait: quotaWait,
+      window: 0,
+      windows: 0,
+      ahead: ahead,
+      burst: burst,
+    );
+    expect(delay(ahead: 1), 0);
+    expect(delay(ahead: 2), 100000);
+    expect(delay(), 300000);
+    expect(delay(burst: 2), 400000);
+    expect(delay(burst: 1), 600000);
+    expect(delay(rest: 750), 800750);
+    expect(delay(quotaWait: 600), 300600);
+    expect(delay(ahead: MeshOwner.maxDelay), MeshOwner.maxDelay);
+    expect(() => delay(burst: 0), throwsStateError);
+    expect(() => delay(burst: 1 << 32), throwsStateError);
+  });
+
   test('M45 real holder owner and account budget binding', () {
     final expected = Platform.environment['CONEST_MESH_NATIVE'];
     if (expected != null) expect(MeshOwner.isNative, expected == '1');

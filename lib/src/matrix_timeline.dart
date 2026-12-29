@@ -5,6 +5,8 @@ library;
 
 import 'dart:collection';
 
+part 'matrix_thread.dart';
+
 enum MatrixItemKind {
   text,
   notice,
@@ -75,6 +77,20 @@ class MatrixTimelineItem {
   MatrixItemKind kind;
   String body;
   String? replyToEventId;
+  String? _threadRoot;
+  String? get threadRoot => _threadRoot;
+  bool _hasRelation = false;
+
+  bool get canStartThread =>
+      !_hasRelation &&
+      _threadId(eventId) &&
+      kind != MatrixItemKind.redacted &&
+      kind != MatrixItemKind.undecryptable &&
+      kind != MatrixItemKind.membership &&
+      kind != MatrixItemKind.unsupported;
+
+  static bool _threadId(String value) =>
+      value.length > 1 && value.startsWith(r'$') && value.trim() == value;
 
   /// The content's `url`/`file` pair, passed back to the native download.
   Map<String, dynamic>? media;
@@ -123,6 +139,9 @@ class MatrixTimeline {
   final List<MatrixTimelineItem> _items = [];
   final Map<String, MatrixTimelineItem> _byId = {};
   int _prepended = 0;
+
+  final _threads = <String, MatrixThread>{};
+  MatrixThread? thread(String root) => _threads[root];
 
   // Signed positions remain stable while sync appends or history prepends.
   // Search can process a bounded window without copying the entire room.
@@ -200,7 +219,7 @@ class MatrixTimeline {
   /// Adds newer events (sync) in order.
   void appendAll(Iterable<Map<String, dynamic>> events) {
     for (final event in events) {
-      _add(event, appendTo: _items);
+      _add(event, appendTo: _items, older: false);
     }
   }
 
@@ -214,7 +233,7 @@ class MatrixTimeline {
     final page = newestFirst is List ? <MatrixTimelineItem>[] : null;
     try {
       for (final event in newestFirst) {
-        _add(event, appendTo: page);
+        _add(event, appendTo: page, older: true);
       }
     } finally {
       // Keep any rows already in the ID index if the input throws.
@@ -256,6 +275,7 @@ class MatrixTimeline {
   void _add(
     Map<String, dynamic> event, {
     required List<MatrixTimelineItem>? appendTo,
+    required bool older,
   }) {
     final eventId = event['event_id'];
     final type = event['type'];
@@ -369,8 +389,12 @@ class MatrixTimeline {
       appendTo.add(item);
     }
     if (redacted || item.kind == MatrixItemKind.redacted) {
+      item._threadRoot = null;
       _redact(eventId);
       return;
+    }
+    if (item.threadRoot case final root?) {
+      _threads.putIfAbsent(root, MatrixThread._)._add(item, older);
     }
     if (reactions != null) {
       for (final reaction in reactions) {
@@ -481,6 +505,12 @@ class MatrixTimeline {
       }
       _searchRevision++;
       item._contentRevision++;
+      final root = item._threadRoot;
+      item._threadRoot = null;
+      if (root != null) {
+        final thread = _threads[root]!.._remove();
+        if (thread.count == 0) _threads.remove(root);
+      }
       item
         ..kind = MatrixItemKind.redacted
         ..edited = false
@@ -558,8 +588,24 @@ class MatrixTimeline {
       return item;
     }
     final reply = _replyTarget(content);
+    final relation = content['m.relates_to'];
+    if (relation is Map && relation.containsKey('rel_type')) {
+      item._hasRelation = true;
+      final root = relation['event_id'];
+      if (relation['rel_type'] == 'm.thread' &&
+          root is String &&
+          MatrixTimelineItem._threadId(root) &&
+          MatrixTimelineItem._threadId(eventId) &&
+          root != eventId) {
+        item._threadRoot = root;
+      }
+    }
+    final fallback =
+        item.threadRoot != null &&
+        relation is Map &&
+        relation['is_falling_back'] == true;
     item
-      ..replyToEventId = reply
+      ..replyToEventId = fallback ? null : reply
       .._content = _parse(
         content,
         isReply: reply != null,

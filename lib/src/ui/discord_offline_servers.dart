@@ -20,6 +20,7 @@ class _OfflineActions extends StatelessWidget {
   bool get _current =>
       identical(controller.discord.oauth, account) &&
       identical(account.selection, owner) &&
+      (directory == null || identical(directory, account.directory)) &&
       (identical(saved, account.savedLogin) ||
           controller.discord.accounts.saved.contains(saved));
 
@@ -28,14 +29,25 @@ class _OfflineActions extends StatelessWidget {
     account.saveServers(owner, saved, directory: active);
   }
 
-  void _view(BuildContext context) {
+  void _view(BuildContext context, {bool compare = false}) {
     if (!_current || !visible() || account.busy) return;
-    final copy = saved.openServers();
+    var copy = saved.openServers();
+    List<DiscordServerChange>? changes;
+    if (compare) {
+      final active = directory;
+      if (active == null || !DiscordDirectory.features.changes) return;
+      try {
+        changes = copy?.changes(saved.userId, active);
+      } on FormatException {
+        copy = null;
+      }
+    }
     Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _OfflineServers(
           controller: controller,
           copy: copy,
+          changes: changes,
           username: saved.username,
           current: () => _current,
         ),
@@ -65,6 +77,14 @@ class _OfflineActions extends StatelessWidget {
               ),
             ),
           if (saved.hasServers) ...[
+            if (directory != null && DiscordDirectory.features.changes)
+              TextButton(
+                key: const ValueKey('discord-compare-servers'),
+                onPressed: account.busy
+                    ? null
+                    : () => _view(context, compare: true),
+                child: const Text('Changes since saving'),
+              ),
             TextButton(
               key: ValueKey('discord-saved-servers-${saved.userId}'),
               onPressed: account.busy ? null : () => _view(context),
@@ -86,11 +106,13 @@ class _OfflineServers extends StatefulWidget {
   const _OfflineServers({
     required this.controller,
     required this.copy,
+    required this.changes,
     required this.username,
     required this.current,
   });
   final MessengerController controller;
   final DiscordOfflineDirectory? copy;
+  final List<DiscordServerChange>? changes;
   final String username;
   final bool Function() current;
   @override
@@ -111,16 +133,24 @@ class _OfflineServersState extends State<_OfflineServers> {
           body: const Center(child: Text('This offline list is unavailable.')),
         );
       }
-      final rows = copy.servers
-          .where(
-            (row) =>
-                row.name.toLowerCase().contains(_query) || row.id == _query,
-          )
-          .toList(growable: false);
+      final changes = widget.changes;
+      bool matches(DiscordServerName? row) =>
+          row != null &&
+          (row.name.toLowerCase().contains(_query) || row.id == _query);
+      final rows = <DiscordServerChange>[
+        if (changes == null)
+          for (final row in copy.servers)
+            if (matches(row)) (previous: row, current: null),
+        if (changes != null)
+          for (final change in changes)
+            if (matches(change.current) || matches(change.previous)) change,
+      ];
       final saved = copy.savedAt.toLocal();
       final date = MaterialLocalizations.of(context);
       return Scaffold(
-        appBar: AppBar(title: const Text('Offline servers')),
+        appBar: AppBar(
+          title: Text(changes == null ? 'Offline servers' : 'Server changes'),
+        ),
         body: SafeArea(
           child: ListView.builder(
             itemCount: rows.isEmpty ? 2 : rows.length + 1,
@@ -133,6 +163,10 @@ class _OfflineServersState extends State<_OfflineServers> {
                     Text(
                       '@${widget.username} · Saved ${date.formatMediumDate(saved)} ${date.formatTimeOfDay(TimeOfDay.fromDateTime(saved))}',
                     ),
+                    if (changes != null)
+                      const Text(
+                        'Compared with your last refresh. Missing servers may reappear.',
+                      ),
                     const SizedBox(height: 12),
                     TextField(
                       key: const ValueKey('discord-offline-search'),
@@ -149,16 +183,37 @@ class _OfflineServersState extends State<_OfflineServers> {
                 );
               }
               if (rows.isEmpty) {
-                return const Padding(
-                  padding: EdgeInsets.only(top: 24),
-                  child: Text('No saved servers match.'),
+                return Padding(
+                  padding: const EdgeInsets.only(top: 24),
+                  child: Text(
+                    changes == null
+                        ? 'No saved servers match.'
+                        : changes.isEmpty
+                        ? 'Your server list has not changed.'
+                        : 'No changes match.',
+                  ),
                 );
               }
-              final row = rows[index - 1];
+              final change = rows[index - 1];
+              final row = change.current ?? change.previous!;
               return ListTile(
+                key: ValueKey(row.id),
                 contentPadding: EdgeInsets.zero,
                 title: Text(row.name),
-                subtitle: SelectableText(row.id),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (changes != null)
+                      Text(
+                        change.previous == null
+                            ? 'Newly listed'
+                            : change.current == null
+                            ? 'No longer listed'
+                            : 'Renamed from ${change.previous!.name}',
+                      ),
+                    SelectableText(row.id),
+                  ],
+                ),
               );
             },
           ),

@@ -62,6 +62,36 @@ pub unsafe extern "C" fn conest_telegram_history_v1(
     }
 }
 
+/// Pass -1 for a history page or the TDLib continuation for a pinned
+/// search. Returns -1 on invalid input, else next cursor with bit 53 set
+/// when the first row repeats the previous history anchor.
+///
+/// # Safety
+/// Caller provides an aligned array of rows initialized IDs for this call.
+/// The input may be null for an empty page.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_cursor_v1(
+    before: i64,
+    continuation: i64,
+    input: *const i64,
+    rows: usize,
+) -> i64 {
+    if rows > 100 || continuation < -1 {
+        return -1;
+    }
+    let ids = if rows == 0 {
+        &[]
+    } else {
+        if input.is_null() || !input.is_aligned() {
+            return -1;
+        }
+        // SAFETY: count bounded above and caller guarantees valid input.
+        unsafe { std::slice::from_raw_parts(input, rows) }
+    };
+    conest_core::telegram::cursor(before, (continuation >= 0).then_some(continuation), ids)
+        .map_or(-1, |(skip, next)| next | (i64::from(skip) << 53))
+}
+
 /// A null target mask orders a complete dialog list. Otherwise select
 /// destinations. Bit 16 identifies ties for compatibility ordering.
 ///
@@ -113,6 +143,12 @@ pub extern "C" fn conest_telegram_delivery_v1(
         state,
         early,
     ) as i32
+}
+
+/// Current Telegram content movement permissions.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_content_v1(flags: u8) -> u8 {
+    conest_core::telegram::content_access(flags)
 }
 
 /// Return the victim row or -1 for an invalid cache snapshot.
@@ -293,6 +329,20 @@ pub extern "C" fn conest_telegram_inbox_v1(
         next,
         (marker >= 0).then_some(marker),
     ) as i32
+}
+
+/// The current TDLib snapshot or a single scoped unread activity update.
+/// Missing fields are -1. Message updates require a positive message ID.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_activity_v1(
+    prior: i64,
+    event: u8,
+    message: i64,
+    mentions: i64,
+    reactions: i64,
+    marked: i64,
+) -> i64 {
+    conest_core::telegram::activity(prior, event, message, mentions, reactions, marked)
 }
 
 /// Validate reviewed contact IDs and map partial failures back to rows.
@@ -585,6 +635,23 @@ pub unsafe extern "C" fn conest_telegram_rules_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_distinguishes_empty_filtered_pages_and_repeated_history() {
+        let ids = [42, 40];
+        // SAFETY: initialized ID pair or rejected null and oversize inputs.
+        unsafe {
+            assert_eq!(
+                conest_telegram_cursor_v1(42, -1, ids.as_ptr(), 2),
+                (1 << 53) | 40
+            );
+            assert_eq!(conest_telegram_cursor_v1(42, 0, ids.as_ptr(), 2), 0);
+            assert_eq!(conest_telegram_cursor_v1(42, 30, std::ptr::null(), 0), 30);
+            assert_eq!(conest_telegram_cursor_v1(42, -1, std::ptr::null(), 1), -1);
+            assert_eq!(conest_telegram_cursor_v1(42, -1, std::ptr::null(), 101), -1);
+            assert_eq!(conest_telegram_cursor_v1(42, -2, ids.as_ptr(), 2), -1);
+        }
+    }
 
     #[test]
     fn notice_index_uses_one_bounded_buffer() {

@@ -100,6 +100,21 @@ fn automated(profile: &Value) -> bool {
         .any(|&key| profile.get(key).is_some_and(|v| v.as_bool() != Some(false)))
 }
 
+fn servers(value: &Value) -> Option<Vec<discord::SavedServer<'_>>> {
+    let rows = value.as_array()?;
+    if rows.len() > discord::MAX_GUILDS {
+        return None;
+    }
+    rows.iter()
+        .map(|row| {
+            Some(discord::SavedServer {
+                id: row["id"].as_str()?,
+                name: row["name"].as_str()?,
+            })
+        })
+        .collect()
+}
+
 fn project(data: &Value) -> Option<Value> {
     let expected = match data.get("expected") {
         None | Some(Value::Null) => None,
@@ -108,7 +123,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","authorization","browser","privileges"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","changes","authorization","browser","privileges"]
         })),
         "browser" => {
             let application = data["application"].as_str()?;
@@ -226,27 +241,25 @@ fn project(data: &Value) -> Option<Value> {
                 Failure::Unavailable => json!({"error":"unavailable"}),
             })
         }
+        "changes" => {
+            let changes = discord::server_changes(
+                expected?,
+                data["owner"].as_str()?,
+                servers(&data["saved"])?,
+                data["user"].as_str()?,
+                servers(&data["current"])?,
+            )?;
+            Some(json!({
+                "added":changes.added,
+                "renamed":changes.renamed,
+                "absent":changes.absent
+            }))
+        }
         "offline" => {
-            let entries = data["servers"].as_array()?;
-            if entries.len() > discord::MAX_GUILDS {
-                return None;
-            }
             let owner = data["owner"].as_str()?;
             let saved_at = data["savedAt"].as_u64()?;
-            let saved = discord::saved_servers(
-                expected?,
-                owner,
-                saved_at,
-                entries
-                    .iter()
-                    .map(|row| {
-                        Some(discord::SavedServer {
-                            id: row["id"].as_str()?,
-                            name: row["name"].as_str()?,
-                        })
-                    })
-                    .collect::<Option<_>>()?,
-            )?;
+            let saved =
+                discord::saved_servers(expected?, owner, saved_at, servers(&data["servers"])?)?;
             let servers: Vec<_> = saved
                 .into_iter()
                 .map(|s| json!({"id":s.id,"name":s.name}))
@@ -416,6 +429,21 @@ mod tests {
     }
 
     #[test]
+    fn server_changes_return_only_indexes_for_the_expected_person() {
+        let mut data = json!({"kind":"changes","expected":"1","owner":"1","user":"1",
+            "saved":[{"id":"4","name":"Server"},{"id":"9","name":"Gone"}],
+            "current":[{"id":"5","name":"Server"},{"id":"4","name":"Renamed"}]});
+        assert_eq!(
+            project(&data),
+            Some(json!({"added":[0],"renamed":[[0,1]],"absent":[1]}))
+        );
+        data["user"] = json!("2");
+        assert!(project(&data).is_none());
+        data["owner"] = json!("2");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
     fn announce_supported_v1_operations() {
         let data = project(&json!({"kind":"capabilities"})).unwrap();
         assert_eq!(data["version"], 1);
@@ -430,6 +458,7 @@ mod tests {
             "appearance",
             "sharing",
             "offline",
+            "changes",
             "authorization",
             "browser",
             "privileges",

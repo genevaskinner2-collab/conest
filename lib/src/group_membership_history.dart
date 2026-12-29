@@ -187,6 +187,11 @@ typedef _AccountDeparture = ({
   bool Function(String device) applies,
 });
 
+typedef _DepartureEpoch = ({
+  GroupHistoryCheckpoint? cutoff,
+  bool stillDeparted,
+});
+
 typedef _GrantPlan = ({
   bool account,
   GroupDepartureVerdict verdict,
@@ -239,10 +244,11 @@ class GroupMembershipHistory {
   // ancestor set and departures are fixed once computed. canReceive runs per
   // history event, so these avoid re-walking the DAG and re-decoding groups.
   final _ancestorCache = <String, Set<String>>{};
+  int _cachedAncestorCount = 0;
   final _departureCache = <String, Map<String, List<String>>>{};
   final _accountDepartures = <String, Map<String, List<_AccountDeparture>>>{};
   final _activeCache = <String, Set<String>>{};
-  final _departureCheckpointCache = <String, GroupHistoryCheckpoint?>{};
+  final _departureEpochs = <(String, String, String), _DepartureEpoch>{};
   // Keep one signed head and bound both the keys and retained checkpoint
   // references. An event's signature, chain and live cutoff are never cached.
   String? _grantHead;
@@ -1013,26 +1019,33 @@ class GroupMembershipHistory {
       });
     }
 
-    final pinning = [
-      for (final id in _ancestors(head.id))
-        if (id != admitting.id &&
-            _isAncestor(admitting.id, id) &&
-            pins(_records[id]!))
-          id,
-    ];
-    if (pinning.isEmpty) return false;
+    final phases = _epoch(admitting.id, pins);
     for (final id in _ancestors(head.id)) {
-      if (id == admitting.id || !_isAncestor(admitting.id, id)) continue;
+      if (phases[id] != GroupGrantPhase.afterChange) continue;
       final record = _records[id]!;
       final group = groupOf(record);
-      if (record.proof.authorDeviceId != group.ownerDeviceId ||
-          !stillListed(group)) {
-        continue;
+      if (record.proof.authorDeviceId == group.ownerDeviceId &&
+          stillListed(group)) {
+        return true;
       }
-      // Strictly after a pin.
-      if (pinning.any((pin) => pin != id && _isAncestor(pin, id))) return true;
     }
     return false;
+  }
+
+  Map<String, GroupGrantPhase> _epoch(
+    String origin,
+    bool Function(GroupMembershipRecord record) changed,
+  ) {
+    final phases = GroupAdmissionGraph.epoch(
+      _records,
+      origin,
+      (record) => record.parents,
+      changed,
+    );
+    if (phases == null) {
+      throw const FormatException('Invalid signed membership graph.');
+    }
+    return phases;
   }
 
   /// An invitation must still name this exact device under the same signed
@@ -1724,6 +1737,16 @@ class GroupMembershipHistory {
     }
     // Unknown IDs may still arrive later with parents; only cache records.
     if (!_records.containsKey(id)) return result;
+    // Historical grant checks and mixed-parent imports can touch many
+    // different descendants. Keep one full current chain or a small set
+    // of shorter paths, never the transitive closure of a long history.
+    final budget = _records.length > 65536 ? _records.length : 65536;
+    while (_ancestorCache.length >= 64 ||
+        _cachedAncestorCount + result.length > budget) {
+      final evicted = _ancestorCache.remove(_ancestorCache.keys.first)!;
+      _cachedAncestorCount -= evicted.length;
+    }
+    _cachedAncestorCount += result.length;
     return _ancestorCache[id] = Set.unmodifiable(result);
   }
 
@@ -1896,38 +1919,45 @@ class GroupMembershipHistory {
     String author,
     String headId,
   ) {
-    final direct = _records[removalId]!.checkpoints[author];
-    if (direct != null) return direct;
-    final key = '$headId\n$removalId\n$author';
-    if (_departureCheckpointCache.containsKey(key)) {
-      return _departureCheckpointCache[key];
-    }
-    GroupHistoryCheckpoint? earliest;
-    for (final id in _ancestors(headId)) {
-      if (id == removalId || !_isAncestor(removalId, id)) continue;
-      final attested = _records[id]!.checkpoints[author];
-      if (attested == null ||
-          (earliest != null && attested.sequence >= earliest.sequence)) {
-        continue;
-      }
-      // A cutoff signed after a readmission could cover the later epoch.
-      if (_staysDeparted(removalId, author, id)) earliest = attested;
-    }
-    if (_departureCheckpointCache.length >= 4096) {
-      _departureCheckpointCache.remove(_departureCheckpointCache.keys.first);
-    }
-    return _departureCheckpointCache[key] = earliest;
+    return _records[removalId]!.checkpoints[author] ??
+        _departureEpoch(removalId, author, headId).cutoff;
   }
 
-  /// Whether [author] is inactive in every record from [removalId] through
-  /// [recordId].
-  bool _staysDeparted(String removalId, String author, String recordId) =>
-      !_ancestors(recordId).any(
-        (id) =>
-            id != removalId &&
-            _isAncestor(removalId, id) &&
-            _active(id).contains(author),
-      );
+  /// Legacy removal without a signed checkpoint. Preserve traversal order
+  /// for tied sequences and ignore attestations after *any* readmission
+  /// descending from this removal, even when another branch stayed clear.
+  _DepartureEpoch _departureEpoch(
+    String removalId,
+    String author,
+    String headId,
+  ) {
+    if (removalId == headId) return (cutoff: null, stillDeparted: true);
+    final key = (headId, removalId, author);
+    final cached = _departureEpochs[key];
+    if (cached != null) return cached;
+    final phases = _epoch(
+      removalId,
+      (record) => _active(record.id).contains(author),
+    );
+    GroupHistoryCheckpoint? earliest;
+    for (final id in _ancestors(headId)) {
+      if (id == removalId || phases[id] != GroupGrantPhase.uninterrupted) {
+        continue;
+      }
+      final attested = _records[id]!.checkpoints[author];
+      if (attested != null &&
+          (earliest == null || attested.sequence < earliest.sequence)) {
+        earliest = attested;
+      }
+    }
+    if (_departureEpochs.length >= 4096) {
+      _departureEpochs.remove(_departureEpochs.keys.first);
+    }
+    return _departureEpochs[key] = (
+      cutoff: earliest,
+      stillDeparted: phases[headId] == GroupGrantPhase.uninterrupted,
+    );
+  }
 
   /// Departed authors whose removal has no signed cutoff from the current
   /// head, and who stayed departed so a new record can still supply one.
@@ -1939,10 +1969,12 @@ class GroupMembershipHistory {
     final missing = <String>{};
     for (final recordId in _ancestors(head.id)) {
       for (final author in _departures(recordId).keys) {
-        if (_staysDeparted(recordId, author, head.id) &&
-            _departureCheckpoint(recordId, author, head.id) == null) {
-          missing.add(author);
+        if (_records[recordId]!.checkpoints.containsKey(author) ||
+            _active(head.id).contains(author)) {
+          continue;
         }
+        final epoch = _departureEpoch(recordId, author, head.id);
+        if (epoch.stillDeparted && epoch.cutoff == null) missing.add(author);
       }
     }
     return missing;
@@ -2390,6 +2422,23 @@ class GroupMembershipHistory {
     return _records[head.admissions[deviceId]];
   }
 
+  /// A pending live copy was addressed under a specific membership.
+  /// Group-wide history visibility may allow a new grant to read old
+  /// history, but does not transfer a stale delivery obligation to it.
+  bool _sameDeliveryGrant(String membershipId, String deviceId) {
+    final head = current;
+    final original = _records[membershipId];
+    if (head == null ||
+        original == null ||
+        !_isAncestor(membershipId, head.id) ||
+        !_mayReceive(head, deviceId)) {
+      return false;
+    }
+    final then = _admissionFor(original, groupOf(original), deviceId);
+    return then != null &&
+        then.id == _admissionFor(head, groupOf(head), deviceId)?.id;
+  }
+
   bool _withinAdmission(
     GroupHistoryEvent event,
     GroupMembershipRecord? admission,
@@ -2450,37 +2499,49 @@ class GroupMembershipHistory {
     required String carrierDeviceId,
     required String recipientDeviceId,
   }) async {
+    final allowed = await forwardingAuthority(
+      event,
+      carrierDeviceId: carrierDeviceId,
+    );
+    return allowed != null && allowed(recipientDeviceId);
+  }
+
+  /// Concurrent deliveries may share the same historical signature and
+  /// carrier checks. Each recipient still needs a current read boundary.
+  Future<bool Function(String)?> forwardingAuthority(
+    GroupHistoryEvent event, {
+    required String carrierDeviceId,
+    bool originalGrant = false,
+  }) async {
     final head = current;
-    if (head == null) return false;
-    // Both checks must refer to the same account view. Revoking the
-    // carrier need not change the signed membership head.
+    if (head == null) return null;
     final accounts = view;
     final epoch = accounts?.epoch;
     bool unchanged() =>
         current?.id == head.id &&
         identical(view, accounts) &&
         epoch == accounts?.epoch;
-
-    // The historical author, departure fences and signature are properties
-    // of this one immutable event under this head and account view. Verify
-    // them with the carrier, then apply the recipient's own read boundary.
-    if (!await canReceive(event, recipientDeviceId: carrierDeviceId) ||
+    if ((originalGrant &&
+            !_sameDeliveryGrant(event.membershipId, carrierDeviceId)) ||
+        !await canReceive(event, recipientDeviceId: carrierDeviceId) ||
         !unchanged()) {
-      return false;
+      return null;
     }
     final group = groupOf(head);
-    // Apply the same local hold to signed replay and attachment delivery
-    // as to live sends. Control proofs remain available for owner repair.
-    if (accounts != null &&
-        group.memberAccounts.isNotEmpty &&
-        (await admittedByRevokedAuthors()).contains(recipientDeviceId)) {
-      return false;
-    }
-    return _mayReceive(head, recipientDeviceId) &&
-        _withinAdmission(
-          event,
-          _admissionFor(head, group, recipientDeviceId),
-        ) &&
+    final held = accounts == null || group.memberAccounts.isEmpty
+        ? const <String>{}
+        : await admittedByRevokedAuthors();
+    if (!unchanged()) return null;
+
+    // Control proofs remain available for owner repair. An admitted
+    // recipient under review receives no live or replayed message.
+    return (recipient) =>
+        unchanged() &&
+        !held.contains(recipient) &&
+        (originalGrant
+            ? _sameDeliveryGrant(event.membershipId, recipient)
+            : _mayReceive(head, recipient)) &&
+        _withinAdmission(event, _admissionFor(head, group, recipient)) &&
         unchanged();
   }
 }

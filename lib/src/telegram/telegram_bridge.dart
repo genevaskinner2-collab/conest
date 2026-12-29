@@ -99,17 +99,12 @@ Map<String, Object?>? bridgeEventFor({
   required TelegramBridgeSettings settings,
 }) {
   if (!settings.relays(chat) ||
-      message.chatId != chat.id ||
-      chat.kind == TgChatKind.secret ||
-      chat.kind == TgChatKind.other ||
+      !chat.access(message).bridge ||
       chat.id == 0 ||
-      message.id <= 0 ||
-      message.scheduled ||
-      message.sendState != TgSendState.sent) {
+      message.id <= 0) {
     return null;
   }
   final content = message.content;
-  if (content.kind == TgContentKind.deleted) return null;
   var text = content.text;
   if (text.isEmpty) {
     // Files and other content are not relayed: a note says so.
@@ -412,13 +407,17 @@ class TelegramBridgeBatcher {
   int get pending => _items.length;
 
   /// Withdraw an edited or permanently deleted row before handoff.
-  void withdraw(int chatId, int messageId) {
+  void withdraw(int chatId, int messageId) =>
+      _withdraw('$chatId', '$messageId');
+  void withdrawChat(int chatId) => _withdraw('$chatId', null);
+
+  void _withdraw(String chat, String? id) {
     if (_items.isEmpty) return;
-    final chat = '$chatId';
-    final id = '$messageId';
     _items.removeWhere((item) {
       final event = item.event;
-      if (event['chat'] != chat || event['id'] != id) return false;
+      if (event['chat'] != chat || (id != null && event['id'] != id)) {
+        return false;
+      }
       _chars -= (event['text'] as String? ?? '').length + 300;
       return true;
     });

@@ -170,6 +170,12 @@ abstract interface class RateLimited {
 /// [NetworkLimiter.acquire] raises [waiting] while the send is queued and
 /// lowers it when its turn comes (or it is refused).
 class LimiterWaitProbe {
+  /// Only currently queued probes are registered. A probe can await more
+  /// than one frame, potentially on several limiters at the same time.
+  LimiterWaitProbe({Set<LimiterWaitProbe>? ownerWaits})
+    : _ownerWaits = ownerWaits;
+
+  final Set<LimiterWaitProbe>? _ownerWaits;
   static const Object zoneKey = #conestLimiterWaitProbe;
   int waiting = 0;
   final List<bool Function()> _conditions = [];
@@ -195,6 +201,7 @@ class LimiterWaitProbe {
   }
 
   void _track(NetworkLimiter limiter) {
+    if (_queues == null) _ownerWaits?.add(this);
     final queues = _queues ??= Map.identity();
     queues[limiter] = (queues[limiter] ?? 0) + 1;
   }
@@ -206,7 +213,10 @@ class LimiterWaitProbe {
       queues[limiter] = remaining;
     } else {
       queues.remove(limiter);
-      if (queues.isEmpty) _queues = null;
+      if (queues.isEmpty) {
+        _queues = null;
+        _ownerWaits?.remove(this);
+      }
     }
   }
 
@@ -465,11 +475,11 @@ class NetworkLimiter {
     LimiterPriority priority = LimiterPriority.interactive,
   }) async {
     if (_closed) throw const LimiterRefused(LimiterRefusal.closed);
-    final probe = LimiterWaitProbe._current;
-    if (probe != null && probe._abandoned) {
-      final cancelled = probe.queueCancellation;
-      if (cancelled != null) throw cancelled;
-    }
+    // Retirement can precede this frame's first queue entry. Check the
+    // live owner even for an immediately available turn.
+    final cancelled = LimiterWaitProbe._current?.queueCancellation;
+    if (cancelled != null) throw cancelled;
+    if (_closed) throw const LimiterRefused(LimiterRefusal.closed);
     final now = _now();
     _sane(now);
     final quota = budget.quota;
@@ -688,6 +698,7 @@ class NetworkLimiter {
         window: budget.window.inMicroseconds,
         windows: windows,
         ahead: ahead,
+        burst: budget.burst,
       ),
     );
   }

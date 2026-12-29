@@ -665,3 +665,74 @@ mod membership_tests {
         assert!(membership_change(Some(3), 3, true, true));
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupAccess {
+    Hidden,
+    History,
+    Member,
+    Gateway,
+}
+
+/// A local removal survives a profile refresh, an invitation replay or a
+/// mirrored roster. Only a newer, authenticated membership admitting this
+/// device can reopen the chat. A gateway cannot stand in for a suppressed
+/// member of a signed account.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupView {
+    pub hidden: bool,
+    pub dissolved: bool,
+    pub removed: bool,
+    pub active: bool,
+    pub account: bool,
+    pub gateway_member: bool,
+    pub gateway_linked: bool,
+    pub newer_membership: bool,
+}
+
+impl GroupView {
+    pub fn access(self) -> GroupAccess {
+        let eligible = !self.dissolved && !self.removed;
+        let member = eligible && self.active;
+        if self.hidden && !(member && self.newer_membership) {
+            GroupAccess::Hidden
+        } else if member {
+            GroupAccess::Member
+        } else if eligible && !self.account && self.gateway_member && self.gateway_linked {
+            GroupAccess::Gateway
+        } else {
+            GroupAccess::History
+        }
+    }
+}
+
+#[test]
+fn gateway_does_not_override_departure_or_restore_local_history() {
+    use GroupAccess::*;
+    let mut group = GroupView {
+        hidden: false,
+        dissolved: false,
+        removed: false,
+        active: false,
+        account: false,
+        gateway_member: true,
+        gateway_linked: true,
+        newer_membership: false,
+    };
+    assert_eq!(group.access(), Gateway);
+    group.account = true;
+    assert_eq!(group.access(), History);
+    group.active = true;
+    assert_eq!(group.access(), Member);
+    group.hidden = true;
+    assert_eq!(group.access(), Hidden);
+    group.newer_membership = true;
+    assert_eq!(group.access(), Member);
+    group.removed = true;
+    assert_eq!(group.access(), Hidden);
+    group.removed = false;
+    group.dissolved = true;
+    assert_eq!(group.access(), Hidden);
+    group.hidden = false;
+    assert_eq!(group.access(), History);
+}

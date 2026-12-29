@@ -10,6 +10,19 @@ typedef _Owner = int Function(int, int);
 typedef _TurnNative =
     Int64 Function(Int64, Int64, Double, Int64, Int64, Int64, Int64, Int64);
 typedef _Turn = int Function(int, int, double, int, int, int, int, int);
+typedef _BurstNative =
+    Int64 Function(
+      Int64,
+      Int64,
+      Double,
+      Int64,
+      Int64,
+      Int64,
+      Int64,
+      Int64,
+      Int64,
+    );
+typedef _Burst = int Function(int, int, double, int, int, int, int, int, int);
 
 enum SessionCarrier { xmpp, matrix, email }
 
@@ -29,6 +42,8 @@ abstract final class MeshOwner {
 
   static bool get isTurnNative => _native?.turn != null;
 
+  static bool get isBurstNative => _native?.burst != null;
+
   static bool get isSessionNative => _native?.session != null;
 
   static ({
@@ -36,6 +51,7 @@ abstract final class MeshOwner {
     _Owner owner,
     _Budget? retire,
     _Turn? turn,
+    _Burst? burst,
     _Owner? session,
   })?
   _load() {
@@ -94,6 +110,19 @@ abstract final class MeshOwner {
               turn(100, 25, 0, 0, 0, 10, -1, 0) != -1)) {
         throw StateError('Carrier turn ABI mismatch');
       }
+      const burstName = 'conest_mesh_turn_v2';
+      final burst = library.providesSymbol(burstName)
+          ? library.lookupFunction<_BurstNative, _Burst>(
+              burstName,
+              isLeaf: true,
+            )
+          : null;
+      if (burst != null &&
+          (burst(100, 25, 2.25, 0, 0, 0, 0, 2, 4) != 50 ||
+              burst(100, 1000, 0, 0, 0, 0, 0, 3, 2) != 200 ||
+              burst(100, 25, 2.25, 0, 0, 0, 0, 2, 0) != -1)) {
+        throw StateError('Carrier burst ABI mismatch');
+      }
       const sessionName = 'conest_mesh_session_v1';
       final session = library.providesSymbol(sessionName)
           ? library.lookupFunction<_NativeOwner, _Owner>(
@@ -114,6 +143,7 @@ abstract final class MeshOwner {
         owner: owner,
         retire: retire,
         turn: turn,
+        burst: burst,
         session: session,
       );
     }
@@ -164,8 +194,29 @@ abstract final class MeshOwner {
     required int window,
     required int windows,
     required int ahead,
+    int burst = 1,
   }) {
-    final native = _native?.turn;
+    if (burst < 1 || burst > 0xffffffff) {
+      throw StateError('Invalid carrier burst capacity');
+    }
+    final needsBurst = burst > 1 && ahead > 0;
+    final batch = _native?.burst;
+    if (needsBurst && batch != null) {
+      final delay = batch(
+        gap,
+        elapsed,
+        tokens,
+        rest,
+        quotaWait,
+        window,
+        windows,
+        ahead,
+        burst,
+      );
+      if (delay < 0) throw StateError('Invalid carrier turn estimate');
+      return delay;
+    }
+    final native = needsBurst ? null : _native?.turn;
     if (native != null) {
       final delay = native(
         gap,
@@ -191,18 +242,31 @@ abstract final class MeshOwner {
       throw StateError('Invalid carrier turn estimate');
     }
     var first = 0;
+    var partial = 0;
     if (rest > 0) {
       if (gap > maxDelay - rest) return maxDelay;
       first = rest + gap;
     } else if (gap > 0) {
-      final available = elapsed < 0 ? tokens : tokens + elapsed / gap;
+      final refill = elapsed < 0 ? tokens : tokens + elapsed / gap;
+      final available = refill > burst ? burst.toDouble() : refill;
       if (available < 1) first = ((1 - available) * gap).ceil();
+      if (available > 1 && ahead > 0) {
+        final whole = available.floor();
+        if (whole > ahead) {
+          ahead = 0;
+        } else {
+          ahead -= whole;
+          partial = ((1 - (available - whole)) * gap).ceil();
+        }
+      }
     }
     var delay = first > quotaWait ? first : quotaWait;
     if (windows > 0) {
       if (window > (maxDelay - delay) ~/ windows) return maxDelay;
       delay += windows * window;
     }
+    if (partial > maxDelay - delay) return maxDelay;
+    delay += partial;
     if (ahead > 0 && gap > (maxDelay - delay) ~/ ahead) return maxDelay;
     return delay + ahead * gap;
   }

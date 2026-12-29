@@ -100,6 +100,65 @@ pub const DIAL_LIMIT: usize = 8;
 const STORED_LIMIT: usize = 4;
 const FRESH_US: i64 = 10 * 60 * 1_000_000;
 
+/// Only for an authenticated entry. A beacon or a socket health check
+/// cannot extend a group member's proof or supply a fresh file port.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ProofUse {
+    pub route: bool,
+    pub file: bool,
+    pub host: bool,
+    pub port: bool,
+    pub renew: bool,
+}
+
+pub fn proof_use(proof_us: i64, seen_us: i64, group: bool) -> ProofUse {
+    const PORT_US: i64 = 60 * 60 * 1_000_000;
+    let file = (0..=FRESH_US).contains(&proof_us);
+    // Keep the deployed contact fallback. A group-only recipient never
+    // lends an address to a direct contact or a different membership.
+    let route = !group || file;
+    let host = route && (0..=FRESH_US).contains(&seen_us);
+    ProofUse {
+        route,
+        file,
+        host,
+        port: host && (0..=PORT_US).contains(&proof_us),
+        renew: !file || (group && proof_us >= FRESH_US - 60_000_000),
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn a_beacon_cannot_replace_an_authenticated_group_reply() {
+        for age in [-1, FRESH_US + 1, i64::MAX] {
+            assert_eq!(
+                proof_use(age, 0, true),
+                ProofUse {
+                    route: false,
+                    file: false,
+                    host: false,
+                    port: false,
+                    renew: true,
+                }
+            );
+        }
+        for age in [0, FRESH_US - 1, FRESH_US] {
+            let use_now = proof_use(age, age, true);
+            assert!(use_now.route && use_now.file && use_now.host && use_now.port);
+            assert_eq!(use_now.renew, age >= FRESH_US - 60_000_000);
+        }
+        assert!(!proof_use(0, -1, true).host);
+        assert!(!proof_use(0, FRESH_US + 1, false).host);
+        let contact = proof_use(FRESH_US + 1, 0, false);
+        assert!(contact.route && contact.host && contact.port && contact.renew);
+        assert!(!contact.file);
+        assert!(!proof_use(3_600_000_001, 0, false).port);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct DialHost<'a> {
     pub host: &'a str,

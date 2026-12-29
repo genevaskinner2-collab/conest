@@ -150,6 +150,7 @@ void _attachmentHedgeControllerTests(
       );
       final holder = BlockSource.peer(phone.identity!.deviceId);
       await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+      await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
       final bytes = Uint8List(4 * 1024 * 1024 + 1)
         ..first = 113
         ..last = 29;

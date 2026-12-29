@@ -239,7 +239,13 @@ class _MatrixHistoryScreenState extends State<MatrixHistoryScreen> {
                               key: const ValueKey('matrix-history-reply'),
                               onPressed: () => _reply(hit),
                               icon: const Icon(Icons.reply),
-                              label: Text(l10nOf(context).menuReply),
+                              label: Text(
+                                item.threadRoot == null
+                                    ? l10nOf(context).menuReply
+                                    : widget.client.supportsThreads
+                                    ? 'Reply in thread'
+                                    : 'Reply in room',
+                              ),
                             ),
                         ],
                       ),

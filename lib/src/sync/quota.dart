@@ -206,6 +206,7 @@ class QuotaTicket {
 
   void commit() {
     if (!current) return;
+    if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
     _owner._lastCommittedDay = _owner._day;
     _owner._fresh = false;
     _owner._previous = null;
@@ -215,6 +216,7 @@ class QuotaTicket {
   void refund() {
     if (!current) return;
     _settled = true;
+    if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
     _cell.spent -= _bytes;
     // Keep confirmed prepayment reusable until a clean flush. A failed
     // write must not hold any unconfirmed capacity from another peer.
@@ -285,6 +287,7 @@ class SyncQuota {
   // open ledger establishes that the new day actually carried traffic.
   int _lastCommittedDay = -1;
   int _generation = 0;
+  int _pendingFileReceipts = 0;
   var _rows = <String, List<_Cell>>{};
   ({int day, Map<String, List<_Cell>> rows})? _previous;
   final _total = [0, 0, 0, 0];
@@ -318,6 +321,48 @@ class SyncQuota {
       historyLimit: history == QuotaRate.held ? null : _limits[history.index],
       fileLimit: _limits[QuotaRate.file.index],
     );
+  }
+
+  // Check the account before asking a sibling to pay for a block. This
+  // cannot reserve credit, acknowledge a write or change the current day.
+  // Arrival still checks the exact peer and persists a grant for real bytes.
+  Duration? filePullDelay(int bytes, DateTime now) {
+    final stamp = now.millisecondsSinceEpoch;
+    if (_closed || stamp < 0 || bytes <= 0 || bytes > 1024 * _mib) return null;
+    final today = stamp ~/ Duration.millisecondsPerDay;
+    if (_acceptsDay(today)) {
+      final column = QuotaFlow.receivedFile.index;
+      bool fits(int shared) =>
+          _backend.admit(
+            QuotaRate.file.index,
+            0,
+            0,
+            shared,
+            bytes,
+            _day,
+            today,
+          ) >=
+          0;
+      if (fits(_total[column])) return Duration.zero;
+      // Mirror reserve's second pass over reclaimable prepayment. A sealed
+      // row loaded after interruption already counts as entirely spent.
+      var shared = 0;
+      for (final cells in _rows.values) {
+        shared += cells[column].spent;
+      }
+      if (shared < _total[column] && fits(shared)) return Duration.zero;
+    }
+    // A provisional debit may still be rolled back. Committed exhaustion
+    // needs just one wake at the next UTC boundary, with a fresh clock read.
+    final midnight =
+        Duration.millisecondsPerDay - stamp % Duration.millisecondsPerDay;
+    final settling = _pendingFileReceipts > 0 || _previous != null || _fresh;
+    return Duration(milliseconds: settling ? min(30000, midnight) : midnight);
+  }
+
+  void _retireTickets() {
+    _generation++;
+    _pendingFileReceipts = 0;
   }
 
   void close() => _closed = true;
@@ -400,7 +445,7 @@ class SyncQuota {
     }
     if (_checkpoint(null) != _Checkpoint.restore) return;
     _previous = null;
-    _generation++;
+    _retireTickets();
     _day = prior.day;
     _rows = prior.rows;
     _total.fillRange(0, 4, 0);
@@ -425,7 +470,7 @@ class SyncQuota {
     if (!_fresh || _day <= 0 || _total.any((bytes) => bytes != 0)) {
       return;
     }
-    _generation++;
+    _retireTickets();
     for (final cells in _rows.values) {
       for (final cell in cells) {
         cell.writing = null;
@@ -548,7 +593,7 @@ class SyncQuota {
         _fresh = false;
         _previous = (day: _day, rows: _rows);
       }
-      _generation++;
+      _retireTickets();
       _rows = {};
       _total.fillRange(0, 4, 0);
       _day = day;
@@ -569,6 +614,7 @@ class SyncQuota {
       }
     }
     if (previous == null) _rows[peer] = cells;
+    if (flow == QuotaFlow.receivedFile) _pendingFileReceipts++;
     cell.spent += bytes;
     final next = batch ? answer : max(cell.spent, cell.covered);
     if (next != cell.covered) {

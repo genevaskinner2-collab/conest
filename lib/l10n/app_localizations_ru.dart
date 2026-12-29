@@ -6659,6 +6659,15 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramDownloads => 'Загрузки';
 
   @override
+  String get telegramUnreadMentions => 'Непрочитанные упоминания и ответы';
+
+  @override
+  String get telegramUnreadReactions => 'Непрочитанные реакции';
+
+  @override
+  String get telegramMarkUnread => 'Отметить как непрочитанное';
+
+  @override
   String get telegramLatestMessages => 'К последним сообщениям';
 
   @override

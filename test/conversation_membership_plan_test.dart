@@ -54,6 +54,38 @@ void main() {
     expect(plan(force: true, live: 1), MembershipAction.hold);
   });
 
+  test('group gateway grants and explicit rejoins respect local removal', () {
+    final native = Platform.environment['CONEST_MEMBERSHIP_RETRY_NATIVE'];
+    if (native != null) expect(nativeGroupAccessAvailable, native == '1');
+    for (var flags = 0; flags < 256; flags++) {
+      bool has(int bit) => flags & bit != 0;
+      final access = groupAccess(
+        hidden: has(1),
+        dissolved: has(2),
+        removed: has(4),
+        active: has(8),
+        account: has(16),
+        gatewayMember: has(32),
+        gatewayLinked: has(64),
+        newerMembership: has(128),
+      );
+      final allowed = !has(2) && !has(4);
+      final member = allowed && has(8);
+      final visible = !has(1) || (member && has(128));
+      expect(access != GroupAccess.hidden, visible, reason: 'flags $flags');
+      expect(
+        access == GroupAccess.member,
+        visible && member,
+        reason: 'flags $flags',
+      );
+      expect(
+        access == GroupAccess.gateway,
+        visible && allowed && !member && !has(16) && has(32) && has(64),
+        reason: 'flags $flags',
+      );
+    }
+  });
+
   test('a replaced membership ticket survives reordered acknowledgments', () {
     expect(changeMembershipTicket(previous: null, incoming: 1), isTrue);
     expect(changeMembershipTicket(previous: 3, incoming: 2), isFalse);

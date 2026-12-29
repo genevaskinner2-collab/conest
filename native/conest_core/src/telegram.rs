@@ -69,6 +69,40 @@ pub fn history(ids: &[i64], indices: &mut [u32]) -> Option<Selection> {
     })
 }
 
+/// History may return a copy of the preceding anchor. A filtered search
+/// instead supplies the inclusive start of the next page. Neither is allowed
+/// to repeat a delivered row or move the cursor towards newer messages.
+pub fn cursor(before: i64, continuation: Option<i64>, ids: &[i64]) -> Option<(bool, i64)> {
+    if ids.len() > 100
+        || !(0..=MAX_USER).contains(&before)
+        || (before == 0 && continuation.is_none())
+    {
+        return None;
+    }
+    let mut previous = MAX_USER + 1;
+    for &id in ids {
+        if id <= 0 || id >= previous || (before != 0 && id > before) {
+            return None;
+        }
+        previous = id;
+    }
+    if let Some(next) = continuation {
+        if next < 0 || next >= previous || (before > 0 && next >= before) {
+            return None;
+        }
+        return Some((false, next));
+    }
+    let skip = ids.first() == Some(&before);
+    Some((
+        skip,
+        if ids.len() == usize::from(skip) {
+            0
+        } else {
+            previous
+        },
+    ))
+}
+
 pub const MAX_CHATS: usize = 3000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -144,6 +178,26 @@ pub fn delivery(
         (1, 0) => Pending,
         (0, 0..=1) | (1, 1) => Sent,
         _ => Invalid,
+    }
+}
+
+/// Evaluate Telegram content movement at the time of use. Input flags
+/// encode chat protection, message protection, self-destruction, secret or
+/// unsupported chat, unsent, scheduled, deleted and built-in media viewer.
+/// Return bits: local copy, native forward, external open, in-app fetch,
+/// and linked-device copy. Forwarding still needs fresh server permission.
+pub fn content_access(flags: u8) -> u8 {
+    if flags & (4 | 32 | 64) != 0 {
+        return 0;
+    }
+    let internal = flags & 128 != 0;
+    if flags & (1 | 2 | 8) != 0 {
+        return if internal { 8 } else { 0 };
+    }
+    if flags & 16 != 0 {
+        1 | 4 | 8
+    } else {
+        1 | 2 | 4 | 8 | 16
     }
 }
 
@@ -272,6 +326,34 @@ pub fn inbox(
         None if current || next != prior => CountOnly,
         None => Ignore,
     }
+}
+
+/// The manual reminder, mention and reaction totals are independent of
+/// message receipts. Each update may change only its own field. The low
+/// two 31-bit lanes hold nonnegative TDLib counts and bit 62 the reminder.
+pub fn activity(
+    prior: i64,
+    event: u8,
+    message: i64,
+    mentions: i64,
+    reactions: i64,
+    marked: i64,
+) -> i64 {
+    let count = i64::from(i32::MAX);
+    let mut next = prior.max(0);
+    if matches!(event, 4 | 5) && !(1..=MAX_USER).contains(&message) {
+        return next;
+    }
+    if matches!(event, 0 | 1) && matches!(marked, 0 | 1) {
+        next = (next & !(1 << 62)) | (marked << 62);
+    }
+    if matches!(event, 0 | 2 | 4) && (0..=count).contains(&mentions) {
+        next = (next & !count) | mentions;
+    }
+    if matches!(event, 0 | 3 | 5) && (0..=count).contains(&reactions) {
+        next = (next & !(count << 31)) | (reactions << 31);
+    }
+    next
 }
 
 /// A group confirmation cannot silently expand, include the actor twice,
@@ -972,6 +1054,49 @@ pub fn waveform(input: &[u8], output: &mut [u8]) -> Option<usize> {
 mod dialog_tests {
     use super::*;
     #[test]
+    fn search_start_includes_first_message_while_history_skips_the_anchor() {
+        assert_eq!(cursor(10, None, &[10, 7, 5]), Some((true, 5)));
+        assert_eq!(cursor(10, None, &[10]), Some((true, 0)));
+        assert_eq!(cursor(10, None, &[]), Some((false, 0)));
+        assert_eq!(cursor(10, Some(3), &[10, 7, 5]), Some((false, 3)));
+        assert_eq!(cursor(0, Some(10), &[35, 14]), Some((false, 10)));
+        assert_eq!(cursor(10, Some(0), &[]), Some((false, 0)));
+        assert_eq!(cursor(10, Some(7), &[]), Some((false, 7)));
+        for rows in [[10, 10], [9, 0], [11, 8], [6, 9], [MAX_USER + 1, 1]] {
+            assert_eq!(cursor(10, None, &rows), None);
+            assert_eq!(cursor(10, Some(0), &rows), None);
+        }
+        for next in [-1, 5, 9, 10, MAX_USER + 1] {
+            assert_eq!(cursor(10, Some(next), &[9, 5]), None);
+        }
+        assert_eq!(cursor(0, None, &[5]), None);
+        assert_eq!(cursor(10, Some(10), &[]), None);
+        assert_eq!(cursor(0, Some(0), &[MAX_USER + 1]), None);
+        let ids: Vec<_> = (1..=101).rev().collect();
+        assert_eq!(cursor(0, Some(0), &ids), None);
+        assert_eq!(cursor(0, Some(0), &ids[1..]), Some((false, 0)));
+    }
+
+    #[test]
+    fn unread_activity_is_scoped_to_its_update_and_never_uses_a_receipt() {
+        let start = activity(0, 0, 0, 3, 7, 1);
+        assert_eq!(start, (1 << 62) | (7 << 31) | 3);
+        assert_eq!(activity(start, 1, 0, 0, 0, 0), (7 << 31) | 3);
+        assert_eq!(activity(start, 2, 0, 0, 0, 0), start - 3);
+        assert_eq!(activity(start, 3, 0, 0, 2, 0), (1 << 62) | (2 << 31) | 3);
+        assert_eq!(activity(start, 4, 43, 2, 0, 0), start - 1);
+        assert_eq!(activity(start, 5, 43, 0, 0, 0), (1 << 62) | 3);
+        for id in [-1, 0, MAX_USER + 1] {
+            assert_eq!(activity(start, 4, id, 0, 0, 0), start);
+            assert_eq!(activity(start, 5, id, 0, 0, 0), start);
+        }
+        let max = i64::from(i32::MAX);
+        assert_eq!(activity(start, 0, 0, max, max, 1), i64::MAX);
+        assert_eq!(activity(start, 0, 0, max + 1, -1, 2), start);
+        assert_eq!(activity(start, 255, 1, 0, 0, 0), start);
+    }
+
+    #[test]
     fn invite_limit_requires_effective_role_and_room_rights() {
         assert_eq!(invite_limit(false, 4, false, false), 1);
         assert_eq!(invite_limit(true, 3, false, true), 20);
@@ -1266,6 +1391,27 @@ mod dialog_tests {
         assert_eq!(&out[61..], &[128, 15]);
         assert!(waveform(&input, &mut out[..62]).is_none());
         assert!(waveform(&[0; 257], &mut out).is_none());
+    }
+
+    #[test]
+    fn protected_content_stays_in_the_builtin_viewer() {
+        for flags in 0..=u8::MAX {
+            let access = content_access(flags);
+            if flags & (1 | 2 | 8) != 0 {
+                assert_eq!(access & !8, 0);
+                if flags & 128 == 0 {
+                    assert_eq!(access, 0);
+                }
+            }
+            if flags & (4 | 32 | 64) != 0 {
+                assert_eq!(access, 0);
+            }
+            if flags & 16 != 0 {
+                assert_eq!(access & (2 | 16), 0);
+            }
+        }
+        assert_eq!(content_access(128 | 1), 8);
+        assert_eq!(content_access(0), 31);
     }
 
     #[test]

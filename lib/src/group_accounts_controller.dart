@@ -909,7 +909,19 @@ extension GroupAccountsController on MessengerController {
     history.hintOwner(id, owner!);
     GroupMembershipImport? result;
     try {
-      result = await history.importMembership(id, proof, deviceLists: lists);
+      result = await history.importMembership(
+        id,
+        proof,
+        deviceLists: lists,
+        invitation: (
+          root: join.root,
+          check: () {
+            if (!_joinCurrent(join)) {
+              throw StateError('The group invitation changed.');
+            }
+          },
+        ),
+      );
     } on StateError {
       // Missing earlier records: pulled below.
     } catch (error) {
@@ -917,7 +929,10 @@ extension GroupAccountsController on MessengerController {
       _dropJoin(join);
       return false;
     }
-    if (!_joinCurrent(join)) return false;
+    if (!_joinCurrent(join)) {
+      _dropJoin(join);
+      return false;
+    }
     if (result == GroupMembershipImport.accepted ||
         result == GroupMembershipImport.duplicate) {
       return _finishPendingJoin(join, direct: true);

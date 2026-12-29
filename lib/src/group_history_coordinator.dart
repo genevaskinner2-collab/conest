@@ -205,6 +205,66 @@ class GroupHistoryCoordinator {
     });
   }
 
+  /// Pin the exact signed authority through encryption and routing.
+  /// Legacy device-only groups can send without a history journal.
+  Future<bool Function()?> authorizeTextDelivery(
+    GroupRecord snapshot,
+    ChatMessage message,
+    String recipient,
+  ) async {
+    if (_closed) return null;
+    final id = snapshot.groupId;
+    final me = identity();
+    bool active(GroupRecord live) =>
+        live.localRemovedAt == null &&
+        !live.isDissolved &&
+        live.membershipVersion == snapshot.membershipVersion &&
+        live.hasActiveMember(me.deviceId) &&
+        live.hasActiveMember(recipient);
+    if (!active(snapshot) ||
+        !message.outbound ||
+        message.deleted ||
+        message.senderDeviceId != me.deviceId ||
+        message.recipientDeviceId != id) {
+      return null;
+    }
+    final view = viewFor?.call(id);
+    final epoch = view?.epoch;
+    bool Function()? allowed;
+    if (snapshot.memberAccounts.isNotEmpty || !message.hasNoGroupHistoryOrder) {
+      final replica = await _replica(id);
+      if (_closed || replica.localDeviceId != me.deviceId) return null;
+      allowed = await replica.textAuthority(snapshot, message, recipient, view);
+      if (allowed == null) return null;
+    }
+    bool current() {
+      if (_closed || allowed?.call() == false || view?.epoch != epoch) {
+        return false;
+      }
+      try {
+        final local = identity();
+        final live = group(id);
+        return local.deviceId == me.deviceId &&
+            local.accountId == me.accountId &&
+            local.publicKeyBase64 == me.publicKeyBase64 &&
+            local.signingPublicKeyBase64 == me.signingPublicKeyBase64 &&
+            identical(viewFor?.call(id), view) &&
+            active(live) &&
+            (identical(live, snapshot) ||
+                GroupMembershipHistory.sameMembership(
+                  live.signedView,
+                  snapshot.signedView,
+                ));
+      } on ArgumentError {
+        return false;
+      } on StateError {
+        return false;
+      }
+    }
+
+    return current() ? current : null;
+  }
+
   /// Resolve a transfer only through retained, authenticated history. This gate
   /// applies to availability requests and every piece served, including partial
   /// files. An approved private contact alone is insufficient authorization.
@@ -809,13 +869,34 @@ class GroupHistoryCoordinator {
     String id,
     String encoded, {
     List<AccountDeviceList> deviceLists = const [],
+    ({String? root, void Function() check})? invitation,
   }) => _write(id, () async {
+    invitation?.check();
     final proof = GroupHistoryEvent.decode(encoded);
     final replica = await _replica(id);
+    invitation?.check();
+    final expected = invitation?.root;
+    if (expected != null) {
+      final known = replica.rootId;
+      if ((known != null && known != expected) ||
+          (known == null &&
+              proof.eventId != expected &&
+              GroupMembershipRecord.fromEvent(proof).parents.isEmpty)) {
+        throw const FormatException('Group invitation root mismatch.');
+      }
+    }
     for (final list in deviceLists.take(16)) {
       replica.lists.put(list);
     }
-    final result = await replica.importMembership(proof);
+    // Recover the durable signed prefix first. A duplicate invitation in
+    // that prefix cannot establish a current grant while pins are missing.
+    if (invitation != null && replica.behind) {
+      return GroupMembershipImport.missingDeviceLists;
+    }
+    final result = await replica.importMembership(
+      proof,
+      validateDecision: invitation?.check,
+    );
     if (result == GroupMembershipImport.missingParents) {
       throw StateError('Group history needs earlier membership records.');
     }

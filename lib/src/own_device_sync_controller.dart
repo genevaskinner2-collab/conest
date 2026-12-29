@@ -396,6 +396,8 @@ extension OwnDeviceSyncController on MessengerController {
     return identical(snapshot, _snapshot) && allowed && !_historyInactive && conestActive &&
         owner == reply.owner && identical(_contactApprovalOwner, reply.profile) &&
         identical(_deferredReplies[peer], reply) &&
+        (reply.requestId == null ||
+            (reply.scope != null && reply.scope == _historyScope(peer))) &&
         identical(_historyAsked[peer], reply.asks) && reply.asks.isEmpty &&
         _historyQueue[peer]?.isEmpty == true &&
         _ownSyncAllowsHistory(reply.chat) &&
@@ -452,7 +454,9 @@ extension OwnDeviceSyncController on MessengerController {
       // decryption or by an earlier page in this very envelope.
       if (current == null ||
           !_historyCore.canReply(current.replyGeneration, atDispatch) ||
-          !_matchesHistoryId(peer, current.requestId, item, current.windowDays) ||
+          !_matchesHistoryId(
+            peer, current.requestId, item, current.windowDays, current.scope,
+          ) ||
           !_sameHistoryCursor(current.cursor, item['cursor'])) {
         continue;
       }
@@ -489,6 +493,9 @@ extension OwnDeviceSyncController on MessengerController {
       };
     }
     if (delay == null) return;
+    // Capture the validated scope before any clock callback. Do not retain
+    // the turns or their prepared page state for the timer's life.
+    final grantScope = _historyScopes[peer];
     final owner = _historyOwner(peer);
     if (!_historyTurnAvailable(peer) || owner == null ||
         owner.encryption != sender.publicKeyBase64 ||
@@ -521,7 +528,9 @@ extension OwnDeviceSyncController on MessengerController {
             final now = _now();
             if (live == null || live.dirty != null || live.binding == null ||
                 _historyOwner(peer) != owner ||
-                !_matchesHistoryId(peer, live.requestId, entry.value, live.windowDays) ||
+                !_matchesHistoryId(
+                  peer, live.requestId, entry.value, live.windowDays, live.scope,
+                ) ||
                 !_sameHistoryCursor(live.cursor, entry.value['cursor']) ||
                 !identical(profile, _contactApprovalOwner) ||
                 !identical(asked, _historyAsked[peer]) ||
@@ -534,6 +543,7 @@ extension OwnDeviceSyncController on MessengerController {
             continue;
           }
           if (rid != null && (!_taggedHistory(peer) ||
+              grantScope != _historyScope(peer) ||
               (live != null && live.requestId != rid))) {
             continue;
           }
@@ -554,7 +564,7 @@ extension OwnDeviceSyncController on MessengerController {
             if (rid != null) due.single['rid'] = rid;
             reply = _DeferredReply(
               single, owner, profile, contact, asked, start, rid,
-              due.single['windowDays'] as int?, excluded,
+              due.single['windowDays'] as int?, grantScope, excluded,
             );
             _deferredReplies[peer] = reply;
           }
@@ -2010,7 +2020,8 @@ class _DirectHistoryParticipants {
 
 class _DeferredReply {
   _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks,
-      this.start, this.requestId, this.windowDays, this.excluded);
+      this.start, this.requestId, this.windowDays, this.scope, this.excluded);
+  final String? scope;
   final Set<String>? excluded;
   final String? requestId;
   final int? windowDays;

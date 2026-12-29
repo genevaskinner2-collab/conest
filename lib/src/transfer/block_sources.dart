@@ -44,6 +44,10 @@ class BlockSource {
   String toString() => '${route.name}:$id';
 }
 
+/// Bound concurrent peer paths independently of each path's block window.
+/// A direct sender remains eligible when only linked devices are held.
+typedef PeerPathLimit = ({String? direct, int maximum});
+
 /// The places one file's blocks come from, and which block was asked of
 /// which. Blocks go to the source that would deliver them soonest (shared
 /// with what is already on it, by measured speed); a source that fails
@@ -110,6 +114,10 @@ class BlockSourceSet {
   static const int _maxDropped = 64;
 
   List<BlockSource> get sources => List.unmodifiable(_sources);
+  bool get hasSecondaryPeer =>
+      _sources.length > 1 &&
+      _sources.any((s) => s.route == SourceRoute.peer && s != _primary);
+
   bool contains(BlockSource source) => _sources.contains(source);
   bool wasDropped(BlockSource source) => _dropped.contains(source);
 
@@ -135,6 +143,17 @@ class BlockSourceSet {
     reconcile(const {});
     _revision++;
     striper.resetRoutes();
+  }
+
+  /// A cable changed for one device only. Retire that device's old
+  /// attempts without interrupting an independent relay GET, another
+  /// device or a surviving hedge for the same index.
+  List<int> peerRouteChanged(String deviceId) {
+    final peer = BlockSource.peer(deviceId);
+    if (!contains(peer)) return const [];
+    final released = _release(peer);
+    striper.forgetIdle(peer);
+    return released;
   }
 
   /// Identity of this exact send attempt. A route change may reissue the
@@ -268,12 +287,39 @@ class BlockSourceSet {
     }
   }
 
+  /// Existing work can drain after a downgrade. Never start a new peer
+  /// while the live set already fills the path budget.
+  bool allowsPath(BlockSource source, PeerPathLimit? paths) {
+    if (paths == null ||
+        source.route != SourceRoute.peer ||
+        source.id == paths.direct) {
+      return true;
+    }
+    if (paths.maximum <= 0) return false;
+    if (_sources.length <= paths.maximum) return true;
+    var active = 0;
+    for (final peer in _sources) {
+      if (peer.route == SourceRoute.peer &&
+          peer.id != paths.direct &&
+          inFlightOn(peer) > 0) {
+        active++;
+      }
+    }
+    return active < paths.maximum ||
+        (active == paths.maximum && inFlightOn(source) > 0);
+  }
+
   /// Plan fresh requests for one synchronous top-up. The caller still checks
   /// each target and begins each request individually. If a delegate cancels,
   /// removes or replaces a source during dispatch, discard the unstarted
   /// choices. A hedge always uses the live, index-specific [choose] path.
-  BlockSource? Function(int) planWindow() {
+  BlockSource? Function(int) planWindow({PeerPathLimit? paths}) {
     final count = _sources.length;
+    // The limit counts active peers, not blocks. Re-evaluate the live
+    // exclusion mask as each request begins or a source disappears.
+    if (paths != null && count > paths.maximum) {
+      return (index) => choose(index, paths: paths);
+    }
     if (!useNativePlanner ||
         count < 2 ||
         count > 4 ||
@@ -306,7 +352,12 @@ class BlockSourceSet {
     for (var i = 0; i < count; i++) {
       final source = _sources[i];
       var flags = striper.unmeasured(source) ? 0 : 16;
-      if (striper.isResting(source)) flags |= 32;
+      if (striper.isResting(source)) {
+        // A live choice carries the exclusion mask. Older refill ABIs
+        // have no way to distinguish a failed probe from an unused one.
+        if (striper.probeFailed(source)) return choose;
+        flags |= 32;
+      }
       if (striper.isLate(source)) flags |= 64;
       rows |= flags << (8 * i);
     }
@@ -365,9 +416,10 @@ class BlockSourceSet {
   /// The source the next request for [index] goes to: the best of those
   /// with room, not asked for [index] already. Sources that failed lately
   /// are used only when no other works, and then one peer block at a
-  /// time. A provider in cooldown never takes an early probe.
+  /// time. A failed probe waits for this cooldown to end. A provider in
+  /// cooldown never takes an early probe.
   /// Null when every source is full (or none is left).
-  BlockSource? choose(int index) {
+  BlockSource? choose(int index, {PeerPathLimit? paths}) {
     final asked = _requests[index];
     final count = _sources.length;
     if (useNativePlanner &&
@@ -383,8 +435,9 @@ class BlockSourceSet {
       for (var i = 0; i < count; i++) {
         final source = _sources[i];
         final load = inFlightOn(source);
-        if (load > windowPerSource) return _chooseLegacy(asked);
+        if (load > windowPerSource) return _chooseLegacy(asked, paths);
         var row = load;
+        if (!allowsPath(source, paths)) excluded |= 1 << i;
         if (source.route != SourceRoute.peer) {
           row |= 128;
           occupied += load;
@@ -396,11 +449,14 @@ class BlockSourceSet {
           }
         }
         if (!striper.unmeasured(source)) row |= 16;
-        if (striper.isResting(source)) row |= 32;
+        if (striper.isResting(source)) {
+          row |= 32;
+          if (striper.probeFailed(source)) excluded |= 1 << i;
+        }
         if (striper.isLate(source)) row |= 64;
         rows |= row << (8 * i);
       }
-      if (occupied > limit) return _chooseLegacy(asked);
+      if (occupied > limit) return _chooseLegacy(asked, paths);
       final pick = BlockSchedule.choice(
         rows,
         count,
@@ -426,10 +482,10 @@ class BlockSourceSet {
         }
       }
     }
-    return _chooseLegacy(asked);
+    return _chooseLegacy(asked, paths);
   }
 
-  BlockSource? _chooseLegacy(List<_Request>? asked) {
+  BlockSource? _chooseLegacy(List<_Request>? asked, PeerPathLimit? paths) {
     var providerRequests = 0;
     for (final source in _sources) {
       if (source.route != SourceRoute.peer) {
@@ -440,6 +496,8 @@ class BlockSourceSet {
     List<BlockSource>? multiple;
     for (final source in _sources) {
       if (inFlightOn(source) >= windowPerSource ||
+          !allowsPath(source, paths) ||
+          striper.probeFailed(source) ||
           (source.route != SourceRoute.peer &&
               (providerRequests >= (_providerWindow?.pieces ?? 0) ||
                   striper.isResting(source))) ||
@@ -479,12 +537,14 @@ class BlockSourceSet {
     if (next != null) {
       return striper.isResting(next) ? null : Duration.zero;
     }
-    // Peers are busy. Wake the file once at the first possible provider
-    // retry, including when a second failure extended its cooldown.
+    // All alternatives are busy or resting. Wake once at the first
+    // provider retry or the end of a failed peer probe's cooldown.
     final now = _now();
     Duration? first;
     for (final source in _sources) {
-      if (source.route == SourceRoute.peer) continue;
+      if (source.route == SourceRoute.peer && !striper.probeFailed(source)) {
+        continue;
+      }
       final until = striper.statsOf(source).cooldownUntil;
       if (until == null || !until.isAfter(now)) continue;
       final wait = until.difference(now);
@@ -575,7 +635,7 @@ class BlockSourceSet {
 
   /// How long until a block asked of one source only is late enough to be
   /// asked of a second too; null when nothing can be hedged.
-  Duration? nextHedgeIn({bool allowed = true}) {
+  Duration? nextHedgeIn({bool allowed = true, PeerPathLimit? paths}) {
     if (!allowed || _sources.length < 2) return null;
     final now = _now();
     Duration? soonest;
@@ -591,7 +651,7 @@ class BlockSourceSet {
         // The slow source has already been marked. The next delivery,
         // retry, route change or cooldown expiry can make room. Rechecking
         // the same full window once a second cannot.
-        if (_backup(entry.key, source) == null) {
+        if (_backup(entry.key, source, paths) == null) {
           (blocked ??= {}).add(source);
           continue;
         }
@@ -611,9 +671,9 @@ class BlockSourceSet {
     return soonest;
   }
 
-  BlockSource? _backup(int index, BlockSource primary) {
+  BlockSource? _backup(int index, BlockSource primary, PeerPathLimit? paths) {
     if (!striper.mayHedge(blockBytes, probing: true)) return null;
-    final backup = choose(index);
+    final backup = choose(index, paths: paths);
     if (backup == null ||
         !striper.mayHedge(
           blockBytes,
@@ -627,7 +687,11 @@ class BlockSourceSet {
   /// Blocks that are late on their only source, each paired with the
   /// second source it is now also asked of (the asks are recorded; the
   /// caller sends them), within the hedging budget.
-  List<(int, BlockSource)> takeHedges({bool allowed = true}) {
+  List<(int, BlockSource)> takeHedges({
+    bool allowed = true,
+    PeerPathLimit? paths,
+    bool Function(int, BlockSource)? admit,
+  }) {
     if (!allowed || _sources.length < 2) return const [];
     final now = _now();
     final due = <int>[];
@@ -645,8 +709,8 @@ class BlockSourceSet {
     for (final index in due) {
       final primary = _requests[index]!.single.source;
       striper.noteLate(primary);
-      final backup = _backup(index, primary);
-      if (backup == null) continue;
+      final backup = _backup(index, primary, paths);
+      if (backup == null || admit?.call(index, backup) == false) continue;
       begin(index, backup, hedge: true);
       taken.add((index, backup));
     }

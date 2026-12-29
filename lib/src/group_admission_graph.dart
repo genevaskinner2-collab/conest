@@ -8,6 +8,10 @@ import 'native_library.dart' show conestNativeLibraryCandidates;
 typedef _NativeResolve = Int32 Function(Pointer<Uint32>, UintPtr);
 typedef _Resolve = int Function(Pointer<Uint32>, int);
 
+/// Relative to a single removal or admission. A first revocation pin is
+/// distinct from the owner's answer, which must strictly follow that pin.
+enum GroupGrantPhase { unrelated, uninterrupted, changedHere, afterChange }
+
 /// Identifiers stay local. The verified insertion order numbers each
 /// record after its parents, even when separate branches arrive offline.
 abstract final class GroupAdmissionGraph {
@@ -19,6 +23,8 @@ abstract final class GroupAdmissionGraph {
     filter: true,
     rows: true,
   );
+  static final _epoch = _load('conest_group_epoch_v1', epoch: true);
+  static bool get epochsNatively => _epoch != null;
   static bool get filtersWideNatively => _rows != null;
   static bool get isNative => _resolve != null;
   static bool get filtersNatively => _filter != null;
@@ -27,6 +33,7 @@ abstract final class GroupAdmissionGraph {
     String symbol, {
     bool filter = false,
     bool rows = false,
+    bool epoch = false,
   }) {
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
@@ -39,6 +46,19 @@ abstract final class GroupAdmissionGraph {
       final call = library.lookupFunction<_NativeResolve, _Resolve>(symbol);
       final probe = calloc<Uint32>(9);
       try {
+        if (epoch) {
+          final input = probe.asTypedList(9)
+            ..setAll(0, [4, 1, 0, 1, 0, 65, 1, 1, 2]);
+          if (call(probe, 8) != -1 ||
+              call(probe, 9) != 4 ||
+              input[0] != 0 ||
+              input[1] != 1 ||
+              input[2] != 2 ||
+              input[3] != 3) {
+            throw StateError('Group graph ABI mismatch for $symbol');
+          }
+          return call;
+        }
         probe.asTypedList(9).setAll(0, [
           4,
           2,
@@ -61,6 +81,80 @@ abstract final class GroupAdmissionGraph {
       return call;
     }
     return null;
+  }
+
+  /// A readmission on any path interrupts a removal. A change concurrent
+  /// with [origin] cannot interrupt it. Do not retain all ancestor pairs.
+  static Map<String, GroupGrantPhase>? epoch<T extends Object>(
+    Map<String, T> records,
+    String origin,
+    List<String> Function(T record) parents,
+    bool Function(T record) changed,
+  ) {
+    if (!records.containsKey(origin)) return null;
+    final count = records.length;
+    final call = count > _batchLimit ? null : _epoch;
+    final phases = <String, GroupGrantPhase>{};
+    if (call == null) {
+      for (final entry in records.entries) {
+        final previous = parents(entry.value);
+        if (previous.length > 16 || previous.isEmpty != phases.isEmpty) {
+          return null;
+        }
+        var prior = GroupGrantPhase.unrelated;
+        for (final (i, id) in previous.indexed) {
+          final phase = phases[id];
+          if (phase == null || previous.indexOf(id) != i) return null;
+          if (phase.index > prior.index) prior = phase;
+        }
+        phases[entry.key] = entry.key == origin
+            ? GroupGrantPhase.uninterrupted
+            : switch (prior) {
+                GroupGrantPhase.unrelated => GroupGrantPhase.unrelated,
+                GroupGrantPhase.uninterrupted =>
+                  changed(entry.value)
+                      ? GroupGrantPhase.changedHere
+                      : GroupGrantPhase.uninterrupted,
+                _ => GroupGrantPhase.afterChange,
+              };
+      }
+      return phases;
+    }
+
+    var length = 2 + count;
+    for (final row in records.values) {
+      final degree = parents(row).length;
+      if (degree > 16) return null;
+      length += degree;
+    }
+    final buffer = calloc<Uint32>(length);
+    try {
+      final words = buffer.asTypedList(length);
+      words[0] = count;
+      words[1] = count;
+      var cursor = 2;
+      final positions = <String, int>{};
+      for (final entry in records.entries) {
+        final previous = parents(entry.value);
+        final i = positions.length;
+        if (entry.key == origin) words[1] = i;
+        words[cursor++] =
+            previous.length | (i > words[1] && changed(entry.value) ? 64 : 0);
+        for (final id in previous) {
+          words[cursor++] = positions[id] ?? count;
+        }
+        positions[entry.key] = i;
+      }
+      if (call(buffer, length) != count) return null;
+      for (final entry in positions.entries) {
+        final phase = words[entry.value];
+        if (phase >= GroupGrantPhase.values.length) return null;
+        phases[entry.key] = GroupGrantPhase.values[phase];
+      }
+      return phases;
+    } finally {
+      calloc.free(buffer);
+    }
   }
 
   /// A single maximal common ancestor can authorize a merge. Several

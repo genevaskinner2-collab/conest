@@ -39,6 +39,7 @@ extension _ConversationHistoryWrite on MessengerController {
     final groups = _snapshot.groups;
     final source = _snapshot.conversations;
     final group = kind == ConversationKind.group;
+    if (group && _groupChatHidden(peer)) return false;
     if (kind == ConversationKind.direct &&
         !message.outbound &&
         _directDeleted(peer, message.senderDeviceId, message.id)) {
@@ -94,12 +95,12 @@ extension _ConversationHistoryWrite on MessengerController {
     if (_disposed ||
         !identical(owner, _directInboxOwner) ||
         !identical(source, _snapshot.conversations) ||
+        (group && !identical(groups, _snapshot.groups)) ||
         previous.length != length ||
         (inboxOwner != null &&
             (_historyInactive ||
                 !identical(inboxOwner, owner) ||
-                !identical(contacts, _snapshot.contacts) ||
-                (group && !identical(groups, _snapshot.groups))))) {
+                !identical(contacts, _snapshot.contacts)))) {
       return false;
     }
     if (!immutable &&
@@ -208,6 +209,7 @@ extension _ConversationHistoryWrite on MessengerController {
           attachmentId,
           inbound: inbound,
           outbound: outbound,
+          removed: previous[found].attachment,
         ),
       );
       // If this was the active outbound for the peer, free the slot and

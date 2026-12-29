@@ -393,6 +393,11 @@ extension _PrivateHolderRouting on MessengerController {
                       _contactByDeviceId(
                         forwarder.deviceId,
                       )?.carrierAddress(kind),
+              privateRoute: (
+                peer: forwarder.deviceId,
+                recipient: recipient.deviceId,
+                choice: forwarder.routing.privateHolder,
+              ),
             );
             if (pin != null) holderCarriers[kind] = pin;
           }

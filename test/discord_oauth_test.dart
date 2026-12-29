@@ -401,6 +401,65 @@ void main() {
   );
 
   test(
+    'server changes are account-bound and ignore permissions, order and counts',
+    () {
+      if (!DiscordDirectory.features.offline) {
+        expect(DiscordDirectory.features.changes, isFalse);
+        return;
+      }
+      final saved = DiscordOfflineDirectory.read(_user, {
+        'owner': _user,
+        'savedAt': 123,
+        'servers': [
+          {'id': '11', 'name': 'Maple'},
+          {'id': '22', 'name': 'Elm'},
+          {'id': '33', 'name': 'Apple'},
+        ],
+      });
+      final active = DiscordDirectory.fromResponses(
+        {'id': _user, 'username': 'person'},
+        [
+          {
+            'id': '33',
+            'name': 'Apple',
+            'owner': true,
+            'permissions': '8',
+            'approximate_member_count': 10,
+          },
+          {'id': '44', 'name': 'Elm', 'owner': false, 'permissions': '0'},
+          {'id': '11', 'name': 'maple', 'owner': false, 'permissions': '0'},
+        ],
+      );
+      final changes = saved.changes(_user, active);
+      if (!DiscordDirectory.features.changes) {
+        expect(changes, isNull);
+        return;
+      }
+      expect(changes, [
+        (previous: null, current: (id: '44', name: 'Elm')),
+        (
+          previous: (id: '11', name: 'Maple'),
+          current: (id: '11', name: 'maple'),
+        ),
+        (previous: (id: '22', name: 'Elm'), current: null),
+      ]);
+      expect(
+        saved
+            .changes(_user, _userDirectory(_user))!
+            .map((change) => change.previous!.id),
+        ['33', '22', '11'],
+      );
+      expect(() => saved.changes(_app, active), throwsFormatException);
+      expect(
+        () => saved.changes(_user, _userDirectory(_app)),
+        throwsFormatException,
+      );
+      expect(saved.servers.last.name, 'Maple');
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
     'native capability announcements require each supported v1 operation',
     () {
       final features = DiscordDirectory.features;

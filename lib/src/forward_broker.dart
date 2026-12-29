@@ -371,6 +371,7 @@ extension _ForwardRequests on MessengerController {
     bool Function(String) removed, {
     bool destinations = false,
   }) {
+    _transportRegistry?.withdrawQueuedHolders(removed, destinations: destinations);
     _carriedPairs.removeWhere(
       (pair, _) => removed(pair.$1) || (destinations && removed(pair.$2)),
     );

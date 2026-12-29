@@ -25,6 +25,7 @@ extension _CableController on MessengerController {
       pingListens: environment.pingListens,
       enabled: () => _cableLinksActive,
       isKnownDevice: _isCableContact,
+      groupAuthority: _groupCableProof,
       buildPing: _cablePingPayloads,
       feedBeacon: (datagram, ifIndex) =>
           _onPairingBeaconDatagram(datagram, viaLink: ifIndex),
@@ -54,20 +55,50 @@ extension _CableController on MessengerController {
   /// neither dormant nor asleep (cold mode).
   bool get _cableLinksActive {
     final connectivity = _snapshot.identity?.connectivity;
+    final policy = connectivity?.policyFor(TransportKind.lan);
     return !_disposed &&
         conestActive &&
         connectivity != null &&
-        connectivity.lanEnabled &&
+        (policy == TransportPolicy.automatic ||
+            policy == TransportPolicy.preferred) &&
         connectivity.cableLinksEnabled &&
         !_cold.isCold(TransportKind.lan.name);
+  }
+
+  /// Withdraw the old port and every outstanding challenge in the same
+  /// settings turn. Re-enabling a route requires a fresh proof.
+  void _reviewCablePermissions({String? peerId}) {
+    final links = _cable;
+    if (links == null || _disposed) return;
+    if (!_cableLinksActive) {
+      links.reset();
+    } else if (peerId != null &&
+        !_isCableContact(peerId) &&
+        _groupCableProof(peerId) == null) {
+      links.forgetDevice(peerId);
+    }
   }
 
   /// Only contacts count: the probe is a route update, which carries this
   /// device's invite, and a group member who is no contact must not get it.
   bool _isCableContact(String deviceId) {
-    if (deviceId == _snapshot.identity?.deviceId) return false;
-    final contact = _contactByDeviceId(deviceId);
-    return contact != null && contact.canSendOutbound;
+    final me = _snapshot.identity;
+    if (me == null || deviceId == me.deviceId) return false;
+    final contact =
+        _indexedContactByDeviceId(deviceId) ?? _contactByDeviceId(deviceId);
+    if (contact == null ||
+        !contact.canSendOutbound ||
+        contact.accountKeysDiffer ||
+        contact.unverifiedPublicKeyBase64 != null ||
+        !_effectiveTransports(contact).lan) {
+      return false;
+    }
+    final policy = contact.routing.effectivePolicy(
+      TransportKind.lan,
+      me.connectivity,
+    );
+    return policy == TransportPolicy.automatic ||
+        policy == TransportPolicy.preferred;
   }
 
   Future<Uint8List?> _sealedCableDiscovery(bool reply) async {
@@ -101,9 +132,27 @@ extension _CableController on MessengerController {
   /// an answer. Not sent to anyone else.
   Future<bool> _sendCableProbe(LinkEntry entry, String probeId) async {
     final contact = _contactByDeviceId(entry.deviceId);
-    if (contact == null) return false;
+    if (contact == null || !contact.canSendOutbound) {
+      final proof = _groupCableProof(entry.deviceId);
+      if (proof == null) return false;
+      return _sendGroupCableProbe(proof, probeId, entry.route, reply: false);
+    }
+    final owner = _contactApprovalGeneration;
+    bool current() {
+      final live =
+          _indexedContactByDeviceId(entry.deviceId) ??
+          _contactByDeviceId(entry.deviceId);
+      return _cableLinksActive &&
+          identical(owner, _contactApprovalGeneration) &&
+          live != null &&
+          contact.sameRecipientAs(live) &&
+          _isCableContact(entry.deviceId);
+    }
+
+    if (!current()) return false;
     return _sendRouteUpdate(
       contact,
+      stillCurrent: current,
       requestReply: true,
       reason: 'cable_probe',
       routes: [entry.route],
@@ -149,14 +198,18 @@ extension _CableController on MessengerController {
       fetch: false,
       latency: const Duration(milliseconds: 5),
     );
-    _seedCableLanDirect(entry);
-    _flushContactSoon(entry.deviceId);
+    if (_cable?.isGroupEntry(entry) != true) {
+      _seedCableLanDirect(entry);
+      _flushContactSoon(entry.deviceId);
+    }
+    if (_groupFileSessions.isNotEmpty) _groupCableChanged(entry);
   }
 
   /// The cable as the LAN-direct file endpoint of the contact, unless it
   /// already has one on a network of ours (one on another private network,
   /// which we cannot reach, does not count).
   void _seedCableLanDirect(LinkEntry entry, {bool resume = true}) {
+    if (_cable?.isGroupEntry(entry) == true) return;
     final ports = _cable?.filePortsFor(entry);
     final direct = ports?.direct;
     if (entry.address.contains('%') &&
@@ -196,8 +249,64 @@ extension _CableController on MessengerController {
         'Cable LAN-direct endpoint for ${entry.deviceId}: '
         '${entry.address}:$direct.',
       );
-      if (resume) _resumeTransfersForLanEndpoint(entry.deviceId);
+      if (resume) _cablePeerChanged(entry.deviceId);
     }
+  }
+
+  /// A link watcher can report a USB unplug before a platform network
+  /// event, or while another interface stays up throughout. Do not wait
+  /// for the whole-file stall timer or reset unrelated sources.
+  void _cablePeerChanged(String deviceId) {
+    if (!_fileRoutesActive || _contactApprovalOwner == null) return;
+    final source = BlockSource.peer(deviceId);
+    final contact = _relayContact(deviceId);
+    final available = _hasUsableLanDirectEndpoint(deviceId);
+    var changed = false;
+    for (final state in _inboundAttachments.values.toList(growable: false)) {
+      if (!state.sources.contains(source) ||
+          !state.accepted ||
+          state.paused ||
+          state.finalizing ||
+          state.awaitingAcceptance ||
+          state.recoverCheckpoint ||
+          state.retryFinalCheckpoint ||
+          state.partialPath == null) {
+        continue;
+      }
+      final primary = state.peerDeviceId == deviceId;
+      final id = state.descriptor.id;
+      final sender = primary ? contact : _relayContact(state.peerDeviceId);
+      state.requestedInFlight.removeAll(
+        state.sources.peerRouteChanged(deviceId),
+      );
+      if (sender == null ||
+          !identical(state, _inboundAttachments[id]) ||
+          (state.fromOwnDevice && !_ownTransferAllowed(state))) {
+        continue;
+      }
+      if (!available &&
+          !state.sources.hasRequests &&
+          !state.sources.hasProviderRoute &&
+          !state.sources.hasSecondaryPeer &&
+          !_hasAllowedFileRoute(sender, state.descriptor.sizeBytes)) {
+        _markInboundWithoutFileRoute(state, sender);
+        changed = true;
+        continue;
+      }
+      if (primary && !state.noFileRoute && !state.sources.hasRequests) {
+        _setTransferSessionState(
+          id,
+          available ? TransferState.transferring : TransferState.reconnecting,
+        );
+        changed = true;
+      }
+      if (!state.noFileRoute && state.retryTimer?.isActive != true) {
+        _scheduleAttachmentRetry(id);
+      }
+      _startInboundRequestWindow(state, sender);
+    }
+    if (available && contact != null) _pumpOutboundQueue(contact);
+    if (changed && !_disposed) notifyListeners();
   }
 
   /// A cable went (or its route kept failing): what was seeded from it
@@ -206,6 +315,7 @@ extension _CableController on MessengerController {
     final affected = <String>{};
     for (final entry in removed) {
       if (!entry.confirmed) continue;
+      if (_cable?.isGroupEntry(entry) == true) continue;
       final direct = _lanDirectChannel;
       if (direct is HttpLanDirectChannel && entry.address.contains('%')) {
         direct.retireCableHost(entry.address);
@@ -216,12 +326,20 @@ extension _CableController on MessengerController {
         affected.add(entry.deviceId);
       }
     }
-    if (affected.isEmpty) return;
     for (final id in affected) {
       _blockStripers.remove(id)?.resetRoutes();
       final replacement = _cable?.replacementFileEntry(id);
-      if (replacement != null) _seedCableLanDirect(replacement);
+      if (replacement != null) _seedCableLanDirect(replacement, resume: false);
+      _cablePeerChanged(id);
     }
+    for (final entry in removed) {
+      if (entry.confirmed &&
+          (_groupFileSessions.isNotEmpty ||
+              _cable?.isGroupEntry(entry) == true)) {
+        _groupCableChanged(entry, removed: true);
+      }
+    }
+    if (affected.isEmpty) return;
     for (final state in _outboundAttachments.values.where(
       (entry) => entry.requiresLan && affected.contains(entry.peerDeviceId),
     )) {

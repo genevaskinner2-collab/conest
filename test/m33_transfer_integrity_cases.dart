@@ -105,8 +105,10 @@ void _registerTransferIntegrity(
               alice.ownDevices.any((d) => d.deviceId == device) &&
               bob.linkedDevicesOf(self).isNotEmpty;
         }, reason: 'link did not settle');
-        await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
-        expect(phone.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+        for (final side in [phone, alice, tablet]) {
+          await side.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+          expect(side.ownDeviceSyncPolicy.fastConfirmed, isTrue);
+        }
         final secondary = BlockSource.peer(alternate);
         final route = (
           phone.identity!.irohEndpointId!,
@@ -382,7 +384,6 @@ void _registerTransferIntegrity(
           timeout: const Duration(seconds: 45),
           reason: 'alternate holder did not become available',
         );
-        await tablet.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
         expect(tablet.ownDeviceSyncPolicy.fastConfirmed, isTrue);
         await Future<void>.delayed(const Duration(seconds: 3));
         final progress = alice.attachmentTransferProgress(id)!;
@@ -429,6 +430,9 @@ void _registerTransferIntegrity(
         expect(alice.attachmentTransferProgress(id), progress);
         expect(alice.pauseStateFor(id)?.pausedByMe, manual);
         final sources = alice.blockSourcesForTesting(id)!;
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+        expect(alice.ownDeviceSyncPolicy.fastConfirmed, isTrue);
         if (manual) {
           await alice.resumeAttachment(id);
         }

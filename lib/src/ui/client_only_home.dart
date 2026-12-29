@@ -27,6 +27,7 @@ Widget? clientOnlyHome(
   AppMode.matrixOnly => MatrixHomeScreen(
     controller: controller,
     palette: palette,
+    notificationOpens: controller.platformBridge.notificationOpens,
   ),
   AppMode.xmppOnly => XmppHomeScreen(controller: controller, palette: palette),
   AppMode.telegramOnly => TelegramHomeScreen(

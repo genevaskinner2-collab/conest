@@ -21,6 +21,17 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
   _FileJournal(this.source);
   final GroupHistoryJournal source;
   final attempts = <String>[];
+  int eventReads = 0;
+  void Function()? afterEvents;
+
+  @override
+  Future<List<GroupHistoryEvent>> readEvents(List<String> ids) async {
+    eventReads++;
+    final events = await source.readEvents(ids);
+    afterEvents?.call();
+    return events;
+  }
+
   void Function(int)? afterPage;
 
   @override
@@ -337,6 +348,129 @@ void main() {
       outbound: true,
       state: DeliveryState.pending,
       createdAt: fixtureEpoch,
+    );
+
+    Future<ChatMessage> queuedText() async {
+      final original = outgoing();
+      final event = (await coordinator.recordOutgoing(groupRecord, original))!;
+      return original.copyWith(
+        groupHistoryAuthorDeviceId: event.authorDeviceId,
+        groupHistoryEventId: event.eventId,
+        groupHistorySequence: event.sequence,
+        groupHistoryLamport: event.lamport,
+      );
+    }
+
+    Future<bool Function()?> delivery(ChatMessage row, [String peer = 'bob']) =>
+        coordinator.authorizeTextDelivery(groupRecord, row, peer);
+
+    test(
+      'M29 text retries require the original signed delivery grant',
+      () async {
+        final queued = await queuedText();
+        final before = (await delivery(queued))!;
+        expect(before(), isTrue);
+        final updated = groupRecord.copyWith(
+          title: 'Updated',
+          membershipVersion: groupRecord.membershipVersion + 1,
+        );
+        await coordinator.prepareMembership(updated);
+        expect(before(), isFalse);
+        expect(await delivery(queued), isNull);
+        groupRecord = updated;
+        final renewed = (await delivery(queued))!;
+        expect(renewed(), isTrue);
+
+        final removed = root.group.copyWith(
+          membershipVersion: groupRecord.membershipVersion + 1,
+        );
+        await coordinator.prepareMembership(removed);
+        groupRecord = removed;
+        expect(renewed(), isFalse);
+        expect(await delivery(queued), isNull);
+        final restored = joined.group.copyWith(
+          membershipVersion: groupRecord.membershipVersion + 1,
+        );
+        await coordinator.prepareMembership(
+          restored,
+          visibility: GroupHistoryVisibility.allRetained,
+        );
+        groupRecord = restored;
+        expect(await delivery(queued), isNull);
+        expect((await delivery(queued, carol.id))!(), isTrue);
+      },
+    );
+
+    test('M29 a missing signed text cannot become an unsigned retry', () async {
+      final queued = await queuedText();
+      final signed = (await delivery(queued))!;
+      final legacy = (await delivery(outgoing()))!;
+      expect(signed(), isTrue);
+      expect(legacy(), isTrue);
+      for (final row in [
+        queued.copyWith(groupHistoryEventId: '0' * 64),
+        queued.copyWith(groupHistoryEventId: attachment.eventId),
+        queued.copyWith(groupHistoryClaimed: true),
+        queued.copyWith(groupHistorySequence: 900),
+        outgoing().copyWith(groupHistoryLamport: 900),
+      ]) {
+        expect(await delivery(row), isNull);
+      }
+      revoke();
+      expect(signed(), isFalse);
+      expect(legacy(), isFalse);
+      expect(await delivery(queued), isNull);
+      expect(await delivery(outgoing()), isNull);
+      expect((await delivery(queued, carol.id))!(), isTrue);
+    });
+
+    test(
+      'M29 concurrent text retries share only the in-flight proof',
+      () async {
+        final queued = await queuedText();
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        Future<bool Function()?> check(String peer, ChatMessage row) =>
+            guarded.authorizeTextDelivery(groupRecord, row, peer);
+
+        // Warm only the restored membership. No unsigned copy reads an event.
+        expect((await check('bob', outgoing()))!(), isTrue);
+        expect(journal.eventReads, 0);
+        final batch = await Future.wait([
+          check('bob', queued),
+          check(carol.id, queued),
+          check(carol.id, queued.copyWith(groupHistorySequence: 900)),
+        ]);
+        expect(batch[0]!(), isTrue);
+        expect(batch[1]!(), isTrue);
+        expect(batch[2], isNull);
+        expect(journal.eventReads, 1);
+
+        journal.afterEvents = revoke;
+        expect(
+          await Future.wait([check('bob', queued), check(carol.id, queued)]),
+          [null, null],
+        );
+        expect(journal.eventReads, 2);
+        expect(batch[0]!(), isFalse);
+        expect(batch[1]!(), isFalse);
+        journal.afterEvents = null;
+        expect(await check('bob', queued), isNull);
+        expect((await check(carol.id, queued))!(), isTrue);
+        expect(journal.eventReads, 3);
+      },
     );
 
     test('text publication cannot cross a queued membership change', () async {

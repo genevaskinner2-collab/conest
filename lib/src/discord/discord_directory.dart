@@ -132,6 +132,14 @@ final class DiscordDirectory {
   );
 }
 
+typedef DiscordServerName = ({String id, String name});
+
+/// A server absent from the latest list may reappear on refresh.
+typedef DiscordServerChange = ({
+  DiscordServerName? previous,
+  DiscordServerName? current,
+});
+
 /// A saved name and ID are never accepted as a live DiscordGuild.
 final class DiscordOfflineDirectory {
   DiscordOfflineDirectory._(this._data);
@@ -140,7 +148,7 @@ final class DiscordOfflineDirectory {
     _data['savedAt'] as int,
     isUtc: true,
   );
-  late final servers = List<({String id, String name})>.unmodifiable([
+  late final servers = List<DiscordServerName>.unmodifiable([
     for (final row in (_data['servers'] as List).cast<Map>())
       (id: row['id'] as String, name: row['name'] as String),
   ]);
@@ -169,16 +177,43 @@ final class DiscordOfflineDirectory {
     );
   }
 
+  static List<Map<String, String>> _servers(DiscordDirectory directory) => [
+    for (final server in directory.guilds)
+      {'id': server.id, 'name': server.name},
+  ];
+
+  List<DiscordServerChange>? changes(String expected, DiscordDirectory active) {
+    if (!DiscordDirectory.features.changes) return null;
+    final result = _projection({
+      'kind': 'changes',
+      'owner': _data['owner'],
+      'expected': expected,
+      'saved': _data['servers'],
+      'user': active.userId,
+      'current': _servers(active),
+    });
+    DiscordServerName current(int index) {
+      final server = active.guilds[index];
+      return (id: server.id, name: server.name);
+    }
+
+    return List<DiscordServerChange>.unmodifiable([
+      for (final i in (result['added'] as List).cast<int>())
+        (previous: null, current: current(i)),
+      for (final pair in (result['renamed'] as List).cast<List>())
+        (previous: servers[pair[0] as int], current: current(pair[1] as int)),
+      for (final i in (result['absent'] as List).cast<int>())
+        (previous: servers[i], current: null),
+    ]);
+  }
+
   static Map<String, dynamic> capture(DiscordDirectory directory) =>
       _projection({
         'kind': 'offline',
         'owner': directory.userId,
         'expected': directory.userId,
         'savedAt': DateTime.now().millisecondsSinceEpoch,
-        'servers': [
-          for (final server in directory.guilds)
-            {'id': server.id, 'name': server.name},
-        ],
+        'servers': _servers(directory),
       });
 }
 

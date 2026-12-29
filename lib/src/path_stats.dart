@@ -6,7 +6,14 @@
 /// there is one set of figures per path rather than three.
 library;
 
+import 'dart:ffi';
 import 'dart:math';
+
+import 'package:ffi/ffi.dart';
+
+import 'native_library.dart';
+
+part 'path_feedback.dart';
 
 /// Weight of a new sample in the moving averages.
 const double kPathStatsAlpha = 0.3;
@@ -16,6 +23,8 @@ const double kPathLossAlpha = 0.2;
 
 class PathStats {
   PathStats({this.priorBytesPerSecond});
+
+  static bool get nativeFeedback => _Feedback.instance != null;
 
   /// Throughput assumed until a transfer has been measured.
   final double? priorBytesPerSecond;
@@ -67,7 +76,24 @@ class PathStats {
     int? bytes,
     Duration? took,
   }) {
-    if (rtt != null) {
+    final native = _Feedback.instance;
+    if (native != null) {
+      native.apply(
+        this,
+        0,
+        rtt: rtt?.inMicroseconds ?? -1,
+        bytes: bytes ?? 0,
+        took: took?.inMicroseconds ?? 0,
+      );
+    } else {
+      _legacySuccess(rtt, bytes, took);
+    }
+    cooldownUntil = null;
+    lastSuccessAt = now;
+  }
+
+  void _legacySuccess(Duration? rtt, int? bytes, Duration? took) {
+    if (rtt != null && !rtt.isNegative) {
       final sample = rtt.inMicroseconds / 1000;
       final previous = rttMs;
       rttMs = previous == null
@@ -87,8 +113,6 @@ class PathStats {
     }
     loss = loss * (1 - kPathLossAlpha);
     failureStreak = 0;
-    cooldownUntil = null;
-    lastSuccessAt = now;
   }
 
   /// A send failed. The path rests [cooldown] (or [until]); the streak and
@@ -99,14 +123,38 @@ class PathStats {
     Duration? cooldown,
     DateTime? until,
     bool grow = true,
+    PathBackoff backoff = PathBackoff.transport,
   }) {
     lastFailureAt = now;
+    final native = _Feedback.instance;
+    if (native != null) {
+      final seconds = native.apply(this, grow ? backoff.index + 1 : 4);
+      cooldownUntil = until ?? now.add(cooldown ?? Duration(seconds: seconds));
+      return;
+    }
     if (grow) {
       failureStreak = failureStreak < 64 ? failureStreak + 1 : 64;
       loss = loss * (1 - kPathLossAlpha) + kPathLossAlpha;
     }
     cooldownUntil =
-        until ?? now.add(cooldown ?? defaultCooldown(failureStreak));
+        until ?? now.add(cooldown ?? _legacyCooldown(backoff, failureStreak));
+  }
+
+  /// Preview a retry without changing any live path or recording a sample.
+  static Duration cooldownFor(PathBackoff kind, int streak) {
+    final native = _Feedback.instance;
+    if (native == null) return _legacyCooldown(kind, streak);
+    final copy = PathStats()..failureStreak = (streak - 1).clamp(0, 63);
+    return Duration(seconds: native.apply(copy, kind.index + 1));
+  }
+
+  static Duration _legacyCooldown(PathBackoff kind, int streak) {
+    final step = (streak - 1).clamp(0, 3);
+    return switch (kind) {
+      PathBackoff.transport => defaultCooldown(streak),
+      PathBackoff.lan => Duration(seconds: const [5, 15, 30, 60][step]),
+      PathBackoff.internet => Duration(seconds: const [15, 60, 300, 600][step]),
+    };
   }
 
   /// Forgets the failures and the rest (the network changed), but keeps the

@@ -78,7 +78,107 @@ Map<BlockSource, int> _fetch(
 }
 
 void main() {
+  test('a cable replug retires only that peer and preserves live hedges', () {
+    const relay = BlockSource.relayBlob('server');
+    final sources = BlockSourceSet(primary: _sender, blockBytes: _block)
+      ..add(relay)
+      ..add(_laptop)
+      ..begin(0, _sender)
+      ..begin(1, _sender)
+      ..begin(1, relay, hedge: true)
+      ..begin(2, _laptop)
+      ..begin(3, relay);
+    final old = sources.requestTurn(0, _sender);
+    final hedge = sources.claimProvider(1, relay)!;
+    final read = sources.claimProvider(3, relay)!;
+    final laptop = sources.requestTurn(2, _laptop);
+    sources.striper.noteLate(_sender);
+    sources.striper.noteLate(relay);
+    expect(sources.peerRouteChanged(_sender.id), [0]);
+    expect(sources.striper.isLate(_sender), isFalse);
+    expect(sources.striper.isLate(relay), isTrue);
+    expect(sources.hasRequest(1), isTrue);
+    expect(sources.requestTurn(2, _laptop), same(laptop));
+    expect(hedge.current, isTrue);
+    expect(read.current, isTrue);
+    sources.begin(0, _sender);
+    expect(sources.cancelRequest(0, _sender, old), isFalse);
+    expect(sources.delivered(1, relay), isTrue);
+    expect(hedge.current, isFalse);
+    expect(read.current, isTrue);
+    expect(sources.peerRouteChanged(_laptop.id), [2]);
+    expect(sources.hasRequest(0), isTrue);
+    expect(sources.hasRequest(3), isTrue);
+    expect(sources.peerRouteChanged('unknown'), isEmpty);
+    sources.resetRoutes();
+    expect(read.current, isFalse);
+  });
+
   group('BlockSourceSet', () {
+    for (final native in [true, false]) {
+      test(
+        'path limit follows live peer leases and leaves direct sources alone $native',
+        () {
+          const spare = BlockSource.peer('spare');
+          final set =
+              BlockSourceSet(
+                  primary: _sender,
+                  blockBytes: _block,
+                  windowPerSource: 1,
+                  useNativePlanner: native,
+                )
+                ..add(_phone)
+                ..add(_laptop)
+                ..add(spare);
+          const limit = (direct: 'sender', maximum: 2);
+          final choose = set.planWindow(paths: limit);
+          for (var index = 0; index < 3; index++) {
+            final source = choose(index);
+            expect(source, isNotNull);
+            set.begin(index, source!);
+          }
+          expect(set.inFlightOn(_sender), 1);
+          expect(choose(3), isNull);
+          expect(set.choose(3, paths: (direct: null, maximum: 8)), isNotNull);
+          set.reconcile({});
+          final held = set.planWindow(paths: (direct: 'sender', maximum: 0));
+          expect(held(4), _sender);
+          final allHeld = set.planWindow(paths: (direct: null, maximum: 0));
+          expect(allHeld(4), isNull);
+          set.add(const BlockSource.relayBlob('server'));
+          expect(allHeld(4), isNull);
+          set.remove(spare);
+          const store = BlockSource.relayBlob('server');
+          set.add(store);
+          expect(allHeld(4), store);
+        },
+      );
+
+      test(
+        'held hedge does not claim a slot or duplicate the original $native',
+        () {
+          var now = DateTime.utc(2026);
+          final set =
+              BlockSourceSet(
+                  primary: _sender,
+                  blockBytes: _block,
+                  now: () => now,
+                  useNativePlanner: native,
+                )
+                ..add(_phone)
+                ..begin(0, _sender);
+          now = now.add(const Duration(seconds: 10));
+          expect(set.takeHedges(paths: (direct: null, maximum: 1)), isEmpty);
+          expect(set.takeHedges(admit: (_, _) => false), isEmpty);
+          expect(set.inFlightOn(_phone), 0);
+          expect(set.inFlightOn(_sender), 1);
+          expect(set.takeHedges(paths: (direct: null, maximum: 2)), [
+            (0, _phone),
+          ]);
+        },
+      );
+    }
+
     test('only admitted providers wake a file without peer routes', () {
       const store = BlockSource.relayBlob('server');
       const retained = BlockSource.retained('copy');

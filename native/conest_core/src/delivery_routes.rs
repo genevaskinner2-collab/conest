@@ -1,0 +1,392 @@
+//! Order the first delivery attempts. The caller supplies distinct permitted
+//! endpoints in discovery order. Expired and untested routes are still
+//! available for the later probe pass.
+pub const LIMIT: usize = 256;
+pub const ABSENT: i64 = i64::MIN;
+const LOCAL: i64 = 0;
+const RELAY: i64 = 2;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Observation {
+    /// LAN, direct internet, relay.
+    pub kind: i64,
+    pub retry_after_us: i64,
+    pub success_us: i64,
+    pub healthy_us: i64,
+    pub latency_us: i64,
+}
+
+impl Observation {
+    fn recent(&self, now: i64) -> bool {
+        self.success_us != ABSENT
+            && now.saturating_sub(self.success_us)
+                <= if self.kind == LOCAL {
+                    30_000_000
+                } else {
+                    120_000_000
+                }
+    }
+
+    fn healthy(&self, now: i64) -> bool {
+        self.healthy_us != ABSENT
+            && now.saturating_sub(self.healthy_us)
+                <= if self.kind == LOCAL {
+                    15_000_000
+                } else {
+                    45_000_000
+                }
+    }
+}
+
+/// A recent store never crowds out an untested direct route. A relay with
+/// a cached health probe is usable once all the direct paths are known.
+/// The explicit online preference instead keeps the supplied online order.
+pub fn preferred(
+    rows: &[Observation],
+    now: i64,
+    online_first: bool,
+    out: &mut [u16],
+) -> Option<usize> {
+    if rows.len() > LIMIT || out.len() < rows.len() {
+        return None;
+    }
+    let mut direct = false;
+    let mut unknown = false;
+    for r in rows {
+        if !(LOCAL..=RELAY).contains(&r.kind) {
+            return None;
+        }
+        if r.retry_after_us <= now && r.kind != RELAY {
+            direct = true;
+            unknown |= !r.recent(now) && !r.healthy(now);
+        }
+    }
+    let mut count = 0;
+    for (i, r) in rows.iter().enumerate() {
+        if r.retry_after_us > now {
+            continue;
+        }
+        let keep = if online_first || r.kind == LOCAL {
+            true
+        } else if r.recent(now) {
+            r.kind != RELAY || !direct
+        } else {
+            r.healthy(now) && (r.kind != RELAY || !unknown)
+        };
+        if keep {
+            out[count] = i as u16;
+            count += 1;
+        }
+    }
+    out[..count].sort_unstable_by_key(|&i| {
+        let r = rows[i as usize];
+        if online_first {
+            (i64::from(r.kind == LOCAL), 0, i)
+        } else if r.kind == LOCAL {
+            (0, 0, i)
+        } else if r.recent(now) {
+            (1, !r.success_us, i)
+        } else {
+            (1 + r.kind, r.latency_us, i)
+        }
+    });
+    Some(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const R: Observation = Observation {
+        kind: RELAY,
+        retry_after_us: ABSENT,
+        success_us: ABSENT,
+        healthy_us: ABSENT,
+        latency_us: i64::MAX,
+    };
+    fn rank(rows: &[Observation], now: i64, online: bool) -> Vec<u16> {
+        let mut order = [0; LIMIT];
+        let n = preferred(rows, now, online, &mut order).unwrap();
+        order[..n].to_vec()
+    }
+    #[test]
+    fn wired_priority_and_backoff_at_the_deadline() {
+        let rows = [
+            Observation { success_us: 0, ..R },
+            Observation {
+                kind: LOCAL,
+                retry_after_us: 1,
+                ..R
+            },
+            R,
+        ];
+        assert_eq!(rank(&rows, 0, false), [0]);
+        assert_eq!(rank(&rows, 1, false), [1]);
+        assert_eq!(rank(&rows, 1, true), [0, 2, 1]);
+        assert_eq!(rank(&rows, 0, true), [0, 2]);
+    }
+    #[test]
+    fn recent_then_cached_then_probe_without_extending_any_ttl() {
+        let cached = Observation {
+            healthy_us: 0,
+            latency_us: 10,
+            ..R
+        };
+        let mut rows = [
+            cached,
+            Observation { kind: 1, ..cached },
+            Observation {
+                kind: 1,
+                success_us: -75_000_000,
+                ..R
+            },
+            Observation {
+                kind: 1,
+                latency_us: 3,
+                ..cached
+            },
+        ];
+        assert_eq!(rank(&rows, 45_000_000, false), [2, 3, 1, 0]);
+        assert!(rank(&rows, 45_000_001, false).is_empty());
+        rows[1].healthy_us = ABSENT;
+        assert_eq!(rank(&rows, 10, false), [2, 3]);
+        rows[1].retry_after_us = 11;
+        assert_eq!(rank(&rows, 10, false), [2, 3, 0]);
+    }
+    #[test]
+    fn newest_success_then_original_order() {
+        let prior = Observation {
+            success_us: -1,
+            ..R
+        };
+        assert_eq!(
+            rank(
+                &[prior, Observation { success_us: 1, ..R }, prior],
+                3,
+                false
+            ),
+            [1, 0, 2]
+        );
+        assert_eq!(preferred(&[R], 0, true, &mut []), None);
+        assert_eq!(
+            preferred(&[Observation { kind: 3, ..R }], 0, false, &mut [0]),
+            None
+        );
+    }
+}
+
+/// Discovered transport observation, with no endpoint or account material.
+/// Bits 0..3 select a transport, 4..6 the path and 7..8 the policy. Bits
+/// 9..12 are resting, near limit, healthy and requires user action.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Candidate {
+    pub flags: u64,
+    pub rtt_ms: f64,
+}
+
+const RANK: [u8; 16] = [0, 10, 15, 60, 32, 50, 5, 30, 31, 50, 50, 40, 20, 33, 34, 35];
+const DEFAULT_MS: [f64; 5] = [30., 250., 700., 1500., 60000.];
+const SLOW_MS: [f64; 16] = [
+    0., 0., 0., 0., 3000., 20000., 0., 0., 0., 20000., 20000., 2000., 2500., 0., 0., 0.,
+];
+
+/// Apply preference, recent failures, account pressure, path cost, observed
+/// latency and carrier tie-breaks in that order. The caller still checks
+/// live adapter ownership and payload limits at handoff.
+pub fn transports(rows: &[Candidate], manual: bool, relay: bool, out: &mut [u16]) -> Option<usize> {
+    if rows.len() > LIMIT || out.len() < rows.len() {
+        return None;
+    }
+    let mut keys = [(0u8, 0u64, 0u8); LIMIT];
+    let mut n = 0;
+    for (i, c) in rows.iter().enumerate() {
+        let kind = (c.flags & 15) as usize;
+        let path = ((c.flags >> 4) & 7) as usize;
+        let policy = (c.flags >> 7) & 3;
+        if c.flags >> 13 != 0
+            || path >= DEFAULT_MS.len()
+            || !c.rtt_ms.is_finite()
+            || (c.rtt_ms < 0. && c.rtt_ms != -1.)
+        {
+            return None;
+        }
+        if c.flags & 2048 == 0
+            || policy == 2
+            || (!manual && (c.flags & 4096 != 0 || policy == 3))
+            || (!relay && path == 2)
+        {
+            continue;
+        }
+        let preference = match policy {
+            1 => 0,
+            0 => 1,
+            _ => 2,
+        };
+        let tier = if kind == 12 { path.max(2) } else { path };
+        let cooldown = u8::from(c.flags & 512 != 0);
+        let busy = u8::from(c.flags & 1024 != 0);
+        let priority = preference << 5 | cooldown << 4 | busy << 3 | (tier as u8);
+        let latency = if c.rtt_ms < 0. {
+            DEFAULT_MS[path] + SLOW_MS[kind]
+        } else {
+            c.rtt_ms.max(0.)
+        };
+        // Non-negative finite doubles sort in the same order as their bits.
+        keys[i] = (
+            priority,
+            if latency == 0. { 0 } else { latency.to_bits() },
+            RANK[kind],
+        );
+        out[n] = i as u16;
+        n += 1;
+    }
+    out[..n].sort_unstable_by_key(|&i| (keys[i as usize], i));
+    Some(n)
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    fn route(flags: u64) -> Candidate {
+        Candidate {
+            flags: flags | 2048,
+            rtt_ms: -1.,
+        }
+    }
+    #[test]
+    fn account_pressure_and_preference_are_distinct_from_latency() {
+        let rows = [
+            route(0),
+            route(1 + 16 + 1024),
+            route(2 + 32),
+            route(7 + 48 + 128 + 512),
+        ];
+        let mut out = [0; 4];
+        assert_eq!(transports(&rows, false, true, &mut out), Some(4));
+        assert_eq!(out, [3, 0, 2, 1]);
+        assert_eq!(transports(&rows, false, false, &mut out), Some(3));
+        assert_eq!(&out[..3], &[3, 0, 1]);
+    }
+    #[test]
+    fn measured_and_unmeasured_direct_paths_respect_relay_costs() {
+        let mut rows = [route(12 + 16), route(2 + 32), route(7 + 16), route(1 + 16)];
+        let mut out = [0; 4];
+        assert_eq!(transports(&rows, false, true, &mut out), Some(4));
+        assert_eq!(out, [3, 2, 1, 0]);
+        rows[2].rtt_ms = 9.;
+        rows[0].rtt_ms = 2.;
+        assert_eq!(transports(&rows, false, true, &mut out), Some(4));
+        assert_eq!(out, [2, 3, 0, 1]);
+    }
+    #[test]
+    fn manual_controls_and_bad_rows_never_admit_disabled_routes() {
+        let rows = [
+            route(3 + 64 + 4096),
+            route(7 + 384),
+            route(2 + 256),
+            Candidate {
+                flags: 0,
+                rtt_ms: 1.,
+            },
+        ];
+        let mut out = [0; 4];
+        assert_eq!(transports(&rows, false, true, &mut out), Some(0));
+        assert_eq!(transports(&rows, true, true, &mut out), Some(2));
+        assert_eq!(&out[..2], &[0, 1]);
+        assert_eq!(transports(&[route(80)], true, true, &mut out), None);
+        assert_eq!(transports(&[route(8192)], true, true, &mut out), None);
+    }
+}
+
+/// A single set of observations drives message dispatch, transport selection
+/// and file striping. Times of day and adapter lifetimes stay with the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Feedback {
+    pub rtt_ms: Option<f64>,
+    pub throughput: Option<f64>,
+    pub samples: u64,
+    pub loss: f64,
+    pub streak: u8,
+}
+
+#[derive(Clone, Copy)]
+pub enum Backoff {
+    Transport,
+    Local,
+    Internet,
+}
+
+impl Backoff {
+    pub fn seconds(self, streak: u8) -> u32 {
+        let step = streak.saturating_sub(1);
+        match self {
+            Self::Transport => (15 << step.min(6)).min(600),
+            Self::Local => [5, 15, 30, 60][step.min(3) as usize],
+            Self::Internet => [15, 60, 300, 600][step.min(3) as usize],
+        }
+    }
+}
+
+impl Feedback {
+    pub fn success(&mut self, rtt_us: Option<u64>, bytes: u64, took_us: u64) {
+        fn smooth(old: Option<f64>, sample: f64) -> f64 {
+            old.map_or(sample, |value| value * 0.7 + sample * 0.3)
+        }
+        if let Some(us) = rtt_us {
+            self.rtt_ms = Some(smooth(self.rtt_ms, us as f64 / 1000.));
+        }
+        if bytes != 0 && took_us != 0 {
+            let rate = bytes as f64 / (took_us as f64 / 1e6);
+            self.throughput = Some(smooth(self.throughput, rate));
+            self.samples = self.samples.saturating_add(1);
+        }
+        self.loss *= 0.8;
+        self.streak = 0;
+    }
+
+    /// A limiter pause has its own deadline and never reduces path quality.
+    pub fn failure(&mut self, plan: Backoff, grow: bool) -> u32 {
+        if grow {
+            self.loss = self.loss * 0.8 + 0.2;
+            self.streak = self.streak.saturating_add(1).min(64);
+        }
+        plan.seconds(self.streak)
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    #[test]
+    fn paused_and_recovered_paths_keep_their_samples() {
+        let mut path = Feedback::default();
+        path.success(Some(1500), 2, 0);
+        path.success(None, 4000, 1000000);
+        assert_eq!(path.rtt_ms, Some(1.5));
+        assert_eq!(path.samples, 1);
+        assert_eq!(path.failure(Backoff::Internet, true), 15);
+        let saved = path;
+        path.failure(Backoff::Transport, false);
+        assert_eq!(path, saved);
+        assert_eq!(path.failure(Backoff::Internet, true), 60);
+        path.success(Some(2500), 4000, 500000);
+        assert_eq!(path.streak, 0);
+        assert_eq!(path.throughput, Some(5200.));
+        assert!((path.rtt_ms.unwrap() - 1.8).abs() < 1e-10);
+        assert!((path.loss - 0.288).abs() < 1e-10);
+    }
+
+    #[test]
+    fn repeated_failures_remain_bounded() {
+        let mut path = Feedback::default();
+        for _ in 0..1000 {
+            path.failure(Backoff::Local, true);
+        }
+        assert_eq!(path.streak, 64);
+        assert_eq!(Backoff::Local.seconds(64), 60);
+        assert_eq!(Backoff::Internet.seconds(64), 600);
+        assert_eq!(Backoff::Transport.seconds(64), 600);
+        assert!(path.loss <= 1.);
+    }
+}

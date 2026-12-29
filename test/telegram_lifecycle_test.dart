@@ -5,6 +5,8 @@ import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_content_access.dart';
+import 'package:conest/src/telegram/telegram_forward.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
 import 'package:flutter/foundation.dart';
@@ -955,6 +957,97 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     service.dispose();
     expect(sent(), ['row5']);
+  });
+
+  test(
+    'M30 message and chat protections suppress exports and revoke queued copies',
+    () async {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramContentAccess.native, mode == '1');
+      make();
+      final client = await ready();
+      final engine = engines.single;
+      final chat = client.chats[10]!;
+      void protect(bool value) => engine.emit({
+        '@type': 'updateChatHasProtectedContent',
+        'chat_id': 10,
+        'has_protected_content': value,
+      });
+      engine.incoming(4);
+      await Future<void>.delayed(Duration.zero);
+      final original = client.visibleMessage(10, 4)!;
+      final forward = TelegramForward.prepare(client, original)!;
+      expect(client.exportChat(10), contains('row4'));
+      protect(true);
+      engine.incoming(5);
+      await Future<void>.delayed(Duration.zero);
+      expect(forward.current, isFalse);
+      expect(chat.access(original).copy, isFalse);
+      expect(client.exportChat(10), isNot(contains('row4')));
+      expect(client.visibleMessage(10, 5)?.content.text, 'row5');
+      protect(false);
+      for (final value in [false, 'true', null]) {
+        engine.emit({
+          '@type': 'updateNewMessage',
+          'message': {..._Engine.row(6), 'can_be_saved': value},
+        });
+      }
+      engine.incoming(7);
+      engine.incoming(8);
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': {..._Engine.row(8), 'can_be_saved': false},
+      });
+      await Future<void>.delayed(Duration.zero);
+      final blocked = client.visibleMessage(10, 6)!;
+      expect(chat.access(blocked.copyWith(senderName: 'new')).copy, isFalse);
+      expect(TelegramForward.prepare(client, blocked), isNull);
+      expect(client.exportChat(10), isNot(contains('row6')));
+      expect(client.exportChat(10), contains('row7'));
+      service.dispose();
+      expect(sent(), ['row7']);
+    },
+  );
+
+  test('M30 protected photos can only use the built-in viewer', () {
+    final chat = TgChat(
+      id: 10,
+      title: 'Protected',
+      kind: TgChatKind.private,
+      hasProtectedContent: true,
+    );
+    final row = TgMessage.parse(_Engine.row(1))!;
+    for (final kind in [
+      TgContentKind.photo,
+      TgContentKind.voice,
+      TgContentKind.document,
+      TgContentKind.video,
+    ]) {
+      final message = row.copyWith(content: TgContent(kind));
+      final access = chat.access(message);
+      expect(
+        access.fetch,
+        kind == TgContentKind.photo || kind == TgContentKind.voice,
+      );
+      expect(access.copy, isFalse);
+      expect(access.external, isFalse);
+      expect(access.forward, isFalse);
+      expect(access.bridge, isFalse);
+    }
+    final fresh = TgChat.parse({'id': 10}, selfUserId: 1, previous: chat)!;
+    expect(fresh.hasProtectedContent, isTrue);
+    final deleted = TgMessage.parse({
+      ..._Engine.row(1),
+      'self_destruct_in': 2,
+    })!;
+    expect(
+      chat
+          .access(
+            deleted.copyWith(content: const TgContent(TgContentKind.photo)),
+          )
+          .fetch,
+      isFalse,
+    );
   });
 
   test('M30 the bridge checks permission at collection and at flush', () async {

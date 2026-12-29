@@ -33,10 +33,29 @@ extension _ConversationDeletion on MessengerController {
         marks.contains(_directDeletionKey(chat, sender, target));
   }
 
-  void _rememberDirectDeletion(String chat, ContactRecord sender, String id) {
+  void _rememberDirectDeletion(
+    String chat,
+    ContactRecord sender,
+    String id, {
+    required bool early,
+  }) {
     final key = _directDeletionKey(chat, sender, id);
     final old = _snapshot.directDeletionKeys;
     if (old.contains(key)) return;
+    // A concurrent retry can share this ID with an authenticated early
+    // deletion in another chat. Discard only that route's completion.
+    // The local row, later attempts and peer-bound receipts remain valid.
+    if (early) {
+      for (final attempt in _sendingTextRows.values) {
+        final row = attempt.current;
+        if (row.id == id &&
+            row.recipientDeviceId != chat &&
+            MessengerController._needsDirectMessageRetry(row) &&
+            identical(row, _messageById(row.recipientDeviceId, id))) {
+          attempt.remoteDeletionRevision++;
+        }
+      }
+    }
     final next = Set<String>.of(old);
     while (next.length >= VaultSnapshot.directDeletionLimit) {
       next.remove(next.first);
@@ -149,7 +168,12 @@ extension _ConversationDeletion on MessengerController {
       _hideRetiringMessage(chat, row!);
       return;
     }
-    _rememberDirectDeletion(chat, sender, id);
+    _rememberDirectDeletion(
+      chat,
+      sender,
+      id,
+      early: decision == DirectDeletion.remember,
+    );
     if (decision == DirectDeletion.remember) {
       _excludePendingHistory(chat, id);
       await _saveSnapshotSilently(notify: false);

@@ -29,6 +29,7 @@ void _cableLinkControllerTests() {
       Set<String> failingHosts = const {},
       bool bobAnswers = true,
       bool bobSeesPings = false,
+      bool pair = true,
       bool aliceDirect = false,
       bool strictAddresses = false,
       List<String>? irohAddresses,
@@ -111,7 +112,7 @@ void _cableLinkControllerTests() {
       addTearDown(bob.dispose);
       bobId = bob.identity!.deviceId;
       aliceId = alice.identity!.deviceId;
-      await _pairControllers(alice, bob);
+      if (pair) await _pairControllers(alice, bob);
       if (strictAddresses) {
         // From here on a store to a LAN address reaches only its owner.
         relay.reachableAddresses = {
@@ -1062,6 +1063,95 @@ void _cableLinkControllerTests() {
       reason: 'both cables listed',
     );
 
+    test(
+      'group-only peers prove cable delivery without exchanging invites',
+      () async {
+        await rig(bobAnswers: false, pair: false);
+        await bothCablesListed();
+        final owner = await _createController(
+          relayClient: relay,
+          displayName: 'Owner',
+          transportRegistryFactory: iroh.registry,
+        );
+        addTearDown(owner.dispose);
+        await _pairControllers(owner, alice);
+        await _pairControllers(owner, bob);
+        final group = await owner.createGroup(
+          title: 'Cable group',
+          members: owner.contacts,
+        );
+        await _waitForIroh(
+          () =>
+              alice.groups.isNotEmpty &&
+              bob.groups.isNotEmpty &&
+              owner.pendingGroupMembershipDeliveries.isEmpty,
+          reason: 'signed membership did not arrive',
+        );
+        final a = alice.cableLinks!;
+        final b = bob.cableLinks!;
+        expect(alice.contacts.any((c) => c.deviceId == bobId), isFalse);
+        expect(bob.contacts.any((c) => c.deviceId == aliceId), isFalse);
+        relay.reachableAddresses = {
+          '169.254.20.2:${bob.identity!.localRelayPort}': bobId,
+          '169.254.10.1:${alice.identity!.localRelayPort}': aliceId,
+        };
+        final start = relay.storedEnvelopes.length;
+        expect(
+          a.observeBeacon(
+            deviceId: bobId,
+            address: bobHost.address,
+            relayPort: bob.identity!.localRelayPort,
+            ifIndex: 7,
+          ),
+          isTrue,
+        );
+        expect(
+          b.observeBeacon(
+            deviceId: aliceId,
+            address: aliceHost.address,
+            relayPort: alice.identity!.localRelayPort,
+            ifIndex: 8,
+          ),
+          isTrue,
+        );
+        expect(a.candidateRoutes(bobId), isEmpty);
+        for (var i = 0; i < 100; i++) {
+          await bob.pollNow();
+          await alice.pollNow();
+          if (a.candidateRoutes(bobId).isNotEmpty &&
+              b.candidateRoutes(aliceId).isNotEmpty) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(a.candidateRoutes(bobId).first.host, bobHost.address);
+        expect(b.candidateRoutes(aliceId).first.host, aliceHost.address);
+        final exchanged = relay.storedEnvelopes
+            .skip(start)
+            .where(
+              (e) =>
+                  {aliceId, bobId}.contains(e.senderDeviceId) &&
+                  {aliceId, bobId}.contains(e.recipientDeviceId),
+            );
+        expect(exchanged.where((e) => e.kind == 'group_history'), isNotEmpty);
+        expect(exchanged.where((e) => e.kind == 'route_update'), isEmpty);
+        expect(alice.contacts.any((c) => c.deviceId == bobId), isFalse);
+        expect(leaksLinkLocal(savedState()), isFalse);
+        await alice.leaveGroup(group.groupId);
+        expect(a.candidateRoutes(bobId), isEmpty);
+        expect(a.freshHostsFor(bobId), isEmpty);
+        expect(
+          a.observeBeacon(
+            deviceId: bobId,
+            address: bobHost.address,
+            relayPort: bob.identity!.localRelayPort,
+            ifIndex: 7,
+          ),
+          isFalse,
+        );
+      },
+    );
+
     test('a probe that reaches the contact is answered with proof and '
         'confirms the address it was sent to', () async {
       await rig(bobSeesPings: true, strictAddresses: true);
@@ -1166,6 +1256,50 @@ void _cableLinkControllerTests() {
         expect(stopped, 1);
       },
     );
+
+    for (final scope in ['peer', 'device']) {
+      test('revoking $scope LAN access retires cable proof before regrant',
+          () async {
+        await rig(bobAnswers: false);
+        final links = alice.cableLinks!;
+        await links.onLinksChanged();
+        confirmCableAfter('');
+        final contact = alice.contactByDeviceId(bobId)!;
+        final settings = alice.identity!.connectivity;
+        expect(alice.peerLanDirectEndpointForTesting(bobId)?.host,
+            bobHost.address);
+        links.reprobeConfirmed();
+        final pending = links.pendingProbeIdsForTesting.single;
+        if (scope == 'peer') {
+          await alice.updateContactRoutingPreferences(
+            bobId,
+            contact.routing.copyWith(lanEnabled: false),
+          );
+        } else {
+          await alice.updateGlobalConnectivity(
+            settings.copyWith(lanEnabled: false),
+          );
+        }
+        expect(links.candidateRoutes(bobId), isEmpty);
+        expect(links.hints.portsFor(bobId), isNull);
+        expect(links.probesInFlight, 0);
+        expect(alice.peerLanDirectEndpointForTesting(bobId), isNull);
+        expect(links.observeBeacon(
+          deviceId: bobId,
+          address: bobHost.address,
+          relayPort: 7667,
+          ifIndex: 7,
+        ), isFalse);
+        if (scope == 'peer') {
+          await alice.updateContactRoutingPreferences(bobId, contact.routing);
+        } else {
+          await alice.updateGlobalConnectivity(settings);
+        }
+        expect(links.onProbeReply(pending, bobId), isFalse);
+        expect(links.candidateRoutes(bobId), isEmpty);
+        expect(alice.peerLanDirectEndpointForTesting(bobId), isNull);
+      });
+    }
 
     test('switching cable links off forgets what was found and stops the '
         'pings', () async {

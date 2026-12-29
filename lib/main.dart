@@ -143,6 +143,7 @@ import 'src/ui/tor_carrier_panel.dart';
 import 'src/ui/discord_carrier_panel.dart';
 import 'src/ui/discord_client_panel.dart';
 import 'src/ui/telegram_carrier_panel.dart';
+import 'src/ui/matrix_home_screen.dart' show openMatrixNotification;
 import 'src/ui/telegram_chats_screen.dart' show openTelegramNotification;
 import 'src/ui/telegram_client_panel.dart';
 import 'src/ui/xmpp_carrier_panel.dart';
@@ -2374,6 +2375,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _openNotifiedChat(String conversationId) {
     if (!mounted) return;
+    if (openMatrixNotification(context, widget.controller, conversationId)) {
+      return;
+    }
     if (openTelegramNotification(
       context,
       widget.controller,

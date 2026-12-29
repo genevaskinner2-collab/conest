@@ -51,6 +51,67 @@ void main() {
 
   for (final native in [true, false]) {
     test(
+      'provider refills cannot loop failed peer probes (native allowed $native)',
+      () {
+        var now = DateTime.utc(2026);
+        final set =
+            BlockSourceSet(
+                primary: _sender,
+                blockBytes: _blockBytes,
+                now: () => now,
+                windowPerSource: 2,
+                useNativePlanner: native,
+              )
+              ..add(_relay)
+              ..begin(0, _sender)
+              ..begin(1, _sender)
+              ..failed(0, _sender)
+              ..failed(1, _sender)
+              ..begin(0, _relay)
+              ..begin(1, _relay);
+        // Failures from the first window did not use the probe.
+        expect(set.planWindow()(2), _sender);
+        set.begin(2, _sender);
+        set.reconcile({0, 1});
+        expect(set.choose(2), _sender, reason: 'cancelled without blame');
+        set
+          ..begin(2, _sender)
+          ..failed(2, _sender);
+        expect(set.refillAfterFailure(_sender, 2), const Duration(seconds: 5));
+        for (var index = 0; index < 64; index++) {
+          expect(set.choose(index + 2), isNull);
+          expect(set.takeHedges(), isEmpty);
+          set.delivered(index, _relay);
+          final choose = set.planWindow();
+          expect(choose(index + 2), _relay);
+          set.begin(index + 2, _relay);
+          expect(choose(index + 3), isNull);
+        }
+        now = now.add(const Duration(seconds: 5));
+        expect(set.choose(66), _sender);
+        set
+          ..begin(66, _sender)
+          ..failed(66, _sender)
+          ..begin(66, _sender)
+          ..failed(66, _sender);
+        expect(
+          set.refillAfterFailure(_sender, 66),
+          const Duration(seconds: 10),
+        );
+        set.striper.heardFrom(_sender);
+        expect(set.choose(66), _sender);
+        set
+          ..begin(66, _sender)
+          ..failed(66, _sender)
+          ..begin(66, _sender)
+          ..failed(66, _sender);
+        expect(set.choose(66), isNull);
+        set.resetRoutes();
+        expect(set.choose(66), _sender);
+      },
+    );
+
+    test(
       'provider cooldown survives peer refills (native allowed $native)',
       () {
         var now = DateTime.utc(2026);

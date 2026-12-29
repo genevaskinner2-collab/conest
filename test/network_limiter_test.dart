@@ -11,6 +11,8 @@ import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _CancellableProbe extends LimiterWaitProbe {
+  _CancellableProbe({super.ownerWaits});
+
   final error = const TransportSendCancelled('Cancelled locally.');
 
   @override
@@ -103,6 +105,41 @@ void main() {
   );
 
   group('pacing', () {
+    for (final budget in [
+      NetworkBudgets.matrix,
+      NetworkBudgets.email(),
+      NetworkBudgets.email(chatmail: true),
+      NetworkBudgets.xmpp,
+    ]) {
+      test('M45 ${budget.name} frame estimates match pacing', () async {
+        final clock = _Clock();
+        final limiter = _limiter(clock, budget);
+        final gap = budget.gap;
+        final burst = budget.burst;
+        expect(limiter.projectedWaitFor(burst), Duration.zero);
+        expect(limiter.projectedWaitFor(burst + 1), gap);
+        final turns = <int>[];
+        for (var i = 0; i < burst - 2; i++) {
+          await _note(clock, limiter, turns);
+        }
+        await clock.advance(gap ~/ 2);
+        // Two full tokens and a partial refill can serve the first two
+        // frames immediately. The next frame waits only half a gap.
+        final estimate = limiter.projectedWaitFor(4);
+        expect(estimate, gap + gap ~/ 2);
+        for (var i = 0; i < 4; i++) {
+          unawaited(_note(clock, limiter, turns));
+        }
+        await clock.advance(estimate);
+        expect(turns.length, burst + 2);
+        expect(turns.last, (gap * 2).inMilliseconds);
+        await clock.advance(gap * (burst + 1));
+        expect(limiter.projectedWaitFor(burst + 1), gap);
+        expect(clock.pendingTimers, 0);
+        limiter.close();
+      });
+    }
+
     test('a burst is paced: the burst at once, then one a gap', () async {
       final clock = _Clock();
       final limiter = _limiter(clock, paced);
@@ -395,8 +432,9 @@ void main() {
         final second = _limiter(clock, policy);
         await first.acquire();
         await second.acquire();
-        final cancelled = _CancellableProbe();
-        final retry = _CancellableProbe();
+        final owners = Set<LimiterWaitProbe>.identity();
+        final cancelled = _CancellableProbe(ownerWaits: owners);
+        final retry = _CancellableProbe(ownerWaits: owners);
         Future<void> queue(NetworkLimiter limiter, LimiterWaitProbe probe) =>
             runZoned(
               () => limiter.acquire(),
@@ -419,8 +457,10 @@ void main() {
         expect(first.queueLength, 3);
         expect(second.queueLength, 1);
         expect(clock.pendingTimers, 2);
+        expect(owners, {cancelled, retry});
         cancelled.abandoned = true;
         cancelled.abandoned = true;
+        expect(owners, {retry});
         expect(first.queueLength, 1);
         expect(second.queueLength, 0);
         expect(clock.pendingTimers, 1);
@@ -430,6 +470,7 @@ void main() {
         expect(retry.waiting, 1);
         await clock.advance(const Duration(seconds: 1));
         await wanted;
+        expect(owners, isEmpty);
         expect(first.usedShare, 0.5);
         expect(second.usedShare, 0.25);
         await expectLater(

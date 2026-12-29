@@ -182,6 +182,7 @@ import 'relay_v2/session.dart' show RelayV2Unavailable;
 import 'relay_v2/subscription_backoff.dart';
 import 'relay_link.dart';
 import 'relay_defaults.dart';
+import 'delivery_routes.dart';
 import 'route_health_tracker.dart';
 import 'storage.dart';
 import 'storage_capacity.dart';
@@ -232,6 +233,9 @@ part 'conversation_outgoing.dart';
 part 'conversation_dispatch.dart';
 part 'conversation_edits.dart';
 part 'conversation_deletion.dart';
+part 'conversation_group_access.dart';
+part 'conversation_cache.dart';
+part 'conversation_startup.dart';
 part 'conversation_reactions.dart';
 part 'conversation_notices.dart';
 part 'conversation_settings.dart';
@@ -259,6 +263,7 @@ part 'transfer/file_providers/group_recipient.dart';
 part 'history_recovery.dart';
 part 'own_contact_repair.dart';
 part 'net/cable_controller.dart';
+part 'net/cable_group.dart';
 part 'own_sync_quota.dart';
 part 'voice_settings_controller.dart';
 
@@ -956,6 +961,7 @@ class MessengerController extends ChangeNotifier {
     }
     final wasActive = conestActive;
     _snapshot = _snapshot.copyWith(appMode: mode);
+    if (!_matrixNoticesVisible) _matrixClient?.retireNotifications();
     if (wasActive != conestActive) {
       _listenerIntent = Object();
       _retireLanRefresh();
@@ -1244,6 +1250,8 @@ class MessengerController extends ChangeNotifier {
   late final _ownServeGate = OwnDeviceServeGate(now: _now);
   @visibleForTesting
   Timer Function(Duration, void Function())? ownServeTimerForTesting;
+  @visibleForTesting
+  Timer Function(Duration, void Function())? ownPullTimerForTesting;
   @visibleForTesting
   Future<void> Function(String, int)? ownBlockWrittenForTesting;
   final Map<String, ({Timer timer, _OwnServeTurn turn})> _ownServeTimers = {};
@@ -3759,8 +3767,15 @@ class MessengerController extends ChangeNotifier {
   /// pairing; the local relay forwards HTTP `/v2/block` traffic to the binary
   /// attachment listener on that port.
   LanDirectEndpoint? _groupLanDirectEndpoint(ContactRecord contact) {
+    final cable = _groupCableFileEndpoint(contact);
+    if (cable != null) return cable;
     final cached = _peerLanDirect[contact.deviceId];
-    if (cached != null && _lanDirectEndpointUsable(cached)) return cached;
+    if (cached != null &&
+        _isCableContact(contact.deviceId) &&
+        _cableIdentityMatches(contact) &&
+        _lanDirectEndpointUsable(cached)) {
+      return cached;
+    }
     for (final route in contact.lanRouteHints) {
       if (route.protocol == PeerRouteProtocol.udp ||
           !isValidLanDirectHost(route.host) ||
@@ -5548,6 +5563,9 @@ class MessengerController extends ChangeNotifier {
     }
     final sender = _groupMemberContact(group, envelope.senderDeviceId);
     if (sender == null || sender.accountId != envelope.senderAccountId) return;
+    final cableOwner = _contactApprovalGeneration;
+    final cableView = _deviceListViews[group.groupId];
+    final cableEpoch = cableView?.epoch;
     final decoded = jsonDecode(
       await _crypto.decryptMessage(contact: sender, envelope: envelope),
     );
@@ -5561,6 +5579,15 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     if (decoded is Map<String, dynamic>) {
+      if (decoded['type'] == 'cable_probe') {
+        if (!identical(cableOwner, _contactApprovalGeneration) ||
+            !identical(cableView, _deviceListViews[group.groupId]) ||
+            cableEpoch != cableView?.epoch) {
+          return;
+        }
+        _handleGroupCableProbe(group, sender, envelope, decoded);
+        return;
+      }
       if (decoded['version'] == 1 &&
           decoded['groupId'] == group.groupId &&
           (decoded['type'] == 'poke' ||
@@ -9290,6 +9317,7 @@ class MessengerController extends ChangeNotifier {
             ]
           : [..._snapshot.hiddenChatNetworks, network],
     );
+    if (network == 'matrix' && !shown) _matrixClient?.retireNotifications();
     await _saveSnapshotSilently(notify: true);
   }
 
@@ -11739,230 +11767,10 @@ class MessengerController extends ChangeNotifier {
   Future<void> _restoreTransferSessionsAndCleanAttachments(
     bool Function() current,
   ) async {
-    final root = await _attachmentRoot();
-    if (!current()) return;
-    final cacheDir = Directory(p.join(root.path, 'cache'));
-    final spoolDir = Directory(p.join(root.path, 'spool'));
-    final scheduledDir = Directory(p.join(root.path, 'scheduled'));
-    final partialDir = Directory(p.join(root.path, 'partial'));
-    await Future.wait(<Future<void>>[
-      cacheDir.create(recursive: true),
-      spoolDir.create(recursive: true),
-      scheduledDir.create(recursive: true),
-      partialDir.create(recursive: true),
-    ]);
-    if (!current()) return;
-
-    // Attachment v2 is a deliberate hard cut-over. Completed history and
-    // cache files remain readable, but a v1 partial cannot be made safe under
-    // the v2 nonce/journal rules. Mark its bubble canceled, remove only the
-    // app-owned partial/spool and retain any original user-selected source.
-    final legacyIncomplete = _snapshot.transferSessions
-        .where(
-          (session) =>
-              session.attachment.protocolVersion < 2 &&
-              session.state != TransferState.completed &&
-              session.state != TransferState.canceled,
-        )
-        .toList(growable: false);
-    if (legacyIncomplete.isNotEmpty) {
-      for (final session in legacyIncomplete) {
-        final peerId = session.peerDeviceIds.firstOrNull;
-        if (peerId != null && session.messageId.isNotEmpty) {
-          _updateMessageState(
-            peerId,
-            session.messageId,
-            DeliveryState.canceled,
-          );
-        }
-        if (session.sourceKind != TransferSourceKind.originalPath &&
-            session.relativePath.isNotEmpty) {
-          final ownedPath = p.normalize(
-            p.join(root.path, session.relativePath),
-          );
-          if (isContainedPath(root.path, ownedPath)) {
-            try {
-              final file = File(ownedPath);
-              if (await file.exists() && current()) await file.delete();
-            } catch (_) {}
-          }
-        }
-        if (!current()) return;
-        appendDebugLog(
-          'Canceled legacy attachment ${session.id} during protocol-v2 migration; resend required.',
-        );
-      }
-      final legacyIds = legacyIncomplete.map((entry) => entry.id).toSet();
-      _snapshot = _snapshot.copyWith(
-        transferSessions: _snapshot.transferSessions
-            .where((entry) => !legacyIds.contains(entry.id))
-            .toList(growable: false),
-      );
-      await _saveSnapshotSilently(notify: false);
-      if (!current()) return;
-    }
-
-    // Both the pre-v2 id-based name and the v2 content-addressed name are
-    // legitimate references. A prior startup janitor only knew about the id
-    // form and could delete a completed v2 cache entry on the next launch.
-    final names = <String, String>{};
-    String cacheName(String hash) => names.putIfAbsent(
-      hash,
-      () => attachmentStorageKey('sha256:$hash'),
-    );
-
-    Map<String, Map<String, int>> indexCache() {
-      final keys = <String, Map<String, int>>{};
-      void add(AttachmentDescriptor file) {
-        (keys[attachmentStorageKey(file.id)] ??= {})[file.id] = file.sizeBytes;
-        if (file.fileHashBase64.isNotEmpty) {
-          (keys[cacheName(file.fileHashBase64)] ??= {})[file.id] = file.sizeBytes;
-        }
-      }
-
-      void include(ChatMessage message) {
-        if (message.attachment case final file?) add(file);
-      }
-
-      for (final conversation in _snapshot.conversations) {
-        conversation.messages.forEach(include);
-      }
-      // The chats a device gave up when it joined an account stay readable.
-      _archivedMessages.forEach(include);
-      _retainedDeltaAttachments.forEach(add);
-      return keys;
-    }
-
-    // Empty caches need neither filename hashing nor a history-wide index.
-    late final cacheAttachmentIds = indexCache();
-    final verifiedSizes = <String, int>{};
-    // A canceled send may have stopped between saving and removing its
-    // private copy. Do not retain it forever or touch another owner's path.
-    final retiredSpools = <String>{};
-    final referencedInternalPaths = <String>{};
-    for (final session in _snapshot.transferSessions) {
-      if (session.relativePath.isEmpty) continue;
-      final path = p.normalize(p.join(root.path, session.relativePath));
-      if (session.state == TransferState.canceled &&
-          session.recipientBinding != null &&
-          _ownsTransferSpool(session)) {
-        retiredSpools.add(path);
-      } else {
-        referencedInternalPaths.add(path);
-      }
-    }
-    referencedInternalPaths.addAll({
-      for (final entry in _snapshot.scheduledMessages)
-        if (entry.state != ScheduledMessageState.sent &&
-            entry.state != ScheduledMessageState.canceled &&
-            entry.attachmentPath != null &&
-            entry.attachmentPath!.isNotEmpty)
-          p.normalize(p.join(root.path, entry.attachmentPath!)),
-    });
-
-    await _copyFromLegacyAttachmentRoot(
-      root, cacheDir, () => cacheAttachmentIds.keys, current,
-    );
-    if (!current()) return;
-    // File times are the real clock's, whatever this controller is told.
-    final graceStart = DateTime.now().subtract(_unreferencedAttachmentGrace);
-    Future<void> cleanDirectory(
-      Directory directory, {
-      required bool cache,
-    }) async {
-      // A shared cache name proves neither completion nor the length
-      // expected by each referencing message. Stat once per stored file.
-      final pending = <Future<void>>[];
-      final keys = <(String, int)>[];
-      final ids = <String>[];
-      Future<void> checkBatch() async {
-        final valid = await CacheInventory.check(directory.path, keys);
-        if (!current()) return;
-        for (var i = 0; i < valid.length; i++) {
-          if (valid[i] == 1) {
-            _locallyAvailableAttachments.add(ids[i]);
-            verifiedSizes[keys[i].$1] = keys[i].$2;
-          }
-        }
-        keys.clear();
-        ids.clear();
-      }
-
-      Future<void> check(File file, Map<String, int> references) async {
-        final info = await file.stat();
-        if (!current() || info.type != FileSystemEntityType.file) return;
-        for (final entry in references.entries) {
-          if (info.size == entry.value) {
-            _locallyAvailableAttachments.add(entry.key);
-            verifiedSizes[p.basename(file.path)] = info.size;
-          }
-        }
-      }
-
-      await for (final entity in directory.list(followLinks: false)) {
-        if (!current()) return;
-        if (entity is! File) continue;
-        final normalized = p.normalize(entity.path);
-        final basename = p.basename(entity.path);
-        final keep = cache
-            ? cacheAttachmentIds.containsKey(basename)
-            : referencedInternalPaths.contains(normalized);
-        // A file no message names is kept for a while: it may belong to a
-        // message the vault had not saved yet when the app last stopped.
-        final recent =
-            !keep &&
-            !retiredSpools.contains(normalized) &&
-            !basename.endsWith('.tmp') &&
-            await entity
-                .lastModified()
-                .then((at) => at.isAfter(graceStart))
-                .catchError((Object _) => false);
-        if (!current()) return;
-        if (recent) continue;
-        if (!keep || basename.endsWith('.tmp')) {
-          try {
-            await entity.delete();
-          } catch (_) {}
-        } else if (cache && CacheInventory.isNative) {
-          for (final entry in cacheAttachmentIds[basename]!.entries) {
-            keys.add((basename, entry.value));
-            ids.add(entry.key);
-            if (keys.length == CacheInventory.limit) {
-              await checkBatch();
-              if (!current()) return;
-            }
-          }
-        } else if (cache) {
-          pending.add(check(entity, cacheAttachmentIds[basename]!));
-          if (pending.length == 8) {
-            await Future.wait(pending);
-            pending.clear();
-          }
-        }
-      }
-      if (pending.isNotEmpty) await Future.wait(pending);
-      if (keys.isNotEmpty && current()) await checkBatch();
-    }
-
-    await cleanDirectory(cacheDir, cache: true);
-    if (!current()) return;
-    await cleanDirectory(spoolDir, cache: false);
-    if (!current()) return;
-    await cleanDirectory(scheduledDir, cache: false);
-    if (!current()) return;
-    await cleanDirectory(partialDir, cache: false);
-    if (!current()) return;
-    // Pre-hardening caches stored attacker-controlled ids directly under the
-    // root. They are never trusted as paths after v2; remove regular files
-    // left there while preserving the managed subdirectories above.
-    await for (final entity in root.list(followLinks: false)) {
-      if (!current()) return;
-      if (entity is File) {
-        try {
-          await entity.delete();
-        } catch (_) {}
-      }
-    }
+    final inventory = await _prepareAttachmentInventory(current);
+    if (inventory == null || !current()) return;
+    final root = inventory.root;
+    final partialDir = inventory.partial;
 
     final retainedSessions = <TransferSession>[];
     var restoredSessionsChanged = false;
@@ -12230,50 +12038,7 @@ class MessengerController extends ChangeNotifier {
       await _saveSnapshotSilently(notify: false);
       if (!current()) return;
     }
-    // One history walk supplies both the retained IDs and the hashes for
-    // missing records. The first live message takes precedence over archives.
-    if (_snapshot.attachmentCacheReferences.isEmpty &&
-        _locallyAvailableAttachments.isEmpty) {
-      await _evictManagedCacheIfNeeded(root, cacheName, current, verifiedSizes);
-      return;
-    }
-    final hashes = <String, String>{};
-    void remember(ChatMessage message) {
-      final file = message.attachment;
-      if (file != null) hashes.putIfAbsent(file.id, () => file.fileHashBase64);
-    }
-
-    for (final conversation in _snapshot.conversations) {
-      conversation.messages.forEach(remember);
-    }
-    _archivedMessages.forEach(remember);
-    for (final file in _retainedDeltaAttachments) {
-      hashes.putIfAbsent(file.id, () => file.fileHashBase64);
-    }
-    final existing = _snapshot.attachmentCacheReferences;
-    final retained = existing
-        .where((entry) => hashes.containsKey(entry.attachmentId))
-        .toList();
-    var cacheReferencesChanged = retained.length != existing.length;
-    final known = {for (final record in retained) record.attachmentId};
-    for (final id in _locallyAvailableAttachments) {
-      if (known.contains(id)) continue;
-      final hash = hashes[id];
-      if (hash == null || hash.isEmpty) continue;
-      retained.add(AttachmentCacheReference(
-        attachmentId: id,
-        fileHashBase64: hash,
-        lastAccessedAt: _now().toUtc(),
-      ));
-      cacheReferencesChanged = true;
-    }
-    if (cacheReferencesChanged) {
-      _snapshot = _snapshot.copyWith(attachmentCacheReferences: retained);
-    }
-    await _evictManagedCacheIfNeeded(root, cacheName, current, verifiedSizes);
-    if (cacheReferencesChanged && current()) {
-      await _saveSnapshotSilently(notify: false);
-    }
+    await _finishAttachmentInventory(inventory, current);
   }
 
   /// Debug transfer authorizations and result completers are intentionally
@@ -13868,7 +13633,10 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(
       identity: me.copyWith(notificationsEnabled: enabled),
     );
-    if (!enabled) _telegramService?.retireNotifications();
+    if (!enabled) {
+      _telegramService?.retireNotifications();
+      _matrixClient?.retireNotifications();
+    }
     if (enabled) {
       await _platformBridge.requestNotificationPermission();
     }
@@ -14158,6 +13926,7 @@ class MessengerController extends ChangeNotifier {
     }
     _snapshot = _snapshot.copyWith(identity: me.copyWith(connectivity: prefs));
     _reviewRetainedPermissions();
+    _reviewCablePermissions();
     if (!_automaticEmailAllowed) _automaticChatmail = null;
     if (_xmppSetup case final setup?) {
       if (!_carrierAllowed(TransportKind.xmpp) ||
@@ -14346,6 +14115,7 @@ class MessengerController extends ChangeNotifier {
     if (!prefs.carryForContact) _withdrawForwards((id) => id == deviceId);
     _snapshot = _snapshot.copyWith(contacts: contacts);
     _reviewRetainedPermissions(peerId: deviceId);
+    _reviewCablePermissions(peerId: deviceId);
     await _persist('Routing preferences updated for ${contacts[index].alias}.');
     _resumeInboundWithoutFileRoute(deviceId);
     if (global != null &&
@@ -16191,8 +15961,14 @@ class MessengerController extends ChangeNotifier {
       (entry) => entry.deviceId == contact.deviceId,
     );
     if (index < 0) return;
+    final previous = contacts[index];
     contacts[index] = contact;
     _snapshot = _snapshot.copyWith(contacts: contacts);
+    if (!previous.sameRecipientAs(contact) ||
+        previous.canSendOutbound != contact.canSendOutbound ||
+        previous.accountKeysDiffer != contact.accountKeysDiffer) {
+      _cable?.forgetDevice(contact.deviceId);
+    }
     if (_anyInboundWithoutFileRoute) {
       _resumeInboundWithoutFileRoute(contact.deviceId);
     }
@@ -18991,286 +18767,8 @@ class MessengerController extends ChangeNotifier {
     await _saveSnapshotSilently(notify: false, debounce: true);
   }
 
-  Future<void> evictAttachment(String attachmentId) async {
-    final owner = appModeOwner;
-    if (owner == null) throw StateError('The profile is no longer active.');
-    final before = _snapshot;
-    final mailbox = _deltaLifetime;
-    final descriptor = attachmentDescriptorFor(attachmentId);
-    if (descriptor == null) return;
-    final hash = descriptor.fileHashBase64;
-    final sameContent = <String>{
-      attachmentId,
-      if (hash.isNotEmpty) ...[
-        for (final conversation in _snapshot.conversations)
-          for (final message in conversation.messages)
-            if (message.attachment?.fileHashBase64 == hash) message.attachment!.id,
-        for (final file in _retainedDeltaAttachments)
-          if (file.fileHashBase64 == hash) file.id,
-      ],
-    };
-    final protected = _snapshot.attachmentCacheReferences.any(
-      (entry) =>
-          (sameContent.contains(entry.attachmentId) ||
-              (hash.isNotEmpty && entry.fileHashBase64 == hash)) &&
-          (entry.keepOffline || entry.explicitlySaved),
-    );
-    final active = _snapshot.transferSessions.any(
-      (entry) =>
-          sameContent.contains(entry.id) &&
-          entry.state != TransferState.completed &&
-          entry.state != TransferState.canceled &&
-          entry.state != TransferState.failed,
-    );
-    if (protected) {
-      throw StateError(
-        'This attachment is saved or marked Keep offline and cannot be evicted.',
-      );
-    }
-    if (_archiveHoldsAttachment(attachmentId, descriptor.fileHashBase64)) {
-      throw StateError(
-        'This file belongs to an archive of old chats and cannot be evicted.',
-      );
-    }
-    if (active) {
-      final activeStates = _snapshot.transferSessions
-          .where(
-            (entry) =>
-                sameContent.contains(entry.id) &&
-                entry.state != TransferState.completed &&
-                entry.state != TransferState.canceled &&
-                entry.state != TransferState.failed,
-          )
-          .map((entry) => '${entry.id}:${entry.state.name}')
-          .join(', ');
-      throw StateError(
-        'This attachment still has an active transfer session ($activeStates).',
-      );
-    }
-    // Resolve the original file without migrating it. A shared hash may
-    // have been pinned while the filesystem operations were in flight.
-    final root = await _attachmentRoot();
-    File file(String key) =>
-        File(p.join(root.path, 'cache', attachmentStorageKey(key)));
-    var cache = file(attachmentId);
-    if (hash.isNotEmpty) {
-      final managed = file('sha256:$hash');
-      if (await managed.exists()) cache = managed;
-    }
-    final exists = await cache.exists();
-    bool current() =>
-        identical(owner, appModeOwner) &&
-        identical(mailbox, _deltaLifetime) &&
-        identical(before.conversations, _snapshot.conversations) &&
-        identical(before.linkArchives, _snapshot.linkArchives) &&
-        identical(before.networkChats['deltaChat'], _snapshot.networkChats['deltaChat']) &&
-        identical(before.carrierAccounts['deltaChatProfiles'],
-            _snapshot.carrierAccounts['deltaChatProfiles']) &&
-        identical(before.transferSessions, _snapshot.transferSessions) &&
-        identical(before.attachmentCacheReferences, _snapshot.attachmentCacheReferences);
-    if (!current()) {
-      throw StateError('Attachment references changed. Check the file again.');
-    }
-    if (exists) await cache.delete();
-    if (!identical(owner, appModeOwner)) return;
-    for (final id in sameContent) {
-      _locallyAvailableAttachments.remove(id);
-      _assembledAttachments.remove(id);
-    }
-    await _saveSnapshotSilently(notify: true);
-  }
-
-  int get _managedCacheLimitBytes => !kIsWeb && Platform.isAndroid
-      ? 2 * 1024 * 1024 * 1024
-      : 10 * 1024 * 1024 * 1024;
-
-  Duration get _managedCacheMaximumAge => !kIsWeb && Platform.isAndroid
-      ? const Duration(days: 30)
-      : const Duration(days: 90);
-
-  Future<void> _evictManagedCacheIfNeeded(
-    Directory root,
-    String Function(String hash) cacheName,
-    bool Function() current,
-    Map<String, int> verifiedSizes,
-  ) async {
-    final cache = Directory(p.join(root.path, 'cache'));
-    final groupsCache = Directory(p.join(root.path, 'groups'));
-    if (!await cache.exists() && !await groupsCache.exists()) return;
-    final now = _now().toUtc();
-    // Index once per sweep. Shared content keeps all its protections.
-    Map<String, List<AttachmentCacheReference>> recordsByName() {
-      final records = <String, List<AttachmentCacheReference>>{};
-      for (final record in _snapshot.attachmentCacheReferences) {
-        records.putIfAbsent(cacheName(record.fileHashBase64), () => [])
-            .add(record);
-      }
-      return records;
-    }
-
-    late final references = recordsByName();
-    // The files of the archived old chats are never evicted, whatever their
-    // age, the cache size or the free space.
-    late final archivedKeys = <String>{
-      for (final message in _archivedMessages)
-        if (message.attachment case final attachment?) ...[
-          attachmentStorageKey(attachment.id),
-          if (attachment.fileHashBase64.isNotEmpty)
-            cacheName(attachment.fileHashBase64),
-        ],
-    };
-    final candidates =
-        <
-          ({
-            File? file,
-            Directory? groupDirectory,
-            String? groupEventId,
-            int size,
-            DateTime lastAccess,
-            Set<String> ids,
-          })
-        >[];
-    var total = 0;
-    if (await cache.exists()) {
-      await for (final entity in cache.list(followLinks: false)) {
-        if (entity is! File) continue;
-        if (!current()) return;
-        final name = p.basename(entity.path);
-        final known = verifiedSizes[name];
-        final matching = references[name] ?? const <AttachmentCacheReference>[];
-        // Reuse a length observed by this sweep only. Entries without an
-        // access record still need their file time for the age policy.
-        final stat = known == null || matching.isEmpty ? await entity.stat() : null;
-        if (!current()) return;
-        final size = stat?.size ?? known!;
-        total += size;
-        if (archivedKeys.contains(name)) continue;
-        final ids = matching.map((entry) => entry.attachmentId).toSet();
-        final protected = matching.any(
-          (entry) => entry.keepOffline || entry.explicitlySaved,
-        );
-        final active = _snapshot.transferSessions.any(
-          (entry) =>
-              ids.contains(entry.id) &&
-              entry.state != TransferState.completed &&
-              entry.state != TransferState.canceled &&
-              entry.state != TransferState.failed,
-        );
-        if (protected || active) continue;
-        final lastAccess = matching.isEmpty
-            ? stat!.modified.toUtc()
-            : matching
-                  .map((entry) => entry.lastAccessedAt)
-                  .reduce((left, right) => left.isAfter(right) ? left : right);
-        candidates.add((
-          file: entity,
-          groupDirectory: null,
-          groupEventId: null,
-          size: size,
-          lastAccess: lastAccess,
-          ids: ids,
-        ));
-      }
-    }
-
-    // Group stores are rooted at groups/<event-id>/<manifest-hash>. Keep
-    // each manifest directory together so an eviction cannot leave a partial
-    // provider cache advertising stale pieces.
-    if (await groupsCache.exists()) {
-      await for (final eventEntity in groupsCache.list(followLinks: false)) {
-        if (!current()) return;
-        if (eventEntity is! Directory) continue;
-        final eventId = p.basename(eventEntity.path);
-        await for (final manifestEntity in eventEntity.list(
-          followLinks: false,
-        )) {
-          if (!current()) return;
-          if (manifestEntity is! Directory) continue;
-          var size = 0;
-          var hasCompleteFile = false;
-          await for (final child in manifestEntity.list(
-            recursive: true,
-            followLinks: false,
-          )) {
-            if (!current()) return;
-            if (child is! File) continue;
-            size += (await child.stat()).size;
-            if (p.basename(child.path) == 'complete') {
-              hasCompleteFile = true;
-            }
-          }
-          // A directory without a completed whole-file artifact is a
-          // resumable partial download or provider cache. Keep it through
-          // startup eviction even before its runtime session is restored.
-          if (size == 0 || !hasCompleteFile) continue;
-          final session = _groupFileSessions[eventId];
-          final state = session?.download.state;
-          final verified = session?.download.verifiedBytes ?? 0;
-          final active =
-              session != null &&
-              (state == GroupFileDownloadState.checking ||
-                  state == GroupFileDownloadState.downloading ||
-                  (verified > 0 &&
-                      state != GroupFileDownloadState.complete &&
-                      state != GroupFileDownloadState.failed));
-          if (active) continue;
-          final modified = (await manifestEntity.stat()).modified.toUtc();
-          total += size;
-          candidates.add((
-            file: null,
-            groupDirectory: manifestEntity,
-            groupEventId: eventId,
-            size: size,
-            lastAccess: modified,
-            ids: const <String>{},
-          ));
-        }
-      }
-    }
-    candidates.sort(
-      (left, right) => left.lastAccess.compareTo(right.lastAccess),
-    );
-    if (!current()) return;
-    final capacity = await _storageCapacityProvider(root.path);
-    final reserve = capacity == null
-        ? 0
-        : (capacity.totalBytes * _storageReserveFraction).ceil();
-    var projectedFree = capacity?.freeBytes ?? (1 << 62);
-    for (final candidate in candidates) {
-      if (!current()) return;
-      final expired =
-          now.difference(candidate.lastAccess) > _managedCacheMaximumAge;
-      final overLimit = total > _managedCacheLimitBytes;
-      final belowReserve = projectedFree < reserve;
-      if (!expired && !overLimit && !belowReserve) continue;
-      try {
-        if (candidate.groupDirectory case final groupDirectory?) {
-          final eventId = candidate.groupEventId;
-          final session = eventId == null ? null : _groupFileSessions[eventId];
-          if (session != null) {
-            await session.evict();
-            if (!current()) return;
-            if (eventId != null) _groupFileReservations.remove(eventId);
-          } else if (await groupDirectory.exists() && current()) {
-            await groupDirectory.delete(recursive: true);
-          }
-        } else if (candidate.file case final file?) {
-          if (await file.exists() && current()) await file.delete();
-        }
-        if (!current()) return;
-        total -= candidate.size;
-        projectedFree += candidate.size;
-        for (final id in candidate.ids) {
-          _locallyAvailableAttachments.remove(id);
-          _assembledAttachments.remove(id);
-        }
-      } catch (error) {
-        final location =
-            candidate.file?.path ?? candidate.groupDirectory?.path ?? root.path;
-        appendDebugLog('Cache eviction failed for $location: $error');
-      }
-    }
-  }
+  Future<void> evictAttachment(String attachmentId) =>
+      _evictAttachment(attachmentId);
 
   void _closeRemovedOutbound(String id) {
     final state = _outboundAttachments.remove(id);
@@ -19278,59 +18776,6 @@ class MessengerController extends ChangeNotifier {
     unawaited(state.closeFile().catchError((Object error) {
       appendDebugLog('Retiring an attachment failed: ${error.runtimeType}');
     }));
-  }
-
-  Future<void> _deleteAttachmentArtifacts(
-    String attachmentId, {
-    _OutboundAttachmentState? outbound,
-    _InboundAttachmentState? inbound,
-  }) async {
-    _locallyAvailableAttachments.remove(attachmentId);
-    final owner = _contactApprovalGeneration;
-    try {
-      final retiring = [
-        if (inbound != null) inbound.closeFile(),
-        if (outbound != null) outbound.closeFile(),
-      ];
-      _clearOwnServing(attachmentId: attachmentId, retiring: retiring);
-      if (retiring.isNotEmpty) await Future.wait(retiring);
-      if (!identical(owner, _contactApprovalGeneration)) return;
-      final root = await _attachmentRoot();
-      if (!identical(owner, _contactApprovalGeneration)) return;
-      final key = attachmentStorageKey(attachmentId);
-      final candidates = <String>{
-        p.join(root.path, 'cache', key),
-        p.join(root.path, 'cache', '$key.tmp'),
-        p.join(root.path, 'spool', '$key.bin'),
-        p.join(root.path, 'spool', '$key.bin.tmp'),
-        p.join(root.path, 'partial', '$key.part'),
-      };
-      final descriptor = attachmentDescriptorFor(attachmentId);
-      final hash = descriptor?.fileHashBase64;
-      if (hash != null && hash.isNotEmpty && _cacheReferenceCount(hash) <= 1) {
-        candidates.add(
-          p.join(root.path, 'cache', attachmentStorageKey('sha256:$hash')),
-        );
-      }
-      final session = _transferSessionById(attachmentId);
-      if (session != null && session.relativePath.isNotEmpty) {
-        candidates.add(p.join(root.path, session.relativePath));
-      }
-      if (_archivedMessageForAttachment(attachmentId) != null) {
-        // The same message is also in an archive: its cache file stays.
-        candidates.remove(p.join(root.path, 'cache', key));
-        candidates.remove(p.join(root.path, 'cache', '$key.tmp'));
-      }
-      for (final path in candidates) {
-        if (!isContainedPath(root.path, path)) continue;
-        final file = File(path);
-        if (await file.exists() && identical(owner, _contactApprovalGeneration)) {
-          await file.delete();
-        }
-      }
-    } catch (error) {
-      appendDebugLog('Attachment cleanup failed for $attachmentId: $error');
-    }
   }
 
   // Resolve only the identities the owner reviewed. A refreshed alias or
@@ -19609,34 +19054,8 @@ class MessengerController extends ChangeNotifier {
   /// not still be an active member; the UI should require [leaveGroup]
   /// first. No wire envelope is sent — remote members already see the
   /// local user as left from the prior membership update.
-  Future<void> removeGroupFromList(String groupId) async {
-    final group = _requireGroup(groupId);
-    final me = _requireIdentity();
-    if (group.hasActiveMember(me.deviceId)) {
-      throw ArgumentError('Leave the group before removing it from your list.');
-    }
-    if (group.localRemovedAt != null) {
-      return;
-    }
-    final updated = group.copyWith(localRemovedAt: _now());
-    final conversations = _snapshot.conversations
-        .where(
-          (conversation) =>
-              !(conversation.kind == ConversationKind.group &&
-                  conversation.id == groupId),
-        )
-        .toList();
-    final groups = List<GroupRecord>.from(_snapshot.groups);
-    final index = groups.indexWhere((g) => g.groupId == groupId);
-    if (index != -1) {
-      groups[index] = updated;
-    }
-    _snapshot = _snapshot.copyWith(
-      groups: groups,
-      conversations: conversations,
-    );
-    await _persist('Removed group ${updated.title} from your list.');
-  }
+  Future<void> removeGroupFromList(String groupId) =>
+      _removeGroupFromList(groupId);
 
   /// Owner-only. Hands ownership of [groupId] to [newOwnerDeviceId]; the
   /// previous owner is demoted to admin and stays in the group. Throws
@@ -21084,7 +20503,7 @@ class MessengerController extends ChangeNotifier {
       'Connectivity changed ($label) — kicking active transfers + polling.',
     );
     unawaited(noteNetwork(label));
-    _cable?.note(LinkEventSource.connectivity);
+    _cable?.note(LinkEventSource.connectivity, networkNotified: true);
     _routeHealthTracker.clearBackoffWindows();
     _reconsiderRelayPolls();
     _irohPauses.clear();
@@ -26897,7 +26316,9 @@ class MessengerController extends ChangeNotifier {
     final cert = own ? accountDevices?.deviceFor(sender.deviceId) : null;
     final link = cert == null ? null : _captureHistoryPeer(cert);
     bool authorized() =>
-        owner != null && cert != null &&
+        turn != null &&
+        owner != null &&
+        cert != null &&
         _historyPeerCurrent(sender.deviceId, link) &&
         _historyDispatchCurrent(owner, sender, cert) &&
         state.accepted && _ownTransferAllowed(state) &&
@@ -27486,7 +26907,7 @@ class MessengerController extends ChangeNotifier {
     // source any more (the other places that clear or trim the set need no
     // change).
     state.sources.reconcile(state.requestedInFlight);
-    final choose = state.sources.planWindow();
+    var choose = state.sources.planWindow(paths: _ownPullPaths(state));
     final requests = <Future<void>>[];
     while (true) {
       final next = state.nextUnrequestedIndex();
@@ -27524,6 +26945,10 @@ class MessengerController extends ChangeNotifier {
       }
       if (target.ownDevice && !_ownTransferAllowed(state)) {
         state.requestedInFlight.removeAll(state.sources.remove(source));
+        continue;
+      }
+      if (target.ownDevice && !_paceOwnPull(state, source, next)) {
+        choose = state.sources.planWindow(paths: _ownPullPaths(state, blocked: source));
         continue;
       }
       state.requestedInFlight.add(next);
@@ -27613,12 +27038,19 @@ class MessengerController extends ChangeNotifier {
       state.wakeups.clear();
       return;
     }
-    final wait = state.sources.nextHedgeIn(allowed: _allowBlockHedges);
+    final wait = state.sources.nextHedgeIn(
+      allowed: _allowBlockHedges,
+      paths: _ownPullPaths(state, hedge: true),
+    );
     state.wakeups.scheduleHedge(wait, () {
       if (!active()) return;
       _refreshRelayProviders(state);
       state.sources.reconcile(state.requestedInFlight);
-      final hedges = state.sources.takeHedges(allowed: _allowBlockHedges);
+      final hedges = state.sources.takeHedges(
+        allowed: _allowBlockHedges,
+        paths: _ownPullPaths(state, hedge: true),
+        admit: (index, source) => _paceOwnPull(state, source, index),
+      );
       for (final (index, source) in hedges) {
         if (source.route == SourceRoute.retained) {
           unawaited(_fetchRetainedBlock(state, source, index));
@@ -27683,7 +27115,8 @@ class MessengerController extends ChangeNotifier {
     // for the scheduled retry. A failed digest gets a tracked fresh turn.
     if (askAgain &&
         source.route == SourceRoute.peer &&
-        (!sender.ownDevice || _ownTransferAllowed(state))) {
+        (!sender.ownDevice ||
+            (_ownTransferAllowed(state) && _paceOwnPull(state, source, index)))) {
       state.requestedInFlight.add(index);
       state.sources.begin(index, source);
       await _askSourceForBlock(state, source, sender, index);
@@ -28064,8 +27497,14 @@ class MessengerController extends ChangeNotifier {
         !state.accepted ||
         state.awaitingAcceptance ||
         state.partialPath == null ||
-        (state.fromOwnDevice && !_ownTransferAllowed(state))) {
+        (state.fromOwnDevice && !_ownTransferAllowed(state)) ||
+        (state.fromOwnDevice &&
+            state.awaitingOwnPull &&
+            !state.sources.hasRequests &&
+            !state.retryFinalCheckpoint)) {
       state.retryTimer?.cancel();
+      state.retryTimer = null;
+      state.nextRetryAt = null;
       return;
     }
     state.retryTimer?.cancel();
@@ -28073,7 +27512,7 @@ class MessengerController extends ChangeNotifier {
       attempt: state.retryAttempts,
       blockBytes: state.descriptor.chunkSize,
       window: _inboundWindowFor(state.descriptor.chunkSize),
-      bytesPerSecond: state.bytesPerSecond,
+      bytesPerSecond: _ownPullRetryRate(state),
     );
     state.nextRetryAt = DateTime.now().toUtc().add(delay);
     state.retryTimer = (inboundRetryTimerForTesting ?? Timer.new)(delay, () {
@@ -30105,17 +29544,8 @@ class MessengerController extends ChangeNotifier {
               ? max(incoming.profileRevision, existing?.profileRevision ?? 0)
               : existing?.profileRevision ?? 0,
         );
-    // localRemovedAt is local-only state. The wire payload never carries it,
-    // so a routine inbound update would otherwise wipe a prior local removal.
-    // Preserve the existing flag, unless the update re-adds the local user
-    // as an active member — in that case let the group reappear in the UI.
-    final preserved = existing?.localRemovedAt;
-    final shouldClear =
-        preserved != null && enriched.hasActiveMember(me.deviceId);
-    final merged = preserved == null || shouldClear
-        ? enriched.copyWith(clearLocalRemovedAt: true)
-        : enriched.copyWith(localRemovedAt: preserved);
-    _upsertGroup(merged);
+    _upsertGroup(enriched, membershipUpdate: true);
+    final merged = _requireGroup(enriched.groupId);
     if (merged.localRemovedAt == null) {
       _ensureGroupConversation(merged);
     }
@@ -32716,6 +32146,7 @@ class MessengerController extends ChangeNotifier {
         checkCurrent: send.check,
       );
       send.check();
+      final deletionRevision = send.row.remoteDeletionRevision;
       final route = await _deliverRetry(
         contact: contact,
         envelope: envelope,
@@ -32745,6 +32176,9 @@ class MessengerController extends ChangeNotifier {
         return true;
       }
       send.check();
+      // A matching deletion arrived while this attempt was handed off.
+      // Let the receipt reconcile the result of that in-flight store.
+      if (deletionRevision != send.row.remoteDeletionRevision) return true;
       // Handing it to a forwarder says nothing about reaching them.
       if (!route.forwarded) _reachability.noteAvailablePath(contact.deviceId);
       final state = route.kind == PeerRouteKind.lan && !route.forwarded
@@ -32805,15 +32239,14 @@ class MessengerController extends ChangeNotifier {
     final send = _TextSend(this, contact, message, groupId: group.groupId);
     try {
       send.check();
-      // Admitted by a record whose author was revoked since: nothing new goes
-      // there until the owner's record answers.
-      if (group.memberAccounts.isNotEmpty) {
-        final excluded = await _groupHistory.devicesAdmittedByRevoked(
-          group.groupId,
-        );
-        if (excluded.contains(contact.deviceId)) return true;
-        send.check();
-      }
+      final allowed = await _groupHistory.authorizeTextDelivery(
+        group,
+        message,
+        contact.deviceId,
+      );
+      if (allowed == null) return true;
+      send.groupCurrent = allowed;
+      send.check();
       _noteOutboundAttempt(contact.deviceId, message.id);
       final envelope = await _outboxEnvelope(
         contact,
@@ -34428,15 +33861,17 @@ class MessengerController extends ChangeNotifier {
       contact,
       contentClassOfEnvelope(envelope.kind, fileSizeBytes: fileSizeBytes),
     );
-    final candidateRoutes =
-        dedupePeerEndpoints(_candidateRoutesForContact(contact))
-            .where((route) => _legacyRouteAllowed(route, effective, policies))
-            .where((_) => allowLegacyRoutes)
-            .where(
-              (route) => allowRelayedPaths || route.kind != PeerRouteKind.relay,
-            )
-            .where((route) => !skipLegacyKinds.contains(route.kind))
-            .toList(growable: false);
+    // Rank the same snapshot used for actual dispatch. A route excluded
+    // by this envelope's policy cannot hold back a permitted alternative.
+    final candidateRoutes = allowLegacyRoutes
+        ? [
+            for (final route in _candidateRoutesForContact(contact))
+              if ((allowRelayedPaths || route.kind != PeerRouteKind.relay) &&
+                  !skipLegacyKinds.contains(route.kind) &&
+                  _legacyRouteAllowed(route, effective, policies))
+                route,
+          ]
+        : const <PeerEndpoint>[];
     final canTryRegistry =
         _transportRegistry != null &&
         policies.values.any(
@@ -34449,12 +33884,7 @@ class MessengerController extends ChangeNotifier {
         'Connectivity is disabled for ${contact.alias} — no allowed routes.',
       );
     }
-    final preferredRoutes = _preferredRoutesForContact(contact)
-        .where(
-          (route) =>
-              candidateRoutes.any((entry) => entry.routeKey == route.routeKey),
-        )
-        .toList(growable: false);
+    final preferredRoutes = _preferredDeliveryRoutes(candidateRoutes, effective);
     Object? lastError;
     var sendMayHaveStarted = false;
     _DeliveryRoute? deliveredVia;
@@ -35700,7 +35130,9 @@ class MessengerController extends ChangeNotifier {
       deviceId: contact.deviceId,
       transportIdentity: contact.irohEndpointId,
       identityPinned: contact.hasPinnedIrohIdentity,
-      directAddresses: _cable != null && _cableLinksActive
+      directAddresses: _cable != null &&
+              _cableLinksActive &&
+              _cableIdentityMatches(contact)
           ? _cable!.irohHints(
               deviceId: contact.deviceId,
               stored: contact.directInternetRouteHints,
@@ -36108,129 +35540,23 @@ class MessengerController extends ChangeNotifier {
 
   List<PeerEndpoint> _preferredRoutesForContact(ContactRecord contact) {
     final effective = _effectiveTransports(contact);
-    final candidateRoutes =
-        dedupePeerEndpoints(_candidateRoutesForContact(contact))
-            .where((route) => _routeAllowedByTransports(route, effective))
-            .where(_routeHealthTracker.isEligibleNow)
-            .toList(growable: false);
-    final hasNonRelayCandidate = candidateRoutes.any(
-      (route) => route.kind != PeerRouteKind.relay,
-    );
-    final recentSuccessRoutes =
-        candidateRoutes
-            .where(
-              (route) =>
-                  _routeHealthTracker.hasRecentRouteSuccess(route) &&
-                  (!hasNonRelayCandidate || route.kind != PeerRouteKind.relay),
-            )
-            .toList(growable: false)
-          ..sort((left, right) {
-            final leftAt = _routeHealthTracker.lastSuccessAt(left);
-            final rightAt = _routeHealthTracker.lastSuccessAt(right);
-            if (leftAt == null && rightAt == null) {
-              return 0;
-            }
-            if (leftAt == null) {
-              return 1;
-            }
-            if (rightAt == null) {
-              return -1;
-            }
-            return rightAt.compareTo(leftAt);
-          });
-    final hasUntestedNonRelay = candidateRoutes.any(
-      (route) =>
-          route.kind != PeerRouteKind.relay &&
-          !_routeHealthTracker.hasRecentRouteSuccess(route) &&
-          !_routeHealthTracker.hasFreshHealthyCache(route),
-    );
-    final cachedHealthyRoutes =
-        candidateRoutes
-            .where((route) {
-              if (_routeHealthTracker.hasRecentRouteSuccess(route) ||
-                  !_routeHealthTracker.hasFreshHealthyCache(route)) {
-                return false;
-              }
-              if (hasUntestedNonRelay && route.kind == PeerRouteKind.relay) {
-                return false;
-              }
-              return true;
-            })
-            .toList(growable: false)
-          ..sort((left, right) {
-            final kindCompare = _routeHealthTracker
-                .kindDeliveryPriority(left)
-                .compareTo(_routeHealthTracker.kindDeliveryPriority(right));
-            if (kindCompare != 0) {
-              return kindCompare;
-            }
-            final leftHealth = _routeHealthTracker.healthMap[left.routeKey];
-            final rightHealth = _routeHealthTracker.healthMap[right.routeKey];
-            return _routeHealthTracker.compareHealth(
-              leftHealth ??
-                  PeerRouteHealth(
-                    route: left,
-                    available: false,
-                    latency: null,
-                    checkedAt: DateTime.fromMillisecondsSinceEpoch(
-                      0,
-                      isUtc: true,
-                    ),
-                  ),
-              rightHealth ??
-                  PeerRouteHealth(
-                    route: right,
-                    available: false,
-                    latency: null,
-                    checkedAt: DateTime.fromMillisecondsSinceEpoch(
-                      0,
-                      isUtc: true,
-                    ),
-                  ),
-            );
-          });
-    // Any eligible LAN route is unconditionally preferred, even when it
-    // hasn't been exercised inside the recent-success window or the
-    // fresh-cache TTL. LAN cost is zero, latency is sub-millisecond, and
-    // the user expects messages to flow over LAN when both peers are on
-    // the same network. The recent-success / cached-healthy gates above
-    // only matter for choosing among non-LAN tiers (direct internet,
-    // relay). Without this short-circuit, a >30s pause on LAN would
-    // route the next message through relay even though the LAN path is
-    // perfectly healthy.
-    final eligibleLanRoutes = candidateRoutes
-        .where((route) => route.kind == PeerRouteKind.lan)
-        .toList(growable: false);
-    final eligibleNonLanRoutes = candidateRoutes
-        .where((route) => route.kind != PeerRouteKind.lan)
-        .toList(growable: false);
-    final preferred = <PeerEndpoint>[];
-    final seenKeys = <String>{};
-    // When the contact prefers online and both transports are allowed,
-    // non-LAN routes come first — including not-yet-exercised ones, mirroring
-    // the LAN-first short-circuit. Otherwise the default LAN-first order.
-    final order =
-        effective.lan &&
-            effective.online &&
-            effective.preferred == RoutingPreference.online
-        ? <PeerEndpoint>[
-            ...eligibleNonLanRoutes,
-            ...eligibleLanRoutes,
-            ...recentSuccessRoutes,
-            ...cachedHealthyRoutes,
-          ]
-        : <PeerEndpoint>[
-            ...eligibleLanRoutes,
-            ...recentSuccessRoutes,
-            ...cachedHealthyRoutes,
-          ];
-    for (final route in order) {
-      if (seenKeys.add(route.routeKey)) {
-        preferred.add(route);
-      }
-    }
-    return preferred;
+    return _preferredDeliveryRoutes([
+      for (final route in _candidateRoutesForContact(contact))
+        if (_routeAllowedByTransports(route, effective)) route,
+    ], effective);
   }
+
+  List<PeerEndpoint> _preferredDeliveryRoutes(
+    List<PeerEndpoint> routes,
+    ({bool lan, bool online, RoutingPreference preferred}) effective,
+  ) => DeliveryRoutes.preferred(
+    routes,
+    _routeHealthTracker,
+    now: _now(),
+    onlineFirst: effective.lan &&
+        effective.online &&
+        effective.preferred == RoutingPreference.online,
+  );
 
   Future<PeerRouteHealth> _checkRouteHealth(
     PeerEndpoint route, {
@@ -36838,7 +36164,7 @@ class MessengerController extends ChangeNotifier {
     return _withRelayScoringTieBreak(
       dedupePeerEndpoints([
         // A cable the contact proved itself on is the most direct way.
-        ...?_cable?.candidateRoutes(contact.deviceId),
+        ..._cableRoutesFor(contact),
         ...contact.prioritizedRouteHints,
         ..._lanRediscoveryRoutesForContact(contact),
       ]),
@@ -38629,35 +37955,20 @@ class MessengerController extends ChangeNotifier {
     );
   }
 
-  void _ensureGroupConversation(GroupRecord group) {
-    final conversations = List<ConversationRecord>.from(
-      _snapshot.conversations,
-    );
-    if (conversations.any(
-      (conversation) =>
-          conversation.kind == ConversationKind.group &&
-          conversation.id == group.groupId,
-    )) {
-      return;
-    }
-    conversations.add(
-      ConversationRecord(
-        id: group.groupId,
-        kind: ConversationKind.group,
-        peerDeviceId: group.groupId,
-        messages: const [],
-        lastReadAt: _now(),
-      ),
-    );
-    _snapshot = _snapshot.copyWith(conversations: conversations);
-  }
+  void _ensureGroupConversation(GroupRecord group) =>
+      _ensureVisibleGroupConversation(group);
 
-  void _upsertGroup(GroupRecord given) {
-    // Member accounts' effective devices are resolved on every update.
-    final group = _resolveAccountsIn(given);
+  void _upsertGroup(GroupRecord given, {bool membershipUpdate = false}) {
+    // Resolve effective devices before deciding local visibility.
+    final resolved = _resolveAccountsIn(given);
     final groups = List<GroupRecord>.from(_snapshot.groups);
     final index = groups.indexWhere(
-      (candidate) => candidate.groupId == group.groupId,
+      (candidate) => candidate.groupId == resolved.groupId,
+    );
+    final group = _preserveGroupVisibility(
+      index < 0 ? null : groups[index],
+      resolved,
+      membershipUpdate: membershipUpdate,
     );
     if (index == -1) {
       groups.add(group);
@@ -39543,6 +38854,10 @@ class MessengerController extends ChangeNotifier {
 
   final Map<String, Future<SecretKey>> _carrierKeys = {};
 
+  bool get _matrixNoticesVisible =>
+      appMode == AppMode.matrixOnly ||
+      (appMode == AppMode.both && showsChatNetwork('matrix'));
+
   void _createMatrixTransport() {
     if (!_matrixCarrierEnabled || _matrixTransport != null) return;
     _matrixInteractiveChange = null;
@@ -39559,6 +38874,22 @@ class MessengerController extends ChangeNotifier {
         ),
         api: api,
         store: _vaultStore.matrixClientStore,
+        notificationsAllowed: () =>
+            current() &&
+            _matrixNoticesVisible &&
+            (identity?.notificationsEnabled ?? true) &&
+            !_notificationWhileInFront,
+        showNotification: (id, silent, group) =>
+            _platformBridge.showMessageNotification(
+              title: 'Conest',
+              body: _notificationLabels.notificationNewMessage,
+              conversationId: id,
+              silent: silent ||
+                  (identity?.quietHours.quietAt(_now().toLocal()) ?? false),
+              group: group,
+            ),
+        dismissNotification: (id) =>
+            _platformBridge.dismissMessageNotification(conversationId: id),
         onSession: (value) => current()
             ? _storeMatrixClientSession(value)
             : Future<void>.value(),
@@ -42555,6 +41886,7 @@ class MessengerController extends ChangeNotifier {
   FastSyncConsent? _fastSyncConsent;
   Object _fastNetworkTurn = Object();
   final SyncPacer _syncPacer = SyncPacer();
+  SyncPacer _ownPullPacer = SyncPacer();
   Timer? _pacedPageWake;
   final _pacedPageRetries = Set<PendingAckDelivery>.identity();
 
@@ -43165,6 +42497,7 @@ class MessengerController extends ChangeNotifier {
     timer?.cancel();
     _retireHistoryRequests();
     _syncPacer.clear();
+    _ownPullPacer.clear();
   }
 
   void _noteSeenForOwnDevices(String chatId, String messageId) {
@@ -43723,21 +43056,7 @@ class MessengerController extends ChangeNotifier {
 
   /// Whether this device takes part in [group]: a member, or showing it
   /// through another of this account's devices (its gateway).
-  bool isActiveInGroup(GroupRecord group) {
-    final me = identity;
-    if (me == null) return false;
-    if (group.localRemovedAt != null ||
-        group.removedDeviceIds.contains(me.deviceId)) {
-      return false;
-    }
-    if (group.hasActiveMember(me.deviceId)) return true;
-    if (_hasGroupAccount(group)) return false;
-    final via = group.mirroredVia;
-    return via != null &&
-        !group.isDissolved &&
-        group.hasActiveMember(via) &&
-        ownDevices.any((device) => device.deviceId == via);
-  }
+  bool isActiveInGroup(GroupRecord group) => _participatesInGroup(group);
 
   /// The groups this device passes on to the account's other devices.
   List<GroupRecord> get _groupsToMirror {
@@ -43745,7 +43064,10 @@ class MessengerController extends ChangeNotifier {
     if (me == null) return const [];
     return [
       for (final group in _snapshot.groups)
-        if (group.hasActiveMember(me.deviceId) && !group.isDissolved) group,
+        if (group.localRemovedAt == null &&
+            group.hasActiveMember(me.deviceId) &&
+            !group.isDissolved)
+          group,
     ].take(_maxMirroredGroups).toList();
   }
 
@@ -43758,6 +43080,7 @@ class MessengerController extends ChangeNotifier {
       !listEquals(before.moderatorDeviceIds, after.moderatorDeviceIds);
 
   void _syncGroupStateToMirrors(GroupRecord group) {
+    if (group.localRemovedAt != null) return;
     final me = identity;
     if (me == null || !group.hasActiveMember(me.deviceId)) return;
     _syncToOwnDevices({
@@ -47252,6 +46575,7 @@ final class _TextSend {
   final ContactRecord? linked;
   final String? groupId;
   final _SendingTextRow row;
+  bool Function()? groupCurrent;
 
   void retain() {
     row.sending++;
@@ -47290,7 +46614,7 @@ final class _TextSend {
     final id = contact.deviceId;
     if (groupId case final chat?) {
       final group = controller._groupById(chat);
-      if (group == null) return false;
+      if (group == null || groupCurrent?.call() == false) return false;
       final members = group.activeMemberDeviceIds;
       return members.contains(me.deviceId) &&
           members.contains(id) &&
@@ -47339,6 +46663,8 @@ final class _TextSend {
 
 final class _SendingTextRow {
   _SendingTextRow(this.current);
+
+  int remoteDeletionRevision = 0;
 
   ChatMessage current;
   int sending = 0;
@@ -47447,6 +46773,7 @@ class _InboundAttachmentState with _AttachmentPause {
   bool accepted;
   bool recoverCheckpoint = false;
   bool retryFinalCheckpoint = false;
+  bool awaitingOwnPull = false;
   final DebugAttachmentTestSpec? debugTest;
   bool finalizing = false;
   AttachmentBlockFile? _partialHandle;
@@ -47567,6 +46894,7 @@ class _InboundAttachmentState with _AttachmentPause {
 
   /// Retire the corresponding leases even if the next refill is gated.
   void resetBlockRequests({bool routesChanged = false}) {
+    awaitingOwnPull = false;
     wakeups.clear();
     requestedInFlight.clear();
     if (routesChanged) {

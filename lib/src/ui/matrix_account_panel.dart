@@ -518,6 +518,24 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
                 ),
               ],
             ),
+          if (client != null &&
+              client.supportsNotifications &&
+              client.sessionIncarnation != null)
+            SwitchListTile(
+              key: const ValueKey('matrix-notifications'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Matrix message notifications'),
+              subtitle: const Text(
+                'While Matrix is syncing, show a private alert on this device. Names and messages stay hidden.',
+              ),
+              value: client.notificationsEnabled,
+              onChanged: _busy
+                  ? null
+                  : (value) => _run(
+                      account,
+                      () => client.setNotificationsEnabled(_login!, value),
+                    ),
+            ),
           if (client != null && client.signedIn)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,

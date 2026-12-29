@@ -5,7 +5,12 @@ import 'models.dart' show PendingAckDelivery, PendingAckKind;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
 export 'conversation_membership_plan.dart'
-    show MembershipAction, planMembershipRetry, changeMembershipTicket;
+    show
+        MembershipAction,
+        planMembershipRetry,
+        changeMembershipTicket,
+        GroupAccess,
+        groupAccess;
 export 'conversation_read_through.dart' show ReadThrough;
 export 'conversation_retry_plan.dart'
     show TextRetry, DuplicateReceipt, planTextRetry, planDuplicateReceipt;

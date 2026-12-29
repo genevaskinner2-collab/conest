@@ -25,6 +25,7 @@ mod contacts;
 mod conversation;
 mod conversation_json;
 mod conversation_preferences;
+mod delivery_routes;
 mod departure;
 mod discord;
 mod forwarding;

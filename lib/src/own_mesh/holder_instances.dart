@@ -47,9 +47,39 @@ extension HolderInstances on TransportRegistry {
   /// any asynchronous carrier shutdown. Session disposal stays local.
   void clearLocalHolders() => _retireHeldAccounts();
 
+  /// Target only unspent private turns for this link. A second grant
+  /// issued while an older decision was being saved remains independent.
+  void withdrawQueuedHolders(
+    bool Function(String peer) removed, {
+    bool destinations = false,
+    Object? previousChoice,
+  }) {
+    bool affected(HolderTurn holder) {
+      final route = holder._route;
+      if (route == null ||
+          (previousChoice != null &&
+              !identical(previousChoice, route.choice))) {
+        return false;
+      }
+      return removed(route.peer) || (destinations && removed(route.recipient));
+    }
+
+    for (final registration in _registrations.values) {
+      registration._withdraw(affected);
+    }
+    for (final instance in _heldAccounts?.values ?? const <_HeldAccount>[]) {
+      instance.registration._withdraw(affected);
+    }
+  }
+
   void _retireHeldAccounts([TransportKind? kind]) {
     _holderTurn++;
-    if (kind == null) _holderScope = Object();
+    if (kind == null) {
+      _holderScope = Object();
+      for (final registration in _registrations.values) {
+        registration._withdraw((_) => true);
+      }
+    }
     _heldAccounts?.removeWhere((key, entry) {
       if (kind != null && kind != key.$1) return false;
       entry.registration._retired = true;
@@ -173,6 +203,7 @@ extension HolderInstances on TransportRegistry {
   HolderTurn? holderTurn(
     TransportInstanceKey key, {
     required bool Function() authorized,
+    ({String peer, String recipient, Object choice})? privateRoute,
   }) {
     final registration = registrationFor(key);
     if (registration == null ||
@@ -198,6 +229,7 @@ extension HolderInstances on TransportRegistry {
       budget,
       connection,
       _heldAccounts?[key]?.account.authorized,
+      privateRoute,
     );
     return turn.current ? turn : null;
   }
@@ -206,7 +238,7 @@ extension HolderInstances on TransportRegistry {
 /// The account limiter checks this immediately before spending a queued
 /// turn. A revoked device must not consume a healthy chat's next slot.
 final class _HolderWait extends LimiterWaitProbe {
-  _HolderWait(this.turn);
+  _HolderWait(this.turn) : super(ownerWaits: turn.registration._pending);
   final HolderTurn turn;
 
   @override
@@ -225,6 +257,7 @@ final class HolderTurn {
     this._budget,
     this.connection,
     this._issuer,
+    this._route,
   );
   final TransportRegistry _registry;
   final Object _profile;
@@ -233,9 +266,10 @@ final class HolderTurn {
   final NetworkLimiter? _budget;
   final HolderConnection? connection;
   final bool Function()? _issuer;
+  final ({String peer, String recipient, Object choice})? _route;
   bool _queued = false;
   bool _cancelled = false;
-  _HolderWait? _wait;
+  LimiterWaitProbe? _wait;
 
   bool get current {
     if (_valid()) return true;

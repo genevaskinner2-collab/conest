@@ -27,6 +27,8 @@ import 'courier_chat.dart';
 import 'linked_text.dart';
 import 'route_visibility.dart';
 
+part 'matrix_thread_screen.dart';
+
 String _mediaFailure(BuildContext context, Object error) {
   final labels = l10nOf(context);
   final limit = RegExp(
@@ -366,6 +368,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   int? _renderedRevision;
   bool _readScheduled = false;
   MatrixTimelineItem? _replyTo;
+  MatrixThreadReply? _thread;
   MatrixTimelineItem? _editing;
   int? _editingRevision;
   int? _replyRevision;
@@ -423,6 +426,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _retry = null;
     _composer.clear();
     _replyTo = null;
+    _thread = null;
     _editing = null;
     _editingRevision = null;
     _replyRevision = null;
@@ -795,7 +799,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     if (body.isEmpty) return;
     final editing = _editing;
     final reply = _replyTo;
-    if (((editing != null || reply != null) &&
+    final thread = _thread;
+    if (thread?.current(_client.loadedTimeline(widget.roomId)) == false ||
+        ((editing != null || reply != null) &&
             !identical(_targetRoom, _client.roomIncarnation(widget.roomId))) ||
         (editing != null &&
             (!_actionsFor(editing).contains(MessageAction.edit) ||
@@ -817,7 +823,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         widget.roomId,
         body,
         editing: editing?.eventId,
-        replyTo: reply?.eventId,
+        replyTo: thread == null ? reply?.eventId : null,
+        thread: thread,
         retry: _retry,
         draft: _draft,
       );
@@ -834,6 +841,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           (identical(_composer.value, draft) || unchanged) &&
           identical(_editing, editing) &&
           identical(_replyTo, reply) &&
+          identical(_thread, thread) &&
           ((editing == null && reply == null) ||
               identical(_client.loadedTimeline(widget.roomId), timeline))) {
         final restore = editing != null ? _beforeEdit : null;
@@ -841,6 +849,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         setState(() {
           _beforeEdit = null;
           _replyTo = null;
+          _thread = null;
           _editing = null;
           _editingRevision = null;
           _replyRevision = null;
@@ -895,13 +904,14 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   }
 
   Future<void> _attach(Object generation) async {
-    if (_sending || !_canAct(generation)) return;
+    if (_sending || _thread != null || !_canAct(generation)) return;
     final client = _client;
     final roomId = widget.roomId;
     bool current() {
       final state = WidgetsBinding.instance.lifecycleState;
       return (state == null || state == AppLifecycleState.resumed) &&
           _canAct(generation) &&
+          _thread == null &&
           client.room(roomId)?.invited == false;
     }
 
@@ -1043,12 +1053,17 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     final roomAtOpen = _client.roomIncarnation(widget.roomId);
     final timelineAtOpen = _client.loadedTimeline(widget.roomId);
     final userAtOpen = _client.userId;
+    final startThread =
+        _client.supportsThreads &&
+        item.canStartThread &&
+        timelineAtOpen?.thread(item.eventId) == null;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             if (available.contains(MessageAction.react))
               Padding(
@@ -1067,8 +1082,21 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             if (available.contains(MessageAction.reply))
               ListTile(
                 leading: const Icon(Icons.reply),
-                title: Text(l10nOf(context).menuReply),
+                title: Text(
+                  item.threadRoot == null
+                      ? l10nOf(context).menuReply
+                      : _client.supportsThreads
+                      ? 'Reply in thread'
+                      : 'Reply in room',
+                ),
                 onTap: () => Navigator.pop(context, 'reply'),
+              ),
+            if (startThread && available.contains(MessageAction.reply))
+              ListTile(
+                key: const ValueKey('matrix-thread-start'),
+                leading: const Icon(Icons.forum_outlined),
+                title: const Text('Start thread'),
+                onTap: () => Navigator.pop(context, 'thread'),
               ),
             if (available.contains(MessageAction.copyText))
               ListTile(
@@ -1101,7 +1129,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     );
     if (choice == null || !mounted) return;
     final action = switch (choice) {
-      'reply' => MessageAction.reply,
+      'reply' || 'thread' => MessageAction.reply,
       'edit' => MessageAction.edit,
       'copy' => MessageAction.copyText,
       'forward' => MessageAction.forwardTextToConest,
@@ -1123,6 +1151,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
     try {
       switch (choice) {
+        case 'thread':
+          if (startThread && timelineAtOpen?.thread(item.eventId) == null) {
+            _startReply(item, inThread: true);
+          }
         case 'reply':
           _startReply(item);
         case 'edit':
@@ -1134,6 +1166,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
             _replyRevision = null;
             _targetRoom = _client.roomIncarnation(widget.roomId);
             _replyTo = null;
+            _thread = null;
             _composer.text = item.body;
           });
         case 'copy':
@@ -1156,9 +1189,33 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
-  void _startReply(MatrixTimelineItem item) {
+  void _startReply(
+    MatrixTimelineItem item, {
+    bool inThread = false,
+    MatrixThreadReply? selected,
+  }) {
+    if (_sending) return;
+    final timeline = _client.loadedTimeline(widget.roomId);
+    if (timeline == null) return;
+    final threaded =
+        selected != null ||
+        inThread ||
+        (item.threadRoot != null && _client.supportsThreads);
+    final thread =
+        selected ??
+        (threaded ? MatrixThreadReply.select(timeline, item) : null);
+    if (threaded &&
+        (!_client.supportsThreads ||
+            thread == null ||
+            !thread.current(timeline))) {
+      _show(
+        'The original thread message is unavailable. Try loading earlier messages.',
+      );
+      return;
+    }
     setState(() {
       _retry = null;
+      _thread = thread;
       _replyTo = item;
       if (_editing != null) _composer.text = _beforeEdit ?? '';
       _beforeEdit = null;
@@ -1167,6 +1224,51 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       _replyRevision = item.contentRevision;
       _targetRoom = _client.roomIncarnation(widget.roomId);
     });
+  }
+
+  Future<void> _openThread(
+    Object generation,
+    MatrixTimeline timeline,
+    MatrixTimelineItem item,
+    int revision,
+    String root,
+  ) async {
+    final client = _client;
+    final roomId = widget.roomId;
+    bool current() =>
+        mounted &&
+        identical(generation, _viewGeneration) &&
+        _currentView &&
+        identical(client.loadedTimeline(roomId), timeline);
+    if (!_canAct(generation) ||
+        !current() ||
+        _roomDialog != null ||
+        _sending ||
+        revision != item.contentRevision ||
+        timeline.thread(root) == null) {
+      return;
+    }
+    final route = _roomDialog = MaterialPageRoute<MatrixThreadReply>(
+      builder: (_) => _MatrixThreadScreen(
+        client: client,
+        timeline: timeline,
+        rootId: root,
+        current: current,
+      ),
+    );
+    try {
+      final reply = await Navigator.of(context).push(route);
+      if (reply == null) return;
+      await route.completed;
+      if (_canAct(generation) &&
+          current() &&
+          reply.current(timeline) &&
+          _actionsFor(reply.target).contains(MessageAction.reply)) {
+        _startReply(reply.target, selected: reply);
+      }
+    } finally {
+      if (identical(_roomDialog, route)) _roomDialog = null;
+    }
   }
 
   Future<void> _searchHistory(Object generation) async {
@@ -1455,6 +1557,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                         : summary;
                   }
                   final revision = item.contentRevision;
+                  final root = item.threadRoot ?? item.eventId;
+                  final thread = item.threadRoot != null || item.canStartThread
+                      ? timeline.thread(root)
+                      : null;
                   final bubble = _MatrixBubble(
                     previousTime: row == 0 ? null : rows[row - 1].timestamp,
                     key: ValueKey((generation, item, revision)),
@@ -1467,6 +1573,18 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                     client: _client,
                     palette: palette,
                     buildFile: _fileRow,
+                    threadCount: thread?.count,
+                    onThread: thread == null
+                        ? null
+                        : () => unawaited(
+                            _openThread(
+                              generation,
+                              timeline,
+                              item,
+                              revision,
+                              root,
+                            ),
+                          ),
                     onLongPress: () =>
                         unawaited(_actions(generation, item, revision)),
                     onReact: (key) => unawaited(
@@ -1487,7 +1605,11 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
               child: Row(
                 children: [
                   Icon(
-                    _editing != null ? Icons.edit_outlined : Icons.reply,
+                    _editing != null
+                        ? Icons.edit_outlined
+                        : _thread != null
+                        ? Icons.forum_outlined
+                        : Icons.reply,
                     size: 18,
                     color: palette.primary,
                   ),
@@ -1496,6 +1618,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                     child: Text(
                       _editing != null
                           ? l10nOf(context).uiEditing3B9BA1
+                          : _thread != null
+                          ? _thread!.fallback
+                                ? 'Thread · ${_preview(_thread!.root)}'
+                                : 'Reply in thread · ${_preview(_thread!.target)}'
                           : l10nOf(context).uiReplyToValueValue666B4E(
                               (_shortName(_replyTo!.sender)).toString(),
                               (_preview(_replyTo!)).toString(),
@@ -1518,6 +1644,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                         }
                         _beforeEdit = null;
                         _replyTo = null;
+                        _thread = null;
                         _editing = null;
                         _editingRevision = null;
                         _replyRevision = null;
@@ -1578,7 +1705,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
               leading: [
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                  onPressed: _sending || _leaving
+                  onPressed: _sending || _leaving || _thread != null
                       ? null
                       : () => _attach(generation),
                   icon: const Icon(Icons.attach_file),
@@ -1717,6 +1844,8 @@ class _MatrixBubble extends StatelessWidget {
     required this.palette,
     required this.buildFile,
     required this.onLongPress,
+    required this.threadCount,
+    required this.onThread,
     required this.onReact,
   });
 
@@ -1729,6 +1858,8 @@ class _MatrixBubble extends StatelessWidget {
   final ConestPalette palette;
   final Widget Function(MatrixTimelineItem item, Color color) buildFile;
   final VoidCallback onLongPress;
+  final VoidCallback? onThread;
+  final int? threadCount;
   final ValueChanged<String> onReact;
 
   @override
@@ -1745,6 +1876,7 @@ class _MatrixBubble extends StatelessWidget {
       onMenu: onLongPress,
       plainText:
           quoted == null &&
+          onThread == null &&
           item.kind == MatrixItemKind.text &&
           item.body.length <= 2048 &&
           item.reactions.isEmpty,
@@ -1769,6 +1901,14 @@ class _MatrixBubble extends StatelessWidget {
               ),
             ),
           _content(context, foreground, meta),
+          if (onThread != null)
+            TextButton.icon(
+              key: ValueKey('matrix-thread-${item.eventId}'),
+              onPressed: onThread,
+              style: TextButton.styleFrom(foregroundColor: foreground),
+              icon: const Icon(Icons.forum_outlined, size: 16),
+              label: Text('Thread · $threadCount'),
+            ),
           if (item.reactions.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 4),

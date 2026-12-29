@@ -78,6 +78,7 @@ class Rig {
       },
       enabled: () => enabled,
       isKnownDevice: knownDevices.contains,
+      groupAuthority: (id) => groupProofs[id],
       feedBeacon: (datagram, ifIndex) {
         beaconsFed++;
         final message =
@@ -131,6 +132,7 @@ class Rig {
   bool enabled = true;
   void Function()? beforeId;
   void Function()? beforeClock;
+  final groupProofs = <String, Object>{};
   final probes = <(String, String, String)>[];
   final confirmed = <LinkEntry>[];
   final dropped = <LinkEntry>[];
@@ -215,6 +217,14 @@ void main() {
   test('cable admission keeps authenticated paths through bounded retries', () {
     final mode = Platform.environment['CONEST_CABLE_NATIVE'];
     if (mode != null) expect(CablePolicy.isNative, mode == '1');
+    final proof = Platform.environment['CONEST_CABLE_PROOF_NATIVE'];
+    if (proof != null) expect(CablePolicy.hasNativeProof, proof == '1');
+    expect(CablePolicy.proof(0, 0, group: true).bits, 15);
+    expect(CablePolicy.proof(540000000, 0, group: true).bits, 31);
+    expect(CablePolicy.proof(600000001, 0, group: true).bits, 16);
+    expect(CablePolicy.proof(-1, 0, group: true).bits, 16);
+    expect(CablePolicy.proof(600000001, 0, group: false).bits, 29);
+    expect(CablePolicy.proof(3600000001, 0, group: false).bits, 21);
     expect(CablePolicy.probe(-1, 4, 7, false), CableProbe.queue);
     expect(CablePolicy.probe(-1, 4, 8, false), CableProbe.reject);
     expect(CablePolicy.probe(-1, 4, 7, true), CableProbe.reject);
@@ -246,6 +256,60 @@ void main() {
   }
 
   group('cable discovery lifetime', () {
+    testWidgets('a repeated listing publishes an unplug only once', (
+      tester,
+    ) async {
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final before = rig.links.revision.value;
+      final hold = rig.heldNetwork = Completer<void>();
+      rig.interfaces.interfaces = [];
+      final old = rig.links.onLinksChanged();
+      await tester.pump();
+      await rig.links.onLinksChanged();
+      expect(rig.links.revision.value, before + 1);
+      expect(rig.networkChanges, 1);
+      hold.complete();
+      await old;
+      expect(rig.links.revision.value, before + 1);
+      rig.links.dispose();
+    });
+
+    testWidgets('a USB insertion beside Wi-Fi signals Iroh exactly once', (
+      tester,
+    ) async {
+      final cable = rig.interfaces.interfaces.single;
+      const wifi = RawInterface(
+        name: 'wlan0',
+        index: 2,
+        addresses: ['192.168.10.2'],
+      );
+      rig.interfaces.interfaces = [wifi];
+      await rig.links.onLinksChanged();
+      expect(rig.networkChanges, 0);
+      rig.interfaces.interfaces = [wifi, cable];
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      expect(rig.networkChanges, 1);
+      expect(rig.probes, hasLength(1));
+      final revision = rig.links.revision.value;
+      for (var i = 0; i < 10; i++) {
+        await rig.links.onLinksChanged();
+      }
+      expect(rig.links.revision.value, revision);
+      expect(rig.networkChanges, 1);
+      expect(rig.pingSocketsOpened, 1);
+      rig.links.note(LinkEventSource.connectivity, networkNotified: true);
+      rig.interfaces.interfaces = [wifi];
+      await settle(tester);
+      expect(rig.links.probesInFlight, 0);
+      expect(rig.networkChanges, 1, reason: 'host already refreshed Iroh');
+      rig.interfaces.interfaces = [wifi, cable];
+      await rig.links.onLinksChanged();
+      expect(rig.networkChanges, 2, reason: 'later cable-only event');
+      rig.links.dispose();
+    });
+
     testWidgets('a relay still starting does not consume the cable ping', (
       tester,
     ) async {
@@ -697,6 +761,176 @@ void main() {
   });
 
   group('cable probe lifetime', () {
+    testWidgets('a beacon does not renew a stale group file or host proof', (
+      tester,
+    ) async {
+      const peer = 'dev-peer';
+      final grant = Object();
+      rig.knownDevices.clear();
+      rig.groupProofs[peer] = grant;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      bool confirm() => rig.links.onProbeReply(
+        rig.probes.last.$3,
+        peer,
+        groupProof: grant,
+        replyPorts: const LinkPorts(direct: 6767, binary: 1, iroh4: 4242),
+      );
+      expect(confirm(), isTrue);
+      final entry = rig.confirmed.single;
+      rig.now = rig.now.add(const Duration(minutes: 9));
+      for (var i = 0; i < 50; i++) {
+        expect(rig.links.candidateRoutes(peer), hasLength(2));
+        expect(rig.links.filePortsFor(entry)?.direct, 6767);
+      }
+      await settle(tester);
+      expect(rig.probes, hasLength(2));
+      rig.now = rig.now.add(const Duration(minutes: 1, microseconds: 1));
+      expect(
+        rig.links.observeBeacon(
+          deviceId: peer,
+          address: entry.address,
+          relayPort: 7667,
+          ifIndex: 7,
+        ),
+        isTrue,
+      );
+      expect(rig.links.candidateRoutes(peer), isEmpty);
+      expect(rig.links.isConfirmedAddress(peer, entry.address), isFalse);
+      expect(rig.links.filePortsFor(entry), isNull);
+      expect(rig.links.freshHostsFor(peer, healthyAt: (_) => rig.now), isEmpty);
+      expect(rig.probes, hasLength(3));
+      expect(confirm(), isTrue);
+      await settle(tester);
+      expect(rig.links.candidateRoutes(peer), hasLength(2));
+      expect(rig.links.filePortsFor(entry)?.direct, 6767);
+      expect(rig.probes, hasLength(3));
+      rig.links.dispose();
+    });
+
+    testWidgets('a group cable proof cannot become a direct contact proof', (
+      tester,
+    ) async {
+      const peer = 'dev-peer';
+      final grant = Object();
+      rig.knownDevices.clear();
+      rig.groupProofs[peer] = grant;
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final probe = rig.probes.single.$3;
+      expect(rig.links.onProbeReply(probe, peer), isFalse);
+      expect(rig.links.awaitingReply(probe, peer), isTrue);
+      expect(
+        rig.links.onProbeReply(
+          probe,
+          peer,
+          groupProof: grant,
+          replyPorts: const LinkPorts(direct: 6767, binary: 1, iroh4: 4242),
+        ),
+        isTrue,
+      );
+      final entry = rig.links.replacementFileEntry(peer)!;
+      expect(rig.links.isGroupEntry(entry), isTrue);
+      expect(rig.links.candidateRoutes(peer), hasLength(2));
+      expect(rig.links.freshHostsFor(peer).single.iroh4, 4242);
+      rig.now = rig.now.add(const Duration(seconds: 31));
+      rig.links.reprobeConfirmed();
+      final renewed = rig.probes.last.$3;
+      expect(rig.links.awaitingReply(renewed, peer), isTrue);
+      rig.groupProofs[peer] = Object();
+      expect(rig.links.awaitingReply(renewed, peer), isFalse);
+      expect(rig.links.probesInFlight, 0);
+      expect(rig.links.onProbeReply(renewed, peer, groupProof: grant), isFalse);
+      expect(rig.links.candidateRoutes(peer), isEmpty);
+      expect(rig.links.filePortsFor(entry), isNull);
+      expect(rig.links.freshHostsFor(peer), isEmpty);
+      expect(rig.links.confirmedEntries, isEmpty);
+      rig.knownDevices.add(peer);
+      expect(rig.links.candidateRoutes(peer), isEmpty);
+      expect(rig.links.isConfirmedAddress(peer, entry.address), isFalse);
+      expect(rig.links.replacementFileEntry(peer), isNull);
+      rig.links.dispose();
+    });
+
+    testWidgets('group files can retry a second proven binary cable', (
+      tester,
+    ) async {
+      const peer = 'dev-peer';
+      final grant = Object();
+      rig.knownDevices.clear();
+      rig.groupProofs[peer] = grant;
+      rig.payloadReady = false;
+      rig.interfaces.interfaces.add(
+        RawInterface(name: 'usb0', index: 8, addresses: ['169.254.10.3']),
+      );
+      await rig.links.onLinksChanged();
+      await settle(tester);
+
+      void prove(String host, int index, int port, {int binary = 1}) {
+        rig.now = rig.now.add(const Duration(seconds: 1));
+        expect(
+          rig.links.observeBeacon(
+            deviceId: peer,
+            address: host,
+            relayPort: 7667,
+            ifIndex: index,
+          ),
+          isTrue,
+        );
+        expect(
+          rig.links.onProbeReply(
+            rig.probes.last.$3,
+            peer,
+            groupProof: grant,
+            replyPorts: LinkPorts(direct: port, binary: binary),
+          ),
+          isTrue,
+        );
+      }
+
+      bool record(GroupCableFileEndpoint ep, {bool success = false}) =>
+          rig.links.recordGroupFileOutcome(
+            ep,
+            generation: 0,
+            accepted: success,
+            cooldown: const Duration(seconds: 10),
+          );
+      prove('169.254.20.2', 7, 6767);
+      final original = rig.links.groupFileEndpoint(peer)!;
+      prove('169.254.20.3', 8, 6868);
+      prove('169.254.20.4', 8, 6969, binary: 0);
+      final newer = rig.links.groupFileEndpoint(peer)!;
+      expect(newer.host, '169.254.20.3');
+      expect(newer.port, 6868);
+      expect(record(newer), isTrue);
+      expect(rig.links.groupFileEndpoint(peer), same(original));
+      expect(rig.links.isConfirmedAddress(peer, newer.host), isTrue);
+      expect(record(original, success: true), isTrue);
+      expect(record(original), isTrue);
+      expect(rig.links.groupFileEndpoint(peer), same(original));
+      rig.now = rig.now.add(const Duration(seconds: 31));
+      expect(rig.links.groupFileEndpoint(peer), same(newer));
+      rig.links.reprobeConfirmed();
+      final id = rig.probes.lastWhere((row) => row.$2 == newer.host).$3;
+      expect(
+        rig.links.onProbeReply(
+          id,
+          peer,
+          groupProof: grant,
+          replyPorts: const LinkPorts(direct: 6868, binary: 1),
+        ),
+        isTrue,
+      );
+      final renewed = rig.links.groupFileEndpoint(peer)!;
+      expect(renewed, isNot(same(newer)));
+      expect(record(newer), isFalse);
+      expect(rig.links.groupFileEndpoint(peer), same(renewed));
+      rig.groupProofs[peer] = Object();
+      expect(record(renewed), isFalse);
+      expect(rig.links.groupFileEndpoint(peer), isNull);
+      rig.links.dispose();
+    });
+
     testWidgets('a newer cable probe retires the older port correlation', (
       tester,
     ) async {
@@ -878,7 +1112,7 @@ void main() {
         expect(rig.links.candidateRoutes('dev-peer'), isEmpty);
         expect(rig.links.freshHostsFor('dev-peer'), isEmpty);
         expect(rig.dropped.single.deviceId, 'dev-peer');
-        expect(rig.networkChanges, 1);
+        expect(rig.networkChanges, change == 'replug' ? 2 : 1);
         expect(rig.probes, hasLength(2));
         expect(rig.links.onProbeReply(old, 'dev-peer'), isFalse);
         expect(rig.links.onProbeReply(rig.probes.last.$3, 'dev-peer'), isTrue);

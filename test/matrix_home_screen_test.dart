@@ -6,6 +6,7 @@ import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/matrix_service.dart';
 import 'package:conest/src/matrix_timeline.dart';
 import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/models.dart' show AppMode, IdentityRecord;
 import 'package:conest/src/ui/matrix_home_screen.dart';
 import 'package:conest/src/ui/matrix_room_screen.dart';
 import 'package:flutter/material.dart';
@@ -26,12 +27,31 @@ class _Order extends UnmodifiableListView<MatrixRoom> {
   }
 }
 
+class _AlertApi extends FakeMatrixNative {
+  _AlertApi() : super(FakeMatrixHub()) {
+    rooms = [_room('Current room')];
+  }
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String op, [
+    Map<String, Object?> parameters = const {},
+    Duration timeout = const Duration(minutes: 2),
+  ]) async {
+    if (op == 'start_sync') return {'notifications': 1};
+    return super.request(op, parameters, timeout);
+  }
+}
+
 class _Client extends MatrixClientService {
-  _Client(FakeMatrixNative native)
+  _Client(FakeMatrixNative native, {List<String>? taps})
     : super(
         api: native,
         store: () async => (path: '/store', passphrase: 'fixture'),
         onSession: (_) async {},
+        notificationsAllowed: () => true,
+        showNotification: (id, _, _) async => taps?.add(id),
+        dismissNotification: (id) async {},
       );
 
   int sorts = 0;
@@ -71,6 +91,15 @@ class _Controller extends Fake implements MessengerController {
 
   @override
   final _Client matrixClient;
+
+  @override
+  Object appModeOwner = Object();
+
+  @override
+  AppMode appMode = AppMode.matrixOnly;
+
+  @override
+  IdentityRecord? get identity => null;
 
   final _listeners = <VoidCallback>{};
 
@@ -131,6 +160,60 @@ void main() {
   final search = find.byType(TextField);
   NavigatorState navigator(WidgetTester tester) =>
       Navigator.of(tester.element(room));
+
+  for (final outcome in ['tap', 'replacement', 'profile change']) {
+    testWidgets(
+      'Matrix notification opens only the bound room after $outcome',
+      (tester) async {
+        final taps = <String>[];
+        final native = _AlertApi();
+        final client = _Client(native, taps: taps);
+        addTearDown(client.dispose);
+        await client.login();
+        final owner = _Controller(client);
+        final opened = StreamController<String>.broadcast(sync: true);
+        addTearDown(opened.close);
+        await client.setNotificationsEnabled(client.sessionIncarnation!, true);
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: MatrixHomeScreen(
+              controller: owner,
+              palette: ConestPalette(),
+              notificationOpens: opened.stream,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        native.emit({
+          'type': 'timeline',
+          'roomId': '!room:test',
+          'events': [_message(r'$new', 'Private text')],
+          'notice': {'eventId': r'$new', 'silent': false},
+        });
+        await tester.pumpAndSettle();
+        expect(taps, hasLength(1));
+        if (outcome == 'replacement') {
+          await client.login();
+        }
+        opened.add(taps.single);
+        if (outcome == 'profile change') {
+          owner.appModeOwner = Object();
+        }
+        await tester.pumpAndSettle();
+        if (outcome == 'tap') {
+          expect(find.byType(MatrixRoomScreen), findsOneWidget);
+          expect(find.text('Private text'), findsOneWidget);
+          Navigator.of(tester.element(find.byType(MatrixRoomScreen))).pop();
+          await tester.pumpAndSettle();
+          opened.add(taps.single);
+          await tester.pumpAndSettle();
+        }
+        expect(find.byType(MatrixRoomScreen), findsNothing);
+      },
+    );
+  }
 
   testWidgets(
     'Matrix home work ignores unrelated controller churn for an active login',

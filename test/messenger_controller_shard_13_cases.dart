@@ -1749,6 +1749,7 @@ void registerMessengerControllerShard13() {
         'keep': 'shared',
         'saved': 'saved',
         'expired': 'expired',
+        'replaced': 'replaced',
         'missing': 'missing',
       };
       File target(String hash) => File(p.join(
@@ -1798,12 +1799,32 @@ void registerMessengerControllerShard13() {
               ),
         ],
       );
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      var hold = false;
+      var replace = true;
       final restored = await _createController(
         relayClient: relay,
         displayName: 'Owner',
         vaultStore: vault,
         createIdentity: false,
         attachmentRootProvider: () async => root,
+        storageCapacityProvider: (_) async {
+          if (hold) {
+            hold = false;
+            entered.complete();
+            await release.future;
+            return const StorageCapacity(freeBytes: 0, totalBytes: 1000000);
+          }
+          if (replace) {
+            replace = false;
+            await target('replaced').writeAsString('new file');
+            await target('replaced').setLastModified(
+              DateTime.now().add(const Duration(minutes: 1)),
+            );
+          }
+          return const StorageCapacity(freeBytes: 800000, totalBytes: 1000000);
+        },
       );
       addTearDown(restored.dispose);
       for (final id in ['alias', 'keep', 'saved', 'missing']) {
@@ -1819,6 +1840,21 @@ void registerMessengerControllerShard13() {
       expect(restored.cacheReferenceFor('gone'), isNull);
       expect(restored.attachmentAvailableLocally('expired'), isFalse);
       expect(await target('expired').exists(), isFalse);
+      expect(await target('replaced').readAsString(), 'new file');
+
+      // Pin a formerly evictable file during the low-space observation.
+      // The reference publication wins even when the owner is unchanged.
+      hold = true;
+      final reload = restored.initialize(requireUnlock: true);
+      try {
+        await entered.future.timeout(const Duration(seconds: 5));
+        await restored.setAttachmentKeepOffline('missing', true);
+      } finally {
+        release.complete();
+        await reload;
+      }
+      expect(await target('missing').readAsString(), 'missing');
+      expect(restored.attachmentKeptOffline('missing'), isTrue);
     });
 
     test('the startup sweep keeps a recent file no message names, for a '
@@ -1843,6 +1879,11 @@ void registerMessengerControllerShard13() {
         ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 8)));
       final unfinished = File(p.join(cache.path, '${'c' * 64}.tmp'))
         ..writeAsBytesSync([7]);
+      final unknown = File(p.join(cache.path, 'notes.tmp'))
+        ..writeAsBytesSync([8])
+        ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 8)));
+      final other = File(p.join(root.path, 'note.txt'))
+        ..writeAsBytesSync([9]);
       final restarted = await _createController(
         relayClient: relay,
         displayName: 'unused',
@@ -1854,6 +1895,8 @@ void registerMessengerControllerShard13() {
       expect(await recent.exists(), isTrue);
       expect(await old.exists(), isFalse);
       expect(await unfinished.exists(), isFalse);
+      expect(await unknown.readAsBytes(), [8]);
+      expect(await other.readAsBytes(), [9]);
     });
 
     test('received files are still there after a restart', () async {

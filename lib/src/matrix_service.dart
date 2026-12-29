@@ -11,6 +11,7 @@ import 'matrix_timeline.dart';
 import 'posix_permissions.dart';
 
 part 'matrix_draft.dart';
+part 'matrix_notifications.dart';
 
 /// What [MatrixClientService] needs from the native client; tests supply a
 /// fake.
@@ -42,6 +43,7 @@ final class MatrixTextAttempt {
     this.body,
     this._replyTo,
     this._editing,
+    this._thread,
     this._draftId,
   );
 
@@ -52,6 +54,7 @@ final class MatrixTextAttempt {
   final String body;
   final String? _replyTo;
   final String? _editing;
+  final MatrixThreadReply? _thread;
   bool _busy = false;
   bool _delivered = false;
 
@@ -60,7 +63,8 @@ final class MatrixTextAttempt {
 
   bool get _current =>
       identical(_session, _client.sessionIncarnation) &&
-      identical(_membership, _client.roomIncarnation(_roomId));
+      identical(_membership, _client.roomIncarnation(_roomId)) &&
+      _thread?.current(_client.loadedTimeline(_roomId)) != false;
 
   Future<String> send() async {
     if (_busy || _delivered || !_current) {
@@ -73,6 +77,7 @@ final class MatrixTextAttempt {
         body,
         replyTo: _replyTo,
         editing: _editing,
+        thread: _thread,
         transaction: _client._messageCommands ? _id : null,
       );
       _delivered = true;
@@ -247,6 +252,9 @@ class MatrixClientService extends ChangeNotifier {
     required Future<({String path, String passphrase})> Function() store,
     required Future<void> Function(Map<String, dynamic>? session) onSession,
     this.uploadPolicy,
+    this.notificationsAllowed,
+    this.showNotification,
+    this.dismissNotification,
     void Function(Map<String, dynamic> event)? onToDevice,
   }) : _api = api is MatrixProfileApi ? api.forProfile() : api,
        _store = store,
@@ -265,11 +273,77 @@ class MatrixClientService extends ChangeNotifier {
   MatrixClientState _state = MatrixClientState.signedOut;
   Map<String, dynamic>? _session;
   Object? _sessionIncarnation;
-  Object? _writingSession;
+  ({Object login, Future<void> done})? _writingSession;
   Object? _accountChange;
   Object? _revocationTurn;
   int _roomRequestSequence = 0;
   bool _messageCommands = false;
+  final bool Function()? notificationsAllowed;
+  final Future<void> Function(String id, bool silent, bool group)?
+  showNotification;
+  final Future<void> Function(String id)? dismissNotification;
+  bool _notificationSupport = false;
+  Object? _notificationChange;
+  Object? _notificationStop;
+  _MatrixNotifications? _notices;
+
+  bool get supportsNotifications =>
+      _notificationSupport &&
+      notificationsAllowed != null &&
+      showNotification != null &&
+      dismissNotification != null;
+  bool get notificationsEnabled =>
+      supportsNotifications &&
+      sessionIncarnation != null &&
+      _notificationChange == null &&
+      _notificationStop == null &&
+      _session?['localAlerts'] == true;
+
+  void retireNotifications() => _notices?.retire();
+
+  ({String roomId, Object membership, Object session})? takeNotification(
+    String token,
+  ) => _notices?.take(token);
+
+  Future<void> setNotificationsEnabled(Object login, bool enabled) async {
+    if (!supportsNotifications ||
+        _notificationChange != null ||
+        _notificationStop != null ||
+        !identical(sessionIncarnation, login) ||
+        enabled == notificationsEnabled) {
+      return;
+    }
+    _notificationChange = login;
+    if (!enabled) retireNotifications();
+    _session = _withAlerts(_session!, enabled);
+    try {
+      await _persistSession(login);
+    } catch (_) {
+      if (identical(login, sessionIncarnation)) {
+        // A failed opt-in must not take effect. A failed opt-out stays
+        // locally disabled even when the vault cannot yet be updated.
+        _session = _withAlerts(_session!, false);
+      }
+      rethrow;
+    } finally {
+      if (identical(_notificationChange, login)) {
+        _notificationChange = null;
+        _notify();
+      }
+    }
+  }
+
+  static Map<String, dynamic> _withAlerts(
+    Map<String, dynamic> session,
+    bool enabled,
+  ) {
+    if (enabled) return {...session, 'localAlerts': true};
+    if (!session.containsKey('localAlerts')) return session;
+    return Map<String, dynamic>.of(session)..remove('localAlerts');
+  }
+
+  bool _threads = false;
+  bool get supportsThreads => _threads;
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
   bool get canLeaveRoom => _reviewedLeave && sessionIncarnation != null;
@@ -397,6 +471,7 @@ class MatrixClientService extends ChangeNotifier {
 
   Object _beginLogin() {
     if (_disposed) throw StateError('Matrix is closed.');
+    retireNotifications();
     if (_state == MatrixClientState.signingIn) _retirePendingConnection();
     final owner = _accountChange = Object();
     _browserSignIn?.cancel();
@@ -523,8 +598,20 @@ class MatrixClientService extends ChangeNotifier {
   bool get browserSignInPending =>
       _browserOwner != null && identical(_browserOwner, _accountChange);
 
+  static String _storeName(Object? field) {
+    if (field == null || field == '') return '';
+    if (field is! String || field.length > 255 ||
+        !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(field)) {
+      throw const FileSystemException('Invalid Matrix store.');
+    }
+    return field;
+  }
+
   /// Resumes a stored session (startup, or migrating the carrier's device).
   Future<void> restore(Map<String, dynamic> session) async {
+    // Older libraries use this path directly. Refuse an invalid destination
+    // before retiring any live login or dispatching a native request.
+    _storeName(session['store']);
     final owner = _beginLogin();
     try {
       final store = await _store();
@@ -534,7 +621,20 @@ class MatrixClientService extends ChangeNotifier {
         'passphrase': store.passphrase,
         'session': session,
       });
-      if (_owns(owner)) await _started(owner, restored);
+      if (!_owns(owner)) return;
+      final alerts =
+          session['localAlerts'] == true &&
+          session['userId'] is String &&
+          session['deviceId'] is String &&
+          session['homeserver'] is String &&
+          const [
+            'userId',
+            'deviceId',
+            'homeserver',
+            'store',
+            'oauthClientId',
+          ].every((field) => session[field] == restored[field]);
+      await _started(owner, restored, alerts: alerts);
     } catch (error) {
       if (!_owns(owner)) return;
       _fail(error);
@@ -544,9 +644,18 @@ class MatrixClientService extends ChangeNotifier {
 
   // A refresh can arrive while the very first vault write is pending.
   // Keep one writer for this login and only its newest pending value.
-  Future<void> _persistSession(Object incarnation) async {
-    if (identical(_writingSession, incarnation)) return;
-    _writingSession = incarnation;
+  Future<void> _persistSession(Object incarnation) {
+    final active = _writingSession;
+    if (active != null && identical(active.login, incarnation)) {
+      return active.done;
+    }
+    final result = Completer<void>();
+    _writingSession = (login: incarnation, done: result.future);
+    result.complete(_drainSession(incarnation));
+    return result.future;
+  }
+
+  Future<void> _drainSession(Object incarnation) async {
     try {
       while (identical(incarnation, _sessionIncarnation)) {
         final value = _session!;
@@ -558,22 +667,27 @@ class MatrixClientService extends ChangeNotifier {
         if (identical(value, _session)) break;
       }
     } finally {
-      if (identical(_writingSession, incarnation)) _writingSession = null;
+      if (identical(_writingSession?.login, incarnation)) _writingSession = null;
     }
   }
 
-  Future<void> _started(Object owner, Map<String, dynamic> session) async {
+  Future<void> _started(Object owner, Map<String, dynamic> session, {
+    bool alerts = false,
+  }) async {
     // A successful new login must not expose the preceding account's rooms.
     _clearLocal();
     final incarnation = Object();
     _sessionIncarnation = incarnation;
-    _session = session;
+    _session = _withAlerts(session, alerts);
     try {
       await _persistSession(incarnation);
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       final started = await _api.request('start_sync');
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       _messageCommands = started['messageCommands'] == 1;
+      _threads = _messageCommands && started['threads'] == 1;
+      _notificationSupport = started['notifications'] == 1;
+      if (supportsNotifications) _notices = _MatrixNotifications(this);
       _directHandoffs = started['directHandoffs'] == 1;
       _reviewedLeave = started['reviewedLeave'] == 1;
       _privateRooms = started['privateRooms'] == 1;
@@ -598,7 +712,16 @@ class MatrixClientService extends ChangeNotifier {
   /// and the error is thrown; [force] drops it locally regardless.
   Future<void> signOut({bool force = false}) async {
     if (_disposed) return;
-    final owner = _accountChange = Object();
+    final owner = _notificationStop = _accountChange = Object();
+    retireNotifications();
+    try {
+      await _signOut(owner, force);
+    } finally {
+      if (identical(_notificationStop, owner)) _notificationStop = null;
+    }
+  }
+
+  Future<void> _signOut(Object owner, bool force) async {
     _browserSignIn?.cancel();
     final store = await _store();
     if (!_owns(owner)) return;
@@ -642,6 +765,11 @@ class MatrixClientService extends ChangeNotifier {
   static const Map<String, dynamic> _none = {};
 
   void _clearLocal() {
+    retireNotifications();
+    _notices = null;
+    _notificationSupport = false;
+    _notificationStop = null;
+    _notificationChange = null;
     _roomRefresh?.cancel();
     _roomRefresh = null;
     _roomRefreshPending = false;
@@ -652,6 +780,7 @@ class MatrixClientService extends ChangeNotifier {
     _pages.clear();
     _session = null;
     _messageCommands = false;
+    _threads = false;
     _directHandoffs = false;
     _reviewedLeave = false;
     _privateRooms = false;
@@ -671,10 +800,7 @@ class MatrixClientService extends ChangeNotifier {
   Future<Directory?> mediaCacheDirectory() async {
     final owner = sessionIncarnation;
     if (owner == null) return null;
-    final name = _session?['store'] as String? ?? '';
-    if (name.isNotEmpty && !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(name)) {
-      throw const FileSystemException('Invalid Matrix store.');
-    }
+    final name = _storeName(_session?['store']);
     final store = await _store();
     if (!identical(owner, sessionIncarnation)) return null;
     final login = name.isEmpty ? store.path : '${store.path}/$name';
@@ -731,6 +857,7 @@ class MatrixClientService extends ChangeNotifier {
         : null;
     _rooms..clear()..addAll(next);
     _roomIncarnations..clear()..addAll(incarnations);
+    _notices?.refresh(sequence);
     _notify();
     unawaited(_prefetchPreviews());
   }
@@ -874,6 +1001,7 @@ class MatrixClientService extends ChangeNotifier {
     String body, {
     String? replyTo,
     String? editing,
+    MatrixThreadReply? thread,
     MatrixTextAttempt? retry,
     MatrixRoomDraft? draft,
   }) {
@@ -882,7 +1010,11 @@ class MatrixClientService extends ChangeNotifier {
     if (session == null ||
         membership == null ||
         room(roomId)?.invited != false ||
-        (replyTo != null && editing != null)) {
+        (replyTo != null && editing != null) ||
+        (thread != null && (!supportsThreads ||
+            editing != null ||
+            replyTo != null ||
+            !thread.current(loadedTimeline(roomId))))) {
       throw StateError('This Matrix room is unavailable.');
     }
     if (retry != null &&
@@ -892,6 +1024,7 @@ class MatrixClientService extends ChangeNotifier {
         retry._roomId == roomId &&
         retry.body == body &&
         retry._replyTo == replyTo &&
+        identical(retry._thread, thread) &&
         retry._editing == editing) {
       return retry;
     }
@@ -899,11 +1032,12 @@ class MatrixClientService extends ChangeNotifier {
             identical(draft._client, this) &&
             draft._roomId == roomId &&
             replyTo == null &&
+            thread == null &&
             editing == null
         ? draft._retryId(body)
         : null;
     return MatrixTextAttempt._(
-      this, session, membership, roomId, body, replyTo, editing, draftId,
+      this, session, membership, roomId, body, replyTo, editing, thread, draftId,
     );
   }
 
@@ -918,8 +1052,23 @@ class MatrixClientService extends ChangeNotifier {
     String body, {
     String? replyTo,
     String? editing,
+    MatrixThreadReply? thread,
     String? transaction,
   }) {
+    if (thread != null) {
+      if (!supportsThreads || !thread.current(loadedTimeline(roomId))) {
+        throw StateError('This Matrix thread is unavailable.');
+      }
+      return _sendCommand({
+        'roomId': roomId,
+        'kind': 'thread',
+        'root': thread.root.eventId,
+        'target': thread.target.eventId,
+        'fallback': thread.fallback,
+        'body': body,
+        'transaction': ?transaction,
+      });
+    }
     if (_messageCommands) {
       return _sendCommand({
         'roomId': roomId,
@@ -1056,8 +1205,10 @@ class MatrixClientService extends ChangeNotifier {
     'height': ?height,
   }, const Duration(minutes: 10));
 
-  Future<void> markRead(String roomId, String eventId) =>
-      _api.request('read_receipt', {'roomId': roomId, 'eventId': eventId});
+  Future<void> markRead(String roomId, String eventId) {
+    _notices?.read(roomId, eventId);
+    return _api.request('read_receipt', {'roomId': roomId, 'eventId': eventId});
+  }
 
   Future<void> setRoomPriority(
     String roomId,
@@ -1282,6 +1433,7 @@ class MatrixClientService extends ChangeNotifier {
   /// Drops loaded timelines so they reload: messages that could not be
   /// decrypted before recovery or verification can be now.
   void resetTimelines() {
+    retireNotifications();
     _previewed.clear();
     _pages.clear();
     _timelines.clear();
@@ -1414,7 +1566,15 @@ class MatrixClientService extends ChangeNotifier {
           _olderFrom[roomId] = event['prevBatch'] as String?;
           _exhausted.remove(roomId);
         }
-        timeline(roomId).appendAll(events);
+        final room = timeline(roomId);
+        final notice = event['notice'];
+        final eligible =
+            event['limited'] != true &&
+            notice is Map &&
+            notice['eventId'] is String &&
+            room[notice['eventId'] as String] == null;
+        room.appendAll(events);
+        _notices?.update(roomId, eligible ? notice : null);
         _notify();
       case 'sync_error':
         final error = event['error'] as String? ?? '';
@@ -1452,11 +1612,12 @@ class MatrixClientService extends ChangeNotifier {
           _sessionIncarnation = null;
           _roomRequestSequence++;
           _roomRefresh?.cancel();
+          retireNotifications();
           _retirePendingConnection();
           _fail('The Matrix account changed. Sign in again.');
           return;
         }
-        _session = session;
+        _session = _withAlerts(session, _session?['localAlerts'] == true);
         unawaited(_persistSession(incarnation).catchError((Object _) {}));
       case 'session_revoked':
         if (_sessionIncarnation != null) unawaited(_sessionRevoked());
@@ -1474,6 +1635,7 @@ class MatrixClientService extends ChangeNotifier {
     final turn = Object();
     _revocationTurn = turn;
     _sessionIncarnation = null;
+    retireNotifications();
     _roomRequestSequence++;
     _notify();
     try {

@@ -459,6 +459,9 @@ void main() {
       );
       await native.request('oauth_abort');
 
+      final legacy = await File('${store.path}/legacy').writeAsString('legacy');
+      final sibling = await Directory('${store.path}/older').create();
+      final parked = await File('${sibling.path}/draft').writeAsString('draft');
       final session = await native.request('login_password', {
         ...storeParameters,
         'homeserver': homeserverUrl,
@@ -474,6 +477,10 @@ void main() {
       final subscription = native.events.listen(syncs.add);
       addTearDown(subscription.cancel);
       final capabilities = await native.request('start_sync');
+      if (capabilities['isolatedStores'] == 1) {
+        expect(await legacy.readAsString(), 'legacy');
+        expect(await parked.readAsString(), 'draft');
+      }
 
       final bobId =
           '@bob$suffix:${session['userId'].toString().split(':').last}';
@@ -692,7 +699,11 @@ void main() {
         contains(roomId),
       );
 
-      await native.request('logout');
+      await native.request('logout', {'storePath': store.path});
+      if (capabilities['isolatedStores'] == 1) {
+        expect(await legacy.readAsString(), 'legacy');
+        expect(await parked.readAsString(), 'draft');
+      }
       await expectLater(
         native.request('rooms'),
         throwsA(isA<MatrixClientException>()),

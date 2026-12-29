@@ -6527,6 +6527,15 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramDownloads => 'دانلودها';
 
   @override
+  String get telegramUnreadMentions => 'اشاره‌ها و پاسخ‌های خوانده‌نشده';
+
+  @override
+  String get telegramUnreadReactions => 'واکنش‌های خوانده‌نشده';
+
+  @override
+  String get telegramMarkUnread => 'علامت‌گذاری به‌عنوان خوانده‌نشده';
+
+  @override
   String get telegramLatestMessages => 'رفتن به آخرین پیام‌ها';
 
   @override

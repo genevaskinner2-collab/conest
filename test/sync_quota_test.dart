@@ -60,11 +60,65 @@ void main() {
     active.refund();
     expect(quota.usage(now, QuotaRate.steady)!.receivedHistory, 59);
     final restored = SyncQuota('owner', sealed);
-    expect(restored.usage(now, QuotaRate.steady)!.receivedHistory, greaterThan(100));
-    expect(restored.usage(now.subtract(const Duration(days: 1)), QuotaRate.steady), isNull);
+    expect(
+      restored.usage(now, QuotaRate.steady)!.receivedHistory,
+      greaterThan(100),
+    );
+    expect(
+      restored.usage(now.subtract(const Duration(days: 1)), QuotaRate.steady),
+      isNull,
+    );
     expect(SyncQuota('other', sealed).usage(now, QuotaRate.steady), isNull);
     quota.close();
     expect(quota.usage(now, QuotaRate.steady), isNull);
+  });
+
+  test('file pulls preview shared spending without touching the ledger', () {
+    const receive = QuotaFlow.receivedFile;
+    const rate = QuotaRate.file;
+    const cap = 1024 * mib;
+    const midnight = Duration(minutes: 1);
+    final tomorrow = now.add(midnight);
+    expect(quota.filePullDelay(0, now), isNull);
+    expect(quota.filePullDelay(cap + 1, now), isNull);
+    expect(quota.filePullDelay(cap, now), Duration.zero);
+    expect(quota.snapshot, isNull);
+    quota.reserve(a, files, rate, cap, now)!.commit();
+    quota.reserve(a, receive, rate, cap - 64, now)!.commit();
+    final sealed = quota.snapshot;
+    // The final 64 bytes are usable, despite another peer's prepayment.
+    expect(quota.filePullDelay(64, now), Duration.zero);
+    expect(quota.filePullDelay(65, now), midnight);
+    expect(quota.filePullDelay(cap, tomorrow), Duration.zero);
+    expect(quota.snapshot, same(sealed));
+    final restored = SyncQuota('owner', sealed);
+    expect(restored.filePullDelay(1, now), midnight);
+    expect(restored.filePullDelay(1, tomorrow), Duration.zero);
+    expect(SyncQuota('other', sealed).filePullDelay(1, tomorrow), isNull);
+    final pending = quota.reserve(b, receive, rate, 64, now)!;
+    expect(quota.filePullDelay(64, now), const Duration(seconds: 30));
+    pending.refund();
+    pending.refund();
+    expect(quota.filePullDelay(64, now), Duration.zero);
+    quota.reserve(b, receive, rate, 64, now)!.commit();
+    expect(quota.filePullDelay(1, now), midnight);
+    quota.close();
+    expect(quota.filePullDelay(1, tomorrow), isNull);
+  });
+
+  test('retired file tickets cannot keep a later day on short retries', () {
+    const cap = 1024 * mib;
+    const receive = QuotaFlow.receivedFile;
+    const rate = QuotaRate.file;
+    final tomorrow = now.add(const Duration(days: 1));
+    final old = quota.reserve(a, receive, rate, cap, now)!;
+    final live = quota.reserve(b, receive, rate, cap, tomorrow)!;
+    old.commit();
+    old.refund();
+    expect(quota.filePullDelay(1, tomorrow), const Duration(seconds: 30));
+    live.commit();
+    expect(quota.filePullDelay(1, tomorrow), const Duration(minutes: 1));
+    expect(quota.filePullDelay(1, now), const Duration(minutes: 1));
   });
 
   test('native and compatibility quota boundaries', () {

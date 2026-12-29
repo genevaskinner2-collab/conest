@@ -73,6 +73,19 @@ class _Owner extends Fake implements MessengerController {
   _Owner(TelegramClient client) : telegram = _Service(client);
   @override
   final _Service telegram;
+  final cleaned = <(String, String, bool)>[];
+  @override
+  Future<String?> withoutFileMetadata(
+    String path,
+    String name, {
+    bool acceptPartial = false,
+  }) async {
+    cleaned.add((path, name, acceptPartial));
+    return null;
+  }
+
+  @override
+  String outgoingFileName(String name) => name;
 }
 
 TelegramClient _client(_Engine engine) {
@@ -273,6 +286,29 @@ void main() {
     },
   );
 
+  testWidgets('M30 protected text cannot be translated from a stale menu', (
+    tester,
+  ) async {
+    await showDocument(tester);
+    await tester.longPress(find.text('Trip notes'));
+    await tester.pumpAndSettle();
+    final action = find.byKey(const ValueKey('telegram-translate'));
+    expect(action, findsOneWidget);
+    engine.emit({
+      '@type': 'updateChatHasProtectedContent',
+      'chat_id': 10,
+      'has_protected_content': true,
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(
+      engine.requests.where((r) => r['@type'] == 'translateText'),
+      isEmpty,
+    );
+    await leave(tester);
+  });
+
   testWidgets(
     'M30 media progress preserves caption translation only for its source',
     (tester) async {
@@ -312,7 +348,8 @@ void main() {
     'M30 media progress cannot send a picker result under a root dialog',
     (tester) async {
       await start(tester);
-      final screen = TelegramChatScreen(controller: _Owner(client), chatId: 10);
+      final owner = _Owner(client);
+      final screen = TelegramChatScreen(controller: owner, chatId: 10);
       await tester.pumpWidget(
         MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -350,17 +387,64 @@ void main() {
       gate.complete();
       await tester.pumpAndSettle();
       expect(engine.attempts, 0);
+      expect(owner.cleaned, isEmpty);
       Navigator.of(tester.element(find.text('Cover'))).pop();
       await tester.pumpAndSettle();
       expect(draft(tester), 'Pending caption');
       await tester.tap(find.byIcon(Icons.attach_file));
       await tester.pumpAndSettle();
       expect(launches, 2);
+      expect(owner.cleaned, [('/synthetic/demo.txt', 'demo.txt', false)]);
       expect(engine.attempts, 1);
       expect(draft(tester), isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('M30 confirms the selected deletion scope before sending', (
+    tester,
+  ) async {
+    await start(tester);
+    await open(tester);
+
+    Future<void> chooseDeletion(String action) async {
+      final bubble = find.byKey(const ValueKey('telegram-message-2'));
+      // A repeated hold on the text itself selects words. Hold the bubble
+      // padding to reopen the same actions after cancelling the first one.
+      await tester.longPressAt(tester.getTopLeft(bubble) + const Offset(4, 4));
+      await tester.pumpAndSettle();
+      final tile = find.byKey(ValueKey('telegram-delete-$action'));
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+    }
+
+    await chooseDeletion('me');
+    expect(find.text('Delete for me'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('telegram-cancel-delete')));
+    await tester.pumpAndSettle();
+    expect(
+      engine.requests.where((r) => r['@type'] == 'getMessageProperties'),
+      isEmpty,
+    );
+
+    await chooseDeletion('all');
+    expect(find.text('Delete for everyone'), findsOneWidget);
+    expect(
+      engine.requests.where((r) => r['@type'] == 'deleteMessages'),
+      isEmpty,
+    );
+    await tester.tap(find.byKey(const ValueKey('telegram-confirm-delete')));
+    await tester.pumpAndSettle();
+    expect(engine.requests.singleWhere((r) => r['@type'] == 'deleteMessages'), {
+      '@type': 'deleteMessages',
+      'chat_id': 10,
+      'message_ids': [2],
+      'revoke': true,
+    });
+    await leave(tester);
+  });
 
   testWidgets('M30 drafts restore per chat and send only a current reply', (
     tester,

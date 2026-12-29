@@ -40,27 +40,32 @@ extension _AttachmentDelivery on MessengerController {
       return group == null ? null : _groupMemberContact(group, peerId);
     }
 
-    Future<bool> sendOnLan() async {
+    Future<bool> sendOnLan([GroupCableFileEndpoint? alternate]) async {
       beforeHandoff();
       final live = member();
+      final expected = alternate ?? endpoint;
       final target = live == null ? null : _groupLanDirectEndpoint(live);
       if (lan == null ||
-          endpoint == null ||
+          expected == null ||
           !identical(lan, _lanDirectChannel) ||
           live == null ||
           target == null ||
-          target.host != endpoint.host ||
-          target.port != endpoint.port ||
+          target.host != expected.host ||
+          target.port != expected.port ||
+          (target is GroupCableFileEndpoint ||
+                  expected is GroupCableFileEndpoint) &&
+              !identical(target, expected) ||
           !_lanDirectEndpointUsable(target) ||
           !_effectiveTransports(live).lan ||
           !_fileBlocksAllowed(live, TransportKind.lan, sizeBytes)) {
         throw const TransportSendCancelled('Group LAN route changed.');
       }
+      final generation = target.successGeneration;
       var accepted = false;
       try {
         accepted = await lan.putAttachmentBlock(
-          host: endpoint.host,
-          port: endpoint.port,
+          host: target.host,
+          port: target.port,
           block: LanAttachmentBlock(
             attachmentId: id,
             index: 0,
@@ -75,11 +80,39 @@ extension _AttachmentDelivery on MessengerController {
         lastError = error;
       }
       beforeHandoff();
-      if (!identical(lan, _lanDirectChannel)) {
+      final latest = member();
+      if (!identical(lan, _lanDirectChannel) || latest == null) {
         throw const TransportSendCancelled('Group LAN channel retired.');
       }
+      if (target is GroupCableFileEndpoint) {
+        if (!_cableIdentityMatches(latest) ||
+            _cable?.recordGroupFileOutcome(
+                  target,
+                  generation: generation,
+                  accepted: accepted,
+                  cooldown: MessengerController._lanDirectCooldown,
+                ) !=
+                true) {
+          throw const TransportSendCancelled('Group cable proof retired.');
+        }
+        // A second authenticated address can take this immutable frame
+        // without waiting for another provider request or leaving LAN.
+        if (!accepted && alternate == null) {
+          final next = _groupCableFileEndpoint(latest);
+          if (next != null && next.host != target.host) {
+            return sendOnLan(next);
+          }
+        }
+      } else {
+        final liveTarget = _groupLanDirectEndpoint(latest);
+        if (liveTarget == null ||
+            liveTarget.host != target.host ||
+            liveTarget.port != target.port) {
+          throw const TransportSendCancelled('Group LAN channel retired.');
+        }
+        _recordLanDirectPutOutcome(peerId, expected, accepted);
+      }
       delivered = accepted;
-      _recordLanDirectPutOutcome(peerId, endpoint, accepted);
       if (!accepted) {
         appendDebugLog('Group file LAN block failed. Trying another route.');
       }

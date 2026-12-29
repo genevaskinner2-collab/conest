@@ -9,6 +9,20 @@ import 'models.dart';
 
 const groupSyncPageSize = 32;
 
+typedef _TextProof = ({
+  GroupHistoryEvent event,
+  bool Function(String recipient) allows,
+});
+
+extension GroupMessageOrder on ChatMessage {
+  bool get hasNoGroupHistoryOrder =>
+      !groupHistoryClaimed &&
+      groupHistoryEventId == null &&
+      groupHistoryAuthorDeviceId == null &&
+      groupHistorySequence == null &&
+      groupHistoryLamport == null;
+}
+
 class GroupSyncCursor {
   const GroupSyncCursor({
     required this.authorDeviceId,
@@ -332,6 +346,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       candidate = _membership.fork();
     }
     final result = await candidate.import(record);
+    validateDecision?.call();
     if (result == GroupMembershipImport.accepted) {
       // The vault is rewritten whole: only a record that pins a list the
       // vault does not hold yet waits for a save.
@@ -450,6 +465,91 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     for (final list in received) {
       if (wanted.contains(deviceListDigest(list))) _membership.lists.put(list);
     }
+  }
+
+  // Only concurrent deliveries share decryption and signature verification.
+  // Never reuse a result across attempts, even if the journal is unchanged.
+  final _textProofs =
+      <(GroupMembershipHistory, int?, String), Future<_TextProof?>>{};
+
+  Future<_TextProof?> _textProof(
+    GroupMembershipHistory history,
+    String eventId,
+  ) {
+    final key = (history, history.view?.epoch, eventId);
+    final existing = _textProofs[key];
+    if (existing != null) return existing;
+    final current = membershipGuard();
+
+    Future<_TextProof?> verify() async {
+      final rows = await journal.readEvents([eventId]);
+      if (!current() || rows.length != 1) return null;
+      final event = rows.single;
+      if (event.eventId != eventId ||
+          event.kind != GroupEventKind.message ||
+          event.authorDeviceId != localDeviceId) {
+        return null;
+      }
+      final allows = await history.forwardingAuthority(
+        event,
+        carrierDeviceId: localDeviceId,
+        originalGrant: true,
+      );
+      return allows != null && current()
+          ? (event: event, allows: allows)
+          : null;
+    }
+
+    if (_textProofs.length >= 32) return verify();
+    return _textProofs[key] = verify().whenComplete(() {
+      _textProofs.remove(key);
+    });
+  }
+
+  /// A pending message is bound to the sender and recipient grants that
+  /// were active when it was signed. A legacy row has no ordering fields
+  /// at all. Losing the event for a signed row must never downgrade it.
+  Future<bool Function()?> textAuthority(
+    GroupRecord snapshot,
+    ChatMessage message,
+    String recipient,
+    DeviceListView? expectedView,
+  ) async {
+    final history = _membership;
+    final current = projectionAuthority(expectedView);
+    final head = history.current;
+    if (current == null ||
+        head == null ||
+        !history.isActiveOrSibling(recipient) ||
+        !GroupMembershipHistory.sameMembership(
+          history.groupOf(head),
+          snapshot.signedView,
+        ) ||
+        history.groupOf(head).membershipVersion != snapshot.membershipVersion) {
+      return null;
+    }
+    final eventId = message.verifiedGroupHistoryEventId;
+    if (eventId == null) {
+      if (!message.hasNoGroupHistoryOrder ||
+          (await history.admittedByRevokedAuthors()).contains(recipient)) {
+        return null;
+      }
+    } else {
+      final proof = await _textProof(history, eventId);
+      if (!current() || proof == null) return null;
+      final event = proof.event;
+      if (event.payload['messageId'] != message.id ||
+          (message.groupHistoryAuthorDeviceId != null &&
+              message.groupHistoryAuthorDeviceId != event.authorDeviceId) ||
+          (message.groupHistorySequence != null &&
+              message.groupHistorySequence != event.sequence) ||
+          (message.groupHistoryLamport != null &&
+              message.groupHistoryLamport != event.lamport) ||
+          !proof.allows(recipient)) {
+        return null;
+      }
+    }
+    return current() ? current : null;
   }
 
   /// Keep the exact signed history used by canForward across later waits.
@@ -630,14 +730,20 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   /// Replay the local suffix that could not be verified at restore. A
   /// peer can be older than us or resume at a saved inventory cursor.
   /// Neither an empty page nor its cursor proves this suffix was repaired.
-  Future<int> _recoverRetained(GroupHistoryExchange peer, int budget) async {
+  Future<int> _recoverRetained(
+    GroupHistoryExchange peer,
+    int budget,
+    ({String? root, void Function() check})? invitation,
+  ) async {
     var pages = 0;
     while (behind) {
+      invitation?.check();
       if (++pages > budget) {
         throw StateError('History exchange work budget reached; resume later.');
       }
       final start = _restoreAfter;
       final page = await journal.readMembershipPage(afterEventId: start);
+      invitation?.check();
       if (!behind || _restoreAfter != start) continue;
       if (page.isEmpty) {
         missingLists = const [];
@@ -647,8 +753,13 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       for (final proof in page) {
         final cursor = _restoreAfter;
         if (_membership.record(proof.eventId) == null) {
-          await _fetchLists(peer, proof);
-          final result = await importMembership(proof);
+          invitation?.check();
+          await _fetchLists(peer, proof, current: invitation?.check);
+          final result = await importMembership(
+            proof,
+            validateDecision: invitation?.check,
+          );
+          invitation?.check();
           if (result == GroupMembershipImport.missingDeviceLists ||
               result == GroupMembershipImport.missingParents) {
             throw const FormatException('Peer omitted a retained dependency.');
@@ -674,8 +785,16 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     if (maxPages < 1 || maxPages > 4096) {
       throw ArgumentError('Invalid sync work budget.');
     }
-    var pages = behind ? await _recoverRetained(peer, maxPages) : 0;
+    // Every valid root is device-only and can be verified without a
+    // missing list. Refuse a different root before asking for any digest.
+    final expected = invitation?.root;
+    if (expected != null && rootId != null && expected != rootId) {
+      throw const FormatException('Group invitation root mismatch.');
+    }
+    var pages = behind ? await _recoverRetained(peer, maxPages, invitation) : 0;
+    invitation?.check();
     final progress = await journal.syncProgress(carrierDeviceId);
+    invitation?.check();
     final sameHead = progress['head'] == _membership.current?.id;
     var membershipComplete =
         invitation == null && sameHead && progress['phase'] == 'inventory';
@@ -736,6 +855,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
           throw const FormatException('Peer omitted a membership dependency.');
         }
       }
+      invitation?.check();
       if (membershipCursor == page.last.eventId) {
         throw const FormatException('Membership cursor did not advance.');
       }
@@ -743,6 +863,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       if (beforeHead != _membership.current?.id) cursor = null;
       await saveProgress();
     }
+    invitation?.check();
     membershipCursor = null;
     if (beforeHead != _membership.current?.id) cursor = null;
     await saveProgress();

@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
+
 import 'limits/network_limiter.dart';
+import 'native_library.dart';
 import 'path_stats.dart';
 import 'transport_models.dart';
 
 part 'own_mesh/holder_instances.dart';
+part 'transport_order.dart';
 
 /// Existing per-kind configurations retain a stable local identity.
 typedef TransportInstanceKey = (TransportKind, String);
@@ -274,13 +279,37 @@ class TransportRegistration {
   TransportRegistration._(this.instance, [Object? binding]) : _binding = binding ?? Object();
   final TransportInstanceKey instance;
   final Object _binding;
-  bool _retired = false;
+  final _pending = Set<LimiterWaitProbe>.identity();
+  bool _inactive = false;
+  bool get _retired => _inactive;
+  set _retired(bool value) {
+    if (!value || _inactive) return;
+    _inactive = true;
+    _withdraw();
+  }
+
+  /// Cancelling a probe synchronously removes its queued frames. Iterate
+  /// a snapshot so a second account on the same transport is unaffected.
+  void _withdraw([bool Function(HolderTurn)? matching]) {
+    if (_pending.isEmpty) return;
+    for (final probe in _pending.toList(growable: false)) {
+      final holder = switch (probe) {
+        _HolderWait(:final turn) => turn,
+        TransportAttempt() => probe._holder,
+        _ => null,
+      };
+      if (matching != null && (holder == null || !matching(holder))) continue;
+      holder?.cancel();
+      probe.abandoned = true;
+    }
+  }
 }
 
 /// One registry send. Queued carrier calls also see retirement through
 /// the same wait probe. Only private carrier sends pin a holder grant.
 final class TransportAttempt extends LimiterWaitProbe {
-  TransportAttempt._(this._registration, this._holder);
+  TransportAttempt._(this._registration, this._holder)
+    : super(ownerWaits: _registration._pending);
 
   final TransportRegistration _registration;
   final HolderTurn? _holder;
@@ -307,11 +336,14 @@ final class TransportAttempt extends LimiterWaitProbe {
       return null;
     }
     attempt._watched = true;
+    attempt._holder?._wait = attempt;
     return attempt;
   }
 }
 
 class TransportRegistry {
+  static bool get nativeOrdering => _TransportOrder.instance != null;
+
   TransportRegistry(
     Iterable<TransportAdapter> adapters, {
     DateTime Function()? now,
@@ -481,24 +513,34 @@ class TransportRegistry {
         }
       }),
     );
-    final routes = batches
-        .expand((entries) => entries)
-        .where((route) {
-          if (!route.healthy ||
-              route.instance != defaultTransportInstance(route.transport) ||
-              !_current(route.transport, discovery)) {
-            return false;
-          }
-          if (!peer.allowRelay && route.path == TransportPathKind.relayed) {
-            return false;
-          }
-          return true;
-        })
-        .toList(growable: false);
+    final discovered = [
+      for (final batch in batches)
+        for (final route in batch)
+          if (route.instance == defaultTransportInstance(route.transport) &&
+              _current(route.transport, discovery))
+            route,
+    ];
+    if (discovered.isEmpty) return discovered;
+    final now = _now();
+    final order = _TransportOrder.instance;
+    if (order != null && discovered.length <= _TransportOrder.capacity) {
+      return order.select(this, discovered, peer, policies, includeManual, now);
+    }
+    // Older native libraries and unusually large discovery results.
+    final routes = discovered.where((route) {
+      final adapter = _adapters[route.transport];
+      final policy = policies[route.transport] ?? TransportPolicy.automatic;
+      return adapter != null &&
+          route.healthy &&
+          policy != TransportPolicy.disabled &&
+          (includeManual ||
+              (policy != TransportPolicy.askBeforeUse &&
+                  !adapter.capabilities.requiresUserAction)) &&
+          (peer.allowRelay || route.path != TransportPathKind.relayed);
+    }).toList(growable: false);
     // The user's policy first; then routes that have not just failed; then
     // the kind of path (local, direct, relayed, stored); then, within a
     // kind, the measured (or expected) speed for this contact.
-    final now = _now();
     bool cooling(RouteCandidate route) =>
         statsFor(peer.deviceId, route.transport)?.coolingAt(now) ?? false;
     // A route whose account is near its rate limit goes behind routes that
@@ -608,7 +650,11 @@ class TransportRegistry {
       // Raised by the limiter while THIS send waits for its turn.
       final waiting = TransportAttempt._(registration, holder);
       // The caller's stillWanted hook can synchronously retire this route.
-      if (!_current(route.transport, discovery) ||
+      final livePolicy = policies[route.transport] ?? TransportPolicy.automatic;
+      if (livePolicy == TransportPolicy.disabled ||
+          livePolicy == TransportPolicy.askBeforeUse ||
+          adapter.capabilities.requiresUserAction ||
+          !_current(route.transport, discovery) ||
           (holder != null && !holder._claimCarrier()) ||
           !identical(adapterForRegistration(registration), adapter)) {
         continue;

@@ -275,6 +275,7 @@ class TelegramService extends ChangeNotifier {
           login.sharesPendingBatch(
             _client == null ? _pausedLogin : _client!.bridgeLogin,
           ) &&
+          chat.access(message).bridge &&
           !mods.hidden(message),
     );
   }
@@ -554,6 +555,9 @@ class TelegramService extends ChangeNotifier {
       client.onNotification = notices.update;
       client.onNotificationState = notices.recheck;
     }
+    client.onWithdrawChat = (chat) {
+      if (identical(client, _client)) _batcher?.withdrawChat(chat);
+    };
     client.onWithdrawMessage = (chat, id) {
       if (identical(client, _client)) {
         _batcher?.withdraw(chat, id);

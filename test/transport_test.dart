@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:conest/src/iroh_transport.dart';
@@ -706,6 +707,45 @@ void main() {
       TransportKind.matrix,
     ]);
   });
+
+  test('transport ranking uses the requested library', () {
+    final expected = Platform.environment['CONEST_TRANSPORT_ORDER_NATIVE'];
+    if (expected != null) {
+      expect(TransportRegistry.nativeOrdering, expected == '1');
+    }
+  });
+
+  for (final withdrawAt in ['discovery', 'handoff']) {
+    test('a policy withdrawn during $withdrawAt prevents dispatch', () async {
+      const kind = TransportKind.iroh;
+      final policies = {kind: TransportPolicy.preferred};
+      final adapter = _FakeAdapter(
+        kind: kind,
+        route: _route(kind, TransportPathKind.direct),
+        onDiscover: () async {
+          if (withdrawAt == 'discovery') {
+            policies[kind] = TransportPolicy.askBeforeUse;
+          }
+        },
+      );
+      final registry = TransportRegistry([adapter]);
+      await expectLater(
+        registry.deliverEnvelope(
+          peer: peer,
+          policies: policies,
+          envelope: _envelope(),
+          stillWanted: () {
+            if (withdrawAt == 'handoff') {
+              policies[kind] = TransportPolicy.disabled;
+            }
+            return true;
+          },
+        ),
+        throwsStateError,
+      );
+      expect(adapter.sendCount, 0);
+    });
+  }
 
   test('route payload cap skips relay without attempting it', () async {
     final relay = _FakeAdapter(

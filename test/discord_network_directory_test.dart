@@ -79,12 +79,28 @@ class _Connection extends Fake
   void close() {}
 }
 
+class _ReturningAccount extends _Connection
+    implements DiscordPersistentConnection {
+  @override
+  Future<void> Function(DiscordSavedLogin)? onVerified;
+  @override
+  Future<DiscordDirectory> resume(DiscordSavedLogin saved) async {
+    await onVerified?.call(saved);
+    return authorize(
+      saved.applicationId,
+      (_) async => throw StateError('unexpected browser request'),
+      includeConnections: false,
+    );
+  }
+}
+
 class _Directory extends Fake implements DiscordService {
-  _Directory(void Function() changed)
+  _Directory(void Function() changed, [DiscordSessionStore? store])
     : accounts = DiscordAccounts(
         canConnect: () => true,
         changed: changed,
-        connection: _Connection.new,
+        store: store,
+        connection: store == null ? _Connection.new : _ReturningAccount.new,
       );
   @override
   final DiscordAccounts accounts;
@@ -95,8 +111,10 @@ class _Directory extends Fake implements DiscordService {
 }
 
 class _Controller extends Fake implements MessengerController {
+  _Controller([this.store]);
+  final DiscordSessionStore? store;
   @override
-  late final _Directory discord = _Directory(changes.notify);
+  late final _Directory discord = _Directory(changes.notify, store);
   bool hidden = false;
   @override
   Object appModeOwner = Object();
@@ -117,6 +135,91 @@ class _Notifications extends ChangeNotifier {
 }
 
 void main() {
+  testWidgets(
+    'Discord server comparison searches old names and closes on account change',
+    (tester) async {
+      final saved = <String, Object?>{
+        'version': 1,
+        'accounts': [
+          {
+            'id': '42',
+            'application': '100000000000000001',
+            'username': 'person',
+            'connections': false,
+            'refresh': 'synthetic-grant',
+            'offline': {
+              'owner': '42',
+              'savedAt': 1234567890000,
+              'servers': [
+                {'id': '53', 'name': 'Oak'},
+                {'id': '55', 'name': 'Pine'},
+              ],
+            },
+          },
+        ],
+      };
+      final controller = _Controller(
+        DiscordSessionStore(
+          read: () => saved,
+          write: (_, _) async => throw StateError('unexpected write'),
+        ),
+      );
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      await accounts.current.resume(
+        accounts.current.selection,
+        accounts.saved.single,
+        acceptedRisk: true,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) => DiscordOAuthPanel(
+                  controller: controller,
+                  review: () async => true,
+                  visible: () => true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final compare = find.byKey(const ValueKey('discord-compare-servers'));
+      if (!DiscordDirectory.features.changes) {
+        expect(compare, findsNothing);
+        expect(find.text('View offline list'), findsOneWidget);
+        return;
+      }
+      final stale = tester.widget<TextButton>(compare).onPressed!;
+      await tester.tap(compare);
+      await tester.pumpAndSettle();
+      expect(find.text('Newly listed'), findsOneWidget);
+      expect(find.text('Renamed from Oak'), findsOneWidget);
+      expect(find.text('No longer listed'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('discord-offline-search')),
+        'oak',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Acacia'), findsOneWidget);
+      expect(find.text('Pine'), findsNothing);
+      accounts.add(accounts.current.selection);
+      await tester.pumpAndSettle();
+      stale();
+      await tester.pumpAndSettle();
+      expect(find.text('This offline list is unavailable.'), findsOneWidget);
+      expect(find.text('Acacia'), findsNothing);
+      expect(find.text('Renamed from Oak'), findsNothing);
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.offline,
+  );
+
   testWidgets(
     'standalone Discord opens the directory and resets search on a quick account switch',
     (tester) async {

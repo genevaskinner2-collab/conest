@@ -3,6 +3,7 @@
 /// unknown shapes degrade to a placeholder.
 library;
 
+import 'telegram_content_access.dart';
 import 'telegram_inbox.dart';
 import 'telegram_outbox.dart';
 import 'telegram_posting.dart';
@@ -120,6 +121,7 @@ class TgContent {
     this.typeName = '',
     this.captionAboveMedia = false,
     this.listened,
+    this.secret = false,
   });
 
   final TgContentKind kind;
@@ -134,6 +136,7 @@ class TgContent {
 
   /// Confirmed by TDLib for voice notes. Missing on older snapshots.
   final bool? listened;
+  final bool secret;
 
   bool get supportsCaption => switch (kind) {
     TgContentKind.photo ||
@@ -161,6 +164,7 @@ class TgContent {
       typeName: typeName,
       captionAboveMedia: captionAboveMedia,
       listened: listened ?? this.listened,
+      secret: secret,
     );
     if (next != null && next.id == file?.id && next.name == file?.name) {
       _fileRevisions[updated] = revision;
@@ -207,6 +211,7 @@ class TgContent {
         }
         return TgContent(
           TgContentKind.photo,
+          secret: secret != null && secret != false,
           captionAboveMedia: json['show_caption_above_media'] == true,
           text: formatted(json['caption']),
           file: best,
@@ -215,6 +220,7 @@ class TgContent {
         final video = json['video'];
         return TgContent(
           TgContentKind.video,
+          secret: json['is_secret'] != null && json['is_secret'] != false,
           captionAboveMedia: json['show_caption_above_media'] == true,
           text: formatted(json['caption']),
           file:
@@ -295,6 +301,7 @@ class TgMessage {
     this.sendState = TgSendState.sent,
     this.scheduled = false,
     this.selfDestruct = false,
+    this.canBeSaved = true,
   });
 
   final int id;
@@ -313,6 +320,7 @@ class TgMessage {
   final TgSendState sendState;
   final bool scheduled;
   final bool selfDestruct;
+  final bool canBeSaved;
 
   TgMessage copyWith({
     int? id,
@@ -339,6 +347,7 @@ class TgMessage {
     sendState: sendState ?? this.sendState,
     scheduled: scheduled,
     selfDestruct: selfDestruct,
+    canBeSaved: canBeSaved,
   );
 
   static (Map<String, int>, Set<String>) parseReactions(Object? info) {
@@ -417,6 +426,8 @@ class TgMessage {
                 : TgSendState.sending)
           : TgSendState.sent,
       scheduled: scheduling is Map,
+      canBeSaved:
+          !json.containsKey('can_be_saved') || json['can_be_saved'] == true,
     );
   }
 }
@@ -435,6 +446,7 @@ class TgChat {
     this.orders = const {},
     this.pinned = false,
     this.muted = false,
+    this.hasProtectedContent = false,
   }) : _permissions = canPost ? TelegramPosting.all : 0;
 
   final int id;
@@ -446,7 +458,69 @@ class TgChat {
   final int supergroupId;
   final int basicGroupId;
   bool channelAdministrator = false;
+  bool hasProtectedContent;
+  // TDLib always revokes in supergroups, channels and secret chats, even
+  // with revoke=false. A local-only request must never reach those chats.
+  bool supportsDeletion(TgMessage row, {required bool forEveryone}) {
+    if (row.chatId != id ||
+        id == 0 ||
+        id <= -(1 << 53) ||
+        id >= (1 << 53) ||
+        row.id <= 0 ||
+        row.id >= (1 << 53) ||
+        row.scheduled ||
+        row.sendState != TgSendState.sent ||
+        row.content.kind == TgContentKind.deleted) {
+      return false;
+    }
+    return switch (kind) {
+      TgChatKind.private => userId > 0,
+      TgChatKind.saved => userId > 0 && !forEveryone,
+      TgChatKind.group =>
+        basicGroupId > 0 && supergroupId == 0 ||
+            basicGroupId == 0 && supergroupId > 0 && forEveryone,
+      TgChatKind.channel => supergroupId > 0 && forEveryone,
+      TgChatKind.secret => forEveryone,
+      TgChatKind.other => false,
+    };
+  }
+
+  bool get supportsExport =>
+      !hasProtectedContent &&
+      kind != TgChatKind.secret &&
+      kind != TgChatKind.other;
+  TelegramContentAccess access(TgMessage row) => TelegramContentAccess.decide(
+    protectedChat: hasProtectedContent,
+    protectedMessage: !row.canBeSaved || row.content.secret,
+    selfDestruct: row.selfDestruct,
+    privateOnly: kind == TgChatKind.secret || kind == TgChatKind.other,
+    unsent: row.sendState != TgSendState.sent,
+    scheduled: row.scheduled,
+    deleted: row.chatId != id || row.content.kind == TgContentKind.deleted,
+    internalViewer:
+        row.content.kind == TgContentKind.photo ||
+        row.content.kind == TgContentKind.voice,
+  );
   int unread;
+  TelegramActivity _activity = TelegramActivity.empty;
+  bool get markedUnread => _activity.marked;
+  int get unreadMentions => _activity.mentions;
+  int get unreadReactions => _activity.reactions;
+
+  bool applyActivity(Map update, {bool snapshot = false}) {
+    final marked = update['is_marked_as_unread'];
+    final next = _activity.update(
+      type: snapshot ? 'chat' : update['@type'],
+      messageId: tdDecimalInt(update['message_id']) ?? 0,
+      mentions: tdDecimalInt(update['unread_mention_count']) ?? -1,
+      reactions: tdDecimalInt(update['unread_reaction_count']) ?? -1,
+      marked: marked is bool ? (marked ? 1 : 0) : -1,
+    );
+    if (next == _activity) return false;
+    _activity = next;
+    return true;
+  }
+
   int _lastOutboxMarker = 0;
   bool applyOutbox(Map update) {
     final marker = tdDecimalInt(update['last_read_outbox_message_id']);
@@ -604,6 +678,9 @@ class TgChat {
           : 0,
       lastMessage: TgMessage.parse(json['last_message']),
       muted: _muted(json['notification_settings']),
+      hasProtectedContent: json.containsKey('has_protected_content')
+          ? json['has_protected_content'] != false
+          : previous?.hasProtectedContent == true,
     );
     if (chat.lastMessage?.scheduled == true) chat.lastMessage = null;
     chat._defaults = TelegramPosting.mask(permissions);
@@ -614,6 +691,10 @@ class TgChat {
     if (previous != null && previous.id == id) {
       if (previous.kind == chat.kind && previous.userId == chat.userId) {
         chat._lastOutboxMarker = previous._lastOutboxMarker;
+        if (chat.supergroupId == previous.supergroupId &&
+            chat.basicGroupId == previous.basicGroupId) {
+          chat._activity = previous._activity;
+        }
       }
       chat.unread = previous.unread;
       chat._lastInboxMarker = previous._lastInboxMarker;
@@ -621,6 +702,7 @@ class TgChat {
     }
     chat.applyInbox(json);
     chat.applyOutbox(json);
+    chat.applyActivity(json, snapshot: true);
     final positions = json['positions'];
     if (positions is List) {
       for (final position in positions.take(64)) {

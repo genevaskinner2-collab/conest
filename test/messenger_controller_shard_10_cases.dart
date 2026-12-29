@@ -6888,6 +6888,7 @@ void registerMessengerControllerShard10() {
           'legacy',
           'negotiated',
           'malformed range',
+          'overlapping scopes',
           if (_historyWindowEnabledForTest) ...[
             'window with older sibling',
             'window after restart',
@@ -7140,6 +7141,55 @@ void registerMessengerControllerShard10() {
               await receive({...original}..remove('rid'));
               expect(active(), 2);
               await receive(original);
+              expect(active(), 1);
+              return;
+            }
+            if (scenario == 'overlapping scopes') {
+              // Offset Saved from the direct request by half a timeout.
+              final half = MessengerController.historyAskTimeout ~/ 2;
+              advance(half);
+              final prior = asks().length;
+              await receive({
+                ...original,
+                'messages': <String>[],
+                'more': true,
+                'cursor': {
+                  'at': me.createdAt.toUtc().toIso8601String(),
+                  'id': 'scope-next',
+                },
+              });
+              await _waitForIroh(() => asks().length > prior);
+              final continuation = asks().last;
+              final stale = rid(continuation)!;
+              expect(stale, isNot(id));
+              final prefs = alice.identity!.connectivity;
+              await alice.updateGlobalConnectivity(prefs.copyWith(
+                ownDeviceSync: prefs.ownDeviceSync.withWindowDays(7),
+              ));
+              final before = alice.historyAsksForTesting;
+              advance(MessengerController.historyAskTimeout - half);
+              alice.expireHistoryAsksForTesting(from);
+              expect(alice.historyAsksForTesting, before + 1);
+              expect(alice.historyRequestIdForTesting(from, 'saved'), stale);
+              // The direct retry now has the new peer fingerprint. It must
+              // not renew another chat's timer, page or recovery record.
+              await receive({
+                'type': 'history_wait',
+                'seconds': 300,
+                'chats': continuation['chats'],
+              });
+              expect(alice.pendingHistoryWaitsForTesting, 0);
+              await receive({...original, 'rid': stale});
+              expect(active(), 2);
+              await alice.flushPendingChanges();
+              final image = await left.load();
+              final retained = image.historyRecovery.single['active'] as List;
+              expect(retained.single['chat'], isNot('saved'));
+              advance(half);
+              alice.expireHistoryAsksForTesting(from);
+              final fresh = alice.historyRequestIdForTesting(from, 'saved')!;
+              expect(fresh, isNot(stale));
+              await receive({...original, 'rid': fresh});
               expect(active(), 1);
               return;
             }
@@ -10848,6 +10898,7 @@ void registerMessengerControllerShard10() {
       test('a final linked block during a partial save still journals every block', () async {
         final vault = _HeldFileCheckpoint();
         final (alice, bob, phone, network, _, _) = await linkedPair(aliceVault: vault);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
         await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
         final target = alice.identity!.irohEndpointId!;
         // Let one block trigger the normal checkpoint timer. All later
@@ -10885,6 +10936,194 @@ void registerMessengerControllerShard10() {
         expect(vault.full!.completedChunks.length, greaterThan(1));
       });
 
+      test('M33 exhausted receiver holds linked requests until UTC rollover', () async {
+        final root = await Directory.systemTemp.createTemp('m33-file-quota-');
+        addTearDown(() => root.delete(recursive: true));
+        final disk = _HistoryDisk(root);
+        var now = DateTime.utc(2026, 12, 27, 23, 59);
+        final (alice, bob, phone, network, _, _) = await linkedPair(
+          aliceVault: disk,
+          syncClock: () => now,
+        );
+        await idleHistory(alice, phone);
+        await alice.flushPendingChanges();
+        final image = await disk.load();
+        final record = image.syncQuota as List;
+        const cap = 1024 << 20;
+        await disk.save(image.copyWith(syncQuota: [
+          1,
+          record[1],
+          record[2],
+          [
+            ['a' * 64, 0, 0, cap, 0],
+          ],
+        ]));
+        await alice.initialize();
+        expect(alice.ownSyncStatus().quota!.receivedFile, cap);
+        final waits = <(Duration, Timer, void Function())>[];
+        addTearDown(() {
+          for (final entry in waits) { entry.$2.cancel(); }
+        });
+        alice.setOwnPullClockForTesting(() => now, (delay, callback) {
+          final timer = Timer(delay, callback);
+          waits.add((delay, timer, callback));
+          return timer;
+        });
+        final target = alice.identity!.irohEndpointId;
+        var blocks = 0;
+        network.onAttachmentRange = (path, range, dropped) async {
+          if (!dropped && path.$2 == target) blocks++;
+        };
+        final bytes = (await fileBytes()).sublist(0, 100 * 1024);
+        const name = 'exhausted-receiver.bin';
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: bytes,
+          fileName: name,
+        );
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          unawaited(phone.pollNow());
+          return waits.isNotEmpty;
+        }, reason: 'Missing quota refill');
+        final chat = bob.identity!.deviceId;
+        final file = alice.messagesFor(chat).singleWhere(
+          (m) => m.attachment?.fileName == name,
+        ).attachment!;
+        expect(waits.first.$1, const Duration(minutes: 1));
+        expect(alice.blockSourcesForTesting(file.id)!.hasRequests, isFalse);
+        expect(blocks, 0);
+        expect(phone.ownSyncStatus().quota!.sentFile, 0);
+        now = now.add(waits.first.$1);
+        waits.first.$2.cancel();
+        waits.first.$3();
+        expect(await waitForFile(alice, chat, name, alice, phone, bob), file.id);
+        expect(blocks, 1);
+        expect(alice.ownSyncStatus().quota!.receivedFile, bytes.length);
+        expect(phone.ownSyncStatus().quota!.sentFile, bytes.length);
+      });
+
+      test('M33 late linked block cannot write after its lease was retired', () async {
+        final (alice, bob, phone, network, _, _) = await linkedPair();
+        await idleHistory(alice, phone);
+        final holder = BlockSource.peer(phone.identity!.deviceId);
+        final receiver = alice.identity!.irohEndpointId;
+        IrohAttachmentRangeFrame? captured;
+        final release = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        network.onAttachmentRange = (path, range, dropped) async {
+          if (dropped || path.$2 != receiver || range.offset != 0) return;
+          captured ??= range;
+          await release.future;
+        };
+        final bytes = (await fileBytes()).sublist(0, 100 * 1024);
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: bytes,
+          fileName: 'late-block.bin',
+        );
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          unawaited(phone.pollNow());
+          return captured != null;
+        }, reason: 'Missing authenticated linked block');
+        final frame = captured!;
+        final id = frame.attachmentId;
+        final sources = alice.blockSourcesForTesting(id)!;
+        final lease = sources.requestTurn(0, holder)!;
+        final before = alice.ownSyncStatus().quota!.receivedFile;
+        var writes = 0;
+        alice.ownBlockWrittenForTesting = (_, _) async {
+          writes++;
+        };
+        expect(sources.cancelRequest(0, holder, lease), isTrue);
+        await alice.receiveBlockForTesting(holder.id, id, 0, frame.bytes, frame.sha256);
+        expect(writes, 0);
+        expect(sources.deliveredBy(holder), 0);
+        expect(alice.ownSyncStatus().quota!.receivedFile, before);
+        expect(alice.attachmentAvailableLocally(id), isFalse);
+        // Keep the original encrypted range. It is valid data and the
+        // current request can still consume it exactly once.
+        sources.begin(0, holder);
+        expect(sources.requestTurn(0, holder), isNot(same(lease)));
+        release.complete();
+        expect(await waitForFile(
+          alice, bob.identity!.deviceId, 'late-block.bin', alice, phone, bob,
+        ), id);
+        expect(writes, 1);
+        expect(sources.deliveredBy(holder), 1);
+        expect(alice.ownSyncStatus().quota!.receivedFile, before + bytes.length);
+        expect(await File((await alice.attachmentCachePathFor(id))!).readAsBytes(), bytes);
+      });
+
+      for (final senderFast in [false, true]) {
+        test('M33 linked file respects the slower end senderFast=$senderFast', () async {
+          final start = DateTime.now().toUtc();
+          var logical = Duration.zero;
+          DateTime clock() => start.add(logical);
+          final (alice, bob, phone, _, _, _) = await linkedPair(syncClock: clock);
+          await idleHistory(alice, phone);
+          await (senderFast ? phone : alice).setOwnDeviceSyncSpeed(
+            SyncSpeed.fast,
+            confirmFast: true,
+          );
+          var sentWaits = 0;
+          var pullWaits = 0;
+          Timer schedule(Duration wait, void Function() fire) {
+            final deadline = logical + wait;
+            return Timer(Duration.zero, () {
+              if (deadline > logical) logical = deadline;
+              fire();
+            });
+          }
+          phone.ownServeTimerForTesting = (wait, fire) {
+            sentWaits++;
+            return schedule(wait, fire);
+          };
+          alice.setOwnPullClockForTesting(clock, (wait, fire) {
+            pullWaits++;
+            return schedule(wait, fire);
+          });
+          // Two or more equal blocks, even if requests arrive out of order.
+          const size = 8 << 20;
+          final name = 'slower-$senderFast.bin';
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: Uint8List(size)..[size - 1] = (senderFast ? 77 : 78),
+            fileName: name,
+          );
+          final chat = bob.identity!.deviceId;
+          String? id;
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            final file = alice.messagesFor(chat)
+                .where((m) => m.attachment?.fileName == name)
+                .firstOrNull?.attachment;
+            id = file?.id;
+            return id != null &&
+                (alice.attachmentAwaitingAcceptance(id!) ||
+                    alice.attachmentTransferProgress(id!) != null ||
+                    alice.attachmentAvailableLocally(id!));
+          }, reason: 'Missing mixed-speed file offer');
+          if (alice.attachmentAwaitingAcceptance(id!)) {
+            await alice.acceptIncomingAttachment(id!);
+          }
+          expect(await waitForFile(alice, chat, name, alice, phone, bob), id);
+          expect(phone.ownDeviceSyncPolicy.fastConfirmed, senderFast);
+          expect(alice.ownDeviceSyncPolicy.fastConfirmed, !senderFast);
+          expect(logical, greaterThanOrEqualTo(const Duration(seconds: 16)));
+          expect(pullWaits > 0, senderFast);
+          expect(sentWaits > 0, !senderFast);
+          expect(alice.ownSyncStatus().quota!.receivedFile, size);
+          expect(phone.ownSyncStatus().quota!.sentFile, size);
+        });
+      }
+
       if (Platform.environment['CONEST_M33_LARGE'] == '1') {
         final mode = Platform.environment['CONEST_M33_STEADY'] ?? 'fast';
         final interruptions = Platform.environment['CONEST_M33_INTERRUPTS'] == '2'
@@ -10918,19 +11157,29 @@ void registerMessengerControllerShard10() {
             await idleHistory(alice, phone);
             expect(['fast', 'virtual', 'real'], contains(mode));
             var timers = 0;
-            if (mode == 'virtual') {
-              phone.ownServeTimerForTesting = (wait, fire) {
-                final deadline = logical + wait;
-                timers++;
-                return Timer(Duration.zero, () {
-                  if (deadline > logical) logical = deadline;
-                  fire();
-                });
-              };
+            var pulls = 0;
+            Timer schedule(Duration wait, void Function() fire) {
+              final deadline = logical + wait;
+              timers++;
+              return Timer(Duration.zero, () {
+                if (deadline > logical) logical = deadline;
+                fire();
+              });
             }
+            void setClock(MessengerController receiver) {
+              if (mode != 'virtual') return;
+              receiver.setOwnPullClockForTesting(syncClock, (wait, fire) {
+                pulls++;
+                return schedule(wait, fire);
+              });
+            }
+            setClock(alice);
+            if (mode == 'virtual') phone.ownServeTimerForTesting = schedule;
             if (!steady) {
               await phone.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
+              await alice.setOwnDeviceSyncSpeed(SyncSpeed.fast, confirmFast: true);
             }
+            expect(alice.ownDeviceSyncPolicy.fastConfirmed, !steady);
             expect(phone.ownDeviceSyncPolicy.fastConfirmed, !steady);
             expect(phone.ownDeviceSyncPolicy.steadyBytesPerSecond, rate);
             final receivingEndpoint = alice.identity!.irohEndpointId;
@@ -11087,6 +11336,7 @@ void registerMessengerControllerShard10() {
                 attachmentRootProvider: attachments,
               );
               live = true;
+              setClock(again);
               expect(again.attachmentAvailableLocally(id), isFalse);
               expect(again.attachmentAwaitingAcceptance(id), isFalse);
               expect(
@@ -11128,7 +11378,10 @@ void registerMessengerControllerShard10() {
             expect(charged, size + overpayment);
             if (steady) {
               expect(phone.ownDeviceSyncPolicy.fastConfirmed, isFalse);
-              if (!real) expect(timers, greaterThan(0));
+              if (!real) {
+                expect(timers, greaterThan(0));
+                expect(pulls, greaterThan(0));
+              }
               expect(largest, inInclusiveRange(1, 8 * 1024 * 1024 + 64));
               // The first block may leave immediately. The remainder
               // cannot arrive sooner than all but the last block's cost.
@@ -11959,6 +12212,19 @@ void registerMessengerControllerShard10() {
           final phone = await make('Phone');
           final tablet = await make('Tablet');
           final all = [laptop, bob, phone, tablet];
+          // The receiver and both serving devices must observe the same
+          // elapsed time when a block's pacing delay has expired.
+          Timer advanceBlock(Duration wait, void Function() fire) {
+            final deadline = now.add(wait);
+            return Timer(Duration.zero, () {
+              if (deadline.isAfter(now)) now = deadline;
+              fire();
+            });
+          }
+          for (final side in [laptop, phone, tablet]) {
+            side.setOwnPullClockForTesting(() => now, advanceBlock);
+            side.ownServeTimerForTesting = advanceBlock;
+          }
           Future<void> pollAll() async {
             for (final c in all) {
               unawaited(c.pollNow());
@@ -12204,6 +12470,15 @@ void registerMessengerControllerShard10() {
           cutOff(s.network, s.relay, s.phone, s.tablet);
           await s.tablet.acceptIncomingAttachment(s.id);
           final descriptor = s.tablet.messageForAttachment(s.id)!.attachment!;
+          // Bind each injected reply to a live request. An unsolicited
+          // frame cannot revoke a valid holder's file advertisement.
+          void request(int index, String device) {
+            final source = BlockSource.peer(device);
+            if (sources.requestTurn(index, source) == null) {
+              sources.begin(index, source, hedge: sources.hasRequest(index));
+            }
+          }
+          request(0, phoneId);
           // A block of the right size that does not verify, "from" the
           // phone.
           await s.tablet.receiveBlockForTesting(
@@ -12229,6 +12504,7 @@ void registerMessengerControllerShard10() {
           );
           expect(sources.deliveredBy(BlockSource.peer(phoneId)), 0);
           // A bad block from the only source left does not drop it.
+          request(1, laptopId);
           await s.tablet.receiveBlockForTesting(
             laptopId,
             s.id,

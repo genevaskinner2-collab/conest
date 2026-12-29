@@ -13,6 +13,53 @@ import 'matrix_room_screen.dart';
 import 'matrix_verification_requests.dart';
 import 'route_visibility.dart';
 
+/// Consume opaque Matrix taps even after expiry, so they cannot fall
+/// through to an unrelated Conest conversation.
+bool openMatrixNotification(
+  BuildContext context,
+  MessengerController controller,
+  String token,
+) {
+  if (!token.startsWith('mx-notice-')) return false;
+  final client = controller.matrixClient;
+  if (client == null) return true;
+  final target = client.takeNotification(token);
+  if (target == null) return true;
+  final profile = controller.appModeOwner;
+  final mode = controller.appMode;
+  bool current() =>
+      context.mounted &&
+      profile != null &&
+      identical(profile, controller.appModeOwner) &&
+      controller.appMode == mode &&
+      (mode == AppMode.matrixOnly ||
+          mode == AppMode.both && controller.showsChatNetwork('matrix')) &&
+      controller.identity?.notificationsEnabled != false &&
+      identical(client, controller.matrixClient) &&
+      client.notificationsEnabled &&
+      identical(target.session, client.sessionIncarnation) &&
+      identical(target.membership, client.roomIncarnation(target.roomId));
+  if (current()) {
+    unawaited(
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => current()
+              ? MatrixRoomScreen(
+                  client: client,
+                  roomId: target.roomId,
+                  palette: ConestPalette.of(context),
+                )
+              : Scaffold(
+                  appBar: AppBar(),
+                  body: Center(child: Text(l10nOf(context).xmppChatGone)),
+                ),
+        ),
+      ),
+    );
+  }
+  return true;
+}
+
 bool get _foreground {
   final state = WidgetsBinding.instance.lifecycleState;
   return state == null || state == AppLifecycleState.resumed;
@@ -31,8 +78,10 @@ class MatrixHomeScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.palette,
+    this.notificationOpens,
   });
 
+  final Stream<String>? notificationOpens;
   final MessengerController controller;
   final ConestPalette palette;
 
@@ -44,6 +93,20 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
   late final MatrixVerificationRequests _requests;
   MatrixClientService? _shownClient;
   Object? _shownSession;
+  StreamSubscription<String>? _opens;
+
+  void _listen() {
+    final owner = controller;
+    _opens = widget.notificationOpens?.listen((token) {
+      if (!mounted ||
+          !identical(controller, owner) ||
+          controller.appMode != AppMode.matrixOnly) {
+        return;
+      }
+      openMatrixNotification(context, controller, token);
+    });
+  }
+
   MessengerController get controller => widget.controller;
   ConestPalette get palette => widget.palette;
 
@@ -53,11 +116,17 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
     _requests = MatrixVerificationRequests(context)
       ..bind(controller.matrixClient);
     controller.addListener(_changed);
+    _listen();
   }
 
   @override
   void didUpdateWidget(MatrixHomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, controller) ||
+        !identical(oldWidget.notificationOpens, widget.notificationOpens)) {
+      unawaited(_opens?.cancel());
+      _listen();
+    }
     if (!identical(oldWidget.controller, controller)) {
       oldWidget.controller.removeListener(_changed);
       controller.addListener(_changed);
@@ -82,6 +151,7 @@ class _MatrixHomeScreenState extends State<MatrixHomeScreen> {
   @override
   void dispose() {
     controller.removeListener(_changed);
+    unawaited(_opens?.cancel());
     _requests.dispose();
     super.dispose();
   }

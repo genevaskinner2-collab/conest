@@ -28,6 +28,7 @@ extension _ConversationGroupIncoming on MessengerController {
       }
       final group = _groupById(chatId);
       if (group == null ||
+          group.localRemovedAt != null ||
           !group.hasActiveMember(envelope.recipientDeviceId) ||
           !group.hasActiveMember(device) ||
           group.removedDeviceIds.contains(device)) {

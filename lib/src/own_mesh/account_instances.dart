@@ -362,8 +362,9 @@ extension _PrivateCarrierInstances on MessengerController {
   /// before sealing. Neither an address nor an observation creates access.
   HolderTurn? _privateCarrierTurn(
     TransportKind kind,
-    bool Function() permitted,
-  ) {
+    bool Function() permitted, {
+    ({String peer, String recipient, Object choice})? privateRoute,
+  }) {
     final registry = _transportRegistry;
     final key = _snapshot.carrierInstance(kind);
     final profile = _contactApprovalOwner;
@@ -420,7 +421,11 @@ extension _PrivateCarrierInstances on MessengerController {
           _carrierSessionCurrent(session, mailbox: mailbox);
     }
 
-    return registry.holderTurn(key, authorized: () => active() && permitted());
+    return registry.holderTurn(
+      key,
+      authorized: () => active() && permitted(),
+      privateRoute: privateRoute,
+    );
   }
 }
 
@@ -716,6 +721,12 @@ extension PrivateHolderChoices on MessengerController {
             withinWindow: current,
             apply: apply,
           );
+          if (owns()) {
+            _transportRegistry?.withdrawQueuedHolders(
+              (device) => device == id,
+              previousChoice: peer.routing.privateHolder,
+            );
+          }
         } on StateError {
           if (!unchanged() || !current()) return false;
           rethrow;

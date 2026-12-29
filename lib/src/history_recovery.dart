@@ -96,6 +96,7 @@ extension _HistoryRecovery on MessengerController {
         for (final entry in slots.entries) {
           final chat = entry.key;
           final ask = entry.value;
+          if (ask.requestId != null && ask.scope != scope) continue;
           final time = ask.sentAt.microsecondsSinceEpoch;
           sent = sent == null ? time : max(sent, time);
           final next = ask.prepared;
@@ -275,6 +276,7 @@ extension _HistoryRecovery on MessengerController {
           binding,
           request as String?,
           entry['windowDays'] as int?,
+          scope,
         )
           ..excluded = excluded
           ..resume = entry['issue'] == true;

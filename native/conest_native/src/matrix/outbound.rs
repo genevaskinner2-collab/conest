@@ -12,6 +12,9 @@ pub struct Outbound {
 
 pub fn compose(command: &Value) -> Option<Outbound> {
     let kind = command["kind"].as_str()?;
+    if kind != "thread" && (command.get("root").is_some() || command.get("fallback").is_some()) {
+        return None;
+    }
     let target = || command["target"].as_str()?.parse::<OwnedEventId>().ok();
     let transaction = match command.get("transaction") {
         None => None,
@@ -24,13 +27,24 @@ pub fn compose(command: &Value) -> Option<Outbound> {
         }
     };
     let (event_type, content) = match kind {
-        "text" | "reply" | "edit" => {
+        "text" | "reply" | "edit" | "thread" => {
             let body = command["body"].as_str()?;
             if body.trim().is_empty() {
                 return None;
             }
             let mut text = json!({"msgtype":"m.text", "body":body});
             match kind {
+                "thread" => {
+                    let root = command["root"].as_str()?.parse::<OwnedEventId>().ok()?;
+                    // A plain thread message falls back to the latest known child
+                    // for older clients. A deliberate quotation stays explicit.
+                    text["m.relates_to"] = json!({
+                        "rel_type":"m.thread",
+                        "event_id":root,
+                        "is_falling_back":command["fallback"].as_bool()?,
+                        "m.in_reply_to":{"event_id":target()?}
+                    });
+                }
                 "reply" => {
                     text["m.relates_to"] = json!({"m.in_reply_to":{"event_id":target()?}});
                 }
@@ -109,8 +123,28 @@ mod tests {
     }
 
     #[test]
+    fn thread_sends_bind_the_root_and_distinguish_deliberate_quotes() {
+        for (target, fallback) in [("$root", true), ("$latest", true), ("$chosen", false)] {
+            let cmd = json!({"kind":"thread","target":target,"root":"$root","fallback":fallback,"body":"hi"});
+            let sent = compose(&cmd).unwrap();
+            assert_eq!(sent.event_type, "m.room.message");
+            assert_eq!(
+                sent.content,
+                json!({"msgtype":"m.text","body":"hi","m.relates_to":{
+                    "rel_type":"m.thread", "event_id":"$root", "is_falling_back":fallback,
+                    "m.in_reply_to":{"event_id":target}
+                }})
+            );
+        }
+    }
+
+    #[test]
     fn invalid_targets_and_malformed_retries_never_become_plain_sends() {
         for command in [
+            json!({"kind":"thread","root":"$a","fallback":true,"body":"body"}),
+            json!({"kind":"thread","target":"$a","root":"!room:h","fallback":true,"body":"body"}),
+            json!({"kind":"thread","target":"$a","root":"$a","body":"body"}),
+            json!({"kind":"reply","target":"$a","root":"$a","body":"body"}),
             json!({"kind":"edit","body":"body"}),
             json!({"kind":"reply","target":"@user:example.org","body":"body"}),
             json!({"kind":"reaction","target":"$event","key":" "}),

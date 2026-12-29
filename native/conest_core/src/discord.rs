@@ -1,7 +1,7 @@
 //! Personal Discord directory and access policy. Credentials and the bot
 //! carrier never enter this module.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_GUILDS: usize = 200;
 pub const MAX_SESSIONS: usize = 64;
@@ -425,22 +425,65 @@ pub fn saved_servers<'a>(
     saved_at_ms: u64,
     mut rows: Vec<SavedServer<'a>>,
 ) -> Option<Vec<SavedServer<'a>>> {
-    if expected != owner
-        || snowflake(owner).is_none()
-        || rows.len() > MAX_GUILDS
-        || !(1..=253_402_300_799_999).contains(&saved_at_ms)
-    {
+    if !(1..=253_402_300_799_999).contains(&saved_at_ms) {
         return None;
     }
-    let mut ids = HashSet::with_capacity(rows.len());
-    for row in &mut rows {
-        if !ids.insert(snowflake(row.id)?) {
+    server_index(expected, owner, &mut rows)?;
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id));
+    Some(rows)
+}
+
+fn server_index<'a>(
+    expected: &str,
+    owner: &str,
+    rows: &mut [SavedServer<'a>],
+) -> Option<HashMap<&'a str, usize>> {
+    if expected != owner || snowflake(owner).is_none() || rows.len() > MAX_GUILDS {
+        return None;
+    }
+    let mut ids = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter_mut().enumerate() {
+        snowflake(row.id)?;
+        if ids.insert(row.id, index).is_some() {
             return None;
         }
         row.name = label(row.name)?;
     }
-    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id));
-    Some(rows)
+    Some(ids)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ServerChanges {
+    pub added: Vec<usize>,
+    pub renamed: Vec<(usize, usize)>,
+    pub absent: Vec<usize>,
+}
+
+/// Return references into each input in display order. A guild absent
+/// from the last successful refresh does not imply the user left it.
+pub fn server_changes(
+    expected: &str,
+    owner: &str,
+    mut saved: Vec<SavedServer<'_>>,
+    current_user: &str,
+    mut current: Vec<SavedServer<'_>>,
+) -> Option<ServerChanges> {
+    let before = server_index(expected, owner, &mut saved)?;
+    let now = server_index(expected, current_user, &mut current)?;
+    let mut changes = ServerChanges::default();
+    for (i, row) in current.iter().enumerate() {
+        match before.get(row.id) {
+            None => changes.added.push(i),
+            Some(&old) if row.name != saved[old].name => changes.renamed.push((old, i)),
+            _ => {}
+        }
+    }
+    for (i, row) in saved.iter().enumerate() {
+        if !now.contains_key(row.id) {
+            changes.absent.push(i);
+        }
+    }
+    Some(changes)
 }
 
 pub struct Directory<'a> {
@@ -916,6 +959,30 @@ mod tests {
         assert!(saved_servers("2", "3", 100, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 0, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 100, vec![row(), row()]).is_none());
+    }
+
+    #[test]
+    fn server_changes_compare_ids_and_display_names_inside_one_account() {
+        let row = |id, name| SavedServer { id, name };
+        let old = || vec![row("5", "Elm"), row("2", "Maple"), row("7", "Oak")];
+        let now = || vec![row("7", "oak"), row("8", "Elm"), row("2", " Maple ")];
+        assert_eq!(
+            server_changes("1", "1", old(), "1", now()),
+            Some(ServerChanges {
+                added: vec![1],
+                renamed: vec![(2, 0)],
+                absent: vec![0],
+            })
+        );
+        assert_eq!(
+            server_changes("1", "1", old(), "1", old()),
+            Some(ServerChanges::default())
+        );
+        assert!(server_changes("1", "3", old(), "1", now()).is_none());
+        assert!(server_changes("1", "1", old(), "3", now()).is_none());
+        let bad = || vec![row("9", "Oak"), row("9", "Elm")];
+        assert!(server_changes("1", "1", bad(), "1", now()).is_none());
+        assert!(server_changes("1", "1", old(), "1", bad()).is_none());
     }
 
     #[test]

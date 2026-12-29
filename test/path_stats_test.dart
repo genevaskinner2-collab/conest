@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:conest/src/energy_policy.dart';
@@ -14,6 +15,39 @@ void main() {
     transportIdentity: 'peer',
     identityPinned: true,
   );
+
+  test('selected path feedback implementation is active', () {
+    final required = Platform.environment['CONEST_PATH_FEEDBACK_NATIVE'];
+    if (required != null) expect(PathStats.nativeFeedback, required == '1');
+  });
+
+  test('backoff and measured rates survive cloned paths and quota holds', () {
+    final at = DateTime.utc(2026, 12, 1);
+    final original = PathStats(priorBytesPerSecond: 1000)
+      ..recordSuccess(at, bytes: 500, took: Duration.zero)
+      ..recordSuccess(at, bytes: 2000, took: const Duration(seconds: 1));
+    expect(original.throughputSamples, 1);
+    final branch = original.clone();
+    for (final delay in [5, 15, 30, 60, 60]) {
+      branch.recordFailure(at, backoff: PathBackoff.lan);
+      expect(branch.cooldownUntil, at.add(Duration(seconds: delay)));
+    }
+    final loss = branch.loss;
+    final limit = at.add(const Duration(seconds: 9));
+    branch.recordFailure(at, until: limit, grow: false);
+    expect(branch.cooldownUntil, limit);
+    expect(branch.loss, loss);
+    expect(branch.failureStreak, 5);
+    expect(original.loss, 0);
+    expect(original.cooldownUntil, isNull);
+    branch.recordSuccess(at, bytes: 3000, took: const Duration(seconds: 1));
+    expect(branch.bytesPerSecond, closeTo(2300, 0.0001));
+    expect(branch.loss, closeTo(loss * 0.8, 0.0001));
+    expect(branch.failureStreak, 0);
+    expect(original.bytesPerSecond, 2000);
+    branch.recordFailure(at, backoff: PathBackoff.internet);
+    expect(branch.cooldownUntil, at.add(const Duration(seconds: 15)));
+  });
 
   group('PathStats', () {
     final t0 = DateTime.utc(2026, 10, 30, 12);

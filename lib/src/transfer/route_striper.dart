@@ -78,6 +78,12 @@ class RouteStriper<R> {
   /// frees its slot without being treated as a delivery or a failure.
   int inFlightOn(R route) => _routes[route]?.inFlight ?? 0;
 
+  /// Forget only a retired route's measurements. A live lease must still
+  /// settle against its original state and the file keeps its byte budget.
+  void forgetIdle(R route) {
+    if (inFlightOn(route) == 0) _routes.remove(route);
+  }
+
   /// [available] routes, best first for the next block: resting routes
   /// last, timely before late, then by speed shared with blocks in flight.
   List<R> order(Iterable<R> available) {
@@ -218,6 +224,16 @@ class RouteStriper<R> {
   bool isResting(R route) =>
       _state(route).restingUntil?.isAfter(_now()) == true;
 
+  /// A peer may take one early request during cooldown. Once that probe
+  /// fails, unrelated provider arrivals cannot spend it again.
+  bool probeFailed(R route) {
+    final state = _routes[route];
+    final deadline = state?.failedProbeUntil;
+    return deadline != null &&
+        identical(state?.restingUntil, deadline) &&
+        deadline.isAfter(_now());
+  }
+
   /// Whether [route] has not delivered a block yet (its speed is a guess).
   bool unmeasured(R route) => _state(route).samples == 0;
 
@@ -278,7 +294,12 @@ class RouteStriper<R> {
       return;
     }
     final now = _now();
-    if (state.stats.coolingAt(now)) return;
+    if (state.stats.coolingAt(now)) {
+      // The round check above excludes the rest of the original window.
+      // This is a new request made after the failure had been observed.
+      state.failedProbeUntil = state.restingUntil;
+      return;
+    }
     state.failureRound++;
     state.stats.recordFailure(
       now,
@@ -493,6 +514,7 @@ class _RouteState {
   DateTime? get restingUntil => stats.cooldownUntil;
   int inFlight = 0;
   int failureRound = 0;
+  DateTime? failedProbeUntil;
   int sequence = 0;
   int lastSuccess = 0;
   DateTime? lateUntil;

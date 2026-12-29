@@ -9392,6 +9392,18 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramUnreadMentions": "Unread mentions and replies",
+  "@telegramUnreadMentions": {
+    "description": "Open Telegram messages with unread mentions or replies."
+  },
+  "telegramUnreadReactions": "Unread reactions",
+  "@telegramUnreadReactions": {
+    "description": "Open Telegram messages with unread reactions."
+  },
+  "telegramMarkUnread": "Mark as unread",
+  "@telegramMarkUnread": {
+    "description": "Toggle the unread reminder on a Telegram chat independently of message receipts."
+  },
   "telegramLatestMessages": "Go to latest messages",
   "@telegramLatestMessages": {
     "description": "Return to the latest messages in the live Telegram chat."

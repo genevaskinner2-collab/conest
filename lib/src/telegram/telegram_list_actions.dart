@@ -1,7 +1,7 @@
 import 'telegram_client.dart';
 import 'telegram_models.dart';
 
-enum TelegramListAction { togglePin, move }
+enum TelegramListAction { togglePin, move, toggleUnread }
 
 /// One explicit action on a snapshot of a chat's current position. Only
 /// TDLib position updates may change membership, ordering or pin state.
@@ -14,6 +14,7 @@ final class TelegramListActions {
     this.folder,
   ) : _title = chat.title,
       pinned = chat.pinnedIn(list),
+      markedUnread = chat.markedUnread,
       home = _home(chat);
 
   final TelegramClient client;
@@ -23,6 +24,7 @@ final class TelegramListActions {
   final TgFolder? folder;
   final String _title;
   final bool pinned;
+  final bool markedUnread;
   final String? home;
   bool _submitted = false;
 
@@ -72,6 +74,15 @@ final class TelegramListActions {
       return false;
     }
     _submitted = true;
+    if (action == TelegramListAction.toggleUnread) {
+      if (chat.markedUnread != markedUnread) return false;
+      final response = await client.engine.send({
+        '@type': 'toggleChatIsMarkedAsUnread',
+        'chat_id': chat.id,
+        'is_marked_as_unread': !markedUnread,
+      });
+      return identical(client.bridgeLogin, _login) && response['@type'] == 'ok';
+    }
     final pin = action == TelegramListAction.togglePin;
     final target = pin ? list : (home == 'archive' ? 'main' : 'archive');
     final response = await client.engine.send({

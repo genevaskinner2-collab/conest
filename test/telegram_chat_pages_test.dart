@@ -34,6 +34,10 @@ class _PageEngine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'toggleChatIsMarkedAsUnread') {
+      requests.add(request);
+      return {'@type': 'ok'};
+    }
     if (request['@type'] != 'loadChats') {
       return super.send(request, timeout: timeout);
     }
@@ -154,6 +158,49 @@ void main() {
         ),
       )
       .position;
+
+  testWidgets(
+    'M30 chat activity distinguishes mentions, reactions and manual unread reminders',
+    (tester) async {
+      engine.chats[10] = {
+        ...engine.chats[10]!,
+        'unread_mention_count': 2,
+        'unread_reaction_count': 4,
+        'is_marked_as_unread': true,
+      };
+      await show(tester);
+      for (final key in ['mentions', 'reactions', 'marked']) {
+        expect(find.byKey(ValueKey('telegram-$key-10')), findsOneWidget);
+      }
+      await tester.longPress(find.byKey(const ValueKey('telegram-chat-10')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-toggle-unread')));
+      await tester.pumpAndSettle();
+      expect(
+        engine.requests.singleWhere(
+          (r) => r['@type'] == 'toggleChatIsMarkedAsUnread',
+        ),
+        {
+          '@type': 'toggleChatIsMarkedAsUnread',
+          'chat_id': 10,
+          'is_marked_as_unread': false,
+        },
+      );
+      engine.emit({
+        '@type': 'updateChatIsMarkedAsUnread',
+        'chat_id': 10,
+        'is_marked_as_unread': false,
+      });
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('telegram-marked-10')), findsNothing);
+      expect(client.chats[10]!.unread, 3);
+      expect(
+        engine.requests.where((r) => r['@type'] == 'viewMessages'),
+        isEmpty,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   test('M30 chat cache evicts idle history before a local draft', () async {
     final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];

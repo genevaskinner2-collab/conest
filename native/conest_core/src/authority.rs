@@ -196,6 +196,48 @@ fn read_row(id: usize, tail: &[u32], filter: bool) -> Option<(u32, &[u32], &[u32
     Some((header, parents, next))
 }
 
+/// Classify every row relative to one admission or removal. Each row is
+/// parent-first, with bit 6 marking a signed change (a revocation pin or
+/// readmission). A change belongs to this epoch only if it follows the
+/// selected origin. After a merge, one changed path suffices. Distinguish
+/// the first change from later rows: the first pin cannot also answer it.
+///
+/// Input: count, origin ordinal, then rows in verified import order.
+/// Output: 0 unrelated, 1 uninterrupted, 2 first change, 3 after a change.
+pub fn membership_epoch(input: &[u32]) -> Option<Vec<u32>> {
+    let (&count, tail) = input.split_first()?;
+    let (&origin, mut tail) = tail.split_first()?;
+    let count = count as usize;
+    if !(1..=RESOLUTION_LIMIT).contains(&count)
+        || origin as usize >= count
+        || tail.len() < count
+        || input.len() > RESOLUTION_WORDS
+    {
+        return None;
+    }
+    let mut phases = Vec::with_capacity(count);
+    for id in 0..count {
+        let (header, parents, next) = read_row(id, tail, true)?;
+        if header & 32 != 0 {
+            return None;
+        }
+        tail = next;
+        let prior = parents
+            .iter()
+            .map(|&parent| phases[parent as usize])
+            .max()
+            .unwrap_or(0);
+        phases.push(match prior {
+            _ if id == origin as usize => 1,
+            0 => 0,
+            1 if header & 64 == 0 => 1,
+            1 => 2,
+            _ => 3,
+        });
+    }
+    tail.is_empty().then_some(phases)
+}
+
 /// More branches may arrive while disconnected than can be signed in one
 /// merge. Keep one word per record, propagating groups of up to 64 heads.
 /// A revoked signature is common only if every group reaches it. Once a
@@ -403,6 +445,28 @@ mod tests {
             .classify(true, false),
             None
         );
+    }
+
+    #[test]
+    fn epochs_ignore_concurrent_changes_but_remember_changed_merge_paths() {
+        // 0 -> {1 origin, 2 changed}; 1 -> {3 changed, 4}; {2,4} -> 5;
+        // {3,5} -> 6 -> 7. A concurrent change has no bearing on the grant.
+        let words = [8, 1, 0, 65, 0, 65, 0, 65, 1, 1, 1, 2, 2, 4, 2, 3, 5, 65, 6];
+        assert_eq!(membership_epoch(&words), Some(vec![0, 1, 0, 2, 1, 1, 3, 3]));
+        assert_eq!(membership_epoch(&[1, 0, 64]), Some(vec![1]));
+        for invalid in [
+            &[0, 0][..],
+            &[1, 1, 0],
+            &[1, 0, 32],
+            &[1, 0, 128],
+            &[1, 0, 0, 0],
+            &[2, 0, 0, 0],
+            &[2, 0, 0, 1, 1],
+            &[2, 0, 0, 2, 0, 0],
+            &[2, 0, 0, 1],
+        ] {
+            assert_eq!(membership_epoch(invalid), None);
+        }
     }
 
     #[test]
