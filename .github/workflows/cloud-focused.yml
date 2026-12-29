@@ -92,7 +92,7 @@ jobs:
                 }
                 expect(quota.reserve('a'*64,flow,rate,1,now),isNull);
                 quota.close();
-                if (scenario == 'rotated') await writer.save((await writer.load()).copyWith(localeCode:'de'));
+                if (scenario == 'rotated') { await writer.save((await writer.load()).copyWith(localeCode:'de')); }
                 expect(await File('${file.path}.bak').exists(),isTrue);
                 if (scenario == 'missing') {
                   await file.delete();
@@ -111,6 +111,10 @@ jobs:
                   if(scenario=='rotated'||scenario=='intact') {
                     expect(snapshot.localeCode,'ru');
                     expect(accepted,isNull);
+                  } else {
+                    // Characterize c83a158e rollback, not a desired acceptance criterion.
+                    expect(snapshot.localeCode,'en');
+                    expect(accepted,isNotNull);
                   }
                   accepted?.refund();
                   fresh.close();
