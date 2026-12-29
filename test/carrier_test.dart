@@ -569,13 +569,23 @@ void main() {
           await registry.stop();
           await registry.start();
         }
+        // Registration retirement withdraws all of its queued turns
+        // synchronously. A live registration waits for the actual timeout.
+        final retained = deadline == null ? 0 : count;
+        expect(limiter.queueLength, retained);
         // A non-transport user shares the account and owns the next turn.
         final plain = limiter.acquire().then((_) => record('plain'));
         final fresh = send('new');
         await tester.pump();
-        expect(limiter.queueLength, count + 2);
-        await tester.pump(const Duration(seconds: 5));
+        expect(limiter.queueLength, retained + 2);
+        if (deadline != null) await tester.pump(deadline);
+        expect(limiter.queueLength, 2);
+        expect(limiter.usedShare, 1 / 3);
+        expect(issued, isEmpty);
         await stale;
+        await tester.pump(
+          const Duration(seconds: 5) - (deadline ?? Duration.zero),
+        );
         await plain;
         expect((await fresh).receipt.accepted, isTrue);
         await registry.stop();
@@ -1363,6 +1373,61 @@ void main() {
       expect(RadioAirtime.allowsExtraCopy(small), isTrue);
     });
 
+    for (final spaced in [false, true]) {
+      test(
+        'M45 radio refuses before a partial envelope, spacing=$spaced',
+        () async {
+          final limiter = NetworkLimiter(
+            LimiterBudget(
+              name: 'radio',
+              costInBytes: true,
+              quota: spaced ? 500 : 100,
+              window: const Duration(milliseconds: 1300),
+            ),
+          );
+          final radio = CarrierTransportAdapter(
+            kind: TransportKind.nostr,
+            sealer: sealer,
+            framing: const CarrierFraming(maxSealedBytes: 256, chunkBytes: 50),
+            frameSpacing: spaced
+                ? const Duration(milliseconds: 1200)
+                : Duration.zero,
+            sendAttemptTimeout: const Duration(seconds: 4),
+          )..attach(channel);
+          radio.limiter = limiter;
+          await radio.start();
+          final route = (await radio.discoverRoutes(peer)).single;
+          // Three 61-byte frames need either two complete window releases
+          // or two pauses. Both exceed the two seconds left after margin.
+          await expectLater(
+            radio.sendEnvelope(
+              peer: peer,
+              route: route,
+              envelope: TransportEnvelope(
+                id: 'radio',
+                recipientDeviceId: 'dev-bob',
+                bytes: pattern(150),
+                createdAt: DateTime.utc(2026, 10, 30),
+              ),
+            ),
+            throwsA(
+              isA<LimiterRefused>()
+                  .having(
+                    (e) => e.retryIn,
+                    'retryIn',
+                    Duration(milliseconds: spaced ? 2400 : 2600),
+                  )
+                  .having((e) => e.sendAttempted, 'sendAttempted', false),
+            ),
+          );
+          expect(channel.sent, isEmpty);
+          expect(limiter.usedShare, 0);
+          await radio.stop();
+          limiter.close();
+        },
+      );
+    }
+
     test('a long message on a radio waits its minutes, it is not refused '
         'for being long', () async {
       // A radio budget in miniature (a window is 60 ms): 450 bytes a window.
@@ -1407,8 +1472,8 @@ void main() {
 
     test('a 4 KB envelope over a base64 radio is admitted', () async {
       // A radio budget in miniature (a window is 60 ms): 450 bytes a window.
-      // The envelope's raw bytes fit nine windows; on air (base64) it needs
-      // thirteen.
+      // A full base64 frame costs 152 bytes on air. Three cannot share
+      // a 450-byte window even when their raw bytes would fit.
       final text = _AirtimeChannel('npub-me|wss://relay.one');
       final radio = CarrierTransportAdapter(
         kind: TransportKind.meshCore,
@@ -1440,12 +1505,87 @@ void main() {
         envelope: TransportEnvelope(
           id: 'four-kb',
           recipientDeviceId: 'dev-bob',
-          bytes: pattern(4000),
+          bytes: pattern(4096),
           createdAt: DateTime.utc(2026, 10, 30),
         ),
       );
-      expect(text.sent, isNotEmpty);
+      expect(text.sent, hasLength(meshCoreFraming.maxFrames));
+      int air(int index) => text.airBytes(text.sent[index].$2.length);
+      expect([air(0), air(1), air(2)], [152, 148, 148]);
+      final actual = NetworkLimiter(RadioAirtime.conservative('MeshCore'));
+      expect(
+        actual.projectedByteWait(
+          text.sent.length,
+          air,
+          spacing: const Duration(seconds: 3),
+        ),
+        const Duration(minutes: 13, seconds: 3),
+      );
+      actual.close();
+      final decoder = CarrierReassembler(framing: meshCoreFraming);
+      Uint8List? sealed;
+      for (final (_, frame) in text.sent.reversed) {
+        expect(frame.length, lessThanOrEqualTo(meshCorePayloadBytes - 1));
+        sealed = decoder.addBinary('peer', frame);
+      }
+      expect(
+        sealed,
+        await sealer.seal(TransportKind.meshCore, 'dev-bob', pattern(4096)),
+      );
+      await radio.stop();
+      radio.limiter!.close();
     });
+
+    test(
+      'M45 partial radio frames stay within one owner and attempt',
+      () async {
+        var now = DateTime.utc(2026, 10, 30, 12);
+        final radio = CarrierTransportAdapter(
+          kind: TransportKind.meshCore,
+          sealer: sealer,
+          framing: meshCoreFraming,
+          sendAttemptTimeout: const Duration(hours: 1),
+          now: () => now,
+        )..attach(channel);
+        await radio.start();
+        final bytes = pattern(200);
+        final sealed = await sealer.seal(
+          TransportKind.meshCore,
+          'dev-bob',
+          bytes,
+        );
+        // A receiver accepts the original fixed chunks even when the last
+        // one arrives after the ordinary ten-minute reassembly period.
+        final legacy = carrierBinaryFrames(meshCoreFraming, sealed);
+        final inbound = radio.inboundEnvelopes.first;
+        radio.receiveFrame('sender', legacy.first);
+        now = now.add(const Duration(minutes: 13, seconds: 3));
+        radio.receiveFrame('sender', legacy.last);
+        expect(
+          (await inbound.timeout(const Duration(seconds: 2))).bytes,
+          bytes,
+        );
+
+        final expired = carrierBinaryFrames(meshCoreFraming, sealed);
+        radio.receiveFrame('sender', expired.first);
+        now = now.add(
+          RadioAirtime.sendAttemptTimeout + const Duration(seconds: 1),
+        );
+        radio.receiveFrame('sender', expired.last);
+        final old = carrierBinaryFrames(meshCoreFraming, sealed);
+        radio.receiveFrame('sender', old.first);
+        radio.attach(_AirtimeChannel('replacement'));
+        radio.receiveFrame('sender', old.last);
+        final detached = carrierBinaryFrames(meshCoreFraming, sealed);
+        radio.receiveFrame('sender', detached.first);
+        await radio.detach();
+        radio.attach(channel);
+        radio.receiveFrame('sender', detached.last);
+        await Future<void>.delayed(Duration.zero);
+        expect(sealer.opened, 1);
+        await radio.stop();
+      },
+    );
 
     test('waiting for a turn never outlasts the attempt', () async {
       final limiter = NetworkLimiter(

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:conest/src/conest_theme.dart';
 import 'package:conest/src/external_attachment.dart';
+import 'package:conest/src/external_photo.dart';
 import 'package:conest/src/file_metadata_consent.dart';
 import 'package:conest/src/matrix_media.dart';
 import 'package:conest/src/matrix_service.dart';
@@ -15,6 +17,39 @@ import 'package:path/path.dart' as p;
 
 import 'support/fake_matrix_native.dart';
 
+// Minimal header sample for the shared MP4 inspector, not a decoder fixture.
+List<int> _movie() {
+  List<int> box(String name, List<int> content) => [
+    ...(ByteData(4)..setUint32(0, content.length + 8)).buffer.asUint8List(),
+    ...name.codeUnits,
+    ...content,
+  ];
+  final time = ByteData(100)
+    ..setUint32(12, 1000)
+    ..setUint32(16, 1500);
+  final track = ByteData(84)
+    ..setUint8(3, 1)
+    ..setUint32(40, 65536)
+    ..setUint32(56, 65536)
+    ..setUint32(72, 1 << 30)
+    ..setUint16(76, 720)
+    ..setUint16(80, 480);
+  return [
+    ...box('ftyp', [...'mp42'.codeUnits, 0, 0, 0, 0]),
+    ...box('moov', [
+      ...box('mvhd', time.buffer.asUint8List()),
+      ...box('trak', [
+        ...box('tkhd', track.buffer.asUint8List()),
+        ...box(
+          'mdia',
+          box('hdlr', [...List.filled(8, 0), ...'vide'.codeUnits]),
+        ),
+      ]),
+    ]),
+    ...box('mdat', [0, 0, 0, 1]),
+  ];
+}
+
 class _MediaApi extends FakeMatrixNative {
   _MediaApi() : super(FakeMatrixHub()) {
     rooms = [
@@ -25,8 +60,10 @@ class _MediaApi extends FakeMatrixNative {
   final entered = Completer<void>();
   final release = Completer<void>();
   final downloads = <String>[];
+  final requests = <Map<String, Object?>>[];
   final sent = <String>[];
   bool fail = false;
+  List<int>? payload;
 
   @override
   Future<Map<String, dynamic>> request(
@@ -41,9 +78,10 @@ class _MediaApi extends FakeMatrixNative {
     if (op == 'download') {
       final path = parameters['path'] as String;
       downloads.add(path);
+      requests.add(parameters);
       if (!entered.isCompleted) entered.complete();
       await release.future;
-      await File(path).writeAsString('complete');
+      await File(path).writeAsBytes(payload ?? 'complete'.codeUnits);
       if (fail) throw StateError('download interrupted');
       return {'bytes': 8};
     }
@@ -95,6 +133,190 @@ void main() {
     client.dispose();
     await root.delete(recursive: true);
   });
+
+  MatrixRoomMedia picture({bool encrypted = false, int? size}) {
+    final timeline = client.timeline(room);
+    timeline.appendAll([
+      {
+        'type': 'm.room.message',
+        'event_id': 'pic',
+        'sender': '@bob:x',
+        'origin_server_ts': 2,
+        'content': {
+          'msgtype': 'm.image',
+          'body': 'map.jpg',
+          if (encrypted)
+            'file': {'url': 'mxc://x/photo'}
+          else
+            'url': 'mxc://x/photo',
+          'info': {'size': ?size},
+        },
+      },
+    ]);
+    return MatrixRoomMedia(client, room, timeline['pic']!);
+  }
+
+  test(
+    'an encrypted Matrix photo shares its one private download with zoom and explicit save',
+    () async {
+      await start();
+      final selected = picture(encrypted: true);
+      final preview = selected.photo(thumbnail: true);
+      final full = selected.photo();
+      await api.entered.future;
+      expect(api.requests.single['photoPreview'], isTrue);
+      expect(api.requests.single['width'], isNull);
+      api.release.complete();
+      final local = await preview;
+      expect((await full).path, local.path);
+      expect((await selected.cachedOnly())?.path, local.path);
+      expect(await File(p.join(root.path, 'map.jpg')).exists(), isFalse);
+      final saved = await selected.save(() async => root, visible: () => true);
+      expect(await saved!.readAsString(), 'complete');
+      expect(api.downloads, hasLength(1));
+    },
+  );
+
+  test(
+    'a plain Matrix preview waits for a tap before fetching the original',
+    () async {
+      await start();
+      api.release.complete();
+      final selected = picture();
+      final preview = await selected.photo(thumbnail: true);
+      expect(api.requests.single['width'], 640);
+      expect(api.requests.single['height'], 640);
+      expect(await selected.cachedOnly(), isNull);
+      expect((await selected.photo()).path, isNot(preview.path));
+      expect(api.requests.last['width'], isNull);
+      expect(api.downloads, hasLength(2));
+      await expectLater(media.photo(), throwsFormatException);
+    },
+  );
+
+  test(
+    'oversize encrypted photos avoid automatic retrieval without blocking a manual save',
+    () async {
+      await start();
+      final selected = picture(encrypted: true, size: ExternalPhoto.bytes + 1);
+      await expectLater(selected.photo(thumbnail: true), throwsFormatException);
+      await expectLater(selected.photo(), throwsFormatException);
+      expect(api.requests, isEmpty);
+      api.release.complete();
+      expect(
+        await selected.save(() async => root, visible: () => true),
+        isNotNull,
+      );
+      expect(api.requests.single['photoPreview'], isNull);
+    },
+  );
+
+  test('empty or superseded cache entries never become photos', () async {
+    await start();
+    api.release.complete();
+    final selected = picture();
+    final local = await selected.photo();
+    await local.writeAsBytes([]);
+    await expectLater(selected.photo(), throwsFormatException);
+    client.timeline(room).appendAll([
+      {'type': 'm.room.redaction', 'event_id': 'r', 'redacts': 'pic'},
+    ]);
+    await expectLater(selected.photo(), throwsStateError);
+    expect(api.downloads, hasLength(1));
+  });
+
+  MatrixRoomMedia video({int? size, String mime = 'video/mp4'}) {
+    final timeline = client.timeline(room);
+    final id = 'video-$size-$mime';
+    timeline.appendAll([
+      {
+        'type': 'm.room.message',
+        'event_id': id,
+        'sender': '@bob:x',
+        'origin_server_ts': 3,
+        'content': {
+          'msgtype': 'm.video',
+          'body': '../clip.mp4',
+          'file': {'url': 'mxc://x/video'},
+          'info': {'size': ?size, 'mimetype': mime},
+        },
+      },
+    ]);
+    return MatrixRoomMedia(client, room, timeline[id]!);
+  }
+
+  test(
+    'Matrix playback verifies MP4 contents in a private cache and retires on redaction',
+    () async {
+      await start();
+      api.payload = _movie();
+      api.release.complete();
+      final selected = video(size: api.payload!.length);
+      expect(api.requests, isEmpty);
+      final local = await selected.video(() => true);
+      expect(api.requests.single['videoPreviewBytes'], api.payload!.length);
+      expect(
+        await selected.cachedOnly().then((file) => file?.path),
+        local.path,
+      );
+      expect(p.isWithin(root.path, local.path), isTrue);
+      expect(local.path, isNot(contains('clip.mp4')));
+      await local.writeAsBytes(List.filled(api.payload!.length, 0));
+      await expectLater(selected.video(() => true), throwsFormatException);
+      await local.writeAsBytes(api.payload!);
+      client.timeline(room).appendAll([
+        {
+          'type': 'm.room.redaction',
+          'event_id': 'r',
+          'redacts': selected.item.eventId,
+        },
+      ]);
+      await expectLater(selected.video(() => true), throwsStateError);
+      expect(api.downloads, hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix playback rejects unknown, oversize and misleading lengths without exporting files',
+    () async {
+      await start();
+      for (final selected in [
+        media,
+        video(),
+        video(size: 0),
+        video(size: 10, mime: 'video/webm'),
+        video(size: MatrixRoomMedia.videoLimit + 1),
+      ]) {
+        await expectLater(selected.video(() => true), throwsFormatException);
+      }
+      final sample = video(size: 7);
+      await expectLater(sample.video(() => false), throwsFormatException);
+      expect(api.downloads, isEmpty);
+      api.release.complete();
+      await expectLater(sample.video(() => true), throwsFormatException);
+      expect(await sample.cachedOnly(), isNull);
+      final saved = await sample.save(() async => root, visible: () => true);
+      expect(await saved!.readAsString(), 'complete');
+      expect(api.requests.last['videoPreviewBytes'], isNull);
+      await expectLater(sample.video(() => true), throwsFormatException);
+    },
+  );
+
+  test(
+    'Matrix video cannot surface after leaving while a private download is pending',
+    () async {
+      await start();
+      api.payload = _movie();
+      final selected = video(size: api.payload!.length);
+      var visible = true;
+      final result = selected.video(() => visible);
+      await api.entered.future;
+      visible = false;
+      api.release.complete();
+      await expectLater(result, throwsFormatException);
+      expect(api.downloads, hasLength(1));
+    },
+  );
 
   test(
     'one private download, separate thumbnail and safe manual saves',
@@ -218,6 +440,36 @@ void main() {
       expect(await root.list().where((e) => e is File).isEmpty, isTrue);
     },
   );
+
+  testWidgets('a Matrix image viewer discards controls on sign-out', (
+    tester,
+  ) async {
+    await tester.runAsync(start);
+    picture(encrypted: true, size: ExternalPhoto.bytes + 1);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MatrixRoomScreen(
+          client: client,
+          roomId: room,
+          palette: ConestPalette(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey(('matrix-photo', 'pic'))));
+    await tester.pumpAndSettle();
+    final action = find.byKey(const ValueKey('external-photo-save'));
+    final stale = tester.widget<IconButton>(action).onPressed!;
+    expect(api.downloads, isEmpty);
+    await tester.runAsync(() => client.signOut());
+    await tester.pumpAndSettle();
+    expect(action, findsNothing);
+    stale();
+    await tester.pumpAndSettle();
+    expect(api.downloads, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   for (final consent in ['accept', 'decline', 'sign out', 'switch rooms']) {
     testWidgets('Matrix upload metadata prompt handles $consent', (

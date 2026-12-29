@@ -7447,4 +7447,68 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get devicesForwardStopHint =>
       'This cancels queued forwards and return receipts. You can allow an account again later.';
+
+  @override
+  String get telegramInviteLink => 'Telegram invite link';
+
+  @override
+  String get telegramPublicGroup => 'Public group';
+
+  @override
+  String get telegramPrivateGroup => 'Private group';
+
+  @override
+  String get telegramPublicChannel => 'Public channel';
+
+  @override
+  String get telegramPrivateChannel => 'Private channel';
+
+  @override
+  String get telegramRequestJoin => 'Request to join';
+
+  @override
+  String get telegramJoinPending =>
+      'Your request is waiting for admin approval.';
+
+  @override
+  String get telegramJoined => 'You joined the chat.';
+
+  @override
+  String get telegramJoinUnknown =>
+      'Couldn’t confirm the result. Check your Telegram chats before trying again.';
+
+  @override
+  String get telegramInviteFailed =>
+      'Can’t use this invite. Check the link or ask the sender for a new one.';
+
+  @override
+  String get telegramNewSpoiler => 'Message with spoilers';
+
+  @override
+  String get telegramAddSpoiler => 'Add hidden section';
+
+  @override
+  String get telegramSpoilerHint =>
+      'Only the visible sections appear in previews. Anyone in this chat can reveal the hidden text.';
+
+  @override
+  String get telegramSpoilerInvalid =>
+      'Check each hidden section and the 4,096 character limit. Filters must leave the text unchanged.';
+
+  @override
+  String get telegramJumpDate => 'Jump to date';
+
+  @override
+  String get telegramEmptyDate => 'No message is available for this date.';
+
+  @override
+  String get telegramPhotoAlbum => 'Photo album';
+
+  @override
+  String get telegramAlbumSelection =>
+      'Choose 2–10 different photos, up to 10 MB each. Your draft stays in the composer.';
+
+  @override
+  String get telegramAlbumUnconfirmed =>
+      'Some photos may have been sent. Check the chat before sending again.';
 }

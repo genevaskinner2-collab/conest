@@ -6,6 +6,32 @@ import 'package:conest/src/conversation_timeline.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'receipt metadata keeps a timeline order without retaining stale rows',
+    () {
+      final order = HistoryTimeline<(int, bool)>();
+      final rows = [(3, false), (2, false), (1, false), (0, false)];
+      var calls = 0;
+      List<(int, bool)> view(List<(int, bool)> source) => order.view(
+        source,
+        immutable: true,
+        group: false,
+        facts: (row) {
+          calls++;
+          return (order: ConversationOrder.direct, key: row.$1, arrived: null);
+        },
+        compare: (left, right) => left.$1.compareTo(right.$1),
+      )!;
+      final original = view(rows);
+      final next = [...rows]..[3] = (0, true);
+      final before = calls;
+      order.receipted(rows, next);
+      expect(view(next).first, (0, true));
+      expect(original.first, (0, false));
+      expect(calls, before);
+    },
+  );
+
   test('timeline ordinals follow the filtered deployed unstable sort', () {
     final native = Platform.environment['CONEST_TIMELINE_NATIVE'];
     if (native != null) expect(nativeTimelineAvailable, native == '1');

@@ -14,6 +14,48 @@ fn count(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok()
 }
 
+/// Project only the reviewed server. A friend, group, stream or app
+/// invite has different effects when opened and needs a different review.
+fn server_invite(code: &str, data: &Value) -> Option<Value> {
+    if discord::invite_code(code)? != code
+        || data["code"].as_str()? != code
+        || data["type"].as_u64()? != 0
+        || [
+            "target_type",
+            "target_user",
+            "target_application",
+            "guild_scheduled_event",
+        ]
+        .iter()
+        .any(|key| !data[*key].is_null())
+    {
+        return None;
+    }
+    let guild = &data["guild"];
+    let id = guild["id"].as_str()?;
+    discord::snowflake(id)?;
+    let name = discord::label(guild["name"].as_str()?)?;
+    let channel = match data.get("channel")? {
+        Value::Null => None,
+        row => {
+            discord::snowflake(row["id"].as_str()?)?;
+            Some(discord::label(row["name"].as_str()?)?)
+        }
+    };
+    let expires = match data.get("expires_at")? {
+        Value::Null => None,
+        value => Some(value.as_str().filter(|s| s.len() <= 48)?),
+    };
+    let flags = match data.get("flags") {
+        Some(flags) => flags.as_u64()?,
+        None => 0,
+    };
+    Some(json!({
+        "guildId":id, "guildName":name, "channel":channel, "expires":expires, "guest":flags & 1 != 0,
+        "members":count(&data["approximate_member_count"]), "online":count(&data["approximate_presence_count"])
+    }))
+}
+
 fn guild(data: &Value) -> Option<Guild<'_>> {
     let permissions = discord::permission_bits(data["permissions"].as_str()?)?;
     let features = data["features"].as_array();
@@ -190,8 +232,10 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery","completeSignIn","membershipStatus","memberAvatar","memberChecks","serverInvite"]
         })),
+        "inviteLink" => Some(json!({"code":discord::invite_code(data["raw"].as_str()?)?})),
+        "serverInvite" => server_invite(data["code"].as_str()?, &data["invite"]),
         "completeSignIn" => Some(json!({
             "remaining":discord::continuation_us(
                 data["error"].as_str()?,data["elapsed"].as_u64()?,
@@ -323,7 +367,7 @@ fn project(data: &Value) -> Option<Value> {
             })
         }
         "serverQuery" => server_query(data, expected?),
-        "memberCache" => {
+        kind @ ("memberCache" | "memberChecks") => {
             let saved = data["saved"].as_array()?;
             if saved.len() > discord::MAX_MEMBER_VIEWS {
                 return None;
@@ -332,6 +376,15 @@ fn project(data: &Value) -> Option<Value> {
                 .iter()
                 .map(|row| Some((row[0].as_str()?, row[1].as_u64()?)))
                 .collect::<Option<Vec<_>>>()?;
+            if kind == "memberChecks" {
+                let checks = discord::checked_members(
+                    expected?,
+                    data["owner"].as_str()?,
+                    data["now"].as_u64()?,
+                    &rows,
+                )?;
+                return Some(json!({"order":checks.order,"expiresMs":checks.expires_ms}));
+            }
             let order = discord::member_views(
                 expected?,
                 data["owner"].as_str()?,
@@ -636,6 +689,16 @@ mod tests {
     }
 
     #[test]
+    fn checked_member_page_is_read_only() {
+        let mut data = json!({"kind":"memberChecks","expected":"1","owner":"1","saved":[["3",1],["4",2]],"now":120001});
+        assert_eq!(project(&data), Some(json!({"order":[1],"expiresMs":1})));
+        data["now"] = json!(120002);
+        assert_eq!(project(&data), Some(json!({"order":[],"expiresMs":null})));
+        data["owner"] = json!("2");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
     fn membership_views_never_cross_accounts() {
         let mut data = json!({"kind":"memberCache","expected":"1","owner":"1","guild":"4","saved":[["3",1],["4",2]],"now":5,"insert":false});
         assert_eq!(project(&data), Some(json!({"order":[1,0]})));
@@ -695,6 +758,37 @@ mod tests {
     }
 
     #[test]
+    fn only_metadata_for_the_requested_server_invite_is_returned() {
+        let link =
+            project(&json!({"kind":"inviteLink","raw":"https://discord.gg/ReadMe"})).unwrap();
+        let data = json!({"kind":"serverInvite","code":link["code"],"invite":{
+          "type":0,"code":"ReadMe","guild":{"id":"3","name":"Reading Club"},"channel":{"id":"5","name":"welcome"},
+          "expires_at":null,"flags":1,"approximate_member_count":15,"inviter":{"username":"hidden"},"roles":[{"name":"hidden"}]
+        }});
+        assert_eq!(
+            project(&data),
+            Some(json!({
+              "guildId":"3","guildName":"Reading Club","channel":"welcome","expires":null,
+              "guest":true,"members":15,"online":null
+            }))
+        );
+        for (key, value) in [
+            ("type", json!(1)),
+            ("type", json!(2)),
+            ("code", json!("readme")),
+            ("target_type", json!(1)),
+            ("target_application", json!({})),
+            ("guild", json!({"id":"0","name":"x"})),
+            ("channel", json!({"id":"5"})),
+            ("expires_at", json!(0)),
+        ] {
+            let mut bad = data.clone();
+            bad["invite"][key] = value;
+            assert!(project(&bad).is_none());
+        }
+    }
+
+    #[test]
     fn announce_supported_v1_operations() {
         let data = project(&json!({"kind":"capabilities"})).unwrap();
         assert_eq!(data["version"], 1);
@@ -724,6 +818,8 @@ mod tests {
             "completeSignIn",
             "membershipStatus",
             "memberAvatar",
+            "memberChecks",
+            "serverInvite",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }

@@ -301,3 +301,10 @@ pub extern "C" fn conest_parked_admission_v1(
         None => -1,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_leave_ticket_v1(flags: u8, current: i64, claimed: i64) -> i32 {
+    i32::from(conest_core::receipts::group_departure(
+        flags, current, claimed,
+    ))
+}

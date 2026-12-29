@@ -12109,6 +12109,120 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'This cancels queued forwards and return receipts. You can allow an account again later.'**
   String get devicesForwardStopHint;
+
+  /// Invitation review in the Telegram chat picker. Telegram invite link
+  ///
+  /// In en, this message translates to:
+  /// **'Telegram invite link'**
+  String get telegramInviteLink;
+
+  /// Invitation review in the Telegram chat picker. Public group
+  ///
+  /// In en, this message translates to:
+  /// **'Public group'**
+  String get telegramPublicGroup;
+
+  /// Invitation review in the Telegram chat picker. Private group
+  ///
+  /// In en, this message translates to:
+  /// **'Private group'**
+  String get telegramPrivateGroup;
+
+  /// Invitation review in the Telegram chat picker. Public channel
+  ///
+  /// In en, this message translates to:
+  /// **'Public channel'**
+  String get telegramPublicChannel;
+
+  /// Invitation review in the Telegram chat picker. Private channel
+  ///
+  /// In en, this message translates to:
+  /// **'Private channel'**
+  String get telegramPrivateChannel;
+
+  /// Invitation review in the Telegram chat picker. Request to join
+  ///
+  /// In en, this message translates to:
+  /// **'Request to join'**
+  String get telegramRequestJoin;
+
+  /// Invitation review in the Telegram chat picker. Your request is waiting for admin approval.
+  ///
+  /// In en, this message translates to:
+  /// **'Your request is waiting for admin approval.'**
+  String get telegramJoinPending;
+
+  /// Invitation review in the Telegram chat picker. You joined the chat.
+  ///
+  /// In en, this message translates to:
+  /// **'You joined the chat.'**
+  String get telegramJoined;
+
+  /// Invitation review in the Telegram chat picker. Couldn’t confirm the result. Check your Telegram chats before trying again.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t confirm the result. Check your Telegram chats before trying again.'**
+  String get telegramJoinUnknown;
+
+  /// Invitation review in the Telegram chat picker. Can’t use this invite. Check the link or ask the sender for a new one.
+  ///
+  /// In en, this message translates to:
+  /// **'Can’t use this invite. Check the link or ask the sender for a new one.'**
+  String get telegramInviteFailed;
+
+  /// Telegram spoiler composer. Message with spoilers
+  ///
+  /// In en, this message translates to:
+  /// **'Message with spoilers'**
+  String get telegramNewSpoiler;
+
+  /// Telegram spoiler composer. Add hidden section
+  ///
+  /// In en, this message translates to:
+  /// **'Add hidden section'**
+  String get telegramAddSpoiler;
+
+  /// Telegram spoiler composer. Only the visible sections appear in previews. Anyone in this chat can reveal the hidden text.
+  ///
+  /// In en, this message translates to:
+  /// **'Only the visible sections appear in previews. Anyone in this chat can reveal the hidden text.'**
+  String get telegramSpoilerHint;
+
+  /// Telegram spoiler composer. Check each hidden section and the 4,096 character limit. Filters must leave the text unchanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Check each hidden section and the 4,096 character limit. Filters must leave the text unchanged.'**
+  String get telegramSpoilerInvalid;
+
+  /// Telegram history by date. Jump to date
+  ///
+  /// In en, this message translates to:
+  /// **'Jump to date'**
+  String get telegramJumpDate;
+
+  /// Telegram history by date. No message is available for this date.
+  ///
+  /// In en, this message translates to:
+  /// **'No message is available for this date.'**
+  String get telegramEmptyDate;
+
+  /// Telegram photo album. Photo album
+  ///
+  /// In en, this message translates to:
+  /// **'Photo album'**
+  String get telegramPhotoAlbum;
+
+  /// Telegram photo album. Choose 2–10 different photos, up to 10 MB each. Your draft stays in the composer.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose 2–10 different photos, up to 10 MB each. Your draft stays in the composer.'**
+  String get telegramAlbumSelection;
+
+  /// Telegram photo album. Some photos may have been sent. Check the chat before sending again.
+  ///
+  /// In en, this message translates to:
+  /// **'Some photos may have been sent. Check the chat before sending again.'**
+  String get telegramAlbumUnconfirmed;
 }
 
 class _AppLocalizationsDelegate

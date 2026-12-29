@@ -293,10 +293,13 @@ extension _CableController on MessengerController {
       // An authenticated proof, unlike a repeated offer hint, retires
       // a reachability probe started against the previous endpoint.
       existing.successGeneration++;
-      final binding = _mountedCableFiles[existing];
-      if (binding != null && binding.interrupted) {
+      // The same address and port may already have arrived as a LAN
+      // hint. Once this interface proves them, the endpoint must follow
+      // that proof's lifetime even when no object replacement is needed.
+      final binding = _mountedCableFiles[existing] ??= _MountedCableFile(entry);
+      if (binding.interrupted) {
         binding.interrupted = false;
-        if (resume) _cablePeerChanged(entry.deviceId);
+        if (resume) _resumeTransfersForLanEndpoint(entry.deviceId);
       }
       return;
     }
@@ -313,7 +316,7 @@ extension _CableController on MessengerController {
         'Cable LAN-direct endpoint for ${entry.deviceId}: '
         '${entry.address}:$direct.',
       );
-      if (resume) _cablePeerChanged(entry.deviceId);
+      if (resume) _resumeTransfersForLanEndpoint(entry.deviceId);
     }
   }
 
@@ -359,14 +362,14 @@ extension _CableController on MessengerController {
     if (replacement == null || identical(replacement, failed)) return false;
     _recoveredCables[replacement] = _now().add(cooldown);
     _blockStripers.remove(id)?.resetRoutes();
-    _cablePeerChanged(id);
+    _resumeTransfersForLanEndpoint(id);
     return true;
   }
 
-  /// A link watcher can report a USB unplug before a platform network
-  /// event, or while another interface stays up throughout. Do not wait
-  /// for the whole-file stall timer or reset unrelated sources.
-  void _cablePeerChanged(String deviceId) {
+  /// New LAN hints, alternate addresses and USB arrivals or departures
+  /// only retire this peer's requests. A pending relay read or sibling
+  /// hedge keeps its original lease and expiry.
+  void _resumeTransfersForLanEndpoint(String deviceId) {
     if (!_fileRoutesActive || _contactApprovalOwner == null) return;
     final source = BlockSource.peer(deviceId);
     final contact = _relayContact(deviceId);
@@ -440,7 +443,7 @@ extension _CableController on MessengerController {
       _blockStripers.remove(id)?.resetRoutes();
       final replacement = _cable?.replacementFileEntry(id);
       if (replacement != null) _seedCableLanDirect(replacement, resume: false);
-      _cablePeerChanged(id);
+      _resumeTransfersForLanEndpoint(id);
     }
     for (final entry in removed) {
       if (entry.confirmed &&

@@ -117,6 +117,110 @@ void main() {
         if (chat.orders.containsKey(list)) chat,
     ]..sort((a, b) => b.orders[list]!.compareTo(a.orders[list]!));
 
+    TgChat parsed(int id, int order) => TgChat.parse({
+      '@type': 'chat',
+      'id': id,
+      'title': 'Dialog $id',
+      'type': {'@type': 'chatTypePrivate', 'user_id': id},
+      'positions': [
+        {
+          'list': {'@type': 'chatListMain'},
+          'order': '$order',
+        },
+      ],
+    }, selfUserId: 1)!;
+
+    test(
+      'TDLib order snapshots invalidate on public map and list changes',
+      () async {
+        final one = parsed(10, 4);
+        final two = parsed(20, 7);
+        final three = parsed(30, 7);
+        client.chats.addAll({10: one, 20: two, 30: three});
+        final rows = client.chatList();
+        expect(rows, reference('main'));
+        rows.clear();
+        expect(client.chatList(), reference('main'));
+        expect(client.hasArchivedChats, isFalse);
+        one.orders['main'] = 9;
+        expect(client.chatList().first, same(one));
+        expect(client.hasArchivedChats, isFalse);
+        two.orders.addAll({'archive': 1, 'folder:7': 14});
+        expect(client.hasArchivedChats, isTrue);
+        expect(client.chatList('archive'), [two]);
+        two.orders.remove('archive');
+        expect(client.hasArchivedChats, isFalse);
+        expect(client.chatList('archive'), isEmpty);
+        expect(client.chatList('folder:7'), [two]);
+        two.orders.clear();
+        expect(client.chatList('folder:7'), isEmpty);
+        expect(client.chatList(), [one, three]);
+        engine.emit({
+          '@type': 'updateChatLastMessage',
+          'chat_id': 30,
+          'last_message': FakeTdEngine.message(id: 55, chatId: 30),
+          'positions': [
+            {
+              'list': {'@type': 'chatListMain'},
+              'order': '12',
+            },
+            {
+              'list': {'@type': 'chatListArchive'},
+              'order': '8',
+            },
+          ],
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.chatList(), [three, one]);
+        expect(client.chatList().first.lastMessage!.id, 55);
+        expect(client.hasArchivedChats, isTrue);
+        final next = parsed(30, 12);
+        client.chats[30] = next;
+        expect(client.hasArchivedChats, isFalse);
+        three.orders['main'] = 20;
+        expect(client.chatList(), [next, one]);
+        client.chats.remove(30);
+        expect(client.chatList(), [one]);
+        final external = {'main': 10};
+        one.orders = external;
+        expect(client.chatList(), [one]);
+        external.clear();
+        expect(client.chatList(), isEmpty);
+        external['archive'] = 4;
+        expect(client.hasArchivedChats, isTrue);
+        expect(client.chatList('archive'), [one]);
+      },
+    );
+
+    test(
+      'borrowed rows and reused IDs cannot retain a previous dialog',
+      () async {
+        final prior = parsed(10, 4);
+        final second = parsed(20, 7);
+        client.chats.addAll({10: prior, 20: second});
+        final other = TgDialogStore()..addAll(client.chats);
+        List<int> sorted(List<int> _) => [1, 0];
+        expect(other.ordered('main', sorted), [second, prior]);
+        expect(client.chatList(), [second, prior]);
+        prior.orders.remove('main');
+        expect(other.ordered('main', sorted), [second]);
+        expect(client.chatList(), [second]);
+        engine.actor = 99;
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': 'authorizationStateReady'},
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(client.selfUserId, 99);
+        expect(client.chatList(), isEmpty);
+        final current = parsed(20, 7);
+        client.chats[20] = current;
+        second.orders['archive'] = 88;
+        expect(client.hasArchivedChats, isFalse);
+        expect(client.chatList(), [current]);
+      },
+    );
+
     test(
       'one key read per row on a full list and after file progress',
       () async {

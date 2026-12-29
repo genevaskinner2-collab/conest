@@ -117,6 +117,14 @@ final class HistoryChange {
     );
   }
 
+  /// For an owner-proved immutable history only. Patch the existing ordinal
+  /// without moving the row to the end or retaining a replaced message.
+  static List<T> replaceOrdinal<T extends Object>(
+    List<T> rows,
+    int index,
+    T replacement,
+  ) => _Pages<T>.replace(rows, index, replacement);
+
   /// Materialize one complete immutable snapshot without changing its
   /// source. A trusted append may share a prefix. Rewrites drop all
   /// duplicate IDs, including those after the first indexed hit.
@@ -170,6 +178,38 @@ final class _Pages<T> extends ListBase<T> {
     final tail = List<T>.filled(before._tail.length + 1, item, growable: false);
     tail.setRange(0, before._tail.length, before._tail);
     return _Pages._(before._prefix, before._pages, tail, before.length + 1);
+  }
+
+  factory _Pages.replace(List<T> before, int index, T replacement) {
+    RangeError.checkValidIndex(index, before);
+    if (before is! _Pages<T> || index < before._prefix.length) {
+      // The first edit to a decoded prefix pays for paging it once. Later
+      // edits copy only the page table and a single affected 128-row page.
+      final pages = <List<T>>[];
+      var offset = 0;
+      while (offset + _size < before.length) {
+        pages.add(before.sublist(offset, offset + _size));
+        offset += _size;
+      }
+      final tail = before.sublist(offset);
+      final page = index < offset ? pages[index >> _shift] : tail;
+      page[index & (_size - 1)] = replacement;
+      return _Pages._(<T>[], pages, tail, before.length);
+    }
+    final offset = index - before._prefix.length;
+    final page = offset >> _shift;
+    var pages = before._pages;
+    var tail = before._tail;
+    if (page == pages.length) {
+      tail = List<T>.of(tail, growable: false);
+      tail[offset & (_size - 1)] = replacement;
+    } else {
+      pages = List<List<T>>.of(pages, growable: false);
+      final changed = List<T>.of(pages[page], growable: false);
+      changed[offset & (_size - 1)] = replacement;
+      pages[page] = changed;
+    }
+    return _Pages._(before._prefix, pages, tail, before.length);
   }
 
   @override

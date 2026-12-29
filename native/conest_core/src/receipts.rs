@@ -802,3 +802,56 @@ mod parked_tests {
         assert_eq!(plan(1, 0, 0, 0, i64::MAX), None);
     }
 }
+
+/// A departure is a request from the member, never authority to choose
+/// the next version. A signed admission can survive unrelated changes
+/// without authorizing removal of a new admission of that same device.
+pub fn group_departure(flags: u8, current: i64, claimed: i64) -> u8 {
+    if flags & 1 == 0 || flags & 2 != 0 || current < 1 || current == i64::MAX {
+        return 0;
+    }
+    let signed = flags & 4 != 0;
+    let bound = flags & 8 != 0;
+    let matches = flags & 16 != 0;
+    if bound != matches {
+        return 0;
+    }
+    // A queued local leave is for this exact departed view.
+    if flags & 32 != 0 {
+        return if flags & 64 != 0 && current == claimed && bound {
+            3
+        } else {
+            0
+        };
+    }
+    if flags & 64 != 0 {
+        return 0;
+    }
+    // Only the signed owner may act in an account group. Its coordinator
+    // chooses the next version from the signed head.
+    if signed {
+        return if flags & 128 != 0 { 2 } else { 0 };
+    }
+    // Legacy envelopes can omit a revision. An unbound numbered notice
+    // applies only to the roster from which the sender departed.
+    u8::from(bound || claimed == -1 || claimed == current + 1)
+}
+
+#[test]
+fn leave_does_not_assign_a_revision_or_cross_admissions() {
+    assert_eq!(group_departure(1, 3, 4), 1);
+    assert_eq!(group_departure(1, 3, -1), 1);
+    assert_eq!(group_departure(1, 3, 3), 0);
+    assert_eq!(group_departure(1, 3, 1 << 52), 0);
+    assert_eq!(group_departure(3, 3, 4), 0);
+    assert_eq!(group_departure(25, 4, 3), 1);
+    assert_eq!(group_departure(9, 4, 5), 0);
+    assert_eq!(group_departure(5, 4, 5), 0);
+    assert_eq!(group_departure(133, 4, 1 << 52), 2);
+    assert_eq!(group_departure(141, 4, 5), 0);
+    assert_eq!(group_departure(1, i64::MAX, 1), 0);
+    assert_eq!(group_departure(121, 3, 3), 3);
+    assert_eq!(group_departure(121, 4, 3), 0);
+    assert_eq!(group_departure(97, 3, 3), 0);
+    assert_eq!(group_departure(57, 3, 3), 0);
+}

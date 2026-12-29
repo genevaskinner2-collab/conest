@@ -426,10 +426,87 @@ class NetworkLimiter {
   Duration get projectedWait => projectedWaitFor(1);
 
   /// How long the last of [sends] sends made now would wait for its turn,
-  /// behind everything already waiting. Byte-based callers supply the
-  /// total cost of their frames.
+  /// behind everything already waiting. For a byte-priced envelope with
+  /// multiple indivisible frames use [projectedByteWait].
   Duration projectedWaitFor(int sends, {int cost = 1}) =>
       _projection(_now(), cost, sends > 1 ? sends - 1 : 0);
+
+  /// Forecast a serial envelope, including its half-duplex pauses. The
+  /// [idle] baseline uses the configured burst and an empty ledger to
+  /// calculate how long even a free radio needs for a full envelope.
+  Duration projectedByteWait(
+    int frames,
+    int Function(int index) costAt, {
+    Duration spacing = Duration.zero,
+    bool idle = false,
+  }) {
+    if (frames < 1) return Duration.zero;
+    final quota = budget.quota;
+    if (!budget.costInBytes || quota == null || quota <= 0) {
+      return projectedWaitFor(frames);
+    }
+    final now = _now();
+    if (frames == 1 && !idle) {
+      return _projection(now, costAt(0).clamp(1, quota), 0);
+    }
+    return _byteSchedule(
+      now,
+      quota,
+      frames,
+      costAt,
+      spacing: spacing,
+      idle: idle,
+    );
+  }
+
+  Duration _byteSchedule(
+    DateTime now,
+    int quota,
+    int frames,
+    int Function(int index) costAt, {
+    Duration spacing = Duration.zero,
+    bool idle = false,
+    _Waiter? displaced,
+  }) {
+    final queued = idle ? 0 : _queue.length - (displaced == null ? 0 : 1);
+    if (frames > MeshOwner.maxProjection - queued) {
+      return const Duration(microseconds: MeshOwner.maxDelay);
+    }
+    final window = budget.window.inMicroseconds;
+    final rest = idle ? null : _boundedRest(now);
+    Iterable<(int, int)> rows() sync* {
+      if (!idle) {
+        for (final (at, spent) in _spent) {
+          final age = at.isAfter(now) ? 0 : now.difference(at).inMicroseconds;
+          yield (age < window ? window - age : 0, spent);
+        }
+        for (final waiter in _queue) {
+          if (!identical(waiter, displaced)) yield (0, waiter.cost);
+        }
+      }
+      final pause = spacing.isNegative ? 0 : spacing.inMicroseconds;
+      for (var index = 0; index < frames; index++) {
+        yield (index == 0 ? 0 : pause, costAt(index).clamp(1, quota));
+      }
+    }
+
+    return Duration(
+      microseconds: MeshOwner.byteWait(
+        rows: rows(),
+        spent: idle ? 0 : _spent.length,
+        pending: queued + frames,
+        quota: quota,
+        gap: (idle ? budget.gap : _gap).inMicroseconds,
+        elapsed: idle ? 0 : now.difference(_refilledAt).inMicroseconds,
+        tokens: idle ? budget.burst.toDouble() : _tokens,
+        rest: rest != null && rest.isAfter(now)
+            ? rest.difference(now).inMicroseconds
+            : 0,
+        window: window,
+        burst: budget.burst,
+      ),
+    );
+  }
 
   Duration _projection(
     DateTime now,
@@ -446,6 +523,15 @@ class NetworkLimiter {
     if (quota != null && quota > 0) {
       final queuedCost = _queuedCost - (displaced?.cost ?? 0);
       final mine = cost < 1 ? 1 : cost;
+      // A byte quota cannot split an earlier turn over two windows.
+      // Keep isolated and under-budget reads allocation free.
+      if (budget.costInBytes &&
+          extra == 0 &&
+          queued > 0 &&
+          mine <= quota &&
+          queuedCost > quota - mine - _spentCost) {
+        return _byteSchedule(now, quota, 1, (_) => mine, displaced: displaced);
+      }
       final units = budget.costInBytes ? 0 : extra;
       if (mine > MeshOwner.maxDelay - queuedCost - units) return longest;
       final total = queuedCost + mine + units;

@@ -80,6 +80,18 @@ final class HistoryTimeline<T extends Object> {
   static const _histories = 8;
   final _indexes = <_Index<T>>[];
 
+  /// The controller changed delivery metadata without changing ordinals,
+  /// filters or ordering keys. Open views still own their old backing list.
+  void receipted(List<T> before, List<T> next) {
+    if (before.length != next.length) return;
+    for (var i = 0; i < _indexes.length; i++) {
+      final old = _indexes[i];
+      if (identical(old.source.target, before)) {
+        _indexes[i] = _Index(next, old.group, old.positions);
+      }
+    }
+  }
+
   List<T>? view(
     List<T> rows, {
     required bool immutable,

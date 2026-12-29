@@ -6,6 +6,10 @@ enum CableProbe { wait, send, queue, reject }
 
 enum CableEndpoint { keep, renew, install }
 
+enum DirectCheck { idle, pending, cooling, offline, reachable, unreachable }
+
+enum DirectRecovery { keep, probe, switchRoute, demote }
+
 typedef _Probe = int Function(int, int, int, int);
 typedef _Outcome = int Function(int, int, int);
 typedef _Proof = int Function(int, int, int);
@@ -40,6 +44,7 @@ final class CablePolicy {
     this._file,
     this._contactFile,
     this._change,
+    this._recovery,
   );
 
   final _Probe _probe;
@@ -49,6 +54,7 @@ final class CablePolicy {
   final _Proof? _file;
   final _Proof? _contactFile;
   final int Function(int)? _change;
+  final int Function(int, int)? _recovery;
 
   static final _native = _load();
   static bool get isNative => _native != null;
@@ -56,6 +62,7 @@ final class CablePolicy {
   static bool get hasNativeFile => _native?._file != null;
   static bool get hasNativeContactFile => _native?._contactFile != null;
   static bool get hasNativeChange => _native?._change != null;
+  static bool get hasNativeRecovery => _native?._recovery != null;
 
   static CablePolicy? _load() {
     const probe = 'conest_cable_probe_v1';
@@ -65,6 +72,7 @@ final class CablePolicy {
     const file = 'conest_cable_file_v1';
     const contactFile = 'conest_cable_contact_file_v1';
     const change = 'conest_cable_change_v1';
+    const recovery = 'conest_cable_recovery_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary lib;
       try {
@@ -114,7 +122,22 @@ final class CablePolicy {
                 isLeaf: true,
               )
             : null,
+        lib.providesSymbol(recovery)
+            ? lib.lookupFunction<
+                Int32 Function(Int64, Int32),
+                int Function(int, int)
+              >(recovery, isLeaf: true)
+            : null,
       );
+      final checkRecovery = policy._recovery;
+      if (checkRecovery != null &&
+          (checkRecovery(2, 0) != 1 ||
+              checkRecovery(3, 4) != 0 ||
+              checkRecovery(4, 4) != 2 ||
+              checkRecovery(3, 3) != 3 ||
+              checkRecovery(1, 6) != -1)) {
+        throw StateError('LAN direct recovery ABI mismatch');
+      }
       final checkChange = policy._change;
       if (checkChange != null &&
           (checkChange(12) != 5 ||
@@ -280,6 +303,25 @@ final class CablePolicy {
         (!groupBinary || !cooling) &&
         (bestUs == -1 || ageUs < bestUs);
     return CableFilePlan._((select ? 1 : 0) | (group && uses.renew ? 2 : 0));
+  }
+
+  static DirectRecovery recover(int failures, DirectCheck check) {
+    final native = _native?._recovery;
+    if (native != null && failures >= 0 && failures <= 0xffffffff) {
+      final action = native(failures, check.index);
+      if (action < 0 || action >= DirectRecovery.values.length) {
+        throw StateError('Invalid LAN direct recovery action');
+      }
+      return DirectRecovery.values[action];
+    }
+    if (failures < 2) return DirectRecovery.keep;
+    return switch (check) {
+      DirectCheck.pending || DirectCheck.cooling => DirectRecovery.keep,
+      DirectCheck.idle => DirectRecovery.probe,
+      DirectCheck.offline => DirectRecovery.demote,
+      DirectCheck.reachable when failures < 4 => DirectRecovery.keep,
+      _ => DirectRecovery.switchRoute,
+    };
   }
 
   static CableEndpoint endpoint({

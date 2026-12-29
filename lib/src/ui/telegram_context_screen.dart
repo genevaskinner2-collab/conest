@@ -273,6 +273,11 @@ class _MessageContextScreenState extends State<_MessageContextScreen> {
         children: [
           if (_loading || _usingMedia)
             const LinearProgressIndicator()
+          else if (_failed && view.missingDate)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(l10n.telegramEmptyDate),
+            )
           else if (_failed)
             TextButton(
               key: const ValueKey('telegram-context-retry'),

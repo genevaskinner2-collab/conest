@@ -106,6 +106,71 @@ void main() {
     expect(quota.filePullDelay(1, tomorrow), isNull);
   });
 
+  test('file preflight cannot spend a replacement peer’s occupied slot', () {
+    const receive = QuotaFlow.receivedFile;
+    final tomorrow = now.add(const Duration(minutes: 1));
+    String key(int i) => i.toRadixString(16).padLeft(64, '0');
+    for (var i = 0; i < 32; i++) {
+      quota.reserve(key(i), outgoing, QuotaRate.steady, 1, now)!.commit();
+    }
+    final sealed = quota.snapshot;
+    for (final ledger in [quota, SyncQuota('owner', sealed)]) {
+      final image = ledger.snapshot;
+      expect(ledger.needsFilePeer, isTrue);
+      expect(ledger.hasFileSlot(key(6)), isTrue);
+      expect(ledger.hasFileSlot(a), isFalse);
+      expect(ledger.filePullDelay(1, now, peer: key(6)), Duration.zero);
+      expect(ledger.filePullDelay(1, now, peer: a), const Duration(minutes: 1));
+      expect(ledger.reserve(a, receive, QuotaRate.file, 1, now), isNull);
+      expect(ledger.filePullDelay(1, tomorrow, peer: a), Duration.zero);
+      expect(ledger.snapshot, same(image));
+      final last = ledger.reserve(key(6), receive, QuotaRate.file, 1, now)!;
+      last.commit();
+      expect(ledger.filePullDelay(1, now, peer: a), const Duration(minutes: 1));
+      final rollover = ledger.reserve(a, receive, QuotaRate.file, 1, tomorrow)!;
+      rollover.refund();
+      expect(ledger.filePullDelay(1, now, peer: a), const Duration(minutes: 1));
+    }
+  });
+
+  test('any direction can refund the last provisional peer slot', () async {
+    for (var i = 0; i < 31; i++) {
+      final key = i.toRadixString(16).padLeft(64, '0');
+      quota.reserve(key, incoming, QuotaRate.steady, 1, now)!.commit();
+    }
+    final paid = quota.reserve(b, files, QuotaRate.file, 1, now)!;
+    expect(await paid.ensure(() async {}), isTrue);
+    expect(quota.filePullDelay(1, now, peer: a), const Duration(seconds: 30));
+    expect(quota.filePullDelay(1, now, peer: b), Duration.zero);
+    final midnight = now.add(const Duration(minutes: 1));
+    expect(
+      quota.filePullDelay(
+        1,
+        midnight.subtract(const Duration(milliseconds: 1)),
+        peer: a,
+      ),
+      const Duration(milliseconds: 1),
+    );
+    final restored = SyncQuota('owner', quota.snapshot);
+    expect(restored.filePullDelay(1, now, peer: a), const Duration(minutes: 1));
+    paid.refund();
+    paid.refund();
+    expect(quota.hasFileSlot(a), isTrue);
+    final sealed = quota.snapshot;
+    expect(quota.filePullDelay(1, now, peer: a), Duration.zero);
+    expect(quota.snapshot, same(sealed));
+    final fresh = quota.reserve(
+      a,
+      QuotaFlow.receivedFile,
+      QuotaRate.file,
+      1,
+      now,
+    )!;
+    expect(fresh.durable, isFalse);
+    fresh.commit();
+    expect(quota.filePullDelay(1, now, peer: b), const Duration(minutes: 1));
+  });
+
   test('retired file tickets cannot keep a later day on short retries', () {
     const cap = 1024 * mib;
     const receive = QuotaFlow.receivedFile;
@@ -122,6 +187,8 @@ void main() {
   });
 
   test('native and compatibility quota boundaries', () {
+    final preview = Platform.environment['CONEST_QUOTA_PULL_NATIVE'];
+    if (preview != null) expect(SyncQuota.nativeFilePull, preview == '1');
     final mode = Platform.environment['CONEST_QUOTA_NATIVE'];
     if (mode != null) {
       final version = switch (mode) {

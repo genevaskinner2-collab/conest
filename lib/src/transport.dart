@@ -122,7 +122,31 @@ class TransportEnvelope {
     this.seal,
     this.sealIsStale,
     this.beforeHandoff,
-  });
+  }) : _original = null;
+
+  // Each adapter can outlive its timeout. Bind permission to the exact
+  // attempt, never to the most recently selected route. All attempts
+  // still share the original seal and payload.
+  TransportEnvelope._attempt(
+    TransportEnvelope source,
+    TransportKind kind,
+    bool Function(TransportKind) permitted,
+  ) : _original = source._original ?? source,
+      id = source.id,
+      recipientDeviceId = source.recipientDeviceId,
+      bytes = source.bytes,
+      createdAt = source.createdAt,
+      expiresAt = source.expiresAt,
+      seal = source.seal,
+      sealIsStale = source.sealIsStale,
+      beforeHandoff = (() {
+        if (!permitted(kind)) {
+          throw const TransportSendCancelled('Route permission changed.');
+        }
+        source.beforeHandoff?.call();
+      });
+
+  final TransportEnvelope? _original;
 
   /// Local validity and accounting check immediately before a send. May
   /// throw [TransportSendCancelled] after a limiter wait or a route change.
@@ -145,7 +169,7 @@ class TransportEnvelope {
 
   /// The bytes to send: [bytes], or the sealed ones (made once, shared).
   Future<Uint8List> sealedBytes() =>
-      seal == null ? Future.value(bytes) : _sealOnce(this);
+      seal == null ? Future.value(bytes) : _sealOnce(_original ?? this);
 
   final DateTime createdAt;
   final DateTime? expiresAt;
@@ -599,6 +623,8 @@ class TransportRegistry {
     // False once the envelope is no longer needed (its receipt came while
     // a slow route was still trying): no further route is tried.
     bool Function()? stillWanted,
+    // Side-effect-free permission check, including every adapter retry.
+    bool Function(TransportKind)? routeAllowed,
   }) async {
     final discovery = _generation;
     if (holderCarriers != null) {
@@ -644,6 +670,7 @@ class TransportRegistry {
       if (stillWanted != null && !stillWanted()) {
         throw const TransportSendCancelled('Its receipt already came.');
       }
+      if (routeAllowed != null && !routeAllowed(route.transport)) continue;
       final startedAt = DateTime.now().toUtc();
       // A send that waits for its turn behind the account's limiter would
       // measure the queue, not the route: no sample from it.
@@ -670,7 +697,13 @@ class TransportRegistry {
               () => adapter.sendEnvelope(
                 peer: peer,
                 route: route,
-                envelope: envelope,
+                envelope: routeAllowed == null
+                    ? envelope
+                    : TransportEnvelope._attempt(
+                        envelope,
+                        route.transport,
+                        routeAllowed,
+                      ),
               ),
               zoneValues: {LimiterWaitProbe.zoneKey: waiting},
             ).timeout(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:conest/l10n/app_localizations.dart';
@@ -5,6 +6,7 @@ import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_delivery.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_search.dart';
 import 'package:conest/src/telegram/telegram_service.dart';
@@ -46,8 +48,14 @@ Map<String, dynamic> _row({bool outgoing = true, bool photo = false}) =>
 class _Engine extends FakeTdEngine {
   _Engine() : super(loggedIn: true) {
     addChat(10, 'History', messages: [_row(photo: true), _row()]);
+    addChat(2, 'Book club', userId: 2);
   }
 
+  String change = '';
+  Completer<void>? release;
+  final checking = Completer<void>();
+  Iterable<Map<String, Object?>> get sends =>
+      requests.where((r) => r['@type'] == 'sendMessage');
   bool dropRanges = false;
   bool deny = false;
   Iterable<Map<String, Object?>> get edits => requests.where(
@@ -60,6 +68,48 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'getUser' && request['user_id'] == 2) {
+      return {
+        '@type': 'user',
+        'id': 2,
+        'have_access': true,
+        'type': {'@type': change == 'bot' ? 'userTypeBot' : 'userTypeRegular'},
+        'paid_message_star_count': change == 'paid' ? 1 : 0,
+      };
+    }
+    if (request['@type'] == 'getChat' && request['chat_id'] == 2) {
+      if (!checking.isCompleted) checking.complete();
+      await release?.future;
+      return {
+        ...chats[2]!,
+        'permissions': {
+          '@type': 'chatPermissions',
+          'can_send_basic_messages': change != 'deny',
+        },
+        if (change == 'sender')
+          'message_sender_id': {'@type': 'messageSenderUser', 'user_id': 77},
+      };
+    }
+    if (request['@type'] == 'sendMessage' && request['chat_id'] == 2) {
+      requests.add(request);
+      final input = request['input_message_content'] as Map;
+      final formatted = input['text'] as Map;
+      return FakeTdEngine.message(
+        id: 55,
+        chatId: 2,
+        sender: 1,
+        outgoing: true,
+        content: {
+          '@type': 'messageText',
+          'text': {
+            ...formatted,
+            if (change == 'lost') 'entities': <Object>[],
+            if (change == 'malformed') 'entities': [_span(-1, 4)],
+          },
+          if (change == 'preview') 'link_preview': {'@type': 'linkPreview'},
+        },
+      );
+    }
     if (deny && request['@type'] == 'getMessageProperties') {
       return {'@type': 'messageProperties', 'can_be_edited': false};
     }
@@ -152,6 +202,27 @@ void main() {
       }
     },
   );
+
+  test('M30 composing spoilers keeps UTF-16 boundaries across sections', () {
+    final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (mode != null) expect(TelegramSpoilers.nativeCreate, mode == '1');
+    final body = TelegramSpoilers.compose(['🌙', 'Read', '', '🪶', ''])!;
+    expect(body.masked, '🌙\n•••\n•••');
+    expect(body.original, '🌙\nRead\n🪶');
+    expect(body.formatted['entities'], [_span(3, 4), _span(8, 2)]);
+    expect(TelegramSpoilers.compose(['', 'x' * 4096, '']), isNotNull);
+    for (final invalid in [
+      ['x', '', 'y'],
+      ['', 'x' * 4097, ''],
+      ['A', 'x', 'B', ' '],
+      ['A', 'x', 'B', '   ', ''],
+      ['A', String.fromCharCode(0xd800), 'B'],
+      ['A', 'x\u202ey', 'B'],
+      List.filled(19, 'a'),
+    ]) {
+      expect(TelegramSpoilers.compose(invalid), isNull);
+    }
+  });
 
   group('M30 hidden text', () {
     late _Engine engine;
@@ -260,18 +331,137 @@ void main() {
       },
     );
 
-    Future<void> start(WidgetTester tester) async {
+    TelegramSpoilerReview? compose([String secret = '🪶secret']) =>
+        TelegramSpoilerReview.prepare(client, client.chats[2]!, [
+          '',
+          secret,
+          '',
+        ]);
+    bool active() => true;
+    const plugin = '''{
+      "id":"review","name":"Review","permissions":["editOutgoing"],
+      "rules":[{"do":"replace","from":"secret","to":"revealed"}]
+    }''';
+
+    test(
+      'a spoiler disables link previews and preserves an unrelated draft',
+      () async {
+        final draft = client.saveDraft(client.bridgeLogin!, 2, 'Unsent');
+        final item = compose('https://example.invalid/path')!;
+        expect(item.preview, '•••');
+        expect(engine.sends, isEmpty);
+        expect(
+          await item.sendConfirmed(stillCurrent: active),
+          TelegramDelivery.sent,
+        );
+        expect(
+          await item.sendConfirmed(stillCurrent: active),
+          TelegramDelivery.failed,
+        );
+        final request = engine.sends.single;
+        final input = request['input_message_content'] as Map;
+        expect(input['clear_draft'], isFalse);
+        expect(input['link_preview_options'], TelegramSpoilers.noPreview);
+        expect(input['text']['entities'], [_span(0, 28)]);
+        expect((request['options'] as Map)['paid_message_star_count'], 0);
+        expect(client.draftOf(2), same(draft));
+      },
+    );
+
+    for (final change in [
+      'paid',
+      'bot',
+      'deny',
+      'sender',
+      'preview',
+      'lost',
+      'malformed',
+    ]) {
+      test('a $change change cannot confirm a spoiler', () async {
+        engine.change = change;
+        final item = compose()!;
+        final dispatched = const {
+          'preview',
+          'lost',
+          'malformed',
+        }.contains(change);
+        expect(
+          await item.sendConfirmed(stillCurrent: active),
+          dispatched ? TelegramDelivery.invalid : TelegramDelivery.failed,
+        );
+        expect(
+          await item.sendConfirmed(stillCurrent: active),
+          TelegramDelivery.failed,
+        );
+        expect(engine.sends.length, dispatched ? 1 : 0);
+      });
+    }
+
+    for (final change in ['logout', 'block', 'rewrite', 'cover']) {
+      test('a delayed check after $change cannot post', () async {
+        var visible = true;
+        final item = compose()!;
+        engine.release = Completer<void>();
+        final pending = item.sendConfirmed(stillCurrent: () => visible);
+        await engine.checking.future;
+        switch (change) {
+          case 'logout':
+            client.retireSession();
+          case 'cover':
+            visible = false;
+          case 'rewrite':
+            expect(client.mods.install(plugin), isTrue);
+            expect(compose(), isNull);
+          case 'block':
+            engine.emit({
+              '@type': 'updateChatBlockList',
+              'chat_id': 2,
+              'block_list': {'@type': 'blockListMain'},
+            });
+            await Future<void>.delayed(Duration.zero);
+        }
+        engine.release!.complete();
+        expect(await pending, TelegramDelivery.failed);
+        expect(engine.sends, isEmpty);
+      });
+    }
+
+    Future<void> start(WidgetTester tester, [int id = 10]) async {
       await tester.pumpWidget(
         MaterialApp(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          home: TelegramChatScreen(controller: _Owner(client), chatId: 10),
+          home: TelegramChatScreen(controller: _Owner(client), chatId: id),
         ),
       );
       await tester.pumpAndSettle();
     }
 
     Finder control(String key) => find.byKey(ValueKey('telegram-$key'));
+
+    testWidgets(
+      'an outgoing spoiler is masked for review and keeps the ordinary draft',
+      (tester) async {
+        client.saveDraft(client.bridgeLogin!, 2, 'Unsent');
+        await start(tester, 2);
+        await tester.tap(control('send-options'));
+        await tester.pumpAndSettle();
+        await tester.tap(control('new-spoiler'));
+        await tester.pumpAndSettle();
+        await tester.enterText(control('spoiler-compose-0'), 'Visible');
+        await tester.enterText(control('spoiler-compose-1'), '🪶secret');
+        await tester.tap(control('spoiler-review'));
+        await tester.pumpAndSettle();
+        expect(find.text('Visible\n•••'), findsOneWidget);
+        expect(find.text('🪶secret'), findsNothing);
+        expect(engine.sends, isEmpty);
+        await tester.tap(control('spoiler-send'));
+        await tester.pumpAndSettle();
+        expect(engine.sends, hasLength(1));
+        expect(find.text('Unsent'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     testWidgets('explicit reveal retires immediately on app background', (
       tester,
@@ -306,6 +496,7 @@ void main() {
         await tester.tap(control('spoiler-save'));
         await tester.pumpAndSettle();
         final input = engine.edits.single['input_message_content'] as Map;
+        expect(input['link_preview_options'], TelegramSpoilers.noPreview);
         expect(input['text'], {
           '@type': 'formattedText',
           'text': '🌙 🤫!',

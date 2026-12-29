@@ -317,6 +317,41 @@ void main() {
     expect(() => choose([0], (_) => false, -1), throwsRangeError);
   });
 
+  test('M53 saved replicas break ties within each priority class', () {
+    final mode = Platform.environment['CONEST_PROVIDER_RESUME_PAIR_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeResumePair, mode == '1');
+    final choose = ProviderCoordinator.sharedRelayPair<int>;
+    for (final n in [5, 63, 64, 71]) {
+      final entries = List.generate(n, (i) => i);
+      bool shared(int i) => i == 1 || i == n - 1;
+      bool saved(int i) => i >= n - 2;
+      final order = [
+        n - 1,
+        1,
+        n - 2,
+        ...entries.where((i) => !shared(i) && !saved(i)),
+      ];
+      for (var retry = 0; retry <= n; retry++) {
+        final primary = order[retry % n];
+        final alternate = primary == n - 1 ? 1 : n - 1;
+        expect(choose(entries, shared, retry, reusable: saved), (
+          primary,
+          alternate,
+        ));
+        bool alias(int i) => i == n - 1;
+        final pair = choose(
+          entries,
+          shared,
+          retry,
+          reusable: saved,
+          hasAlias: alias,
+        );
+        final plain = choose(order, shared, retry, hasAlias: alias);
+        expect(pair, (order[plain.$1], order[plain.$2!]));
+      }
+    }
+  });
+
   test('M53 loads the requested provider backend and bounds sealed pieces', () {
     final mode = Platform.environment['CONEST_PROVIDER_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.isNative, mode == '1');

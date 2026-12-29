@@ -157,15 +157,25 @@ abstract interface class DiscordLoginContinuation implements DiscordConnection {
   Future<DiscordDirectory> complete(DiscordPendingLogin pending);
 }
 
+abstract interface class DiscordInviteReader {
+  Duration? inviteWindow(DiscordDirectory current);
+  Future<DiscordServerInvite?> readInvite(
+    DiscordDirectory current,
+    DiscordInviteLink link,
+  );
+}
+
 abstract interface class DiscordMembershipHistory {
   DiscordMembership? recentMembership(DiscordDirectory current, String guildId);
   void clearMemberships();
+  DiscordMemberChecks? checkedMemberships(DiscordDirectory current);
 }
 
 final class _OAuthConnection
     implements
         DiscordPersistentConnection,
         DiscordAccessReader,
+        DiscordInviteReader,
         DiscordRetryInfo,
         DiscordLoginContinuation,
         DiscordMembershipHistory {
@@ -222,21 +232,59 @@ final class _OAuthConnection
   @override
   void clearMemberships() => _recent = null;
 
+  Duration? _historyTime(DiscordDirectory current) {
+    final renewal = _renewAt;
+    if (_closed ||
+        _allowed?.call() == false ||
+        !identical(current, _directory) ||
+        renewal == null) {
+      return null;
+    }
+    final remaining = renewal - _clock.elapsed;
+    return remaining <= Duration.zero ? null : remaining;
+  }
+
+  @override
+  Duration? inviteWindow(DiscordDirectory current) => _historyTime(current);
+
+  @override
+  Future<DiscordServerInvite?> readInvite(
+    DiscordDirectory current,
+    DiscordInviteLink link,
+  ) async {
+    _check();
+    if (!DiscordDirectory.features.serverInvite ||
+        inviteWindow(current) == null ||
+        retryIn != null) {
+      return null;
+    }
+    try {
+      final response = await _request(
+        'invite',
+        invite: link,
+        expected: current.userId,
+      );
+      _check();
+      if (inviteWindow(current) == null) return null;
+      return DiscordServerInvite.read(link, response, projected: _http != null);
+    } on FormatException {
+      return null;
+    } on IOException {
+      throw DiscordSignInError.unavailable;
+    }
+  }
+
+  @override
+  DiscordMemberChecks? checkedMemberships(DiscordDirectory current) {
+    final remaining = _historyTime(current);
+    return remaining == null ? null : _recent?.checked(current, remaining);
+  }
+
   @override
   DiscordMembership? recentMembership(
     DiscordDirectory current,
     String guildId,
-  ) {
-    final renewAt = _renewAt;
-    if (_closed ||
-        _allowed?.call() == false ||
-        !identical(current, _directory) ||
-        renewAt == null ||
-        _clock.elapsed >= renewAt) {
-      return null;
-    }
-    return _recent?.lookup(current, guildId);
-  }
+  ) => _historyTime(current) == null ? null : _recent?.lookup(current, guildId);
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;
@@ -661,6 +709,7 @@ final class _OAuthConnection
     Map<String, String>? query,
     String? expected,
     bool opening = false,
+    DiscordInviteLink? invite,
   }) async {
     _check();
     if (!_transportChosen) {
@@ -678,6 +727,10 @@ final class _OAuthConnection
         response = await http
             .send({
               'path': path,
+              if (invite != null) ...{
+                'expected': expected,
+                'code': invite.code,
+              },
               if (form != null) ...{
                 'form': form,
                 'connections': _requestedConnections,
@@ -722,7 +775,11 @@ final class _OAuthConnection
     }
 
     Future<Object?> send() async {
-      final uri = Uri.https('discord.com', path, query);
+      final uri = invite == null
+          ? Uri.https('discord.com', path, query)
+          : Uri.https('discord.com', '/api/v10/invites/${invite.code}', const {
+              'with_counts': 'true',
+            });
       final request = await transport.openUrl(
         form == null ? 'GET' : 'POST',
         uri,
@@ -735,7 +792,7 @@ final class _OAuthConnection
           'application/x-www-form-urlencoded',
         );
         request.add(utf8.encode(Uri(queryParameters: form).query));
-      } else {
+      } else if (invite == null) {
         final token = _access;
         if (token == null) throw DiscordSignInError.expired;
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
@@ -746,12 +803,20 @@ final class _OAuthConnection
       await for (final chunk in response) {
         current();
         if (bytes.length + chunk.length > 1024 * 1024) {
+          if (invite != null) throw DiscordSignInError.unavailable;
           throw DiscordSignInError.invalid;
         }
         bytes.add(chunk);
       }
       current();
       if (response.statusCode != HttpStatus.ok) {
+        if (invite != null &&
+            response.statusCode != HttpStatus.tooManyRequests) {
+          if (response.statusCode >= 400 && response.statusCode < 500) {
+            return null;
+          }
+          throw DiscordSignInError.unavailable;
+        }
         double? retry;
         if (form != null &&
             DiscordDirectory.features.oauthRecovery &&

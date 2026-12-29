@@ -142,6 +142,82 @@ impl Usage {
     }
 }
 
+/// A receiver must have a place to record the debit before asking a
+/// sibling to send bytes. A pending transfer can release the last slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerSlot {
+    Available,
+    Pending,
+    Occupied,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FilePull {
+    pub day: Option<u32>,
+    pub shared: u64,
+    pub peer: PeerSlot,
+    pub clock_ready: bool,
+    pub settling: bool,
+}
+
+impl FilePull {
+    /// Read-only preview in milliseconds. Use the same byte policy as a
+    /// receipt, without crossing midnight or consuming any prepayment.
+    pub fn delay_ms(self, bytes: u64, now_ms: u64) -> Option<u64> {
+        const DAY: u64 = 86_400_000;
+        let today = u32::try_from(now_ms / DAY).ok()?;
+        let limit = Traffic::File.limit();
+        if bytes == 0 || bytes > limit || self.shared > limit {
+            return None;
+        }
+        let usage = Usage {
+            shared: self.shared,
+            ..Usage::default()
+        };
+        if self.clock_ready
+            && usage
+                .admit(Traffic::File, bytes, self.day, today)
+                .is_some_and(|grant| grant.rollover || self.peer == PeerSlot::Available)
+        {
+            return Some(0);
+        }
+        let midnight = DAY - now_ms % DAY;
+        Some(if self.settling || self.peer == PeerSlot::Pending {
+            midnight.min(30_000)
+        } else {
+            midnight
+        })
+    }
+}
+
+#[test]
+fn preview_requires_both_account_credit_and_a_recordable_peer() {
+    let now = 86_340_000;
+    let cap = Traffic::File.limit();
+    let mut pull = FilePull {
+        day: Some(0),
+        shared: cap - 1,
+        peer: PeerSlot::Occupied,
+        clock_ready: true,
+        settling: false,
+    };
+    assert_eq!(pull.delay_ms(1, now), Some(60_000));
+    assert_eq!(pull.delay_ms(cap, 86_400_000), Some(0));
+    pull.peer = PeerSlot::Pending;
+    assert_eq!(pull.delay_ms(1, now), Some(30_000));
+    assert_eq!(pull.delay_ms(1, now + 59_999), Some(1));
+    pull.peer = PeerSlot::Available;
+    assert_eq!(pull.delay_ms(1, now), Some(0));
+    assert_eq!(pull.delay_ms(2, now), Some(60_000));
+    pull.clock_ready = false;
+    assert_eq!(pull.delay_ms(1, now), Some(60_000));
+    pull.settling = true;
+    assert_eq!(pull.delay_ms(1, now), Some(30_000));
+    for bytes in [0, cap + 1, u64::MAX] {
+        assert_eq!(pull.delay_ms(bytes, now), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

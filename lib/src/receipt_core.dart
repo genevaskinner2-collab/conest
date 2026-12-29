@@ -10,6 +10,8 @@ export 'conversation_membership_plan.dart'
         MembershipAction,
         planMembershipRetry,
         changeMembershipTicket,
+        GroupDeparture,
+        groupDeparture,
         GroupAccess,
         groupAccess;
 export 'conversation_read_through.dart' show ReadThrough;

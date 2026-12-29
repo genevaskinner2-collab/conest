@@ -23,6 +23,7 @@ const ME: &str = "/api/v10/users/@me";
 const GUILDS: &str = "/api/v10/users/@me/guilds";
 const LINKS: &str = "/api/v10/users/@me/connections";
 const ACCESS: &str = "/api/v10/oauth2/@me";
+const INVITE: &str = "invite";
 const REDIRECT: &str = "http://127.0.0.1:53217/conest/discord";
 const MAX_INPUT: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -228,6 +229,23 @@ impl Grant {
         self.expires <= now || self.opening.is_some_and(|end| end <= now)
     }
 
+    /// A public lookup still requires this account to be active. It must
+    /// never go through the bearer-bearing self-service route list.
+    fn invite_request(&self, client: &Client, input: &Value) -> Option<reqwest::RequestBuilder> {
+        let code = input["code"].as_str()?;
+        if !self.identified
+            || self.opening.is_some()
+            || self.expected.as_deref()? != input["expected"].as_str()?
+            || discord::invite_code(code)? != code
+            || !input["form"].is_null()
+        {
+            return None;
+        }
+        Some(client.get(format!(
+            "https://discord.com/api/v10/invites/{code}?with_counts=true"
+        )))
+    }
+
     fn route(&self, path: &str) -> Option<String> {
         if path == ME {
             return Some(ME.into());
@@ -341,12 +359,18 @@ impl Transport {
             if grant.expired(started) {
                 return Err(Error::Refused(discord::Failure::Expired));
             }
-            let route = grant.route(path).ok_or(Error::Invalid)?;
             let client = self.client()?;
             let active = self.grant.as_ref().ok_or(Error::Invalid)?;
-            client
-                .get(format!("https://discord.com{route}"))
-                .bearer_auth(&active.bearer)
+            if path == INVITE {
+                active
+                    .invite_request(&client, input)
+                    .ok_or(Error::Invalid)?
+            } else {
+                let route = active.route(path).ok_or(Error::Invalid)?;
+                client
+                    .get(format!("https://discord.com{route}"))
+                    .bearer_auth(&active.bearer)
+            }
         };
         let mut response = request.send().await?;
         let status = response.status().as_u16();
@@ -358,7 +382,11 @@ impl Transport {
         while let Some(chunk) = response.chunk().await? {
             if chunk.len() > MAX_BODY - bytes.len() {
                 if status == 200 {
-                    return Err(Error::Invalid);
+                    return Err(if path == INVITE {
+                        Error::Unavailable
+                    } else {
+                        Error::Invalid
+                    });
                 }
                 bytes.clear();
                 break;
@@ -373,6 +401,18 @@ impl Transport {
         {
             self.grant = None;
             return Err(Error::Refused(discord::Failure::Expired));
+        }
+        // No OAuth credential was sent. An absent, forbidden or malformed
+        // invite cannot expire an otherwise valid login.
+        if path == INVITE && status != 429 {
+            return match status {
+                200 => Ok(serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|row| super::server_invite(input["code"].as_str()?, &row))
+                    .unwrap_or(Value::Null)),
+                400..=499 => Ok(Value::Null),
+                _ => Err(Error::Unavailable),
+            };
         }
         if status != 200 {
             let delay = if status == 429 {
@@ -636,6 +676,47 @@ mod tests {
         assert!(grant.route(member).is_none());
         grant.accept(ME, &json!({"id":"1"})).unwrap();
         assert_eq!(grant.route(member).unwrap(), member);
+    }
+
+    #[test]
+    fn public_invite_is_a_separate_get_without_grant_or_cookies() {
+        let mut current = None;
+        let input = consent();
+        Exchange::parse(&input, None)
+            .unwrap()
+            .install(&mut current, Instant::now(), issued())
+            .unwrap();
+        let grant = current.as_mut().unwrap();
+        let client = Transport::default().client().ok().unwrap();
+        let lookup = json!({"expected":"1","code":"a-b","path":"invite"});
+        assert!(grant.invite_request(&client, &lookup).is_none());
+        grant.accept(ME, &json!({"id":"1"})).unwrap();
+        assert!(grant.invite_request(&client, &lookup).is_none());
+        grant.accept(GUILDS, &json!([])).unwrap();
+        assert!(grant.route(INVITE).is_none());
+        assert!(grant.route("/api/v10/invites/a-b").is_none());
+        let request = grant
+            .invite_request(&client, &lookup)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "https://discord.com/api/v10/invites/a-b?with_counts=true"
+        );
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert!(!request.headers().contains_key(header::COOKIE));
+        for (key, value) in [
+            ("expected", "2"),
+            ("code", "../"),
+            ("code", "discord.gg/a-b"),
+            ("form", "x"),
+        ] {
+            let mut other = lookup.clone();
+            other[key] = json!(value);
+            assert!(grant.invite_request(&client, &other).is_none());
+        }
     }
 
     #[test]

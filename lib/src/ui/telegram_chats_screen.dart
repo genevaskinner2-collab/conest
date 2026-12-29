@@ -36,11 +36,13 @@ import 'telegram_attachment.dart';
 import 'telegram_comment_composer.dart';
 import 'telegram_creation.dart';
 import 'telegram_forward.dart';
+import 'telegram_invitation.dart';
 import 'telegram_photo.dart';
 import 'telegram_poll_composer.dart';
 import 'telegram_poll_dialog.dart';
 import 'telegram_profile.dart';
 import 'telegram_schedule.dart';
+import 'telegram_spoiler_composer.dart';
 import 'telegram_spoiler_screen.dart';
 import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
@@ -280,9 +282,7 @@ class _TelegramChatListState extends State<TelegramChatList>
         },
       );
     }
-    final archived = client.chats.values.any(
-      (chat) => chat.orders.containsKey('archive'),
-    );
+    final archived = client.hasArchivedChats;
     if (!archived) _positions.remove('archive');
     final tabs = <(String, String)>[
       ('main', l10n.telegramAllChats),
@@ -1330,6 +1330,35 @@ class _TelegramChatScreenState extends State<_ChatSession>
           },
           child: Text(l10n.telegramSchedule),
         ),
+      if (reply == null && TelegramSpoilerReview.available(client, chat))
+        PopupMenuItem(
+          key: const ValueKey('telegram-new-spoiler'),
+          value: () {
+            if (!current()) return;
+            final title = chat.title;
+            bool available() =>
+                _current() &&
+                identical(_client, client) &&
+                identical(client.chats[chat.id], chat) &&
+                _service.ownsClient(client) &&
+                chat.title == title &&
+                TelegramSpoilerReview.available(client, chat);
+            if (!available()) return;
+            Navigator.push<void>(
+              context,
+              MaterialPageRoute(
+                allowSnapshotting: false,
+                builder: (_) => TelegramSpoilerComposer(
+                  client: client,
+                  chat: chat,
+                  session: _service,
+                  current: available,
+                ),
+              ),
+            );
+          },
+          child: Text(l10n.telegramNewSpoiler),
+        ),
       if (reply == null && TelegramPollReview.available(chat))
         PopupMenuItem(
           key: const ValueKey('telegram-new-poll'),
@@ -1373,6 +1402,20 @@ class _TelegramChatScreenState extends State<_ChatSession>
               const Icon(Icons.photo_outlined),
               const SizedBox(width: 8),
               Expanded(child: Text(l10n.autoMediaPhotos)),
+            ],
+          ),
+        ),
+      if (reply == null && TelegramAlbumReview.available(client, chat))
+        PopupMenuItem(
+          key: const ValueKey('telegram-send-album'),
+          value: () {
+            if (current()) unawaited(_photoAlbum(client, chat));
+          },
+          child: Row(
+            children: [
+              const Icon(Icons.photo_library_outlined),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.telegramPhotoAlbum)),
             ],
           ),
         ),
@@ -1510,6 +1553,134 @@ class _TelegramChatScreenState extends State<_ChatSession>
     } catch (_) {
       throw StateError(labels.uiCouldNotDecodeThisImage3EAA16);
     }
+  }
+
+  Future<void> _photoAlbum(TelegramClient client, TgChat chat) async {
+    final labels = l10nOf(context);
+    final owner = widget.controller;
+    final service = _service;
+    final title = chat.title;
+    final name = client.ownNameRevision;
+    bool owned() =>
+        mounted &&
+        identical(owner, widget.controller) &&
+        identical(client, _client) &&
+        service.ownsClient(client) &&
+        identical(chat, client.chats[chat.id]) &&
+        name != null &&
+        identical(name, client.ownNameRevision) &&
+        title == chat.title &&
+        _replyTo == null &&
+        _editing == null &&
+        TelegramAlbumReview.available(client, chat);
+    bool active() => owned() && _visible;
+    if (_busy || !active()) return;
+
+    Future<bool> confirm(Widget Function(BuildContext) dialog) async {
+      if (!mounted || !active()) return false;
+      final allowed = await showDialog<bool>(
+        context: context,
+        builder: (_) => ListenableBuilder(
+          listenable: Listenable.merge([service, client]),
+          builder: (context, _) => owned()
+              ? dialog(context)
+              : AlertDialog(
+                  title: Text(labels.uiUnavailable2C9C1F),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: Text(labels.actionClose),
+                    ),
+                  ],
+                ),
+        ),
+      );
+      return allowed == true && active();
+    }
+
+    var submitted = false;
+    await _run(() async {
+      try {
+        final picked = await _withFilePicker(
+          () => FilePicker.pickFiles(
+            type: FileType.image,
+            allowMultiple: true,
+            withData: false,
+          ),
+        );
+        if (picked == null || !owned()) return;
+        if (!active()) await WidgetsBinding.instance.endOfFrame;
+        if (!active()) return;
+        await withTelegramPhotoAlbum(
+          controller: owner,
+          selected: [
+            for (final item in picked.files)
+              (path: item.path ?? '', name: item.name),
+          ],
+          current: active,
+          dimensions: _photoSize,
+          consent: (file, partial) => confirm(
+            (_) => FileMetadataConsentDialog(fileName: file, partial: partial),
+          ),
+          submit: (photos) async {
+            if (!active()) return;
+            final review = TelegramAlbumReview.prepare(client, chat, photos);
+            if (review == null) throw StateError('Album unavailable.');
+            final approved = await confirm(
+              (context) => AlertDialog(
+                scrollable: true,
+                title: Text(labels.telegramPhotoAlbum),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      review.title,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text('${labels.settingsAccount} · ${review.account}'),
+                    const Divider(),
+                    for (final fileName in review.names) Text(fileName),
+                    const SizedBox(height: 10),
+                    Text(labels.telegramAlbumSelection),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(labels.actionCancel),
+                  ),
+                  FilledButton(
+                    key: const ValueKey('telegram-album-confirm'),
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(labels.composerSend),
+                  ),
+                ],
+              ),
+            );
+            if (!approved || !active()) return;
+            submitted = true;
+            final outcome = await review.sendConfirmed(stillCurrent: active);
+            if (!active()) return;
+            if (outcome == TelegramDelivery.invalid) {
+              _toast(StateError(labels.telegramAlbumUnconfirmed));
+            } else if (outcome == TelegramDelivery.failed) {
+              _toast(StateError(labels.uiNotSentBE2B9D));
+            }
+          },
+        );
+      } catch (_) {
+        if (active()) {
+          _toast(
+            StateError(
+              submitted
+                  ? labels.telegramAlbumUnconfirmed
+                  : labels.telegramAlbumSelection,
+            ),
+          );
+        }
+      }
+    }, stillCurrent: active);
   }
 
   Future<void> _attach({FileType type = FileType.any}) async {
@@ -2180,6 +2351,41 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
   }
 
+  Future<void> _jumpToDate(
+    TelegramClient client,
+    TgChat chat,
+    bool Function() current,
+  ) async {
+    final login = client.bridgeLogin;
+    final title = chat.title;
+    bool valid() =>
+        mounted &&
+        current() &&
+        !_busy &&
+        _ready &&
+        login != null &&
+        identical(login, client.bridgeLogin) &&
+        _service.ownsClient(client) &&
+        chat.title == title &&
+        TelegramMessageContext.canJumpToDate(chat);
+    if (!valid()) return;
+    final now = DateTime.now();
+    final first = DateTime(2013);
+    if (now.isBefore(first)) return;
+    final last = chat.lastMessage?.date.toLocal();
+    final selected = await showDatePicker(
+      context: context,
+      firstDate: first,
+      lastDate: now,
+      initialDate: last != null && !last.isBefore(first) && !last.isAfter(now)
+          ? last
+          : now,
+      helpText: l10nOf(context).telegramJumpDate,
+    );
+    if (selected == null || !valid()) return;
+    await _browseEarlier(client, chat, day: selected);
+  }
+
   Future<void> _browseEarlier(
     TelegramClient client,
     TgChat chat, {
@@ -2188,20 +2394,23 @@ class _TelegramChatScreenState extends State<_ChatSession>
     TgMessage? post,
     TgMessage? reply,
     int? unreadMarker,
+    DateTime? day,
   }) async {
     bool current() =>
         mounted &&
-        (unreadMarker == null || _service.ownsClient(client)) &&
+        (unreadMarker == null && day == null || _service.ownsClient(client)) &&
         (!search || widget.canaryFeatures) &&
         identical(client, _client) &&
         identical(chat, client.chats[widget.chatId]);
     if (!current() || !_visible || !_ready || _busy) return;
-    final view = unreadMarker != null
+    final view = day != null
+        ? TelegramMessageContext.fromDate(client, chat, day)
+        : unreadMarker != null
         ? TelegramMessageContext.fromUnread(client, chat, unreadMarker)
         : reply == null
         ? null
         : TelegramMessageContext.fromReply(client, chat, reply);
-    final history = reply != null || unreadMarker != null
+    final history = reply != null || unreadMarker != null || day != null
         ? view?.history
         : post != null
         ? client.comments(chat, post)
@@ -2915,6 +3124,16 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       }
                     },
                     child: Text(l10n.uiSearchMessagesABEA65),
+                  ),
+                if (_ready && TelegramMessageContext.canJumpToDate(chat))
+                  PopupMenuItem(
+                    key: const ValueKey('telegram-jump-to-date'),
+                    value: () {
+                      if (current()) {
+                        unawaited(_jumpToDate(client, chat, current));
+                      }
+                    },
+                    child: Text(l10n.telegramJumpDate),
                   ),
                 if (_ready && unreadMarker != null)
                   PopupMenuItem(
@@ -3741,8 +3960,41 @@ class _TelegramPeerPickerState extends State<_TelegramPeerPicker> {
         ),
       ),
     );
-    if (chat != null && _active && identical(client.chats[chat.id], chat)) {
+    await _returnToDialog(client, chat);
+  }
+
+  Future<void> _returnToDialog(TelegramClient client, TgChat? chat) async {
+    if (chat == null || !mounted || !_directory.current) return;
+    // The covered picker regains its ticker in the next frame after pop.
+    await WidgetsBinding.instance.endOfFrame;
+    if (_active &&
+        identical(client, widget.client) &&
+        identical(client.chats[chat.id], chat)) {
       widget.open(chat);
+    }
+  }
+
+  Future<void> _invitation() async {
+    if (!_active || _busy || widget.members != null) return;
+    final client = widget.client;
+    final invitation = TelegramInvitation(client);
+    bool current() =>
+        mounted && identical(client, widget.client) && _directory.current;
+    try {
+      final chat = await Navigator.push(
+        context,
+        MaterialPageRoute<TgChat>(
+          allowSnapshotting: false,
+          builder: (_) => TelegramInvitationScreen(
+            client: client,
+            invitation: invitation,
+            current: current,
+          ),
+        ),
+      );
+      await _returnToDialog(client, chat);
+    } finally {
+      invitation.close();
     }
   }
 
@@ -3844,6 +4096,12 @@ class _TelegramPeerPickerState extends State<_TelegramPeerPicker> {
                         icon: const Icon(Icons.campaign_outlined),
                         onPressed: _busy ? null : () => _create(channel: true),
                         label: Text(l10n.uiChannelValue76ED1D('').trim()),
+                      ),
+                      TextButton.icon(
+                        key: const ValueKey('telegram-by-invitation'),
+                        icon: const Icon(Icons.link_outlined),
+                        onPressed: _busy ? null : _invitation,
+                        label: Text(l10n.uiJoinWithAnInviteC76024),
                       ),
                     ],
                   ),

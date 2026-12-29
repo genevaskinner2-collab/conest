@@ -325,6 +325,63 @@ pub unsafe extern "C" fn conest_mesh_window_v1(
     .unwrap_or(-1)
 }
 
+/// The number of frames occupies the high bits. The two low bits are the
+/// number of full-size chunks at the start of each group of three.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_layout_v1(
+    length: i64,
+    limit: i64,
+    chunk: i64,
+    full: i64,
+    short: i64,
+    quota: i64,
+) -> i64 {
+    conest_core::mesh::radio_layout(length, limit, chunk, full, short, quota)
+        .map_or(-1, |(count, leading)| {
+            (i64::from(count) << 2) | i64::from(leading)
+        })
+}
+
+/// Forecast whole radio frames from relative waits and byte charges only.
+///
+/// # Safety
+/// `rows` must reference `len` writable pairs of aligned i64 values
+/// exclusively owned by the caller for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_mesh_bytes_v1(
+    rows: *mut [i64; 2],
+    len: usize,
+    spent: usize,
+    quota: i64,
+    gap: i64,
+    elapsed: i64,
+    tokens: f64,
+    rest: i64,
+    window: i64,
+    burst: i64,
+) -> i64 {
+    use conest_core::mesh::{FrameWindow, MAX_PROJECTION};
+    if rows.is_null()
+        || !rows.is_aligned()
+        || spent > MAX_PROJECTION
+        || !(1..=MAX_PROJECTION).contains(&len.saturating_sub(spent))
+    {
+        return -1;
+    }
+    // SAFETY: the caller owns this bounded scratch array for this call.
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows, len) };
+    FrameWindow {
+        gap,
+        elapsed,
+        tokens,
+        rest,
+        window,
+        burst,
+    }
+    .byte_wait(quota, rows, spent)
+    .unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +450,33 @@ mod tests {
             unsafe { conest_mesh_gateway_v1(std::ptr::null_mut(), 1, -1) },
             -1
         );
+    }
+
+    #[test]
+    fn radio_layout_retains_wire_frame_bounds() {
+        let choose = |len, quota| conest_mesh_layout_v1(len, 4096, 102, 152, 148, quota);
+        assert_eq!(choose(4096, 450), 165);
+        assert_eq!(choose(4096, 452), 166);
+        assert_eq!(choose(4096, 456), 167);
+        assert_eq!(choose(102, 450), 7);
+        assert_eq!(choose(4097, 450), -1);
+        assert_eq!(choose(4096, 0), -1);
+    }
+
+    #[test]
+    fn byte_window_checks_the_frame_bound_before_touching_rows() {
+        let mut rows = [[60, 10], [0, 6], [0, 6], [0, 6]];
+        let call = |ptr, len, spent| unsafe {
+            conest_mesh_bytes_v1(ptr, len, spent, 10, 0, 0, 1.0, 0, 60, 1)
+        };
+        assert_eq!(call(std::ptr::null_mut(), 4, 1), -1);
+        assert_eq!(call(rows.as_mut_ptr(), 4, 5), -1);
+        assert_eq!(call(rows.as_mut_ptr(), 4, 4), -1);
+        assert_eq!(call(rows.as_mut_ptr(), 4098, 1), -1);
+        assert_eq!(call(rows.as_mut_ptr(), 4098, 4097), -1);
+        assert_eq!(rows, [[60, 10], [0, 6], [0, 6], [0, 6]]);
+        assert_eq!(call(rows.as_mut_ptr(), 4, 1), 180);
+        assert_eq!(rows, [[60, 10], [120, 6], [180, 6], [240, 6]]);
     }
 
     #[test]

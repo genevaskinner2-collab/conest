@@ -1,5 +1,44 @@
 use conest_core::providers::{Submission, plan};
 
+/// Only public numeric limits cross the host boundary. Zero denies a
+/// mutation. The selected registration is kept by the relay client.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_mutation_us_v1(
+    scope: i64,
+    expiry_us: i64,
+    now_us: i64,
+    requested_us: i64,
+) -> i64 {
+    let Ok(scope) = u8::try_from(scope) else {
+        return 0;
+    };
+    if expiry_us <= 0 || now_us < 0 || requested_us <= 0 {
+        return 0;
+    }
+    conest_core::providers::mutation_window_us(
+        scope,
+        expiry_us as u64,
+        now_us as u64,
+        requested_us as u64,
+    )
+    .unwrap_or(0) as i64
+}
+
+#[test]
+fn mutation_window_refuses_truncation_and_invalid_clocks() {
+    use conest_provider_mutation_us_v1 as window;
+    assert_eq!(window(1, 10, 0, 100), 0);
+    assert_eq!(window(2, 10000, 9001, 2000), 999);
+    assert_eq!(window(15, 10000, 8000, 999), 999);
+    for invalid in [-1, 258, i64::MAX] {
+        assert_eq!(window(invalid, 10, 9, 2000), 0);
+    }
+    assert_eq!(window(2, 10, -1, 100), 0);
+    assert_eq!(window(2, 10, 0, -1), 0);
+    assert_eq!(window(2, -1, 0, 100), 0);
+    assert_eq!(window(2, 10, 10, 100), 0);
+}
+
 /// Bounded by two authenticated replicas. The common per-offer window
 /// further limits this result by the largest sealed piece.
 #[unsafe(no_mangle)]
@@ -117,9 +156,49 @@ pub extern "C" fn conest_provider_destinations_v1(
     ))
 }
 
+/// A negative-one alias mask selects address rotation within one server.
+/// Saved bits can rank existing candidates but never add a destination.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_resume_pair_v1(
+    count: i64,
+    shared: i64,
+    reusable: i64,
+    aliases: i64,
+    failures: i64,
+) -> i64 {
+    if !(1..=63).contains(&count) || shared < 0 || reusable < 0 || aliases < -1 || failures < 0 {
+        return 0;
+    }
+    pack_pair(conest_core::providers::resume_pair(
+        count as u32,
+        shared as u64,
+        reusable as u64,
+        (aliases >= 0).then_some(aliases as u64),
+        failures as u64,
+    ))
+}
+
 #[cfg(test)]
 mod pair_tests {
     use super::conest_provider_pair_v1 as pair;
+
+    #[test]
+    fn saved_destinations_must_already_be_present() {
+        use super::conest_provider_resume_pair_v1 as select;
+        assert_eq!(select(5, 0, 8, 0, 0), (1 << 32) | 4);
+        assert_eq!(select(5, 6, 12, -1, 0), (2 << 32) | 3);
+        assert_eq!(select(4, 8, 4, -1, 0), (3 << 32) | 4);
+        for args in [
+            (64, 0, 0, 0, 0),
+            (1, 0, 2, 0, 0),
+            (4, 0, 0, 16, 0),
+            (4, 16, 0, 0, 0),
+            (4, 0, 0, -2, 0),
+            (1, 0, 0, 0, -1),
+        ] {
+            assert_eq!(select(args.0, args.1, args.2, args.3, args.4), 0);
+        }
+    }
 
     #[test]
     fn retry_masks_must_describe_only_supplied_servers() {

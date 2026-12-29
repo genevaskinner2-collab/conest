@@ -21,6 +21,95 @@ void main() {
     identityPinned: true,
   );
 
+  test('withdrawn delivery permission stops a queued handoff before accounting', () async {
+    final queued = Completer<void>();
+    final wake = Completer<void>();
+    var permitted = true;
+    var spent = 0;
+    final lan = _FakeAdapter(
+      kind: TransportKind.lan,
+      route: _route(TransportKind.lan, TransportPathKind.local),
+      onFrame: (frame) async {
+        queued.complete();
+        await wake.future;
+        frame.beforeHandoff!();
+      },
+    );
+    final spare = _FakeAdapter(
+      kind: TransportKind.iroh,
+      route: _route(TransportKind.iroh, TransportPathKind.direct),
+    );
+    final registry = TransportRegistry([lan, spare]);
+    final send = registry.deliverEnvelope(
+      peer: peer,
+      policies: const {TransportKind.lan: TransportPolicy.preferred},
+      routeAllowed: (kind) => kind != lan.kind || permitted,
+      envelope: TransportEnvelope(
+        id: 'queued',
+        recipientDeviceId: peer.deviceId,
+        bytes: Uint8List(20),
+        createdAt: DateTime.utc(2026),
+        beforeHandoff: () => spent++,
+      ),
+    );
+    await queued.future;
+    permitted = false;
+    wake.complete();
+    await expectLater(send, throwsA(isA<TransportSendCancelled>()));
+    expect(spent, 0);
+    expect(spare.sendCount, 0);
+    expect(registry.statsFor(peer.deviceId, lan.kind), isNull);
+  });
+
+  test('a second attempt keeps its own permission and shares the first seal', () async {
+    final sent = <TransportKind>[];
+    final bytes = Uint8List.fromList([42, 18]);
+    var seals = 0;
+    TransportEnvelope? delayed;
+    final lan = _FakeAdapter(
+      kind: TransportKind.lan,
+      route: _route(TransportKind.lan, TransportPathKind.local),
+      fail: true,
+      onFrame: (frame) async {
+        delayed = frame;
+        expect(await frame.sealedBytes(), same(bytes));
+      },
+    );
+    var local = true;
+    final spare = _FakeAdapter(
+      kind: TransportKind.iroh,
+      route: _route(TransportKind.iroh, TransportPathKind.direct),
+      onFrame: (frame) async {
+        local = false;
+        expect(await frame.sealedBytes(), same(bytes));
+        frame.beforeHandoff!();
+        sent.add(TransportKind.iroh);
+      },
+    );
+    final registry = TransportRegistry([lan, spare]);
+    var spent = 0;
+    await registry.deliverEnvelope(
+      peer: peer,
+      policies: const {TransportKind.lan: TransportPolicy.preferred},
+      routeAllowed: (kind) => kind != lan.kind || local,
+      envelope: TransportEnvelope(
+        id: 'retried',
+        recipientDeviceId: peer.deviceId,
+        bytes: Uint8List(16),
+        createdAt: DateTime.utc(2026),
+        beforeHandoff: () => spent++,
+        seal: () async {
+          seals++;
+          return bytes;
+        },
+      ),
+    );
+    expect(delayed!.beforeHandoff!, throwsA(isA<TransportSendCancelled>()));
+    expect(seals, 1);
+    expect(spent, 1);
+    expect(sent, [TransportKind.iroh]);
+  });
+
   test('deferred handoff only spends routes skipped in the first pass', () async {
     final local = _FakeAdapter(
       kind: TransportKind.lan,
@@ -1118,6 +1207,7 @@ class _FakeAdapter implements TransportAdapter {
     this.onSend,
     this.onDiscover,
     this.onAttempt,
+    this.onFrame,
   });
 
   @override
@@ -1128,6 +1218,7 @@ class _FakeAdapter implements TransportAdapter {
   final void Function()? onSend;
   final Future<void> Function()? onDiscover;
   final Future<void> Function()? onAttempt;
+  final Future<void> Function(TransportEnvelope)? onFrame;
   int sendCount = 0;
   final cancelled = <String>[];
 
@@ -1166,6 +1257,7 @@ class _FakeAdapter implements TransportAdapter {
     sendCount++;
     onSend?.call();
     if (onAttempt != null) await onAttempt!();
+    if (onFrame != null) await onFrame!(envelope);
     if (sendDelay > Duration.zero) await Future<void>.delayed(sendDelay);
     if (fail) throw StateError('unavailable');
     return DeliveryReceipt(

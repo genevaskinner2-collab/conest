@@ -86,6 +86,63 @@ void main() {
     }
   });
 
+  test('a leave cannot advance a roster or withdraw a newer admission', () {
+    final native = Platform.environment['CONEST_MEMBERSHIP_RETRY_NATIVE'];
+    if (native != null) {
+      expect(nativeGroupDepartureAvailable, native == '1');
+    }
+    GroupDeparture plan({
+      bool active = true,
+      bool account = false,
+      bool owner = true,
+      bool fromOwner = false,
+      bool bound = false,
+      bool matches = false,
+      bool retry = false,
+      bool departed = false,
+      int? claimed = 4,
+    }) => groupDeparture(
+      version: 3,
+      current: active,
+      fromOwner: fromOwner,
+      account: account,
+      owner: owner,
+      bound: bound,
+      matches: matches,
+      retry: retry,
+      departed: departed,
+      claimed: claimed,
+    );
+    expect(plan(), GroupDeparture.legacy);
+    expect(plan(claimed: null), GroupDeparture.legacy);
+    expect(plan(claimed: -1), GroupDeparture.reject);
+    expect(plan(claimed: 3), GroupDeparture.reject);
+    expect(plan(claimed: 1 << 52), GroupDeparture.reject);
+    expect(plan(active: false), GroupDeparture.reject);
+    expect(plan(fromOwner: true), GroupDeparture.reject);
+    expect(plan(bound: true), GroupDeparture.reject);
+    expect(plan(bound: true, matches: true, claimed: 2), GroupDeparture.legacy);
+    expect(plan(account: true, owner: false), GroupDeparture.reject);
+    expect(plan(account: true, claimed: 1 << 52), GroupDeparture.signed);
+    for (final departed in [true, false]) {
+      for (final matches in [true, false]) {
+        for (final claim in [2, 3, 4]) {
+          final result = plan(
+            retry: true,
+            bound: true,
+            matches: matches,
+            departed: departed,
+            claimed: claim,
+          );
+          expect(
+            result == GroupDeparture.retry,
+            departed && matches && claim == 3,
+          );
+        }
+      }
+    }
+  });
+
   test('a replaced membership ticket survives reordered acknowledgments', () {
     expect(changeMembershipTicket(previous: null, incoming: 1), isTrue);
     expect(changeMembershipTicket(previous: 3, incoming: 2), isFalse);

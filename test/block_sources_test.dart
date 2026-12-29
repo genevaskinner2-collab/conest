@@ -180,6 +180,40 @@ void main() {
       );
 
       test(
+        'unfunded peers leave paid paths available for one window $native',
+        () {
+          final set =
+              BlockSourceSet(
+                  primary: _sender,
+                  blockBytes: _block,
+                  windowPerSource: 2,
+                  useNativePlanner: native,
+                )
+                ..add(_phone)
+                ..add(_laptop);
+          final held = {_sender};
+          final choose = set.planWindow(
+            paths: (direct: null, maximum: 1),
+            held: held,
+          );
+          final next = choose(0)!;
+          expect(next, isNot(_sender));
+          held.add(next);
+          final paid = choose(0)!;
+          expect(held.contains(paid), isFalse);
+          set.begin(0, paid);
+          expect(choose(1), paid);
+          set.begin(1, paid);
+          expect(choose(2), isNull);
+          expect(set.inFlightOn(_sender), 0);
+          expect(set.inFlightOn(next), 0);
+          expect(set.choose(2), isNotNull);
+          expect(set.hasRequest(0), isTrue);
+          expect(set.hasRequest(1), isTrue);
+        },
+      );
+
+      test(
         'held hedge does not claim a slot or duplicate the original $native',
         () {
           var now = DateTime.utc(2026);

@@ -2805,6 +2805,39 @@ void registerMessengerControllerShard06() {
     });
   }
 
+  test('a held envelope cannot reserve its id across an identity replacement', () async {
+    final vault = _MemoryVaultStore();
+    final stale = await pendingInbox(vault);
+    final replacement = _MemoryVaultStore();
+    final live = await pendingInbox(replacement);
+    final app = stale.app;
+    final oldSender = stale.envelope.senderDeviceId;
+    final sender = live.envelope.senderDeviceId;
+    expect(stale.envelope.messageId, live.envelope.messageId);
+    expect(oldSender, isNot(sender));
+    await app.confirmContactReplacement(oldSender);
+    await live.app.confirmContactReplacement(sender);
+    await live.app.flushPendingChanges();
+    var nested = -1;
+    app.beforeDirectPublicationForTesting = () async {
+      app.beforeDirectPublicationForTesting = null;
+      await vault.save(await replacement.load());
+      await app.initialize(requireUnlock: true);
+      nested = await app.processEnvelopesForTesting(
+        [live.envelope],
+        route: MessageRoute.lanDirect,
+        ingressKind: PeerRouteKind.lan,
+        settleReceipts: false,
+      );
+    };
+    final old = await app.processEnvelopesForTesting([stale.envelope]);
+    expect(nested, 1);
+    expect(old, 0);
+    expect(app.identity!.deviceId, live.envelope.recipientDeviceId);
+    expect(app.messagesFor(sender).single.body, 'held for review');
+    expect(app.messagesFor(oldSender), isEmpty);
+  });
+
   test('contact quarantine cannot recreate a chat removed during delivery', () async {
     final vault = _MemoryVaultStore();
     final (:app, :envelope) = await pendingInbox(vault);

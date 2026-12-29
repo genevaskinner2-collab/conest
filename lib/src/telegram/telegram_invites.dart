@@ -28,7 +28,85 @@ typedef _Failures =
 typedef _LimitNative = Uint8 Function(Uint8, Uint8, Uint8, Uint8);
 typedef _Limit = int Function(int, int, int, int);
 
+typedef _ReviewNative = Uint8 Function(Pointer<Int64>, Size);
+typedef _Review = int Function(Pointer<Int64>, int);
+
 abstract final class TelegramInvites {
+  static final _inviteReview = _loadReview();
+  static bool get nativeReview => _inviteReview != null;
+
+  static _Review? _loadReview() {
+    const symbol = 'conest_telegram_invite_review_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_ReviewNative, _Review>(symbol, isLeaf: true);
+  }
+
+  /// Eligible, joined and pending approval stay distinct. No link, title or
+  /// login data is passed to the numeric review policy.
+  static int review({
+    required int chat,
+    required int flags,
+    required int grant,
+    required int fresh,
+    required int rights,
+    required int remaining,
+    required int elapsedMs,
+    int event = 0,
+    int result = 0,
+  }) {
+    final check = _inviteReview;
+    if (check != null) {
+      return using((arena) {
+        final input = arena<Int64>(9);
+        input.asTypedList(9).setAll(0, [
+          chat,
+          flags,
+          grant,
+          fresh,
+          rights,
+          remaining,
+          elapsedMs,
+          event,
+          result,
+        ]);
+        return check(input, 9);
+      });
+    }
+    if (chat < -TelegramPolicy.maxUser ||
+        chat > 0 ||
+        chat != fresh ||
+        flags != rights ||
+        flags < 1 ||
+        flags > 31 ||
+        flags & 3 == 0 ||
+        flags & 3 == 1 && flags & 4 != 0 ||
+        grant < 0 ||
+        grant > 0x7fffffff ||
+        remaining < 0 ||
+        remaining > grant ||
+        elapsedMs < 0 ||
+        elapsedMs >= 60000 ||
+        grant > 0 &&
+            (chat == 0 ||
+                remaining == 0 ||
+                elapsedMs >= grant * 1000 ||
+                (grant - remaining) * 1000 > elapsedMs + 1000)) {
+      return 0;
+    }
+    return switch (event) {
+      0 when result == 0 => 1,
+      1
+          when flags & 8 == 0 &&
+              result >= -TelegramPolicy.maxUser &&
+              result < 0 &&
+              (chat == 0 || chat == result) =>
+        2,
+      2 when flags & 8 != 0 && result == 0 => 3,
+      _ => 0,
+    };
+  }
+
   static final _capacity = _loadLimit();
   static bool get nativeLimit => _capacity != null;
 

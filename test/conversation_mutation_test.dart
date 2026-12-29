@@ -2,6 +2,37 @@ import 'package:conest/src/conversation_mutation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('receipt pages preserve every older snapshot and append boundary', () {
+    final seed = List<int>.unmodifiable(List<int>.generate(131, (i) => i));
+    var rows = seed;
+    for (var i = 131; i < 520; i++) {
+      rows = HistoryChange.plan(
+        rows.length,
+        -1,
+        immutable: true,
+      ).apply(rows, (_) => false, insert: i);
+    }
+    final original = rows;
+    final expected = List<int>.of(rows);
+    for (final index in [519, 131, 259, 260, 130, 0, 127, 128, 256, 511, 512]) {
+      final old = rows;
+      final prior = old[index];
+      rows = HistoryChange.replaceOrdinal(rows, index, -index - 1);
+      expected[index] = -index - 1;
+      expect(rows, expected);
+      expect(old[index], prior);
+    }
+    expect(original, List<int>.generate(520, (i) => i));
+    final appended = HistoryChange.plan(
+      rows.length,
+      -1,
+      immutable: true,
+    ).apply(rows, (_) => false, insert: 520);
+    expect(appended, [...expected, 520]);
+    expect(rows, expected);
+    expect(seed.last, 130);
+  });
+
   test('arrival time and group mirrors follow the applied mutation', () {
     final fresh = HistoryChange.plan(10, -1, group: true);
     expect(fresh.action, HistoryMutation.copyAppend);

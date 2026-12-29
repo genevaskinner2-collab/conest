@@ -579,6 +579,74 @@ enum DiscordRead {
   authorization,
 }
 
+/// Construct outbound URLs only from the single path segment accepted by
+/// the native policy. Never reuse the pasted string as a URL.
+final class DiscordInviteLink {
+  const DiscordInviteLink._(this.code);
+  final String code;
+
+  Uri get external => Uri.https('discord.com', '/invite/$code');
+
+  static DiscordInviteLink? parse(String raw) {
+    if (!DiscordDirectory.features.serverInvite || raw.length > 256) {
+      return null;
+    }
+    try {
+      final result = _projection({
+        'kind': 'inviteLink',
+        'raw': raw,
+      }, capacity: 256);
+      return DiscordInviteLink._(result['code'] as String);
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
+final class DiscordServerInvite {
+  DiscordServerInvite._(this.link, Map<String, dynamic> data, this.expires)
+    : guildId = data['guildId'] as String,
+      guildName = data['guildName'] as String,
+      channel = data['channel'] as String?,
+      members = data['members'] as int?,
+      online = data['online'] as int?,
+      guest = data['guest'] as bool;
+
+  final DiscordInviteLink link;
+  final String guildId;
+  final String guildName;
+  final String? channel;
+  final int? members;
+  final int? online;
+  final bool guest;
+  final DateTime? expires;
+
+  /// Application HTTP overrides use the same Rust projection as the
+  /// default native client, which already returns only reviewed fields.
+  static DiscordServerInvite? read(
+    DiscordInviteLink link,
+    Object? result, {
+    bool projected = false,
+  }) {
+    if (result is! Map<String, dynamic>) return null;
+    try {
+      final data = projected
+          ? result
+          : _projection({
+              'kind': 'serverInvite',
+              'code': link.code,
+              'invite': result,
+            }, capacity: 8192);
+      final raw = data['expires'] as String?;
+      final expires = raw == null ? null : DateTime.tryParse(raw);
+      if (raw != null && expires?.isUtc != true) return null;
+      return DiscordServerInvite._(link, data, expires);
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
 final class DiscordAccess {
   DiscordAccess._(
     this.applicationId,
@@ -838,12 +906,45 @@ final class DiscordMembership {
   );
 }
 
+typedef DiscordMemberChecks = ({
+  List<DiscordMembership> entries,
+  Duration validFor,
+});
+
 /// A short-lived view of the current user's own membership. The native
 /// planner gets only server IDs and sample times, never personal fields.
 final class DiscordMemberViews {
   DiscordMemberViews(this.directory);
   final DiscordDirectory directory;
   List<DiscordMembership> _rows = const [];
+
+  List<List<Object>> get _samples => [
+    for (final row in _rows)
+      [row.guildId, row.checkedAt.millisecondsSinceEpoch],
+  ];
+
+  DiscordMemberChecks? checked(DiscordDirectory current, Duration remaining) {
+    if (!identical(directory, current) ||
+        remaining <= Duration.zero ||
+        _rows.isEmpty ||
+        !DiscordDirectory.features.memberChecks) {
+      return null;
+    }
+    final result = _projection({
+      'kind': 'memberChecks',
+      'owner': directory.userId,
+      'expected': current.userId,
+      'now': DateTime.now().millisecondsSinceEpoch,
+      'saved': _samples,
+    }, capacity: 256);
+    _rows = List.unmodifiable([
+      for (final index in (result['order'] as List).cast<int>()) _rows[index],
+    ]);
+    final expiry = result['expiresMs'];
+    if (_rows.isEmpty || expiry is! int || expiry <= 0) return null;
+    final age = Duration(milliseconds: expiry);
+    return (entries: _rows, validFor: age < remaining ? age : remaining);
+  }
 
   DiscordMembership? lookup(
     DiscordDirectory current,
@@ -863,10 +964,7 @@ final class DiscordMemberViews {
       'guild': guildId,
       'insert': replace != null,
       'now': (replace?.checkedAt ?? DateTime.now()).millisecondsSinceEpoch,
-      'saved': [
-        for (final row in _rows)
-          [row.guildId, row.checkedAt.millisecondsSinceEpoch],
-      ],
+      'saved': _samples,
     }, capacity: 256);
     _rows = [
       for (final index in (plan['order'] as List).cast<int?>())

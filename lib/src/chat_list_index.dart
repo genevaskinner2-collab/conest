@@ -121,6 +121,32 @@ class _ChatPreviews {
     return count;
   }
 
+  // Receipts cannot alter order, visibility or unread boundaries. Carry a
+  // preview only when its referenced last row can be replaced exactly.
+  void receipted(
+    ConversationRecord chat,
+    ConversationRecord next,
+    int replaced,
+  ) {
+    _timeline.receipted(chat.messages, next.messages);
+    final old = _full[chat];
+    if (old == null || replaced < 0) {
+      _badges[next] = old?.unread ?? _badges[chat];
+      return;
+    }
+    if (!identical(old.last, chat.messages[replaced])) {
+      _full[next] = old;
+      return;
+    }
+    _full[next] = _ChatPreview(
+      last: next.messages[replaced],
+      unread: old.unread,
+      readyForTimeline: old.readyForTimeline,
+      firstUnreadId: old.firstUnreadId,
+      extendable: old.extendable,
+    ).._chronological = old._chronological;
+  }
+
   // Called exclusively for a known append to the exact immutable prefix.
   // Never move the old entry: an open index still reads its old snapshot.
   void appended(

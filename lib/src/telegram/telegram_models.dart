@@ -3,6 +3,8 @@
 /// unknown shapes degrade to a placeholder.
 library;
 
+import 'dart:collection';
+
 import 'telegram_content_access.dart';
 import 'telegram_inbox.dart';
 import 'telegram_outbox.dart';
@@ -528,6 +530,174 @@ class TgMessage {
   }
 }
 
+/// Keep one ordered view of live chats. Telegram positions invalidate
+/// the view synchronously, including writes through the public map. A row
+/// with an externally owned map can change without notice, so this store
+/// uses the original full scan for those inputs.
+final class TgDialogStore extends MapBase<int, TgChat> {
+  final _items = <int, TgChat>{};
+  late final _owner = WeakReference(this);
+  bool _tracked = true;
+  bool? _archive;
+  String? _list;
+  List<TgChat>? _rows;
+  ({List<int> keys, List<int> indices})? _chatOrder;
+
+  void _changed([Object? list]) {
+    if (list == null || list == 'archive') _archive = null;
+    if (list == null || list == _list) {
+      _list = null;
+      _rows = null;
+    }
+  }
+
+  void resetOrder() {
+    _changed();
+    _chatOrder = null;
+  }
+
+  void _borrowed() {
+    _tracked = false;
+    _changed();
+  }
+
+  @override
+  TgChat? operator [](Object? key) => _items[key];
+  @override
+  Iterable<int> get keys => _items.keys;
+  @override
+  Iterable<TgChat> get values => _items.values;
+  @override
+  int get length => _items.length;
+  @override
+  bool containsKey(Object? key) => _items.containsKey(key);
+  @override
+  void operator []=(int key, TgChat chat) {
+    final prior = _items[key];
+    if (identical(prior, chat)) return;
+    if (prior != null) _detach(prior);
+    _items[key] = chat;
+    final positions = chat.orders;
+    if (positions is _TdPositions &&
+        positions.owner?.target == null &&
+        key == chat.id) {
+      positions.owner = _owner;
+      _changed();
+    } else {
+      _borrowed();
+    }
+  }
+
+  void _detach(TgChat chat) {
+    final positions = chat.orders;
+    if (positions is _TdPositions && identical(positions.owner, _owner)) {
+      positions.owner = null;
+    }
+  }
+
+  @override
+  TgChat? remove(Object? key) {
+    final chat = _items.remove(key);
+    if (chat != null) {
+      _detach(chat);
+      _changed();
+    }
+    return chat;
+  }
+
+  @override
+  void clear() {
+    for (final chat in _items.values) {
+      _detach(chat);
+    }
+    _items.clear();
+    _tracked = true;
+    resetOrder();
+  }
+
+  bool get hasArchive {
+    final old = _archive;
+    if (old != null) return old;
+    final found = values.any((chat) => chat.orders.containsKey('archive'));
+    if (_tracked) _archive = found;
+    return found;
+  }
+
+  List<TgChat> ordered(String list, List<int> Function(List<int>) order) {
+    final known = _rows;
+    if (known != null && _list == list) return List.of(known);
+    final rows = _sorted(list, order);
+    if (!_tracked || rows.length > maxTelegramChats) return rows;
+    _rows = rows;
+    _list = list;
+    // Retain the ordered references, never hand out the cached array.
+    return List.of(rows);
+  }
+
+  List<TgChat> _sorted(String list, List<int> Function(List<int>) order) {
+    final previous = _chatOrder;
+    final prior = previous?.keys ?? const <int>[];
+    final rows = <TgChat>[];
+    List<int>? changed;
+    for (final chat in values) {
+      final key = chat.orders[list];
+      if (key == null) continue;
+      // Both maps are mutable. Check the actual keys in iteration order,
+      // copying an unchanged prefix only at the first discrepancy.
+      final i = rows.length;
+      if (changed == null && (i >= prior.length || prior[i] != key)) {
+        changed = prior.sublist(0, i);
+      }
+      changed?.add(key);
+      rows.add(chat);
+    }
+    if (rows.length < 2) return rows;
+    final List<int> indices;
+    if (previous != null && changed == null && rows.length == prior.length) {
+      indices = previous.indices;
+    } else {
+      final keys = changed ?? prior.sublist(0, rows.length);
+      indices = order(keys);
+      if (rows.length <= maxTelegramChats) {
+        _chatOrder = (keys: keys, indices: indices);
+      }
+    }
+    return List.generate(rows.length, (i) => rows[indices[i]]);
+  }
+}
+
+/// A weak observer avoids retaining the login through an old chat reference.
+final class _TdPositions extends MapBase<String, int> {
+  final _items = <String, int>{};
+  WeakReference<TgDialogStore>? owner;
+  @override
+  int? operator [](Object? key) => _items[key];
+  @override
+  Iterable<String> get keys => _items.keys;
+  @override
+  bool containsKey(Object? key) => _items.containsKey(key);
+  @override
+  void operator []=(String key, int value) {
+    if (_items[key] == value) return;
+    _items[key] = value;
+    owner?.target?._changed(key);
+  }
+
+  @override
+  int? remove(Object? key) {
+    final prior = _items.remove(key);
+    if (prior != null) owner?.target?._changed(key);
+    return prior;
+  }
+
+  @override
+  void clear() {
+    if (_items.isEmpty) return;
+    _items.clear();
+    owner?.target?._changed();
+  }
+}
+
 class TgChat {
   TgChat({
     required this.id,
@@ -539,11 +709,12 @@ class TgChat {
     this.unread = 0,
     bool canPost = true,
     this.lastMessage,
-    this.orders = const {},
+    Map<String, int> orders = const {},
     this.pinned = false,
     this.muted = false,
     this.hasProtectedContent = false,
-  }) : _permissions = canPost ? TelegramPosting.all : 0;
+  }) : _orders = orders,
+       _permissions = canPost ? TelegramPosting.all : 0;
 
   final int id;
   String title;
@@ -731,7 +902,17 @@ class TgChat {
 
   /// Sort key per chat list: `main`, `archive` or `folder:<id>`; a chat is
   /// in a list when it has a (non-zero) order there.
-  Map<String, int> orders;
+  Map<String, int> get orders => _orders;
+  Map<String, int> _orders;
+  set orders(Map<String, int> value) {
+    if (identical(_orders, value)) return;
+    final prior = _orders;
+    if (prior is _TdPositions) {
+      prior.owner?.target?._borrowed();
+      prior.owner = null;
+    }
+    _orders = value;
+  }
 
   /// Keep an ordering floor for explicit inbox updates in this chat lifetime.
   /// A legacy count without a marker cannot establish a history boundary.
@@ -785,6 +966,7 @@ class TgChat {
     }
     final permissions = json['permissions'];
     final chat = TgChat(
+      orders: _TdPositions(),
       id: id,
       title: tdText(json['title'], maxTelegramNameChars),
       kind: kind,
@@ -859,7 +1041,7 @@ class TgChat {
     final key = listKey(position['list']);
     if (key == null) return;
     final order = tdInt(position['order']) ?? 0;
-    orders = Map.of(orders);
+    if (orders is! _TdPositions) orders = Map.of(orders);
     if (order == 0) {
       orders.remove(key);
     } else {

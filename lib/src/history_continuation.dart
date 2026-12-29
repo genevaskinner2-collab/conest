@@ -730,6 +730,12 @@ extension _HistoryContinuation on MessengerController {
         before != null &&
         ((cursor != null && directNext == null) ||
             raw.length > MessengerController.historyPageMessages * 2);
+    // A tagged producer visits strictly descending timestamp/id pairs.
+    // The request cursor is exclusive. The response cursor is inclusive
+    // and may be older than every encoded row if the producer skipped one.
+    var ceiling = before;
+    var ceilingId = beforeId;
+    final pageIds = tagged && raw.length > 1 ? <String>{} : null;
     final previous = slot?.index;
     late final known = previous != null && identical(previous.$1.target, held)
         ? previous.$2
@@ -753,10 +759,27 @@ extension _HistoryContinuation on MessengerController {
         final json = jsonDecode(item) as Map<String, dynamic>;
         // No time from another device's clock lies ahead of this one's.
         final created = DateTime.tryParse(json['createdAt'] as String? ?? '');
-        if (tagged && (created == null || json['id'] is! String)) return false;
-        // Compare the original wire timestamp, before clamping future
-        // messages or ignoring duplicates. The upper bound is exclusive.
-        if (before != null &&
+        // Preserve wire order before clamping future dates or ignoring a
+        // duplicate of a previously *stored* message.
+        if (tagged) {
+          final id = json['id'];
+          if (created == null ||
+              id is! String ||
+              id.isEmpty ||
+              pageIds?.add(id) == false) {
+            return false;
+          }
+          if (ceiling != null &&
+              !_historyCore.before(
+                created,
+                ceiling,
+                created.isAtSameMomentAs(ceiling) ? id.compareTo(ceilingId) : 0,
+              )) {
+            return false;
+          }
+          ceiling = created;
+          ceilingId = id;
+        } else if (before != null &&
             created != null &&
             (created.isAfter(before) ||
                 (created.isAtSameMomentAs(before) &&
@@ -806,6 +829,14 @@ extension _HistoryContinuation on MessengerController {
       imported.add(
         message.copyWith(receivedAt: arrived.isAfter(now) ? now : arrived),
       );
+    }
+    if (tagged && raw.isNotEmpty && directNext != null &&
+        _historyCore.before(
+          ceiling!,
+          DateTime.parse(directNext['at']!),
+          ceilingId.compareTo(directNext['id'] ?? ''),
+        )) {
+      return false;
     }
     // Descriptor validation can consult external state. Recheck the current
     // preference after parsing the entire page, immediately before admission.
@@ -874,7 +905,11 @@ extension _HistoryContinuation on MessengerController {
       }
     }
     _markHistoryRead(chat, imported);
-    final taken = (_historyTaken[chat] ?? 0) + raw.length;
+    final advances = event['more'] == true && directNext != null;
+    final taken = HistoryInbound.progress(
+      _historyTaken[chat] ?? 0, raw.length,
+      saved: chat == 'saved', advances: advances,
+    );
     _historyModified = true;
     _historyTaken[chat] = taken;
     if (deferred != null) return imported.isNotEmpty;
@@ -890,7 +925,7 @@ extension _HistoryContinuation on MessengerController {
       taken: taken,
       saved: chat == 'saved',
       crossed: crossed,
-      more: event['more'] == true && directNext != null,
+      more: advances,
       terminal:
           event['more'] == false &&
           raw.length <= MessengerController.historyPageMessages,

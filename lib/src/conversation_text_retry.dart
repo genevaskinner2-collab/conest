@@ -212,7 +212,7 @@ extension _ConversationTextRetry on MessengerController {
           _receiptState(state),
           attempts: _outboundAttemptCount[key] ?? 0,
           elapsed: elapsed,
-          handedOff: _sentRouteKeys.containsKey(key),
+          handedOff: _routeEvidence.handedOff(key),
           force: force,
         ) ==
         TextRetry.send;
@@ -426,7 +426,7 @@ extension _ConversationTextRetry on MessengerController {
       final last = sameBytes ? _duplicateAckedAt[key] : null;
       final now = _now();
       final route = _ingressRoute;
-      final arrivals = _arrivals[id];
+      final arrivals = _arrivals[key];
       final unreported =
           route != null && !(arrivals?.acked.contains(route) ?? false);
       final newCopy =
@@ -446,7 +446,7 @@ extension _ConversationTextRetry on MessengerController {
       );
       if (plan == DuplicateReceipt.hold) return;
       if (sameBytes) _recordDuplicate(key, now);
-      if (newCopy && _noteArrival(id)) _traceArrival(contact, envelope);
+      if (newCopy && _noteArrival(key)) _traceArrival(contact, envelope);
       if (plan == DuplicateReceipt.pending) return;
       if (plan == DuplicateReceipt.send) {
         await _sendAck(contact: contact, envelope: envelope);
@@ -489,7 +489,7 @@ extension _ConversationTextRetry on MessengerController {
     _duplicateAckedAt.clear();
     _passOnAskedAt.clear();
     _arrivals.clear();
-    _sentRouteKeys.clear();
+    _routeEvidence.reset();
     _outboundAttemptCount.clear();
     _outboundAttemptedAt.clear();
     _copyStates.clear();

@@ -313,7 +313,15 @@ class BlockSourceSet {
   /// each target and begins each request individually. If a delegate cancels,
   /// removes or replaces a source during dispatch, discard the unstarted
   /// choices. A hedge always uses the live, index-specific [choose] path.
-  BlockSource? Function(int) planWindow({PeerPathLimit? paths}) {
+  BlockSource? Function(int) planWindow({
+    PeerPathLimit? paths,
+    Set<BlockSource>? held,
+  }) {
+    // The compact refill format has no exclusion mask. Use live choices
+    // when a device cannot be charged in this particular window.
+    if (held != null) {
+      return (index) => choose(index, paths: paths, held: held);
+    }
     final count = _sources.length;
     // The limit counts active peers, not blocks. Re-evaluate the live
     // exclusion mask as each request begins or a source disappears.
@@ -419,7 +427,11 @@ class BlockSourceSet {
   /// time. A failed probe waits for this cooldown to end. A provider in
   /// cooldown never takes an early probe.
   /// Null when every source is full (or none is left).
-  BlockSource? choose(int index, {PeerPathLimit? paths}) {
+  BlockSource? choose(
+    int index, {
+    PeerPathLimit? paths,
+    Set<BlockSource>? held,
+  }) {
     final asked = _requests[index];
     final count = _sources.length;
     if (useNativePlanner &&
@@ -435,9 +447,11 @@ class BlockSourceSet {
       for (var i = 0; i < count; i++) {
         final source = _sources[i];
         final load = inFlightOn(source);
-        if (load > windowPerSource) return _chooseLegacy(asked, paths);
+        if (load > windowPerSource) return _chooseLegacy(asked, paths, held);
         var row = load;
-        if (!allowsPath(source, paths)) excluded |= 1 << i;
+        if (!allowsPath(source, paths) || held?.contains(source) == true) {
+          excluded |= 1 << i;
+        }
         if (source.route != SourceRoute.peer) {
           row |= 128;
           occupied += load;
@@ -456,7 +470,7 @@ class BlockSourceSet {
         if (striper.isLate(source)) row |= 64;
         rows |= row << (8 * i);
       }
-      if (occupied > limit) return _chooseLegacy(asked, paths);
+      if (occupied > limit) return _chooseLegacy(asked, paths, held);
       final pick = BlockSchedule.choice(
         rows,
         count,
@@ -482,10 +496,14 @@ class BlockSourceSet {
         }
       }
     }
-    return _chooseLegacy(asked, paths);
+    return _chooseLegacy(asked, paths, held);
   }
 
-  BlockSource? _chooseLegacy(List<_Request>? asked, PeerPathLimit? paths) {
+  BlockSource? _chooseLegacy(
+    List<_Request>? asked,
+    PeerPathLimit? paths,
+    Set<BlockSource>? held,
+  ) {
     var providerRequests = 0;
     for (final source in _sources) {
       if (source.route != SourceRoute.peer) {
@@ -497,6 +515,7 @@ class BlockSourceSet {
     for (final source in _sources) {
       if (inFlightOn(source) >= windowPerSource ||
           !allowsPath(source, paths) ||
+          held?.contains(source) == true ||
           striper.probeFailed(source) ||
           (source.route != SourceRoute.peer &&
               (providerRequests >= (_providerWindow?.pieces ?? 0) ||

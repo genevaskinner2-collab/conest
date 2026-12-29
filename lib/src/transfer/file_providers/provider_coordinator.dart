@@ -42,8 +42,10 @@ abstract final class ProviderCoordinator {
   static bool get nativeSharedPair => _native?.sharedPair != null;
   static bool get nativeResume => _native?.resume != null;
   static bool get nativeRegistration => _native?.registration != null;
+  static bool get nativeMutation => _native?.mutation != null;
   static bool get nativeRecovery => _native?.recovery != null;
   static bool get nativeDestinations => _native?.destinations != null;
+  static bool get nativeResumePair => _native?.resumePair != null;
 
   static ({
     _Step plan,
@@ -55,8 +57,10 @@ abstract final class ProviderCoordinator {
     _Step? sharedPair,
     _Dispatch? resume,
     _Step? registration,
+    _Destination? mutation,
     _Step? recovery,
     _Destination? destinations,
+    _Dispatch? resumePair,
   })?
   _load() {
     const planName = 'conest_provider_plan_v1';
@@ -68,8 +72,10 @@ abstract final class ProviderCoordinator {
     const sharedPairName = 'conest_provider_pair_v2';
     const resumeName = 'conest_provider_resume_v1';
     const registrationName = 'conest_provider_registration_v1';
+    const mutationName = 'conest_provider_mutation_us_v1';
     const recoveryName = 'conest_provider_recovery_v1';
     const destinationsName = 'conest_provider_destinations_v1';
+    const resumePairName = 'conest_provider_resume_pair_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -153,6 +159,20 @@ abstract final class ProviderCoordinator {
               sharedPair(1, 2, 0) != 0)) {
         throw StateError('Shared provider destination ABI mismatch');
       }
+      final mutation = library.providesSymbol(mutationName)
+          ? library.lookupFunction<_DestinationNative, _Destination>(
+              mutationName,
+              isLeaf: true,
+            )
+          : null;
+      if (mutation != null &&
+          (mutation(1, 21000, 20000, 2000) != 0 ||
+              mutation(2, 21000, 20000, 2000) != 1000 ||
+              mutation(15, 21000, 20000, 500) != 500 ||
+              mutation(15, 20, 20, 500) != 0 ||
+              mutation(258, 21000, 20000, 500) != 0)) {
+        throw StateError('Relay file grant ABI mismatch');
+      }
       final destinations = library.providesSymbol(destinationsName)
           ? library.lookupFunction<_DestinationNative, _Destination>(
               destinationsName,
@@ -165,6 +185,19 @@ abstract final class ProviderCoordinator {
               destinations(5, 4, 0, 1) != (3 << 32 | 2) ||
               destinations(1, 0, 2, 0) != 0)) {
         throw StateError('Relay failover ABI mismatch');
+      }
+      final resumePair = library.providesSymbol(resumePairName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              resumePairName,
+              isLeaf: true,
+            )
+          : null;
+      if (resumePair != null &&
+          (resumePair(5, 0, 8, 0, 0) != (1 << 32 | 4) ||
+              resumePair(5, 6, 12, -1, 0) != (2 << 32 | 3) ||
+              resumePair(4, 8, 4, -1, 0) != (3 << 32 | 4) ||
+              resumePair(1, 0, 2, 0, 0) != 0)) {
+        throw StateError('Relay resume ranking ABI mismatch');
       }
       final resume = library.providesSymbol(resumeName)
           ? library.lookupFunction<_DispatchNative, _Dispatch>(
@@ -215,8 +248,10 @@ abstract final class ProviderCoordinator {
         sharedPair: sharedPair,
         resume: resume,
         registration: registration,
+        mutation: mutation,
         recovery: recovery,
         destinations: destinations,
+        resumePair: resumePair,
       );
     }
     return null;
@@ -287,6 +322,7 @@ abstract final class ProviderCoordinator {
     bool Function(T) known,
     int failures, {
     bool Function(T)? hasAlias,
+    bool Function(T)? reusable,
   }) {
     final count = candidates.length;
     if (count == 0 || failures < 0) {
@@ -294,12 +330,24 @@ abstract final class ProviderCoordinator {
     }
     final choose = hasAlias == null ? _native?.sharedPair : null;
     final destinations = hasAlias == null ? null : _native?.destinations;
-    if ((choose != null || destinations != null) && count <= 63) {
+    final resume = reusable == null ? null : _native?.resumePair;
+    final native = reusable != null
+        ? resume != null
+        : choose != null || destinations != null;
+    if (native && count <= 63) {
       var mask = 0;
       var aliases = 0;
+      var saved = 0;
       for (var i = 0; i < count; i++) {
         if (known(candidates[i])) mask |= 1 << i;
         if (hasAlias?.call(candidates[i]) == true) aliases |= 1 << i;
+        if (reusable?.call(candidates[i]) == true) saved |= 1 << i;
+      }
+      if (resume != null) {
+        return _unpackPair(
+          count,
+          resume(count, mask, saved, hasAlias == null ? -1 : aliases, failures),
+        );
       }
       final selected = destinations == null
           ? choose!(count, mask, failures)
@@ -308,11 +356,20 @@ abstract final class ProviderCoordinator {
     }
     final ordered = <int>[];
     final other = <int>[];
+    final newShared = reusable == null ? ordered : <int>[];
+    final newLocal = reusable == null ? other : <int>[];
     for (var i = 0; i < count; i++) {
-      (known(candidates[i]) ? ordered : other).add(i);
+      final saved = reusable?.call(candidates[i]) ?? false;
+      if (known(candidates[i])) {
+        (saved ? ordered : newShared).add(i);
+      } else {
+        (saved ? other : newLocal).add(i);
+      }
     }
+    if (reusable != null) ordered.addAll(newShared);
     final mutual = ordered.length;
     ordered.addAll(other);
+    if (reusable != null) ordered.addAll(newLocal);
     if (hasAlias != null) {
       if (count == 1) return (ordered.first, null);
       final original = (ordered.first, ordered[1]);
@@ -463,6 +520,35 @@ abstract final class ProviderCoordinator {
     if (accepted) return ProviderClaimAction.accepted;
     if (!confirm) return ProviderClaimAction.uncertain;
     return related && free > 0 ? ProviderClaimAction.appendAcceptance : blocked;
+  }
+
+  /// An authenticated relay still enforces the grant. These advertised
+  /// bounds can only narrow the local operation before dispatch.
+  static Duration? mutationWindow({
+    required int scope,
+    required int expiryUs,
+    required int nowUs,
+    required Duration timeout,
+  }) {
+    final limit = timeout.inMicroseconds;
+    final native = _native?.mutation;
+    final int clipped;
+    if (native != null) {
+      clipped = native(scope, expiryUs, nowUs, limit);
+    } else {
+      if (scope < 0 ||
+          scope > 255 ||
+          scope & 2 == 0 ||
+          nowUs < 0 ||
+          expiryUs <= nowUs ||
+          expiryUs > 8640000000000000000 ||
+          limit <= 0) {
+        return null;
+      }
+      clipped = min(limit, expiryUs - nowUs);
+    }
+    if (clipped <= 0 || clipped > limit) return null;
+    return clipped == limit ? timeout : Duration(microseconds: clipped);
   }
 
   /// Only an explicit registration omits expiry. Automatic renewal

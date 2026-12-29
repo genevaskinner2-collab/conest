@@ -489,6 +489,7 @@ extension _RelayProvider on MessengerController {
     Map<PeerEndpoint, String> relays,
     ContactRecord contact,
     bool Function() permitted,
+    RelayUploadResume? resume,
   ) async {
     final id = announcement.attachmentId;
     final session = _transferSessionById(id);
@@ -515,6 +516,12 @@ extension _RelayProvider on MessengerController {
       ...announcement.toJson(),
       'peerSigningKey': contact.signingPublicKeyBase64,
       ...announcement.localBindings(relays),
+      ...announcement.replacedCopies(
+        resume,
+        relays,
+        _now().millisecondsSinceEpoch,
+        (route) => _registeredRelayRoute(resume!.previous, route),
+      ),
     };
     final candidate = session.copyWith(relayBlobOffer: saved);
     await _publishVaultDecision(
@@ -598,7 +605,8 @@ extension _RelayProvider on MessengerController {
   /// expires). [fromDeviceId] is the device that said so, when one did.
   void _dropLeftBlobs(String attachmentId, {String? fromDeviceId}) {
     _stopRelayRecovery(attachmentId, fromDeviceId: fromDeviceId);
-    final left = _leftBlobs[attachmentId] ?? _savedRelayUploads(attachmentId);
+    final mounted = _leftBlobs[attachmentId];
+    final left = mounted ?? _savedRelayUploads(attachmentId);
     final state = _outboundAttachments[attachmentId];
     bool ownsTimer(String peer) {
       if (state != null) return state.peerDeviceId == peer;
@@ -621,6 +629,12 @@ extension _RelayProvider on MessengerController {
     }
     _leftBlobs.remove(attachmentId);
     _forgetRelayExpiry(attachmentId);
+    if (mounted != null && !left.uploading && left.announcement != null) {
+      final saved = _transferSessionById(attachmentId)?.relayBlobOffer;
+      if (saved != null) {
+        _restoreReplacedCopies(left, left.announcement!, saved);
+      }
+    }
     unawaited(_deleteLeftBlobs(attachmentId, left));
   }
 
@@ -636,7 +650,8 @@ extension _RelayProvider on MessengerController {
   String? _uploadRelayPin(PeerEndpoint relay) {
     final pin = _registeredSpoolPin(relay);
     if (pin == null) return null;
-    return RelayClient.usableRegistration(_snapshot.relayTokens[pin], _now())
+    return RelayClient.blobMutationGrant(_snapshot.relayTokens[pin], _now()) !=
+            null
         ? pin
         : null;
   }
@@ -1242,8 +1257,14 @@ extension _RelayProvider on MessengerController {
       final peerPauseTurn = state.peerPauseTurn;
       final network = _blockNetwork;
       final permission = _relayPermissions[state];
+      var turns = 1;
       try {
-        await _uploadRelayCopy(contact, state, midTransfer: midTransfer);
+        await _uploadRelayCopy(
+          contact,
+          state,
+          midTransfer: midTransfer,
+          onStandby: () => turns++,
+        );
       } on TransportSendCancelled {
         // A permission change may have retired the announcement.
       } catch (error) {
@@ -1267,7 +1288,7 @@ extension _RelayProvider on MessengerController {
         check();
         return;
       }
-      final attempts = (_blobAttempts[id] ?? 0) + 1;
+      final attempts = (_blobAttempts[id] ?? 0) + turns;
       _blobAttempts[id] = attempts;
       final wait = ProviderCoordinator.retryBlob(
         attempts,
@@ -1451,6 +1472,7 @@ extension _RelayProvider on MessengerController {
     ContactRecord contact,
     _OutboundAttachmentState state, {
     bool midTransfer = false,
+    void Function()? onStandby,
   }) async {
     final descriptor = state.descriptor;
     final id = descriptor.id;
@@ -1502,14 +1524,8 @@ extension _RelayProvider on MessengerController {
         if (!authorized() || _hasRelayCopy(id)) return;
       }
       final me = _requireIdentity();
-      final plan = RelayUploadPlan(
-        me.configuredRelays,
-        _readyUploadPin,
-        peerHints: contact.routeHints,
-        priorFailures: _blobAttempts[id] ?? 0,
-      );
-      final relays = plan.pins;
-      if (relays.isEmpty) return;
+      final peer = _acceptedFileRecipient(state.recipient);
+      if (peer == null) return;
       previous = _savedRelayUploads(id, resumeFor: state);
       final resume = previous?.announcement == null
           ? null
@@ -1517,6 +1533,20 @@ extension _RelayProvider on MessengerController {
               previous!,
               saved: _transferSessionById(id)?.relayBlobOffer,
             );
+      final nowMs = _now().millisecondsSinceEpoch;
+      final plan = RelayUploadPlan(
+        me.configuredRelays,
+        _readyUploadPin,
+        peerHints: peer.routeHints,
+        priorFailures: _blobAttempts[id] ?? 0,
+        reusable: resume == null
+            ? null
+            : (relay, pin) => resume.canProbe(relay, pin, nowMs),
+      );
+      final relays = plan.standby == null
+          ? plan.pins
+          : {...plan.pins, ...plan.standby!.pins};
+      if (relays.isEmpty) return;
       final leftNow = left = LeftBlobs(
         peerDeviceId: contact.deviceId,
         relays: {
@@ -1609,14 +1639,13 @@ extension _RelayProvider on MessengerController {
             }
             final pin = relays[relay]!;
             final ownerToken = _snapshot.relayTokens[pin];
-            if (ownerToken == null ||
-                !RelayClient.usableRegistration(ownerToken, _now())) {
-              return false;
-            }
-            final until = RelayClient.tokenExpiry(ownerToken);
+            final grant = RelayClient.blobMutationGrant(ownerToken, _now());
+            if (ownerToken == null || grant == null) return false;
+            final until = grant.expiry;
             leftNow.note(relay.routeKey, name);
             accepted = await _relayClient.putBlob(
               ownerToken: ownerToken,
+              timeout: grant.timeout,
               stillAllowed: () =>
                   permitted() &&
                   registered(relay) &&
@@ -1645,14 +1674,6 @@ extension _RelayProvider on MessengerController {
             // prepared. Do not start another PUT for that failed copy.
             if (overlapping && !accepted) overlapFailed = true;
           }
-        }
-
-        Future<PeerEndpoint?> putWithFallback(PeerEndpoint relay) async {
-          if (await put(relay)) return relay;
-          // A replacement address has to accept every block itself.
-          // After a partial failure the next retry rotates the whole file.
-          final spare = index == 0 ? plan.fallback[relay] : null;
-          return spare != null && await put(spare) ? spare : null;
         }
 
         // The first piece probes each destination, including alias
@@ -1684,20 +1705,46 @@ extension _RelayProvider on MessengerController {
           advanced(index + 1);
           continue;
         }
-        final targets = working.toList();
-        for (var start = 0; start < targets.length; start += window.pieces) {
-          if (!permitted()) return;
-          final batch = targets.sublist(
-            start,
-            min(start + window.pieces, targets.length),
-          );
-          final done = await Future.wait(batch.map(putWithFallback));
-          for (var i = 0; i < done.length; i++) {
-            final target = done[i];
-            if (identical(target, batch[i])) continue;
-            working.remove(batch[i]);
-            if (target != null) working.add(target);
+        var destinations = plan;
+        while (true) {
+          Future<PeerEndpoint?> putWithFallback(PeerEndpoint relay) async {
+            if (await put(relay)) return relay;
+            // A replacement address has to accept every block itself.
+            // After a partial failure the next retry rotates the whole file.
+            final spare = index == 0 ? destinations.fallback[relay] : null;
+            return spare != null && await put(spare) ? spare : null;
           }
+
+          final targets = working.toList();
+          for (var start = 0; start < targets.length; start += window.pieces) {
+            if (!permitted()) return;
+            final batch = targets.sublist(
+              start,
+              min(start + window.pieces, targets.length),
+            );
+            final done = await Future.wait(batch.map(putWithFallback));
+            for (var i = 0; i < done.length; i++) {
+              final target = done[i];
+              if (identical(target, batch[i])) continue;
+              working.remove(batch[i]);
+              if (target != null) working.add(target);
+            }
+          }
+          // Both first probes refused the same sealed block. Spend the
+          // second scheduled turn immediately on fresh servers only. Keep
+          // its candidates bound to the initial permissions and pins.
+          final next = destinations.standby;
+          if (index != 0 || working.isNotEmpty || next == null) break;
+          if (!permitted()) return;
+          working.addAll(
+            next.primaries.where(
+              (relay) =>
+                  registered(relay) && _readyUploadPin(relay) == relays[relay],
+            ),
+          );
+          if (working.isEmpty) return;
+          onStandby?.call();
+          destinations = next;
         }
         if (working.isEmpty || !permitted()) return;
         advanced(index + 1);
@@ -1725,6 +1772,7 @@ extension _RelayProvider on MessengerController {
         relays,
         contact,
         available,
+        resume,
       );
       bool mayAnnounce() =>
           available() &&
@@ -1782,6 +1830,13 @@ extension _RelayProvider on MessengerController {
               reclaim.preserve(previous);
             } else {
               left.include(previous);
+              // Terminal receipt during a replacement PUT can precede
+              // publication of the new vault record. Retire only the
+              // remaining, independently authenticated old destinations.
+              if (previous != null && previous.announcement != null) {
+                previous.preserve(left);
+                unawaited(_deleteLeftBlobs(id, previous));
+              }
             }
             unawaited(_deleteLeftBlobs(id, reclaim));
           }
@@ -1836,14 +1891,17 @@ extension _RelayProvider on MessengerController {
         try {
           final batch = hashes.sublist(start, min(start + 64, hashes.length));
           final ownerToken = _snapshot.relayTokens[relay.key];
-          if (ownerToken == null ||
-              !RelayClient.usableRegistration(ownerToken, _now())) {
-            break;
-          }
-          final until = RelayClient.tokenExpiry(ownerToken);
+          final grant = RelayClient.blobMutationGrant(
+            ownerToken,
+            _now(),
+            timeout: const Duration(seconds: 6),
+          );
+          if (ownerToken == null || grant == null) break;
+          final until = grant.expiry;
           _registerHiddenRoute(relay.endpoint);
           final busy = await _relayClient.deleteBlobs(
             ownerToken: ownerToken,
+            timeout: grant.timeout,
             stillAllowed: () =>
                 permitted() &&
                 _snapshot.relayTokens[relay.key] == ownerToken &&

@@ -28,18 +28,45 @@ int _chatDeliveryFacts(ChatMessage row) =>
 extension _ConversationDelivery on MessengerController {
   /// Publish the new list once. A duplicate receipt need not clone an
   /// immutable history and a single replacement need not rescan for totals.
-  void _applyReceiptRows(int index, ChatMessage Function(ChatMessage) apply) {
+  void _applyReceiptRows(
+    int index,
+    String id,
+    ChatMessage Function(ChatMessage, bool) apply, {
+    bool through = false,
+    bool targetOnly = false,
+  }) {
     final current = _snapshot.conversations[index];
     final before = current.messages;
     final immutable = _hasImmutableHistory(current);
+    final scope = receiptScope(
+      before.length,
+      immutable: immutable,
+      through: through,
+      targetOnly: targetOnly,
+    );
+    final ordinal = scope == ReceiptScope.indexed
+        ? _historyIds.uniqueOrdinal(before, id, immutable: immutable)
+        : null;
     List<ChatMessage>? changed;
     var replaced = -1;
-    for (var i = 0; i < before.length; i++) {
-      final original = before[i];
-      final next = apply(original);
-      if (identical(original, next)) continue;
-      replaced = changed == null ? i : -1;
-      (changed ??= List<ChatMessage>.of(before))[i] = next;
+    if (ordinal != null) {
+      if (ordinal >= 0) {
+        final original = before[ordinal];
+        final row = apply(original, false);
+        if (!identical(original, row)) {
+          final base = before is _OwnedChatHistory ? before._rows : before;
+          changed = HistoryChange.replaceOrdinal(base, ordinal, row);
+          replaced = ordinal;
+        }
+      }
+    } else {
+      for (var i = 0; i < before.length; i++) {
+        final original = before[i];
+        final next = apply(original, scope == ReceiptScope.through);
+        if (identical(original, next)) continue;
+        replaced = changed == null ? i : -1;
+        (changed ??= List<ChatMessage>.of(before))[i] = next;
+      }
     }
     if (changed != null || !immutable) {
       final next = _OwnedChatHistory(changed ?? List<ChatMessage>.of(before));
@@ -50,6 +77,11 @@ extension _ConversationDelivery on MessengerController {
         _snapshot.conversations,
       );
       conversations[index] = current.copyWith(messages: next);
+      if (immutable) {
+        _historyIds.receipted(before, next);
+        _historyTimes.receipted(before, next);
+        _chatPreviews.receipted(current, conversations[index], replaced);
+      }
       _snapshot = _snapshot.copyWith(conversations: conversations);
     }
     _markConversationMutationForBatch();
@@ -69,7 +101,7 @@ extension _ConversationDelivery on MessengerController {
     );
     if (index < 0) return;
     final requested = _receiptState(state);
-    _applyReceiptRows(index, (message) {
+    _applyReceiptRows(index, messageId, (message, _) {
       if (message.id != messageId) return message;
       final next = conversationTransition(
         _receiptState(message.state),
@@ -123,11 +155,13 @@ extension _ConversationDelivery on MessengerController {
     final requested = _receiptState(state);
     final changed = <String>[];
     final group = _groupById(groupId);
-    _applyReceiptRows(index, (message) {
+    _applyReceiptRows(index, messageId, (message, all) {
       if (!message.outbound) return message;
       final other = message.id != messageId;
       if (other &&
-          (through == null || message.createdAt.isAfter(through.createdAt))) {
+          (!all ||
+              through == null ||
+              message.createdAt.isAfter(through.createdAt))) {
         return message;
       }
       final current = message.recipientStates[recipientDeviceId];
@@ -164,7 +198,7 @@ extension _ConversationDelivery on MessengerController {
       if (message.state != updated.state) changed.add(message.id);
       _carrySendingTextRow(message, updated);
       return updated;
-    });
+    }, through: through != null);
     for (final id in changed) {
       _syncGroupMessageToMirrors(groupId, id);
     }
@@ -207,22 +241,28 @@ extension _ConversationDelivery on MessengerController {
     if (reader != null && signed != null) {
       _readThrough.note(peerDeviceId, reader, cutoff, signed);
     }
-    _applyReceiptRows(index, (message) {
-      if (!message.outbound ||
-          (targetOnly && message.id != messageId) ||
-          message.createdAt.isAfter(cutoff)) {
-        return message;
-      }
-      final next = conversationTransition(
-        _receiptState(message.state),
-        ReceiptState.read,
-        through: true,
-        other: message.id != messageId,
-        file: message.attachment != null,
-      );
-      if (next == null) return message;
-      _clearOutboundAttempt(peerDeviceId, message.id);
-      return message.copyWith(state: _deliveryState(next));
-    });
+    _applyReceiptRows(
+      index,
+      messageId,
+      (message, all) {
+        if (!message.outbound ||
+            (!all && message.id != messageId) ||
+            message.createdAt.isAfter(cutoff)) {
+          return message;
+        }
+        final next = conversationTransition(
+          _receiptState(message.state),
+          ReceiptState.read,
+          through: true,
+          other: message.id != messageId,
+          file: message.attachment != null,
+        );
+        if (next == null) return message;
+        _clearOutboundAttempt(peerDeviceId, message.id);
+        return message.copyWith(state: _deliveryState(next));
+      },
+      through: true,
+      targetOnly: targetOnly,
+    );
   }
 }

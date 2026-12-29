@@ -7096,4 +7096,62 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get devicesForwardStopHint => '这会取消排队转发的消息和回执。你可以稍后重新允许某个账号转发。';
+
+  @override
+  String get telegramInviteLink => 'Telegram 邀请链接';
+
+  @override
+  String get telegramPublicGroup => '公开群组';
+
+  @override
+  String get telegramPrivateGroup => '私密群组';
+
+  @override
+  String get telegramPublicChannel => '公开频道';
+
+  @override
+  String get telegramPrivateChannel => '私密频道';
+
+  @override
+  String get telegramRequestJoin => '申请加入';
+
+  @override
+  String get telegramJoinPending => '你的申请正在等待管理员批准。';
+
+  @override
+  String get telegramJoined => '你已加入聊天。';
+
+  @override
+  String get telegramJoinUnknown => '无法确认结果。请先查看 Telegram 聊天列表，再决定是否重试。';
+
+  @override
+  String get telegramInviteFailed => '无法使用此邀请。请检查链接，或请对方发送新链接。';
+
+  @override
+  String get telegramNewSpoiler => '发送含剧透的消息';
+
+  @override
+  String get telegramAddSpoiler => '添加隐藏段落';
+
+  @override
+  String get telegramSpoilerHint => '预览仅显示可见段落。聊天中的任何人都可以查看隐藏文字。';
+
+  @override
+  String get telegramSpoilerInvalid => '请检查每个隐藏段落，全文不得超过 4096 个字符。过滤器不能修改文字。';
+
+  @override
+  String get telegramJumpDate => '跳转到指定日期';
+
+  @override
+  String get telegramEmptyDate => '此日期没有可查看的消息。';
+
+  @override
+  String get telegramPhotoAlbum => '相册';
+
+  @override
+  String get telegramAlbumSelection =>
+      '请选择 2 至 10 张不同的照片，每张不超过 10 MB。草稿将保留在输入框中。';
+
+  @override
+  String get telegramAlbumUnconfirmed => '部分照片可能已发送。请先查看聊天，再决定是否重新发送。';
 }

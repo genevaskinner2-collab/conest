@@ -152,6 +152,41 @@ pub extern "C" fn conest_cable_endpoint_v1(flags: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_recovery_v1(failures: i64, state: i32) -> i32 {
+    use cable::{DirectCheck, DirectRecovery};
+    let Ok(failures) = u32::try_from(failures) else {
+        return -1;
+    };
+    let check = match state {
+        0 => DirectCheck::Idle,
+        1 => DirectCheck::Pending,
+        2 => DirectCheck::Cooling,
+        3 => DirectCheck::Offline,
+        4 => DirectCheck::Reachable,
+        5 => DirectCheck::Unreachable,
+        _ => return -1,
+    };
+    match cable::direct_recovery(failures, check) {
+        DirectRecovery::Keep => 0,
+        DirectRecovery::Probe => 1,
+        DirectRecovery::Switch => 2,
+        DirectRecovery::Demote => 3,
+    }
+}
+
+#[test]
+fn recovery_rejects_truncation_and_unknown_probe_states() {
+    let recover = conest_cable_recovery_v1;
+    assert_eq!(recover(2, 0), 1);
+    assert_eq!(recover(3, 4), 0);
+    assert_eq!(recover(4, 4), 2);
+    assert_eq!(recover(4, 3), 3);
+    assert_eq!(recover(4, 6), -1);
+    assert_eq!(recover(-1, 0), -1);
+    assert_eq!(recover(1 << 32, 0), -1);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn conest_cable_outcome_v1(failures: i32, success: i32, since_ping: i64) -> i32 {
     if !(0..=2).contains(&failures) || !(0..=1).contains(&success) {
         return -1;

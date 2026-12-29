@@ -108,7 +108,13 @@ extension _ConversationDispatch on MessengerController {
       }
       final unit = ReceiptCore.next(
         fresh,
-        urgentKeys: _urgentReceiptKeys,
+        urgentKeys: _urgentReceiptKeys.isEmpty
+            ? const {}
+            : {
+                for (final entry in fresh)
+                  if (_urgentReceiptKeys.contains(_arrivalKey(entry)))
+                    '${entry.targetDeviceId}|${entry.acknowledgedMessageId}',
+              },
         batched: contact.featureCapabilities.contains(
           ApplicationCapability.batchedAcksV1,
         ),
@@ -194,9 +200,7 @@ extension _ConversationDispatch on MessengerController {
         if (current()) {
           _receiptsInFlight.removeAll(unitKeys);
           for (final entry in unit) {
-            _urgentReceiptKeys.remove(
-              '${entry.targetDeviceId}|${entry.acknowledgedMessageId}',
-            );
+            _urgentReceiptKeys.remove(_arrivalKey(entry));
           }
         }
       }
@@ -238,7 +242,7 @@ extension _ConversationDispatch on MessengerController {
         _sendRouteFollowUps(delivered, conversationId);
       } else if (reading || !sent) {
         for (final entry in unit) {
-          _routeReceiptAfterFlight.remove(entry.acknowledgedMessageId);
+          _routeReceiptAfterFlight.remove(_arrivalKey(entry));
         }
       }
       if (!sent) {
@@ -277,11 +281,12 @@ extension _ConversationDispatch on MessengerController {
     if (!current()) return;
     // Still more to send: back of the queue, so other contacts go first.
     if (yielded) {
-      final prefix = '$targetDeviceId|';
       _scheduleReceiptSend(
         targetDeviceId,
         conversationId,
-        urgent: _urgentReceiptKeys.any((k) => k.startsWith(prefix)),
+        urgent: _urgentReceiptKeys.any(
+          (k) => k.$1 == targetDeviceId && k.$2 == conversationId,
+        ),
         groupFile: groupFilesOnly,
       );
     }
@@ -301,12 +306,13 @@ extension _ConversationDispatch on MessengerController {
     ReceiptDiagnosticAttempt? observation,
   ) async {
     List<String>? routesOf(String id) {
-      final arrivals = _arrivals[id];
+      final key = (contact.deviceId, conversationId, id);
+      final arrivals = _arrivals[key];
       if (arrivals == null || arrivals.arrived.isEmpty) return null;
       arrivals.acked.addAll(arrivals.arrived.keys);
       final names = [for (final route in arrivals.arrived.keys) route.name];
-      _receiptRoutesNamed.remove(id);
-      _receiptRoutesNamed[id] = names.toSet();
+      _receiptRoutesNamed.remove(key);
+      _receiptRoutesNamed[key] = names.toSet();
       while (_receiptRoutesNamed.length > 512) {
         _receiptRoutesNamed.remove(_receiptRoutesNamed.keys.first);
       }
@@ -392,8 +398,10 @@ extension _ConversationDispatch on MessengerController {
       plaintext: jsonEncode({
         'receipt': 'read',
         'acknowledgedMessageId': acknowledgedMessageId,
-        if (_arrivals[acknowledgedMessageId]?.arrived.keys case final routes?
-            when routes.isNotEmpty)
+        if (_arrivals[(contact.deviceId, conversationId, acknowledgedMessageId)]
+                ?.arrived
+                .keys
+            case final routes? when routes.isNotEmpty)
           'routes': [for (final route in routes) route.name],
       }),
       createdAt: _now().toUtc(),

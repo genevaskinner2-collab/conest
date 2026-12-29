@@ -3,6 +3,130 @@ part of '../messenger_controller.dart';
 /// One encrypted attachment range. Discovery, adapter retries and the
 /// outer timeout must all belong to the same registered endpoint.
 extension _AttachmentDelivery on MessengerController {
+  // A full file window can settle many PUTs in a single event loop turn.
+  // Their failures all count but only one live check may own the route.
+  static final _directChecks =
+      Expando<({Object network, Object grant, int generation})>();
+
+  /// A result belongs to the endpoint that received the PUT. A route update
+  /// may already have selected another endpoint while the PUT was in flight.
+  void _recordLanDirectPutOutcome(
+    String peerDeviceId,
+    LanDirectEndpoint endpoint,
+    bool accepted,
+  ) {
+    if (!_fileRoutesActive ||
+        !identical(_peerLanDirect[peerDeviceId], endpoint) ||
+        !_cableFileCurrent(endpoint)) {
+      return;
+    }
+    if (accepted) {
+      _directChecks[endpoint] = null;
+      endpoint.consecutiveFailures = 0;
+      endpoint.demotedUntil = null;
+      endpoint.successGeneration++;
+      return;
+    }
+    unawaited(_onLanDirectPutFailure(peerDeviceId, endpoint));
+  }
+
+  Future<void> _onLanDirectPutFailure(
+    String peerDeviceId,
+    LanDirectEndpoint ep,
+  ) async {
+    final grant = _cableContactAuthority(peerDeviceId);
+    if (grant == null || !_isCableContact(peerDeviceId)) return;
+    final check = (
+      network: _blockNetwork,
+      grant: grant,
+      generation: ep.successGeneration,
+    );
+    final channel = _lanDirectChannel;
+    final cooling = ep.demotedUntil?.isAfter(DateTime.now().toUtc()) == true;
+    final state = cooling
+        ? DirectCheck.cooling
+        : _directChecks[ep] == check
+        ? DirectCheck.pending
+        : channel == null || !channel.isRunning
+        ? DirectCheck.offline
+        : DirectCheck.idle;
+    const cooldown = MessengerController._lanDirectCooldown;
+    final step = CablePolicy.recover(++ep.consecutiveFailures, state);
+    if (step == DirectRecovery.demote) {
+      ep.demotedUntil = DateTime.now().toUtc().add(cooldown);
+      return;
+    }
+    if (step != DirectRecovery.probe ||
+        state != DirectCheck.idle ||
+        channel == null) {
+      return;
+    }
+    _directChecks[ep] = check;
+    bool current() =>
+        _fileRoutesActive &&
+        identical(_blockNetwork, check.network) &&
+        channel.isRunning &&
+        identical(_peerLanDirect[peerDeviceId], ep) &&
+        ep.successGeneration == check.generation &&
+        _directChecks[ep] == check &&
+        _cableContactAuthority(peerDeviceId) == grant &&
+        _isCableContact(peerDeviceId) &&
+        _cableFileCurrent(ep);
+    Future<bool> probe(String host) async {
+      try {
+        return await channel.probeReachable(host: host, port: ep.port);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    try {
+      final reachable = await probe(ep.host);
+      if (!current()) return;
+      final result = CablePolicy.recover(
+        ep.consecutiveFailures,
+        reachable ? DirectCheck.reachable : DirectCheck.unreachable,
+      );
+      if (result != DirectRecovery.switchRoute) {
+        appendDebugLog(
+          'LAN-direct PUT failures to $peerDeviceId were transient '
+          '(probe succeeded); staying on LAN-direct.',
+        );
+        return;
+      }
+      if (_switchFailedLanToCable(peerDeviceId, ep)) return;
+      for (final host in ep.alternateHosts) {
+        if (!ep.alternateHosts.contains(host)) continue;
+        final available = await probe(host);
+        if (!current()) return;
+        if (!available || !ep.alternateHosts.contains(host)) continue;
+        _peerLanDirect[peerDeviceId] = LanDirectEndpoint(
+          host: host,
+          port: ep.port,
+          cachedAt: DateTime.now().toUtc(),
+          binaryBlockVersion: ep.binaryBlockVersion,
+          alternateHosts: [
+            ep.host,
+            ...ep.alternateHosts.where((value) => value != host),
+          ],
+        );
+        appendDebugLog(
+          'LAN-direct switched to an alternate address for $peerDeviceId.',
+        );
+        _resumeTransfersForLanEndpoint(peerDeviceId);
+        return;
+      }
+      ep.demotedUntil = DateTime.now().toUtc().add(cooldown);
+      appendDebugLog(
+        'LAN-direct demoted for $peerDeviceId after ${ep.consecutiveFailures} '
+        'upload failures (TCP reachable=$reachable); cooldown '
+        '${cooldown.inSeconds}s.',
+      );
+    } finally {
+      if (_directChecks[ep] == check) _directChecks[ep] = null;
+    }
+  }
+
   Future<bool> _sendAttachmentChunkRequest(
     ContactRecord peer,
     String attachmentId,

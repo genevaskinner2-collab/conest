@@ -2120,6 +2120,54 @@ void registerForwardBrokerCases() {
     }
 
     test(
+      'M45 an expired duplicate yields atomically on admission before a drain',
+      () async {
+        final vault = _HolderDecisionVault();
+        final f = _ForwardFixture();
+        await f.start(vault: vault);
+        f.unblock();
+        Future<void> request() =>
+            f.request(onlyFirst: true, route: MessageRoute.viaContact);
+        await request();
+        await _waitForIroh(
+          () => f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final old = f.holder.pendingForwardsForTesting.single;
+        final charge = vault._snapshot.forwardUsage!;
+        f.now = old.receivedAt.add(const Duration(days: 7));
+        await request();
+        expect(f.holder.pendingForwardsForTesting.single, same(old));
+        expect(f.attempts, hasLength(1));
+
+        f.now = f.now.add(const Duration(microseconds: 1));
+        vault.failForward = true;
+        await request();
+        expect(vault.refused, 1);
+        expect(f.holder.pendingForwardsForTesting.single, same(old));
+        expect(vault._snapshot.pendingForwards.single, same(old));
+        expect(vault._snapshot.forwardUsage, same(charge));
+        expect(f.attempts, hasLength(1));
+
+        vault.failForward = false;
+        await request();
+        await _waitForIroh(
+          () =>
+              f.attempts.length == 2 &&
+              f.holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        await f.holder.flushPendingChanges();
+        final fresh = f.holder.pendingForwardsForTesting.single;
+        expect(fresh.envelope.messageId, old.envelope.messageId);
+        expect(fresh.receivedAt, f.now);
+        expect(vault._snapshot.pendingForwards.single, same(fresh));
+        final usage = vault._snapshot.forwardUsage!;
+        expect(usage.day, ForwardUsage.dayOf(f.now));
+        expect(usage.usageOf(old.fromDeviceId)!.$1, 1);
+      },
+    );
+
+    test(
       'an expired row cannot discard a fresh same-id row on restore',
       () async {
         final vault = _MemoryVaultStore();

@@ -99,6 +99,35 @@ abstract final class HistoryInbound {
     return call;
   }
 
+  static final _progress = _bindProgress();
+  static bool get nativeProgress => _progress != null;
+  static _HistoryRule? _bindProgress() {
+    final call = _loadHistoryRule('conest_history_progress_v1');
+    if (call == null) return null;
+    if (call(499, 0, 0, 1) != 500 ||
+        call(499, 0, 0, 0) != 499 ||
+        call(499, 100, 1, 1) != 599 ||
+        call(4999, 2, 1, 0) != 5000 ||
+        call(-1, 0, 0, 1) != -1) {
+      throw StateError('History progress ABI mismatch');
+    }
+    return call;
+  }
+
+  /// A producer may skip an oversized row and still move the cursor.
+  static int progress(int taken, int rows, {required bool saved, required bool advances}) {
+    final limit = saved ? 5000 : 500;
+    if (taken < 0 || rows < 0) return limit;
+    final native = _progress;
+    if (native != null) {
+      final result = native(taken, rows, saved ? 1 : 0, advances ? 1 : 0);
+      if (result < 0 || result > limit) throw StateError('Invalid history progress');
+      return result;
+    }
+    final cost = rows == 0 && advances ? 1 : rows;
+    return taken >= limit || cost >= limit - taken ? limit : taken + cost;
+  }
+
   static bool admits(
     List rows, {
     required int limit,

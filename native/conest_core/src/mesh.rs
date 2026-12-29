@@ -387,6 +387,56 @@ impl Gateway {
     }
 }
 
+/// A MeshCore radio carries base64. Shortening a chunk by three bytes
+/// saves one quartet. Within a group of three, retain as many full-size
+/// chunks as possible. Every chunk and the frame count must still fit a
+/// receiver using the original framing limits.
+pub fn radio_layout(
+    length: i64,
+    limit: i64,
+    chunk: i64,
+    full: i64,
+    short: i64,
+    quota: i64,
+) -> Option<(u8, u8)> {
+    if !(1..=i64::from(u32::MAX)).contains(&limit)
+        || !(1..=limit).contains(&chunk)
+        || !(1..=limit).contains(&length)
+        || !(1..=i64::from(u32::MAX)).contains(&full)
+        || !(1..=i64::from(u32::MAX)).contains(&short)
+        || quota < 1
+    {
+        return None;
+    }
+    let frames = (length - 1) / chunk + 1;
+    let original = (u8::try_from(frames).ok()?, 3);
+    if chunk <= 3 || frames <= 3 || full <= short || 3 * full <= quota {
+        return Some(original);
+    }
+    let leading = if 2 * full + short <= quota {
+        2
+    } else if full + 2 * short <= quota {
+        1
+    } else {
+        return Some(original);
+    };
+    let stride = chunk * 3 - (3 - leading) * 3;
+    let groups = (length - 1) / stride;
+    let remaining = length - groups * stride;
+    let count = groups * 3
+        + if remaining <= chunk {
+            1
+        } else if remaining <= 2 * chunk - if leading == 1 { 3 } else { 0 } {
+            2
+        } else {
+            3
+        };
+    if count > 255 || count > (limit - 1) / chunk + 1 {
+        return Some(original);
+    }
+    Some((count as u8, leading as u8))
+}
+
 /// Relative release times for a single account's rolling frame quota.
 /// The ring has one entry per quota unit, with free entries first. Pacing
 /// continues while older sends expire. A new send reuses the earliest
@@ -403,47 +453,204 @@ pub struct FrameWindow {
     pub burst: i64,
 }
 
+struct Pacer {
+    gap: f64,
+    capacity: f64,
+    credit: f64,
+    at: i64,
+}
+
+impl Pacer {
+    // A turn replenishes credit while waiting for either a free slot or
+    // the radio's inter-frame pause. A named rest pauses refills.
+    fn issue(&mut self, earliest: i64) -> i64 {
+        let ready = ((1.0 - self.credit).max(0.0) * self.gap).ceil() as i64;
+        let issued = earliest.max(self.at.saturating_add(ready));
+        if self.gap > 0.0 {
+            self.credit = ((self.credit + (issued - self.at) as f64 / self.gap).min(self.capacity)
+                - 1.0)
+                .max(0.0);
+        }
+        self.at = issued;
+        issued
+    }
+}
+
 impl FrameWindow {
-    pub fn wait(self, releases: &mut [i64], frames: usize) -> Option<i64> {
-        if !(1..=MAX_PROJECTION).contains(&releases.len())
-            || !(1..=MAX_PROJECTION).contains(&frames)
-            || !(1..=i64::from(u32::MAX)).contains(&self.burst)
+    fn pacer(self) -> Option<Pacer> {
+        if !(1..=i64::from(u32::MAX)).contains(&self.burst)
             || self.gap < 0
             || self.rest < 0
             || self.window < 0
             || self.tokens < 0.0
             || !self.tokens.is_finite()
+        {
+            return None;
+        }
+        let gap = self.gap as f64;
+        let capacity = self.burst as f64;
+        let credit = if self.rest == 0 && self.gap > 0 {
+            (self.tokens + self.elapsed.max(0) as f64 / gap).min(capacity)
+        } else {
+            0.0
+        };
+        Some(Pacer {
+            gap,
+            capacity,
+            credit,
+            at: self.rest,
+        })
+    }
+
+    pub fn wait(self, releases: &mut [i64], frames: usize) -> Option<i64> {
+        let mut pacer = self.pacer()?;
+        if !(1..=MAX_PROJECTION).contains(&releases.len())
+            || !(1..=MAX_PROJECTION).contains(&frames)
             || releases[0] < 0
             || releases[releases.len() - 1] > self.window
             || !releases.is_sorted()
         {
             return None;
         }
-        let gap = self.gap as f64;
-        let capacity = self.burst as f64;
-        let mut at = self.rest;
-        let mut credit = if self.rest == 0 && self.gap > 0 {
-            (self.tokens + self.elapsed.max(0) as f64 / gap).min(capacity)
-        } else {
-            0.0
-        };
         for frame in 0..frames {
             let slot = &mut releases[frame % releases.len()];
-            let ready = ((1.0 - credit).max(0.0) * gap).ceil() as i64;
-            let issued = (*slot).max(at.saturating_add(ready));
-            if self.gap > 0 {
-                credit = ((credit + (issued - at) as f64 / gap).min(capacity) - 1.0).max(0.0);
-            }
-            at = issued;
-            *slot = issued.saturating_add(self.window);
+            *slot = pacer.issue(*slot).saturating_add(self.window);
         }
-        Some(at)
+        Some(pacer.at)
+    }
+
+    /// The first `spent` rows are [remaining time, bytes] in expiry order.
+    /// Following rows are [pause since previous frame, bytes] in send order.
+    /// Replace each pause with its expiry to reuse the scratch buffer as a
+    /// FIFO. Each row retires at most once, independent of the byte quota.
+    pub fn byte_wait(self, quota: i64, rows: &mut [[i64; 2]], spent: usize) -> Option<i64> {
+        let mut pacer = self.pacer()?;
+        if quota < 1
+            || spent > MAX_PROJECTION
+            || !(1..=MAX_PROJECTION).contains(&rows.len().checked_sub(spent)?)
+        {
+            return None;
+        }
+        let mut used = 0;
+        let mut previous = 0;
+        for (index, &[delay, cost]) in rows.iter().enumerate() {
+            if delay < 0 || !(1..=quota).contains(&cost) {
+                return None;
+            }
+            if index < spent {
+                if delay < previous || delay > self.window || used > quota - cost {
+                    return None;
+                }
+                previous = delay;
+                used += cost;
+            } else if index == spent && delay != 0 {
+                return None;
+            }
+        }
+        let mut head = 0;
+        for index in spent..rows.len() {
+            let [pause, cost] = rows[index];
+            let mut earliest = pacer.at.saturating_add(pause);
+            while used > quota - cost {
+                earliest = earliest.max(rows[head][0]);
+                used -= rows[head][1];
+                head += 1;
+            }
+            rows[index][0] = pacer.issue(earliest).saturating_add(self.window);
+            used += cost;
+        }
+        Some(pacer.at)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_layout_preserves_small_frames_and_legacy_receiver_limits() {
+        let plan = |length, quota| radio_layout(length, 4096, 102, 152, 148, quota);
+        assert_eq!(plan(4096, 450), Some((41, 1)));
+        assert_eq!(plan(4096, 452), Some((41, 2)));
+        assert_eq!(plan(4096, 456), Some((41, 3)));
+        assert_eq!(plan(4096, 447), Some((41, 3)));
+        assert_eq!(plan(306, 450), Some((3, 3)));
+        assert_eq!(radio_layout(4080, 4080, 102, 152, 148, 450), Some((40, 3)));
+        for size in 1..=4096 {
+            for quota in [447, 448, 450, 452, 456] {
+                let (count, leading) = plan(size, quota).unwrap();
+                assert!(count <= 41);
+                let mut left = size;
+                for i in 0..count {
+                    assert!(left > 0);
+                    left -= if i % 3 < leading { 102 } else { 99 };
+                }
+                assert!(left <= 0);
+            }
+        }
+        assert_eq!(plan(4097, 450), None);
+        assert_eq!(plan(0, 450), None);
+        assert_eq!(radio_layout(256, 4096, 1, 152, 148, 450), None);
+    }
+
+    #[test]
+    fn radio_wait_respects_whole_frames_spacing_and_burst() {
+        let plan = FrameWindow {
+            gap: 0,
+            elapsed: 0,
+            tokens: 1.0,
+            rest: 0,
+            window: 60,
+            burst: 1,
+        };
+        let mut rows = [[60, 10], [0, 6], [0, 6], [0, 6]];
+        assert_eq!(plan.byte_wait(10, &mut rows, 1), Some(180));
+        assert_eq!(rows, [[60, 10], [120, 6], [180, 6], [240, 6]]);
+        let mut partial = [[50, 6], [60, 4], [0, 6], [3, 4], [3, 6]];
+        assert_eq!(plan.byte_wait(10, &mut partial, 2), Some(110));
+        assert_eq!(partial, [[50, 6], [60, 4], [110, 6], [120, 4], [170, 6]]);
+        let paced = FrameWindow {
+            gap: 10,
+            burst: 2,
+            tokens: 2.0,
+            ..plan
+        };
+        let mut spaced = [[0, 2], [3, 2], [3, 2], [3, 6], [3, 4]];
+        assert_eq!(paced.byte_wait(10, &mut spaced, 0), Some(70));
+        assert_eq!(spaced, [[60, 2], [63, 2], [70, 2], [120, 6], [130, 4]]);
+        let after_rest = FrameWindow { rest: 30, ..paced };
+        assert_eq!(after_rest.byte_wait(10, &mut [[0, 1], [3, 1]], 0), Some(50));
+        assert_eq!(
+            paced.byte_wait(i64::MAX, &mut [[0, i64::MAX], [i64::MAX, 1]], 0),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn radio_rejects_invalid_plans_before_consuming_scratch() {
+        let plan = FrameWindow {
+            gap: 0,
+            elapsed: 0,
+            tokens: 1.0,
+            rest: 0,
+            window: 60,
+            burst: 1,
+        };
+        for (input, spent) in [
+            ([[20, 2], [19, 4], [0, 4]], 2),
+            ([[61, 2], [0, 4], [0, 4]], 1),
+            ([[20, 7], [20, 4], [0, 4]], 2),
+            ([[20, 2], [1, 4], [0, 4]], 1),
+            ([[20, 2], [0, 4], [-1, 4]], 1),
+            ([[20, 2], [0, 4], [0, 11]], 1),
+            ([[20, 2], [0, 4], [0, 0]], 1),
+            ([[20, 2], [0, 4], [0, 4]], 4),
+        ] {
+            let mut rows = input;
+            assert_eq!(plan.byte_wait(10, &mut rows, spent), None);
+            assert_eq!(rows, input);
+        }
+    }
 
     #[test]
     fn forwarding_preserves_direction_and_rejects_downgraded_siblings() {

@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'attachment_safety.dart';
+import 'external_photo.dart';
+import 'external_video.dart';
 import 'matrix_service.dart';
 import 'matrix_timeline.dart';
 
@@ -62,12 +64,91 @@ class MatrixRoomMedia {
     return type == FileSystemEntityType.file ? target : null;
   }
 
-  Future<File> cached({bool thumbnail = false}) async {
+  /// The SDK decrypts an encrypted original even for thumbnail requests.
+  /// Share one private file between that preview, zoom and explicit save.
+  Future<File> photo({bool thumbnail = false}) async {
+    _check();
+    final resized = thumbnail && _source!['file'] == null;
+    if (item.kind != MatrixItemKind.image ||
+        !resized && (item.sizeBytes ?? 0) > ExternalPhoto.bytes) {
+      throw const FormatException();
+    }
+    final file = await _cached(resized, photoPreview: true);
+    final type = await FileSystemEntity.type(file.path, followLinks: false);
+    _check();
+    if (type != FileSystemEntityType.file) throw const FormatException();
+    final bytes = await file.length();
+    _check();
+    if (bytes <= 0 || bytes > ExternalPhoto.bytes) {
+      throw const FormatException();
+    }
+    return file;
+  }
+
+  static const videoLimit = 64 * 1024 * 1024;
+
+  static bool canPreviewVideo(MatrixTimelineItem item) {
+    final bytes = item.sizeBytes;
+    final mime = item.mimeType;
+    return item.kind == MatrixItemKind.video &&
+        item.media != null &&
+        bytes != null &&
+        bytes > 0 &&
+        bytes <= videoLimit &&
+        (mime == null ||
+            mime.length <= 128 &&
+                mime.split(';').first.trim().toLowerCase() == 'video/mp4');
+  }
+
+  /// Only a user-selected, size-declared video may enter the player.
+  /// The same private file can also back a separate explicit save.
+  Future<File> video(bool Function() active) async {
+    _check();
+    if (!active() || !canPreviewVideo(item)) throw const FormatException();
+    final expected = item.sizeBytes!;
+    final file = await _cached(
+      false,
+      videoPreviewBytes: expected,
+      active: active,
+    );
+    if (!active() ||
+        await FileSystemEntity.type(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        await file.length() != expected) {
+      throw const FormatException();
+    }
+    _check();
+    if (!active()) throw const FormatException();
+    await ExternalVideo.inspect(file.path);
+    if (!active() ||
+        (await cachedOnly())?.path != file.path ||
+        await file.length() != expected) {
+      throw const FormatException();
+    }
+    _check();
+    if (!active()) throw const FormatException();
+    return file;
+  }
+
+  Future<File> cached({bool thumbnail = false}) => _cached(thumbnail);
+
+  Future<File> _cached(
+    bool thumbnail, {
+    bool photoPreview = false,
+    int? videoPreviewBytes,
+    bool Function()? active,
+  }) async {
     _check();
     final key = _cacheKey(thumbnail);
     final pending = _downloads[client] ??= {};
     final request = (_session!, key);
-    final future = pending[request] ??= _fetch(key, thumbnail);
+    final future = pending[request] ??= _fetch(
+      key,
+      thumbnail,
+      photoPreview,
+      videoPreviewBytes,
+      active,
+    );
     try {
       final file = await future;
       _check();
@@ -77,7 +158,13 @@ class MatrixRoomMedia {
     }
   }
 
-  Future<File> _fetch(String key, bool thumbnail) async {
+  Future<File> _fetch(
+    String key,
+    bool thumbnail,
+    bool photoPreview,
+    int? videoPreviewBytes,
+    bool Function()? active,
+  ) async {
     final directory = await client.mediaCacheDirectory();
     if (directory == null) throw StateError('Matrix attachment unavailable.');
     final target = File('${directory.path}/$key');
@@ -92,14 +179,27 @@ class MatrixRoomMedia {
     final staging = await directory.createTemp('fetch-');
     try {
       _check();
+      if (active?.call() == false) throw const FormatException();
       final file = File('${staging.path}/media');
       await client.download(
         _source!,
         file.path,
         width: thumbnail ? 640 : null,
         height: thumbnail ? 640 : null,
+        photoPreview: photoPreview,
+        videoPreviewBytes: videoPreviewBytes,
       );
       _check();
+      if (videoPreviewBytes != null &&
+          await file.length() != videoPreviewBytes) {
+        throw const FormatException();
+      }
+      if (photoPreview) {
+        final bytes = await file.length();
+        if (bytes <= 0 || bytes > ExternalPhoto.bytes) {
+          throw const FormatException();
+        }
+      }
       await restrictFileToOwner(file);
       _check();
       return await file.rename(target.path);

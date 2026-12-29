@@ -216,6 +216,32 @@ void main() {
     },
   );
 
+  test('one reachability probe covers a burst of failed file PUTs', () {
+    final mode = Platform.environment['CONEST_CABLE_RECOVERY_NATIVE'];
+    if (mode != null) expect(CablePolicy.hasNativeRecovery, mode == '1');
+    final decide = CablePolicy.recover;
+    for (final n in [0, 1, 2, 3, 4, 32, 1 << 32]) {
+      expect(decide(n, DirectCheck.pending), DirectRecovery.keep);
+      expect(decide(n, DirectCheck.cooling), DirectRecovery.keep);
+      expect(
+        decide(n, DirectCheck.idle),
+        n < 2 ? DirectRecovery.keep : DirectRecovery.probe,
+      );
+      expect(
+        decide(n, DirectCheck.offline),
+        n < 2 ? DirectRecovery.keep : DirectRecovery.demote,
+      );
+      expect(
+        decide(n, DirectCheck.reachable),
+        n < 4 ? DirectRecovery.keep : DirectRecovery.switchRoute,
+      );
+      expect(
+        decide(n, DirectCheck.unreachable),
+        n < 2 ? DirectRecovery.keep : DirectRecovery.switchRoute,
+      );
+    }
+  });
+
   test('binary cable selection excludes stale, legacy and cooling proofs', () {
     final mode = Platform.environment['CONEST_CABLE_FILE_NATIVE'];
     if (mode != null) expect(CablePolicy.hasNativeFile, mode == '1');

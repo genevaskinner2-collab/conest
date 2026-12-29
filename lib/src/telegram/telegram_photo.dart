@@ -2,6 +2,7 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
+import '../external_photo.dart';
 import 'telegram_download.dart';
 import 'telegram_native.dart';
 
@@ -13,9 +14,7 @@ typedef TelegramPhotoVariant = (int, int, int, int);
 /// update are hints. Check the actual file and descriptor before decoding.
 abstract final class TelegramPhoto {
   static const variants = 16;
-  static const bytes = 20 * 1024 * 1024;
-  static const _edge = 16384;
-  static const _pixels = 40000000;
+  static const bytes = ExternalPhoto.bytes;
   static final _native = _load();
   static bool get native => _native != null;
 
@@ -27,11 +26,7 @@ abstract final class TelegramPhoto {
   }
 
   static bool dimensions(int width, int height) =>
-      width > 0 &&
-      width <= _edge &&
-      height > 0 &&
-      height <= _edge &&
-      width * height <= _pixels;
+      ExternalPhoto.dimensions(width, height);
 
   static int? select(List<TelegramPhotoVariant> rows) {
     final n = rows.length;

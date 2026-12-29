@@ -384,6 +384,30 @@ pub fn locale(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+/// Only extract a single invite path segment. Never send or open the
+/// supplied URL, including its host, query or fragment.
+pub fn invite_code(raw: &str) -> Option<&str> {
+    if raw.len() > 256 {
+        return None;
+    }
+    let raw = raw.trim();
+    let code = [
+        "https://discord.gg/",
+        "discord.gg/",
+        "https://discord.com/invite/",
+        "discord.com/invite/",
+    ]
+    .into_iter()
+    .find_map(|prefix| raw.strip_prefix(prefix))
+    .unwrap_or(raw);
+    (!code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+    .then_some(code)
+}
+
 pub fn label(text: &str) -> Option<&str> {
     let value = text.trim();
     (!value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
@@ -817,39 +841,60 @@ pub fn member_views(
     saved: &[(&str, u64)],
     insert: bool,
 ) -> Option<Vec<Option<usize>>> {
-    snowflake(expected)?;
     snowflake(guild)?;
+    let MemberChecks { mut order, .. } = checked_members(expected, owner, now_ms, saved)?;
+    let hit = order
+        .iter()
+        .position(|index| index.is_some_and(|i| saved[i].0 == guild));
+    if let Some(position) = hit {
+        if insert {
+            order.remove(position);
+        } else {
+            order[..=position].rotate_right(1);
+        }
+    }
+    if insert {
+        order.insert(0, None);
+        order.truncate(MAX_MEMBER_VIEWS);
+    }
+    Some(order)
+}
+
+pub struct MemberChecks {
+    pub order: Vec<Option<usize>>,
+    pub expires_ms: Option<u64>,
+}
+
+/// Browsing past checks must never count as a fresh membership request.
+pub fn checked_members(
+    expected: &str,
+    owner: &str,
+    now_ms: u64,
+    saved: &[(&str, u64)],
+) -> Option<MemberChecks> {
+    snowflake(expected)?;
     if expected != owner || saved.len() > MAX_MEMBER_VIEWS {
         return None;
     }
     let mut seen = HashSet::with_capacity(saved.len());
     let mut order = Vec::with_capacity(saved.len() + 1);
-    let mut hit = None;
+    let mut expires_ms = None;
     for (index, &(id, sampled)) in saved.iter().enumerate() {
         if !seen.insert(snowflake(id)?) {
             return None;
         }
         // Never extend a sample's age on lookup. Discard entries in
         // the future if the system clock moved backwards.
-        if now_ms
+        if let Some(age) = now_ms
             .checked_sub(sampled)
-            .is_none_or(|age| age >= MAX_MEMBER_AGE_MS)
+            .filter(|age| *age < MAX_MEMBER_AGE_MS)
         {
-            continue;
-        }
-        if guild == id {
-            hit = Some(index);
-        } else {
+            let remaining = MAX_MEMBER_AGE_MS - age;
+            expires_ms = Some(remaining.min(expires_ms.unwrap_or(remaining)));
             order.push(Some(index));
         }
     }
-    if insert {
-        order.insert(0, None);
-    } else if hit.is_some() {
-        order.insert(0, hit);
-    }
-    order.truncate(MAX_MEMBER_VIEWS);
-    Some(order)
+    Some(MemberChecks { order, expires_ms })
 }
 
 /// Discord Guild Member Flags, restricted to useful first-person status.
@@ -1642,6 +1687,59 @@ mod tests {
         for malformed in ["", "+8", "-1", "1.5", " 4", "0x4", &"8".repeat(81)] {
             assert!(permission_bits(malformed).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_bare_code_or_plain_official_invite_link_is_accepted() {
+        for prefix in [
+            "",
+            "https://discord.gg/",
+            "discord.gg/",
+            "https://discord.com/invite/",
+            "discord.com/invite/",
+        ] {
+            assert_eq!(
+                invite_code(&format!(" {prefix}abc123-_ ")),
+                Some("abc123-_")
+            );
+        }
+        for raw in [
+            "",
+            " ",
+            "a b",
+            "a\tb",
+            "二",
+            "https://discord.gg/",
+            "http://discord.gg/a",
+            "https://discord.gg.other/a",
+            "https://discord.gg@other/a",
+            "https://discord.gg/a/b",
+            "discord.gg/a?event=2",
+            "discord.gg/a#b",
+            "discord.gg/a%2Fb",
+            "..",
+            &"x".repeat(65),
+        ] {
+            assert_eq!(invite_code(raw), None);
+        }
+    }
+
+    #[test]
+    fn recent_member_reader_drops_expired_rows_without_refreshing_their_age() {
+        let saved = [("3", 3), ("4", 1), ("5", 120_002), ("6", 2)];
+        let view = checked_members("1", "1", 120_001, &saved).unwrap();
+        assert_eq!(view.order, [Some(0), Some(3)]);
+        assert_eq!(view.expires_ms, Some(1));
+        let next = checked_members("1", "1", 120_002, &saved[..2]).unwrap();
+        assert_eq!(next.order, [Some(0)]);
+        assert_eq!(next.expires_ms, Some(1));
+        assert_eq!(
+            checked_members("1", "1", 120_003, &saved[..2])
+                .unwrap()
+                .expires_ms,
+            None
+        );
+        assert!(checked_members("1", "2", 120_001, &saved).is_none());
     }
 
     #[test]

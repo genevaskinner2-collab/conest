@@ -7594,4 +7594,67 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get devicesForwardStopHint =>
       'Сообщения и подтверждения доставки в очереди на пересылку будут отменены. Позже можно снова разрешить пересылку для аккаунта.';
+
+  @override
+  String get telegramInviteLink => 'Ссылка-приглашение в Telegram';
+
+  @override
+  String get telegramPublicGroup => 'Публичная группа';
+
+  @override
+  String get telegramPrivateGroup => 'Частная группа';
+
+  @override
+  String get telegramPublicChannel => 'Публичный канал';
+
+  @override
+  String get telegramPrivateChannel => 'Частный канал';
+
+  @override
+  String get telegramRequestJoin => 'Подать заявку';
+
+  @override
+  String get telegramJoinPending => 'Заявка ждёт одобрения администратора.';
+
+  @override
+  String get telegramJoined => 'Вы присоединились к чату.';
+
+  @override
+  String get telegramJoinUnknown =>
+      'Не удалось подтвердить результат. Перед повторной попыткой проверьте свои чаты в Telegram.';
+
+  @override
+  String get telegramInviteFailed =>
+      'Не удалось использовать приглашение. Проверьте ссылку или попросите отправителя прислать новую.';
+
+  @override
+  String get telegramNewSpoiler => 'Сообщение со спойлерами';
+
+  @override
+  String get telegramAddSpoiler => 'Добавить скрытый фрагмент';
+
+  @override
+  String get telegramSpoilerHint =>
+      'В предпросмотре видны только открытые фрагменты. Все участники чата могут раскрыть скрытый текст.';
+
+  @override
+  String get telegramSpoilerInvalid =>
+      'Проверьте скрытые фрагменты и ограничение в 4096 символов. Фильтры не должны менять текст.';
+
+  @override
+  String get telegramJumpDate => 'Перейти к дате';
+
+  @override
+  String get telegramEmptyDate => 'На эту дату нет доступных сообщений.';
+
+  @override
+  String get telegramPhotoAlbum => 'Фотоальбом';
+
+  @override
+  String get telegramAlbumSelection =>
+      'Выберите от 2 до 10 разных фотографий, каждая до 10 МБ. Черновик останется в поле ввода.';
+
+  @override
+  String get telegramAlbumUnconfirmed =>
+      'Некоторые фотографии могли быть отправлены. Проверьте чат перед повторной отправкой.';
 }

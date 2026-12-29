@@ -3,11 +3,14 @@ import 'forwarding.dart';
 import 'file_metadata_consent.dart';
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
 
 import '../conest_theme.dart';
 import '../matrix_history_search.dart';
@@ -17,6 +20,8 @@ import '../matrix_timeline.dart';
 import '../network_errors.dart';
 import '../chat/matrix_message_actions.dart';
 import '../chat/message_action.dart';
+import 'external_photo.dart';
+import 'external_video_screen.dart';
 import 'matrix_history_screen.dart';
 import 'matrix_room_details.dart';
 import 'matrix_typing_status.dart';
@@ -1000,7 +1005,49 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
       item: item,
       color: color,
       download: download,
+      onPlay:
+          ExternalVideoScreen.supported && MatrixRoomMedia.canPreviewVideo(item)
+          ? () => _playVideo(generation, item, download)
+          : null,
       onDownload: () => _saveFile(generation, item, download),
+    );
+  }
+
+  Future<void> _playVideo(
+    Object generation,
+    MatrixTimelineItem item,
+    _MatrixDownload download,
+  ) async {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (!_canAct(generation) ||
+        _pickingAttachment ||
+        state != null && state != AppLifecycleState.resumed ||
+        download.value.busy ||
+        item.contentRevision != download.revision ||
+        !ExternalVideoScreen.supported) {
+      return;
+    }
+    final media = MatrixRoomMedia(_client, widget.roomId, item);
+    bool current() =>
+        mounted &&
+        identical(generation, _viewGeneration) &&
+        _currentView &&
+        media.current;
+    if (!current()) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        allowSnapshotting: false,
+        builder: (_) => ExternalVideoScreen(
+          session: media.client,
+          keyPrefix: 'matrix-video',
+          current: current,
+          prepare: (active) async {
+            final file = await media.video(active);
+            if (!active()) return null;
+            return VideoPlayerController.file(file);
+          },
+        ),
+      ),
     );
   }
 
@@ -1027,12 +1074,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     download.value = (busy: true, savedPath: null);
     String? savedPath;
     try {
-      final target = await media.save(
-        () async =>
-            await getDownloadsDirectory() ??
-            await getApplicationDocumentsDirectory(),
-        visible: visible,
-      );
+      final target = await media.save(_downloadDirectory, visible: visible);
       if (target != null && visible() && media.current) savedPath = target.path;
     } catch (error) {
       if (mounted && visible() && media.current) {
@@ -1660,6 +1702,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                     client: _client,
                     palette: palette,
                     buildFile: _fileRow,
+                    current: () =>
+                        mounted &&
+                        identical(generation, _viewGeneration) &&
+                        _currentView,
                     threadCount: thread?.count,
                     onThread: thread == null
                         ? null
@@ -1946,6 +1992,7 @@ class _MatrixBubble extends StatelessWidget {
     required this.client,
     required this.palette,
     required this.buildFile,
+    required this.current,
     required this.onLongPress,
     required this.threadCount,
     required this.onThread,
@@ -1960,6 +2007,7 @@ class _MatrixBubble extends StatelessWidget {
   final MatrixClientService client;
   final ConestPalette palette;
   final Widget Function(MatrixTimelineItem item, Color color) buildFile;
+  final bool Function() current;
   final VoidCallback onLongPress;
   final VoidCallback? onThread;
   final int? threadCount;
@@ -2060,7 +2108,10 @@ class _MatrixBubble extends StatelessWidget {
           style: TextStyle(fontStyle: FontStyle.italic, color: meta),
         );
       case MatrixItemKind.image when item.media != null:
-        return _MatrixImage(media: MatrixRoomMedia(client, roomId, item));
+        return _MatrixImage(
+          media: MatrixRoomMedia(client, roomId, item),
+          current: current,
+        );
       case MatrixItemKind.file || MatrixItemKind.audio || MatrixItemKind.video
           when item.media != null:
         return buildFile(item, foreground);
@@ -2087,48 +2138,154 @@ class _MatrixBubble extends StatelessWidget {
 }
 
 class _MatrixImage extends StatefulWidget {
-  const _MatrixImage({required this.media});
+  const _MatrixImage({required this.media, required this.current});
   final MatrixRoomMedia media;
+  final bool Function() current;
 
   @override
   State<_MatrixImage> createState() => _MatrixImageState();
 }
 
-class _MatrixImageState extends State<_MatrixImage> {
-  late final Future<File> _file = widget.media.cached(thumbnail: true);
+Future<Directory> _downloadDirectory() async =>
+    await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
 
-  @override
-  Widget build(BuildContext context) => FutureBuilder<File>(
-    future: _file,
-    builder: (context, snapshot) {
-      final file = snapshot.data;
-      if (snapshot.hasError) {
-        return Text(
-          l10nOf(context).uiImageUnavailableValueB024FC(
-            _mediaFailure(context, snapshot.error!),
-          ),
-        );
-      }
-      if (file == null) {
-        return const SizedBox(
-          width: 220,
-          height: 160,
-          child: Center(child: CircularProgressIndicator()),
-        );
-      }
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(10),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 360, maxWidth: 480),
-          child: Image.file(
-            file,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => Text(widget.media.item.body),
+class _MatrixImageState extends State<_MatrixImage> {
+  late final _provider = _MatrixThumbnail(widget.media, () => mounted);
+  bool _open = false;
+
+  Future<void> _zoom() async {
+    if (!mounted) return;
+    final media = widget.media;
+    final current = widget.current;
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (!current() ||
+        _open ||
+        !media.current ||
+        state != null && state != AppLifecycleState.resumed ||
+        !allContainingRoutesCurrent(context)) {
+      return;
+    }
+    _open = true;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          allowSnapshotting: false,
+          builder: (_) => ExternalPhotoScreen(
+            session: media.client,
+            current: () => current() && media.current,
+            frameKey: const ValueKey('matrix-photo-frame'),
+            decode: (active) async {
+              final original = await media.photo();
+              if (!active()) return null;
+              return decodeExternalPhoto(
+                original.path,
+                active,
+                firstFrame: true,
+              );
+            },
+            save: (active) async =>
+                await media.save(_downloadDirectory, visible: active) != null,
           ),
         ),
       );
-    },
+    } finally {
+      _open = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    key: ValueKey(('matrix-photo', widget.media.item.eventId)),
+    onTap: _zoom,
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 360, maxWidth: 480),
+        child: Image(
+          image: _provider,
+          fit: BoxFit.contain,
+          semanticLabel: l10nOf(context).autoMediaPhotos,
+          frameBuilder: (_, child, frame, _) => frame != null
+              ? child
+              : const SizedBox(
+                  width: 220,
+                  height: 160,
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+          errorBuilder: (context, error, _) => Text(
+            l10nOf(
+              context,
+            ).uiImageUnavailableValueB024FC(_mediaFailure(context, error)),
+          ),
+        ),
+      ),
+    ),
   );
+}
+
+/// Keep animated thumbnails, but never publish private frames in the
+/// application-wide image cache. The bubble owns the stream.
+class _MatrixThumbnail extends ImageProvider<_MatrixThumbnail> {
+  _MatrixThumbnail(this.media, this.mounted);
+  late final _stream = _ThumbnailStream(_decode());
+  final MatrixRoomMedia media;
+  final bool Function() mounted;
+
+  @override
+  Future<_MatrixThumbnail> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture(this);
+
+  @override
+  void resolveStreamForKey(
+    ImageConfiguration configuration,
+    ImageStream stream,
+    _MatrixThumbnail key,
+    ImageErrorListener handleError,
+  ) {
+    if (stream.completer != null) return;
+    stream.setCompleter(_stream);
+  }
+
+  Future<ui.Codec> _decode() async {
+    bool active() => mounted() && media.current;
+    final file = await media.photo(thumbnail: true);
+    if (!active()) throw const FormatException();
+    final codec = await openExternalPhotoCodec(file.path, active, edge: 640);
+    if (codec == null) throw const FormatException();
+    return codec;
+  }
+}
+
+/// Flutter can detach a bubble while the SDK is still downloading.
+class _ThumbnailStream extends MultiFrameImageStreamCompleter {
+  factory _ThumbnailStream(Future<ui.Codec> task) {
+    final ready = Completer<ui.Codec>.sync();
+    final stream = _ThumbnailStream._(ready.future);
+    unawaited(
+      task.then(
+        (codec) {
+          if (stream._closed) {
+            codec.dispose();
+          } else {
+            ready.complete(codec);
+          }
+        },
+        onError: (Object error, StackTrace trace) {
+          if (!stream._closed) ready.completeError(error, trace);
+        },
+      ),
+    );
+    return stream;
+  }
+
+  _ThumbnailStream._(Future<ui.Codec> codec) : super(codec: codec, scale: 1);
+  bool _closed = false;
+
+  @override
+  void onDisposed() {
+    _closed = true;
+    super.onDisposed();
+  }
 }
 
 class _MatrixDownload extends ValueNotifier<({bool busy, String? savedPath})> {
@@ -2141,11 +2298,13 @@ class _MatrixFile extends StatelessWidget {
     required this.item,
     required this.color,
     required this.download,
+    required this.onPlay,
     required this.onDownload,
   });
   final MatrixTimelineItem item;
   final Color color;
   final _MatrixDownload download;
+  final VoidCallback? onPlay;
   final VoidCallback onDownload;
 
   @override
@@ -2159,11 +2318,19 @@ class _MatrixFile extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(switch (item.kind) {
-          MatrixItemKind.audio => Icons.audiotrack,
-          MatrixItemKind.video => Icons.movie_outlined,
-          _ => Icons.insert_drive_file_outlined,
-        }, color: color),
+        if (onPlay != null)
+          IconButton(
+            key: ValueKey(('matrix-play', item.eventId)),
+            tooltip: l10nOf(context).uiPlayPreview47BB44,
+            onPressed: busy ? null : onPlay,
+            icon: Icon(Icons.play_circle_outline, color: color),
+          )
+        else
+          Icon(switch (item.kind) {
+            MatrixItemKind.audio => Icons.audiotrack,
+            MatrixItemKind.video => Icons.movie_outlined,
+            _ => Icons.insert_drive_file_outlined,
+          }, color: color),
         const SizedBox(width: 8),
         Flexible(
           child: Column(

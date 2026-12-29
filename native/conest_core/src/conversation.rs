@@ -1359,3 +1359,147 @@ fn preview_routes_and_receivers_enforce_independent_limits() {
     assert_eq!(preview_request(3, 604_800_000_001, 0, 5), Some(3));
     assert_eq!(preview_request(14, 0, 0, 0), Some(0));
 }
+
+/// A read may confirm earlier delivered rows. A targeted update may
+/// share immutable pages only when a complete ordinal index fits. Keep
+/// full scans for caller-owned lists and sparse legacy duplicates.
+pub fn receipt_scope(length: i64, flags: u8) -> Option<u8> {
+    if length < 0 || flags > 7 || flags & 6 == 4 {
+        return None;
+    }
+    let immutable = flags & 1 != 0;
+    let through = flags & 2 != 0;
+    let target_only = flags & 4 != 0;
+    if through && !target_only {
+        return Some(2);
+    }
+    Some(u8::from(immutable && (64..=131_072).contains(&length)))
+}
+
+#[test]
+fn receipt_scope_does_not_narrow_a_read_boundary() {
+    assert_eq!(receipt_scope(64, 1), Some(1));
+    assert_eq!(receipt_scope(131_072, 7), Some(1));
+    assert_eq!(receipt_scope(64, 3), Some(2));
+    assert_eq!(receipt_scope(64, 2), Some(2));
+    assert_eq!(receipt_scope(64, 6), Some(0));
+    assert_eq!(receipt_scope(63, 1), Some(0));
+    assert_eq!(receipt_scope(131_073, 1), Some(0));
+    assert_eq!(receipt_scope(64, 4), None);
+    assert_eq!(receipt_scope(-1, 0), None);
+}
+
+/// Merge evidence for one (recipient, route) only. Advancing a milestone
+/// replaces its evidence once. A later byte counter may grow separately
+/// without changing timestamp, authenticated sender or observed clock.
+pub fn route_trace(mark: u8, observed: u8, bytes: i64, received: i64) -> Option<u8> {
+    if mark > 3 || observed > 3 {
+        return None;
+    }
+    let prior = bytes.max(0);
+    Some(if observed > mark {
+        if received > prior {
+            3 // higher milestone, new byte maximum
+        } else if prior > 0 {
+            2 // higher milestone with a prior byte maximum
+        } else {
+            1 // higher milestone, no positive counter
+        }
+    } else if received > bytes {
+        4 // higher counter only
+    } else {
+        0
+    })
+}
+
+#[test]
+fn route_evidence_advances_without_replacing_a_confirmed_receipt() {
+    assert_eq!(route_trace(0, 3, 0, 0), Some(1));
+    assert_eq!(route_trace(1, 2, 10, 4), Some(2));
+    assert_eq!(route_trace(2, 3, 10, i64::MAX), Some(3));
+    assert_eq!(route_trace(3, 0, 10, 12), Some(4));
+    assert_eq!(route_trace(3, 3, 10, 10), Some(0));
+    assert_eq!(route_trace(1, 1, -5, -2), Some(4));
+    assert_eq!(route_trace(4, 3, 4, 0), None);
+}
+
+/// Ingress overlaps can be reauthenticated after the first handler returns.
+/// A rejected copy remains eligible for transport redelivery. These bounds
+/// account for detached batches until their replay actually finishes.
+pub fn overlap_cost(flags: u8, batches: u32, copies: u32, held: u32, units: u32) -> Option<u32> {
+    const LIMIT: u32 = 4 * 1024 * 1024;
+    if flags != 3 || copies >= 8 || batches > 256 || (copies == 0 && batches == 256) {
+        return None;
+    }
+    // A conservative two bytes per UTF-16 code unit plus a record charge.
+    let bytes = units.checked_mul(2)?.checked_add(256)?;
+    (held.checked_add(bytes)? <= LIMIT).then_some(bytes)
+}
+
+#[test]
+fn duplicate_copies_require_a_matching_envelope_and_a_replay_slot() {
+    const LIMIT: u32 = 4 * 1024 * 1024;
+    assert_eq!(overlap_cost(3, 0, 0, 0, 50), Some(356));
+    assert_eq!(overlap_cost(1, 0, 0, 0, 50), None);
+    assert_eq!(overlap_cost(2, 0, 0, 0, 50), None);
+    assert_eq!(overlap_cost(3, 256, 0, 0, 50), None);
+    assert_eq!(overlap_cost(3, 256, 7, 0, 50), Some(356));
+    assert_eq!(overlap_cost(3, 200, 8, 0, 50), None);
+    assert_eq!(overlap_cost(3, 1, 1, LIMIT - 356, 50), Some(356));
+    assert_eq!(overlap_cost(3, 1, 1, LIMIT - 355, 50), None);
+    assert_eq!(overlap_cost(3, 1, 1, 0, u32::MAX), None);
+}
+
+/// Return a stable permutation (one nibble per source position), followed
+/// by counts of contact exchanges and bundles. Only these two setup kinds
+/// go ahead of the whole batch. Session traffic, including bulk keys, must
+/// stay inside its arrival run to respect the skipped-message window.
+pub fn ingress_run(tags: u64, len: u8) -> Option<i64> {
+    if !(1..=12).contains(&len) || tags >> (len * 5) != 0 {
+        return None;
+    }
+    let mut buckets = [0u16; 6];
+    for slot in 0..len {
+        let rank = match (tags >> (slot * 5)) & 31 {
+            1 => 0,       // contact exchange
+            2 => 1,       // bundle
+            3..=8 => 2,   // bulk key, routes, lobby, group, contact removal
+            12..=21 => 3, // acknowledgements and probes
+            0 => 4,       // messages, including unknown future kinds
+            9..=11 => 5,  // edits, deletions and reactions
+            _ => return None,
+        };
+        buckets[rank] |= 1 << slot;
+    }
+    let mut plan =
+        (i64::from(buckets[0].count_ones()) << 48) | (i64::from(buckets[1].count_ones()) << 52);
+    let mut shift = 0;
+    for mut bucket in buckets {
+        while bucket != 0 {
+            plan |= i64::from(bucket.trailing_zeros()) << shift;
+            bucket &= bucket - 1;
+            shift += 4;
+        }
+    }
+    Some(plan)
+}
+
+#[test]
+fn ingress_keeps_tied_arrivals_and_moves_only_setup_ahead_of_the_batch() {
+    fn run(tags: &[u64]) -> Option<i64> {
+        let bits = tags.iter().rev().fold(0, |acc, &tag| acc << 5 | tag);
+        ingress_run(bits, tags.len() as u8)
+    }
+    assert_eq!(run(&[]), None);
+    assert_eq!(run(&[0; 13]), None);
+    assert_eq!(run(&[22]), None);
+    assert_eq!(ingress_run(32, 1), None);
+    assert_eq!(run(&[0; 12]), Some(0xba98_7654_3210));
+    assert_eq!(run(&[1; 12]), Some(0x0c_ba98_7654_3210));
+    assert_eq!(run(&[2; 12]), Some(0xc0_ba98_7654_3210));
+    // 3,6 contact; 1,9 bundle; 4,8 early; 2,10 ack; 0,7 messages; 5,11 late
+    assert_eq!(
+        run(&[0, 2, 12, 1, 8, 11, 1, 0, 3, 2, 21, 9]),
+        Some(0x22_b570_a284_9163)
+    );
+}

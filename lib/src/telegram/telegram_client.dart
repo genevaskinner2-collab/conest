@@ -14,6 +14,7 @@ import 'telegram_invites.dart';
 import 'telegram_members.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
+import 'telegram_photo_album.dart';
 import 'telegram_policy.dart';
 import 'telegram_poll.dart';
 import 'telegram_reactions.dart';
@@ -31,7 +32,11 @@ part 'telegram_creation.dart';
 part 'telegram_directory.dart';
 part 'telegram_discussion.dart';
 part 'telegram_history_media.dart';
+part 'telegram_invitation.dart';
+part 'telegram_album_creation.dart';
 part 'telegram_poll_creation.dart';
+part 'telegram_post_review.dart';
+part 'telegram_spoiler_creation.dart';
 part 'telegram_retry.dart';
 
 /// Where sign-in stands, following TDLib's authorization states.
@@ -229,7 +234,8 @@ class TelegramClient extends ChangeNotifier {
     return current.revision;
   }
 
-  final Map<int, TgChat> chats = {};
+  final _dialogs = TgDialogStore();
+  Map<int, TgChat> get chats => _dialogs;
   final _privateByUser = <int, TgChat>{};
   final _supergroups = <int, TgChat>{};
   final _basicGroups = <int, TgChat>{};
@@ -248,13 +254,16 @@ class TelegramClient extends ChangeNotifier {
   final _changing = <(TelegramBridgeLogin, int, int)>{};
   final _answering = <(TelegramBridgeLogin, int)>{};
   // A newer authority update supersedes even a successful lookup in flight.
-  final _publishingPolls = <(TelegramBridgeLogin, int), bool>{};
-  void _invalidatePoll(int? chatId) {
-    if (_publishingPolls.isEmpty || chatId == null) return;
+  final _reviewedPosts = <(TelegramBridgeLogin, int), bool>{};
+  void _invalidatePost(int? chatId) {
+    if (_reviewedPosts.isEmpty || chatId == null) return;
     final login = bridgeLogin;
     if (login == null) return;
     final key = (login, chatId);
-    if (_publishingPolls.containsKey(key)) _publishingPolls[key] = true;
+    if (_reviewedPosts.containsKey(key)) {
+      _reviewedPosts[key] = true;
+      _uploads.checkCurrent();
+    }
   }
 
   final _draftChanges = StreamController<int>.broadcast(sync: true);
@@ -515,42 +524,12 @@ class TelegramClient extends ChangeNotifier {
     return _earlier = result;
   }
 
-  // Only the sequence of order values determines the sort permutation,
-  // including ties. Keep one numeric plan, never chats or their previews.
-  ({List<int> keys, List<int> indices})? _chatOrder;
-
   /// The chats of a list (`main`, `archive`, `folder:<id>`), newest first.
-  List<TgChat> chatList([String list = 'main']) {
-    if (bridgeLogin == null) return const [];
-    final previous = _chatOrder;
-    final prior = previous?.keys ?? const <int>[];
-    final rows = <TgChat>[];
-    List<int>? changed;
-    for (final chat in chats.values) {
-      final key = chat.orders[list];
-      if (key == null) continue;
-      // Both maps are mutable. Check the actual keys in iteration order,
-      // copying an unchanged prefix only at the first discrepancy.
-      final i = rows.length;
-      if (changed == null && (i >= prior.length || prior[i] != key)) {
-        changed = prior.sublist(0, i);
-      }
-      changed?.add(key);
-      rows.add(chat);
-    }
-    if (rows.length < 2) return rows;
-    final List<int> indices;
-    if (previous != null && changed == null && rows.length == prior.length) {
-      indices = previous.indices;
-    } else {
-      final keys = changed ?? prior.sublist(0, rows.length);
-      indices = TelegramDialogs.order(keys);
-      if (rows.length <= maxTelegramChats) {
-        _chatOrder = (keys: keys, indices: indices);
-      }
-    }
-    return List.generate(rows.length, (i) => rows[indices[i]]);
-  }
+  List<TgChat> chatList([String list = 'main']) => bridgeLogin == null
+      ? const []
+      : _dialogs.ordered(list, TelegramDialogs.order);
+
+  bool get hasArchivedChats => bridgeLogin != null && _dialogs.hasArchive;
 
   String nameOf(int userId) => userNames[userId] ?? '';
 
@@ -805,10 +784,10 @@ class TelegramClient extends ChangeNotifier {
         _putChat(update['chat']);
       case 'updateChatMessageSender':
       case 'updateChatBlockList':
-        _invalidatePoll(tdDecimalInt(update['chat_id']));
+        _invalidatePost(tdDecimalInt(update['chat_id']));
       case 'updateChatTitle':
         final chat = chats[tdInt(update['chat_id'])];
-        _invalidatePoll(chat?.id);
+        _invalidatePost(chat?.id);
         if (chat != null) {
           chat.title = tdText(update['title'], maxTelegramNameChars);
           notifyListeners();
@@ -873,7 +852,7 @@ class TelegramClient extends ChangeNotifier {
               ? _basicGroups
               : _supergroups)[tdDecimalInt(data['id'])];
           if (group != null && identical(chats[group.id], group)) {
-            _invalidatePoll(group.id);
+            _invalidatePost(group.id);
             _applyGroupRole(group, data);
           }
         }
@@ -889,7 +868,7 @@ class TelegramClient extends ChangeNotifier {
         }
       case 'updateChatPermissions':
         final chat = chats[tdDecimalInt(update['chat_id'])];
-        _invalidatePoll(chat?.id);
+        _invalidatePost(chat?.id);
         final permissions = update['permissions'];
         if (chat != null && permissions is Map) {
           _roleRequests[chat] = null;
@@ -920,7 +899,11 @@ class TelegramClient extends ChangeNotifier {
         _failedLists.removeWhere((key) => key.startsWith('folder:'));
         notifyListeners();
       case 'updateUser':
-        _putUser(update['user']);
+        final data = update['user'];
+        if (_reviewedPosts.isNotEmpty && data is Map) {
+          _invalidatePost(tdDecimalInt(data['id']));
+        }
+        _putUser(data);
       case 'updateNewMessage':
         final message = TgMessage.parse(update['message']);
         if (message != null) _addMessage(message, live: true);
@@ -1366,7 +1349,7 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _resetListPages() {
-    _chatOrder = null;
+    _dialogs.resetOrder();
     _nextListPage = null;
     _completeLists.clear();
     _failedLists.clear();
@@ -2602,16 +2585,7 @@ class TelegramClient extends ChangeNotifier {
               'disable_content_type_detection': true,
             },
           } else ...{
-            '@type': 'inputMessagePhoto',
-            'photo': {
-              '@type': 'inputPhoto',
-              'photo': local,
-              'width': photo.width,
-              'height': photo.height,
-              'added_sticker_file_ids': const <int>[],
-            },
-            'show_caption_above_media': false,
-            'has_spoiler': false,
+            ..._photoInput(local, photo.width, photo.height),
           },
           'caption': {'@type': 'formattedText', 'text': caption},
         },
@@ -2710,6 +2684,8 @@ class TelegramClient extends ChangeNotifier {
             'input_message_content': {
               '@type': 'inputMessageText',
               'text': formatted,
+              if (spoilerEdit != null)
+                'link_preview_options': TelegramSpoilers.noPreview,
             },
         });
         final updated = TgMessage.parse(result);

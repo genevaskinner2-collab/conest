@@ -1,9 +1,73 @@
 import 'dart:io';
 
 import 'package:conest/src/history_index.dart';
+import 'package:conest/src/conversation_receipts.dart'
+    show
+        nativeReceiptScopeAvailable,
+        nativeRouteTraceAvailable,
+        routeTraceChange;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'route evidence preserves first confirmation and higher byte totals',
+    () {
+      final native =
+          Platform.environment['CONEST_CONVERSATION_DELIVERY_NATIVE'];
+      if (native != null) {
+        expect(nativeRouteTraceAvailable, native == '1');
+      }
+      for (var prior = 0; prior <= 3; prior++) {
+        for (var observed = 0; observed <= 3; observed++) {
+          for (final bytes in [null, 0, 17, 1 << 40]) {
+            for (final received in [null, 0, 4, 17, 1 << 41]) {
+              final change = routeTraceChange(prior, observed, bytes, received);
+              final greater = (received ?? 0) > (bytes ?? 0);
+              final highest = greater ? received : bytes;
+              if (prior < observed) {
+                expect(change, (
+                  promote: true,
+                  bytes: (highest ?? 0) > 0 ? highest : null,
+                ));
+              } else if (greater) {
+                expect(change, (promote: false, bytes: received));
+              } else {
+                expect(change, isNull);
+              }
+            }
+          }
+        }
+      }
+    },
+  );
+
+  test(
+    'read-through and caller-owned rows retain their full receipt scans',
+    () {
+      final native =
+          Platform.environment['CONEST_CONVERSATION_DELIVERY_NATIVE'];
+      if (native != null) {
+        expect(nativeReceiptScopeAvailable, native == '1');
+      }
+      for (final immutable in [false, true]) {
+        for (final length in [0, 63, 64, 4096, 131072, 131073]) {
+          final targeted = immutable && length >= 64 && length <= 131072
+              ? ReceiptScope.indexed
+              : ReceiptScope.scan;
+          ReceiptScope scope(bool through, bool target) => receiptScope(
+            length,
+            immutable: immutable,
+            through: through,
+            targetOnly: target,
+          );
+          expect(scope(false, false), targeted);
+          expect(scope(true, true), targeted);
+          expect(scope(true, false), ReceiptScope.through);
+        }
+      }
+    },
+  );
+
   test(
     'direct, group, file, and read-through receipts preserve retry policy',
     () {

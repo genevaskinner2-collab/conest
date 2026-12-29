@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -41,6 +42,33 @@ typedef _WindowNative =
 typedef _Window =
     int Function(Pointer<Int64>, int, int, int, int, double, int, int, int);
 
+typedef _BytesNative =
+    Int64 Function(
+      Pointer<Int64>,
+      UintPtr,
+      UintPtr,
+      Int64,
+      Int64,
+      Int64,
+      Double,
+      Int64,
+      Int64,
+      Int64,
+    );
+typedef _Bytes =
+    int Function(
+      Pointer<Int64>,
+      int,
+      int,
+      int,
+      int,
+      int,
+      double,
+      int,
+      int,
+      int,
+    );
+
 typedef _ForwardNative =
     Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
 typedef _Forward = int Function(int, int, int, int, int, int, int);
@@ -70,6 +98,8 @@ abstract final class MeshOwner {
   static bool get isSessionNative => _native?.session != null;
 
   static bool get isWindowNative => _native?.window != null;
+  static bool get isBytesNative => _native?.bytes != null;
+  static bool get isLayoutNative => _native?.layout != null;
   static bool get isForwardNative => _native?.forward != null;
   static bool get isWithdrawalNative => _native?.withdraw != null;
   static bool get isIngressNative => _native?.ingress != null;
@@ -83,6 +113,8 @@ abstract final class MeshOwner {
     _Burst? burst,
     _Owner? session,
     _Window? window,
+    _Bytes? bytes,
+    _Budget? layout,
     _Forward? forward,
     _Owner? withdraw,
     _Budget? ingress,
@@ -230,6 +262,38 @@ abstract final class MeshOwner {
           calloc.free(slots);
         }
       }
+      const layoutName = 'conest_mesh_layout_v1';
+      final layout = library.providesSymbol(layoutName)
+          ? library.lookupFunction<_NativeBudget, _Budget>(
+              layoutName,
+              isLeaf: true,
+            )
+          : null;
+      if (layout != null &&
+          (layout(4096, 4096, 102, 152, 148, 450) != 165 ||
+              layout(4096, 4096, 102, 152, 148, 452) != 166 ||
+              layout(4096, 4096, 102, 152, 148, 456) != 167 ||
+              layout(4097, 4096, 102, 152, 148, 450) != -1)) {
+        throw StateError('Radio layout ABI mismatch');
+      }
+      const bytesName = 'conest_mesh_bytes_v1';
+      final bytes = library.providesSymbol(bytesName)
+          ? library.lookupFunction<_BytesNative, _Bytes>(bytesName)
+          : null;
+      if (bytes != null) {
+        final rows = calloc<Int64>(8);
+        try {
+          rows.asTypedList(8).setAll(0, const [60, 10, 0, 6, 3, 6, 3, 6]);
+          if (bytes(rows, 4, 1, 10, 10, 0, 0.5, 0, 60, 2) != 180 ||
+              rows[2] != 120 ||
+              rows[4] != 180 ||
+              rows[6] != 240) {
+            throw StateError('Airtime quota ABI mismatch');
+          }
+        } finally {
+          calloc.free(rows);
+        }
+      }
       const forwardName = 'conest_mesh_forward_v1';
       final forward = library.providesSymbol(forwardName)
           ? library.lookupFunction<_ForwardNative, _Forward>(
@@ -253,6 +317,8 @@ abstract final class MeshOwner {
         burst: burst,
         session: session,
         window: window,
+        bytes: bytes,
+        layout: layout,
         forward: forward,
         withdraw: withdraw,
         ingress: ingress,
@@ -497,15 +563,7 @@ abstract final class MeshOwner {
         calloc.free(slots);
       }
     }
-    if (gap < 0 ||
-        tokens < 0 ||
-        !tokens.isFinite ||
-        rest < 0 ||
-        window < 0 ||
-        burst < 1 ||
-        burst > 0xffffffff) {
-      throw StateError('Invalid quota forecast');
-    }
+    final pace = _Pacer(gap, elapsed, tokens, rest, window, burst);
     final slots = List<int>.of(releases, growable: false);
     var previous = 0;
     for (final delay in slots) {
@@ -514,26 +572,151 @@ abstract final class MeshOwner {
       }
       previous = delay;
     }
-    var at = rest;
-    var credit = 0.0;
-    if (rest == 0 && gap > 0) {
-      final refill = elapsed < 0 ? tokens : tokens + elapsed / gap;
-      credit = refill > burst ? burst.toDouble() : refill;
-    }
     for (var index = 0; index < frames; index++) {
       final slot = index % quota;
-      final ready = credit < 1 ? ((1 - credit) * gap).ceil() : 0;
-      if (ready > maxDelay - at) return maxDelay;
-      final issued = slots[slot] > at + ready ? slots[slot] : at + ready;
-      if (gap > 0) {
-        final refill = credit + (issued - at) / gap;
-        credit = (refill > burst ? burst.toDouble() : refill) - 1;
-        if (credit < 0) credit = 0;
-      }
-      at = issued;
-      slots[slot] = window > maxDelay - at ? maxDelay : at + window;
+      slots[slot] = pace.issue(slots[slot]);
     }
-    return at;
+    return pace.at;
+  }
+
+  /// Number of frames and leading full chunks in a group of three. Each
+  /// remaining chunk gives up one base64 quartet (three input bytes).
+  static ({int count, int leading}) radioLayout({
+    required int length,
+    required int limit,
+    required int chunk,
+    required int full,
+    required int short,
+    required int quota,
+  }) {
+    final choose = _native?.layout;
+    if (choose != null) {
+      final result = choose(length, limit, chunk, full, short, quota);
+      if (result < 0 || result > 1023 || result & 3 == 0 || result >> 2 == 0) {
+        throw StateError('Invalid radio layout');
+      }
+      return (count: result >> 2, leading: result & 3);
+    }
+    if (limit < 1 ||
+        limit > 0xffffffff ||
+        chunk < 1 ||
+        chunk > limit ||
+        length < 1 ||
+        length > limit ||
+        full < 1 ||
+        full > 0xffffffff ||
+        short < 1 ||
+        short > 0xffffffff ||
+        quota < 1) {
+      throw StateError('Invalid radio layout');
+    }
+    final original = (count: (length - 1) ~/ chunk + 1, leading: 3);
+    if (original.count > 255) throw StateError('Invalid radio layout');
+    if (chunk <= 3 ||
+        original.count <= 3 ||
+        full <= short ||
+        3 * full <= quota ||
+        full + 2 * short > quota) {
+      return original;
+    }
+    final leading = 2 * full + short <= quota ? 2 : 1;
+    final stride = chunk * 3 - (3 - leading) * 3;
+    final groups = (length - 1) ~/ stride;
+    final remaining = length - groups * stride;
+    final count =
+        groups * 3 +
+        (remaining <= chunk
+            ? 1
+            : remaining <= 2 * chunk - (leading == 1 ? 3 : 0)
+            ? 2
+            : 3);
+    if (count > 255 || count > (limit - 1) ~/ chunk + 1) return original;
+    return (count: count, leading: leading);
+  }
+
+  /// Pack only relative release times, inter-frame pauses and byte counts.
+  /// Rows are consumed in order and reused for new expiries. Neither path
+  /// needs a per-byte ring or copies any frame data.
+  static int byteWait({
+    required Iterable<(int, int)> rows,
+    required int spent,
+    required int pending,
+    required int quota,
+    required int gap,
+    required int elapsed,
+    required double tokens,
+    required int rest,
+    required int window,
+    required int burst,
+  }) {
+    if (spent < 0 ||
+        spent > maxProjection ||
+        pending < 1 ||
+        pending > maxProjection ||
+        quota <= 0) {
+      throw StateError('Invalid airtime forecast size');
+    }
+    final plan = _native?.bytes;
+    final length = (spent + pending) * 2;
+    final scratch = plan != null ? calloc<Int64>(length) : null;
+    try {
+      final ledger = scratch?.asTypedList(length) ?? Int64List(length);
+      var write = 0;
+      for (final (delay, cost) in rows) {
+        if (write == length) throw StateError('Excess airtime rows');
+        ledger[write++] = delay;
+        ledger[write++] = cost;
+      }
+      if (write != length) throw StateError('Missing airtime rows');
+      if (plan != null) {
+        final wait = plan(
+          scratch!,
+          spent + pending,
+          spent,
+          quota,
+          gap,
+          elapsed,
+          tokens,
+          rest,
+          window,
+          burst,
+        );
+        if (wait < 0) throw StateError('Invalid airtime forecast');
+        return wait;
+      }
+      final pace = _Pacer(gap, elapsed, tokens, rest, window, burst);
+      var previous = 0;
+      var used = 0;
+      var head = 0;
+      for (var i = 0; i < length; i += 2) {
+        final delay = ledger[i];
+        final cost = ledger[i + 1];
+        if (delay < 0 || cost < 1 || cost > quota) {
+          throw StateError('Invalid airtime forecast');
+        }
+        if (i < spent * 2) {
+          if (delay < previous || delay > window || used > quota - cost) {
+            throw StateError('Invalid airtime ledger');
+          }
+          previous = delay;
+        } else {
+          if (i == spent * 2 && delay != 0) {
+            throw StateError('Invalid initial pause');
+          }
+          var earliest = pace.after(delay);
+          while (used > quota - cost) {
+            if (ledger[head] > earliest) earliest = ledger[head];
+            used -= ledger[head + 1];
+            head += 2;
+          }
+          ledger[i] = pace.issue(earliest);
+        }
+        used += cost;
+      }
+      return pace.at;
+    } finally {
+      if (scratch != null) calloc.free(scratch);
+    }
   }
 
   /// Pure relative wait. Neither an estimate nor a failed queue replacement
@@ -721,5 +904,53 @@ abstract final class MeshOwner {
     final mode = decide(flags, choice);
     if (mode < 0 || mode > 2) throw StateError('Invalid mesh owner decision');
     return mode;
+  }
+}
+
+/// Compatibility pacing for binaries without the requested quota planner.
+final class _Pacer {
+  _Pacer(
+    this.gap,
+    int elapsed,
+    double tokens,
+    this.at,
+    this.window,
+    this.burst,
+  ) {
+    if (gap < 0 ||
+        tokens < 0 ||
+        !tokens.isFinite ||
+        at < 0 ||
+        window < 0 ||
+        burst < 1 ||
+        burst > 0xffffffff) {
+      throw StateError('Invalid quota forecast');
+    }
+    if (at == 0 && gap > 0) {
+      final refill = elapsed < 0 ? tokens : tokens + elapsed / gap;
+      credit = refill > burst ? burst.toDouble() : refill;
+    }
+  }
+
+  final int gap;
+  final int window;
+  final int burst;
+  int at;
+  double credit = 0;
+
+  int after(int delay) =>
+      delay > MeshOwner.maxDelay - at ? MeshOwner.maxDelay : at + delay;
+
+  /// Consume a token and return the time when this frame's bytes expire.
+  int issue(int earliest) {
+    final ready = after(credit < 1 ? ((1 - credit) * gap).ceil() : 0);
+    final issued = earliest > ready ? earliest : ready;
+    if (gap > 0) {
+      final refill = credit + (issued - at) / gap;
+      credit = (refill > burst ? burst.toDouble() : refill) - 1;
+      if (credit < 0) credit = 0;
+    }
+    at = issued;
+    return after(window);
   }
 }

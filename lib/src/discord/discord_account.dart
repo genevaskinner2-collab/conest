@@ -666,6 +666,65 @@ final class DiscordAccount {
     return identical(current, _directory) ? result : null;
   }
 
+  bool get canReviewInvites =>
+      DiscordDirectory.features.serverInvite &&
+      _active is DiscordInviteReader &&
+      incarnation != null;
+
+  Duration? inviteWindow(Object owner, DiscordDirectory current) {
+    if (!canReviewInvites ||
+        !identical(owner, incarnation) ||
+        !identical(current, _directory) ||
+        !canConnect()) {
+      return null;
+    }
+    final remaining = (_active as DiscordInviteReader).inviteWindow(current);
+    return remaining != null && remaining > Duration.zero ? remaining : null;
+  }
+
+  Future<DiscordServerInvite?> reviewInvite(
+    Object owner,
+    DiscordDirectory current,
+    DiscordInviteLink link,
+  ) async {
+    if (inviteWindow(owner, current) == null) return null;
+    final result = await _run(
+      (client) => (client as DiscordInviteReader).readInvite(current, link),
+    );
+    if (result == null ||
+        !identical(result.link, link) ||
+        inviteWindow(owner, current) == null) {
+      return null;
+    }
+    return result;
+  }
+
+  bool get canViewChecks =>
+      DiscordDirectory.features.memberChecks &&
+      _active is DiscordMembershipHistory &&
+      incarnation != null;
+
+  DiscordMemberChecks? checkedMemberships(
+    Object owner,
+    DiscordDirectory current,
+  ) {
+    if (!canViewChecks ||
+        !identical(owner, incarnation) ||
+        !identical(current, _directory) ||
+        !canConnect()) {
+      return null;
+    }
+    final result = (_active as DiscordMembershipHistory).checkedMemberships(
+      current,
+    );
+    if (result == null ||
+        result.validFor <= Duration.zero ||
+        result.entries.any((entry) => entry.ownerId != current.userId)) {
+      return null;
+    }
+    return result;
+  }
+
   void _clearMemberships() {
     if (_active case DiscordMembershipHistory history) {
       history.clearMemberships();

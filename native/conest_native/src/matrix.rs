@@ -16,6 +16,7 @@ mod event_queue;
 mod invitation;
 mod notifications;
 mod outbound;
+mod preview;
 mod private_room;
 mod recent;
 mod recent_store;
@@ -1116,6 +1117,7 @@ async fn run(
         "download" => {
             // `source` is the event content's `url`/`file` pair; encrypted
             // files are decrypted by the SDK.
+            let preview = preview::Preview::from_request(request)?;
             let source: MediaSource = serde_json::from_value(request["source"].clone())?;
             let format = match (request["width"].as_u64(), request["height"].as_u64()) {
                 (Some(width), Some(height)) => MediaFormat::Thumbnail(MediaThumbnailSettings::new(
@@ -1124,11 +1126,17 @@ async fn run(
                 )),
                 _ => MediaFormat::File,
             };
-            let data = scope
-                .client()?
-                .media()
-                .get_media_content(&MediaRequestParameters { source, format }, true)
-                .await?;
+            let mut retired = RETIRED.subscribe();
+            let media = scope.client()?.media();
+            let parameters = MediaRequestParameters { source, format };
+            let data = tokio::select! {
+                biased;
+                _ = retired.changed() => return Err(anyhow!("Matrix download retired")),
+                result = media.get_media_content(&parameters, true) => result?,
+            };
+            // The SDK returns the full decrypted body. Keep larger files
+            // out of the preview path, while preserving explicit saves.
+            preview.verify(data.len())?;
             // Written aside and renamed, so a partial file never looks done.
             let path = text(request, "path")?;
             let partial = format!("{path}.{}.part", TransactionId::new());

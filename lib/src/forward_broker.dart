@@ -33,7 +33,8 @@ class _ForwardBroker {
   bool draining = false;
   // A retired profile owns its own cursor. Never retain a cancelled row
   // or its sealed payload solely to remember where the next drain starts.
-  int nextDue = 0;
+  WeakReference<PendingForward>? nextDue;
+  Expando<bool>? unfinished;
   int nextReturn = 0;
 
   bool get full => active.length >= MessengerController._maxPendingForwards;
@@ -115,8 +116,8 @@ extension _ForwardRequests on MessengerController {
         );
   }
 
-  bool _forwardPending(RelayEnvelope inner) {
-    return _snapshot.pendingForwards.any((row) {
+  bool _forwardPending(RelayEnvelope inner, List<PendingForward> retained) {
+    return retained.any((row) {
       final previous = row.envelope;
       return previous.messageId == inner.messageId &&
           previous.senderDeviceId == inner.senderDeviceId &&
@@ -281,24 +282,48 @@ extension _ForwardRequests on MessengerController {
       }
       var tried = 0;
       var changed = plan.expired.isNotEmpty;
-      final count = plan.due.length;
-      final start = count == 0 ? 0 : owner.nextDue % count;
-      owner.nextDue = 0;
-      for (var offset = 0; offset < count; offset++) {
+      // Canceled attempts remain due. Finish the rest of that bounded
+      // round first, even if all rows belong to one sender. A replacement
+      // or withdrawn row cannot inherit its predecessor's turn.
+      final previous = owner.unfinished;
+      owner.unfinished = null;
+      final rest = previous == null
+          ? const <PendingForward>[]
+          : plan.due.where((entry) => previous[entry] == true).toList();
+      var interrupted = rest.isNotEmpty;
+      final ordered = ForwardingCore.roundRobin(
+        interrupted ? rest : plan.due,
+        // A return request belongs to the consenting recipient, not to
+        // the transient endpoint of the reporting carrier.
+        ownerOf: (entry) =>
+            _forwardReply(entry) ? entry.toDeviceId : entry.fromDeviceId,
+        resume: owner.nextDue?.target,
+      );
+      owner.nextDue = null;
+      for (var index = 0; index < ordered.length; index++) {
         if (!identical(owner, _forwards)) return;
-        final index = (start + offset) % count;
+        final entry = ordered[index];
         if (tried >= MessengerController._forwardDrainBatch ||
             elapsed.elapsed > MessengerController._forwardDrainBudget) {
           // Policy-held rows remain due. A prefix of them must not consume
           // the entire budget every time the transport is woken.
-          owner.nextDue = index;
+          owner.nextDue = WeakReference(entry);
+          if (interrupted) {
+            final remaining = owner.unfinished = Expando<bool>();
+            for (var i = index; i < ordered.length; i++) {
+              remaining[ordered[i]] = true;
+            }
+          }
           break;
         }
-        final entry = plan.due[index];
         final run = _reserveForward(entry);
         if (run == null) continue;
         tried++;
-        if (await run()) changed = true;
+        if (await run()) {
+          changed = true;
+        } else {
+          interrupted = true;
+        }
       }
       if (changed && identical(owner, _forwards)) {
         await _saveSnapshotSilently(notify: false, debounce: true);

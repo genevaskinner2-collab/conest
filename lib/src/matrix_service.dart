@@ -1443,11 +1443,15 @@ class MatrixClientService extends ChangeNotifier {
     String path, {
     int? width,
     int? height,
+    bool photoPreview = false,
+    int? videoPreviewBytes,
   }) => _api.request('download', {
     'source': media,
     'path': path,
     'width': ?width,
     'height': ?height,
+    if (photoPreview) 'photoPreview': true,
+    'videoPreviewBytes': ?videoPreviewBytes,
   }, const Duration(minutes: 10));
 
   Future<void> markRead(String roomId, String eventId) {

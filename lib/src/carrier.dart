@@ -4,6 +4,8 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'limits/network_limiter.dart';
+import 'limits/radio_airtime.dart';
+import 'own_mesh/mesh_owner.dart';
 import 'transport.dart';
 import 'transport_models.dart';
 
@@ -123,24 +125,48 @@ List<Uint8List> carrierBinaryFrames(
   CarrierFraming framing,
   Uint8List sealed, {
   Random? random,
-}) {
+}) => _binaryFrames(framing, sealed, random);
+
+typedef _RadioLayout = ({int count, int leading});
+
+List<Uint8List> _binaryFrames(
+  CarrierFraming framing,
+  Uint8List sealed,
+  Random? random, [
+  _RadioLayout? layout,
+]) {
   framing._checkSealed(sealed);
-  final count = framing.frameCount(sealed.length);
+  final count = layout?.count ?? framing.frameCount(sealed.length);
   if (count > 255) {
     throw ArgumentError('A binary carrier envelope has at most 255 frames.');
   }
   final source = random ?? Random.secure();
   final id = List<int>.generate(8, (_) => source.nextInt(256));
-  return [
-    for (var index = 0; index < count; index++)
-      Uint8List.fromList([
-        carrierBinaryFrameVersion,
-        ...id,
-        index,
-        count,
-        ...framing._chunk(sealed, index),
-      ]),
-  ];
+  var offset = 0;
+  final frames = <Uint8List>[];
+  for (var index = 0; index < count; index++) {
+    final short = layout != null && index % 3 >= layout.leading;
+    final size = min(
+      framing.chunkBytes - (short ? 3 : 0),
+      sealed.length - offset,
+    );
+    if (size <= 0) throw StateError('Empty radio frame');
+    final frame = Uint8List(carrierBinaryFrameHeaderBytes + size)
+      ..[0] = carrierBinaryFrameVersion
+      ..setRange(1, 9, id)
+      ..[9] = index
+      ..[10] = count
+      ..setRange(
+        carrierBinaryFrameHeaderBytes,
+        carrierBinaryFrameHeaderBytes + size,
+        sealed,
+        offset,
+      );
+    frames.add(frame);
+    offset += size;
+  }
+  if (offset != sealed.length) throw StateError('Incomplete radio layout');
+  return frames;
 }
 
 /// Reassembles carrier frames per sender with bounded memory. Frames from
@@ -171,6 +197,11 @@ class CarrierReassembler {
   final String? strangerPrefix;
   final int maxStrangerPending;
   final Map<String, _PendingEnvelope> _strangers = {};
+
+  void _clear() {
+    _pending.clear();
+    _strangers.clear();
+  }
 
   /// Adds a JSON frame (see [carrierJsonFrames]); returns the complete
   /// sealed envelope once its last frame arrives.
@@ -466,7 +497,22 @@ class CarrierTransportAdapter
          framing: framing,
          now: now,
          strangerPrefix: strangerSenderPrefix,
+         expiry: _reassemblyLife(kind, sendAttemptTimeout),
        );
+
+  // Radio sends can legitimately take over ten minutes. Keep partials
+  // only for that attempt and never beyond the standard radio deadline.
+  static Duration _reassemblyLife(TransportKind kind, Duration attempt) {
+    const normal = Duration(minutes: 10);
+    if (attempt <= normal ||
+        (kind != TransportKind.meshCore &&
+            kind != TransportKind.meshtastic &&
+            kind != TransportKind.reticulum)) {
+      return normal;
+    }
+    const cap = RadioAirtime.sendAttemptTimeout;
+    return attempt < cap ? attempt : cap;
+  }
 
   @override
   final TransportKind kind;
@@ -567,6 +613,10 @@ class CarrierTransportAdapter
   /// Uses [channel] from now on; a running carrier opens it.
   void attach(CarrierChannel channel) {
     final changed = !identical(_channel, channel);
+    if (changed && _channel != null) {
+      _held.clear();
+      _reassembler._clear();
+    }
     _channel = channel;
     _lastError = null;
     final generation = _generation = Object();
@@ -603,12 +653,13 @@ class CarrierTransportAdapter
         ? _managedAttachments[previous]
         : null;
     _channel = null;
+    _held.clear();
+    _reassembler._clear();
     await _retireFrameAcks();
     if (previous is ManagedCarrierChannel &&
         identical(attachment, _managedAttachments[previous])) {
       await previous.stop();
     }
-    _held.clear();
     _emitStatus();
   }
 
@@ -730,7 +781,13 @@ class CarrierTransportAdapter
     // so other envelopes to the same address meanwhile are not affected.
     Future<void> frameUp(Uint8List bytes) async {
       final sealed = await sealer.seal(kind, peer.deviceId, bytes);
-      frames = carrierBinaryFrames(framing, sealed, random: random);
+      requireCurrent();
+      frames = _binaryFrames(
+        framing,
+        sealed,
+        random,
+        _radioLayout(sealed.length),
+      );
       inboxKey = channel is InboxCarrierChannel && sealer is InboxCarrierSealer
           ? (sealer as InboxCarrierSealer).inboxKeyFor(sealed)
           : null;
@@ -767,13 +824,17 @@ class CarrierTransportAdapter
     }
 
     if (turns != null) {
-      final wait = turns.projectedWaitFor(
-        frames.length,
-        cost: turns.budget.costInBytes
-            ? frames.fold<int>(0, (total, frame) => total + airBytes(frame))
-            : 1,
-      );
-      if (wait > _admissionWait(turns, timeLeft())) {
+      final wait = turns.budget.costInBytes
+          ? turns.projectedByteWait(
+              frames.length,
+              (index) => airBytes(frames[index]),
+              spacing: frameSpacing,
+            )
+          : turns.projectedWaitFor(frames.length);
+      final remaining = timeLeft();
+      if (wait > remaining ||
+          (wait > turns.budget.maxWait &&
+              wait > _admissionWait(turns, remaining))) {
         throw LimiterRefused(LimiterRefusal.wouldWait, retryIn: wait);
       }
     }
@@ -919,6 +980,34 @@ class CarrierTransportAdapter
 
   static const Duration _attemptMargin = Duration(seconds: 2);
 
+  // A 102-byte MeshCore chunk costs 152 bytes in base64. A 102/99/99
+  // group fits a 450-byte minute. The original receiver still joins these
+  // chunks by index and enforces the same frame and envelope bounds.
+  _RadioLayout? _radioLayout(int length) {
+    final budget = limiter?.budget;
+    final quota = budget?.quota;
+    if (kind != TransportKind.meshCore ||
+        channelPacesFrames ||
+        _channel is! AirtimeSizedCarrierChannel ||
+        budget?.costInBytes != true ||
+        quota == null ||
+        quota <= 0 ||
+        framing.chunkBytes <= 3 ||
+        length <= framing.chunkBytes * 3 ||
+        length > framing.maxSealedBytes) {
+      return null;
+    }
+    final size = framing.chunkBytes + carrierBinaryFrameHeaderBytes;
+    return MeshOwner.radioLayout(
+      length: length,
+      limit: framing.maxSealedBytes,
+      chunk: framing.chunkBytes,
+      full: _airLength(size),
+      short: _airLength(size - 3),
+      quota: quota,
+    );
+  }
+
   /// The longest an envelope may be held back before its first frame: the
   /// budget's wait, and for an airtime budget the time the largest sealed
   /// envelope needs (a long message on a radio waits for its minutes
@@ -929,14 +1018,33 @@ class CarrierTransportAdapter
     if (turns.budget.costInBytes && quota != null && quota > 0) {
       // Counted in bytes on air of the largest framed envelope (the
       // channel may encode frames, as MeshCore's base64 does).
-      final count = framing.frameCount(framing.maxSealedBytes);
+      final layout = _radioLayout(framing.maxSealedBytes);
+      final count = layout?.count ?? framing.maxFrames;
+      final leading = layout?.leading ?? 3;
+      final beforeTail = count - 1;
+      final shortened =
+          beforeTail ~/ 3 * (3 - leading) +
+          max<int>(0, beforeTail % 3 - leading);
       final lastChunk =
-          framing.maxSealedBytes - (count - 1) * framing.chunkBytes;
-      final air =
-          (count - 1) *
-              _airLength(framing.chunkBytes + carrierBinaryFrameHeaderBytes) +
-          _airLength(lastChunk + carrierBinaryFrameHeaderBytes);
-      allowed += turns.budget.window * ((air - 1) ~/ quota);
+          framing.maxSealedBytes -
+          beforeTail * framing.chunkBytes +
+          shortened * 3;
+      final size = framing.chunkBytes + carrierBinaryFrameHeaderBytes;
+      final full = _airLength(size);
+      final short = leading < 3 ? _airLength(size - 3) : full;
+      final tail = _airLength(lastChunk + carrierBinaryFrameHeaderBytes);
+      final baseline = turns.projectedByteWait(
+        count,
+        (index) => index == beforeTail
+            ? tail
+            : index % 3 < leading
+            ? full
+            : short,
+        spacing: frameSpacing,
+        idle: true,
+      );
+      if (baseline >= timeLeft - allowed) return timeLeft;
+      allowed += baseline;
     }
     return allowed < timeLeft ? allowed : timeLeft;
   }

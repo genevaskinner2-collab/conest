@@ -90,6 +90,30 @@ extension OwnDeviceSyncController on MessengerController {
     }
   }
 
+  // Once the last paid range is durable, the live transfer has exactly the
+  // same work left as a restart. Keep its original link across disk waits.
+  // Never send a complete bitmap back through the network retry path.
+  void _queueLiveOwnCheckpoint(
+    _InboundAttachmentState state,
+    ContactRecord sender,
+  ) {
+    state.finalizing = false;
+    final id = state.descriptor.id;
+    if (_disposed || !identical(_inboundAttachments[id], state)) return;
+    final peer = state.verificationOwner;
+    if (peer == null ||
+        !sender.ownDevice ||
+        sender.deviceId != state.peerDeviceId ||
+        sender.accountId != peer.account ||
+        sender.publicKeyBase64 != peer.encryption ||
+        sender.signingPublicKeyBase64 != peer.signing) {
+      return;
+    }
+    state.recoverCheckpoint = true;
+    _queueFileCheckpoint(state);
+    if (!state.finalizing) notifyListeners();
+  }
+
   void _queueFileCheckpoint(
     _InboundAttachmentState state, {
     bool resumed = false,
@@ -148,14 +172,21 @@ extension OwnDeviceSyncController on MessengerController {
   ) async {
     final id = state.descriptor.id;
     final owner = _contactApprovalOwner;
+    final liveOwn = state.verificationOwner != null;
     final peer = state.fromOwnDevice
-        ? _historyOwner(state.peerDeviceId, account: identity?.accountId)
+        ? state.verificationOwner ??
+            _historyOwner(state.peerDeviceId, account: identity?.accountId)
         : null;
     final direct = state.fromOwnDevice ? null : _contactByDeviceId(state.peerDeviceId);
     final message = _messageById(state.chatId, state.messageId);
     if (owner == null || session == null || message == null ||
         message.deleted || message.attachment == null ||
         !identical(session.attachment, state.descriptor) ||
+        (liveOwn &&
+            (session.messageId != state.messageId ||
+                session.chatDeviceId != state.chatId ||
+                session.peerDeviceIds.singleOrNull != state.peerDeviceId ||
+                _restoreFileCheckpoint(session) != FileRecovery.verify)) ||
         jsonEncode(message.attachment!.toJson()) != jsonEncode(state.descriptor.toJson())) {
       return;
     }
@@ -205,8 +236,14 @@ extension OwnDeviceSyncController on MessengerController {
     if (!current()) return;
     final root = await _attachmentRoot();
     final partial = File(p.join(root.path, session.relativePath));
-    final cache = File(p.join(root.path, 'cache',
-        attachmentStorageKey('sha256:${state.descriptor.fileHashBase64}')));
+    final cacheKey = p.join('cache',
+        attachmentStorageKey('sha256:${state.descriptor.fileHashBase64}'));
+    final cache = File(p.join(root.path, cacheKey));
+    void retryVerification() {
+      if (!current()) return;
+      _setTransferSessionState(id, TransferState.failed,
+          error: TransferSession.verifyRetry);
+    }
     Future<FileSystemEntityType> type(String path) =>
         FileSystemEntity.type(path, followLinks: false);
     for (final dir in [root, partial.parent, cache.parent]) {
@@ -214,15 +251,26 @@ extension OwnDeviceSyncController on MessengerController {
     }
     final cacheType = await type(cache.path);
     final promoted = cacheType == FileSystemEntityType.file;
-    if (!promoted && cacheType != FileSystemEntityType.notFound) return;
+    if (!promoted && cacheType != FileSystemEntityType.notFound) {
+      if (state.fromOwnDevice) retryVerification();
+      return;
+    }
     final source = promoted ? cache : partial;
     final sourceType = await type(source.path);
     if (!current()) return;
     if (sourceType != FileSystemEntityType.file && sourceType != FileSystemEntityType.notFound) return;
+    var checked = sourceType == FileSystemEntityType.file && state.fromOwnDevice
+        ? await source.stat()
+        : null;
     final digest = sourceType == FileSystemEntityType.file &&
-        await source.length() == state.descriptor.sizeBytes && current()
+        (checked?.size ?? await source.length()) == state.descriptor.sizeBytes && current()
         ? await hashAttachmentFile(source.path)
         : null;
+    Future<bool> unchanged(File file, FileStat before) async {
+      if (await type(file.path) != FileSystemEntityType.file) return false;
+      final stat = await file.stat();
+      return stat.size == before.size && stat.modified == before.modified;
+    }
     final step = FileRecovery.finish(
       size: state.descriptor.sizeBytes,
       read: digest?.sizeBytes ?? -1,
@@ -232,26 +280,84 @@ extension OwnDeviceSyncController on MessengerController {
     );
     if (step == FileRecovery.hold) return;
     if (step == FileRecovery.restart) {
+      if (state.fromOwnDevice && promoted) {
+        // A different transfer may own this conflicting cache entry. Keep
+        // our paid journal until its own partial can be checked separately.
+        if (await type(partial.path) != FileSystemEntityType.notFound) {
+          retryVerification();
+          return;
+        }
+        if (!current()) return;
+      }
       // Never reuse a full bitmap after corruption, or silently download a
       // replacement. Keep the parent message and require explicit consent.
       state
         ..recoverCheckpoint = false
+        ..verificationOwner = null
         ..partialPath = null
         ..clearVerifiedProgress()
         ..accepted = false
         ..awaitingAcceptance = true;
       _upsertTransferSession(_restartFileCheckpoint(session));
     } else {
+      final hook = liveOwn ? ownFilePublishingForTesting : null;
       if (step == FileRecovery.promote) {
-        if (await type(cache.path) != FileSystemEntityType.notFound || !current()) return;
-        await partial.rename(cache.path);
+        if (hook != null) await hook(id, false);
+        if (checked != null && !await unchanged(partial, checked)) {
+          retryVerification();
+          return;
+        }
+        final claim = await type(cache.path);
+        if (!current()) return;
+        if (claim == FileSystemEntityType.notFound) {
+          await partial.rename(cache.path);
+          if (hook != null) await hook(id, true);
+          // Leave the cache under the full journal on withdrawal. A later
+          // authorized resume hashes the promoted copy before publishing.
+        } else {
+          if (!state.fromOwnDevice) return;
+          // Another transfer claimed this hash while we verified the
+          // partial. Check its copy once, never replace or delete it.
+          checked = await cache.stat();
+          if (!current()) return;
+          if (claim != FileSystemEntityType.file ||
+              !await verifyAttachmentCopy(root, cacheKey,
+                  sizeBytes: state.descriptor.sizeBytes,
+                  sha256Base64: state.descriptor.fileHashBase64)) {
+            retryVerification();
+            return;
+          }
+        }
         if (!current()) return;
       }
+      Uint8List? assembled;
+      if (checked != null) {
+        if (!await unchanged(cache, checked)) {
+          retryVerification();
+          return;
+        }
+        if (liveOwn && checked.size <= 8 * 1024 * 1024) {
+          if (!current()) return;
+          final reader = await cache.open();
+          try {
+            assembled = await reader.read(checked.size);
+          } finally {
+            await reader.close();
+          }
+          if (assembled.length != checked.size || !await unchanged(cache, checked)) {
+            retryVerification();
+            return;
+          }
+        }
+      }
+      if (!current()) return;
       _inboundAttachments.remove(id);
       _removeTransferSession(id);
+      if (assembled != null) _assembledAttachments[id] = assembled;
       _locallyAvailableAttachments.add(id);
       _recordAttachmentCacheReference(id);
       if (state.fromOwnDevice) {
+        if (liveOwn) _announceFileHeld(id, state.descriptor.sizeBytes);
         _noteOwnDeviceFileFetched(state);
       } else {
         _updateMessageState(state.chatId, state.messageId, DeliveryState.delivered);

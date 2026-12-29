@@ -105,6 +105,112 @@ class BlobAnnouncement {
     return {'pins': pins, if (paths.isNotEmpty) 'localPathTags': paths};
   }
 
+  // A replaced replica can still be in use by the reader. Retain only
+  // its local ownership commitment until terminal cleanup. No extra
+  // grants, paths or hashes are transmitted or stored for this purpose.
+  String _cleanupTag(String peer, PeerEndpoint relay, String pin, int expiry) {
+    final mac = crypto.Hmac(crypto.sha256, utf8.encode(readSecret));
+    final fields = jsonEncode([
+      'conest-relay-file-cleanup-v1',
+      attachmentId,
+      peer,
+      relay.routeKey,
+      pin,
+      relay.path,
+      expiry,
+      blobHashes,
+    ]);
+    return base64Url.encode(mac.convert(utf8.encode(fields)).bytes);
+  }
+
+  Map<String, dynamic> replacedCopies(
+    RelayUploadResume? resume,
+    Map<PeerEndpoint, String> destinations,
+    int nowMs,
+    bool Function(String route) authorized,
+  ) {
+    if (resume == null) return const {};
+    final previous = resume.previous;
+    if (previous.announcement?.sameObjects(this) != true) return const {};
+    final pins = {
+      for (final entry in destinations.entries)
+        if (relays.contains(entry.key.routeKey)) entry.value,
+    };
+    final proofs = <String, dynamic>{};
+    for (final route in previous.uploads.keys) {
+      if (proofs.length == maxRelays) break;
+      final binding = previous.relays[route];
+      final expiry = previous.expiryOf(route);
+      if (binding == null ||
+          relays.contains(route) ||
+          pins.contains(binding.key) ||
+          expiry == null ||
+          expiry <= nowMs ||
+          !authorized(route) ||
+          (!previous._cleanupOnly.contains(route) &&
+              !resume.canProbe(binding.endpoint, binding.key, nowMs))) {
+        continue;
+      }
+      pins.add(binding.key);
+      proofs[route] = {
+        'until': expiry,
+        'tag': _cleanupTag(
+          previous.peerDeviceId,
+          binding.endpoint,
+          binding.key,
+          expiry,
+        ),
+      };
+    }
+    return {if (proofs.isNotEmpty) 'replacedCopies': proofs};
+  }
+
+  /// Only for a locally owned, detached upload record. No restored route
+  /// is part of the current announcement or eligible for reads or resume.
+  void restoreReplacedCopies(
+    LeftBlobs detached,
+    Map saved,
+    Iterable<PeerEndpoint> configured,
+    String? Function(PeerEndpoint) registeredPin,
+    int nowMs,
+  ) {
+    final proofs = saved['replacedCopies'];
+    if (proofs is! Map || proofs.isEmpty || proofs.length > maxRelays) return;
+    final pins = {
+      for (final key in detached.uploads.keys) detached.relays[key]?.key,
+    };
+    for (final relay in configured) {
+      final route = relay.routeKey;
+      final record = proofs[route];
+      if (record is! Map ||
+          relays.contains(route) ||
+          detached.uploads.containsKey(route)) {
+        continue;
+      }
+      final expiry = record['until'];
+      final tag = record['tag'];
+      if (expiry is! int ||
+          expiry <= nowMs ||
+          expiry > 9007199254740991 ||
+          tag is! String ||
+          tag.length != 44) {
+        continue;
+      }
+      final pin = registeredPin(relay);
+      if (pin == null ||
+          pin.isEmpty ||
+          pins.contains(pin) ||
+          _cleanupTag(detached.peerDeviceId, relay, pin, expiry) != tag) {
+        continue;
+      }
+      pins.add(pin);
+      detached.relays[route] = (endpoint: relay, key: pin);
+      detached.noteExpiry(route, expiry);
+      detached.uploads[route] = blobHashes.toSet();
+      detached._cleanupOnly.add(route);
+    }
+  }
+
   /// Legacy offers retain pin-only recovery. They cannot establish
   /// path equality for skipping a fresh PUT on a hidden route.
   bool matchesLocalPath(
@@ -311,44 +417,77 @@ final class RelayUploadPlan {
     String? Function(PeerEndpoint) registeredPin, {
     required Iterable<PeerEndpoint> peerHints,
     required int priorFailures,
+    bool Function(PeerEndpoint, String pin)? reusable,
   }) {
     final shared = {for (final hint in peerHints) hint.routeKey};
     final byPin = <String, List<PeerEndpoint>>{};
     final selected = <String>{};
+    final saved = reusable == null ? null : <String>{};
     for (final relay in configured) {
       final pin = registeredPin(relay);
       if (pin == null || pin.isEmpty || !selected.add(relay.routeKey)) continue;
       (byPin[pin] ??= []).add(relay);
+      if (reusable?.call(relay, pin) == true) saved!.add(relay.routeKey);
     }
     if (byPin.isEmpty) return;
     final servers = byPin.entries.toList(growable: false);
     bool known(PeerEndpoint route) => shared.contains(route.routeKey);
+    bool prior(PeerEndpoint route) => saved!.contains(route.routeKey);
+    bool savedServer(MapEntry<String, List<PeerEndpoint>> server) {
+      // An old local-only address must not promote a different, untried
+      // mutual address of the same relay over a shared saved copy.
+      final mutual = server.value.any(known);
+      return server.value.any(
+        (route) => known(route) == mutual && prior(route),
+      );
+    }
+
     // Let another protocol retry a failed server. Without an alternate
     // endpoint the next attempt can use fresh pinned servers immediately.
-    final (firstServer, secondServer) = ProviderCoordinator.sharedRelayPair(
-      servers,
-      (server) => server.value.any(known),
-      priorFailures,
-      hasAlias: (server) => server.value.length > 1,
-    );
-    for (final index in [firstServer, ?secondServer]) {
-      final entry = servers[index];
-      final routes = entry.value;
-      final (first, alternate) = ProviderCoordinator.sharedRelayPair(
-        routes,
-        known,
-        priorFailures,
+    void select(RelayUploadPlan plan, int turn) {
+      final (firstServer, secondServer) = ProviderCoordinator.sharedRelayPair(
+        servers,
+        (server) => server.value.any(known),
+        turn,
+        hasAlias: (server) => server.value.length > 1,
+        reusable: saved == null ? null : savedServer,
       );
-      final primary = routes[first];
-      pins[primary] = entry.key;
-      primaries.add(primary);
-      if (alternate != null) {
-        final spare = routes[alternate];
-        pins[spare] = entry.key;
-        fallback[primary] = spare;
+      for (final index in [firstServer, ?secondServer]) {
+        final entry = servers[index];
+        // A mutual destination may occur again in the second pair. It
+        // has already refused this block and must observe normal backoff.
+        if (!identical(plan, this) && pins.containsValue(entry.key)) continue;
+        final routes = entry.value;
+        final (first, alternate) = ProviderCoordinator.sharedRelayPair(
+          routes,
+          known,
+          turn,
+          reusable: saved == null ? null : prior,
+        );
+        final primary = routes[first];
+        plan.pins[primary] = entry.key;
+        plan.primaries.add(primary);
+        if (alternate != null) {
+          final spare = routes[alternate];
+          plan.pins[spare] = entry.key;
+          plan.fallback[primary] = spare;
+        }
       }
     }
+
+    select(this, priorFailures);
+    // At most the next scheduled pair, on the initial probe only. If
+    // either primary has another address the second turn retries it.
+    if (priorFailures == 0 && servers.length > 2 && fallback.isEmpty) {
+      final next = RelayUploadPlan._();
+      select(next, 1);
+      if (next.pins.isNotEmpty) _standby = next;
+    }
   }
+
+  RelayUploadPlan._();
+  RelayUploadPlan? _standby;
+  RelayUploadPlan? get standby => _standby;
 
   final primaries = <PeerEndpoint>{};
   final fallback = <PeerEndpoint, PeerEndpoint>{};
@@ -366,6 +505,7 @@ class LeftBlobs {
   /// Relay route key -> (endpoint, pinned identity key).
   final Map<String, ({PeerEndpoint endpoint, String key})> relays;
   final Map<String, Set<String>> uploads = {};
+  final _cleanupOnly = <String>{};
 
   /// Metadata of a completed handoff, retained only while this sender
   /// owns the parked copy. A lost control envelope can be sent again
@@ -420,7 +560,10 @@ class LeftBlobs {
   /// Move failed destinations out of the active receipt record. A relay
   /// that accepted only a prefix must never appear in the announcement.
   LeftBlobs takePartial(Set<String> complete) {
-    final partial = LeftBlobs(peerDeviceId: peerDeviceId, relays: relays);
+    final partial = LeftBlobs(
+      peerDeviceId: peerDeviceId,
+      relays: Map.of(relays),
+    );
     for (final route in uploads.keys.toList()) {
       if (!complete.contains(route)) {
         partial.uploads[route] = uploads.remove(route)!;
@@ -462,7 +605,13 @@ class LeftBlobs {
           relay.endpoint.path != here?.endpoint.path) {
         continue;
       }
-      (uploads[entry.key] ??= <String>{}).addAll(entry.value);
+      final target = uploads[entry.key] ??= <String>{};
+      final before = target.length;
+      target.addAll(entry.value);
+      final expiry = advertised.expiryOf(entry.key);
+      if (expiry != null && target.length > before) {
+        noteExpiry(entry.key, expiry);
+      }
     }
   }
 }
@@ -488,6 +637,28 @@ final class RelayUploadResume {
   final _queries = <String, (int, Future<Set<String>>)>{};
   final _unsupported = <String>{};
 
+  int? _boundExpiry(PeerEndpoint relay, String pin) {
+    final key = relay.routeKey;
+    final binding = previous.relays[key];
+    if (pin.isEmpty ||
+        binding == null ||
+        binding.key != pin ||
+        binding.endpoint.path != relay.path ||
+        (relay.path != null && !_verifiedPaths.contains(key)) ||
+        _unsupported.contains(key) ||
+        previous.announcement?.relays.contains(key) != true) {
+      return null;
+    }
+    return previous.expiryOf(key);
+  }
+
+  /// A ranking hint only. Each block still needs an authenticated HAS
+  /// result and an exact match to the ciphertext we would upload.
+  bool canProbe(PeerEndpoint relay, String pin, int nowMs) {
+    final expiry = _boundExpiry(relay, pin);
+    return expiry != null && expiry > nowMs;
+  }
+
   Future<int?> confirmed({
     required PeerEndpoint relay,
     required String pin,
@@ -500,23 +671,11 @@ final class RelayUploadResume {
   }) async {
     final key = relay.routeKey;
     final offer = previous.announcement;
-    final binding = previous.relays[key];
-    final expiry = previous.expiryOf(key);
-    // A prior hidden upload needs an exact local binding before a probe.
-    if (offer == null ||
-        binding == null ||
-        expiry == null ||
-        (relay.path != null && !_verifiedPaths.contains(key)) ||
-        _unsupported.contains(key)) {
-      return null;
-    }
+    final expiry = _boundExpiry(relay, pin);
+    if (offer == null || expiry == null) return null;
     final names = offer.blobHashes;
     final matches =
-        pin.isNotEmpty &&
-        binding.key == pin &&
-        binding.endpoint.path == relay.path &&
         offer.readSecret == secret &&
-        offer.relays.contains(key) &&
         previous.uploads[key]?.contains(hash) == true &&
         index >= 0 &&
         index < names.length &&

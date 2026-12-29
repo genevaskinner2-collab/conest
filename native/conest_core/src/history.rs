@@ -791,6 +791,29 @@ pub fn admit_tagged(
         && cursor.unwrap_or(!more)
 }
 
+/// A cursor-only continuation can represent a skipped oversized row.
+/// Charge at least one unit of the per-chat continuation budget for each
+/// advance, even when the producer had no encodable payload.
+pub fn progress(taken: u64, rows: u64, saved: bool, advances: bool) -> u64 {
+    let cap = if saved { SAVED_ROWS } else { DIRECT_ROWS } as u64;
+    taken.saturating_add(rows.max(u64::from(advances))).min(cap)
+}
+
+#[test]
+fn empty_advances_are_bounded_and_terminal_empty_pages_are_free() {
+    for (saved, cap) in [(true, SAVED_ROWS as u64), (false, DIRECT_ROWS as u64)] {
+        let mut taken = 0;
+        for cost in 1..=cap {
+            taken = progress(taken, 0, saved, true);
+            assert_eq!(taken, cost);
+        }
+        assert_eq!(progress(42, 0, saved, false), 42);
+        assert_eq!(progress(42, 50, saved, true), 92);
+        assert_eq!(progress(cap - 1, 50, saved, true), cap);
+        assert_eq!(progress(u64::MAX, u64::MAX, saved, true), cap);
+    }
+}
+
 #[test]
 fn negotiated_frames_respect_the_producer_budget_before_import() {
     let n = PAGE_ROWS as u64;

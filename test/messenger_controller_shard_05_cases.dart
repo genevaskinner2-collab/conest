@@ -4,6 +4,52 @@ void registerMessengerControllerShard05() {
   _registerContactScaling();
   _registerCourierFolders();
   _registerLargeHistoryBenchmark();
+  test('the same receipt id waits independently in a group and direct chat', () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    final group = await alice.createGroup(title: 'Scope', members: alice.contacts);
+    await bob.pollNow();
+    await alice.pollNow();
+    final sender = bob.identity!.deviceId;
+    final direct = CryptoService(identityProvider: () => alice.identity!)
+        .conversationIdFor(sender);
+    const id = 'receipt|same|id';
+    void queue(String chat, {bool send = false}) {
+      alice.queueReceiptForTesting(
+        contactDeviceId: sender,
+        messageId: id,
+        conversationId: chat,
+        send: send,
+      );
+    }
+    List<String> waiting() => [
+      for (final row in alice.pendingAckDeliveries)
+        if (row.acknowledgedMessageId == id) row.conversationId,
+    ];
+    queue(direct);
+    queue(group.groupId);
+    queue(direct);
+    expect(waiting(), unorderedEquals([direct, group.groupId]));
+    queue(group.groupId, send: true);
+    queue(direct, send: true);
+    await alice.settleReceiptsForTesting();
+    expect(waiting(), isEmpty);
+    final answered = {
+      for (final row in relay.storedEnvelopes)
+        if (row.acknowledgedMessageId == id) row.conversationId,
+    };
+    expect(answered, {direct, group.groupId});
+  });
   test(
     'live group copies lost to removal never publish or replay a receipt',
     () async {

@@ -34,6 +34,34 @@ pub extern "C" fn conest_history_inbound_v1(
     ))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_progress_v1(
+    taken: i64,
+    rows: i64,
+    saved: i64,
+    advances: i64,
+) -> i64 {
+    let (Ok(taken), Ok(rows), 0..=1, 0..=1) =
+        (u64::try_from(taken), u64::try_from(rows), saved, advances)
+    else {
+        return -1;
+    };
+    conest_core::history::progress(taken, rows, saved == 1, advances == 1) as i64
+}
+
+#[test]
+fn progress_refuses_invalid_flags_and_never_wraps() {
+    let charge = conest_history_progress_v1;
+    assert_eq!(charge(499, 0, 0, 1), 500);
+    assert_eq!(charge(499, 0, 0, 0), 499);
+    assert_eq!(charge(499, 100, 1, 1), 599);
+    assert_eq!(charge(i64::MAX, i64::MAX, 1, 1), 5000);
+    assert_eq!(charge(-1, 0, 0, 1), -1);
+    assert_eq!(charge(0, -1, 0, 1), -1);
+    assert_eq!(charge(0, 0, 2, 1), -1);
+    assert_eq!(charge(0, 0, 1, 2), -1);
+}
+
 #[test]
 fn tagged_frames_never_treat_an_invalid_cursor_as_absent() {
     let frame = conest_history_inbound_v1;

@@ -173,6 +173,7 @@ extension _ConversationMembership on MessengerController {
     final now = _now();
     final batches = <(GroupRecord, String, String?), Map<String, _Ticket?>>{};
     final retired = Set<_Ticket>.identity();
+    final leaves = <_Ticket>[];
     final groups = {for (final group in _snapshot.groups) group.groupId: group};
     for (final entry in pending) {
       final device = entry.targetDeviceId;
@@ -182,6 +183,25 @@ extension _ConversationMembership on MessengerController {
       }
       final group = groups[entry.groupId];
       final active = group != null && group.hasActiveMember(device);
+      if (entry.departure != null || entry.reason == 'group_leave') {
+        if (group == null || !active || !_validDeparture(group, me, entry)) {
+          retired.add(entry);
+        } else if (planMembershipRetry(
+              queued: entry.membershipVersion,
+              live: group.membershipVersion,
+              attempts: entry.attempts,
+              elapsed: now.difference(entry.lastAttemptedAt),
+              active: true,
+              departing: false,
+              pinned: false,
+              blocked: false,
+              force: force,
+            ) ==
+            MembershipAction.current) {
+          leaves.add(entry);
+        }
+        continue;
+      }
       final departing = group != null && _membershipDeparture(group, device);
       final action = planMembershipRetry(
         queued: entry.membershipVersion,
@@ -217,6 +237,9 @@ extension _ConversationMembership on MessengerController {
           ],
         );
         await _saveSnapshotSilently(notify: false);
+      }
+      if (leaves.isNotEmpty && _membershipSession(owner)) {
+        await _retryDepartures(owner, me, leaves);
       }
       for (final batch in batches.entries) {
         if (!_membershipSession(owner)) return;
@@ -509,6 +532,7 @@ extension _ConversationMembership on MessengerController {
           (row) =>
               row.groupId != groupId ||
               row.targetDeviceId != device ||
+              row.departure != null ||
               !changeMembershipTicket(
                 previous: row.membershipVersion,
                 incoming: version,

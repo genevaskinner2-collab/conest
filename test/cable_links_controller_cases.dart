@@ -419,6 +419,7 @@ void _cableLinkControllerTests() {
       bool pause = false,
       bool holdRetry = false,
       bool holdProbe = false,
+      bool burst = false,
       bool mixed = false,
       bool lateProof = false,
       bool requestFailover = false,
@@ -486,9 +487,9 @@ void _cableLinkControllerTests() {
       confirmAddress(oldHost);
       expect(alice.peerLanDirectEndpointForTesting(bobId)?.host, oldHost);
       final root = _tempDirRemovedAfterTest('conest-cable-replug-');
-      final contents = Uint8List.fromList(
-        List.generate(2048, (index) => index % 251),
-      );
+      final contents = burst
+          ? Uint8List((4 << 20) + 1)
+          : Uint8List.fromList(List.generate(2048, (index) => index % 251));
       // Suppress legacy block fallback. Control envelopes can still travel.
       relay.shouldFailStore = (_, _, _, _, envelope) =>
           envelope.kind == 'attachment_chunk';
@@ -625,7 +626,7 @@ void _cableLinkControllerTests() {
         final endpoint = alice.peerLanDirectEndpointForTesting(bobId)!;
         // Simulate prior established failure history. Deny both PUTs for
         // this block, then make the reachability probe return after recovery.
-        endpoint.consecutiveFailures = 1;
+        endpoint.consecutiveFailures = burst ? 2 : 1;
         sender.blockPutOverride = () async => false;
         final probe = Completer<bool>();
         sender.heldProbe = probe.future;
@@ -633,7 +634,18 @@ void _cableLinkControllerTests() {
           if (!probe.isCompleted) probe.complete(false);
         });
         await offerFile('failed.bin');
-        await sender.probeStarted.future.timeout(const Duration(seconds: 5));
+        await sender.probeStarted.future.timeout(
+          Duration(seconds: burst ? 15 : 5),
+        );
+        if (burst) {
+          await _waitForIroh(() => endpoint.consecutiveFailures >= 4);
+          expect(sender.heldProbeCount, 1);
+          // Both failures matter even when the TCP probe succeeds.
+          probe.complete(true);
+          await _waitForIroh(() => endpoint.demotedUntil != null);
+          expect(sender.heldProbeCount, 1);
+          return;
+        }
         sender.blockPutOverride = null;
         final recovered = await offerFile('recovered.bin');
         await _waitForIroh(
@@ -763,6 +775,10 @@ void _cableLinkControllerTests() {
         await testCableReplug(holdProbe: true);
       },
     );
+
+    test('a failed USB file window shares one reachability probe', () async {
+      await testCableReplug(holdProbe: true, burst: true);
+    });
 
     test('a LAN-direct endpoint on one of our own subnets is not replaced by '
         'the cable one', () async {
@@ -928,6 +944,28 @@ void _cableLinkControllerTests() {
         isTrue,
       );
       expect(alice.peerLanDirectEndpointForTesting(bobId), same(before));
+    });
+
+    test('a LAN hint received before USB proof follows its expiry', () async {
+      await rig(bobAnswers: false);
+      final links = alice.cableLinks!;
+      aliceInterfaces.interfaces = const [usbA, usbB];
+      await links.onLinksChanged();
+      alice.cachePeerLanDirectHintForTesting(bobId, {
+        'senderLanDirectPort': 6767,
+        'senderLanAddresses': ['192.168.42.2'],
+        'senderLanBinaryVersion': 1,
+      });
+      final hint = alice.peerLanDirectEndpointForTesting(bobId)!;
+      proveUsb(usbA, '192.168.42.2', 6767);
+      expect(alice.peerLanDirectEndpointForTesting(bobId), same(hint));
+      aliceClockOffset = const Duration(minutes: 11);
+      // An ordinary hint is fresh for thirty minutes. On the cable this
+      // address now requires another authenticated proof.
+      proveUsb(usbB, '192.168.43.2', 6868);
+      final current = alice.peerLanDirectEndpointForTesting(bobId)!;
+      expect(current.host, '192.168.43.2');
+      expect(current.port, 6868);
     });
 
     test('withdrawing a USB file port selects a survivor', () async {
@@ -1580,6 +1618,7 @@ class _RecordingCableBlockChannel extends _InProcessLanDirectChannel {
   final requestDestinations = <String>[];
   final secondPut = Completer<void>();
   final probeStarted = Completer<void>();
+  int heldProbeCount = 0;
   Future<bool>? heldProbe;
 
   @override
@@ -1610,6 +1649,7 @@ class _RecordingCableBlockChannel extends _InProcessLanDirectChannel {
     if (pending == null) {
       return super.probeReachable(host: host, port: port, timeout: timeout);
     }
+    heldProbeCount++;
     if (!probeStarted.isCompleted) probeStarted.complete();
     return pending;
   }

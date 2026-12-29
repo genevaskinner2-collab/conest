@@ -122,6 +122,33 @@ pub unsafe extern "C" fn conest_telegram_spoilers_v1(
     conest_core::telegram::spoilers(text, spans).map_or(-1, |n| n as i32)
 }
 
+/// Construct hidden text entities in place from reviewed section lengths.
+///
+/// # Safety
+/// Caller provides a separate readable UTF-16 input and exclusive aligned
+/// section buffer of initialized u32 lengths throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_spoiler_create_v1(
+    text: *const u16,
+    units: usize,
+    sections: *mut u32,
+    count: usize,
+) -> i32 {
+    if !(1..=4096).contains(&units)
+        || !(3..=17).contains(&count)
+        || text.is_null()
+        || !text.is_aligned()
+        || sections.is_null()
+        || !sections.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: bounded and aligned, disjoint buffers guaranteed by caller.
+    let text = unsafe { std::slice::from_raw_parts(text, units) };
+    let parts = unsafe { std::slice::from_raw_parts_mut(sections, count) };
+    conest_core::telegram::spoiler_create(text, parts).map_or(-1, |n| n as i32)
+}
+
 /// Allocate one isolate-owned, login-local index.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_telegram_files_new_v1() -> *mut FileWindows {
@@ -251,6 +278,17 @@ pub unsafe extern "C" fn conest_telegram_unread_context_v1(
         .map_or(-1, |(visible, at)| i64::from(visible) | ((at as i64) << 32))
 }
 
+/// Validate the selected day's last searchable second or a returned row.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_date_context_v1(
+    start: i64,
+    next: i64,
+    now: i64,
+    message_time: i64,
+) -> i64 {
+    conest_core::telegram::date_context(start, next, now, message_time)
+}
+
 /// Check the visible history row against a fresh TDLib lookup.
 ///
 /// # Safety
@@ -356,6 +394,24 @@ pub unsafe extern "C" fn conest_telegram_reactions_v1(
         )
         .map_or(-1, |n| n as i32)
     }
+}
+
+/// Validate all album inputs or corresponding outgoing messages.
+///
+/// # Safety
+/// Caller provides six aligned initialized i64 values per photo through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_photo_album_v1(
+    input: *const i64,
+    rows: usize,
+    response: u8,
+) -> i32 {
+    if input.is_null() || !input.is_aligned() || !(2..=10).contains(&rows) || response > 1 {
+        return 0;
+    }
+    // SAFETY: checked count and alignment. Caller guarantees readable rows.
+    let values = unsafe { std::slice::from_raw_parts(input.cast::<[i64; 6]>(), rows) };
+    conest_core::telegram::photo_album(values, response == 1) as i32
 }
 
 /// Reconcile a send result and a possible early delivery update.
@@ -705,6 +761,20 @@ pub unsafe extern "C" fn conest_telegram_bridge_v1(
     }
 }
 
+/// Check the target, grants, deadline and outcome of a reviewed invite.
+///
+/// # Safety
+/// Caller provides nine initialized, aligned i64 values readable for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_invite_review_v1(input: *const i64, words: usize) -> u8 {
+    if words != 9 || input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: checked length and alignment and caller guarantees valid words.
+    let values = unsafe { &*input.cast::<[i64; 9]>() };
+    conest_core::telegram::invite_review(values)
+}
+
 /// Effective group invitation capacity. Unknown inputs cannot grant rights.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_telegram_invite_limit_v1(
@@ -1020,6 +1090,28 @@ mod tests {
     }
 
     #[test]
+    fn spoiler_creation_uses_only_the_supplied_section_buffer() {
+        let text = [65, 10, 66];
+        let mut sections = [1, 1, 0];
+        // SAFETY: valid arrays or length rejected before dereference.
+        unsafe {
+            assert_eq!(
+                conest_telegram_spoiler_create_v1(text.as_ptr(), 3, sections.as_mut_ptr(), 3),
+                1
+            );
+            assert_eq!(sections, [2, 1, 0]);
+            assert_eq!(
+                conest_telegram_spoiler_create_v1(text.as_ptr(), 3, std::ptr::null_mut(), 3),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_spoiler_create_v1(text.as_ptr(), 3, sections.as_mut_ptr(), 2),
+                -1
+            );
+        }
+    }
+
+    #[test]
     fn spoiler_normalization_checks_lengths_and_merges_in_place() {
         let text = [65u16, 66, 67, 68];
         let mut ranges = [2u32, 2, 1, 1];
@@ -1149,6 +1241,37 @@ mod tests {
             );
             assert_eq!(conest_telegram_history_media_v1(std::ptr::null(), 16), 0);
         }
+    }
+
+    #[test]
+    fn invite_review_rejects_partial_or_missing_fields() {
+        let values = [-7, 3, 0, -7, 3, 0, 0, 1, -7];
+        // SAFETY: valid arrays or length rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_invite_review_v1(values.as_ptr(), 9), 2);
+            assert_eq!(conest_telegram_invite_review_v1(values.as_ptr(), 8), 0);
+            assert_eq!(conest_telegram_invite_review_v1(std::ptr::null(), 9), 0);
+        }
+    }
+
+    #[test]
+    fn photo_album_needs_known_mode_and_at_least_two_rows() {
+        let input = [[300, 20, 20, 0, 0, 0]; 2];
+        let ptr = input.as_flattened().as_ptr();
+        // SAFETY: two complete rows or rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_photo_album_v1(ptr, 2, 0), 2);
+            assert_eq!(conest_telegram_photo_album_v1(ptr, 2, 2), 0);
+            assert_eq!(conest_telegram_photo_album_v1(ptr, 1, 0), 0);
+            assert_eq!(conest_telegram_photo_album_v1(std::ptr::null(), 2, 0), 0);
+        }
+    }
+
+    #[test]
+    fn calendar_lookup_never_wraps_a_provider_timestamp() {
+        assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 33), 45);
+        assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, 10), 0);
+        assert_eq!(conest_telegram_date_context_v1(11, 86411, 45, i64::MAX), -1);
     }
 
     #[test]

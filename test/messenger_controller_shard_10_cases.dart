@@ -2101,15 +2101,48 @@ void registerMessengerControllerShard10() {
         });
       }
 
+      // These fixtures deliberately replay untagged legacy pages. Once both
+      // linked peers advertise IDs, dropping one correctly rejects a page
+      // before it can consume a cursor or a legacy row allowance.
+      Future<void> legacyHistoryPeer(
+        MessengerController receiver,
+        VaultStore store,
+        String peer,
+      ) async {
+        bool supported(ApplicationCapability c) =>
+            c != ApplicationCapability.ownHistoryRequestV1 &&
+            c != ApplicationCapability.ownHistoryWindowV1;
+        ContactRecord sibling() => receiver.ownDevices.singleWhere((c) => c.deviceId == peer);
+        if (sibling().featureCapabilities.every(supported)) return;
+        await receiver.flushPendingChanges();
+        final image = await store.load();
+        await store.save(image.copyWith(
+          contacts: [
+            for (final contact in image.contacts)
+              if (contact.deviceId == peer)
+                contact.copyWith(featureCapabilityVersion: 1,
+                    featureCapabilities: contact.featureCapabilities.where(supported).toList())
+              else
+                contact,
+          ],
+          historyRecovery: const [],
+        ));
+        await receiver.initialize();
+        expect(sibling().featureCapabilities.every(supported), isTrue);
+      }
+
       test('history continuation advances only past the current direct or Saved cursor', () async {
-        final (alice, bob, phone, network, relay, advance) = await linkedPair();
+        final vault = _MemoryVaultStore();
+        final (alice, bob, phone, network, relay, advance) = await linkedPair(aliceVault: vault);
         final me = alice.identity!.deviceId;
         final peer = phone.identity!.deviceId;
         final direct = bob.identity!.deviceId;
         network.blockedPairs.add((alice.identity!.irohEndpointId!, phone.identity!.irohEndpointId!));
         relay.shouldFailStore = (_, _, _, _, _) => true;
+        await legacyHistoryPeer(alice, vault, peer);
         alice.forgetHistoryAsksForTesting();
         alice.askHistoryForTesting(peer);
+        expect(alice.historyRequestIdForTesting(peer, direct), isNull);
         final asked = alice.historyAsksForTesting;
         const at = '2026-01-02T00:00:00Z';
         const start = {'at': at, 'id': 'middle'};
@@ -2191,8 +2224,10 @@ void registerMessengerControllerShard10() {
       }
 
       test('history continuation preserves the direct raw cap across replays', () async {
-        final (alice, bob, phone, _, _, advance) = await linkedPair();
+        final vault = _MemoryVaultStore();
+        final (alice, bob, phone, _, _, advance) = await linkedPair(aliceVault: vault);
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await legacyHistoryPeer(alice, vault, phone.identity!.deviceId);
         final chat = bob.identity!.deviceId;
         final peer = phone.identity!.deviceId;
         alice.forgetHistoryAsksForTesting();
@@ -2210,6 +2245,7 @@ void registerMessengerControllerShard10() {
         }
         final asks = alice.historyAsksForTesting;
         page('b', 1);
+        expect(alice.historyRequestIdForTesting(peer, chat), isNull);
         for (var i = 0; i < 9; i++) {
           page('b', 50);
         }
@@ -6810,7 +6846,9 @@ void registerMessengerControllerShard10() {
             (phone.identity!.irohEndpointId!, alice.identity!.irohEndpointId!),
           ]);
           relay.shouldFailStore = (_, _, _, to, _) => to == peer;
+          await legacyHistoryPeer(alice, vault, peer);
           alice.askHistoryForTesting(peer);
+          expect(alice.historyRequestIdForTesting(peer, chat), isNull);
           await _waitForIroh(
             () => alice.queuedSyncEventsForTesting('history_req', peer).length == 2,
             reason: 'initial requests not held',
@@ -6873,8 +6911,10 @@ void registerMessengerControllerShard10() {
       }
 
       test('history range charges rejected replays until the direct cap', () async {
-        final (alice, bob, phone, _, _, _) = await linkedPair();
+        final vault = _MemoryVaultStore();
+        final (alice, bob, phone, _, _, _) = await linkedPair(aliceVault: vault);
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await legacyHistoryPeer(alice, vault, phone.identity!.deviceId);
         final chat = bob.identity!.deviceId;
         final peer = phone.identity!.deviceId;
         alice.forgetHistoryAsksForTesting();
@@ -6889,6 +6929,7 @@ void registerMessengerControllerShard10() {
           'chat': chat, 'messages': [], 'more': true,
           'cursor': {'at': bound.toIso8601String(), 'id': 'b'},
         });
+        expect(alice.historyRequestIdForTesting(peer, chat), isNull);
         for (var n = 1; n <= 10; n++) {
           expect(alice.importHistoryPageForTesting(peer, {
             'chat': chat, 'messages': List.filled(50, row), 'more': false,
@@ -6900,12 +6941,14 @@ void registerMessengerControllerShard10() {
 
       test('history range drops a page when a retry takes its slot during parsing', () async {
         void Function()? interrupt;
-        final (alice, _, phone, _, _, advance) = await linkedPair(onClock: () {
+        final vault = _MemoryVaultStore();
+        final (alice, _, phone, _, _, advance) = await linkedPair(aliceVault: vault, onClock: () {
           final callback = interrupt;
           interrupt = null;
           callback?.call();
         });
         await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await legacyHistoryPeer(alice, vault, phone.identity!.deviceId);
         final peer = phone.identity!.deviceId;
         alice.forgetHistoryAsksForTesting();
         alice.importHistoryPageForTesting(peer, {
@@ -7130,6 +7173,7 @@ void registerMessengerControllerShard10() {
           'negotiated',
           'malformed range',
           'inbound frame',
+          'inclusive cursor',
           'overlapping scopes',
           if (_historyWindowEnabledForTest) ...[
             'window with older sibling',
@@ -7408,6 +7452,64 @@ void registerMessengerControllerShard10() {
               await receive({...original}..remove('rid'));
               expect(active(), 2);
               await receive(original);
+              expect(active(), 1);
+              return;
+            }
+            if (scenario == 'inclusive cursor') {
+              final at = peer.createdAt.toUtc();
+              Map<String, String> cursor(String id) =>
+                  {'at': at.toIso8601String(), 'id': id};
+              String row(String id, {DateTime? time}) => jsonEncode(ChatMessage(
+                id: id,
+                conversationId: 'self',
+                senderDeviceId: from,
+                recipientDeviceId: from,
+                body: id,
+                outbound: true,
+                state: DeliveryState.delivered,
+                createdAt: time ?? at,
+              ).toJson(forSync: true));
+              final b = row('bound-b');
+              final c = row('bound-c');
+              final a = row('bound-a');
+              String? current() => alice.historyRequestIdForTesting(from, 'saved');
+              Iterable<String> ids() => alice.messagesFor(to)
+                  .where((m) => m.id.startsWith('bound-')).map((m) => m.id);
+              for (final invalid in [
+                [b, c],
+                [c, a],
+                [b, b],
+                [row('bound-b', time: at.add(const Duration(seconds: 1))), b],
+              ]) {
+                await receive({...original, 'messages': invalid, 'more': true,
+                  'cursor': cursor('bound-b')});
+                expect(current(), id);
+                expect(ids(), isEmpty);
+              }
+              await receive({...original, 'messages': [c, b], 'more': true,
+                'cursor': cursor('bound-b')});
+              final next = current();
+              expect(next, isNotNull);
+              expect(next, isNot(id));
+              expect(ids(), unorderedEquals(['bound-c', 'bound-b']));
+              // The producer may use the last row as this page's inclusive
+              // lower bound. That same row is excluded from the next range.
+              await receive({...original, 'rid': next, 'messages': [b, a],
+                'more': true, 'cursor': cursor('bound-a')});
+              expect(current(), next);
+              expect(ids(), unorderedEquals(['bound-c', 'bound-b']));
+              // The producer may also skip an oversized row. Preserve this
+              // legitimate advance with a bounded debit in the checkpoint.
+              await receive({...original, 'rid': next, 'messages': <String>[],
+                'more': true, 'cursor': cursor('bound-a')});
+              final last = current();
+              expect(last, isNotNull);
+              expect(last, isNot(next));
+              await alice.flushPendingChanges();
+              final journal = (await left.load()).historyRecovery.single;
+              final turn = (journal['active'] as List).singleWhere((e) => e['chat'] == 'saved');
+              expect(turn['taken'], 3);
+              await receive({...original, 'rid': last, 'messages': <String>[], 'more': false});
               expect(active(), 1);
               return;
             }
@@ -11469,7 +11571,142 @@ void registerMessengerControllerShard10() {
         expect(vault.full!.completedChunks.length, greaterThan(1));
       });
 
-      test('M33 exhausted receiver holds linked requests until UTC rollover', () async {
+      for (final change in [
+        'pause', 'files', 'revoke', 'delete', 'winner', 'conflict', 'swapped',
+      ]) {
+        test('M33 live linked publication rechecks $change', () async {
+          final root = await Directory.systemTemp.createTemp('live-own-file-');
+          addTearDown(() => root.delete(recursive: true));
+          final disk = _MemoryVaultStore();
+          final (alice, bob, phone, network, _, _) = await linkedPair(
+            aliceVault: disk,
+            aliceAttachmentRoot: () async => root,
+          );
+          final target = alice.identity!.irohEndpointId;
+          var blocks = 0;
+          network.onAttachmentRange = (path, range, dropped) async {
+            if (!dropped && path.$2 == target) blocks++;
+          };
+          final bytes = Uint8List(128 * 1024)..[0] = 43;
+          final done = Completer<TransferSession>();
+          File cacheFor(TransferSession session) => File(p.join(root.path, 'cache',
+              attachmentStorageKey('sha256:${session.attachment.fileHashBase64}')));
+          final afterRename = change == 'files' || change == 'delete' || change == 'swapped';
+          final marker = DateTime.utc(2001);
+          var paid = 0;
+          alice.ownFilePublishingForTesting = (id, promoted) async {
+            if (promoted != afterRename) return;
+            alice.ownFilePublishingForTesting = null;
+            try {
+              final session = (await disk.load()).transferSessions
+                  .singleWhere((s) => s.id == id);
+              expect(session.completedChunks.length, session.attachment.effectiveChunkCount);
+              expect(session.bytesTransferred, session.attachment.sizeBytes);
+              paid = blocks;
+              switch (change) {
+                case 'winner':
+                case 'conflict':
+                case 'swapped':
+                  final cache = cacheFor(session);
+                  await cache.writeAsBytes(
+                    change == 'winner' ? bytes : Uint8List(bytes.length),
+                    flush: true,
+                  );
+                  await cache.setLastModified(marker);
+                case 'pause':
+                  await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+                case 'files':
+                  await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy
+                      .withCategory(SyncCategory.files, SyncAmount.off));
+                case 'revoke':
+                  await alice.revokeAccountDevice(phone.identity!.deviceId);
+                case 'delete':
+                  await alice.deleteMessage(
+                    contact: alice.contacts.singleWhere((c) => c.deviceId == bob.identity!.deviceId),
+                    messageId: session.messageId,
+                  );
+              }
+              Timer.run(() => done.complete(session));
+            } catch (error, stack) {
+              done.completeError(error, stack);
+            }
+          };
+          await phone.sendAttachment(
+            contact: phone.contacts.single,
+            bytes: bytes,
+            fileName: 'publication-$change.bin',
+          );
+          await _waitForIroh(() {
+            unawaited(alice.pollNow());
+            unawaited(phone.pollNow());
+            unawaited(bob.pollNow());
+            return done.isCompleted;
+          }, reason: 'Missing publication boundary for $change');
+          final session = await done.future;
+          final id = session.id;
+          final cache = cacheFor(session);
+          if (change == 'winner') {
+            await _waitForIroh(() => alice.attachmentAvailableLocally(id),
+                reason: 'Uncontested verified copy was not adopted');
+            expect((await cache.lastModified()).toUtc(), marker);
+            expect(alice.attachmentBytesFor(id), bytes);
+            expect(alice.ownSyncStatus().quota!.receivedFile, bytes.length);
+            expect(blocks, paid);
+            return;
+          }
+          final conflict = change == 'conflict' || change == 'swapped';
+          if (conflict) {
+            await _waitForIroh(
+              () => alice.transferSnapshotFor(id)?.error == TransferSession.verifyRetry,
+              reason: 'No retry for a conflicting cache file',
+            );
+          }
+          await alice.flushPendingChanges();
+          expect(alice.attachmentAvailableLocally(id), isFalse);
+          expect(alice.attachmentBytesFor(id), isNull);
+          expect(await alice.attachmentCachePathFor(id), isNull);
+          if (change == 'delete') {
+            expect((await disk.load()).transferSessions.where((s) => s.id == id), isEmpty);
+            expect(alice.messageForAttachment(id), isNull);
+            return;
+          }
+          if (change == 'revoke') {
+            expect(alice.accountDevices?.deviceFor(phone.identity!.deviceId), isNull);
+            return;
+          }
+
+          expect(paid, isPositive);
+          expect(await cache.exists(), afterRename || conflict);
+          expect(await File(p.join(root.path, session.relativePath)).exists(), !afterRename);
+          expect(alice.ownSyncStatus().quota!.receivedFile, bytes.length);
+          if (conflict) {
+            expect(await cache.readAsBytes(), Uint8List(bytes.length));
+            final held = (await disk.load()).transferSessions.singleWhere((s) => s.id == id);
+            expect(held.completedChunks, session.completedChunks);
+            expect(held.bytesTransferred, bytes.length);
+            if (change == 'conflict') {
+              await cache.delete();
+            } else {
+              await cache.writeAsBytes(bytes, flush: true);
+            }
+            alice.retryAttachment(id);
+          } else if (change == 'pause') {
+            await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+          } else {
+            await outboundPrefs(alice, OwnDeviceSyncPrefs.legacy);
+          }
+          await _waitForIroh(() => alice.attachmentAvailableLocally(id),
+              reason: 'No local verification after restoring $change');
+          expect(await File((await alice.attachmentCachePathFor(id))!).readAsBytes(), bytes);
+          expect(alice.attachmentBytesFor(id), bytes);
+          await alice.flushPendingChanges();
+          expect((await disk.load()).transferSessions.where((s) => s.id == id), isEmpty);
+          expect(alice.ownSyncStatus().quota!.receivedFile, bytes.length);
+          expect(blocks, paid);
+        });
+      }
+
+      Future<void> exhaustedReceiver({required bool peers}) async {
         final root = await Directory.systemTemp.createTemp('m33-file-quota-');
         addTearDown(() => root.delete(recursive: true));
         final disk = _HistoryDisk(root);
@@ -11527,7 +11764,11 @@ void registerMessengerControllerShard10() {
           record[1],
           record[2],
           [
-            ['a' * 64, 0, 0, cap, 0],
+            if (peers)
+              for (var i = 0; i < 32; i++)
+                [i.toRadixString(16).padLeft(64, '0'), 1, 0, 0, 0]
+            else
+              ['a' * 64, 0, 0, cap, 0],
           ],
         ]));
         final receiver = await _createController(
@@ -11543,7 +11784,7 @@ void registerMessengerControllerShard10() {
           receiver.dispose();
           await receiver.flushPendingChanges();
         });
-        expect(receiver.ownSyncStatus().quota!.receivedFile, cap);
+        expect(receiver.ownSyncStatus().quota!.receivedFile, peers ? 0 : cap);
         final waits = <(Duration, Timer, void Function())>[];
         addTearDown(() {
           for (final entry in waits) { entry.$2.cancel(); }
@@ -11569,7 +11810,12 @@ void registerMessengerControllerShard10() {
         expect(blocks, 1);
         expect(receiver.ownSyncStatus().quota!.receivedFile, bytes.length);
         expect(phone.ownSyncStatus().quota!.sentFile, bytes.length);
-      });
+      }
+
+      test('M33 exhausted receiver holds linked requests until UTC rollover',
+          () => exhaustedReceiver(peers: false));
+      test('M33 exhausted receiver holds a new peer until UTC rollover',
+          () => exhaustedReceiver(peers: true));
 
       test('M33 late linked block cannot write after its lease was retired', () async {
         final (alice, bob, phone, network, _, _) = await linkedPair();

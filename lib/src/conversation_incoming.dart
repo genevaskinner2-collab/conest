@@ -277,24 +277,23 @@ extension _ConversationIncoming on MessengerController {
     if (message == null || !message.outbound) return;
     var traced = message.routeTrace;
     for (final route in arrivedBy ?? const <MessageRoute>{}) {
-      traced = message
-          .copyWith(routeTrace: traced)
-          .tracedWith(
-            RouteTrace(
-              route: route,
-              mark: MessageRouteMark.confirmed,
-              at: at,
-              signedAt: signedAt,
-              observedAt: observedAt,
-              receiptDeviceId: deviceId,
-              deviceId: group == null ? null : deviceId,
-            ),
-          );
+      traced = message.tracedWith(
+        RouteTrace(
+          route: route,
+          mark: MessageRouteMark.confirmed,
+          at: at,
+          signedAt: signedAt,
+          observedAt: observedAt,
+          receiptDeviceId: deviceId,
+          deviceId: group == null ? null : deviceId,
+        ),
+        prior: traced,
+      );
     }
     final readAt = read && !message.recipientReadAt.containsKey(deviceId)
         ? {...message.recipientReadAt, deviceId: at}
         : null;
-    if (MessengerController._sameTrace(traced, message.routeTrace) &&
+    if (_ConversationTrace._sameTrace(traced, message.routeTrace) &&
         readAt == null) {
       return;
     }
@@ -302,11 +301,6 @@ extension _ConversationIncoming on MessengerController {
       routeTrace: traced,
       recipientReadAt: readAt,
     );
-    _carrySendingTextRow(message, updated);
-    if (group == null) {
-      _upsertMessage(chatId, updated);
-    } else {
-      _upsertGroupMessage(group.groupId, updated);
-    }
+    _writeTrace(chatId, group, message, updated);
   }
 }

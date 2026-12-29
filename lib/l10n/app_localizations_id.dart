@@ -7452,4 +7452,69 @@ class AppLocalizationsId extends AppLocalizations {
   @override
   String get devicesForwardStopHint =>
       'Pesan dan tanda terima dalam antrean penerusan akan dibatalkan. Anda dapat mengizinkan akun lagi nanti.';
+
+  @override
+  String get telegramInviteLink => 'Tautan undangan Telegram';
+
+  @override
+  String get telegramPublicGroup => 'Grup publik';
+
+  @override
+  String get telegramPrivateGroup => 'Grup privat';
+
+  @override
+  String get telegramPublicChannel => 'Kanal publik';
+
+  @override
+  String get telegramPrivateChannel => 'Kanal privat';
+
+  @override
+  String get telegramRequestJoin => 'Minta bergabung';
+
+  @override
+  String get telegramJoinPending =>
+      'Permintaan Anda menunggu persetujuan admin.';
+
+  @override
+  String get telegramJoined => 'Anda telah bergabung dalam obrolan.';
+
+  @override
+  String get telegramJoinUnknown =>
+      'Hasilnya belum bisa dipastikan. Periksa obrolan Telegram Anda sebelum mencoba lagi.';
+
+  @override
+  String get telegramInviteFailed =>
+      'Undangan ini tidak dapat digunakan. Periksa tautan atau minta pengirim memberikan tautan baru.';
+
+  @override
+  String get telegramNewSpoiler => 'Pesan dengan spoiler';
+
+  @override
+  String get telegramAddSpoiler => 'Tambah bagian tersembunyi';
+
+  @override
+  String get telegramSpoilerHint =>
+      'Pratinjau hanya menampilkan bagian yang terlihat. Siapa pun dalam obrolan ini dapat membuka teks tersembunyi.';
+
+  @override
+  String get telegramSpoilerInvalid =>
+      'Periksa setiap bagian tersembunyi dan batas 4.096 karakter. Filter tidak boleh mengubah teks.';
+
+  @override
+  String get telegramJumpDate => 'Lompat ke tanggal';
+
+  @override
+  String get telegramEmptyDate =>
+      'Tidak ada pesan yang tersedia pada tanggal ini.';
+
+  @override
+  String get telegramPhotoAlbum => 'Album foto';
+
+  @override
+  String get telegramAlbumSelection =>
+      'Pilih 2–10 foto berbeda, masing-masing hingga 10 MB. Draf tetap tersimpan di kolom pesan.';
+
+  @override
+  String get telegramAlbumUnconfirmed =>
+      'Sebagian foto mungkin sudah terkirim. Periksa obrolan sebelum mengirim lagi.';
 }

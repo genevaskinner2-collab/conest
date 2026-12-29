@@ -62,13 +62,15 @@ abstract final class TelegramWaveform {
   }
 }
 
-/// One generated transfer at a time for this login. Read only the chosen
+typedef TelegramUploadInput = ({String path, String name, FileStat snapshot});
+
+/// One generated send at a time for this login. Read only the chosen
 /// handle. No paths supplied by TDLib are used for file I/O.
 final class TelegramGeneratedUploads {
   TelegramGeneratedUploads(this.engine);
   final TdEngine engine;
-  _Upload? _active;
-  int? get activeChat => _active?.chatId;
+  List<_Upload>? _active;
+  int? get activeChat => _active?.first.chatId;
   static const _voice = 'conest-voice-';
   static const _file = 'conest-file-';
   static const _timeout = Duration(seconds: 45);
@@ -135,6 +137,17 @@ final class TelegramGeneratedUploads {
     required bool Function() current,
     required Future<void> Function(Map<String, Object?> source) submit,
   }) {
+    _validateName(name);
+    return _generate(
+      chatId: chatId,
+      path: path,
+      name: name,
+      current: current,
+      submit: submit,
+    );
+  }
+
+  static void _validateName(String name) {
     if (name.trim().isEmpty ||
         name == '.' ||
         name == '..' ||
@@ -142,12 +155,35 @@ final class TelegramGeneratedUploads {
         RegExp(r'[\\/:\x00-\x1f\x7f]').hasMatch(name)) {
       throw ArgumentError('Invalid Telegram filename.');
     }
-    return _generate(
+  }
+
+  /// A bounded batch with individual, non-reusable conversion identities.
+  /// No generation is accepted until every selected handle is verified.
+  Future<TelegramDelivery> album({
+    required List<TelegramUploadInput> files,
+    required int chatId,
+    required bool Function() current,
+    required Future<TelegramDelivery> Function(
+      List<Map<String, Object?>> sources,
+    )
+    submit,
+  }) {
+    if (files.length < 2 || files.length > 10) {
+      throw ArgumentError('Invalid photo count.');
+    }
+    for (final file in files) {
+      _validateName(file.name);
+    }
+    return _generateMany(
+      inputs: [
+        for (final file in files)
+          (path: file.path, name: file.name, snapshot: file.snapshot),
+      ],
       chatId: chatId,
-      path: path,
-      name: name,
       current: current,
       submit: submit,
+      accepted: (result) =>
+          result == TelegramDelivery.pending || result == TelegramDelivery.sent,
     );
   }
 
@@ -158,106 +194,153 @@ final class TelegramGeneratedUploads {
     int? voiceSize,
     required bool Function() current,
     required Future<T> Function(Map<String, Object?> source) submit,
+  }) => _generateMany(
+    inputs: [(path: path, name: name, snapshot: null)],
+    voiceSize: voiceSize,
+    chatId: chatId,
+    current: current,
+    submit: (sources) => submit(sources.single),
+  );
+
+  Future<T> _generateMany<T>({
+    required List<({String path, String name, FileStat? snapshot})> inputs,
+    required int chatId,
+    int? voiceSize,
+    required bool Function() current,
+    required Future<T> Function(List<Map<String, Object?>> sources) submit,
+    bool Function(T result)? accepted,
   }) async {
     if (!current() || _active != null) {
       throw StateError('Telegram upload unavailable.');
     }
     final random = Random.secure();
-    final nonce = base64UrlEncode(
-      List.generate(18, (_) => random.nextInt(256)),
-    );
-    final job = _Upload(
-      (voiceSize == null ? _file : _voice) + nonce,
-      current,
-      chatId,
-    );
-    _active = job;
+    final prefix = voiceSize == null ? _file : _voice;
+    final jobs = _active = [
+      for (var i = 0; i < inputs.length; i++)
+        _Upload(
+          prefix +
+              base64UrlEncode(List.generate(18, (_) => random.nextInt(256))),
+          current,
+          chatId,
+        ),
+    ];
     try {
-      final file = File(path);
-      if (await FileSystemEntity.type(file.path, followLinks: false) !=
-              FileSystemEntityType.file ||
-          !_valid(job)) {
-        throw StateError('Attachment unavailable.');
-      }
-      final handle = await file.open();
-      job.handle = handle;
-      final size = await handle.length();
-      if (size <= 0 || size > 0x1fffffffffffff || !_valid(job)) {
-        throw StateError('Invalid attachment.');
-      }
-      if (voiceSize != null) {
-        if (voiceSize != size ||
-            ascii.decode(await handle.read(4), allowInvalid: true) != 'OggS') {
-          throw StateError('Recording changed.');
+      final sources = <Map<String, Object?>>[];
+      for (final (i, input) in inputs.indexed) {
+        final job = jobs[i];
+        final file = File(input.path);
+        if (await FileSystemEntity.type(file.path, followLinks: false) !=
+                FileSystemEntityType.file ||
+            !_valid(job)) {
+          throw StateError('Attachment unavailable.');
         }
-        await handle.setPosition(0);
+        final handle = await file.open();
+        job.handle = handle;
+        final size = await handle.length();
+        if (size <= 0 || size > 0x1fffffffffffff || !_valid(job)) {
+          throw StateError('Invalid attachment.');
+        }
+        if (input.snapshot case final prior?) {
+          final fresh = await file.stat();
+          if (size != prior.size ||
+              size > 10 * 1024 * 1024 ||
+              fresh.type != FileSystemEntityType.file ||
+              fresh.size != size ||
+              fresh.modified != prior.modified ||
+              fresh.changed != prior.changed) {
+            throw StateError('Photo changed.');
+          }
+        }
+        if (voiceSize != null) {
+          if (voiceSize != size ||
+              ascii.decode(await handle.read(4), allowInvalid: true) !=
+                  'OggS') {
+            throw StateError('Recording changed.');
+          }
+          await handle.setPosition(0);
+        }
+        if (!_valid(job)) throw StateError('Telegram upload retired.');
+        sources.add({
+          '@type': 'inputFileGenerated',
+          'original_path': input.name,
+          'conversion': job.conversion,
+          'expected_size': size,
+        });
       }
-      if (!_valid(job)) throw StateError('Telegram upload retired.');
-      job.size = size;
-      final result = await submit({
-        '@type': 'inputFileGenerated',
-        'original_path': name,
-        'conversion': job.conversion,
-        'expected_size': size,
-      });
-      // Bound the wait for TDLib to request the file. After that, each
-      // write has its own deadline so larger documents can make progress.
-      if (!await job.started.future.timeout(_timeout, onTimeout: () => false) ||
-          !await job.done.future) {
-        throw StateError('Telegram file generation failed.');
+      for (final (i, job) in jobs.indexed) {
+        job.size = sources[i]['expected_size'] as int;
       }
+      final result = await submit(sources);
+      if (accepted != null && !accepted(result)) return result;
+      // A stopped or rejected slot cancels the rest immediately. TDLib
+      // may schedule the files in any order.
+      await Future.wait([
+        for (final job in jobs) _completed(job),
+      ], eagerError: true);
       return result;
     } finally {
-      if (identical(_active, job)) {
+      if (identical(_active, jobs)) {
         _active = null;
-        if (!job.stopped && !job.finishing && job.id != null) {
-          job.stopped = true;
-          unawaited(_finish(job.id!, false));
-        }
+        _cancel(jobs);
       }
-      job.cancel();
-      // A file read already in flight must settle before closing the handle.
-      try {
-        await job.reading;
-      } finally {
-        await job.handle?.close();
-      }
+      // Settle all outstanding local reads before releasing owned copies.
+      await Future.wait([for (final job in jobs) _close(job)]);
+    }
+  }
+
+  Future<void> _completed(_Upload job) async {
+    if (!await job.started.future.timeout(_timeout, onTimeout: () => false) ||
+        !await job.done.future) {
+      throw StateError('Telegram file generation failed.');
+    }
+  }
+
+  static Future<void> _close(_Upload job) async {
+    try {
+      await job.reading;
+    } finally {
+      await job.handle?.close();
     }
   }
 
   bool _valid(_Upload job) =>
-      identical(_active, job) && !job.done.isCompleted && job.current();
+      _active?.contains(job) == true && !job.done.isCompleted && job.current();
+
+  void _cancel(List<_Upload> jobs) {
+    for (final job in jobs) {
+      if (job.stopped || job.finishing || job.done.isCompleted) continue;
+      job.stopped = true;
+      job.cancel();
+      if (job.id != null) unawaited(_finish(job.id!, false));
+    }
+  }
 
   /// Revoke immediately. A later grant must not resume a canceled send,
   /// including one waiting on a TDLib write acknowledgement.
   void checkCurrent() {
-    final job = _active;
-    if (job == null ||
-        job.stopped ||
-        job.finishing ||
-        job.done.isCompleted ||
-        job.current()) {
-      return;
-    }
-    job.stopped = true;
-    job.cancel();
-    if (job.id != null) unawaited(_finish(job.id!, false));
+    final jobs = _active;
+    if (jobs != null && !jobs.first.current()) _cancel(jobs);
   }
 
   void retire() {
-    _active?.stopped = true;
-    _active?.cancel();
+    final jobs = _active;
     _active = null;
+    if (jobs == null) return;
+    for (final job in jobs) {
+      job.stopped = true;
+      job.cancel();
+    }
   }
 
   void observe(Map<String, dynamic> update) {
-    final job = _active;
     final id = tdDecimalInt(update['generation_id']);
     if (id == null || id == 0) return;
+    final jobs = _active;
+    final previous = jobs?.where((entry) => entry.id == id).firstOrNull;
     if (update['@type'] == 'updateFileGenerationStop') {
-      if (job?.id == id && !job!.finishing) {
-        job.stopped = true;
-        job.cancel();
+      if (previous != null && !previous.finishing) {
+        previous.stopped = true;
+        previous.cancel();
       }
       return;
     }
@@ -266,12 +349,9 @@ final class TelegramGeneratedUploads {
         (!token.startsWith(_voice) && !token.startsWith(_file))) {
       return;
     }
-    if (job?.id == id) return;
-    if (job == null ||
-        job.conversion != token ||
-        job.id != null ||
-        job.size == 0 ||
-        !_valid(job)) {
+    if (previous != null) return;
+    final job = jobs?.where((entry) => entry.conversion == token).singleOrNull;
+    if (job == null || job.id != null || job.size == 0 || !_valid(job)) {
       // A restarted or retired session cannot replay a previous preview.
       unawaited(_finish(id, false));
       return;

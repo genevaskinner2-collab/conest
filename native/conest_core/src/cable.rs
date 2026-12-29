@@ -95,6 +95,63 @@ pub fn endpoint(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectCheck {
+    Idle,
+    Pending,
+    Cooling,
+    Offline,
+    Reachable,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectRecovery {
+    Keep,
+    Probe,
+    Switch,
+    Demote,
+}
+
+/// Count every failed PUT, including concurrent failures observed while
+/// one TCP check was pending. A listening port does not prove the peer
+/// is accepting file blocks.
+pub fn direct_recovery(failures: u32, check: DirectCheck) -> DirectRecovery {
+    if failures < 2 {
+        return DirectRecovery::Keep;
+    }
+    match check {
+        DirectCheck::Pending | DirectCheck::Cooling => DirectRecovery::Keep,
+        DirectCheck::Offline => DirectRecovery::Demote,
+        DirectCheck::Idle => DirectRecovery::Probe,
+        DirectCheck::Reachable if failures < 4 => DirectRecovery::Keep,
+        DirectCheck::Reachable | DirectCheck::Unreachable => DirectRecovery::Switch,
+    }
+}
+
+#[test]
+fn joined_failures_still_count_when_the_probe_returns() {
+    use DirectCheck::*;
+    use DirectRecovery::*;
+    for n in 0..=8 {
+        assert_eq!(direct_recovery(n, Pending), Keep);
+        assert_eq!(direct_recovery(n, Cooling), Keep);
+        assert_eq!(direct_recovery(n, Idle), if n < 2 { Keep } else { Probe });
+        assert_eq!(
+            direct_recovery(n, Offline),
+            if n < 2 { Keep } else { Demote }
+        );
+        assert_eq!(
+            direct_recovery(n, Reachable),
+            if n < 4 { Keep } else { Switch }
+        );
+        assert_eq!(
+            direct_recovery(n, Unreachable),
+            if n < 2 { Keep } else { Switch }
+        );
+    }
+}
+
 /// Only a consecutive run retires a proved address. The last failure
 /// requests discovery on that interface, respecting the shared cooldown.
 pub fn outcome(failures: u8, success: bool, since_ping_us: Option<i64>) -> u8 {

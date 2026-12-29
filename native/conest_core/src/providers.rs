@@ -144,9 +144,72 @@ pub fn relay_destinations(
     ))
 }
 
+/// Prefer a saved, still verifiable route within its existing priority
+/// class. A saved local-only route cannot displace a shared server. The
+/// server/address distinction and retry rotation are unchanged.
+pub fn resume_pair(
+    count: u32,
+    shared: u64,
+    reusable: u64,
+    aliases: Option<u64>,
+    failures: u64,
+) -> Option<(u32, Option<u32>)> {
+    if !(1..=63).contains(&count) || (shared | reusable | aliases.unwrap_or(0)) >> count != 0 {
+        return None;
+    }
+    let mut order = [0_u32; 63];
+    let mut rank = 0;
+    let mut ranked_aliases = 0;
+    let all = (1_u64 << count) - 1;
+    for class in [shared, all ^ shared] {
+        for mut group in [class & reusable, class & !reusable] {
+            while group != 0 {
+                let i = group.trailing_zeros();
+                order[rank] = i;
+                if aliases.unwrap_or(0) & (1 << i) != 0 {
+                    ranked_aliases |= 1 << rank;
+                }
+                rank += 1;
+                group &= group - 1;
+            }
+        }
+    }
+    let ranked_shared = (1_u64 << shared.count_ones()) - 1;
+    let (first, second) = if aliases.is_some() {
+        relay_destinations(count, ranked_shared, ranked_aliases, failures)?
+    } else {
+        shared_pair(count, ranked_shared, failures)?
+    };
+    Some((order[first as usize], second.map(|i| order[i as usize])))
+}
+
 #[cfg(test)]
 mod pair_tests {
-    use super::{relay_destinations, relay_pair, shared_pair};
+    use super::{relay_destinations, relay_pair, resume_pair, shared_pair};
+
+    #[test]
+    fn saved_destinations_only_break_ties_and_retain_their_aliases() {
+        assert_eq!(resume_pair(5, 0, 8, Some(0), 0), Some((3, Some(0))));
+        assert_eq!(resume_pair(5, 6, 8, Some(0), 0), Some((1, Some(2))));
+        assert_eq!(resume_pair(5, 6, 12, None, 0), Some((2, Some(1))));
+        assert_eq!(resume_pair(5, 0, 8, Some(8), 1), Some((3, Some(0))));
+        assert_eq!(resume_pair(5, 0, 8, Some(2), 1), Some((1, Some(2))));
+        assert_eq!(resume_pair(63, 0, 1 << 62, None, 0), Some((62, Some(0))));
+        for n in 1..=6 {
+            for shared in 0..1_u64 << n {
+                for turn in 0..=u64::from(n) {
+                    assert_eq!(
+                        resume_pair(n, shared, 0, None, turn),
+                        shared_pair(n, shared, turn)
+                    );
+                    assert_eq!(
+                        resume_pair(n, shared, 0, Some(1), turn),
+                        relay_destinations(n, shared, 1, turn)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn failed_servers_rotate_but_an_available_alias_has_one_retry() {
@@ -300,6 +363,41 @@ pub enum RelayDispatch {
     Initial,
     Stalled,
     Wait(u64),
+}
+
+/// The relay's v1 scope is a bit set. Messages-only registrations must
+/// never occupy a file destination. The relay still verifies the actual
+/// token and its current server-side quota on every mutation.
+pub fn mutation_window_us(
+    scope: u8,
+    expiry_us: u64,
+    now_us: u64,
+    requested_us: u64,
+) -> Option<u64> {
+    const BLOBS: u8 = 2;
+    if scope & BLOBS == 0 || expiry_us > 8_640_000_000_000_000_000 || requested_us == 0 {
+        return None;
+    }
+    let remaining = expiry_us.checked_sub(now_us)?;
+    (remaining > 0).then_some(requested_us.min(remaining))
+}
+
+#[test]
+fn file_commands_require_explicit_scope_and_cannot_outlive_a_grant() {
+    for scope in 0..=u8::MAX {
+        let allowed = scope & 2 != 0;
+        assert_eq!(
+            mutation_window_us(scope, 20000, 19000, 5000),
+            allowed.then_some(1000)
+        );
+        assert_eq!(
+            mutation_window_us(scope, 20000, 19000, 100),
+            allowed.then_some(100)
+        );
+        assert_eq!(mutation_window_us(scope, 20, 20, 100), None);
+        assert_eq!(mutation_window_us(scope, 20, 30, 100), None);
+        assert_eq!(mutation_window_us(scope, u64::MAX, 1, 100), None);
+    }
 }
 
 /// Decide when to leave a relay copy after the initial grace period.

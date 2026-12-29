@@ -15,6 +15,8 @@ import 'network_chat_sources.dart' show NetworkChat;
 import 'route_visibility.dart';
 
 part 'discord_export.dart';
+part 'discord_invite.dart';
+part 'discord_member_checks.dart';
 part 'discord_offline_servers.dart';
 part 'discord_picture.dart';
 
@@ -715,7 +717,7 @@ class _DirectoryScreen extends StatefulWidget {
 
 enum _LinkFilter { public, activity, friends, revoked }
 
-enum _DirectoryPage { servers, access, links }
+enum _DirectoryPage { servers, access, links, checks }
 
 class _DirectoryScreenState extends State<_DirectoryScreen> {
   final _query = TextEditingController();
@@ -727,6 +729,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     super.initState();
     _retired = widget.selected?.call() == false;
     _selected = widget.initial;
+    _snapshot = widget.account.directory;
     widget.view?.addListener(_retire);
   }
 
@@ -749,6 +752,8 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   DiscordPrivilege? _privilege;
   bool _switching = false;
   bool _export = false;
+  bool _invite = false;
+  DiscordDirectory? _snapshot;
   DiscordGuild? _selected;
   DiscordMembership? _membership;
   _DirectoryPage _page = _DirectoryPage.servers;
@@ -853,8 +858,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   void _back() {
     _linkSearch.clear();
     setState(() {
+      if (_page != _DirectoryPage.checks || _selected == null) {
+        _page = _DirectoryPage.servers;
+      }
       _selected = null;
-      _page = _DirectoryPage.servers;
       _access = null;
       _filter = null;
       _linkQuery = '';
@@ -870,6 +877,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         widget.account.busy ||
         _selected != null ||
         _page == _DirectoryPage.links ||
+        _page == _DirectoryPage.checks ||
         widget.account.retryAt != null ||
         !widget.account.canReviewAccess) {
       return;
@@ -886,6 +894,9 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
 
   Future<void> _connections(DiscordDirectory directory) async {
     if (!_visible ||
+        _selected != null ||
+        _page == _DirectoryPage.checks ||
+        _page == _DirectoryPage.access ||
         !identical(directory, widget.account.directory) ||
         widget.account.busy ||
         widget.account.retryAt != null) {
@@ -901,6 +912,30 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     }
   }
 
+  void _openChecked(
+    DiscordDirectory data,
+    DiscordGuild guild,
+    DiscordMembership sample,
+  ) {
+    final account = widget.account;
+    if (!_visible ||
+        _page != _DirectoryPage.checks ||
+        _selected != null ||
+        account.busy ||
+        sample.guildId != guild.id ||
+        account
+                .checkedMemberships(widget.owner, data)
+                ?.entries
+                .contains(sample) !=
+            true) {
+      return;
+    }
+    setState(() {
+      _selected = guild;
+      _membership = sample;
+    });
+  }
+
   Future<void> _details(
     DiscordDirectory directory,
     DiscordGuild guild, {
@@ -908,6 +943,8 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   }) async {
     if (!_visible ||
         !identical(directory, widget.account.directory) ||
+        ((_page != _DirectoryPage.servers || refresh) &&
+            !identical(_selected, guild)) ||
         widget.account.busy) {
       return;
     }
@@ -954,6 +991,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
       final data = account.directory;
       if (!_current || data == null) {
         _retired = true;
+        _snapshot = null;
         _selected = null;
         _membership = null;
         _access = null;
@@ -965,6 +1003,32 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           body: const Center(
             child: Text('This account is no longer available.'),
           ),
+        );
+      }
+      if (!identical(_snapshot, data)) {
+        // A refresh in another route invalidates every nested snapshot,
+        // even for the same Discord user.
+        _snapshot = data;
+        _selected = null;
+        _membership = null;
+        _access = null;
+        _accounts = null;
+        _page = _DirectoryPage.servers;
+        _export = false;
+        _invite = false;
+      }
+      if (_invite) {
+        return _InviteScreen(
+          key: ObjectKey(data),
+          account: account,
+          owner: widget.owner,
+          directory: data,
+          visible: () =>
+              _visible && _invite && identical(account.directory, data),
+          open: widget.controller.openExternalUrl,
+          close: () {
+            if (_visible && _invite) setState(() => _invite = false);
+          },
         );
       }
       if (_export) {
@@ -992,6 +1056,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
               _DirectoryPage.access => 'Authorized app',
               _DirectoryPage.links => 'Linked accounts',
               _DirectoryPage.servers => guild?.name ?? 'Discord',
+              _DirectoryPage.checks => guild?.name ?? 'Recently checked',
             }, overflow: TextOverflow.ellipsis),
             leading: root || widget.initial != null
                 ? null
@@ -1020,28 +1085,29 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                   icon: const Icon(Icons.settings_outlined),
                   onPressed: _settings,
                 ),
-              IconButton(
-                tooltip: 'Refresh',
-                icon: const Icon(Icons.refresh),
-                onPressed: account.busy || account.retryAt != null
-                    ? null
-                    : () {
-                        if (!_visible ||
-                            account.retryAt != null ||
-                            !identical(data, account.directory)) {
-                          return;
-                        }
-                        if (_page == _DirectoryPage.access) {
-                          _review(data);
-                        } else if (_page == _DirectoryPage.links) {
-                          _connections(data);
-                        } else if (guild == null) {
-                          account.refresh(data);
-                        } else {
-                          _details(data, guild, refresh: true);
-                        }
-                      },
-              ),
+              if (_page != _DirectoryPage.checks || guild != null)
+                IconButton(
+                  tooltip: 'Refresh',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: account.busy || account.retryAt != null
+                      ? null
+                      : () {
+                          if (!_visible ||
+                              account.retryAt != null ||
+                              !identical(data, account.directory)) {
+                            return;
+                          }
+                          if (_page == _DirectoryPage.access) {
+                            _review(data);
+                          } else if (_page == _DirectoryPage.links) {
+                            _connections(data);
+                          } else if (guild == null) {
+                            account.refresh(data);
+                          } else {
+                            _details(data, guild, refresh: true);
+                          }
+                        },
+                ),
             ],
           ),
           body: SafeArea(
@@ -1067,6 +1133,16 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                   child: switch (_page) {
                     _DirectoryPage.links => _links(data),
                     _DirectoryPage.access => _accessInfo(data),
+                    _DirectoryPage.checks =>
+                      guild != null
+                          ? _server(guild)
+                          : _MemberChecks(
+                              account: account,
+                              directory: data,
+                              owner: widget.owner,
+                              open: (server, sample) =>
+                                  _openChecked(data, server, sample),
+                            ),
                     _DirectoryPage.servers =>
                       guild == null ? _list(data) : _server(guild),
                   },
@@ -1348,6 +1424,22 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
             icon: const Icon(Icons.verified_user_outlined),
             label: const Text('Review authorized app'),
           ),
+        if (widget.account.canViewChecks)
+          TextButton.icon(
+            key: const ValueKey('discord-member-checks'),
+            onPressed: widget.account.busy
+                ? null
+                : () {
+                    if (_visible &&
+                        _selected == null &&
+                        _page == _DirectoryPage.servers &&
+                        identical(data, widget.account.directory)) {
+                      setState(() => _page = _DirectoryPage.checks);
+                    }
+                  },
+            icon: const Icon(Icons.history),
+            label: const Text('Recently checked memberships'),
+          ),
         if (DiscordDirectory.features.localExport)
           TextButton.icon(
             key: const ValueKey('discord-export'),
@@ -1363,6 +1455,22 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                   },
             icon: const Icon(Icons.folder_open_outlined),
             label: const Text('Browse my exported messages'),
+          ),
+        if (widget.account.canReviewInvites)
+          TextButton.icon(
+            key: const ValueKey('discord-invite'),
+            onPressed: widget.account.busy
+                ? null
+                : () {
+                    if (_visible &&
+                        _selected == null &&
+                        _page == _DirectoryPage.servers &&
+                        identical(data, widget.account.directory)) {
+                      setState(() => _invite = true);
+                    }
+                  },
+            icon: const Icon(Icons.link_outlined),
+            label: const Text('Review a server invite'),
           ),
         if (data.locale case final locale?) Text('Discord language · $locale'),
         if (data.created case final created?)

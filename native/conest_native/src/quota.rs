@@ -132,6 +132,63 @@ pub extern "C" fn conest_sync_quota_v1(
     .map_or(-1, |v| v as i64)
 }
 
+/// Non-consuming file request preview. Bits 0 and 1 mark a valid clock
+/// and provisional totals. Bits 2 and 3 encode available/pending/full slots.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_quota_pull_v1(
+    flags: i64,
+    day: i64,
+    now_ms: i64,
+    shared: i64,
+    bytes: i64,
+) -> i64 {
+    use conest_core::quota::{FilePull, PeerSlot};
+    if !(0..12).contains(&flags)
+        || !(-1..=MAX_DAY).contains(&day)
+        || !(0..=MAX_DAY * 86_400_000).contains(&now_ms)
+        || shared < 0
+        || bytes <= 0
+    {
+        return -2;
+    }
+    let peer = match flags >> 2 {
+        0 => PeerSlot::Available,
+        1 => PeerSlot::Pending,
+        _ => PeerSlot::Occupied,
+    };
+    FilePull {
+        day: u32::try_from(day).ok(),
+        shared: shared as u64,
+        peer,
+        clock_ready: flags & 1 != 0,
+        settling: flags & 2 != 0,
+    }
+    .delay_ms(bytes as u64, now_ms as u64)
+    .map_or(-2, |wait| wait as i64)
+}
+
+#[test]
+fn file_preview_cannot_bypass_an_occupied_peer_table() {
+    use conest_sync_quota_pull_v1 as pull;
+    let cap = 1 << 30;
+    assert_eq!(pull(1, 0, 0, cap - 1, 1), 0);
+    assert_eq!(pull(1, 0, 0, cap, 1), 86_400_000);
+    assert_eq!(pull(0, 0, 0, 0, 1), 86_400_000);
+    assert_eq!(pull(3, 0, 0, cap, 1), 30_000);
+    assert_eq!(pull(9, 0, 0, 0, 1), 86_400_000);
+    assert_eq!(pull(5, 0, 0, 0, 1), 30_000);
+    assert_eq!(pull(9, 0, 86_400_000, cap, 1), 0);
+    for invalid in [-1, 12, i64::MAX] {
+        assert_eq!(pull(invalid, 0, 0, 0, 1), -2);
+    }
+    assert_eq!(pull(1, -2, 0, 0, 1), -2);
+    assert_eq!(pull(1, 0, -1, 0, 1), -2);
+    assert_eq!(pull(1, 0, i64::MAX, 0, 1), -2);
+    assert_eq!(pull(1, 0, 0, -1, 1), -2);
+    assert_eq!(pull(1, 0, 0, cap + 1, 1), -2);
+    assert_eq!(pull(1, 0, 0, 0, 0), -2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::conest_sync_quota_v1 as admit;

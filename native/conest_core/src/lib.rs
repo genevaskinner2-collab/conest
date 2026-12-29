@@ -27,6 +27,7 @@ pub mod owner_projection;
 pub mod providers;
 pub mod quota;
 pub mod receipts;
+pub mod route_evidence;
 pub mod route_lifecycle;
 pub mod saved_recovery;
 pub mod scheduled;

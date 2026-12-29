@@ -47,6 +47,26 @@ void main() {
     left.uploads[key] = hashes.toSet();
     left.noteExpiry(key, 100);
     final resume = RelayUploadResume(left);
+    final other = [
+      for (final host in ['b', 'c'])
+        PeerEndpoint(kind: PeerRouteKind.relay, host: host, port: 1),
+    ];
+    RelayUploadPlan plan(
+      int time,
+      List<PeerEndpoint> shared, [
+      String pin = 'pin',
+    ]) => RelayUploadPlan(
+      [...other, relay],
+      (route) => route == relay ? pin : route.host,
+      peerHints: shared,
+      priorFailures: 0,
+      reusable: (route, key) => resume.canProbe(route, key, time),
+    );
+    expect(plan(99, const []).primaries.first, relay);
+    expect(plan(99, other).primaries, other.toSet());
+    expect(plan(99, [other.last]).primaries.toList(), [other.last, relay]);
+    expect(plan(99, const [], 'other').primaries, other.toSet());
+    expect(plan(100, const []).primaries, other.toSet());
     var now = 5;
     var live = true;
     final sizes = <int>[];
@@ -130,6 +150,10 @@ void main() {
             ..noteExpiry(key, 100)
             ..note(key, hash);
       var probes = 0;
+      final bound = RelayUploadResume(left, saved: stored);
+      expect(bound.canProbe(first, 'pin', 1), isTrue);
+      expect(bound.canProbe(moved, 'pin', 1), isFalse);
+      expect(RelayUploadResume(left).canProbe(first, 'pin', 1), isFalse);
       Future<int?> resume(Map saved, PeerEndpoint relay) =>
           RelayUploadResume(left, saved: saved).confirmed(
             relay: relay,
@@ -150,6 +174,74 @@ void main() {
       expect(probes, 0);
       expect(await resume(stored, first), 100);
       expect(probes, 1);
+
+      const current = PeerEndpoint(
+        kind: PeerRouteKind.relay,
+        host: 'b',
+        port: 444,
+      );
+      final replacement = BlobAnnouncement(
+        attachmentId: offer.attachmentId,
+        relays: [current.routeKey],
+        blobHashes: offer.blobHashes,
+        plainHashes: offer.plainHashes,
+        readSecret: offer.readSecret,
+      );
+      final proof = replacement.replacedCopies(
+        bound,
+        {current: 'second'},
+        10,
+        (_) => true,
+      );
+      expect(proof['replacedCopies'], hasLength(1));
+      expect(jsonEncode(proof), isNot(contains(first.path!)));
+      expect(replacement.toJson(), isNot(contains('replacedCopies')));
+      expect(
+        replacement.replacedCopies(bound, {current: 'pin'}, 10, (_) => true),
+        isEmpty,
+      );
+      expect(
+        replacement.replacedCopies(
+          bound,
+          {current: 'second'},
+          100,
+          (_) => true,
+        ),
+        isEmpty,
+      );
+      expect(
+        replacement.replacedCopies(
+          bound,
+          {current: 'second'},
+          10,
+          (_) => false,
+        ),
+        isEmpty,
+      );
+      Set<String>? reclaim({
+        String peer = 'peer',
+        String pin = 'pin',
+        PeerEndpoint? endpoint,
+        int now = 10,
+      }) {
+        final detached = LeftBlobs(peerDeviceId: peer, relays: {});
+        replacement.restoreReplacedCopies(
+          detached,
+          proof,
+          [endpoint ?? first],
+          (_) => pin,
+          now,
+        );
+        return detached.uploads[key];
+      }
+
+      expect(reclaim(), {hash});
+      expect(reclaim(pin: 'new'), isNull);
+      expect(reclaim(peer: 'new'), isNull);
+      expect(reclaim(endpoint: moved), isNull);
+      expect(reclaim(now: 100), isNull);
+      (proof['replacedCopies'] as Map)[key]['until'] = 101;
+      expect(reclaim(), isNull);
     },
   );
 
@@ -496,6 +588,7 @@ void main() {
       expect(first.primaries, {hidden, b});
       expect(first.fallback, {hidden: a});
       expect(first.pins, {hidden: 'a', a: 'a', b: 'b'});
+      expect(first.standby, isNull);
       final retry = plan(1);
       expect(retry.primaries, {a, b});
       expect(retry.fallback, {a: hidden});
@@ -543,6 +636,19 @@ void main() {
     expect(select(1, mixed), {relays[0], relays[2]});
     expect(select(2, mixed), {relays[1], relays[4]});
     expect(select(3, mixed), {relays[3], relays[2]});
+
+    RelayUploadPlan plan(int attempt, List<PeerEndpoint> shared) =>
+        RelayUploadPlan(
+          relays,
+          (route) => route.host,
+          peerHints: shared,
+          priorFailures: attempt,
+        );
+    final first = plan(0, const []);
+    expect(first.standby!.primaries, {relays[2], relays[3]});
+    expect(first.standby!.standby, isNull);
+    expect(plan(0, mixed).standby!.primaries, {relays[0]});
+    expect(plan(1, mixed).standby, isNull);
   });
 
   test(
@@ -634,7 +740,12 @@ void main() {
         a: {'first', 'second'},
       });
       partial.include(upload(pin: 'new')..note(b, 'wrong'));
-      partial.include(upload()..note(b, 'original'));
+      partial.include(
+        upload()
+          ..note(b, 'original')
+          ..noteExpiry(b, 127),
+      );
+      expect(partial.expiryOf(b), 127);
       expect(partial.uploads, {
         b: {'attempted', 'original'},
       });

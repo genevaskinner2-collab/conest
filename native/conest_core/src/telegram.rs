@@ -117,6 +117,27 @@ pub fn unread_context(chat: i64, marker: i64, rows: &[[i64; 3]]) -> Option<(u32,
     context_window(chat, marker, rows, true)
 }
 
+/// Return the last searchable second of an explicit local calendar day.
+/// The adjacent midnights account for daylight saving transitions. A
+/// lookup earlier than the requested day is empty, never a substitute.
+/// A zero message timestamp prepares a lookup before receiving a row.
+pub fn date_context(start: i64, next: i64, now: i64, message_time: i64) -> i64 {
+    let last = i64::from(i32::MAX);
+    if !(1..=last).contains(&start)
+        || !(start + 20 * 3600..=start + 28 * 3600).contains(&next)
+        || !(start..=last).contains(&now)
+        || message_time < 0
+    {
+        return -1;
+    }
+    let through = now.min(next - 1);
+    match message_time {
+        t if t > through => -1,
+        t if t > 0 && t < start => 0,
+        _ => through,
+    }
+}
+
 fn context_window(
     chat: i64,
     anchor: i64,
@@ -181,6 +202,55 @@ pub fn recovery(state: u8, event: u8, elapsed_ms: u32) -> u8 {
         (_, 3..=5) => state,
         _ => 0,
     }
+}
+
+/// Build the entity ranges for an explicit spoiler composer. Sections
+/// alternate between optional public and required hidden text. A single
+/// newline separates each nonempty pair. Replace the consumed lengths
+/// in place with offset/length pairs in TDLib's UTF-16 units.
+pub fn spoiler_create(text: &[u16], sections: &mut [u32]) -> Option<usize> {
+    if !(1..=4096).contains(&text.len())
+        || !(3..=17).contains(&sections.len())
+        || sections.len().is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut at = 0;
+    for i in 0..sections.len() {
+        let n = sections[i] as usize;
+        if n == 0 {
+            if i % 2 == 1 {
+                return None;
+            }
+            continue;
+        }
+        if at != 0 {
+            if text.get(at) != Some(&10) {
+                return None;
+            }
+            at += 1;
+        }
+        let end = at.checked_add(n)?;
+        let part = text.get(at..end)?;
+        let mut visible = false;
+        for result in char::decode_utf16(part.iter().copied()) {
+            let c = result.ok()?;
+            if c.is_control() && c != '\n'
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                return None;
+            }
+            visible |= !c.is_whitespace();
+        }
+        if !visible {
+            return None;
+        }
+        if i % 2 == 1 {
+            sections[i - 1] = at as u32;
+        }
+        at = end;
+    }
+    (at == text.len()).then_some(sections.len() / 2)
 }
 
 pub const MAX_CHATS: usize = 3000;
@@ -371,6 +441,45 @@ pub enum Delivery {
     Failed = 1,
     Pending = 2,
     Sent = 3,
+}
+
+/// A single reviewed photo album. Each row is byte length, dimensions,
+/// outgoing local ID, media album ID and delivery disposition. Before
+/// dispatch the last three fields must be zero. After dispatch, partial
+/// results require manual reconciliation in the chat.
+pub fn photo_album(rows: &[[i64; 6]], response: bool) -> Delivery {
+    use Delivery::*;
+    if !(2..=10).contains(&rows.len()) {
+        return Invalid;
+    }
+    let mut result = Sent;
+    for (i, &[bytes, width, height, id, album, state]) in rows.iter().enumerate() {
+        if !(1..=10 * 1024 * 1024).contains(&bytes)
+            || !(1..=10_000).contains(&width)
+            || !(1..=10_000).contains(&height)
+        {
+            return Invalid;
+        }
+        if !response {
+            if id != 0 || album != 0 || state != 0 {
+                return Invalid;
+            }
+            continue;
+        }
+        if !(1..=MAX_USER).contains(&id)
+            || album == 0
+            || album != rows[0][4]
+            || rows[..i].iter().any(|row| row[3] == id)
+        {
+            return Invalid;
+        }
+        match state {
+            2 => result = Pending,
+            3 => {}
+            _ => return Invalid,
+        }
+    }
+    if response { result } else { Pending }
 }
 
 pub fn delivery(
@@ -750,6 +859,53 @@ pub fn bridge(
         *slot = i as u32 | if unread[i] { BRIDGE_UNREAD } else { 0 };
     }
     Some(order.len())
+}
+
+/// A review and recheck each contain the chat ID (zero before access),
+/// flags, and remaining seconds of any temporary read access. Low bits
+/// identify a basic group, supergroup or channel. Bits 2, 3 and 4 indicate
+/// public, approval required and verified. Higher flags including paid and
+/// unsafe invitations are ineligible. No invitation material crosses FFI.
+pub fn invite_review(input: &[i64; 9]) -> u8 {
+    let &[
+        chat,
+        flags,
+        grant,
+        fresh,
+        rights,
+        remaining,
+        elapsed_ms,
+        event,
+        result,
+    ] = input;
+    if !(-MAX_USER..=0).contains(&chat)
+        || chat != fresh
+        || flags != rights
+        || !(1..=31).contains(&flags)
+        || flags & 3 == 0
+        || flags & 3 == 1 && flags & 4 != 0
+        || !(0..=i32::MAX as i64).contains(&grant)
+        || !(0..=grant).contains(&remaining)
+        || !(0..60_000).contains(&elapsed_ms)
+        || grant > 0
+            && (chat == 0
+                || remaining == 0
+                || elapsed_ms >= grant * 1_000
+                || (grant - remaining) * 1_000 > elapsed_ms + 1_000)
+    {
+        return 0;
+    }
+    match event {
+        0 if result == 0 => 1, // eligible for review or one submission
+        1 if flags & 8 == 0
+            && (-MAX_USER..0).contains(&result)
+            && (chat == 0 || chat == result) =>
+        {
+            2
+        } // joined
+        2 if flags & 8 != 0 && result == 0 => 3, // requested only
+        _ => 0,
+    }
 }
 
 /// A single basic-group add can explicitly request no forwarded history.
@@ -1658,6 +1814,44 @@ mod dialog_tests {
     }
 
     #[test]
+    fn invite_review_rejects_changed_grants_and_mixed_results() {
+        let eligible = [-15, 2, 30, -15, 2, 29, 1_500, 0, 0];
+        assert_eq!(invite_review(&eligible), 1);
+        for (i, n) in [
+            (0, 0),
+            (1, 3),
+            (2, 0),
+            (3, -9),
+            (4, 10),
+            (5, 0),
+            (5, 31),
+            (5, 20),
+            (6, -1),
+            (6, 30_000),
+            (7, 7),
+            (8, -15),
+        ] {
+            let mut invalid = eligible;
+            invalid[i] = n;
+            assert_eq!(invite_review(&invalid), 0);
+        }
+        let check = |id, flags, ms, event, result| {
+            invite_review(&[id, flags, 0, id, flags, 0, ms, event, result])
+        };
+        for flags in [0, 4, 5, 32 | 3, 64 | 2, -1] {
+            assert_eq!(check(0, flags, 12, 0, 0), 0);
+        }
+        assert_eq!(check(0, 1, 60_000, 0, 0), 0);
+        assert_eq!(check(0, 1, 59_999, 1, -87), 2);
+        assert_eq!(check(-87, 3, 16, 1, -87), 2);
+        assert_eq!(check(-87, 3, 16, 1, -92), 0);
+        assert_eq!(check(0, 3, 16, 1, 1), 0);
+        assert_eq!(check(0, 3, 16, 2, 0), 0);
+        assert_eq!(check(0, 11, 16, 1, -87), 0);
+        assert_eq!(check(0, 11, 16, 2, 0), 3);
+    }
+
+    #[test]
     fn invite_limit_requires_effective_role_and_room_rights() {
         assert_eq!(invite_limit(false, 4, false, false), 1);
         assert_eq!(invite_limit(true, 3, false, true), 20);
@@ -2058,6 +2252,22 @@ mod dialog_tests {
     }
 
     #[test]
+    fn spoiler_composer_counts_emoji_and_rejects_missing_or_split_sections() {
+        let text: Vec<_> = "🌙\nRead\n🪶".encode_utf16().collect();
+        let mut parts = [2, 4, 0, 2, 0];
+        assert_eq!(spoiler_create(&text, &mut parts), Some(2));
+        assert_eq!(parts[..4], [3, 4, 8, 2]);
+        assert_eq!(spoiler_create(&text, &mut [0, 10, 0]), Some(1));
+        for mut bad in [[2, 0, 5], [1, 4, 2], [2, 4, 3], [2, 4, 0], [0, u32::MAX, 0]] {
+            assert_eq!(spoiler_create(&text, &mut bad), None);
+        }
+        for unit in [0, 32, 0x202e, 0xd800, 0xdc00] {
+            assert_eq!(spoiler_create(&[unit], &mut [0, 1, 0]), None);
+        }
+        assert_eq!(spoiler_create(&[65; 4097], &mut [0, 4097, 0]), None);
+    }
+
+    #[test]
     fn spoiler_ranges_merge_in_utf16_and_reject_split_emoji() {
         let text: Vec<u16> = "a🪶b cdef".encode_utf16().collect();
         let mut spans = [[6, 2], [3, 1], [5, 2], [1, 2], [6, 1]];
@@ -2191,6 +2401,24 @@ mod dialog_tests {
     }
 
     #[test]
+    fn calendar_queries_respect_local_days_and_timestamp_limits() {
+        let start = 1_790_000_000;
+        for hours in [23, 24, 25] {
+            let next = start + hours * 3600;
+            assert_eq!(date_context(start, next, next, 0), next - 1);
+            assert_eq!(date_context(start, next, next, start - 1), 0);
+            assert_eq!(date_context(start, next, next, start), next - 1);
+            assert_eq!(date_context(start, next, next, next), -1);
+            assert_eq!(date_context(start, next, start + 35, 0), start + 35);
+            assert_eq!(date_context(start, next, start + 35, start + 36), -1);
+            assert_eq!(date_context(start, next, start - 1, 0), -1);
+        }
+        assert_eq!(date_context(i64::MAX, 1, i64::MAX, 0), -1);
+        assert_eq!(date_context(start, start + 86_400, i64::MAX, 0), -1);
+        assert_eq!(date_context(start, start + 1, start, 0), -1);
+    }
+
+    #[test]
     fn history_audio_rejects_mixed_kinds_and_oversized_downloads() {
         for (kind, mib) in [(8, 64), (12, 64), (9, 256), (13, 256)] {
             let mut row = [-5, 10, 3, 1790000000, 0, kind, 7, mib * 1024 * 1024];
@@ -2288,6 +2516,37 @@ mod dialog_tests {
         for id in [-1, 0, MAX_USER + 1] {
             assert_eq!(outbox(7, 8, id, 7), (8, 0));
         }
+    }
+
+    #[test]
+    fn album_checks_all_slots_and_never_admits_partial_results() {
+        use Delivery::*;
+        let input = [32, 12, 16, 0, 0, 0];
+        assert_eq!(photo_album(&[input; 2], false), Pending);
+        assert_eq!(photo_album(&[input; 10], false), Pending);
+        assert_eq!(photo_album(&[input; 1], false), Invalid);
+        assert_eq!(photo_album(&[input; 11], false), Invalid);
+        assert_eq!(photo_album(&[input; 2], true), Invalid);
+        let rows = [[32, 12, 16, 1, -7, 3], [32, 12, 16, 2, -7, 2]];
+        assert_eq!(photo_album(&rows, true), Pending);
+        for (i, n) in [
+            (0, 0),
+            (0, 10 * 1024 * 1024 + 1),
+            (1, -1),
+            (2, 10001),
+            (3, 1),
+            (4, 7),
+            (4, 0),
+            (5, 1),
+            (5, 4),
+        ] {
+            let mut bad = rows;
+            bad[1][i] = n;
+            assert_eq!(photo_album(&bad, true), Invalid);
+        }
+        let mut complete = rows;
+        complete[1][5] = 3;
+        assert_eq!(photo_album(&complete, true), Sent);
     }
 
     #[test]

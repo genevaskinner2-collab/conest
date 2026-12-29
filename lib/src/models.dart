@@ -1,7 +1,6 @@
 import 'group_account_member.dart';
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -20,6 +19,7 @@ import 'energy_budget_setting.dart';
 import 'feature_models.dart';
 import 'group_call/group_call_models.dart';
 import 'content_routing.dart';
+import 'conversation_receipts.dart' show routeTraceChange;
 import 'sync/sync_prefs.dart';
 import 'transfer/own_device_sync_policy.dart' show SyncSpeed;
 import 'voice_settings.dart';
@@ -3320,43 +3320,38 @@ class ChatMessage {
 
   /// [routeTrace] with [trace] merged in: a route's mark only goes up, and
   /// keeps the time it was first reached.
-  List<RouteTrace> tracedWith(RouteTrace trace) {
+  List<RouteTrace> tracedWith(RouteTrace trace, {List<RouteTrace>? prior}) {
     final merged = <RouteTrace>[];
     var found = false;
-    for (final existing in routeTrace) {
-      if (existing.route == trace.route &&
-          existing.deviceId == trace.deviceId) {
-        found = true;
-        merged.add(
-          trace.mark.index > existing.mark.index
-              ? RouteTrace(
-                  route: trace.route,
-                  mark: trace.mark,
-                  at: trace.at,
-                  signedAt: trace.signedAt,
-                  observedAt: trace.observedAt,
-                  receiptDeviceId: trace.receiptDeviceId,
-                  deviceId: trace.deviceId,
-                  bytes: max(existing.bytes ?? 0, trace.bytes ?? 0) > 0
-                      ? max(existing.bytes ?? 0, trace.bytes ?? 0)
-                      : null,
-                )
-              : (trace.bytes ?? 0) > (existing.bytes ?? 0)
-              ? RouteTrace(
-                  route: existing.route,
-                  mark: existing.mark,
-                  at: existing.at,
-                  signedAt: existing.signedAt,
-                  observedAt: existing.observedAt,
-                  receiptDeviceId: existing.receiptDeviceId,
-                  deviceId: existing.deviceId,
-                  bytes: trace.bytes,
-                )
-              : existing,
-        );
-      } else {
+    for (final existing in prior ?? routeTrace) {
+      if (existing.route != trace.route || existing.deviceId != trace.deviceId) {
         merged.add(existing);
+        continue;
       }
+      found = true;
+      final change = routeTraceChange(
+        existing.mark.index,
+        trace.mark.index,
+        existing.bytes,
+        trace.bytes,
+      );
+      if (change == null) {
+        merged.add(existing);
+        continue;
+      }
+      final evidence = change.promote ? trace : existing;
+      merged.add(
+        RouteTrace(
+          route: evidence.route,
+          mark: evidence.mark,
+          at: evidence.at,
+          signedAt: evidence.signedAt,
+          observedAt: evidence.observedAt,
+          receiptDeviceId: evidence.receiptDeviceId,
+          deviceId: evidence.deviceId,
+          bytes: change.bytes,
+        ),
+      );
     }
     if (!found && merged.length < RouteTrace.maxPerMessage) merged.add(trace);
     return merged;
@@ -5208,6 +5203,7 @@ class PendingGroupMembershipDelivery {
     required this.targetDeviceId,
     required this.membershipVersion,
     this.signedMembershipId,
+    this.departure,
     required this.originalMessageId,
     required this.reason,
     required this.lastAttemptedAt,
@@ -5230,6 +5226,11 @@ class PendingGroupMembershipDelivery {
   /// Pins the signed roster for delivery of a departure. Older snapshots
   /// without a pin cannot send a later group view to a former member.
   final String? signedMembershipId;
+
+  /// A pending local leave carries no roster. Its recipient binding covers
+  /// both identities, this group and the exact local departure. The optional
+  /// original admission distinguishes a later rejoin of the same device.
+  final ({String binding, String? admission})? departure;
 
   /// `messageId` of the original `group_membership` envelope. Used to
   /// correlate an inbound `group_membership_ack` with the queued entry.
@@ -5259,6 +5260,7 @@ class PendingGroupMembershipDelivery {
       groupId: groupId,
       targetDeviceId: targetDeviceId,
       membershipVersion: membershipVersion ?? this.membershipVersion,
+      departure: departure,
       signedMembershipId: signedMembershipId ??
           (membershipVersion == null || membershipVersion == this.membershipVersion
               ? this.signedMembershipId
@@ -5275,6 +5277,11 @@ class PendingGroupMembershipDelivery {
     'targetDeviceId': targetDeviceId,
     'membershipVersion': membershipVersion,
     'signedMembershipId': ?signedMembershipId,
+    if (departure case final departure?)
+      'departure': {
+        'binding': departure.binding,
+        'admission': ?departure.admission,
+      },
     'originalMessageId': originalMessageId,
     'reason': reason,
     'lastAttemptedAt': lastAttemptedAt.toIso8601String(),
@@ -5287,6 +5294,14 @@ class PendingGroupMembershipDelivery {
       targetDeviceId: json['targetDeviceId'] as String,
       membershipVersion: (json['membershipVersion'] as num?)?.toInt() ?? 1,
       signedMembershipId: json['signedMembershipId'] as String?,
+      departure: switch (json['departure']) {
+        null => null,
+        final Map value => (
+          binding: value['binding'] as String,
+          admission: value['admission'] as String?,
+        ),
+        _ => throw const FormatException('Invalid group departure'),
+      },
       originalMessageId: json['originalMessageId'] as String? ?? '',
       reason: json['reason'] as String? ?? '',
       lastAttemptedAt:

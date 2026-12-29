@@ -36,7 +36,8 @@ const _rollover = 1 << 32;
 const _limits = [0, 8 << 20, 32 << 20, 256 << 20, 1024 << 20];
 
 class _Backend {
-  const _Backend(this.admit, this.permit, this.version, [this.day]);
+  const _Backend(this.admit, this.permit, this.version, [this.day, this.pull]);
+  final _Admit? pull;
   final _DayStep? day;
   final _Plan admit;
   final _Admit permit;
@@ -69,6 +70,7 @@ _Backend _load() {
   const plan = 'conest_sync_quota_v2';
   const permit = 'conest_sync_quota_permit_v1';
   const checkpoint = 'conest_sync_quota_day_v1';
+  const preview = 'conest_sync_quota_pull_v1';
   for (final path in conestNativeLibraryCandidates()) {
     final DynamicLibrary library;
     try {
@@ -78,7 +80,10 @@ _Backend _load() {
     }
     final v2 = library.providesSymbol(plan);
     final hasDay = library.providesSymbol(checkpoint);
-    if (v2 != library.providesSymbol(permit) || (hasDay && !v2)) {
+    final hasPreview = library.providesSymbol(preview);
+    if (v2 != library.providesSymbol(permit) ||
+        (hasDay && !v2) ||
+        (hasPreview && !hasDay)) {
       throw StateError('Incomplete sync quota ABI');
     }
     if (v2) {
@@ -110,7 +115,19 @@ _Backend _load() {
           day(1, 1, 0, 0) != -2) {
         throw StateError('Sync quota checkpoint ABI mismatch');
       }
-      return _Backend(admit, check, 3, day);
+      if (!hasPreview) return _Backend(admit, check, 3, day);
+      final pull = library.lookupFunction<_Native, _Admit>(
+        preview,
+        isLeaf: true,
+      );
+      if (pull(1, 0, 0, 0, 1) != 0 ||
+          pull(5, 0, 0, 0, 1) != 30000 ||
+          pull(9, 0, 0, 0, 1) != 86400000 ||
+          pull(9, 0, 86400000, 0, 1) != 0 ||
+          pull(12, 0, 0, 0, 1) != -2) {
+        throw StateError('Sync quota pull ABI mismatch');
+      }
+      return _Backend(admit, check, 3, day, pull);
     }
     if (!library.providesSymbol(name)) break;
     final step = library.lookupFunction<_Native, _Admit>(name, isLeaf: true);
@@ -207,6 +224,7 @@ class QuotaTicket {
   void commit() {
     if (!current) return;
     if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
+    _owner._pendingTickets--;
     _owner._lastCommittedDay = _owner._day;
     _owner._fresh = false;
     _owner._previous = null;
@@ -217,6 +235,7 @@ class QuotaTicket {
     if (!current) return;
     _settled = true;
     if (_flow == QuotaFlow.receivedFile) _owner._pendingFileReceipts--;
+    _owner._pendingTickets--;
     _cell.spent -= _bytes;
     // Keep confirmed prepayment reusable until a clean flush. A failed
     // write must not hold any unconfirmed capacity from another peer.
@@ -275,6 +294,7 @@ class SyncQuota {
   static final _backend = _load();
   static bool get isNative => _backend.version != 0;
   static int get nativeVersion => _backend.version;
+  static bool get nativeFilePull => _backend.pull != null;
   static const _mib = 1024 * 1024;
   static final _hash = RegExp(r'^[a-f0-9]{64}$');
   final String owner;
@@ -288,6 +308,7 @@ class SyncQuota {
   int _lastCommittedDay = -1;
   int _generation = 0;
   int _pendingFileReceipts = 0;
+  int _pendingTickets = 0;
   var _rows = <String, List<_Cell>>{};
   ({int day, Map<String, List<_Cell>> rows})? _previous;
   final _total = [0, 0, 0, 0];
@@ -323,46 +344,69 @@ class SyncQuota {
     );
   }
 
-  // Check the account before asking a sibling to pay for a block. This
-  // cannot reserve credit, acknowledge a write or change the current day.
-  // Arrival still checks the exact peer and persists a grant for real bytes.
-  Duration? filePullDelay(int bytes, DateTime now) {
+  // Hash a link for preflight only under pressure. Arrival always binds
+  // the actual peer again before accounting for its verified range.
+  bool get needsFilePeer => _rows.length >= 32;
+
+  // A full ledger can still serve an existing row or reclaim a row on
+  // which no traffic was spent. Keep previews and route selection aligned.
+  bool hasFileSlot(String? peer) =>
+      !_closed &&
+      (!needsFilePeer || _rows.containsKey(peer) || _unusedPeer() != null);
+
+  Duration? filePullDelay(int bytes, DateTime now, {String? peer}) {
     final stamp = now.millisecondsSinceEpoch;
-    if (_closed || stamp < 0 || bytes <= 0 || bytes > 1024 * _mib) return null;
+    final limit = _limits[QuotaRate.file.index];
+    if (_closed || stamp < 0 || bytes <= 0 || bytes > limit) return null;
     final today = stamp ~/ Duration.millisecondsPerDay;
-    if (_acceptsDay(today)) {
-      final column = QuotaFlow.receivedFile.index;
-      bool fits(int shared) =>
-          _backend.admit(
-            QuotaRate.file.index,
-            0,
-            0,
-            shared,
-            bytes,
-            _day,
-            today,
-          ) >=
-          0;
-      if (fits(_total[column])) return Duration.zero;
+    final available = hasFileSlot(peer);
+    final accepted = _acceptsDay(today);
+    final settling = _pendingFileReceipts > 0 || _previous != null || _fresh;
+    final column = QuotaFlow.receivedFile.index;
+    var shared = _total[column];
+    if (today <= _day && shared > limit - bytes) {
       // Mirror reserve's second pass over reclaimable prepayment. A sealed
       // row loaded after interruption already counts as entirely spent.
-      var shared = 0;
+      shared = 0;
       for (final cells in _rows.values) {
         shared += cells[column].spent;
       }
-      if (shared < _total[column] && fits(shared)) return Duration.zero;
     }
-    // A provisional debit may still be rolled back. Committed exhaustion
-    // needs just one wake at the next UTC boundary, with a fresh clock read.
+    final pull = _backend.pull;
+    if (pull != null) {
+      final slots = available ? 0 : (_pendingTickets > 0 ? 4 : 8);
+      final flags = slots | (accepted ? 1 : 0) | (settling ? 2 : 0);
+      final delay = pull(flags, _day, stamp, shared, bytes);
+      if (delay < 0 || delay > Duration.millisecondsPerDay) {
+        throw StateError('Invalid quota pull decision');
+      }
+      return Duration(milliseconds: delay);
+    }
+    // Existing libraries still determine byte admission and rollover.
+    if (accepted &&
+        (available || today > _day) &&
+        _backend.admit(
+              QuotaRate.file.index,
+              0,
+              0,
+              shared,
+              bytes,
+              _day,
+              today,
+            ) >=
+            0) {
+      return Duration.zero;
+    }
     final midnight =
         Duration.millisecondsPerDay - stamp % Duration.millisecondsPerDay;
-    final settling = _pendingFileReceipts > 0 || _previous != null || _fresh;
-    return Duration(milliseconds: settling ? min(30000, midnight) : midnight);
+    final retry = settling || (!available && _pendingTickets > 0);
+    return Duration(milliseconds: retry ? min(30000, midnight) : midnight);
   }
 
   void _retireTickets() {
     _generation++;
     _pendingFileReceipts = 0;
+    _pendingTickets = 0;
   }
 
   void close() => _closed = true;
@@ -614,6 +658,7 @@ class SyncQuota {
       }
     }
     if (previous == null) _rows[peer] = cells;
+    _pendingTickets++;
     if (flow == QuotaFlow.receivedFile) _pendingFileReceipts++;
     cell.spent += bytes;
     final next = batch ? answer : max(cell.spent, cell.covered);

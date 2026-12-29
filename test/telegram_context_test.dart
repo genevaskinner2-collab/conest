@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
@@ -39,6 +40,9 @@ class _Engine extends FakeTdEngine {
   final started = Completer<void>();
   Completer<void>? release;
   String change = '';
+  int? calendarDate;
+  Completer<void>? checkingDate;
+  final dateStarted = Completer<void>();
   int count(String type) => requests.where((r) => r['@type'] == type).length;
 
   @override
@@ -46,6 +50,21 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (request['@type'] == 'getChatMessageByDate') {
+      requests.add(request);
+      if (!dateStarted.isCompleted) dateStarted.complete();
+      await checkingDate?.future;
+      final date = calendarDate = request['date'] as int;
+      return switch (change) {
+        'empty' => throw const TdError(404, 'fixture'),
+        'earlier' => _row(40)..['date'] = date - 30 * 3600,
+        'later' => _row(40)..['date'] = date + 1,
+        'otherChat' => _row(40)..['chat_id'] = 11,
+        'suppressed' => _row(39)..['date'] = date,
+        'expires' => _row(41)..['date'] = date,
+        _ => _row(40)..['date'] = date,
+      };
+    }
     if (request['@type'] == 'searchChatMessages') {
       requests.add(request);
       return {
@@ -74,6 +93,11 @@ class _Engine extends FakeTdEngine {
       for (var i = id + 15; i >= id - 15; i--)
         if (i > 0 && i <= 500) _row(i),
     ];
+    if (calendarDate case final stamp?) {
+      for (final row in rows) {
+        if (row['id'] == 40) row['date'] = stamp;
+      }
+    }
     switch (change) {
       case 'own':
         rows[14]['is_outgoing'] = true;
@@ -184,6 +208,29 @@ void main() {
     },
   );
 
+  test(
+    'M30 calendar validation handles short and long local days and signed dates',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramPolicy.nativeDateContext, mode == '1');
+      const start = 1790000000;
+      for (final hours in [23, 24, 25]) {
+        final next = start + hours * 3600;
+        expect(TelegramPolicy.dateContext(start, next, next), next - 1);
+        expect(TelegramPolicy.dateContext(start, next, next, start - 1), 0);
+        expect(TelegramPolicy.dateContext(start, next, next, start), next - 1);
+        expect(TelegramPolicy.dateContext(start, next, next, next), -1);
+        expect(TelegramPolicy.dateContext(start, next, start + 5), start + 5);
+        expect(
+          TelegramPolicy.dateContext(start, next, start + 5, start + 6),
+          -1,
+        );
+        expect(TelegramPolicy.dateContext(start, next, 1 << 31), -1);
+        expect(TelegramPolicy.dateContext(start, next, start - 1), -1);
+      }
+    },
+  );
+
   group('M30 surrounding history', () {
     late _Engine engine;
     late TelegramClient client;
@@ -209,6 +256,118 @@ void main() {
       client.mods.hiddenWords = ['blocked'];
       await client.loadOlder(10);
       chat = client.chats[10]!;
+    });
+
+    final selected = DateTime.now().subtract(const Duration(days: 45));
+    TelegramMessageContext calendar() =>
+        TelegramMessageContext.fromDate(client, chat, selected)!;
+
+    test(
+      'a calendar jump resolves its exact day then pages without reading',
+      () async {
+        final before = client.messagesOf(10);
+        final view = calendar();
+        expect(await view.load(stillCurrent: active), isTrue);
+        final next = DateTime(selected.year, selected.month, selected.day + 1);
+        expect(engine.calendarDate, next.millisecondsSinceEpoch ~/ 1000 - 1);
+        expect(engine.contexts.single['from_message_id'], 40);
+        expect(view.rows[view.focus].id, 40);
+        expect(
+          await view.load(towardsOlder: true, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.rows[view.focus].id, 25);
+        expect(engine.count('getChatMessageByDate'), 1);
+        expect(engine.count('viewMessages'), 0);
+        expect(client.messagesOf(10), before);
+        view.close();
+        expect(
+          TelegramMessageContext.fromDate(
+            client,
+            chat,
+            DateTime.now().add(const Duration(days: 7)),
+          ),
+          isNull,
+        );
+      },
+    );
+
+    for (final change in [
+      'empty',
+      'earlier',
+      'later',
+      'otherChat',
+      'suppressed',
+      'expires',
+      'modified',
+      'missing',
+    ]) {
+      test(
+        'a date lookup with $change never substitutes another row',
+        () async {
+          engine.change = change;
+          final view = calendar();
+          expect(await view.load(stillCurrent: active), isFalse);
+          expect(view.rows, isEmpty);
+          expect(view.missingDate, change == 'empty' || change == 'earlier');
+          expect(
+            engine.contexts.length,
+            change == 'modified' || change == 'missing' ? 1 : 0,
+          );
+          expect(engine.count('viewMessages'), 0);
+        },
+      );
+    }
+
+    for (final change in ['logout', 'covered', 'dismiss']) {
+      test('calendar result expires before paging on $change', () async {
+        engine.checkingDate = Completer<void>();
+        final view = calendar();
+        var visible = true;
+        final pending = view.load(stillCurrent: () => visible);
+        await engine.dateStarted.future;
+        switch (change) {
+          case 'logout':
+            client.retireSession();
+          case 'covered':
+            visible = false;
+          case 'dismiss':
+            view.close();
+        }
+        engine.checkingDate!.complete();
+        expect(await pending, isFalse);
+        expect(engine.contexts, isEmpty);
+        expect(engine.count('viewMessages'), 0);
+      });
+    }
+
+    testWidgets('a date is looked up only after calendar confirmation', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: TelegramChatScreen(controller: _Owner(client), chatId: 10),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final reads = engine.count('viewMessages');
+      Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
+      await tester.tap(key('chat-menu'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('jump-to-date'));
+      await tester.pumpAndSettle();
+      expect(engine.count('getChatMessageByDate'), 0);
+      final labels = MaterialLocalizations.of(
+        tester.element(find.byType(DatePickerDialog)),
+      );
+      await tester.tap(find.text(labels.okButtonLabel));
+      await tester.pumpAndSettle();
+      expect(engine.count('getChatMessageByDate'), 1);
+      expect(tester.widget<ListTile>(key('context-40')).selected, isTrue);
+      expect(engine.count('viewMessages'), reads);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     Map<String, dynamic> inbox(int marker, {int count = 450}) => {

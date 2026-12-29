@@ -12,6 +12,7 @@ import 'package:conest/src/relay_v2/frames.dart';
 import 'package:conest/src/relay_v2/noise_nk.dart';
 import 'package:conest/src/relay_v2/session.dart';
 import 'package:conest/src/relay_v2/subscription_backoff.dart';
+import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -334,6 +335,63 @@ void main() {
       expect(valid(''), isFalse);
       expect(valid(null), isFalse);
       expect(valid('a' * 257), isFalse);
+    });
+
+    test('a message grant alone cannot occupy a file destination', () async {
+      final mode = Platform.environment['CONEST_PROVIDER_MUTATION_NATIVE'];
+      if (mode != null) expect(ProviderCoordinator.nativeMutation, mode == '1');
+      final now = DateTime.fromMicrosecondsSinceEpoch(20999, isUtc: true);
+      for (var scope = 0; scope <= 255; scope++) {
+        final grant = RelayClient.blobMutationGrant(
+          'v1.account.$scope.1024.21.tag',
+          now,
+        );
+        expect(grant?.timeout.inMicroseconds, scope & 2 == 0 ? null : 1);
+      }
+      for (final scope in ['-1', '258', '0x2', '', 'messages']) {
+        expect(
+          RelayClient.blobMutationGrant('v1.account.$scope.9.21.tag', now),
+          isNull,
+        );
+      }
+      expect(
+        RelayClient.blobMutationGrant('v1.account.7.9.20.tag', now),
+        isNull,
+      );
+      expect(
+        RelayClient.blobMutationGrant('legacy.token.1.2.3.tag', now)?.timeout,
+        const Duration(seconds: 10),
+      );
+      const mail = 'v1.account.1.1024.8640000000000000.tag';
+      expect(RelayClient.usableRegistration(mail, now), isTrue);
+      const client = RelayClient();
+      final rejected = throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Relay registration unavailable.',
+        ),
+      );
+      await expectLater(
+        client.putBlob(
+          host: '127.0.0.1',
+          port: 7667,
+          hash: '0' * 64,
+          bytes: Uint8List(20),
+          secret: 'read',
+          ownerToken: mail,
+        ),
+        rejected,
+      );
+      await expectLater(
+        client.deleteBlobs(
+          host: '127.0.0.1',
+          port: 7667,
+          hashes: ['0' * 64],
+          ownerToken: mail,
+        ),
+        rejected,
+      );
     });
 
     test(

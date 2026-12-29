@@ -1283,18 +1283,22 @@ extension GroupAccountsController on MessengerController {
     if (identical(session, _contactApprovalOwner)) _scheduleOwnerWriter(groupId);
   }
 
-  /// Offers this device's account list to a group once per list version and
-  /// state of the group: after the group is stored, and after the account's
-  /// devices change.
+  String _announcementKey(
+    GroupRecord group,
+    IdentityRecord me,
+    AccountDeviceList list,
+  ) =>
+      '${list.version}|${group.membershipVersion}|'
+      '${group.memberDeviceIds.contains(me.deviceId)}';
+
+  /// Offers the current list once per version and membership change.
   void _announceOnGroupChange(GroupRecord group) {
     final me = _snapshot.identity;
     final list = accountDevices;
     if (me == null || list == null) return;
     final mine = group.memberAccounts.any((e) => e.accountId == me.accountId);
     if (!mine) return;
-    final key =
-        '${list.version}|${group.membershipVersion}|'
-        '${group.memberDeviceIds.contains(me.deviceId)}';
+    final key = _announcementKey(group, me, list);
     if (_announcedFor[group.groupId] == key) return;
     _announcedFor[group.groupId] = key;
     _announceOwnDeviceList(onlyGroup: group.groupId);
@@ -2253,13 +2257,88 @@ extension GroupAccountsController on MessengerController {
   /// wake for new devices of admin accounts comes from the stored times.
   void _rearmOwnerWriters({required bool online}) {
     final parked = {
-      for (final entry in _snapshot.parkedSiblingEnvelopes) entry.conversationId,
+      for (final entry in _snapshot.parkedSiblingEnvelopes)
+        entry.conversationId,
     };
+    final session = _contactApprovalOwner;
+    final me = identity;
+    final own = accountDevices;
     for (final group in _snapshot.groups) {
       _scheduleOwnerWriter(group.groupId);
       if (parked.contains(group.groupId)) _replaySiblingParked(group.groupId);
+      if (session != null &&
+          me != null &&
+          own != null &&
+          own.revoked.isNotEmpty) {
+        _recoverGroupRevocation(group, session, me, own);
+      }
     }
     if (online && _groupPassOnOnline) _resumeGroupAnnouncements();
+  }
+
+  /// A restart loses the in-memory send queue. A verified group pin that
+  /// still lists a revoked device is durable evidence of work left to do.
+  /// Only queue a notice for that gap, never reannounce every group at boot.
+  void _recoverGroupRevocation(
+    GroupRecord group,
+    Object session,
+    IdentityRecord me,
+    AccountDeviceList own,
+  ) {
+    final id = group.groupId;
+    final backlog = _groupAnnouncementBacklog;
+    final self = own.deviceFor(me.deviceId);
+    if (_announcing.containsKey(id) ||
+        backlog.waiting.containsKey(id) ||
+        backlog.ready.containsKey(id) ||
+        group.localRemovedAt != null ||
+        !group.hasActiveMember(me.deviceId) ||
+        own.accountId != me.accountId ||
+        self == null ||
+        _deviceIdentityConflicts(me.deviceId, self) ||
+        own.revoked.containsKey(me.deviceId)) {
+      return;
+    }
+    final entry = group.accountOf(me.deviceId);
+    if (entry == null ||
+        entry.accountId != me.accountId ||
+        entry.accountKeyBase64 != me.accountKeyPublicBase64 ||
+        entry.listVersion >= own.version ||
+        _groupAccountKeyConflicts(entry) ||
+        !_pinnedLists.isVerified(entry.listDigest, entry.accountKeyBase64)) {
+      return;
+    }
+    final pin = _pinnedLists.pinnedListFor(entry);
+    final view = _deviceListViews[id];
+    final current = view?.current(me.accountId);
+    if (pin == null ||
+        !pin.devices.any((d) => own.revoked.containsKey(d.deviceId)) ||
+        view == null ||
+        current == null ||
+        current.version != own.version ||
+        !view.canPinCurrent(entry, _pinnedLists) ||
+        deviceListDigest(current) != deviceListDigest(own)) {
+      return;
+    }
+    final targets = <String, _AnnouncementTarget>{};
+    for (final peer in group.activeMemberDeviceIds.take(64)) {
+      if (peer == me.deviceId || own.revoked.containsKey(peer)) continue;
+      final profile = group.memberProfileFor(peer);
+      if (profile != null &&
+          profile.featureCapabilities.contains(
+            ApplicationCapability.groupAccountsV1,
+          )) {
+        targets[peer] = (account: profile.accountId, retry: false);
+      }
+    }
+    if (targets.isEmpty) return;
+    _announcedFor[id] = _announcementKey(group, me, own);
+    backlog.waiting[id] = (
+      session: session,
+      device: me.deviceId,
+      account: me.accountId,
+      recipients: targets,
+    );
   }
 
   bool _sameUpgrade(
@@ -3371,9 +3450,19 @@ extension GroupAccountsController on MessengerController {
   /// membership change, so only the owner's app writes it, at the next
   /// version after the signed head (the leaver's own number is never used);
   /// the other members wait for that record. Runs off the inbound path.
-  void _memberLeft(GroupRecord group, String deviceId, DateTime at) {
+  void _memberLeft(
+    GroupRecord group,
+    String deviceId,
+    DateTime at, {
+    String? expectedAdmission,
+  }) {
     unawaited(
-      _recordDeparture(group, deviceId, at).catchError((Object error) {
+      _recordDeparture(
+        group,
+        deviceId,
+        at,
+        expectedAdmission: expectedAdmission,
+      ).catchError((Object error) {
         appendDebugLog('A leave was not recorded: $error');
       }),
     );
@@ -3385,6 +3474,7 @@ extension GroupAccountsController on MessengerController {
     GroupRecord original,
     String deviceId,
     DateTime at, {
+    String? expectedAdmission,
     Future<void> Function()? afterGrant,
   }) async {
     final id = original.groupId;
@@ -3414,6 +3504,9 @@ extension GroupAccountsController on MessengerController {
       entry?.accountId,
     );
     if (originalGrant == null || !sameOwner()) return;
+    if (expectedAdmission != null && originalGrant.grant != expectedAdmission) {
+      return;
+    }
     if (afterGrant != null) await afterGrant();
     for (var attempt = 0; attempt < 4; attempt++) {
       if (!sameOwner()) return;

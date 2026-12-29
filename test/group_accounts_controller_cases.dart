@@ -548,6 +548,51 @@ void _groupAccountsControllerTests() {
     );
 
     test(
+      'M29 an offline restart recovers an unpinned revocation',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        const parked = Duration(days: 1);
+        final t = await joinedPhone(deputyDelay: parked);
+        final bob = t.bob;
+        final id = t.groupId;
+        final owner = t.alice.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        t.alice.setOwnerWriterDelayForTesting(parked);
+        await bob.synchronizeGroupHistory(
+          groupId: id,
+          peerDeviceId: owner,
+          passOn: false,
+        );
+        expect(bob.groups.single.memberDeviceIds, contains(phone));
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        bob.onConnectivityChanged(interfaceLabel: 'none');
+        await bob.revokeAccountDevice(phone);
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        await bob.flushPendingChanges();
+        await bob.initialize(requireUnlock: true);
+        final restored = bob.groups.single;
+        expect(restored.hasActiveMember(phone), isFalse);
+        expect(restored.memberDeviceIds, contains(phone));
+        expect(
+          restored.accountOf(bob.identity!.deviceId)?.listVersion,
+          lessThan(bob.accountDevices!.version),
+        );
+        expect(
+          bob.waitingForDeviceListForTesting(id),
+          unorderedEquals([owner, t.carol.identity!.deviceId]),
+        );
+        bob.onConnectivityChanged(interfaceLabel: 'wifi');
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        expect(bob.waitingForDeviceListForTesting(id), isEmpty);
+        final peers = [t.alice, t.carol];
+        bool updated() =>
+            peers.every((peer) => !peer.groups.single.hasActiveMember(phone));
+        await settle(peers, until: updated, rounds: 100);
+        expect(updated(), isTrue);
+      },
+    );
+
+    test(
       'M29 a reconnect during a failed announcement retries only that peer once',
       timeout: const Timeout(Duration(minutes: 3)),
       () async {
@@ -2006,6 +2051,42 @@ void _groupAccountsControllerTests() {
           ),
           isNotEmpty,
         );
+      },
+    );
+
+    test(
+      'M29 removing another recipient keeps delivery to a sibling account',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone();
+        final alice = t.alice;
+        final id = t.groupId;
+        final desk = t.bob.identity!.deviceId;
+        final phone = t.phone.identity!.deviceId;
+        final other = t.carol.identity!.deviceId;
+        final offline = {phone, other};
+        alice.setGatewayGraceForTesting(Duration.zero, allSlow: true);
+        t.relay.shouldFailStore = (_, _, _, target, _) =>
+            offline.contains(target);
+        t.network.holdEnvelope = (e) async =>
+            offline.contains(e.recipientDeviceId);
+        const body = 'account receipt survives roster changes';
+        ChatMessage sent() =>
+            alice.messagesForGroup(id).singleWhere((m) => m.body == body);
+        await alice.sendGroupMessage(groupId: id, body: body);
+        await settle(
+          [alice, t.bob],
+          until: () => sent().recipientStates[desk] == DeliveryState.delivered,
+        );
+        expect(sent().recipientStates[desk], DeliveryState.delivered);
+        expect(sent().recipientStates[phone]!.awaitsRecipientAck, isTrue);
+        expect(sent().recipientStates[other]!.awaitsRecipientAck, isTrue);
+        await alice.removeGroupMember(groupId: id, memberDeviceId: other);
+        final row = sent();
+        expect(row.recipientStates[other], DeliveryState.canceled);
+        expect(row.recipientStates[phone]!.awaitsRecipientAck, isTrue);
+        expect(row.recipientStates[desk], DeliveryState.delivered);
+        expect(row.state, DeliveryState.delivered);
       },
     );
 

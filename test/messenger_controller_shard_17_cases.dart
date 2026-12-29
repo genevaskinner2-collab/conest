@@ -89,11 +89,15 @@ void registerMessengerControllerShard17() {
         if (accepted) {
           await alice.setShareSettings(false);
         } else {
-          alice.queueOwnSyncForTesting(id, {
-            'type': 'settings',
-            'values': {'storageReserveEnabled': false},
-          });
-          await _waitForIroh(() => alice.recentSettingsForTesting(id) == 1);
+          // Change the real setting so the replacement carries a current
+          // revision and matches the locally committed value. An unstamped
+          // test event cannot supersede a negotiated settings delivery.
+          expect(alice.identity!.connectivity.storageReserveEnabled, isTrue);
+          await alice.updateStorageReserveEnabled(false);
+          await _waitForIroh(
+            () => alice.recentSettingsForTesting(id) == 1,
+            reason: 'replacement settings did not reach the adapter',
+          );
         }
         adapter.release.complete();
         await done.future.timeout(const Duration(seconds: 5));
@@ -105,6 +109,60 @@ void registerMessengerControllerShard17() {
         expect(alice.recentSettingsForTesting(id), 0);
       },
     );
+  }
+
+  for (final withdraw in [false, true]) {
+    test('queued text rechecks route permission after edit withdraw=$withdraw',
+        () async {
+      final network = _InProcessIrohNetwork();
+      final relay = _FakeRelayClient();
+      late TransportRegistry registry;
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        transportRegistryFactory: (identity) async {
+          registry = (await network.registry(identity))!;
+          return registry;
+        },
+      );
+      addTearDown(alice.dispose);
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+        transportRegistryFactory: network.registry,
+      );
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      await alice.updateGlobalConnectivity(_irohOnlyConnectivity);
+      final peer = alice.contacts.single;
+      final adapter = _HeldSyncAdapter('held-route', false);
+      final original = registry.adapterFor(TransportKind.iroh)!;
+      registry.register(adapter);
+      addTearDown(() {
+        if (!adapter.release.isCompleted) adapter.release.complete();
+        registry.register(original);
+      });
+      final send = alice.sendMessage(
+        contact: peer,
+        body: 'recheck my route',
+        outgoingMessageId: adapter.heldId,
+      );
+      await adapter.entered.future.timeout(const Duration(seconds: 5));
+      await alice.updateContactRoutingPreferences(
+        peer.deviceId,
+        peer.routing.copyWith(
+          transportPolicies: {
+            ...peer.routing.transportPolicies,
+            TransportKind.iroh: withdraw
+                ? TransportPolicy.disabled
+                : TransportPolicy.preferred,
+          },
+        ),
+      );
+      adapter.release.complete();
+      await send.timeout(const Duration(seconds: 5));
+      expect(adapter.stored.contains(adapter.heldId), !withdraw);
+    });
   }
 
   group('nightly.12 unified envelope outbox', () {

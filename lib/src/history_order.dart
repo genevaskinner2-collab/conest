@@ -162,6 +162,17 @@ final class HistoryOrder<T extends Object> {
 
   void clear() => _sources.clear();
 
+  /// Only delivery state and route metadata changed. Identifiers, timing
+  /// keys, filters and ordinals are identical even for pending appends.
+  void receipted(List<T> previous, List<T> next) {
+    if (previous.length != next.length) return;
+    for (final item in _sources) {
+      if (identical(item.owner.target, previous)) {
+        item.owner = WeakReference(next);
+      }
+    }
+  }
+
   /// Transfer an existing order only when the controller has proved a pure
   /// append between immutable lists. Never call row getters during mutation.
   void appended(List<T> previous, List<T> next) {

@@ -76,6 +76,68 @@ void main() {
     },
   );
 
+  test('M45 whole-frame planning uses bounded scratch and relative times', () {
+    final mode = Platform.environment['CONEST_MESH_BYTES_NATIVE'];
+    if (mode != null) expect(MeshOwner.isBytesNative, mode == '1');
+    int plan(List<(int, int)> rows, {int spent = 1, int pending = 3}) =>
+        MeshOwner.byteWait(
+          rows: rows,
+          spent: spent,
+          pending: pending,
+          quota: 10,
+          gap: 10,
+          elapsed: 0,
+          tokens: 0.5,
+          rest: 0,
+          window: 60,
+          burst: 2,
+        );
+    final ledger = [(60, 10), (0, 6), (3, 6), (3, 6)];
+    expect(plan(ledger), 180);
+    expect(ledger, [(60, 10), (0, 6), (3, 6), (3, 6)]);
+    expect(
+      plan([(0, 1), (MeshOwner.maxDelay, 1)], spent: 0, pending: 2),
+      MeshOwner.maxDelay,
+    );
+    for (final rows in <List<(int, int)>>[
+      ledger.take(3).toList(),
+      [...ledger, (0, 1)],
+      [(61, 10), (0, 1), (0, 1), (0, 1)],
+      [(60, 10), (0, 1), (-1, 1), (0, 1)],
+      [(60, 10), (0, 1), (0, 1), (0, 11)],
+    ]) {
+      expect(() => plan(rows), throwsStateError);
+    }
+    expect(
+      () => plan(ledger, pending: MeshOwner.maxProjection + 1),
+      throwsStateError,
+    );
+  });
+
+  test('M45 radio layout keeps the original decoder limits', () {
+    final mode = Platform.environment['CONEST_MESH_LAYOUT_NATIVE'];
+    if (mode != null) expect(MeshOwner.isLayoutNative, mode == '1');
+    ({int count, int leading}) plan(
+      int length,
+      int quota, {
+      int limit = 4096,
+    }) => MeshOwner.radioLayout(
+      length: length,
+      limit: limit,
+      chunk: 102,
+      full: 152,
+      short: 148,
+      quota: quota,
+    );
+    expect(plan(306, 450), (count: 3, leading: 3));
+    expect(plan(4096, 447), (count: 41, leading: 3));
+    expect(plan(4096, 450), (count: 41, leading: 1));
+    expect(plan(4096, 452), (count: 41, leading: 2));
+    expect(plan(4096, 456), (count: 41, leading: 3));
+    expect(plan(4080, 450, limit: 4080), (count: 40, leading: 3));
+    expect(() => plan(4097, 450), throwsStateError);
+  });
+
   test('M45 batch estimates honor fractional credit and named waits', () {
     final mode = Platform.environment['CONEST_MESH_BURST_NATIVE'];
     if (mode != null) expect(MeshOwner.isBurstNative, mode == '1');

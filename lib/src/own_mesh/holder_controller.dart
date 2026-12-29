@@ -246,9 +246,6 @@ extension _PrivateHolderRouting on MessengerController {
       return true;
     }
     if (!_forwardDestinationAllowed(to)) return true;
-    if (_forwardPending(inner)) {
-      return true;
-    }
     return _queueForward(
       PendingForward(
         fromDeviceId: sender.deviceId,
@@ -297,15 +294,33 @@ extension _PrivateHolderRouting on MessengerController {
                 _now().difference(pair) <=
                     MessengerController._forwardLifetime));
 
+    // Evaluate expiry against the incoming receipt time once per queue
+    // snapshot. An interrupted write leaves both the old rows and debit
+    // in place. A concurrent settlement changes the list and forces a rebase.
+    List<PendingForward>? checked;
+    late List<PendingForward> retained;
+    List<PendingForward> remaining(VaultSnapshot source) {
+      final rows = source.pendingForwards;
+      if (!identical(checked, rows)) {
+        retained = ForwardingCore.retainedForAdmission(rows, entry.receivedAt);
+        checked = rows;
+      }
+      return retained;
+    }
+
     var duplicate = false;
     ForwardUsage? debit;
     bool admissible() {
       if (!eligible()) return false;
-      if (_forwardPending(entry.envelope)) {
+      if (_snapshot.pendingForwards.length >
+          MessengerController._maxPendingForwards) {
+        return false;
+      }
+      final pending = remaining(_snapshot);
+      if (_forwardPending(entry.envelope, pending)) {
         duplicate = true;
         return false;
       }
-      final pending = _snapshot.pendingForwards;
       if (owner.full ||
           pending.length >= MessengerController._maxPendingForwards) {
         return false;
@@ -341,7 +356,7 @@ extension _PrivateHolderRouting on MessengerController {
       if (staged && !eligible()) withdrawn = true;
       staged = true;
       return source.copyWith(
-        pendingForwards: [...source.pendingForwards, if (!withdrawn) entry],
+        pendingForwards: [...remaining(source), if (!withdrawn) entry],
         forwardUsage: debit,
       );
     }

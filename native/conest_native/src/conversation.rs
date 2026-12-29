@@ -411,3 +411,34 @@ pub extern "C" fn conest_conversation_preview_request_v1(
     conest_core::conversation::preview_request(flags, age, failed, outstanding)
         .map_or(-1, i32::from)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_receipt_scope_v1(length: i64, flags: u8) -> i32 {
+    conest_core::conversation::receipt_scope(length, flags).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_route_trace_v1(
+    mark: u8,
+    observed: u8,
+    bytes: i64,
+    received: i64,
+) -> i32 {
+    conest_core::conversation::route_trace(mark, observed, bytes, received).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_overlap_cost_v1(
+    flags: u8,
+    batches: u32,
+    copies: u32,
+    held: u32,
+    units: u32,
+) -> u32 {
+    conest_core::conversation::overlap_cost(flags, batches, copies, held, units).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_ingress_v1(tags: u64, len: u8) -> i64 {
+    conest_core::conversation::ingress_run(tags, len).unwrap_or(-1)
+}

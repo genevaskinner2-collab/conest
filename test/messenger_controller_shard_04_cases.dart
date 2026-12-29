@@ -4429,6 +4429,61 @@ void registerMessengerControllerShard04() {
     );
   });
 
+  test('an offline group leave survives a hidden chat and restart', () async {
+    final relay = _FakeRelayClient();
+    final vault = _MemoryVaultStore();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      vaultStore: vault,
+    );
+    addTearDown(alice.dispose);
+    final bobId = bob.identity!.deviceId;
+    late final GroupRecord group;
+    late final String snapshot;
+    try {
+      await _pairControllers(alice, bob);
+      group = await alice.createGroup(title: 'Offline', members: alice.contacts);
+      await bob.pollNow();
+      await alice.pollNow();
+      relay.shouldFailStore = (_, _, _, _, envelope) =>
+          envelope.kind == 'group_leave';
+      await bob.leaveGroup(group.groupId);
+      expect(bob.groups.single.hasActiveMember(bobId), isFalse);
+      final row = bob.pendingGroupMembershipDeliveries.single;
+      expect(row.departure, isNotNull);
+      expect(row.targetDeviceId, alice.identity!.deviceId);
+      await bob.removeGroupFromList(group.groupId);
+      await bob.flushPendingChanges();
+      expect(alice.groups.single.hasActiveMember(bobId), isTrue);
+      snapshot = jsonEncode((await vault.load()).toJson());
+    } finally {
+      bob.dispose();
+    }
+    final restored = VaultSnapshot.fromJson(
+      jsonDecode(snapshot) as Map<String, dynamic>,
+    );
+    expect(restored.pendingGroupMembershipDeliveries.single.departure, isNotNull);
+    final reopened = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      vaultStore: _MemoryVaultStore().._snapshot = restored,
+      createIdentity: false,
+    );
+    addTearDown(reopened.dispose);
+    relay.shouldFailStore = null;
+    await reopened.retryUnacknowledgedMessagesNow();
+    await alice.pollNow();
+    expect(reopened.visibleGroups, isEmpty);
+    expect(reopened.pendingGroupMembershipDeliveries, isEmpty);
+    expect(alice.groups.single.hasActiveMember(bobId), isFalse);
+    expect(alice.groups.single.membershipVersion, group.membershipVersion + 1);
+  });
+
   test('non-owner member can leave a group', () async {
     final relayClient = _FakeRelayClient();
     final alice = await _createController(

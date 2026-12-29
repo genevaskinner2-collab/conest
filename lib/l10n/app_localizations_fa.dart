@@ -7451,4 +7451,67 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get devicesForwardStopHint =>
       'پیام‌ها و رسیدهای در صف ارسال لغو می‌شوند. بعداً می‌توانید دوباره به حسابی اجازه بدهید.';
+
+  @override
+  String get telegramInviteLink => 'پیوند دعوت تلگرام';
+
+  @override
+  String get telegramPublicGroup => 'گروه عمومی';
+
+  @override
+  String get telegramPrivateGroup => 'گروه خصوصی';
+
+  @override
+  String get telegramPublicChannel => 'کانال عمومی';
+
+  @override
+  String get telegramPrivateChannel => 'کانال خصوصی';
+
+  @override
+  String get telegramRequestJoin => 'درخواست عضویت';
+
+  @override
+  String get telegramJoinPending => 'درخواست شما در انتظار تأیید مدیر است.';
+
+  @override
+  String get telegramJoined => 'به گفتگو پیوستید.';
+
+  @override
+  String get telegramJoinUnknown =>
+      'تأیید نتیجه ممکن نبود. پیش از تلاش دوباره، گفتگوهای تلگرام را بررسی کنید.';
+
+  @override
+  String get telegramInviteFailed =>
+      'استفاده از این دعوت ممکن نیست. پیوند را بررسی کنید یا از فرستنده پیوند تازه‌ای بخواهید.';
+
+  @override
+  String get telegramNewSpoiler => 'پیام با متن پنهان';
+
+  @override
+  String get telegramAddSpoiler => 'افزودن بخش پنهان';
+
+  @override
+  String get telegramSpoilerHint =>
+      'فقط بخش‌های آشکار در پیش‌نمایش دیده می‌شوند. همهٔ اعضای گفتگو می‌توانند متن پنهان را ببینند.';
+
+  @override
+  String get telegramSpoilerInvalid =>
+      'بخش‌های پنهان و محدودیت ۴۰۹۶ نویسه را بررسی کنید. فیلترها نباید متن را تغییر دهند.';
+
+  @override
+  String get telegramJumpDate => 'رفتن به تاریخ';
+
+  @override
+  String get telegramEmptyDate => 'پیامی برای این تاریخ در دسترس نیست.';
+
+  @override
+  String get telegramPhotoAlbum => 'آلبوم عکس';
+
+  @override
+  String get telegramAlbumSelection =>
+      '۲ تا ۱۰ عکس متفاوت با حجم حداکثر ۱۰ مگابایت برای هر عکس انتخاب کنید. پیش‌نویس شما در کادر پیام باقی می‌ماند.';
+
+  @override
+  String get telegramAlbumUnconfirmed =>
+      'ممکن است بعضی از عکس‌ها ارسال شده باشند. پیش از ارسال دوباره، گفتگو را بررسی کنید.';
 }

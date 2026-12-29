@@ -92,6 +92,63 @@ class _Connection extends Fake
   void close() {}
 }
 
+class _Invites extends _Connection implements DiscordInviteReader {
+  int requests = 0;
+  bool current = true;
+  @override
+  Duration? inviteWindow(DiscordDirectory current) =>
+      this.current ? const Duration(seconds: 20) : null;
+
+  @override
+  Future<DiscordServerInvite?> readInvite(
+    DiscordDirectory current,
+    DiscordInviteLink link,
+  ) async {
+    requests++;
+    return DiscordServerInvite.read(link, {
+      'code': link.code,
+      'type': 0,
+      'guild': {'id': '53', 'name': 'Acacia'},
+      'channel': {'id': '71', 'name': 'lobby'},
+      'expires_at': link.code == 'old' ? '2000-01-03T00:00:00Z' : null,
+    });
+  }
+}
+
+class _Checked extends _Connection implements DiscordMembershipHistory {
+  int requests = 0;
+  bool shown = true;
+  late final sample = DiscordMembership.fromResponse(
+    {
+      'user': {'id': '42'},
+      'roles': [],
+      'nick': 'Red Maple',
+    },
+    expected: '42',
+    guildId: '53',
+  );
+
+  @override
+  DiscordMemberChecks? checkedMemberships(DiscordDirectory current) =>
+      shown ? (entries: [sample], validFor: const Duration(seconds: 3)) : null;
+  @override
+  void clearMemberships() => shown = false;
+  @override
+  DiscordMembership? recentMembership(
+    DiscordDirectory current,
+    String guildId,
+  ) => null;
+  @override
+  Future<DiscordMembership> membership(String userId, String guildId) {
+    requests++;
+    return super.membership(userId, guildId);
+  }
+
+  @override
+  Future<DiscordDirectory> refresh(String userId) =>
+      authorize('100000000000000001', (_) async {}, includeConnections: false);
+}
+
 class _Throttled extends _Connection implements DiscordRetryInfo {
   int calls = 0;
   @override
@@ -180,6 +237,9 @@ class _Controller extends Fake implements MessengerController {
   final DiscordSessionStore? store;
   @override
   late final _Directory discord = _Directory(changes.notify, store, connection);
+  final opened = <Uri>[];
+  @override
+  Future<void> openExternalUrl(Uri url) async => opened.add(url);
   bool hidden = false;
   @override
   Object appModeOwner = Object();
@@ -591,6 +651,163 @@ void main() {
       expect(find.text('Renamed from Oak'), findsNothing);
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.offline,
+  );
+
+  testWidgets(
+    'Discord invite review requires separate lookup and open, and expires with the login',
+    (tester) async {
+      final api = _Invites();
+      final controller = _Controller(null, () => api);
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      DiscordChatSource(
+        controller,
+      ).chats().single.open(tester.element(find.text('Landing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('person'));
+      await tester.pumpAndSettle();
+      Finder key(String value) => find.byKey(ValueKey('discord-invite$value'));
+      final button = key('');
+      if (!DiscordDirectory.features.serverInvite) {
+        expect(button, findsNothing);
+        return;
+      }
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      final field = key('-input');
+      final open = key('-open');
+      Future<void> check(String input) async {
+        final count = api.requests;
+        await tester.enterText(field, input);
+        await tester.pumpAndSettle();
+        expect(api.requests, count);
+        await tester.tap(key('-review'));
+        await tester.pumpAndSettle();
+      }
+
+      await check('https://discord.gg.other/abc');
+      expect(api.requests, 0);
+      expect(open, findsNothing);
+      await check('old');
+      expect(find.text('This invite has expired.'), findsOneWidget);
+      expect(open, findsNothing);
+      await check('https://discord.gg/Ab_3');
+      expect(find.text('Channel · lobby'), findsOneWidget);
+      expect(find.text('Already in your Discord server list.'), findsOneWidget);
+      expect(field, findsNothing);
+      expect(controller.opened, isEmpty);
+      await tester.ensureVisible(open);
+      await tester.pumpAndSettle();
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(
+        controller.opened.single.toString(),
+        'https://discord.com/invite/Ab_3',
+      );
+      await check('new');
+      final first = tester.widget<FilledButton>(open).onPressed!;
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pumpAndSettle();
+      first();
+      expect(open, findsNothing);
+      await check('new');
+      final second = tester.widget<FilledButton>(open).onPressed!;
+      api.current = false;
+      second();
+      await tester.pumpAndSettle();
+      expect(open, findsNothing);
+      api.current = true;
+      await check('new');
+      final last = tester.widget<FilledButton>(open).onPressed!;
+      accounts.add(account.selection);
+      last();
+      await tester.pumpAndSettle();
+      expect(open, findsNothing);
+      expect(controller.opened, hasLength(1));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'recent Discord memberships support nickname search, retire and never request an automatic refresh',
+    (tester) async {
+      final api = _Checked();
+      final controller = _Controller(null, () => api);
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      DiscordChatSource(
+        controller,
+      ).chats().single.open(tester.element(find.text('Landing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('person'));
+      await tester.pumpAndSettle();
+      Finder key(String value) => find.byKey(ValueKey(value));
+      final button = key('discord-member-checks');
+      if (!DiscordDirectory.features.memberChecks) {
+        expect(button, findsNothing);
+        return;
+      }
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      final search = key('discord-check-search');
+      await tester.enterText(search, 'other');
+      await tester.pump();
+      expect(find.text('No matches.'), findsOneWidget);
+      await tester.enterText(search, 'red maple');
+      await tester.pump();
+      final row = key('discord-check-53');
+      expect(row, findsOneWidget);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(find.text('Nickname · Red Maple'), findsOneWidget);
+      expect(api.requests, 0);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      final stale = tester.widget<ListTile>(row).onTap!;
+      api.shown = false;
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('No recent memberships.'), findsOneWidget);
+      stale();
+      await tester.pumpAndSettle();
+      expect(find.text('Nickname · Red Maple'), findsNothing);
+      expect(api.requests, 0);
+      await account.refresh(account.directory!);
+      await tester.pumpAndSettle();
+      expect(search, findsNothing);
+      expect(find.text('person'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+    skip: !DiscordDirectory.available,
   );
 
   testWidgets(

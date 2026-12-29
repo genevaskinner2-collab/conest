@@ -10,7 +10,9 @@ typedef _ChangeNative = Int32 Function(Int64, Int64, Uint8);
 typedef _Change = int Function(int, int, int);
 typedef _ViewNative = Int32 Function(Uint8);
 typedef _View = int Function(int);
-typedef _Calls = ({_Retry retry, _Change change, _View? view});
+typedef _LeaveNative = Int32 Function(Uint8, Int64, Int64);
+typedef _Leave = int Function(int, int, int);
+typedef _Calls = ({_Retry retry, _Change change, _View? view, _Leave? leave});
 final _calls = _load();
 
 _Calls? _load() {
@@ -37,7 +39,21 @@ _Calls? _load() {
             access(96) != 3)) {
       throw StateError('Group visibility ABI mismatch.');
     }
+    const departure = 'conest_group_leave_ticket_v1';
+    final leave = library.providesSymbol(departure)
+        ? library.lookupFunction<_LeaveNative, _Leave>(departure, isLeaf: true)
+        : null;
+    if (leave != null &&
+        (leave(1, 3, 4) != 1 ||
+            leave(1, 3, 5) != 0 ||
+            leave(133, 3, 5) != 2 ||
+            leave(141, 3, 4) != 0 ||
+            leave(121, 3, 3) != 3 ||
+            leave(121, 4, 3) != 0)) {
+      throw StateError('Group departure ABI mismatch.');
+    }
     final calls = (
+      leave: leave,
       view: access,
       retry: library.lookupFunction<_RetryNative, _Retry>(retry, isLeaf: true),
       change: library.lookupFunction<_ChangeNative, _Change>(
@@ -165,4 +181,55 @@ GroupAccess groupAccess({
   if (active) return GroupAccess.member;
   if (!account && gatewayMember && gatewayLinked) return GroupAccess.gateway;
   return GroupAccess.history;
+}
+
+enum GroupDeparture { reject, legacy, signed, retry }
+
+bool get nativeGroupDepartureAvailable => _calls?.leave != null;
+
+GroupDeparture groupDeparture({
+  required bool current,
+  required bool fromOwner,
+  required bool account,
+  required bool bound,
+  required bool matches,
+  required bool retry,
+  required bool departed,
+  required bool owner,
+  required int version,
+  required int? claimed,
+}) {
+  if (claimed != null && claimed < 1) return GroupDeparture.reject;
+  final native = _calls?.leave;
+  if (native != null) {
+    final flags =
+        (current ? 1 : 0) |
+        (fromOwner ? 2 : 0) |
+        (account ? 4 : 0) |
+        (bound ? 8 : 0) |
+        (matches ? 16 : 0) |
+        (retry ? 32 : 0) |
+        (departed ? 64 : 0) |
+        (owner ? 128 : 0);
+    return GroupDeparture.values[native(flags, version, claimed ?? -1)];
+  }
+  if (!current ||
+      fromOwner ||
+      version < 1 ||
+      version == 0x7fffffffffffffff ||
+      bound != matches) {
+    return GroupDeparture.reject;
+  }
+  if (retry) {
+    return departed && bound && version == claimed
+        ? GroupDeparture.retry
+        : GroupDeparture.reject;
+  }
+  if (departed) return GroupDeparture.reject;
+  if (account) {
+    return owner ? GroupDeparture.signed : GroupDeparture.reject;
+  }
+  return bound || claimed == null || claimed == version + 1
+      ? GroupDeparture.legacy
+      : GroupDeparture.reject;
 }

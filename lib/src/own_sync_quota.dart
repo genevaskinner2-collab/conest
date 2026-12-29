@@ -41,6 +41,40 @@ extension _OwnSyncQuota on MessengerController {
         : QuotaRate.steady;
   }
 
+  String _quotaPeer(String device, _HistoryOwner owner) => _historyStamp([
+    device,
+    owner.linkedAt.microsecondsSinceEpoch,
+    owner.encryption,
+    owner.signing,
+  ]);
+
+  String? _filePeerStamp(ContactRecord peer) {
+    final owner = _historyOwner(peer.deviceId, account: peer.accountId);
+    if (owner == null ||
+        owner.encryption != peer.publicKeyBase64 ||
+        owner.signing != peer.signingPublicKeyBase64) {
+      return null;
+    }
+    return _quotaPeer(peer.deviceId, owner);
+  }
+
+  Duration? _filePullDelay(ContactRecord peer, int bytes, DateTime now) {
+    final ledger = _quotaForCurrentProfile();
+    if (ledger == null) return null;
+    if (!ledger.needsFilePeer) return ledger.filePullDelay(bytes, now);
+    final stamp = _filePeerStamp(peer);
+    return stamp == null ? null : ledger.filePullDelay(bytes, now, peer: stamp);
+  }
+
+  // A per-device refusal leaves other paid siblings available. Network,
+  // speed and shared byte restrictions still hold all linked paths.
+  bool _filePeerFull(ContactRecord peer) {
+    final ledger = _quotaForCurrentProfile();
+    if (ledger == null || ledger.locked || !ledger.needsFilePeer) return false;
+    final stamp = _filePeerStamp(peer);
+    return stamp != null && !ledger.hasFileSlot(stamp);
+  }
+
   QuotaTicket? _reserveQuota(
     ContactRecord contact,
     QuotaFlow flow,
@@ -56,12 +90,7 @@ extension _OwnSyncQuota on MessengerController {
         owner.signing != contact.signingPublicKeyBase64) {
       return null;
     }
-    final peer = _historyStamp([
-      device,
-      owner.linkedAt.microsecondsSinceEpoch,
-      owner.encryption,
-      owner.signing,
-    ]);
+    final peer = _quotaPeer(device, owner);
     final now = _now();
     final rate = _quotaRate(
       flow == QuotaFlow.sentFile || flow == QuotaFlow.receivedFile,

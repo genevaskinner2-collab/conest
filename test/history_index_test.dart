@@ -102,6 +102,37 @@ void main() {
     expect(rows.reads, reads);
   });
 
+  test(
+    'receipt lookup rejects duplicate IDs and transfers immutable ordinals',
+    () {
+      final ids = HistoryIndex<String>((row) => row);
+      final old = _Rows(4096, overrides: {700: 'dup', 4001: 'dup'});
+      expect(ids.indexOf(old, 'id-4000', immutable: true), 4000);
+      expect(ids.uniqueOrdinal(old, 'id-4000', immutable: true), 4000);
+      expect(ids.uniqueOrdinal(old, 'dup', immutable: true), isNull);
+      expect(ids.indexOf(old, 'dup', immutable: true), 700);
+      final next = _Rows(4096, overrides: old.overrides);
+      ids.receipted(old, next);
+      expect(ids.uniqueOrdinal(next, 'dup', immutable: true), isNull);
+      expect(ids.uniqueOrdinal(next, 'id-3999', immutable: true), 3999);
+      expect(ids.uniqueOrdinal(next, 'missing', immutable: true), -1);
+      expect(next.reads, 0);
+      final appended = _Rows(
+        4097,
+        overrides: {...old.overrides, 4096: 'id-3999'},
+      );
+      ids.appended(next, appended);
+      expect(ids.uniqueOrdinal(appended, 'id-3999', immutable: true), isNull);
+      expect(appended.reads, 1);
+      expect(ids.uniqueOrdinal(next, 'id-3999', immutable: true), 3999);
+      expect(ids.uniqueOrdinal(next, 'id-3999', immutable: false), isNull);
+      expect(
+        ids.uniqueOrdinal(_Rows(131073), 'missing', immutable: true),
+        isNull,
+      );
+    },
+  );
+
   test('bounded active histories evict the oldest table', () {
     final index = HistoryIndex<String>((row) => row);
     final histories = List.generate(9, (_) => _Rows(128));

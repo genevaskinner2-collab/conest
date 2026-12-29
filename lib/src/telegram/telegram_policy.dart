@@ -19,6 +19,8 @@ typedef _DiscussionNative =
 typedef _Discussion = int Function(int, int, int, Pointer<Int64>, int);
 typedef _ContextNative = Int64 Function(Int64, Int64, Pointer<Int64>, Size);
 typedef _Context = int Function(int, int, Pointer<Int64>, int);
+typedef _DateNative = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _DateCheck = int Function(int, int, int, int);
 typedef _MediaNative = Uint8 Function(Pointer<Int64>, Size);
 typedef _MediaCheck = int Function(Pointer<Int64>, int);
 typedef TelegramSelection = ({List<int> positions, bool more});
@@ -160,6 +162,36 @@ abstract final class TelegramPolicy {
     }
     final skip = rows.firstOrNull?.id == before;
     return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
+  }
+
+  static final _calendar = _loadCalendar();
+  static bool get nativeDateContext => _calendar != null;
+  static _DateCheck? _loadCalendar() {
+    const symbol = 'conest_telegram_date_context_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_DateNative, _DateCheck>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// Last searchable second, zero for an earlier day, negative on failure.
+  static int dateContext(int start, int next, int now, [int timestamp = 0]) {
+    final native = _calendar;
+    if (native != null) return native(start, next, now, timestamp);
+    if (start <= 0 ||
+        start > 0x7fffffff ||
+        next < start + 20 * 3600 ||
+        next > start + 28 * 3600 ||
+        now < start ||
+        now > 0x7fffffff ||
+        timestamp < 0) {
+      return -1;
+    }
+    final through = now < next ? now : next - 1;
+    if (timestamp > through) return -1;
+    return timestamp > 0 && timestamp < start ? 0 : through;
   }
 
   static final _media = _loadMedia('conest_telegram_history_media_v1');

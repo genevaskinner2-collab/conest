@@ -16,8 +16,10 @@ final class DiscordFeatures {
   bool get favorites => _features.contains('favorites');
   bool get serverQuery => _features.contains('serverQuery');
   bool get memberCache => _features.contains('memberCache');
+  bool get memberChecks => memberCache && _features.contains('memberChecks');
   bool get membershipStatus => _features.contains('membershipStatus');
   bool get nativeHttp => _features.contains('nativeHttp');
+  bool get serverInvite => nativeHttp && _features.contains('serverInvite');
   bool get localExport => _features.contains('localExport');
   bool get oauthRecovery => _features.contains('oauthRecovery');
   bool get completeSignIn => _features.contains('completeSignIn');

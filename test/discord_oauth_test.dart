@@ -825,6 +825,108 @@ void main() {
   );
 
   test(
+    'public Discord invite review is explicit, bounded and never sends the user grant',
+    () async {
+      final vault = _Vault()..data = _stored(_user);
+      final supported = DiscordDirectory.features.serverInvite;
+      final data = {
+        'type': 0,
+        'code': 'Ab_3',
+        'guild': {'id': _server, 'name': 'Acacia'},
+        'channel': {'id': '71', 'name': 'welcome'},
+        'approximate_member_count': 27,
+        'expires_at': '2099-01-03T02:00:00+02:00',
+      };
+      final http = _LocalHttp([
+        ...syntheticLogin(),
+        if (supported) ...[
+          _LocalResponse(200, data),
+          _LocalResponse(200, {...data, 'code': 'different'}),
+          _LocalResponse(200, {...data, 'target_type': 2}),
+          _LocalResponse(200, {...data, 'type': 1}),
+          _LocalResponse(200, {...data, 'expires_at': '2099-01-03'}),
+          _LocalResponse(401, {}),
+          _LocalResponse(404, {}),
+          _LocalResponse(429, {'retry_after': 180}),
+        ],
+      ]);
+      await HttpOverrides.runZoned(() async {
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          store: vault.open(),
+        );
+        final current = accounts.current;
+        await current.resume(
+          current.selection,
+          accounts.saved.single,
+          acceptedRisk: true,
+        );
+        final directory = current.directory!;
+        final owner = current.selection;
+        final link = DiscordInviteLink.parse(' https://discord.gg/Ab_3 ');
+        expect(current.canReviewInvites, supported);
+        if (!supported) {
+          expect(link, isNull);
+          accounts.dispose();
+          return;
+        }
+        for (final raw in [
+          'discord.gg/a?event=2',
+          'https://discord.gg.other/a',
+          'invite with spaces',
+          '/abc',
+          'https://discord.com/channels/1',
+        ]) {
+          expect(DiscordInviteLink.parse(raw), isNull);
+        }
+        expect(link!.external.toString(), 'https://discord.com/invite/Ab_3');
+        expect(await current.reviewInvite(Object(), directory, link), isNull);
+        expect(
+          await current.reviewInvite(owner, _userDirectory(_user), link),
+          isNull,
+        );
+        expect(http.requests.length, 3);
+        Future<DiscordServerInvite?> check() =>
+            current.reviewInvite(owner, directory, link);
+        final invite = (await check())!;
+        expect(invite.guildId, _server);
+        expect(invite.guildName, 'Acacia');
+        expect(invite.channel, 'welcome');
+        expect(invite.members, 27);
+        expect(invite.guest, isFalse);
+        expect(invite.expires, DateTime.utc(2099, 1, 3));
+        for (var i = 0; i < 6; i++) {
+          expect(await check(), isNull);
+          expect(current.error, isNull);
+          expect(current.directory, same(directory));
+        }
+        expect(await check(), isNull);
+        expect(current.error, DiscordSignInError.rateLimited);
+        expect(await check(), isNull);
+        expect(http.requests.length, 11);
+        for (final request in http.requests.skip(3)) {
+          expect(request.method, 'GET');
+          expect(
+            request.uri.toString(),
+            'https://discord.com/api/v10/invites/Ab_3?with_counts=true',
+          );
+          expect(request.followRedirects, isFalse);
+          expect(request.headers.fields, isEmpty);
+          expect(request.body.length, 0);
+        }
+        accounts.add(owner);
+        expect(current.inviteWindow(owner, directory), isNull);
+        expect(await check(), isNull);
+        accounts.dispose();
+      }, createHttpClient: (_) => http);
+      expect(http.replies, isEmpty);
+      expect(vault.writes, 0);
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
     'recent Discord membership stays with one active browser grant and server list',
     () async {
       final vault = _Vault()..data = _stored(_user);
@@ -863,18 +965,34 @@ void main() {
             current.membership(first, server, refresh: refresh);
         final sample = await read();
         expect(sample?.nickname, 'first');
+        final owner = current.selection;
+        DiscordMemberChecks? checks() =>
+            current.checkedMemberships(owner, first);
+        expect(current.checkedMemberships(Object(), first), isNull);
+        if (DiscordDirectory.features.memberChecks) {
+          final page = checks()!;
+          expect(page.entries.single, same(sample));
+          expect(page.validFor.inMilliseconds, inInclusiveRange(1, 120000));
+        } else {
+          expect(checks(), isNull);
+        }
         expect(identical(sample, await read()), cached);
         expect(http.requests.length, cached ? 4 : 5);
         expect((await read(refresh: true))?.nickname, 'updated');
         expect(await read(refresh: true), isNull);
         expect(current.error, DiscordSignInError.denied);
+        expect(checks(), isNull);
         expect((await read())?.nickname, 'restored');
         accounts.add(current.selection);
+        expect(checks(), isNull);
         expect(await read(), isNull);
         accounts.select(accounts.current.selection, first);
+        expect(checks(), isNull);
+        expect(current.checkedMemberships(current.selection, first), isNull);
         expect((await read())?.nickname, 'returned');
         await current.refresh(first);
         final next = current.directory!;
+        expect(current.checkedMemberships(current.selection, next), isNull);
         expect(await read(), isNull);
         expect(await current.membership(next, server), isNull);
         final result = await current.membership(next, next.guilds.single);

@@ -766,6 +766,86 @@ void main() {
       expect(turns, [0, 60000]);
     });
 
+    test('M45 byte admission predicts unsplittable queued frames', () async {
+      final clock = _Clock();
+      final limiter = _limiter(
+        clock,
+        const LimiterBudget(
+          name: 'radio',
+          costInBytes: true,
+          quota: 10,
+          maxWait: Duration(minutes: 2),
+        ),
+      );
+      const minute = Duration(minutes: 1);
+      await limiter.acquire(cost: 10);
+      expect(limiter.projectedByteWait(3, (_) => 6), minute * 3);
+      final turns = <int>[];
+      final a = _note(clock, limiter, turns, cost: 6);
+      final b = _note(clock, limiter, turns, cost: 6);
+      await expectLater(
+        limiter.acquire(cost: 6),
+        throwsA(
+          isA<LimiterRefused>()
+              .having((e) => e.reason, 'reason', LimiterRefusal.wouldWait)
+              .having((e) => e.retryIn, 'retryIn', minute * 3),
+        ),
+      );
+      expect(limiter.queueLength, 2);
+      expect(limiter.projectedByteWait(1, (_) => 4), minute * 2);
+      // A short frame still fits the unspent part of that last window.
+      final small = _note(clock, limiter, turns, cost: 4);
+      await clock.advance(minute * 2);
+      await Future.wait([a, b, small]);
+      expect(turns, [60000, 120000, 120000]);
+      expect(clock.pendingTimers, 0);
+      limiter.close();
+    });
+
+    test('M45 byte plans overlap pauses with exact rolling releases', () async {
+      final clock = _Clock();
+      final limiter = _limiter(
+        clock,
+        const LimiterBudget(
+          name: 'radio',
+          costInBytes: true,
+          quota: 10,
+          gap: Duration(seconds: 10),
+          burst: 2,
+          maxWait: Duration(minutes: 3),
+        ),
+      );
+      const pause = Duration(seconds: 3);
+      const envelope = [2, 2, 2, 6, 4];
+      Duration forecast({bool idle = false}) => limiter.projectedByteWait(
+        envelope.length,
+        (index) => envelope[index],
+        spacing: pause,
+        idle: idle,
+      );
+      expect(forecast(), const Duration(seconds: 70));
+      final start = clock.now;
+      final turns = <int>[];
+      const issued = [0, 3, 10, 60, 70];
+      for (var index = 0; index < envelope.length; index++) {
+        if (index > 0) await clock.advance(pause);
+        final turn = _note(clock, limiter, turns, cost: envelope[index]);
+        final due = start.add(Duration(seconds: issued[index]));
+        await clock.advance(due.difference(clock.now));
+        expect(turns, hasLength(index + 1));
+        await turn;
+      }
+      expect(turns, [0, 3000, 10000, 60000, 70000]);
+      expect(clock.now.difference(start), const Duration(seconds: 70));
+      limiter.pushedBack(retryAfter: const Duration(minutes: 2));
+      expect(forecast(idle: true), const Duration(seconds: 70));
+      expect(forecast(), const Duration(seconds: 210));
+      expect(limiter.restRemaining, const Duration(minutes: 2));
+      expect(limiter.usedShare, 1);
+      expect(clock.pendingTimers, 0);
+      limiter.close();
+    });
+
     test('a clock that jumps back does not hold the quota longer', () async {
       final clock = _Clock();
       final limiter = _limiter(

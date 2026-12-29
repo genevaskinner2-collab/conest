@@ -18,6 +18,7 @@ class _StoredPieceMedia extends FakeMatrixNative {
   static const room = '!room:example.org';
   late Uint8List bytes;
   int downloads = 0;
+  Future<void>? downloadGate;
 
   @override
   Future<Map<String, dynamic>> request(
@@ -27,6 +28,7 @@ class _StoredPieceMedia extends FakeMatrixNative {
   ]) async {
     if (op == 'download') {
       downloads++;
+      if (downloadGate case final gate?) await gate;
       await File(parameters['path'] as String).writeAsBytes(bytes);
       return {'bytes': bytes.length};
     }
@@ -363,7 +365,163 @@ class _TrialOutbox implements AccountSmtp, ProviderAccess {
   );
 }
 
+class _IndependentRelays extends _FakeRelayClient {
+  _IndependentRelays()
+    : super(
+        shouldBlackholeStore: (_, _, _, _, envelope) =>
+            envelope.kind == 'attachment_offer' ||
+            envelope.kind == 'attachment_blobs',
+      );
+
+  final puts = <String>[];
+  final firstBlocks = <Uint8List>[];
+  bool acceptInitialPair = false;
+
+  @override
+  Future<RelayHealthInfo> inspectHealth({
+    required String host,
+    required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+    Duration timeout = const Duration(seconds: 4),
+    String? expectedIdentityPublicKeyBase64,
+    void Function(void Function())? stageHealth,
+  }) => super.inspectHealth(
+    host: host,
+    port: port,
+    protocol: protocol,
+    expectedIdentityPublicKeyBase64: base64Encode(
+      List.filled(32, host.codeUnitAt(0)),
+    ),
+  );
+
+  @override
+  Future<bool> putBlob({
+    required String host,
+    required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+    required String hash,
+    required Uint8List bytes,
+    required String secret,
+    void Function(int)? onExpiry,
+    Duration ttl = const Duration(hours: 24),
+    Duration timeout = const Duration(seconds: 10),
+    String? expectedIdentityPublicKeyBase64,
+    String? ownerToken,
+    bool Function()? stillAllowed,
+  }) async {
+    if (stillAllowed?.call() == false) return false;
+    if (!puts.contains(host)) firstBlocks.add(bytes);
+    puts.add(host);
+    if ((!acceptInitialPair && host != 'third.test') ||
+        blobHashOf(bytes) != hash) {
+      return false;
+    }
+    if (blobExpiryMs case final expiry?) onExpiry?.call(expiry);
+    return true;
+  }
+}
+
 void registerProviderControllerCases() {
+  Future<({String id, MessengerController sender})> startReplicatedUpload(
+    _IndependentRelays relay, {
+    _MemoryVaultStore? vault,
+  }) async {
+    final delay = MessengerController.blobLeaveDelay;
+    MessengerController.blobLeaveDelay = const Duration(minutes: 2);
+    addTearDown(() => MessengerController.blobLeaveDelay = delay);
+    Future<MessengerController> make(String name) async {
+      final controller = await _createController(
+        relayClient: relay,
+        displayName: name,
+        internetRelayHost: 'tcp://relay.example',
+        vaultStore: name == 'Sender' ? vault : null,
+        lanAddresses: const [],
+        energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+      );
+      addTearDown(controller.dispose);
+      return controller;
+    }
+
+    final sender = await make('Sender');
+    final receiver = await make('Receiver');
+    await _pairControllers(sender, receiver);
+    for (final host in ['second.test', 'third.test']) {
+      await sender.addRelay(host: 'tcp://$host', port: defaultRelayPort);
+    }
+    for (final endpoint in sender.identity!.configuredRelays) {
+      await sender.registerWithRelay(endpoint);
+    }
+    await _waitForIroh(() {
+      unawaited(sender.pollNow());
+      unawaited(receiver.pollNow());
+      return sender.contacts.single.featureCapabilities.contains(
+        ApplicationCapability.relayBlobAttachmentsV1,
+      );
+    });
+    await sender.sendAttachment(
+      contact: sender.contacts.single,
+      bytes: Uint8List(400 * 1024),
+      fileName: 'standby.bin',
+    );
+    final id = sender
+        .messagesFor(receiver.identity!.deviceId)
+        .singleWhere((m) => m.hasAttachment)
+        .attachment!
+        .id;
+    return (id: id, sender: sender);
+  }
+
+  test(
+    'two refused first blocks use a fresh server in the same turn',
+    () async {
+      final relay = _IndependentRelays();
+      final (:sender, :id) = await startReplicatedUpload(relay);
+      await sender.leaveBlobsForTesting(id);
+      expect(sender.relayCopyAnnounced(id), isTrue);
+      expect(
+        relay.puts.take(2),
+        unorderedEquals(['relay.example', 'second.test']),
+      );
+      expect(relay.puts.skip(2), List.filled(4, 'third.test'));
+      expect(relay.firstBlocks, hasLength(3));
+      expect(relay.firstBlocks, everyElement(same(relay.firstBlocks.first)));
+    },
+  );
+
+  for (final restored in [false, true]) {
+    test(
+      'replaced relay copies await terminal cleanup restored=$restored',
+      () async {
+        final relay = _IndependentRelays()
+          ..acceptInitialPair = true
+          ..blobExpiryMs = DateTime.now()
+              .add(const Duration(hours: 1))
+              .millisecondsSinceEpoch;
+        final vault = _MemoryVaultStore();
+        final (:sender, :id) = await startReplicatedUpload(relay, vault: vault);
+        await sender.leaveBlobsForTesting(id);
+        expect(sender.relayCopyAnnounced(id), isTrue);
+        expect(relay.puts, hasLength(8));
+        sender.forgetLeftBlobsForTesting();
+        // The first registration pair is now read-only. The fake's HAS
+        // reply is empty, so the third server must accept every block.
+        relay.acceptInitialPair = false;
+        await sender.leaveBlobsForTesting(id);
+        expect(sender.relayCopyAnnounced(id), isTrue);
+        expect(relay.puts.skip(10), List.filled(4, 'third.test'));
+        expect(relay.blobDeletes, isEmpty);
+        final offer =
+            (await vault.load()).transferSessions.single.relayBlobOffer!;
+        expect(offer['relays'], hasLength(1));
+        expect(offer['replacedCopies'], hasLength(2));
+        if (restored) sender.forgetLeftBlobsForTesting();
+        await sender.cancelTransfer(id);
+        await _waitForIroh(() => relay.blobDeleteBatches.length >= 3);
+        expect(relay.blobDeleteBatches, [4, 4, 4]);
+      },
+    );
+  }
+
   test('blob refusals pause all aliases of one authenticated server', () async {
     var now = DateTime.utc(2026, 12, 29);
     final relay = _FakeRelayClient();
@@ -828,6 +986,37 @@ void registerProviderControllerCases() {
         expect(f.stage(), isNull);
       },
     );
+
+    test('a new Wi-Fi endpoint preserves the active provider read', () async {
+      final f = _TrialTransfer();
+      await f.start();
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      f.api.downloadGate = release.future;
+      final sources = f.receiver.blockSourcesForTesting(f.id)!;
+      expect(f.stage(), isNotNull);
+      final accept = f.receiver.acceptIncomingAttachment(f.id);
+      await _waitForIroh(() => f.api.downloads == 1);
+      final turn = sources.requestTurn(0, source);
+      expect(turn, isNotNull);
+      f.receiver.cachePeerLanDirectHintForTesting(f.senderId, {
+        'senderLanDirectPort': 7531,
+        'senderLanAddresses': ['192.168.3.8'],
+        'senderLanBinaryVersion': 1,
+      });
+      expect(f.receiver.peerLanDirectEndpointForTesting(f.senderId)?.port, 7531);
+      expect(sources.requestTurn(0, source), same(turn));
+      expect(sources.inFlightOn(source), 1);
+      release.complete();
+      await accept;
+      await _waitForIroh(() => f.receiver.attachmentAvailableLocally(f.id));
+      expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+      expect(sources.deliveredBy(source), 1);
+      expect(f.api.downloads, 1);
+      expect(f.requests, 0);
+    });
 
     for (final reason in ['cancel', 'bad block', 'consent', 'signature']) {
       test(

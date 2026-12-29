@@ -57,6 +57,21 @@ void main() {
     expect(admits([], cursor: false), isFalse);
   });
 
+  test('empty history continuation consumes a bounded unit even across restart', () {
+    final expected = Platform.environment['CONEST_HISTORY_PROGRESS_NATIVE'];
+    if (expected != null) expect(HistoryInbound.nativeProgress, expected == '1');
+    for (final (saved, cap) in [(true, 5000), (false, 500)]) {
+      int cost(int taken, int rows, bool advances) =>
+          HistoryInbound.progress(taken, rows, saved: saved, advances: advances);
+      expect(cost(42, 0, false), 42);
+      expect(cost(42, 50, true), 92);
+      expect(cost(cap - 1, 0, true), cap);
+      expect(cost(cap - 10, 50, true), cap);
+      expect(cost(1 << 62, 1 << 62, true), cap);
+      expect(cost(-1, 1, true), cap);
+    }
+  });
+
   test('only authorized summaries can be reissued on a mixed retry', () {
     final expected = Platform.environment['CONEST_HISTORY_METADATA_NATIVE'];
     if (expected != null) expect(HistoryMetadata.isNative, expected == '1');

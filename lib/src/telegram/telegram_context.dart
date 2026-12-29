@@ -8,7 +8,9 @@ final class TelegramMessageContext {
     this._source,
     this._standalone, {
     int? marker,
+    (int, int, int)? day,
   }) : _marker = marker,
+       _day = day,
        _login = history.client.bridgeLogin! {
     history._context = this;
     if (_standalone) client.addListener(_checkSource);
@@ -20,6 +22,9 @@ final class TelegramMessageContext {
   final TelegramBridgeLogin _login;
   final TgMessage? _source;
   final int? _marker;
+  final (int, int, int)? _day;
+  bool _missingDate = false;
+  bool get missingDate => current && _missingDate;
   bool get _inbox => _marker != null;
   TelegramClient get client => history.client;
   TgChat get chat => history.chat;
@@ -91,6 +96,57 @@ final class TelegramMessageContext {
     return TelegramMessageContext._(history, source, true);
   }
 
+  static bool canJumpToDate(TgChat chat) =>
+      _supported(chat) &&
+      chat.id != 0 &&
+      chat.id >= -TelegramPolicy.maxUser &&
+      chat.id <= TelegramPolicy.maxUser;
+
+  /// Resolve the last message from the chosen local day. Keep a fixed
+  /// cutoff across retries and never load a nearby day in its place.
+  static TelegramMessageContext? fromDate(
+    TelegramClient client,
+    TgChat chat,
+    DateTime selected,
+  ) {
+    if (client._earlier != null ||
+        client.bridgeLogin == null ||
+        !identical(client.chats[chat.id], chat) ||
+        !canJumpToDate(chat)) {
+      return null;
+    }
+    final day = selected.toLocal();
+    final start = DateTime(day.year, day.month, day.day);
+    final next = DateTime(day.year, day.month, day.day + 1);
+    int seconds(DateTime time) => time.millisecondsSinceEpoch ~/ 1000;
+    final from = seconds(start);
+    final until = seconds(next);
+    final through = TelegramPolicy.dateContext(
+      from,
+      until,
+      seconds(DateTime.now()),
+    );
+    if (through <= 0) return null;
+    final history = client._earlier = TelegramEarlierHistory._(
+      client,
+      chat,
+      _latestBoundary(chat),
+    );
+    return TelegramMessageContext._(
+      history,
+      null,
+      true,
+      day: (from, until, through),
+    );
+  }
+
+  static int _latestBoundary(TgChat chat, [int marker = 0]) {
+    final latest = chat.lastMessage?.id;
+    return latest != null && latest > marker && latest <= TelegramPolicy.maxUser
+        ? latest + 1
+        : TelegramPolicy.maxUser + 1;
+  }
+
   static int? unreadMarker(TgChat chat) {
     final marker = chat.currentInboxMarker;
     if (!_supported(chat) ||
@@ -119,11 +175,7 @@ final class TelegramMessageContext {
     }
     // An out-of-order delivery into this interval can move the first
     // unread message. Invalidate this lookup like any other old page.
-    final latest = chat.lastMessage?.id;
-    final boundary =
-        latest != null && latest > marker && latest <= TelegramPolicy.maxUser
-        ? latest + 1
-        : TelegramPolicy.maxUser + 1;
+    final boundary = _latestBoundary(chat, marker);
     final history = client._earlier = TelegramEarlierHistory._(
       client,
       chat,
@@ -138,6 +190,7 @@ final class TelegramMessageContext {
       history.current &&
       _supported(chat) &&
       (!_standalone ||
+          _day != null ||
           (_inbox
               ? unreadMarker(chat) == _marker
               : client.hasCurrentTarget(_source!)));
@@ -171,7 +224,7 @@ final class TelegramMessageContext {
     if (!active() || client._earlierPending || history._busy || media.busy) {
       return false;
     }
-    final expected = switch (towardsOlder) {
+    var expected = switch (towardsOlder) {
       true when older => _rows.last,
       false when newer => _rows.first,
       null when !_standalone => _source,
@@ -181,9 +234,42 @@ final class TelegramMessageContext {
       return false;
     }
     final firstUnread = _inbox && towardsOlder == null;
-    final anchor = expected?.id ?? _source?.replyToId ?? _marker!;
     client._earlierPending = true;
     try {
+      final day = _day;
+      if (day != null && towardsOlder == null) {
+        _missingDate = false;
+        final (from, until, through) = day;
+        final Map<String, dynamic> answer;
+        try {
+          answer = await client.engine.send({
+            '@type': 'getChatMessageByDate',
+            'chat_id': chat.id,
+            'date': through,
+          });
+        } on TdError catch (error) {
+          if (error.code == 404 && active()) _missingDate = true;
+          return false;
+        }
+        if (!active()) return false;
+        final message = client._historyRow(answer, chat.id);
+        final stamp = tdDecimalInt(answer['date']);
+        if (message == null || stamp == null || stamp <= 0) return false;
+        final accepted = TelegramPolicy.dateContext(
+          from,
+          until,
+          through,
+          stamp,
+        );
+        if (accepted == 0) _missingDate = true;
+        if (accepted != through ||
+            !available(chat, message) ||
+            client.mods.hidden(message)) {
+          return false;
+        }
+        expected = message;
+      }
+      final anchor = expected?.id ?? _source?.replyToId ?? _marker!;
       final result = await client.engine.send({
         '@type': 'getChatHistory',
         'chat_id': chat.id,

@@ -7566,4 +7566,67 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get devicesForwardStopHint =>
       'سيؤدي هذا إلى إلغاء الرسائل والإيصالات المُدرجة في قائمة إعادة التوجيه. يمكنك السماح بحساب مجددًا لاحقًا.';
+
+  @override
+  String get telegramInviteLink => 'رابط دعوة تيليغرام';
+
+  @override
+  String get telegramPublicGroup => 'مجموعة عامة';
+
+  @override
+  String get telegramPrivateGroup => 'مجموعة خاصة';
+
+  @override
+  String get telegramPublicChannel => 'قناة عامة';
+
+  @override
+  String get telegramPrivateChannel => 'قناة خاصة';
+
+  @override
+  String get telegramRequestJoin => 'طلب الانضمام';
+
+  @override
+  String get telegramJoinPending => 'طلبك بانتظار موافقة المشرف.';
+
+  @override
+  String get telegramJoined => 'انضممت إلى المحادثة.';
+
+  @override
+  String get telegramJoinUnknown =>
+      'تعذّر تأكيد النتيجة. تحقّق من محادثات تيليغرام قبل المحاولة مجددًا.';
+
+  @override
+  String get telegramInviteFailed =>
+      'تعذّر استخدام الدعوة. تحقّق من الرابط أو اطلب من المرسل رابطًا جديدًا.';
+
+  @override
+  String get telegramNewSpoiler => 'رسالة بنص مخفي';
+
+  @override
+  String get telegramAddSpoiler => 'إضافة مقطع مخفي';
+
+  @override
+  String get telegramSpoilerHint =>
+      'تظهر المقاطع المرئية فقط في المعاينة. يمكن لأي شخص في المحادثة إظهار النص المخفي.';
+
+  @override
+  String get telegramSpoilerInvalid =>
+      'تحقّق من كل مقطع مخفي ومن عدم تجاوز 4096 حرفًا. يجب ألا تغيّر عوامل التصفية النص.';
+
+  @override
+  String get telegramJumpDate => 'الانتقال إلى تاريخ';
+
+  @override
+  String get telegramEmptyDate => 'لا توجد رسائل متاحة في هذا التاريخ.';
+
+  @override
+  String get telegramPhotoAlbum => 'ألبوم صور';
+
+  @override
+  String get telegramAlbumSelection =>
+      'اختر من صورتين إلى 10 صور مختلفة بحجم لا يتجاوز 10 ميغابايت لكل صورة. ستبقى المسودة في حقل الكتابة.';
+
+  @override
+  String get telegramAlbumUnconfirmed =>
+      'ربما أُرسلت بعض الصور. تحقّق من المحادثة قبل إعادة الإرسال.';
 }

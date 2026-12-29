@@ -22,7 +22,7 @@ export 'conversation_revision.dart' show BodyRevision;
 export 'conversation_admission.dart'
     show ReceiptAction, admitReceipt, receiptTargets;
 export 'conversation_receipts.dart'
-    show ReceiptState, conversationTransition, aggregateConversation;
+    show ReceiptState, ReceiptScope, receiptScope, conversationTransition, aggregateConversation;
 export 'conversation_preview.dart'
     show ConversationFact, ConversationOrder, projectConversation, advanceConversation;
 
@@ -93,7 +93,7 @@ final class HistoryIndex<T extends Object> {
     while (table.through < end && table.first.length < _maxEntries) {
       final i = table.through++;
       final key = _id(rows[i]);
-      table.first[key] ??= i;
+      table.record(key, i);
       if (key == id) return i;
     }
     for (var i = table.through; i < rows.length; i++) {
@@ -109,10 +109,39 @@ final class HistoryIndex<T extends Object> {
     return -1;
   }
 
+  /// Returns a unique ordinal, -1 if absent, or null if an ordinary scan
+  /// is required. Complete the same bounded prefix used for first matches.
+  /// A tail hit recorded before this pass is not a second occurrence.
+  int? uniqueOrdinal(List<T> rows, String id, {required bool immutable}) {
+    if (!immutable || rows.length < _minRows || rows.length > _maxEntries) {
+      return null;
+    }
+    var table = _tables[rows];
+    if (table == null) {
+      table = _FirstRows();
+      _track(rows, table);
+    }
+    while (table.through < rows.length) {
+      final i = table.through++;
+      table.record(_id(rows[i]), i);
+    }
+    if (table.duplicates?.contains(id) == true) return null;
+    return table.first[id] ?? -1;
+  }
+
+  /// Delivery metadata alone changed. All IDs and ordinals are preserved.
+  /// Detach the prior owner before an append can extend this table.
+  void receipted(List<T> previous, List<T> next) {
+    if (previous.length == next.length) _transfer(previous, next);
+  }
+
   /// The controller has proved a pure append into its new immutable list.
   /// Detach the old table so rolling the snapshot back cannot see new ids.
   void appended(List<T> previous, List<T> next) {
-    if (next.length != previous.length + 1) return;
+    if (next.length == previous.length + 1) _transfer(previous, next);
+  }
+
+  void _transfer(List<T> previous, List<T> next) {
     final table = _tables[previous];
     if (table == null) return;
     _tables[previous] = null;
@@ -122,6 +151,13 @@ final class HistoryIndex<T extends Object> {
 
 final class _FirstRows {
   final first = <String, int>{};
+  Set<String>? duplicates;
+
+  void record(String key, int index) {
+    final prior = first[key] ??= index;
+    if (prior != index) (duplicates ??= <String>{}).add(key);
+  }
+
   int through = 0;
   int last = -1;
 }

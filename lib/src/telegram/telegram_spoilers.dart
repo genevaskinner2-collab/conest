@@ -16,14 +16,85 @@ final class TelegramSpoilers {
   final String original;
   final List<_Range> _ranges;
   static const _placeholder = '•••';
-  static final _native = _load();
+  static final _native = _load('conest_telegram_spoilers_v1');
+  static final _create = _load('conest_telegram_spoiler_create_v1');
   static bool get native => _native != null;
-  static _Merge? _load() {
-    const symbol = 'conest_telegram_spoilers_v1';
+  static bool get nativeCreate => _create != null;
+  static _Merge? _load(String symbol) {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_Native, _Merge>(symbol, isLeaf: true);
   }
+
+  static const noPreview = {'@type': 'linkPreviewOptions', 'is_disabled': true};
+
+  /// Hidden sections must be nonempty. Optional visible sections are
+  /// separated by line breaks and never share entities with hidden text.
+  static TelegramSpoilers? compose(List<String> input) {
+    if (input.length < 3 ||
+        input.length > 17 ||
+        input.length.isEven ||
+        input.any((s) => s.length > 4096)) {
+      return null;
+    }
+    final parts = [for (final part in input) part.trim()];
+    final text = parts.where((s) => s.isNotEmpty).join('\n');
+    if (text.isEmpty || text.length > 4096) return null;
+    final native = _create;
+    final ranges = <_Range>[];
+    if (native != null) {
+      final ok = using((arena) {
+        final code = arena<Uint16>(text.length);
+        code.asTypedList(text.length).setAll(0, text.codeUnits);
+        final sizes = arena<Uint32>(parts.length);
+        for (final (i, section) in parts.indexed) {
+          sizes[i] = section.length;
+        }
+        final count = native(code, text.length, sizes, parts.length);
+        if (count != parts.length ~/ 2) return false;
+        for (var i = 0; i < count; i++) {
+          ranges.add((sizes[i * 2], sizes[i * 2 + 1]));
+        }
+        return true;
+      });
+      if (!ok) return null;
+    } else {
+      var at = 0;
+      for (final (i, part) in parts.indexed) {
+        if (part.isEmpty) {
+          if (i.isOdd) return null;
+          continue;
+        }
+        for (final c in part.runes) {
+          if (c < 32 && c != 10 ||
+              c >= 127 && c <= 159 ||
+              c >= 0x2028 && c <= 0x202e ||
+              c >= 0x2066 && c <= 0x2069 ||
+              c >= 0xd800 && c <= 0xdfff) {
+            return null;
+          }
+        }
+        if (at != 0) at++;
+        if (i.isOdd) ranges.add((at, part.length));
+        at += part.length;
+      }
+    }
+    return TelegramSpoilers._(text, ranges);
+  }
+
+  Map<String, Object?> get formatted => {
+    '@type': 'formattedText',
+    'text': original,
+    'entities': [
+      for (final (offset, length) in _ranges)
+        {
+          '@type': 'textEntity',
+          'offset': offset,
+          'length': length,
+          'type': {'@type': 'textEntityTypeSpoiler'},
+        },
+    ],
+  };
 
   String get masked {
     final text = StringBuffer();
@@ -106,6 +177,31 @@ final class TelegramSpoilers {
     return result;
   }
 
+  /// A malformed preview conceals the entire text when reading. That
+  /// fallback is never an acknowledgement of a successful spoiler send.
+  bool matchesEntities(Object? entities) {
+    if (entities is! List || entities.length > 1024) return false;
+    final expected = _ranges.toSet();
+    for (final entity in entities) {
+      final type = entity is Map ? entity['type'] : null;
+      if (entity is! Map ||
+          entity['@type'] != 'textEntity' ||
+          type is! Map ||
+          type['@type'] is! String) {
+        return false;
+      }
+      if (type['@type'] != 'textEntityTypeSpoiler') continue;
+      final offset = entity['offset'];
+      final length = entity['length'];
+      if (offset is! int ||
+          length is! int ||
+          !expected.remove((offset, length))) {
+        return false;
+      }
+    }
+    return expected.isEmpty;
+  }
+
   bool same(TelegramSpoilers? other) {
     if (identical(this, other)) return true;
     if (other == null ||
@@ -159,17 +255,7 @@ final class TelegramSpoilerEdit {
   final TelegramSpoilers source;
   final String text;
   final TelegramSpoilers? updated;
-  Map<String, Object?> get formatted => {
-    '@type': 'formattedText',
-    'text': text,
-    'entities': [
-      for (final (offset, length) in updated?._ranges ?? const <_Range>[])
-        {
-          '@type': 'textEntity',
-          'offset': offset,
-          'length': length,
-          'type': {'@type': 'textEntityTypeSpoiler'},
-        },
-    ],
-  };
+  Map<String, Object?> get formatted =>
+      updated?.formatted ??
+      {'@type': 'formattedText', 'text': text, 'entities': const []};
 }

@@ -76,7 +76,7 @@ extension _OwnFileScope on MessengerController {
       return false;
     }
     final bytes = min(file.chunkSize, file.sizeBytes - index * file.chunkSize);
-    final budget = _quotaForCurrentProfile()?.filePullDelay(bytes, now);
+    final budget = _filePullDelay(peer, bytes, now);
     final wait = budget == Duration.zero
         ? _ownPullPacer.tryNow(bytes, permission.bytesPerSecond)
         : budget;

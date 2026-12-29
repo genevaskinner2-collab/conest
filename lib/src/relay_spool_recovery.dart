@@ -241,6 +241,20 @@ extension _RelaySpoolRecovery on MessengerController {
     return pin == null || _snapshot.relayTokens[pin] == null ? null : pin;
   }
 
+  void _restoreReplacedCopies(
+    LeftBlobs detached,
+    BlobAnnouncement announcement,
+    Map<String, dynamic> saved,
+  ) {
+    announcement.restoreReplacedCopies(
+      detached,
+      saved,
+      identity?.configuredRelays ?? const [],
+      _registeredSpoolPin,
+      _now().millisecondsSinceEpoch,
+    );
+  }
+
   /// A past upload does not count as a current relay handoff or suppress
   /// a renewed offer. Recovery and deletion remain tied to our own spool.
   LeftBlobs? _savedRelayUploads(String id, {_OutboundAttachmentState? resumeFor}) {
@@ -299,6 +313,7 @@ extension _RelaySpoolRecovery on MessengerController {
       final expiry = announcement.relayExpiryMs[route];
       if (expiry != null) left.noteExpiry(route, expiry);
     }
+    _restoreReplacedCopies(left, announcement, offer);
     return left.uploads.isEmpty ? null : left;
   }
 

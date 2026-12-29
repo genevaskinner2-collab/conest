@@ -8,6 +8,10 @@ typedef _TransitionNative = Int32 Function(Uint8, Uint8, Uint8);
 typedef _Transition = int Function(int, int, int);
 typedef _AggregateNative = Int32 Function(Uint8);
 typedef _Aggregate = int Function(int);
+typedef _TraceNative = Int32 Function(Uint8, Uint8, Int64, Int64);
+typedef _Trace = int Function(int, int, int, int);
+typedef _ScopeNative = Int32 Function(Int64, Uint8);
+typedef _Scope = int Function(int, int);
 typedef _DeliveryNative =
     Int64 Function(Pointer<Uint8>, UintPtr, Int64, Int32, Int32);
 typedef _Delivery = int Function(Pointer<Uint8>, int, int, int, int);
@@ -16,6 +20,8 @@ typedef _Bindings = ({
   _Transition transition,
   _Aggregate aggregate,
   _Delivery delivery,
+  _Scope? scope,
+  _Trace? trace,
 });
 
 const _batch = 512;
@@ -37,7 +43,35 @@ _Bindings? _load() {
         !library.providesSymbol(delivery)) {
       return null;
     }
+    const name = 'conest_conversation_receipt_scope_v1';
+    final scope = library.providesSymbol(name)
+        ? library.lookupFunction<_ScopeNative, _Scope>(name, isLeaf: true)
+        : null;
+    if (scope != null &&
+        (scope(63, 1) != 0 ||
+            scope(64, 1) != 1 ||
+            scope(64, 3) != 2 ||
+            scope(131072, 7) != 1 ||
+            scope(131073, 1) != 0 ||
+            scope(64, 4) != -1)) {
+      throw StateError('Receipt update ABI mismatch.');
+    }
+    const evidence = 'conest_conversation_route_trace_v1';
+    final trace = library.providesSymbol(evidence)
+        ? library.lookupFunction<_TraceNative, _Trace>(evidence, isLeaf: true)
+        : null;
+    if (trace != null &&
+        (trace(3, 0, 10, 4) != 0 ||
+            trace(0, 3, 0, 0) != 1 ||
+            trace(0, 3, 10, 4) != 2 ||
+            trace(0, 3, 10, 15) != 3 ||
+            trace(3, 0, 10, 11) != 4 ||
+            trace(4, 3, 10, 10) != -1)) {
+      throw StateError('Route evidence ABI mismatch.');
+    }
     final calls = (
+      trace: trace,
+      scope: scope,
       transition: library.lookupFunction<_TransitionNative, _Transition>(
         transition,
         isLeaf: true,
@@ -60,6 +94,61 @@ _Bindings? _load() {
     return calls;
   }
   return null;
+}
+
+bool get nativeRouteTraceAvailable => _bindings?.trace != null;
+
+({bool promote, int? bytes})? routeTraceChange(
+  int prior,
+  int mark,
+  int? bytes,
+  int? received,
+) {
+  final trace = _bindings?.trace;
+  if (trace != null) {
+    return switch (trace(prior, mark, bytes ?? 0, received ?? 0)) {
+      0 => null,
+      1 => (promote: true, bytes: null),
+      2 => (promote: true, bytes: bytes),
+      3 => (promote: true, bytes: received),
+      4 => (promote: false, bytes: received),
+      _ => throw StateError('Invalid route evidence.'),
+    };
+  }
+  if (prior < 0 || prior > 3 || mark < 0 || mark > 3) {
+    throw StateError('Invalid route evidence.');
+  }
+  final higher = (received ?? 0) > (bytes ?? 0);
+  if (mark <= prior) return higher ? (promote: false, bytes: received) : null;
+  final count = higher ? received : bytes;
+  return (promote: true, bytes: (count ?? 0) > 0 ? count : null);
+}
+
+enum ReceiptScope { scan, indexed, through }
+
+bool get nativeReceiptScopeAvailable => _bindings?.scope != null;
+
+ReceiptScope receiptScope(
+  int length, {
+  required bool immutable,
+  required bool through,
+  required bool targetOnly,
+}) {
+  final scope = _bindings?.scope;
+  if (scope != null) {
+    final flags =
+        (immutable ? 1 : 0) | (through ? 2 : 0) | (targetOnly ? 4 : 0);
+    final decision = scope(length, flags);
+    if (decision < 0) throw StateError('Invalid receipt scope.');
+    return ReceiptScope.values[decision];
+  }
+  if (length < 0 || (targetOnly && !through)) {
+    throw StateError('Invalid receipt scope.');
+  }
+  if (through && !targetOnly) return ReceiptScope.through;
+  return immutable && length >= 64 && length <= 131072
+      ? ReceiptScope.indexed
+      : ReceiptScope.scan;
 }
 
 /// Stable wire order, independent of the UI enum's declaration order.

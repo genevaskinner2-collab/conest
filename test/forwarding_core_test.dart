@@ -10,18 +10,19 @@ const _lifetime = Duration(days: 7);
 
 PendingForward _row({
   String id = 'reused',
+  String sender = 'sender',
   Duration age = const Duration(hours: 1),
   int attempts = 0,
   Duration? elapsed,
 }) => PendingForward(
-  fromDeviceId: 'sender',
+  fromDeviceId: sender,
   toDeviceId: 'recipient',
   envelope: RelayEnvelope(
     kind: 'direct_message',
     messageId: id,
     conversationId: 'conversation',
     senderAccountId: 'account',
-    senderDeviceId: 'sender',
+    senderDeviceId: sender,
     recipientDeviceId: 'recipient',
     createdAt: _now.subtract(age),
     nonceBase64: '',
@@ -40,6 +41,10 @@ void main() {
     if (expected != null) {
       expect(ForwardingCore.isNative, expected == '1');
     }
+    final ordering = Platform.environment['CONEST_FORWARD_ORDER_NATIVE'];
+    if (ordering != null) {
+      expect(ForwardingCore.isOrderNative, ordering == '1');
+    }
     final plan = ForwardingCore.plan(const [], _now);
     expect(plan.due, isEmpty);
     expect(plan.expired, isEmpty);
@@ -56,6 +61,28 @@ void main() {
     final next = ForwardingCore.plan([held, boundary], _now.add(_tick));
     expect(next.due.single, same(held));
     expect(next.expired.single, same(boundary));
+  });
+
+  test('M45 admission frees only expired slots in a full queue', () {
+    final future = _row(age: -_tick);
+    final boundary = _row(age: _lifetime);
+    final recent = _row(elapsed: const Duration(seconds: 1));
+    final queue = [
+      for (var i = 0; i < 497; i++) _row(age: _lifetime + _tick),
+      future,
+      boundary,
+      recent,
+    ];
+    expect(ForwardingCore.retainedForAdmission(queue, _now), [
+      same(future),
+      same(boundary),
+      same(recent),
+    ]);
+    expect(queue, hasLength(500));
+    expect(
+      ForwardingCore.retainedForAdmission(queue, _now.subtract(_tick)),
+      same(queue),
+    );
   });
 
   test('M45 exact retry delays on both sides of each cutoff', () {
@@ -104,6 +131,59 @@ void main() {
         unorderedEquals([for (var i = 0; i < count; i += 3) queue[i]]),
       );
     }
+  });
+
+  List<PendingForward> retry(
+    List<PendingForward> rows, {
+    PendingForward? resume,
+  }) => ForwardingCore.roundRobin(
+    ForwardingCore.plan(rows, _now).due,
+    ownerOf: (entry) => entry.fromDeviceId,
+    resume: resume,
+  );
+
+  test('M45 retry order preserves sender FIFO across interleaved rows', () {
+    final a = _row(sender: 'a');
+    final b = _row(sender: 'b');
+    final nextA = _row(sender: 'a');
+    final nextB = _row(sender: 'b');
+    final c = _row(sender: 'c');
+    final rows = [
+      _row(sender: 'b', age: _lifetime + _tick),
+      a,
+      _row(sender: 'c', elapsed: const Duration(seconds: 1)),
+      nextA,
+      b,
+      c,
+      nextB,
+    ];
+    expect(retry(rows), [a, b, c, nextA, nextB]);
+    expect(retry(rows, resume: nextB), [b, c, a, nextB, nextA]);
+    // A later row with the same message ID cannot resume a retired turn.
+    expect(retry(rows, resume: _row(sender: 'c')), [a, b, c, nextA, nextB]);
+  });
+
+  test('M45 the next drain resumes after twenty senders despite removals', () {
+    final queue = [
+      for (var sender = 0; sender < 25; sender++)
+        for (var i = 0; i < 20; i++) _row(sender: 'sender-$sender', id: 'm$i'),
+    ];
+    final planned = retry(queue);
+    final first = planned.take(20).toList();
+    expect(first.map((e) => e.fromDeviceId), [
+      for (var i = 0; i < 20; i++) 'sender-$i',
+    ]);
+    final cursor = planned[20];
+    final remaining = [...queue]..removeWhere(first.contains);
+    final next = retry(remaining, resume: cursor);
+    expect(next, hasLength(480));
+    expect(next.take(5), [for (var i = 20; i < 25; i++) queue[i * 20]]);
+    expect(next[5], same(queue[1]));
+    expect(next.toSet(), remaining.toSet());
+    expect(
+      next.where((entry) => entry.fromDeviceId == 'sender-0'),
+      queue.skip(1).take(19),
+    );
   });
 
   test('M45 timed batches retain only due and expired references', () {

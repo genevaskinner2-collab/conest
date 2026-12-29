@@ -17,6 +17,7 @@ extension _RelayStore on MessengerController {
     Duration? directInternetTimeout,
     Duration? relayTimeout,
     void Function()? beforeHandoff,
+    bool Function(PeerEndpoint)? routeAllowed,
     void Function(PeerEndpoint, String)? onPinnedStore,
   }) async {
     final owner = _relayOwner;
@@ -31,7 +32,9 @@ extension _RelayStore on MessengerController {
       if (_receiptCameFor(recipientDeviceId, envelope)) {
         throw const TransportSendCancelled('Its receipt already came.');
       }
-      bool reachable() => _cableRouteCurrent(route, recipientDeviceId);
+      bool reachable() =>
+          _cableRouteCurrent(route, recipientDeviceId) &&
+          (routeAllowed == null || routeAllowed(route));
       if (!reachable()) continue;
       String? pin;
       String? signingKey;

@@ -34,21 +34,25 @@ extension _DeliveryController on MessengerController {
   }) async {
     // Nothing is allocated or timed on the normal path without a failure.
     final owner = _contactApprovalGeneration;
-    final peer = _contactByDeviceId(contact.deviceId);
+    final peer = _indexedContactByDeviceId(contact.deviceId);
+    // A group member may be represented by a group profile without a
+    // usable private contact. Its group's own admission guards still apply.
+    final direct = peer != null && peer.canSendOutbound;
     bool currentOwner() {
       if (_disposed ||
           !conestActive ||
           !identical(owner, _contactApprovalGeneration)) {
         return false;
       }
-      if (peer == null) return true;
-      final live = _contactByDeviceId(contact.deviceId);
+      final live = _indexedContactByDeviceId(contact.deviceId);
+      if (peer == null) return live == null;
+      if (direct && !contact.sameRecipientAs(peer)) return false;
       return identical(peer, live) ||
           (live != null &&
               !live.isArchived &&
               !live.pendingVerification &&
-              live.accountId == peer.accountId &&
-              MessengerController._sameKeys(live, peer));
+              (!direct || live.canSendOutbound) &&
+              peer.sameRecipientAs(live));
     }
 
     void requireOwner() {
@@ -118,10 +122,12 @@ extension _DeliveryController on MessengerController {
       };
     }
     final effective = _effectiveTransports(contact);
-    final policies = _contentPolicies(
-      contact,
-      contentClassOfEnvelope(envelope.kind, fileSizeBytes: fileSizeBytes),
+    final connectivity = identity?.connectivity;
+    final content = contentClassOfEnvelope(
+      envelope.kind,
+      fileSizeBytes: fileSizeBytes,
     );
+    final policies = _contentPolicies(contact, content);
     // Rank the same snapshot used for actual dispatch. A route excluded
     // by this envelope's policy cannot hold back a permitted alternative.
     final paths = DeliveryRoutes.paths(
@@ -131,6 +137,70 @@ extension _DeliveryController on MessengerController {
       skip: skipLegacyKinds,
       allowRelay: allowRelayedPaths,
     );
+    // A route may be waiting in discovery or behind a limiter when a
+    // setting changes. Only recompute content policy for changed inputs.
+    // The frozen plan remains an upper bound even if permission expands.
+    bool unchanged(ContactRecord row) =>
+        identical(connectivity, identity?.connectivity) &&
+        identical(contact.routing, row.routing) &&
+        identical(contact.peerContentRefusals, row.peerContentRefusals);
+
+    bool permittedAdapter(TransportKind kind) {
+      requireOwner();
+      final live = _indexedContactByDeviceId(contact.deviceId) ?? contact;
+      if (direct && !identical(live, contact)) {
+        if (kind.isCarrier &&
+            live.carrierAddress(kind) != contact.carrierAddress(kind)) {
+          return false;
+        }
+        if (kind == TransportKind.iroh &&
+            (live.irohEndpointId != contact.irohEndpointId ||
+                live.hasPinnedIrohIdentity != contact.hasPinnedIrohIdentity)) {
+          return false;
+        }
+      }
+      if (unchanged(live)) return true;
+      final now = identity?.connectivity;
+      if (now == null) return false;
+      if (kind == TransportKind.iroh &&
+          paths.allowIrohRelay &&
+          !DeliveryRoutes.paths(now, live.routing).allowIrohRelay) {
+        return false;
+      }
+      final current = _contentPolicies(live, content)[kind];
+      return current == TransportPolicy.automatic ||
+          current == TransportPolicy.preferred;
+    }
+
+    bool permittedEndpoint(PeerEndpoint route) {
+      if (!currentOwner()) return false;
+      final live = _indexedContactByDeviceId(contact.deviceId) ?? contact;
+      if (!_allowsAdvertisedRoute(route)) return false;
+      // The public route key excludes the private path. Rotating that
+      // path must retire an in-flight handoff to the previous address.
+      if (direct &&
+          route.kind != PeerRouteKind.lan &&
+          !identical(live.routeHints, contact.routeHints) &&
+          !live.routeHints.any(
+            (hint) =>
+                hint.kind == route.kind &&
+                hint.host == route.host &&
+                hint.port == route.port &&
+                hint.protocol == route.protocol &&
+                hint.path == route.path,
+          )) {
+        return false;
+      }
+      if (unchanged(live)) return true;
+      final now = identity?.connectivity;
+      return now != null &&
+          DeliveryRoutes.paths(
+            now,
+            live.routing,
+            policies: _contentPolicies(live, content),
+          ).sends(route.kind);
+    }
+
     final candidateRoutes = allowLegacyRoutes
         ? [
             for (final route in _candidateRoutesForContact(contact))
@@ -242,6 +312,7 @@ extension _DeliveryController on MessengerController {
         final pause = failedDial;
         final endpoint = await _deliverAcrossRoutes(
           routes: untried,
+          routeAllowed: permittedEndpoint,
           beforeHandoff: beforeHandoff,
           recipientDeviceId: recipientDeviceId,
           envelope: envelope,
@@ -291,7 +362,8 @@ extension _DeliveryController on MessengerController {
                       beforeHandoff?.call();
                       check();
                     },
-              allowRelay: allowRelayedPaths,
+              allowRelay: paths.allowIrohRelay,
+              routeAllowed: permittedAdapter,
               onlyRouteIds: suspectsToo ? suspects : null,
               skipRouteIds: suspectsToo
                   ? excludeRouteKeys
@@ -574,6 +646,7 @@ extension _DeliveryController on MessengerController {
     required ContactRecord contact,
     required RelayEnvelope envelope,
     required Map<TransportKind, TransportPolicy> policies,
+    required bool Function(TransportKind) routeAllowed,
     bool allowRelay = true,
     Set<String>? onlyRouteIds,
     Set<String> skipRouteIds = const {},
@@ -586,6 +659,7 @@ extension _DeliveryController on MessengerController {
     }
     final result = await registry.deliverEnvelope(
       holderCarriers: holderCarriers,
+      routeAllowed: routeAllowed,
       stillWanted: () => !_receiptCameFor(contact.deviceId, envelope),
       peer: _transportPeerForContact(contact, allowRelay: allowRelay),
       // File chunks stay on transports built for volume: the content

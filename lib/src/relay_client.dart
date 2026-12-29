@@ -18,6 +18,7 @@ import 'relay_v2/noise_nk.dart';
 import 'relay_v2/session.dart';
 import 'relay_v2/udp_seal.dart';
 import 'relay_v2/websocket_channel.dart';
+import 'transfer/file_providers/provider_coordinator.dart';
 import 'transfer/file_providers/relay_blob_reply.dart';
 
 part 'isolated_relay_contacts.dart';
@@ -437,10 +438,13 @@ class RelayClient {
 
   /// When [token] (`v1.account.scope.quota.expiry.mac`) runs out.
   static DateTime? tokenExpiry(String token) {
-    if (token.length > 256) return null;
-    final parts = token.split('.');
+    if (token.length > 256 || !token.startsWith('v1.')) return null;
+    return _expiry(token.split('.'));
+  }
+
+  static DateTime? _expiry(List<String> parts) {
     if (parts.length != 6) return null;
-    final millis = int.tryParse(parts[4]);
+    final millis = int.tryParse(parts[4], radix: 10);
     if (millis == null ||
         millis < -8640000000000000 ||
         millis > 8640000000000000) {
@@ -457,14 +461,58 @@ class RelayClient {
     return _RelayCredential.validAt(token, deadline, now);
   }
 
+  /// The server may issue a messages-only grant. Never choose that relay
+  /// for a new file mutation. Existing readers still use the read secret.
+  static ({DateTime? expiry, Duration timeout})? blobMutationGrant(
+    String? token,
+    DateTime now, {
+    Duration timeout = const Duration(seconds: 10),
+  }) {
+    if (token == null ||
+        token.isEmpty ||
+        token.length > 256 ||
+        timeout <= Duration.zero) {
+      return null;
+    }
+    if (!token.startsWith('v1.')) return (expiry: null, timeout: timeout);
+    final parts = token.split('.');
+    final expiry = _expiry(parts);
+    if (expiry == null) return null;
+    final scope = int.tryParse(parts[2], radix: 10);
+    if (scope == null) return null;
+    final window = ProviderCoordinator.mutationWindow(
+      scope: scope,
+      expiryUs: expiry.microsecondsSinceEpoch,
+      nowUs: now.microsecondsSinceEpoch,
+      timeout: timeout,
+    );
+    return window == null ? null : (expiry: expiry, timeout: window);
+  }
+
   /// Resolve once before discovery or queuing. A standalone client may
   /// have no registration. An explicitly empty scope never borrows one.
-  static String? _blobOwner(String? identity, String? ownerToken) {
+  static ({String? value, Duration timeout, bool Function()? allowed})
+  _blobOwner(
+    String? identity,
+    String? ownerToken,
+    Duration timeout,
+    bool Function()? stillAllowed,
+  ) {
     final selected = ownerToken ?? _tokens[identity]?.value;
-    if (selected != null && !usableRegistration(selected, DateTime.now())) {
-      throw StateError('Relay registration unavailable.');
+    if (selected == null) {
+      return (value: null, timeout: timeout, allowed: stillAllowed);
     }
-    return selected;
+    final grant = blobMutationGrant(selected, DateTime.now(), timeout: timeout);
+    if (grant == null) throw StateError('Relay registration unavailable.');
+    final expiry = grant.expiry;
+    return (
+      value: selected,
+      timeout: grant.timeout,
+      allowed: expiry == null
+          ? stillAllowed
+          : () =>
+                expiry.isAfter(DateTime.now()) && stillAllowed?.call() != false,
+    );
   }
 
   /// Registers this app on the relay at [host]:[port] (pinned to
@@ -696,7 +744,12 @@ class RelayClient {
     bool Function()? stillAllowed,
     String? ownerToken,
   }) async {
-    final owner = _blobOwner(expectedIdentityPublicKeyBase64, ownerToken);
+    final owner = _blobOwner(
+      expectedIdentityPublicKeyBase64,
+      ownerToken,
+      timeout,
+      stillAllowed,
+    );
     var offset = 0;
     while (offset < bytes.length) {
       final end = min(offset + blobPartBytes, bytes.length);
@@ -704,7 +757,7 @@ class RelayClient {
         host: host,
         port: port,
         protocol: protocol,
-        timeout: timeout,
+        timeout: owner.timeout,
         request: {
           'action': 'blob_put',
           'hash': hash,
@@ -714,8 +767,8 @@ class RelayClient {
           'secret': secret,
           'data': base64Encode(Uint8List.sublistView(bytes, offset, end)),
         },
-        blobOwner: owner,
-        stillAllowed: stillAllowed,
+        blobOwner: owner.value,
+        stillAllowed: owner.allowed,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
       if (result.body['complete'] == true) {
@@ -741,15 +794,20 @@ class RelayClient {
     bool Function()? stillAllowed,
     String? ownerToken,
   }) async {
-    final owner = _blobOwner(expectedIdentityPublicKeyBase64, ownerToken);
+    final owner = _blobOwner(
+      expectedIdentityPublicKeyBase64,
+      ownerToken,
+      timeout,
+      stillAllowed,
+    );
     final result = await _sendRequest(
       host: host,
       port: port,
       protocol: protocol,
-      timeout: timeout,
+      timeout: owner.timeout,
       request: {'action': 'blob_delete', 'hashes': hashes},
-      blobOwner: owner,
-      stillAllowed: stillAllowed,
+      blobOwner: owner.value,
+      stillAllowed: owner.allowed,
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
     return RelayBlobReply.matching(result.body['busy'], hashes);
