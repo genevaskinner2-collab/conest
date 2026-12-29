@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: XMPP file handoff on f59c6b8c
+run-name: Telegram removal overlay on 36cf757d
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,9 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f59c6b8cc86163d7ddd061f36bbef4c2835b0b14
+          ref: 36cf757d4447ee7b90e316f777c46ee24ccf11c9
           fetch-depth: 2
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 2a9cbe8f027a6b2ca1654cb3fa9ab538e220ab34
+          fetch-depth: 3
+          persist-credentials: false
+          path: patch-source
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.41.9"
@@ -31,25 +37,30 @@ jobs:
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-      - name: Verify XMPP patch checkout and lock
+      - name: Verify Telegram patch checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "f59c6b8cc86163d7ddd061f36bbef4c2835b0b14"
-          git diff --check HEAD^ HEAD
+          test "$(git rev-parse HEAD)" = "36cf757d4447ee7b90e316f777c46ee24ccf11c9"
+          git diff --exit-code HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
-      - name: Offline synthetic XMPP upload tests
+      - name: Offline synthetic TDLib session tests
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "aa2022c5d3a43bcab89977c445ca630bc3aed71b"
+          test "$(git -C patch-source rev-parse HEAD)" = "2a9cbe8f027a6b2ca1654cb3fa9ab538e220ab34"
+          test "$(git -C patch-source rev-parse HEAD~2)" = "da9014a134fe0d22334088e7a58c0f57a0f6ac14"
+          git -C patch-source diff -U1 HEAD~2 HEAD > "$RUNNER_TEMP/alerts.patch"
+          git apply --whitespace=error "$RUNNER_TEMP/alerts.patch"
+          test "$(git diff --name-only)" = "$(printf '%s\n' lib/src/telegram/telegram_notifications.dart test/telegram_sessions_test.dart)"
+          git diff --check
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter expanded --name "upload|file upload|files go through" test/xmpp_chats_test.dart
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter expanded test/telegram_sessions_test.dart
           ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/sessions"
-          for stage in slot put unrelated; do grep -F "file upload respects chat removal during $stage" "$RUNNER_TEMP/sessions"; done
+          grep -F 'M30 oversized removals retire only the affected alert' "$RUNNER_TEMP/sessions"
       - name: Analyze and format
         if: ${{ !cancelled() }}
         run: |
-          flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_chats_test.dart
-          dart format --output=none lib/src/xmpp/xmpp_chat_client.dart test/xmpp_chats_test.dart
-          git diff --exit-code HEAD
+          flutter analyze --no-pub lib/src/telegram/telegram_notifications.dart test/telegram_sessions_test.dart
+          dart format --output=none --set-exit-if-changed lib/src/telegram/telegram_notifications.dart test/telegram_sessions_test.dart
+          git diff --exit-code HEAD -- pubspec.lock Cargo.lock
