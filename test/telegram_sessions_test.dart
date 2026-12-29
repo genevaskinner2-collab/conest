@@ -231,6 +231,35 @@ void main() {
     },
   );
 
+  test('M30 oversized removals retire only the affected alert', () async {
+    final service = make();
+    addTearDown(service.dispose);
+    final client = await ready(service);
+    await service.setNotificationsEnabled(client.bridgeLogin!, true);
+    final engine = engines.single;
+    engine.alert(300);
+    await Future<void>.delayed(Duration.zero);
+    final token = shown.single.$1;
+    final ids = List.generate(256, (i) => i + 1);
+    Future<void> removed(int group, List<int> values) async {
+      engine.emit({
+        '@type': 'updateNotificationGroup',
+        'notification_group_id': group,
+        'chat_id': 10,
+        'total_count': 1,
+        'removed_notification_ids': values,
+      });
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await removed(7, ids);
+    await removed(8, [...ids, 300]);
+    expect(dismissed, isNot(contains(token)));
+    await removed(7, [...ids, 300]);
+    expect(dismissed, contains(token));
+    expect(service.takeNotification(token), isNull);
+  });
+
   test('M30 muted, withdrawn, deleted and read notifications retire', () async {
     final service = make();
     addTearDown(service.dispose);

@@ -62,14 +62,13 @@ final class _TelegramNotifications {
     final prior = _shown[id];
     final removed = update['removed_notification_ids'];
     final total = tdDecimalInt(update['total_count']);
-    if (prior != null &&
-        prior.group == group &&
-        (total == 0 ||
-            removed is List &&
-                removed
-                    .take(256)
-                    .any((n) => tdDecimalInt(n) == prior.notification))) {
-      _remove(prior);
+    if (prior != null && prior.group == group) {
+      // A partial scan cannot establish that the tap is still valid.
+      final retired =
+          removed is List &&
+          (removed.length > 256 ||
+              removed.any((n) => tdDecimalInt(n) == prior.notification));
+      if (total == 0 || retired) _remove(prior);
     }
     final added = update['added_notifications'];
     if (total == null || total <= 0 || added is! List || added.isEmpty) return;
