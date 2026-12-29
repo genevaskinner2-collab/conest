@@ -1701,7 +1701,8 @@ void registerMessengerControllerShard04() {
     () async {
       // No LAN or Iroh between them: as files in direct chats, group file
       // frames go by relay, in parts.
-      final relay = _FakeRelayClient();
+      // A shared fake inbox must not also answer the local node's polls.
+      final relay = _FakeRelayClient(allowedHosts: {'relay.example:7667'});
       final aliceRoot = await Directory.systemTemp.createTemp('conest_gfr_a-');
       final bobRoot = await Directory.systemTemp.createTemp('conest_gfr_b-');
       addTearDown(() async {
@@ -1756,7 +1757,7 @@ void registerMessengerControllerShard04() {
       expect(done(), isTrue);
       final pieces = bob.groupFileSession(eventId)!.manifest.pieceHashes.length;
       expect(bob.debugFileCompletionMs(eventId), isNotNull);
-      expect(bob.debugGroupFileDataRoute(eventId, pieces), isNull);
+      expect(bob.debugGroupFileDataRoute(eventId, pieces), 'conestRelay');
       expect(
         relay.storedEnvelopes.where((e) => e.kind == 'group_file_part'),
         isNotEmpty,

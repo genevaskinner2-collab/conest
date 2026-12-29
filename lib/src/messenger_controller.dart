@@ -4235,7 +4235,8 @@ class MessengerController extends ChangeNotifier {
     RelayEnvelope envelope,
     PeerRouteKind ingress,
   ) async {
-    final path = switch (_ingressRoute) {
+    final route = _ingressRoute;
+    final path = switch (route) {
       MessageRoute.lanDirect || MessageRoute.lanRelay || MessageRoute.lanLobby =>
         TransportKind.lan,
       MessageRoute.irohDirect || MessageRoute.irohRelay => TransportKind.iroh,
@@ -4248,6 +4249,8 @@ class MessengerController extends ChangeNotifier {
       _ => null,
     };
     if (path == null) return;
+    // The policy path can be a fallback. Only explicit ingress is evidence.
+    final tagPart = _debugFileTimings.tagPiece(route?.name);
     final owner = _contactApprovalGeneration;
     final me = identity;
     final group = _groupById(envelope.conversationId);
@@ -4318,6 +4321,7 @@ class MessengerController extends ChangeNotifier {
     while (_groupFileFrameParts.length > _maxGroupFileFramesInParts) {
       _groupFileFrameParts.remove(_groupFileFrameParts.keys.first);
     }
+    tagPart?.call(bytes);
     entry.received[part] = bytes;
     entry.paths[part] = path;
     if (entry.received.length < parts) return;
@@ -4343,12 +4347,11 @@ class MessengerController extends ChangeNotifier {
           !identical(owner, _contactApprovalGeneration)) {
         return;
       }
-      // These parts can arrive over different paths. Reassembly alone
-      // provides no single verified transport for this piece.
       await _handleGroupFileLan(
         whole,
         binaryLan: false,
         partPaths: entry.paths.values.toSet(),
+        tagMultipart: _debugFileTimings.tagAssembledPiece(entry.received.values),
       );
     } catch (error) {
       appendDebugLog('Group file frame from ${sender.alias} refused: $error');
@@ -41130,6 +41133,7 @@ class MessengerController extends ChangeNotifier {
     Uint8List bytes, {
     required bool binaryLan,
     Set<TransportKind> partPaths = const {},
+    void Function(Uint8List)? tagMultipart,
   }) async {
     final header = peekGroupFileBinary(bytes);
     if (header.recipient != _requireIdentity().deviceId) return;
@@ -41167,7 +41171,7 @@ class MessengerController extends ChangeNotifier {
       ingressAllowed: current,
       tagPiece: binaryLan
           ? _debugFileTimings.tagPiece(MessageRoute.lanDirect.name)
-          : null,
+          : tagMultipart,
     );
   }
 

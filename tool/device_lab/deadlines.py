@@ -90,6 +90,18 @@ def _group_file_copies(reports):
     return copies
 
 
+_GROUP_DATA_TRANSPORT = {
+    "lanDirect": "lan", "irohDirect": "iroh", "irohRelay": "iroh",
+    "conestRelay": "conestRelay", "torOnion": "tor",
+}
+
+
+def group_file_route(route, only):
+    """Match the verified data path independently of the receipt path."""
+    return (isinstance(route, str) and route in _GROUP_DATA_TRANSPORT
+            and only in (None, _GROUP_DATA_TRANSPORT[route]))
+
+
 def _group_file_confirmed(copies, report, chat, message, recipients):
     """Join one authenticated completion per original recipient to its data path.
 
@@ -119,8 +131,7 @@ def _group_file_confirmed(copies, report, chat, message, recipients):
         ms = receipt.get("senderReceiptMs")
         route = item.get("verifiedDataRoute")
         if (type(ms) is int and ms >= 0
-                and route in ("lanDirect", "irohDirect", "irohRelay")
-                and report.get("onlyTransport") in (None, "lan" if route == "lanDirect" else "iroh")
+                and group_file_route(route, report.get("onlyTransport"))
                 and item.get("fileAuthorDeviceId") == sender
                 and item.get("file") == message["file"]
                 and type(item.get("bytes")) is int and item["bytes"] == message["bytes"]

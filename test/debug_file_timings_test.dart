@@ -4,6 +4,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:conest/src/debug_file_timings.dart';
 
 void main() {
+  test('multipart evidence needs the exact parts in a single capture', () {
+    final timings = DebugFileTimings()..begin();
+    final a = Uint8List(4);
+    final b = Uint8List(4);
+    final piece = Uint8List(8);
+    final parts = [a, b];
+    timings.tagPiece('conestRelay')!(a);
+    expect(timings.tagAssembledPiece([]), isNull);
+    expect(timings.tagAssembledPiece(parts), isNull);
+    timings.tagPiece('torOnion')!(b);
+    expect(timings.tagAssembledPiece(parts), isNull);
+    timings.tagPiece('conestRelay')!(b);
+    expect(timings.tagAssembledPiece([a, Uint8List.fromList(b)]), isNull);
+    final tag = timings.tagAssembledPiece(parts)!;
+    tag(piece);
+    timings.verifiedPiece('file', 0, piece);
+    timings.recordCompletion('file', 10);
+    expect(timings.verifiedRoute('file', 1), 'conestRelay');
+    timings.end();
+    expect(timings.tagAssembledPiece(parts), isNull);
+    timings.begin();
+    expect(timings.tagAssembledPiece(parts), isNull);
+    tag(piece);
+    timings.verifiedPiece('next', 0, piece);
+    timings.recordCompletion('next', 10);
+    expect(timings.verifiedRoute('next', 1), isNull);
+  });
+
   test('only verified buffers from one capture prove the whole data path', () {
     final timings = DebugFileTimings()..begin();
     final first = Uint8List(4);

@@ -116,6 +116,15 @@ class DeadlinesTest(unittest.TestCase):
         key = ("file 1 MB", "fast")
         reports, outgoing, incoming = case()
         self.assertEqual(self.rows(reports), {key: (2, 14000, True)})
+        for route, only, speed in (("conestRelay", "conestRelay", "fast"),
+                                   ("torOnion", "tor", "mid")):
+            for selector in (only, None):
+                target, _, _ = case()
+                for device, report in target.items():
+                    report["onlyTransport"] = selector
+                    if device != "A":
+                        report["chats"][0]["messages"][0]["verifiedDataRoute"] = route
+                self.assertEqual(self.rows(target), {("file 1 MB", speed): (2, 14000, True)})
         outgoing["groupFileReceipts"]["B"]["senderReceiptMs"] = 16000
         self.assertEqual(self.rows(reports), {key: (2, 16000, False)})
         for change in (
@@ -127,6 +136,8 @@ class DeadlinesTest(unittest.TestCase):
                 lambda r, o, i: o.update(fileAuthorDeviceId="B"),
                 lambda r, o, i: i.pop("verifiedDataRoute"),
                 lambda r, o, i: i.update(verifiedDataRoute="unknown"),
+                lambda r, o, i: i.update(verifiedDataRoute="conestRelay"),
+                lambda r, o, i: i.update(verifiedDataRoute=[]),
                 lambda r, o, i: i.update(verifiedDataRoute="irohDirect"),
                 lambda r, o, i: r["B"].update(fileTimingSchema=True),
                 lambda r, o, i: r["A"].update(fileTimingSchema=0),

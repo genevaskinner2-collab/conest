@@ -51,6 +51,20 @@ class DebugFileTimings {
     return (bytes) => paths[bytes] = route;
   }
 
+  /// Use the exact buffers selected for reassembly. A replaced part, a
+  /// previous capture or a missing ingress cannot supply another part's tag.
+  void Function(Uint8List)? tagAssembledPiece(Iterable<Uint8List> parts) {
+    final paths = _paths;
+    if (!_capturing || paths == null) return null;
+    String? route;
+    for (final part in parts) {
+      final path = paths[part];
+      if (path == null || (route != null && route != path)) return null;
+      route = path;
+    }
+    return tagPiece(route);
+  }
+
   void verifiedPiece(String id, int index, Uint8List bytes) {
     if (!_capturing ||
         index < 0 ||
