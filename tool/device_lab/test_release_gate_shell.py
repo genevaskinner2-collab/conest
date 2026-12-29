@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -50,6 +51,7 @@ class ReleaseGateShellTest(unittest.TestCase):
         self.tools = self.root / "tool" / "device_lab"
         self.tools.mkdir(parents=True)
         shutil.copy2(HERE / "release_gate.sh", self.tools / "release_gate.sh")
+        shutil.copy2(HERE / "lab_endpoint.py", self.tools / "lab_endpoint.py")
         shutil.copy2(HERE / "gate.py", self.tools / "gate.py")
         shutil.copy2(HERE / "deadlines.py", self.tools / "deadlines.py")
         shutil.copy2(HERE / "call_evidence.py", self.tools / "call_evidence.py")
@@ -75,18 +77,35 @@ class ReleaseGateShellTest(unittest.TestCase):
         lab.write_text(
             """#!/usr/bin/env bash
 set -eu
+[[ "$CONEST_WINDOWS_TRIAL_PIN" == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" && "$CONEST_LAB_GATE" == 1 ]]
 count=0
 [ ! -f "$LAB_RUN_COUNT_FILE" ] || count=$(cat "$LAB_RUN_COUNT_FILE")
 count=$((count + 1))
 printf '%s' "$count" > "$LAB_RUN_COUNT_FILE"
-run=$(printf 'run-%02d' "$count")
+run=$CONEST_LAB_RUN_ID
+printf '%s\\n' "$run" >> "$LAB_RUN_COUNT_FILE.ids"
+if [ "${SKIP_DIR:-}" = "$count" ]; then
+  mkdir -p device-lab-reports/zzzz-unrelated
+  exit 0
+fi
 mkdir -p "device-lab-reports/$run"
 for device in android linux windows; do
   build=candidate
   [ "${WRONG_BUILD:-}" != "$count" ] || build=previous
   route=${ONLY:-}
   [ "${WRONG_ROUTE:-}" != "$count" ] || route=lan
-  sed "s/BUILD_ID/$build/g;s/ROUTE_NAME/$route/g" "$device.$ORDER" > "device-lab-reports/$run/$device.json"
+  setup=
+  selector=
+  case "$route" in
+    nostr) setup='{"step":"carrier nostr","ok":true},' ;;
+    matrix) setup='{"step":"matrix","ok":true,"result":"lab-'$device'"},' ;;
+    deltaChat) setup='{"step":"carrier email","ok":true},' ;;
+  esac
+  if [ -n "$route" ]; then
+    selector='{"step":"only TransportKind.'$route'","ok":true,"result":"'$route'"},'
+  fi
+  sed "s/BUILD_ID/$build/g;s/ROUTE_NAME/$route/g" "$device.$ORDER" |
+    sed 's/"steps": [[]/"steps": ['"$setup$selector"'/' > "device-lab-reports/$run/$device.json"
   if [ "$RUN" = "calls" ]; then
     cp "$device.calls" "device-lab-reports/$run/$device.json"
   fi
@@ -101,6 +120,7 @@ done
             'echo SENSITIVE-FIXTURE-OUTPUT >&2\n'
             '[[ "$*" == preflight && -z "${MATRIX_PASSWORD+x}" ]] || exit 44\n'
             'echo preflight >> adapter-trace\n'
+            'echo "${TRIAL_REPLY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"\n'
             'exit "${PREFLIGHT_RESULT:-0}"\n')
         self.helper.chmod(0o700)
 
@@ -135,12 +155,14 @@ done
         (self.tools / "lab.sh").write_text(
             '#!/usr/bin/env bash\n'
             '[[ $EXISTING_ACCOUNTS_ONLY == 1 && -z "${MATRIX_PASSWORD+x}" ]] || exit 21\n'
+            'mkdir -p "device-lab-reports/$CONEST_LAB_RUN_ID"\n'
             'echo "${ONLY:-all}-$ORDER-$RUN $LINGER $WAIT $FRESH" >> dispatch\n')
-        for mode, count, ordinary in (("quick", 8, 180), ("full", 30, 180), ("quick", 8, 700)):
+        for mode, count, ordinary, wait in (("quick", 8, 180, 20), ("full", 30, 180, 20),
+                                             ("quick", 8, 700, 20), ("full", 30, 180, 600)):
             with self.subTest(mode=mode, linger=ordinary):
                 dispatch = self.root / "dispatch"
                 dispatch.write_text("")
-                result = self.run_gate(mode, LINGER=str(ordinary), WAIT="20")
+                result = self.run_gate(mode, LINGER=str(ordinary), WAIT=str(wait))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 labels = json.loads((self.root / "preflight").read_text())
                 qualify = json.loads((self.root / "qualify").read_text())[1:]
@@ -151,11 +173,61 @@ done
                 self.assertEqual([label for label in labels if label.endswith("-calls")], calls)
                 expected = []
                 for label in labels:
-                    seconds = max(600, ordinary) if label in calls else ordinary
+                    seconds = max(600, ordinary, 300 + 2 * wait) if label in calls else ordinary
                     if label.startswith("deltaChat-"):
-                        seconds = 600
-                    expected.append(f"{label} {seconds} 20 1")
+                        seconds = max(600, ordinary)
+                    expected.append(f"{label} {seconds} {wait} 1")
                 self.assertEqual(dispatch.read_text().splitlines(), expected)
+
+    def test_numeric_wait_validation_precedes_adapter_or_dispatch(self):
+        for env in (dict(WAIT='601'), dict(WAIT='1+2'), dict(LINGER='3601'), dict(LINGER='-2'),
+                    dict(DEADLINE='319'), dict(DEADLINE='2639', WAIT='600')):
+            with self.subTest(env=env):
+                result = self.run_gate(**env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "adapter-trace").exists())
+                self.assertFalse((self.root / "lab-runs").exists())
+
+    def test_ignores_newest_directory_and_requires_the_reserved_scenario(self):
+        result = self.run_gate(SKIP_DIR='3')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conestRelay-normal-burst: no reports", result.stdout)
+        self.assertEqual(self.baseline.read_bytes(), self.original)
+        ids = (self.root / 'lab-runs.ids').read_text().splitlines()
+        self.assertEqual(len(set(ids)), 8)
+        self.assertTrue(all(re.fullmatch(r'\d{8}T\d{6}Z-\d+-\d+', i) for i in ids))
+
+    def test_invalid_settings_rejected_before_lab_operations(self):
+        for endpoint in ("https://u:PRIVATE@lab.invalid", "https://lab.invalid/?PRIVATE",
+                         "https://[::1]other", "https://bad_.invalid", "https://lab.invalid/sub",
+                         "http://192.0.2.2:8008", "https://lab.invalid/#PRIVATE",
+                         "https://lab.invalid:65536", "http://localhost:0", "http://localhost:",
+                         "https://lab.invalid/\t", "https://lab.invalid\\@x", "https:////x"):
+            with self.subTest(endpoint=endpoint):
+                result = self.run_gate(MATRIX_URL=endpoint)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+                self.assertFalse((self.root / "adapter-trace").exists())
+                self.assertFalse((self.root / "lab-runs").exists())
+        for port in ("0", "08008", "65536", "8008 8009"):
+            with self.subTest(port=port):
+                result = self.run_gate(MATRIX_TUNNEL=port)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "adapter-trace").exists())
+                self.assertFalse((self.root / "lab-runs").exists())
+
+    def test_adapter_must_bind_the_same_trial_before_dispatch(self):
+        for reply in ("", "b"*63, "G"*64, "a"*64 + "\nEXTRA"):
+            with self.subTest(reply=reply):
+                result = self.run_gate(TRIAL_REPLY=reply)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("EXTRA", result.stdout + result.stderr)
+                self.assertFalse((self.root / "lab-runs").exists())
+        result = self.run_gate(CONEST_WINDOWS_TRIAL_PIN="b"*64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "lab-runs").exists())
+        result = self.run_gate(MATRIX_URL="http://localhost:8008", MATRIX_TUNNEL="8008")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_or_unapproved_adapter_never_dispatches(self):
         symlink = self.root / "alias"
@@ -266,7 +338,7 @@ done
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "lab-runs").read_text(), "8")
-        reports = self.root / "device-lab-reports" / "run-01"
+        reports = self.root / "device-lab-reports" / (self.root / 'lab-runs.ids').read_text().splitlines()[0]
         self.assertTrue(all((reports / f"{device}.json").is_file()
                             for device in ("android", "linux", "windows")))
         self.assertIn("all-normal-burst: lab.sh exited 255", result.stderr)

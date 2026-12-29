@@ -105,9 +105,9 @@ def _file(fd, name, info):
 def collect(layout, root, build, *, seed=False, components=None):
     """Hash a declared trial root without following links or retaining file data.
 
-    Pass the trusted verify_candidate component map when available. Older
-    packages can have a different component set. Runner and AOT hashes are
-    always required independently in build. No startup is inferred here.
+    Pass desktop.package_inventory() as components for release qualification.
+    Legacy component maps check only listed files. Runner and AOT hashes
+    are always required independently in build.
     """
     _check(sys.platform == 'linux' and type(layout) is desktop.Layout
            and layout.platform == 'linux' and type(build) is desktop.Build
@@ -190,16 +190,8 @@ def collect(layout, root, build, *, seed=False, components=None):
     # These two FFI loaders try the executable directory before lib/.
     _check(not {'libconest_native.so', 'libtdjson.so'}.intersection(image),
            'unexpected root-level library override')
-    if components is not None:
-        _check(type(components) is dict and runner in components and app in components,
-               'missing trusted package components')
-        for path, expected in components.items():
-            _check(path in image and type(expected) is dict
-                   and image[path][0].kind == 'file'
-                   and image[path][0].size == expected.get('bytes')
-                   and image[path][0].sha256 == expected.get('sha256'),
-                   'package component mismatch')
-    bundle = desktop.inspect_bundle(layout, root, build, descriptor, entries, seed=seed)
+    bundle = desktop.inspect_bundle(layout, root, build, descriptor, entries, seed=seed,
+                                    image=image, components=components)
     return Inventory(bundle, tuple(image[k] for k in sorted(image)), tuple(sorted(modes.items())))
 
 
@@ -211,22 +203,22 @@ def _independent(baseline, candidate):
            'shared Linux trial object')
 
 
-def verify_clone(layout, baseline, clone):
+def verify_clone(layout, baseline, clone, *, require_exact=False):
     """Check independent files, contents and profile permissions before launch."""
-    desktop.verify_clone(layout, baseline.bundle, clone.bundle)
+    desktop.verify_clone(layout, baseline.bundle, clone.bundle, require_exact=require_exact)
     _check(baseline.profile_modes == clone.profile_modes, 'profile permissions changed')
     _independent(baseline, clone)
 
 
 def verify(layout, *, archive_before, archive_after, seed, baseline, baseline_after,
-           clone, upgraded, restarted, startups):
+           clone, upgraded, restarted, startups, require_exact=False):
     """Require the unchanged package and independent startup evidence together."""
     _check(seed.image == baseline.image and baseline_after == baseline
            and clone.image == upgraded.image == restarted.image, 'trial package changed')
-    verify_clone(layout, baseline, clone)
+    verify_clone(layout, baseline, clone, require_exact=require_exact)
     for result in (upgraded, restarted):
         _independent(baseline, result)
     return desktop.verify(layout, archive_before=archive_before, archive_after=archive_after,
                           seed=seed.bundle, baseline=baseline.bundle, baseline_after=baseline_after.bundle,
                           clone=clone.bundle, upgraded=upgraded.bundle, restarted=restarted.bundle,
-                          startups=startups)
+                          startups=startups, require_exact=require_exact)

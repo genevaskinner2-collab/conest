@@ -1,17 +1,23 @@
-"""Offline desktop Debug clone and startup evidence. No filesystem operations.
+"""Offline desktop Debug package, clone and startup evidence. No paths opened.
 
 The collector must use an isolated test account, keep networking contained
 before process start, and never run an archived image. Supply resolved paths,
 complete metadata from quiescent synthetic profiles and fresh per-launch
 reports. Reject symlinks, junctions and reparse points during collection,
 including ancestors. An offline manifest cannot enforce those host controls.
+Inspect the verified inner ZIP stream with package_inventory() before launch.
 Only the portable descriptor is parsed. Never supply vault or key contents.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import ntpath
 from pathlib import PurePosixPath, PureWindowsPath
 import re
+import stat
+import struct
+import zipfile
+import zlib
 
 
 PROFILE = 'conest_data'
@@ -23,6 +29,8 @@ PHASES = ('baseline', 'upgrade', 'restart')
 IMAGES = {'linux': ('conest', 'lib/libapp.so'), 'windows': ('conest.exe', 'data/app.so')}
 MAX_ENTRIES = 8192
 MAX_BYTES = 1024**3
+MAX_PACKAGE = 512 * 1024**2
+MAX_MEMBER = 192 * 1024**2
 
 
 def _check(condition, reason):
@@ -118,15 +126,132 @@ class Entry:
 
 
 @dataclass(frozen=True, repr=False)
+class _Package:
+    platform: str
+    build: Build
+    sha256: str
+    members: tuple
+
+
+def _hash(stream, size):
+    digest = hashlib.sha256()
+    while size:
+        block = stream.read(min(size, 1024**2))
+        _check(type(block) is bytes and 0 < len(block) <= size, 'short package read')
+        digest.update(block)
+        size -= len(block)
+    _check(not stream.read(1), 'unexpected package data')
+    return digest.hexdigest()
+
+
+def package_inventory(stream, platform, build, *, sha256):
+    """Hash every member of an immutable seekable inner Debug ZIP.
+
+    Use packages[platform]['sha256'] from independent artifact verification.
+    Pass the result as components= to the platform collector for every phase.
+    No extraction. Older Debug payloads may have different sidecars.
+    """
+    _check(platform in IMAGES and type(build) is Build and _digest(sha256),
+           'invalid expected desktop package')
+    try:
+        size = stream.seek(0, 2)
+        _check(22 <= size <= MAX_PACKAGE, 'invalid desktop package size')
+        stream.seek(0)
+        _check(_hash(stream, size) == sha256, 'desktop package digest mismatch')
+        # Both producers emit ordinary single-disk ZIPs without a comment.
+        # Bound the directory before ZipFile materializes its entry objects.
+        stream.seek(-22, 2)
+        magic, disk, start, n, count, length, offset, comment = struct.unpack(
+            '<4s4H2IH', stream.read(22))
+        _check(magic == b'PK\x05\x06' and disk == start == comment == 0
+               and 0 < n == count <= MAX_ENTRIES and length <= 16 * 1024**2
+               and offset + length + 22 == size, 'invalid package directory')
+        with zipfile.ZipFile(stream) as archive:
+            members = _members(archive, platform, count)
+    except (OSError, EOFError, RuntimeError, OverflowError, UnicodeError, struct.error,
+            zipfile.BadZipFile, zlib.error):
+        raise ValueError('unreadable desktop package') from None
+    runner, app = IMAGES[platform]
+    for path, digest in ((runner, build.runner_sha256), (app, build.app_sha256)):
+        _check(path in members and members[path][1] == digest, 'incorrect Debug package image')
+    return _Package(platform, build, sha256, tuple(sorted(members.items())))
+
+
+def _members(archive, platform, count):
+    # zip -r on Linux includes directories. Windows Compress-Archive can
+    # omit parents and use backslashes. Both have a fixed outer directory.
+    root = f'conest-debug-{platform}-x64/'
+    windows = platform == 'windows'
+    members, names, explicit = {}, {}, set()
+    total = 0
+
+    def add(name, value):
+        previous = names.setdefault(name.casefold(), name)
+        _check(previous == name and members.setdefault(name, value) == value
+               and len(members) <= MAX_ENTRIES, 'ambiguous or oversized package tree')
+
+    directory = (0, None, False)
+    add('.', directory)
+    _check(len(archive.infolist()) == count, 'inconsistent package directory')
+    for info in sorted(archive.infolist(), key=lambda entry: entry.header_offset):
+        raw = info.orig_filename.replace('\\', '/') if windows else info.orig_filename
+        is_dir = raw.endswith('/')
+        parts = raw[len(root):].removesuffix('/').split('/') if raw != root else []
+        _check(raw.startswith(root) and len(parts) <= 64 and _parts_valid(parts, windows)
+               and (not parts or parts[0].casefold() != PROFILE)
+               and ':' not in raw and not any(p.endswith((' ', '.')) for p in parts),
+               'unexpected desktop package path')
+        name = '/'.join(parts) or '.'
+        mode = info.external_attr >> 16
+        _check(name not in explicit and len(name.encode('utf-8')) <= 1024
+               and stat.S_IFMT(mode) in (0, stat.S_IFDIR if is_dir else stat.S_IFREG)
+               and not info.external_attr & 0x400 and not info.flag_bits & 1
+               and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+               and (info.file_size == 0 if is_dir else info.file_size <= MAX_MEMBER),
+               'unsupported desktop package entry')
+        explicit.add(name)
+        total += info.file_size
+        _check(total <= MAX_BYTES, 'expanded package too large')
+        for i in range(1, len(parts)):
+            add('/'.join(parts[:i]), directory)
+        with archive.open(info) as source:
+            digest = _hash(source, info.file_size)
+        executable = not windows and bool(mode & stat.S_IXUSR)
+        add(name, directory if is_dir else (info.file_size, digest, executable))
+    return members
+
+
+def _check_components(platform, build, image, components):
+    if type(components) is _Package:
+        _check(components.platform == platform and components.build == build,
+               'unexpected desktop package binding')
+        actual = tuple((path, (item.size, item.sha256, platform == 'linux'
+                               and item.kind == 'file' and bool(mode & stat.S_IXUSR)))
+                       for path, (item, mode) in sorted(image.items()))
+        _check(actual == components.members, 'desktop package inventory mismatch')
+        return components.sha256
+    # Legacy component maps only attest the explicitly listed files.
+    runner, app = IMAGES[platform]
+    _check(type(components) is dict and runner in components and app in components,
+           'missing trusted package components')
+    for path, expected in components.items():
+        _check(path in image and type(expected) is dict and image[path][0].kind == 'file'
+               and type(expected.get('bytes')) is int and image[path][0].size == expected['bytes']
+               and image[path][0].sha256 == expected.get('sha256'), 'package component mismatch')
+    return None
+
+
+@dataclass(frozen=True, repr=False)
 class _Bundle:
     root: str
     build: Build
     entries: tuple
     image_ids: tuple
     key_digest: str | None
+    package_sha256: str | None = None
 
 
-def inspect_bundle(layout, root, build, descriptor, entries, *, seed=False):
+def inspect_bundle(layout, root, build, descriptor, entries, *, seed=False, image=None, components=None):
     """Check '.', the runner, AOT image, and all of conest_data, including dirs."""
     _check(type(build) is Build and root in (layout.baseline, layout.candidate)
            and (not seed or root == layout.baseline), 'unexpected bundle')
@@ -170,9 +295,14 @@ def inspect_bundle(layout, root, build, descriptor, entries, *, seed=False):
     _check(not seed or len(files) == 5, 'baseline must start with only the portable descriptor')
     _check(files[runner].sha256 == build.runner_sha256 and files[app].sha256 == build.app_sha256,
            'unexpected executable or AOT image')
+    package = None
+    if components is not None:
+        _check(type(image) is dict and all(k in image and image[k][0] == files[k]
+               for k in ('.', runner, app)), 'inconsistent desktop inventory')
+        package = _check_components(layout.platform, build, image, components)
     return _Bundle(root, build, tuple(files[k] for k in sorted(files)),
                    tuple(files[k].identity for k in ('.', runner, app, PROFILE)),
-                   None if seed else files[KEY].sha256)
+                   None if seed else files[KEY].sha256, package)
 
 
 def _independent(baseline, candidate):
@@ -180,8 +310,11 @@ def _independent(baseline, candidate):
     _check(all(e.identity not in protected for e in candidate.entries), 'clone shares filesystem objects')
 
 
-def verify_clone(layout, baseline, clone):
-    """Call before opening the candidate. A matching original stays offline."""
+def verify_clone(layout, baseline, clone, *, require_exact=False):
+    """Call before opening the candidate. Release gates require exact packages."""
+    if require_exact or baseline.package_sha256 is not None or clone.package_sha256 is not None:
+        _check(_digest(baseline.package_sha256) and _digest(clone.package_sha256),
+               'exact desktop packages required')
     _check(baseline.root == layout.baseline and clone.root == layout.candidate
            and baseline.key_digest and baseline.build.protocol_id != clone.build.protocol_id
            and baseline.build.app_sha256 != clone.build.app_sha256, 'wrong upgrade pair')
@@ -241,7 +374,7 @@ def _startup(layout, phase, build, observation):
 
 
 def verify(layout, *, archive_before, archive_after, seed, baseline, baseline_after,
-           clone, upgraded, restarted, startups):
+           clone, upgraded, restarted, startups, require_exact=False):
     """Verify one baseline, upgrade and restart. Return no paths or identity data.
 
     Archive digests cover the preserved original executable and profile.
@@ -250,12 +383,14 @@ def verify(layout, *, archive_before, archive_after, seed, baseline, baseline_af
     _check(_digest(archive_before) and archive_before == archive_after, 'protected archive changed')
     _check(seed.root == layout.baseline and seed.key_digest is None
            and seed.build == baseline.build and seed.image_ids == baseline.image_ids
+           and seed.package_sha256 == baseline.package_sha256
            and baseline_after == baseline, 'baseline changed')
-    verify_clone(layout, baseline, clone)
+    verify_clone(layout, baseline, clone, require_exact=require_exact)
     _independent(seed, clone)
     for result in (upgraded, restarted):
         _independent(baseline, result)
         _check(result.root == clone.root and result.build == clone.build
+               and result.package_sha256 == clone.package_sha256
                and result.image_ids == clone.image_ids and result.key_digest == clone.key_digest,
                'candidate executable, profile root or key changed')
     _check(len(startups) == 3, 'missing startup evidence')
@@ -268,4 +403,5 @@ def verify(layout, *, archive_before, archive_after, seed, baseline, baseline_af
         previous = observed.exited
     _check(len(set(identities)) == 1, 'candidate did not reopen the synthetic identity')
     return dict(platform=layout.platform, launches=3, identityPreserved=True,
-                archiveUnchanged=True, baselineUnchanged=True)
+                archiveUnchanged=True, baselineUnchanged=True,
+                exactPackages=baseline.package_sha256 is not None)

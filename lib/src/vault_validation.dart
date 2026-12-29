@@ -107,6 +107,7 @@ typedef _AppendNative =
     );
 typedef _AppendCall =
     int Function(ffi.Pointer<ffi.Uint8>, int, int, int, int, int);
+typedef _AppendBinding = ({_AppendCall invoke, int width});
 typedef _AppendResult = ({Uint8List? digest, int reusedBytes});
 typedef _AppendPlan = ({int chat, int count, int prefix, Uint8List? digest});
 typedef _HeldRows = ({
@@ -240,17 +241,18 @@ final class _SparseJson implements Sink<List<int>> {
 }
 
 // This evidence describes the last primary, not the backup validation
-// proofs. Only weak references and a digest survive on the owning isolate.
+// proofs. Keep only weak references, a digest and an optional native ticket.
 abstract final class _AppendRows {
   static const _limit = 2 * 1024 * 1024;
   static const _minRows = 200;
   static const _maxRows = 4096;
   static const _maxChats = 64;
-  static final _AppendCall? native = _load();
+  static final _AppendBinding? native = _load();
 
-  static _AppendCall? _load() {
+  static _AppendBinding? _load() {
     if (!VaultEnvelope.isNative) return null;
     const name = 'conest_vault_append_rows_v1';
+    const cached = 'conest_vault_append_rows_v2';
     for (final candidate in conestNativeLibraryCandidates()) {
       final ffi.DynamicLibrary library;
       try {
@@ -258,9 +260,18 @@ abstract final class _AppendRows {
       } on ArgumentError {
         continue;
       }
+      if (const bool.fromEnvironment('CONEST_VAULT_APPEND_V2') &&
+          library.providesSymbol(cached)) {
+        final call = library.lookupFunction<_AppendNative, _AppendCall>(cached);
+        if (call(ffi.nullptr, 0, 0, 0, 0, 0) == 2) {
+          return (invoke: call, width: 40);
+        }
+      }
       if (!library.providesSymbol(name)) return null;
       final call = library.lookupFunction<_AppendNative, _AppendCall>(name);
-      return call(ffi.nullptr, 0, 0, 0, 0, 0) == 1 ? call : null;
+      return call(ffi.nullptr, 0, 0, 0, 0, 0) == 1
+          ? (invoke: call, width: 32)
+          : null;
     }
     return null;
   }
@@ -301,7 +312,7 @@ abstract final class _AppendRows {
         possible = true;
       }
     }
-    return possible && native != null;
+    return possible;
   }
 
   // The detached worker capture has already applied Saved exclusions and
@@ -419,11 +430,12 @@ abstract final class _AppendRows {
     int fresh,
     List<int>? previous,
   ) {
-    final call = native;
+    final binding = native;
     final old = previous?.length ?? 0;
-    if (call == null || fresh + old > _limit) return null;
+    if (binding == null || fresh + old > _limit) return null;
     final plan = request.append!;
-    const width = 32;
+    final width = binding.width;
+    if (previous != null && plan.digest?.length != width) return null;
     final size = width + old + fresh;
     final ptr = calloc<ffi.Uint8>(size);
     final bytes = ptr.asTypedList(size);
@@ -437,7 +449,7 @@ abstract final class _AppendRows {
         bytes.setAll(offset, chunk);
         offset += chunk.length;
       }
-      final n = call(
+      final n = binding.invoke(
         ptr,
         old,
         fresh,

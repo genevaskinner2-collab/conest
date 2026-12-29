@@ -385,6 +385,39 @@ def _validate_burst(label, reports):
                     raise SystemExit(f"{label}: missing or repeated {mib} MiB file step on {name}.")
 
 
+def _validate_route(label, route, name, report):
+    # onlyTransport is the request. A failed setup step still produces a
+    # report and can otherwise match a baseline with the same failure.
+    steps = report.get("steps", [])
+    error = f"{label}: missing or inconsistent route evidence on {name}."
+    if type(steps) is not list or any(type(s) is not dict or type(s.get("step")) is not str
+                                      for s in steps):
+        raise SystemExit(error)
+    selectors = [i for i, step in enumerate(steps) if step["step"].startswith("only ")]
+    if not route:
+        if selectors:
+            raise SystemExit(error)
+        return
+    if len(selectors) != 1:
+        raise SystemExit(error)
+    index = selectors[0]
+    selected = steps[index]
+    if (selected["step"] != f"only TransportKind.{route}" or
+            selected.get("ok") is not True or selected.get("result") != route):
+        raise SystemExit(error)
+    setup = {"matrix": "matrix", "deltaChat": "carrier email", "nostr": "carrier nostr",
+             "tor": "carrier tor", "bitchat": "carrier bitchat",
+             "reticulum": "carrier reticulum"}.get(route)
+    if setup:
+        matches = [i for i, step in enumerate(steps) if step["step"] == setup]
+        if len(matches) != 1 or matches[0] >= index:
+            raise SystemExit(error)
+        ready = steps[matches[0]]
+        if (ready.get("ok") is not True or
+                (route == "matrix" and ready.get("result") != f"lab-{name}")):
+            raise SystemExit(error)
+
+
 def _validate_reports(label, reports, build):
     route, order, kind = label.split("-")
     if route == "all":
@@ -403,6 +436,7 @@ def _validate_reports(label, reports, build):
         if (report.get("kind") != kind or report.get("deadlineReached") or
                 (report.get("onlyTransport") or "") != route):
             raise SystemExit(f"{label}: incomplete or mismatched run on {name}.")
+        _validate_route(label, route, name, report)
         if kind == "burst":
             outgoing = [msg for chat in report.get("chats", [])
                         for msg in chat.get("messages", []) if msg.get("outbound")]

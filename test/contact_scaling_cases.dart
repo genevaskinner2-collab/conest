@@ -59,6 +59,28 @@ class _CountPreviewReads extends ChatMessage {
   }
 }
 
+class _HistoryPageMessage extends ChatMessage {
+  _HistoryPageMessage(String owner, String id, DateTime at, this.sent)
+    : super(
+        id: id,
+        conversationId: 'notes',
+        senderDeviceId: owner,
+        recipientDeviceId: owner,
+        body: 'Note',
+        outbound: true,
+        state: DeliveryState.delivered,
+        createdAt: at,
+      );
+
+  final List<ChatMessage> sent;
+
+  @override
+  Map<String, dynamic> toJson({bool forSync = false}) {
+    if (forSync) sent.add(this);
+    return super.toJson(forSync: forSync);
+  }
+}
+
 class _ReadCountList<T> extends ListBase<T> {
   _ReadCountList(this.items);
   final List<T> items;
@@ -1962,6 +1984,187 @@ void _registerContactScaling() {
         'saved': ChatDigest.of(ids.skip(n == 201 ? 1 : 0)),
       });
     }
+  });
+
+  test('History fallback keeps the first visible row for each key', () async {
+    final now = DateTime.utc(2026, 12, 1);
+    final vault = _MemoryVaultStore();
+    final relay = _FakeRelayClient();
+    final owner = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      nowProvider: () => now,
+    );
+    await owner.flushPendingChanges();
+    owner.dispose();
+    final me = vault._snapshot.identity!.deviceId;
+    // Keep a mutable list, forcing the fallback even with a native library.
+    final rows = <ChatMessage>[];
+    vault._snapshot = vault._snapshot.copyWith(
+      conversations: [
+        ConversationRecord(
+          id: 'notes',
+          peerDeviceId: me,
+          kind: ConversationKind.direct,
+          messages: rows,
+        ),
+      ],
+    );
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      createIdentity: false,
+      nowProvider: () => now,
+    );
+    addTearDown(controller.dispose);
+    final sent = <ChatMessage>[];
+    final limit = MessengerController.historyPageMessages;
+    const ids = ['a', 'Z', '😀', '\ue000', 'Я', 'é', 'b', 'c'];
+    final ordered = List.generate(1024, (i) => i);
+    for (final sequence in [
+      for (final n in [0, limit - 1, limit, limit + 1, limit + 2])
+        ordered.take(n),
+      ordered,
+      ordered.reversed,
+      [...ordered]..shuffle(Random(3361)),
+    ]) {
+      sent.clear();
+      rows.clear();
+      final first = <(DateTime, String), ChatMessage>{};
+      for (final i in sequence) {
+        final at = now.subtract(Duration(seconds: i ~/ ids.length));
+        final id = ids[i % ids.length];
+        final row = _HistoryPageMessage(me, id, at, sent);
+        first[(at, id)] = row;
+        rows.add(row);
+        if (i % 3 == 0) rows.add(_HistoryPageMessage(me, id, at, sent));
+      }
+      final expected = first.values.toList()
+        ..sort((a, b) {
+          final time = b.createdAt.compareTo(a.createdAt);
+          return time == 0 ? b.id.compareTo(a.id) : time;
+        });
+      expect(
+        controller.historyPageSizeForTesting('saved', now),
+        min(limit, expected.length),
+      );
+      expect(sent, expected.take(limit));
+    }
+  });
+
+  test('History digest expires and widens on clock rewind', () async {
+    final vault = _MemoryVaultStore();
+    final relay = _FakeRelayClient();
+    final start = DateTime.utc(2026, 12, 1);
+    var now = start;
+    final owner = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      nowProvider: () => now,
+    );
+    await owner.flushPendingChanges();
+    owner.dispose();
+    final me = vault._snapshot.identity!.deviceId;
+    ChatMessage row(String id, DateTime at, {String? peer}) => ChatMessage(
+      id: id,
+      conversationId: peer ?? 'notes',
+      senderDeviceId: me,
+      recipientDeviceId: peer ?? me,
+      body: id,
+      outbound: true,
+      state: DeliveryState.delivered,
+      createdAt: at,
+    );
+    const window = Duration(days: 7);
+    final floor = start.subtract(window);
+    final edge = floor.add(const Duration(seconds: 20));
+    final ids = [
+      for (var i = 0; i < 200; i++) 'edge-${i.toString().padLeft(3, '0')}',
+    ];
+    final chat = ConversationRecord(
+      id: 'notes',
+      peerDeviceId: me,
+      kind: ConversationKind.direct,
+      messages: [
+        for (var i = 0; i < 512; i++) row('old-$i', floor),
+        for (final id in ids) row(id, edge),
+        row('fresh', start),
+      ],
+    );
+    final decoded = ConversationRecord.fromJson(chat.toJson());
+    expect(decoded.hasDecodedDirectHistory, isTrue);
+    const peer = 'd0';
+    final expired = floor.subtract(const Duration(days: 1));
+    final direct = ConversationRecord(
+      id: peer,
+      peerDeviceId: peer,
+      kind: ConversationKind.direct,
+      messages: [
+        for (var i = 0; i < 510; i++) row('expired-$i', expired, peer: peer),
+        row('restored', floor, peer: peer),
+        row('current', start, peer: peer),
+      ],
+    );
+    vault._snapshot = vault._snapshot.copyWith(
+      contacts: [
+        ContactRecord(
+          accountId: 'account-$peer',
+          deviceId: peer,
+          alias: peer,
+          displayName: peer,
+          bio: '',
+          relayCapable: false,
+          publicKeyBase64: _bobInvite().publicKeyBase64,
+          routeHints: const [],
+          safetyNumber: '',
+          trustedAt: start,
+        ),
+      ],
+      conversations: [decoded, ConversationRecord.fromJson(direct.toJson())],
+    );
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: 'Owner',
+      vaultStore: vault,
+      createIdentity: false,
+      nowProvider: () => now,
+    );
+    addTearDown(controller.dispose);
+
+    // Prime the real direct history page at exactly the first digest's
+    // lower boundary. A one-row digest alone would never build an index.
+    final scope = controller.identity!.connectivity.ownDeviceSync.legacyScope;
+    final pageAt = floor.add(scope.windowFor(SyncCategory.messages)!);
+    expect(controller.historyPageSizeForTesting(peer, pageAt), 1);
+    // The freshest row and the highest 199 tied IDs fit the digest.
+    final expected = {
+      'saved': ChatDigest.of(['fresh', ...ids.skip(1)]),
+      peer: ChatDigest.of(['current']),
+    };
+    final first = controller.chatDigestsForTesting();
+    expect(first, expected);
+    now = start.add(const Duration(seconds: 19));
+    expect(controller.chatDigestsForTesting(), same(first));
+    // The outer summary expires exactly as the tied rows reach the floor.
+    now = start.add(const Duration(seconds: 20));
+    expect(controller.chatDigestsForTesting(), {
+      'saved': ChatDigest.of(['fresh']),
+      peer: ChatDigest.of(['current']),
+    });
+    now = start.add(window);
+    expect(controller.chatDigestsForTesting(), isEmpty);
+    // The direct page omitted 'restored'. Reusing that narrower order on
+    // rewind would now lose a row, even though Saved still fills its cap.
+    now = start.subtract(const Duration(seconds: 21));
+    final wider = controller.chatDigestsForTesting();
+    expect(wider, {
+      ...expected,
+      peer: ChatDigest.of(['current', 'restored']),
+    });
+    expect(controller.chatDigestsForTesting(), same(wider));
   });
 
   for (final n in [12, 1000]) {

@@ -142,6 +142,221 @@ void deltaContentControllerTests() {
       await root.delete(recursive: true);
     });
 
+    test('mailbox lifetime cancels queued sends even after re-enable', () async {
+      final queued = alice.sendDeltaMessage(bobFp, 'obsolete draft');
+      final checked = expectLater(queued, throwsStateError);
+      await alice.disableDeltaChat();
+      await alice.enableDeltaChat();
+      await checked;
+      expect(alice.deltaFingerprint, aliceFp);
+      expect(
+        alice.deltaChats.chats[bobFp]!.messages.any((m) => m.text == 'obsolete draft'),
+        isFalse,
+      );
+    });
+
+    test('mailbox lifetime isolates chat histories and restores previous keys', () async {
+      final account = alice.emailCarrierConfig!;
+      await alice.sendDeltaMessage(bobFp, 'first mailbox only');
+      await until(() => bob.deltaChats.chats[aliceFp]!.messages.any(
+        (m) => m.text == 'first mailbox only',
+      ));
+      await alice.disableEmailCarrier();
+      await alice.enableChatmailCarrier('other.test');
+      await alice.enableDeltaChat();
+      expect(alice.deltaFingerprint, isNot(aliceFp));
+      expect(alice.deltaChats.chats, isEmpty);
+      expect(alice.deltaChats.peers, isEmpty);
+      await alice.flushPendingChanges();
+      await alice.disableEmailCarrier();
+      await alice.enableOwnEmailCarrier(
+        mail: account.mail,
+        password: account.password,
+        imapHost: account.imapHost,
+        imapPort: account.imapPort,
+        smtpHost: account.smtpHost,
+        smtpPort: account.smtpPort,
+        chatmail: account.chatmail,
+      );
+      await alice.enableDeltaChat();
+      expect(alice.deltaFingerprint, aliceFp);
+      expect(alice.deltaChats.peers[bobFp]?.verified, isTrue);
+      expect(alice.deltaChats.chats[bobFp]!.messages.any(
+        (m) => m.text == 'first mailbox only',
+      ), isTrue);
+    });
+
+    Future<void> reopenAlice(VaultSnapshot image) async {
+      alice.dispose();
+      aliceVault._snapshot = VaultSnapshot.fromJson(
+        jsonDecode(jsonEncode(image.toJson())) as Map<String, dynamic>,
+      );
+      alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: aliceVault,
+        createIdentity: false,
+        nowProvider: () => clock,
+        mailConnector: server.connect,
+        attachmentRootProvider: () async => Directory('${root.path}/alice'),
+      );
+    }
+
+    test('mailbox rollback keeps an unbound mailbox readable', () async {
+      await alice.flushPendingChanges();
+      final image = aliceVault._snapshot;
+      final config = {...image.carrierAccounts['deltaChats']!}
+        ..remove('historyOwner');
+      final accounts = {...image.carrierAccounts, 'deltaChats': config}
+        ..remove('deltaHistoryOwner');
+      await reopenAlice(image.copyWith(carrierAccounts: accounts));
+      expect(alice.deltaChatEnabled, isTrue);
+      expect(alice.deltaChats.peers[bobFp]?.verified, isTrue);
+      await alice.disableDeltaChat();
+      await alice.enableDeltaChat();
+      expect(alice.deltaFingerprint, aliceFp);
+      expect(alice.deltaChats.peers[bobFp]?.verified, isTrue);
+    });
+
+    test('mailbox rollback blocks a legacy address switch over existing history', () async {
+      await alice.sendDeltaMessage(bobFp, 'only in original history');
+      await alice.flushPendingChanges();
+      final first = aliceVault._snapshot;
+      await alice.disableEmailCarrier();
+      await alice.enableChatmailCarrier('other.test');
+      await alice.enableDeltaChat();
+      await alice.flushPendingChanges();
+      final other = aliceVault._snapshot;
+
+      // A single-mailbox reader replaces the active configuration on an
+      // address change and retains the old timeline and unknown fields.
+      final config = {...other.carrierAccounts['deltaChats']!}
+        ..remove('historyOwner');
+      final mixed = first.copyWith(
+        carrierAccounts: {
+          ...first.carrierAccounts,
+          'deltaChat': other.carrierAccounts['deltaChat']!,
+          'deltaChats': config,
+        },
+      );
+      await reopenAlice(mixed);
+      expect(alice.deltaChatEnabled, isFalse);
+      expect(alice.deltaChatOwner, isNull);
+      expect(alice.deltaChats.chats, isEmpty);
+      expect(alice.deltaInviteLink, isNull);
+      await expectLater(alice.enableDeltaChat(), throwsStateError);
+      await expectLater(alice.sendDeltaMessage(bobFp, 'wrong mailbox'), throwsStateError);
+      await alice.flushPendingChanges();
+      expect(aliceVault._snapshot.networkChats, equals(mixed.networkChats));
+      expect(aliceVault._snapshot.carrierAccounts['deltaChats'], equals(config));
+    });
+
+    Future<AttachmentDescriptor> sendSharedFile(String name) async {
+      await alice.sendDeltaAttachment(
+        bobFp,
+        source(Uint8List.fromList([7, 3, 5, 1, 9]), name),
+        keepMetadata: true,
+      );
+      return alice.deltaChats.chats[bobFp]!.messages
+          .expand((message) => message.attachments)
+          .singleWhere((file) => file.fileName == name);
+    }
+
+    test('Delta media keeps ages and rechecks eviction', () async {
+      final first = await sendSharedFile('first.bin');
+      final age = alice.cacheReferenceFor(first.id)!.lastAccessedAt;
+      expect(alice.deltaAttachmentAvailableLocally(first), isTrue);
+      clock = clock.add(const Duration(minutes: 5));
+      final second = await sendSharedFile('second.bin');
+      expect(second.id, isNot(first.id));
+      expect(second.fileHashBase64, first.fileHashBase64);
+      expect(alice.cacheReferenceFor(second.id)!.lastAccessedAt, clock);
+      expect(alice.attachmentDescriptorFor(second.id), same(second));
+      clock = clock.add(const Duration(minutes: 5));
+      await alice.sendDeltaMessage(bobFp, 'no file access');
+      expect(alice.cacheReferenceFor(first.id)!.lastAccessedAt, age);
+      expect(
+        alice.cacheReferenceFor(second.id)!.lastAccessedAt,
+        age.add(const Duration(minutes: 5)),
+      );
+
+      // The path lookup awaits disk I/O. A newly pinned alias sharing
+      // the same content must still veto deletion at publication time.
+      final pending = alice.evictAttachment(first.id);
+      final checked = expectLater(pending, throwsStateError);
+      await alice.setAttachmentKeepOffline(second.id, true);
+      await checked;
+      await expectLater(alice.evictAttachment(first.id), throwsStateError);
+      expect(alice.deltaAttachmentAvailableLocally(first), isTrue);
+      expect(alice.deltaAttachmentAvailableLocally(second), isTrue);
+      await alice.setAttachmentKeepOffline(second.id, false);
+      await alice.evictAttachment(first.id);
+      expect(alice.deltaAttachmentAvailableLocally(first), isFalse);
+      expect(alice.deltaAttachmentAvailableLocally(second), isFalse);
+    });
+
+    test('Delta media protects inactive files across restart', () async {
+      final first = await sendSharedFile('pinned.bin');
+      await alice.setAttachmentKeepOffline(first.id, true);
+      final age = alice.cacheReferenceFor(first.id)!.lastAccessedAt;
+      final path = await alice.attachmentCachePathFor(first.id);
+      expect(path, isNotNull);
+      await alice.disableEmailCarrier();
+      await alice.enableChatmailCarrier('other.test');
+      await alice.enableDeltaChat();
+      expect(alice.deltaAttachmentAvailableLocally(first), isFalse);
+      expect(alice.attachmentDescriptorFor(first.id), isNull);
+      await alice.flushPendingChanges();
+      alice.dispose();
+
+      // A regular chat has an alias to the same content-addressed file.
+      final mirror = AttachmentDescriptor.fromJson({
+        ...first.toJson(),
+        'id': 'shared-cache-alias',
+      });
+      final image = aliceVault._snapshot;
+      final me = image.identity!.deviceId;
+      aliceVault._snapshot = image.copyWith(
+        conversations: [
+          ...image.conversations,
+          ConversationRecord(
+            id: 'notes',
+            peerDeviceId: me,
+            kind: ConversationKind.direct,
+            messages: [
+              ChatMessage(
+                id: 'shared',
+                conversationId: 'notes',
+                senderDeviceId: me,
+                recipientDeviceId: me,
+                body: '',
+                outbound: true,
+                state: DeliveryState.delivered,
+                createdAt: clock,
+                attachment: mirror,
+              ),
+            ],
+          ),
+        ],
+      );
+      clock = clock.add(const Duration(hours: 1));
+      alice = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Alice',
+        vaultStore: aliceVault,
+        createIdentity: false,
+        nowProvider: () => clock,
+        mailConnector: server.connect,
+        attachmentRootProvider: () async => Directory('${root.path}/alice'),
+      );
+      expect(alice.attachmentDescriptorFor(first.id), isNull);
+      expect(alice.cacheReferenceFor(first.id)!.lastAccessedAt, age);
+      expect(alice.attachmentKeptOffline(first.id), isTrue);
+      expect(alice.attachmentAvailableLocally(mirror.id), isTrue);
+      await expectLater(alice.evictAttachment(mirror.id), throwsStateError);
+      expect(await File(path!).readAsBytes(), [7, 3, 5, 1, 9]);
+    });
+
     test('photo round trip direct and group, cache survives restart', () async {
       final photo = Uint8List.fromList(
         img.encodePng(img.Image(width: 4, height: 2)),

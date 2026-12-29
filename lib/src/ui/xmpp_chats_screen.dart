@@ -233,6 +233,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   int? _viewGeneration;
   Object? _viewChat;
   Object? _attachmentTurn;
+  bool _picking = false;
   String _lastDraftText = '';
   int _draftRevision = 0;
   XmppChatMessage? _replyTo;
@@ -274,6 +275,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
 
   void _replaceComposerScope() {
     _attachmentTurn = null;
+    _picking = false;
     _text.clear();
     _replyTo = null;
     _editing = null;
@@ -357,7 +359,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   void _scheduleRead() {
-    if (!mounted || !_readPending || _readScheduled) return;
+    if (!mounted || !_readPending || _readScheduled || _picking) return;
     _readScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _readScheduled = false;
@@ -379,7 +381,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   }
 
   void _markRead() {
-    if (_retired || widget.current?.call() == false) return;
+    if (_retired || _picking || widget.current?.call() == false) return;
     final client = _readClient;
     final chat = widget.controller.xmppChats.chats[widget.jid];
     final lifecycle = WidgetsBinding.instance.lifecycleState;
@@ -505,9 +507,30 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
     try {
       await _run(() async {
         if (!current()) return;
-        final picked = await FilePicker.pickFiles();
-        final path = picked?.files.singleOrNull?.path;
-        if (path == null || !mounted || !current()) return;
+        // A native chooser may leave the Flutter route and lifecycle current.
+        // Resume reads on dismissal, independently of preparation and upload.
+        final FilePickerResult? picked;
+        _picking = true;
+        try {
+          picked = await FilePicker.pickFiles();
+        } finally {
+          if (identical(_attachmentTurn, turn)) {
+            _picking = false;
+            _scheduleRead();
+          }
+        }
+        if (picked == null || !mounted || !current()) return;
+        final path = picked.files.singleOrNull?.path;
+        if (path == null || path.trim().isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                l10n.uiValueLocalFilePathUnavailable217177(l10n.uiFile2C3CAF),
+              ),
+            ),
+          );
+          return;
+        }
         final upload = await prepareXmppUpload(path);
         try {
           if (!mounted || !current()) return;
@@ -549,7 +572,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
   Future<void> _actions(XmppChatMessage message, XmppChat chat) async {
     final token = _viewToken;
     final client = _viewClient;
-    if (client == null || !_currentComposer(token) ||
+    if (client == null || _picking || !_currentComposer(token) ||
         !identical(chat.incarnation, _viewChat) || message.retracted) {
       return;
     }
@@ -679,7 +702,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
         actions: [
           PopupMenuButton<String>(
             onSelected: (value) async {
-              if (!_currentComposer(view) || !_visible(context)) return;
+              if (_picking || !_currentComposer(view) || !_visible(context)) return;
               if (value == 'leave') {
                 client?.removeChat(widget.jid);
                 if (context.mounted) Navigator.pop(context);
@@ -899,7 +922,7 @@ class _XmppChatScreenState extends State<XmppChatScreen> with WidgetsBindingObse
                 overflow: TextOverflow.ellipsis,
               ),
               onPressed: () {
-                if (!context.mounted || !_currentComposer(token)) return;
+                if (!context.mounted || _picking || !_currentComposer(token)) return;
                 final lifecycle = WidgetsBinding.instance.lifecycleState;
                 final currentChat =
                     widget.controller.xmppChats.chats[widget.jid];

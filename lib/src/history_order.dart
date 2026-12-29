@@ -44,9 +44,11 @@ _OrderDart? _load() {
 
 final class _Projection<T extends Object> {
   _Projection(List<T> rows, this.order, this.floor, this.ties)
-    : owner = WeakReference(rows);
+    : indexed = rows.length,
+      owner = WeakReference(rows);
 
-  final WeakReference<List<T>> owner;
+  final int indexed;
+  WeakReference<List<T>> owner;
   final Uint32List order;
   final int? floor;
   // A set byte joins this row to the following equal-time row until sorted.
@@ -76,6 +78,7 @@ final class HistoryOrder<T extends Object> {
   static const _minRows = 512;
   static const _maxRows = 100000;
   static const _maxSources = 8;
+  static const _maxPending = 51;
   static bool get isNative => _native != null;
 
   // Eight 100,000-entry arrays of at most five bytes per row. No per-row
@@ -84,7 +87,80 @@ final class HistoryOrder<T extends Object> {
 
   void clear() => _sources.clear();
 
-  _Projection<T> _projection(List<T> rows, int? oldest) {
+  /// Transfer an existing order only when the controller has proved a pure
+  /// append between immutable lists. Never call row getters during mutation.
+  void appended(List<T> previous, List<T> next) {
+    for (var i = _sources.length - 1; i >= 0; i--) {
+      final item = _sources[i];
+      if (!identical(item.owner.target, previous)) continue;
+      if (next.length == previous.length + 1 &&
+          next.length <= _maxRows &&
+          next.length - item.indexed <= _maxPending) {
+        item.owner = WeakReference(next);
+      } else {
+        _sources.removeAt(i);
+      }
+      return;
+    }
+  }
+
+  // Check pending rows at selection time against the original floor. Only
+  // strictly newer timestamps can precede the old order without merging
+  // or invalidating an equal-time run. A miss takes the normal cold path.
+  _Projection<T>? _extend(List<T> rows, _Projection<T> item) {
+    final order = item.order;
+    final ties = item.ties;
+    final floor = item.floor;
+    int? newest;
+    if (order.isNotEmpty) {
+      newest = timestamp(rows[order.first]);
+      if (newest == null) return null;
+    }
+    final added = <int>[];
+    for (var i = item.indexed; i < rows.length; i++) {
+      final at = timestamp(rows[i]);
+      if (at == null || (floor != null && at <= floor)) continue;
+      if (at == _excluded || (newest != null && at <= newest)) return null;
+      newest = at;
+      added.add(i);
+    }
+    if (added.isEmpty) return _Projection(rows, order, floor, ties);
+
+    // Keep spare slots before both views for subsequent appends. Their
+    // prefixes start zeroed and neither buffer can exceed the row cap.
+    final count = added.length;
+    final length = order.length + count;
+    final available = order.offsetInBytes ~/ Uint32List.bytesPerElement;
+    final Uint32List result;
+    final Uint8List? flags;
+    if (available >= count) {
+      final start = available - count;
+      result = Uint32List.view(
+        order.buffer,
+        start * Uint32List.bytesPerElement,
+        length,
+      );
+      flags = ties == null ? null : Uint8List.view(ties.buffer, start, length);
+    } else {
+      final spare = (_maxRows - rows.length).clamp(0, _maxPending);
+      result = Uint32List.sublistView(Uint32List(spare + length), spare)
+        ..setRange(count, length, order);
+      flags = ties == null
+          ? null
+          : (Uint8List.sublistView(Uint8List(spare + length), spare)
+              ..setRange(count, length, ties));
+    }
+    for (var i = 0; i < count; i++) {
+      result[i] = added[count - 1 - i];
+    }
+    return _Projection(rows, result, floor, flags);
+  }
+
+  _Projection<T>? _projection(
+    List<T> rows,
+    int? oldest, {
+    required bool cachedOnly,
+  }) {
     for (var i = _sources.length - 1; i >= 0; i--) {
       final item = _sources[i];
       final source = item.owner.target;
@@ -94,14 +170,25 @@ final class HistoryOrder<T extends Object> {
         // A wider permission or an earlier clock needs the older rows too.
         final floor = item.floor;
         if (floor != null && (oldest == null || oldest < floor)) {
+          if (cachedOnly) return null;
           _sources.removeAt(i);
           break;
+        }
+        if (item.indexed != rows.length) {
+          _sources.removeAt(i);
+          final next = _extend(rows, item);
+          if (next == null) break;
+          return _remember(next);
         }
         if (i != _sources.length - 1) _sources.add(_sources.removeAt(i));
         return item;
       }
     }
-    final item = _build(rows, oldest);
+    if (cachedOnly) return null;
+    return _remember(_build(rows, oldest));
+  }
+
+  _Projection<T> _remember(_Projection<T> item) {
     if (_sources.length == _maxSources) _sources.removeAt(0);
     _sources.add(item);
     return item;
@@ -193,6 +280,8 @@ final class HistoryOrder<T extends Object> {
   /// Newest eligible rows strictly older than the cursor and strictly
   /// newer than [oldest]. The page caller requests one extra row to decide
   /// whether to continue. Digests truncate before deduplicating ids.
+  /// [cachedOnly] lets a digest try an existing order before scanning for
+  /// overflow. A miss leaves a narrower projection available to other pages.
   /// Null selects the caller's existing compatibility path.
   List<T>? select(
     List<T> rows, {
@@ -202,9 +291,11 @@ final class HistoryOrder<T extends Object> {
     int? oldest,
     int? before,
     String beforeId = '',
+    bool cachedOnly = false,
   }) {
     if (!enabled ||
         !immutable ||
+        (cachedOnly && _sources.isEmpty) ||
         rows.length < _minRows ||
         rows.length > _maxRows ||
         limit <= 0 ||
@@ -212,7 +303,8 @@ final class HistoryOrder<T extends Object> {
         !isNative) {
       return null;
     }
-    final index = _projection(rows, oldest);
+    final index = _projection(rows, oldest, cachedOnly: cachedOnly);
+    if (index == null) return null;
     final order = index.order;
     var low = 0;
     if (before != null) {

@@ -15,6 +15,55 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/group_accounts_fixture.dart';
 
+// Keep the signed, encrypted journal and expire the operation on a chosen
+// read. The fixture's original vault still owns and closes the worker.
+class _FileJournal extends Fake implements GroupHistoryJournal {
+  _FileJournal(this.source);
+  final GroupHistoryJournal source;
+  final attempts = <String>[];
+  void Function(int)? afterPage;
+
+  @override
+  Future<List<GroupHistoryEvent>> readMembershipPage({
+    String? afterEventId,
+    int limit = 32,
+  }) => source.readMembershipPage(afterEventId: afterEventId, limit: limit);
+
+  @override
+  Future<GroupHistoryEvent?> authorHead(String author) =>
+      source.authorHead(author);
+
+  @override
+  Future<List<GroupHistoryEvent>> readPage({
+    String? beforeEventId,
+    int limit = 50,
+  }) async {
+    final page = await source.readPage(
+      beforeEventId: beforeEventId,
+      limit: limit,
+    );
+    afterPage?.call(limit);
+    return page;
+  }
+
+  @override
+  Future<bool> append(GroupHistoryEvent event) {
+    attempts.add(event.eventId);
+    return source.append(event);
+  }
+}
+
+class _FileVault extends Fake implements VaultStore {
+  _FileVault(this.journal);
+  final _FileJournal journal;
+
+  @override
+  Future<GroupHistoryJournal> openGroupHistory(String groupId) async => journal;
+
+  @override
+  Future<void> closeGroupHistory() async {}
+}
+
 // Count the real checks, including failures. Unexpected calls fail in Fake.
 class _CountedEvent extends Fake implements GroupHistoryEvent {
   _CountedEvent(this.event);
@@ -217,6 +266,114 @@ void main() {
       );
       addTearDown(coordinator.close);
     });
+
+    test(
+      'file publication expires before signing or reusing a scheduled event',
+      () async {
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        var active = true;
+        Future<GroupHistoryEvent> publish() => guarded.publishFile(
+          groupRecord,
+          GroupFileManifest.fromEvent(attachment),
+          scheduledOperationId: 'scheduled',
+          current: () => active,
+        );
+
+        journal.afterPage = (limit) {
+          if (limit == 1) active = false;
+        };
+        await expectLater(publish(), throwsStateError);
+        expect(active, isFalse);
+        expect(journal.attempts, isEmpty);
+        active = true;
+        journal.afterPage = null;
+        final sent = await publish();
+        expect(journal.attempts, [sent.eventId]);
+
+        journal.afterPage = (limit) {
+          if (limit == 128) active = false;
+        };
+        await expectLater(publish(), throwsStateError);
+        expect(active, isFalse);
+        active = true;
+        journal.afterPage = null;
+        expect((await publish()).eventId, sent.eventId);
+        expect(journal.attempts, [sent.eventId]);
+      },
+    );
+
+    test('file publication cannot cross a queued membership change', () async {
+      final manifest = GroupFileManifest.fromEvent(attachment);
+      final next = groupRecord.copyWith(
+        membershipVersion: groupRecord.membershipVersion + 1,
+        title: 'Updated',
+      );
+      final stale = coordinator.publishFile(
+        groupRecord,
+        manifest,
+        current: () => true,
+      );
+      final checked = expectLater(stale, throwsStateError);
+      // The proof advances between preparing and signing the file. The
+      // local projection still sees the group the sender originally chose.
+      final head = await coordinator.prepareMembership(next);
+      await checked;
+      final journal = await coordinator.vault.openGroupHistory(fx.groupId);
+      expect((await journal.authorHead(me.deviceId))!.eventId, head!.eventId);
+      groupRecord = next;
+      final retry = await coordinator.publishFile(groupRecord, manifest);
+      expect(retry.membershipId, head.eventId);
+    });
+
+    test(
+      'file publication rechecks after asynchronous replica admission',
+      () async {
+        final journal = await coordinator.vault.openGroupHistory(fx.groupId);
+        final imported = <String>[];
+        final replica = await GroupHistoryReplica.restore(
+          journal: journal,
+          groupId: fx.groupId,
+          localDeviceId: me.deviceId,
+          trustedOwner: alice.profile(),
+          lists: fx.lists,
+          view: view,
+          onImported: (event) => imported.add(event.eventId),
+        );
+        final event = await fx.message(joined, carol);
+        final counted = _CountedEvent(event);
+        await expectLater(
+          replica.importEvent(
+            counted,
+            carrierDeviceId: carol.id,
+            validatePublication: () {
+              expect(counted.checks, greaterThan(0));
+              throw StateError('The sender retired during verification.');
+            },
+          ),
+          throwsStateError,
+        );
+        expect(imported, isEmpty);
+        expect(await journal.readEvents([event.eventId]), isEmpty);
+        expect(
+          await replica.importEvent(event, carrierDeviceId: carol.id),
+          isTrue,
+        );
+        expect(imported, [event.eventId]);
+      },
+    );
 
     test('each forward verifies the signed attachment exactly once', () async {
       final history = GroupMembershipHistory(

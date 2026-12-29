@@ -65,7 +65,7 @@ class _SavedIndex {
     ids.length,
   ]);
 
-  void requireMarker(Object? raw) {
+  void requireMarker(Object? raw, {void Function(String)? onAhead}) {
     if (raw is! String || raw.length > 256) throw SavedRecoveryRequired();
     final data = jsonDecode(raw);
     if (data is! List ||
@@ -75,11 +75,19 @@ class _SavedIndex {
         data[2] != lineage ||
         data[3] is! int ||
         data[3] < 1 ||
-        data[3] > generation ||
+        data[3] > maxGeneration ||
         data[4] is! String ||
         data[5] is! int ||
         data[5] < 0 ||
-        data[5] > ids.length ||
+        data[5] > maxIds) {
+      throw SavedRecoveryRequired();
+    }
+    if (data[3] > generation) {
+      // Only authenticated records can supply a live lower bound.
+      onAhead?.call(raw);
+      throw SavedRecoveryRequired();
+    }
+    if (data[5] > ids.length ||
         (data[3] < generation && data[4] != digest(data[5])) ||
         (data[3] == generation && raw != marker)) {
       throw SavedRecoveryRequired();
@@ -222,7 +230,8 @@ class _SavedIndex {
 // encrypted vault contain a minimum generation and exact-set commitment.
 // A legacy vault rewrite can drop only the latter. No clock decides order.
 class _SavedFiles {
-  _SavedFiles(this.file, this.owner, this.profile, this.key);
+  _SavedFiles(this.file, this.owner, this.profile, this.key, {this.onAhead});
+  final void Function(String)? onAhead;
   final File file;
   final String owner;
   final int profile;
@@ -374,7 +383,7 @@ class _SavedFiles {
         allowV1: false,
         recovery: true,
       );
-      index.requireMarker(expected);
+      index.requireMarker(expected, onAhead: onAhead);
     }
     var current = false;
     var pending = false;
@@ -391,7 +400,7 @@ class _SavedFiles {
           allowV1: false,
           recovery: true,
         );
-        index.requireMarker(sealed);
+        index.requireMarker(sealed, onAhead: onAhead);
         if (suffix.isEmpty && sealed == index.marker) current = true;
       } on SecretBoxAuthenticationError {
         // A crash between publishing the upgraded vault and retiring the
@@ -515,7 +524,7 @@ class _SavedFiles {
             : SavedEvidence.older;
       }
       for (final entry in markers.entries) {
-        newest.requireMarker(entry.value);
+        newest.requireMarker(entry.value, onAhead: onAhead);
         slots[entry.key] = entry.value == newest.marker
             ? SavedEvidence.current
             : SavedEvidence.older;
@@ -643,7 +652,15 @@ extension SavedDeletionStore on VaultStore {
         owner,
         me.createdAt.microsecondsSinceEpoch,
         SecretKey(await _readOrCreateVaultKey()),
+        onAhead: _rememberSavedMarker,
       );
+
+  void _rememberSavedMarker(String marker) {
+    // Each advance adds at least one id. Keep one extra slot to detect
+    // impossible histories without an unbounded allocation on failed opens.
+    final pending = _unmatchedSavedMarkers ??= {};
+    if (pending.length <= _SavedIndex.maxIds) pending.add(marker);
+  }
 
   Future<bool> _hasSavedReceipt(File file) async {
     for (final suffix in ['', '.tmp', '.replace-old']) {
@@ -739,6 +756,7 @@ extension SavedDeletionStore on VaultStore {
           : me.createdAt.microsecondsSinceEpoch;
       _checkedVaultPath = file.absolute.path;
       _storedSavedIndex = loaded;
+      _unmatchedSavedMarkers = null;
       _savedLocked = false;
       return index?.filter(snapshot) ?? snapshot;
     } catch (e) {
@@ -800,14 +818,33 @@ extension SavedDeletionStore on VaultStore {
     IdentityRecord me,
     _SavedFiles signed,
   ) async {
-    if (me.accountKeyPublicBase64 == null) return null;
-    final joined = await signed.priorJoin(index);
-    if (joined == null && me.accountUpgrade == null) return null;
-    final owner = joined?.owner ?? _SavedIndex.scope(me, beforeUpgrade: true);
+    _SavedIndex? covered;
+    if (me.accountKeyPublicBase64 != null) {
+      covered = await signed.priorJoin(index);
+      if (covered == null && me.accountUpgrade != null) {
+        covered = _SavedIndex(
+          _SavedIndex.scope(me, beforeUpgrade: true),
+          index.lineage,
+          index.generation,
+          index.ids,
+          index.bytes,
+        );
+      }
+    }
+    // A live retry must also cover markers authenticated before a failed
+    // open or write. Apply the same one-way scope change as for disk records.
+    final missing = _unmatchedSavedMarkers;
+    if (missing != null) {
+      if (missing.length > _SavedIndex.maxIds) throw SavedRecoveryRequired();
+      for (final marker in missing) {
+        final fromFounder =
+            covered != null && jsonDecode(marker)[1] == covered.owner;
+        (fromFounder ? covered : index).requireMarker(marker);
+      }
+    }
+    if (covered == null) return null;
+    final owner = covered.owner;
     final old = _SavedFiles(signed.file, owner, signed.profile, signed.key);
-    final covered = joined ?? _SavedIndex(
-      owner, index.lineage, index.generation, index.ids, index.bytes,
-    );
     var present = false;
     var retired = 0;
     for (final target in [old.primary, old.mirror, old.floor]) {
@@ -869,11 +906,13 @@ extension SavedDeletionStore on VaultStore {
     if (_savedLocked) throw SavedRecoveryRequired();
     final files = await _savedFiles(me, index.owner);
     final joined = _joiningSavedFrom;
-    if (joined == null &&
-        me.accountKeyPublicBase64 != null &&
-        _retiredFor != index.owner) {
-      try {
-        final previous = _storedSavedIndex;
+    final previous = _storedSavedIndex;
+    final unchanged = identical(index, previous) && joined == null;
+    final bool current;
+    try {
+      if (joined == null &&
+          me.accountKeyPublicBase64 != null &&
+          _retiredFor != index.owner) {
         if (previous != null && previous.upgradesTo(me)) {
           final source = await _savedFiles(me, previous.owner);
           final (prior, _) = await source.resolve(previous.marker);
@@ -884,57 +923,69 @@ extension SavedDeletionStore on VaultStore {
         // A retry can already have a durable signed set and an unsigned
         // vault. The previous account may have advanced in the meantime.
         await _checkedFounder(index, me, files);
-      } catch (_) {
-        _savedLocked = true;
+      }
+
+      final (disk, repair) = await files.resolve(
+        null,
+        committed: unchanged ? index : null,
+      );
+      if (disk == null && previous?.owner == index.owner) {
         throw SavedRecoveryRequired();
       }
-    }
-    if (identical(index, _storedSavedIndex) && joined == null) {
-      // A flushed replica can lead the floor. Even an unrelated edit
-      // would publish stale plaintext to readers without a deletion index.
-      // Only a new load may repair evidence and refilter the snapshot.
-      try {
-        final (disk, repair) = await files.resolve(null, committed: index);
+      if (disk != null && !index.covers(disk)) {
+        // A newer authenticated intent is a lower bound even when first
+        // observed during a rejected save. Remember it across live reloads.
+        if (previous != null && disk.covers(previous)) {
+          _storedSavedIndex = disk;
+        }
+        throw SavedRecoveryRequired();
+      }
+      if (unchanged) {
+        // Only a reload may repair evidence and refilter stale plaintext.
         if (repair ||
             disk?.marker != index.marker ||
             !await files.verifyReceipt(index, me, requireLocal: true)) {
           throw SavedRecoveryRequired();
         }
-      } catch (_) {
-        _savedLocked = true;
-        throw SavedRecoveryRequired();
+        return;
       }
-      return;
-    }
-    final (disk, _) = await files.resolve(null);
-    if ((disk == null && _storedSavedIndex?.owner == index.owner) ||
-        (disk != null && !index.covers(disk))) {
+      if (joined != null && joined.owner != index.owner) {
+        // Out-of-date live writers and interrupted intents take precedence
+        // over a proposed empty link. Never overwrite another lineage.
+        final source = await _savedFiles(me, joined.owner);
+        final (prior, _) = await source.resolve(joined.marker);
+        if (prior?.marker != joined.marker || joined.lineage != index.lineage) {
+          throw SavedRecoveryRequired();
+        }
+        final hint = await files.priorJoin(index);
+        if (hint == null) {
+          await files.put(
+            files.join,
+            await files.seal([
+              'join-v2',
+              joined.owner,
+              joined.marker,
+            ], bound: true),
+          );
+        } else if (hint.marker != joined.marker) {
+          throw SavedRecoveryRequired();
+        }
+      }
+      current = await files.verifyReceipt(
+        index,
+        me,
+        requireLocal: previous != null || _protectedRestore,
+      );
+    } catch (error) {
+      // Both staged and unchanged writers must stop admitting Saved history
+      // once the evidence is uncertain. Only a verified open clears this.
+      _savedLocked = true;
+      if (error is FileSystemException || error is SavedRecoveryRequired) {
+        rethrow;
+      }
       throw SavedRecoveryRequired();
     }
-    if (joined != null && joined.owner != index.owner) {
-      // Out-of-date live writers and interrupted intents take precedence
-      // over a proposed empty link. Never overwrite another lineage.
-      final source = await _savedFiles(me, joined.owner);
-      final (prior, _) = await source.resolve(joined.marker);
-      if (prior?.marker != joined.marker || joined.lineage != index.lineage) {
-        throw SavedRecoveryRequired();
-      }
-      final hint = await files.priorJoin(index);
-      if (hint == null) {
-        await files.put(
-          files.join,
-          await files.seal(['join-v2', joined.owner, joined.marker], bound: true),
-        );
-      } else if (hint.marker != joined.marker) {
-        throw SavedRecoveryRequired();
-      }
-    }
-    final current = await files.verifyReceipt(
-      index,
-      me,
-      requireLocal: _storedSavedIndex != null || _protectedRestore,
-    );
-    final upgrading = joined != null || (_storedSavedIndex?.upgradesTo(me) ?? false);
+    final upgrading = joined != null || (previous?.upgradesTo(me) ?? false);
     await files.persist(index);
     if (!current && !upgrading) await files.publishReceipt(index);
     _storedSavedIndex = index;

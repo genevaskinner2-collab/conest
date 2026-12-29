@@ -2,7 +2,10 @@
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 import hashlib
+from io import BytesIO
 import unittest
+from unittest.mock import patch
+import zipfile
 
 if __package__:
     from . import desktop_rollback as dr
@@ -17,6 +20,32 @@ def sha(label):
 def build(run):
     head = sha(str(run))[:40]
     return dr.Build(f'debug-{run}-{head}@{head}', sha('runner'), sha(f'app-{run}'))
+
+
+def package_bytes(platform, run, *, extras=(), native_mode=0o644):
+    """Mirror Linux zip -r and Windows Compress-Archive directory conventions."""
+    root = f'conest-debug-{platform}-x64/'
+    runner, app = dr.IMAGES[platform]
+    entries = [(runner, b'runner', 0o755), (app, f'app-{run}'.encode(), 0o644)]
+    if platform == 'linux':
+        entries[:0] = [('', b'', 0o40755), ('lib/', b'', 0o40755)]
+        entries.append(('lib/libconest_native.so', b'native', native_mode))
+    else:
+        entries.extend([('conest_native.dll', b'native', 0), ('plugin.dll', b'plugin', 0)])
+    output = BytesIO()
+    with zipfile.ZipFile(output, 'w') as archive:
+        for path, data, mode in entries + list(extras):
+            name = root + path
+            info = zipfile.ZipInfo(name if platform == 'linux' else name.replace('/', '\\'))
+            info.external_attr = (mode << 16) if platform == 'linux' else 0x20
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+    return output.getvalue()
+
+
+def exact_package(platform, run, **args):
+    raw = package_bytes(platform, run, **args)
+    return dr.package_inventory(BytesIO(raw), platform, build(run),
+                                sha256=hashlib.sha256(raw).hexdigest())
 
 
 def roots(platform):
@@ -75,6 +104,46 @@ def trial(platform):
 
 
 class DesktopTrialTest(unittest.TestCase):
+    def test_partial_reports_cannot_qualify_for_release(self):
+        for platform in dr.IMAGES:
+            case = trial(platform)
+            self.assertFalse(dr.verify(**case)['exactPackages'])
+            with self.assertRaisesRegex(ValueError, 'exact desktop packages'):
+                dr.verify(**case, require_exact=True)
+
+    def test_exact_package_requires_correct_inner_payload_and_build(self):
+        for platform in dr.IMAGES:
+            raw = package_bytes(platform, 12)
+            digest = hashlib.sha256(raw).hexdigest()
+            wrapped = BytesIO()
+            with zipfile.ZipFile(wrapped, 'w') as wrapper:
+                wrapper.writestr('inner.zip', raw)
+            with zipfile.ZipFile(wrapped) as wrapper, wrapper.open('inner.zip') as stream:
+                package = dr.package_inventory(stream, platform, build(12), sha256=digest)
+                self.assertEqual(package.sha256, digest)
+            for body, expected, image in [(raw, sha('other'), build(12)),
+                                          (raw, digest, build(13)),
+                                          (raw[:-3], hashlib.sha256(raw[:-3]).hexdigest(), build(12))]:
+                with self.assertRaises(ValueError):
+                    dr.package_inventory(BytesIO(body), platform, image, sha256=expected)
+
+    def test_index_member_and_expansion_bounds_include_sidecars(self):
+        for key, limit in [('MAX_PACKAGE', 3), ('MAX_MEMBER', 6),
+                           ('MAX_BYTES', 18), ('MAX_ENTRIES', 4)]:
+            with self.subTest(key=key), patch.object(dr, key, limit), self.assertRaises(ValueError):
+                exact_package('windows', 12, extras=[('other.dll', b'sidecar', 0)])
+
+    def test_archive_rejects_profile_paths_case_collisions_and_invalid_parents(self):
+        for platform in dr.IMAGES:
+            runner, app = dr.IMAGES[platform]
+            for path in ('conest_data/file', 'CONEST_DATA/empty', '../item', 'a:stream',
+                         'dir//file', runner.upper(), runner + '/child',
+                         app.split('/')[0].upper() + '/elsewhere', 'sub/' * 64 + 'file'):
+                with self.subTest(path=path, platform=platform), self.assertRaises(ValueError):
+                    exact_package(platform, 12, extras=[(path, b'private', 0o644)])
+        with self.assertRaises(ValueError):
+            exact_package('linux', 12, extras=[('link', b'other', 0o120777)])
+
     def test_both_targets_reopen_same_identity_with_a_changed_vault(self):
         for platform in dr.IMAGES:
             case = trial(platform)

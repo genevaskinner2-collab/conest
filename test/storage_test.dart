@@ -859,8 +859,15 @@ void main() {
 
   test('backup buffering stops at the selected encrypted byte limit', () {
     const mib = 1024 * 1024;
-    const extended = bool.fromEnvironment('CONEST_VAULT_ROTATE_2M') &&
-        !bool.fromEnvironment('CONEST_VAULT_PARALLEL');
+    const parallel = bool.fromEnvironment('CONEST_VAULT_PARALLEL');
+    final append = !parallel &&
+        const bool.fromEnvironment('CONEST_VAULT_APPEND_ROWS', defaultValue: true) &&
+        VaultStore.nativeAppendAvailable;
+    expect(VaultStore.appendRowsEnabled, append);
+    final extended = !parallel &&
+        (const bool.hasEnvironment('CONEST_VAULT_ROTATE_2M')
+            ? const bool.fromEnvironment('CONEST_VAULT_ROTATE_2M')
+            : append);
     expect(VaultStore.buffersBackup(-1), isFalse);
     expect(VaultStore.buffersBackup(mib - 1), isTrue);
     expect(VaultStore.buffersBackup(mib), isTrue);

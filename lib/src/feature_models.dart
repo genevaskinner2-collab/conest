@@ -191,6 +191,7 @@ class ScheduledMessage {
     this.attachmentMimeType,
     this.attachmentSizeBytes,
     this.attachmentPrivacyPrepared = false,
+    this.recipientBinding,
     this.state = ScheduledMessageState.waiting,
     this.outgoingMessageId,
     this.failureReason,
@@ -214,6 +215,9 @@ class ScheduledMessage {
   /// Cleaning/consent and the outgoing name were decided at schedule time.
   /// False for older vaults, so their files still take the normal privacy path.
   final bool attachmentPrivacyPrepared;
+
+  /// Encrypted local snapshot only. Absent on schedules from older builds.
+  final String? recipientBinding;
   final ScheduledMessageState state;
   final String? outgoingMessageId;
   final String? failureReason;
@@ -222,6 +226,7 @@ class ScheduledMessage {
     String? body,
     DateTime? scheduledAtUtc,
     ScheduledMessageState? state,
+    String? recipientBinding,
     String? outgoingMessageId,
     String? failureReason,
     String? attachmentPath,
@@ -242,6 +247,7 @@ class ScheduledMessage {
     attachmentMimeType: attachmentMimeType,
     attachmentSizeBytes: attachmentSizeBytes,
     attachmentPrivacyPrepared: attachmentPrivacyPrepared,
+    recipientBinding: this.recipientBinding ?? recipientBinding,
     state: state ?? this.state,
     outgoingMessageId: outgoingMessageId ?? this.outgoingMessageId,
     failureReason: clearFailureReason
@@ -263,6 +269,7 @@ class ScheduledMessage {
     if (attachmentMimeType != null) 'attachmentMimeType': attachmentMimeType,
     if (attachmentSizeBytes != null) 'attachmentSizeBytes': attachmentSizeBytes,
     if (attachmentPrivacyPrepared) 'attachmentPrivacyPrepared': true,
+    if (recipientBinding != null) 'recipientBinding': recipientBinding,
     'state': state.name,
     if (outgoingMessageId != null) 'outgoingMessageId': outgoingMessageId,
     if (failureReason != null) 'failureReason': failureReason,
@@ -288,6 +295,11 @@ class ScheduledMessage {
         attachmentMimeType: json['attachmentMimeType'] as String?,
         attachmentSizeBytes: (json['attachmentSizeBytes'] as num?)?.toInt(),
         attachmentPrivacyPrepared: json['attachmentPrivacyPrepared'] == true,
+        recipientBinding: json.containsKey('recipientBinding')
+            ? (json['recipientBinding'] is String
+                  ? json['recipientBinding'] as String
+                  : '')
+            : null,
         state: ScheduledMessageState.values.firstWhere(
           (value) => value.name == json['state'],
           orElse: () => ScheduledMessageState.waiting,

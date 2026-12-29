@@ -43,6 +43,7 @@ class _Native extends FakeMatrixNative {
 
   final _held = <String, Completer<Map<String, dynamic>>>{};
   final cursors = <Object?>[];
+  final reads = <(String, String)>[];
 
   Completer<Map<String, dynamic>> hold(String operation) =>
       _held[operation] = Completer<Map<String, dynamic>>();
@@ -55,6 +56,12 @@ class _Native extends FakeMatrixNative {
   ]) async {
     if (op == 'messages' && parameters['roomId'] == _roomId) {
       cursors.add(parameters['from']);
+    }
+    if (op == 'read_receipt') {
+      reads.add((
+        parameters['roomId'] as String,
+        parameters['eventId'] as String,
+      ));
     }
     final held = _held.remove(op);
     if (held != null) {
@@ -102,6 +109,38 @@ Future<void> _show(
 }
 
 void main() {
+  for (final replace in [false, true]) {
+    testWidgets('busy sync refreshes rooms with replacement=$replace', (
+      tester,
+    ) async {
+      final native = _Native()..rooms = [];
+      final client = await _client(native);
+      int reads() => native.ops.where((op) => op == 'rooms').length;
+      final first = native.hold('rooms');
+      for (var i = 0; i < 10; i++) {
+        native.emit({'type': 'sync'});
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(reads(), 2);
+      if (replace) {
+        await client.signOut(force: true);
+        await _login(client);
+      }
+      first.complete({
+        'rooms': [
+          {'roomId': '!a:x', 'name': 'First', 'invited': true},
+        ],
+      });
+      await tester.pump();
+      expect(client.room('!a:x') != null, !replace);
+      native.rooms = [_invited];
+      await tester.pump(const Duration(seconds: 1));
+      expect(reads(), 3);
+      expect(client.room(_roomId) != null, !replace);
+    });
+  }
+
   final field = find.byType(TextField);
   final send = find.byIcon(Icons.send);
   final attach = find.byIcon(Icons.attach_file);
@@ -397,6 +436,130 @@ void main() {
       expect(find.textContaining('obsolete'), findsNothing);
       expect(find.text('retry me'), findsNothing);
       expect(field, findsNothing);
+    },
+  );
+
+  for (final outcome in ['cancel', 'failure', 'upload']) {
+    testWidgets('Matrix attachment picker defers reads until $outcome', (
+      tester,
+    ) async {
+      final native = _Native();
+      final client = await _client(native);
+      final picker = Completer<FilePickerResult?>();
+      await _show(tester, client, pick: () => picker.future);
+      await tester.enterText(field, 'keep this draft');
+      await tester.tap(attach);
+      await tester.pump();
+      for (final id in ['one', 'two']) {
+        native.emit({
+          'type': 'timeline',
+          'roomId': _roomId,
+          'events': [
+            {..._message, 'event_id': id},
+          ],
+        });
+        await tester.pump();
+        await tester.pump();
+        expect(native.reads, isEmpty);
+      }
+      final upload = outcome == 'upload' ? native.hold('send_file') : null;
+      switch (outcome) {
+        case 'cancel':
+          picker.complete(null);
+        case 'failure':
+          picker.completeError(StateError('private picker details'));
+        case 'upload':
+          picker.complete(
+            FilePickerResult([
+              PlatformFile(
+                name: 'sample.txt',
+                path: '/fixture/sample.txt',
+                size: 1,
+              ),
+            ]),
+          );
+      }
+      await tester.pump();
+      await tester.pump();
+      expect(native.reads, [(_roomId, 'two')]);
+      if (upload != null) {
+        expect(native.ops.where((op) => op == 'send_file'), hasLength(1));
+        upload.completeError(StateError('private upload details'));
+      } else {
+        expect(native.ops, isNot(contains('send_file')));
+      }
+      await tester.pumpAndSettle();
+      expect(find.textContaining('private'), findsNothing);
+      expect(
+        find.textContaining('Could not open file picker'),
+        outcome == 'failure' ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.textContaining('Could not send attachment'),
+        outcome == 'upload' ? findsOneWidget : findsNothing,
+      );
+      expect(find.text('keep this draft'), findsOneWidget);
+      expect(attach.hitTestable(), findsOneWidget);
+      expect(native.reads, [(_roomId, 'two')]);
+    });
+  }
+
+  testWidgets(
+    'Matrix attachment picker in a replacement room owns its own reads',
+    (tester) async {
+      final native = _Native();
+      final client = await _client(native);
+      final first = Completer<FilePickerResult?>();
+      final next = Completer<FilePickerResult?>();
+      await _show(tester, client, pick: () => first.future);
+      await tester.tap(attach);
+      await tester.pump();
+      await _show(tester, client, roomId: _otherId, pick: () => next.future);
+      await tester.tap(attach);
+      await tester.pump();
+      first.complete(
+        FilePickerResult([
+          PlatformFile(
+            name: 'sample.txt',
+            path: '/fixture/sample.txt',
+            size: 1,
+          ),
+        ]),
+      );
+      native.emit({
+        'type': 'timeline',
+        'roomId': _otherId,
+        'events': [_message],
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(native.ops, isNot(contains('send_file')));
+      expect(native.reads, isEmpty);
+      next.complete(null);
+      await tester.pumpAndSettle();
+      expect(native.reads, [(_otherId, 'original')]);
+    },
+  );
+
+  testWidgets(
+    'Matrix attachment picker explains a selection with no local path',
+    (tester) async {
+      final native = _Native();
+      final client = await _client(native);
+      await _show(
+        tester,
+        client,
+        pick: () async =>
+            FilePickerResult([PlatformFile(name: 'sample.txt', size: 1)]),
+      );
+      await tester.tap(attach);
+      await tester.pumpAndSettle();
+      expect(native.ops, isNot(contains('send_file')));
+      expect(
+        find.textContaining('local file path unavailable'),
+        findsOneWidget,
+      );
+      expect(attach.hitTestable(), findsOneWidget);
     },
   );
 

@@ -1,17 +1,29 @@
 # Private adapter only. Pass one quiescent synthetic copy on local NTFS.
+# Pass the approved digest from windows_trial_stage.ps1 for this exact copy.
 # Never pass an archive, personal profile, or shared application directory.
 [CmdletBinding()]
-param([Parameter(Mandatory = $true)][string]$Root, [switch]$Seed)
+param([string]$Root, [string]$TrialDigest, [switch]$Seed, [switch]$LoadCollector)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 try {
+    if ($LoadCollector) {
+        # windows_trial_stage.ps1 checks this script's digest before loading.
+        if ($Root -or $TrialDigest -or $Seed -or ('ConestTrialScan' -as [type])) {
+            throw 'Expected a fresh collector process'
+        }
+    } elseif ($TrialDigest -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $Root -cnotmatch '\A[A-Za-z]:\\[^:\x00-\x1f]+\\conest-trial-[0-9a-f]{32}\z') {
+        throw 'Missing trial binding'
+    }
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -44,6 +56,7 @@ public sealed class ConestTrialScan {
     uint volume;
     long total;
     bool seed;
+    string trialDigest;
 
     static void Check(bool ok) {
         if (!ok) throw new InvalidDataException();
@@ -74,7 +87,20 @@ public sealed class ConestTrialScan {
               after.writtenLo == before.writtenLo && after.writtenHi == before.writtenHi);
     }
 
-    void Visit(string file, string path, int depth) {
+    // Keep an approved entry pinned between verification and copying. New
+    // directories have no prior identity. Files must always match one.
+    public static SafeFileHandle Hold(string file, bool directory, string identity, long bytes) {
+        var h = Open(file, directory && String.IsNullOrEmpty(identity));
+        try {
+            Info info = Stat(h, file);
+            Check(((info.attrs & 16) != 0) == directory);
+            Check((directory && String.IsNullOrEmpty(identity)) || identity == info.Id);
+            Check(directory || (info.links == 1 && info.sizeHi == 0 && info.size == bytes));
+            return h;
+        } catch { h.Dispose(); throw; }
+    }
+
+    void Visit(string file, string path, int depth, bool launchFile = false) {
         Check(depth <= 64 && rows.Count < 8192 && path.Length <= 1024);
         using (var h = Open(file, false)) {
             Info info = Stat(h, file);
@@ -85,6 +111,7 @@ public sealed class ConestTrialScan {
             rows.Add(row);
             bool marker = path == Profile + "/" + Marker;
             Check((path != Profile || dir) && (!marker || !dir));
+            if (launchFile) Check(!dir && info.size > 0 && info.size <= 201326592);
             if (dir) {
                 // Check the synthetic marker before touching any profile payload.
                 string first = path == "." ? Profile : path == Profile ? Marker : null;
@@ -92,6 +119,9 @@ public sealed class ConestTrialScan {
                 foreach (string child in Directory.EnumerateFileSystemEntries(file)) {
                     string name = Path.GetFileName(child);
                     if (name == first) continue;
+                    // Already hashed and held open until the scan finishes.
+                    if ((path == "." && (name == "conest.exe" || name == "conest_native.dll")) ||
+                        (path == "data" && name == "app.so")) continue;
                     Check(!seed || path != Profile);
                     Child(file, path, name, depth);
                 }
@@ -114,8 +144,54 @@ public sealed class ConestTrialScan {
         Visit(Path.Combine(parent, name), path == "." ? name : path + "/" + name, depth + 1);
     }
 
+    static void CheckPrivate(string path, SecurityIdentifier sid) {
+        var acl = new DirectorySecurity(path, AccessControlSections.Owner | AccessControlSections.Access);
+        Check(acl.GetOwner(typeof(SecurityIdentifier)).Equals(sid));
+        bool owned = false;
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+            if (rule.AccessControlType != AccessControlType.Allow) continue;
+            string user = rule.IdentityReference.Value;
+            Check(user == sid.Value || user == "S-1-5-18" || user == "S-1-5-32-544");
+            if (user == sid.Value) owned = true;
+        }
+        Check(owned);
+    }
+
+    void ReadTrial(string root) {
+        // Descend holds every ancestor. Pin both directories and the launch
+        // files without delete or write sharing through the profile scan.
+        string data = Path.Combine(root, "data");
+        string exe = Path.Combine(root, "conest.exe");
+        string app = Path.Combine(data, "app.so");
+        string native = Path.Combine(root, "conest_native.dll");
+        using (var identity = WindowsIdentity.GetCurrent())
+        using (var trial = Open(root, false)) {
+            Check((Stat(trial, root).attrs & 16) != 0);
+            CheckPrivate(Path.GetDirectoryName(root), identity.User);
+            CheckPrivate(root, identity.User);
+            using (var assets = Open(data, false)) {
+                Check((Stat(assets, data).attrs & 16) != 0);
+                using (var runner = Open(exe, false))
+                using (var image = Open(app, false))
+                using (var library = Open(native, false)) {
+                    Check(!runner.IsInvalid && !image.IsInvalid && !library.IsInvalid);
+                    Visit(exe, "conest.exe", 1, true);
+                    Visit(app, "data/app.so", 2, true);
+                    Visit(native, "conest_native.dll", 1, true);
+                    string binding = String.Join("\n", new [] { "conest-windows-trial-v1",
+                        identity.User.Value, root, rows[0].sha256, rows[1].sha256, rows[2].sha256, "" });
+                    using (var sha = SHA256.Create()) {
+                        byte[] digest = sha.ComputeHash(new UTF8Encoding(false, true).GetBytes(binding));
+                        Check(BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant() == trialDigest);
+                    }
+                    Visit(root, ".", 0);
+                }
+            }
+        }
+    }
+
     void Descend(string parent, string[] parts, int i) {
-        if (i == parts.Length) { Visit(parent, ".", 0); return; }
+        if (i == parts.Length) { ReadTrial(parent); return; }
         using (var h = Open(parent, true)) {
             Info info = Stat(h, parent);
             if (i == 0) volume = info.volume;
@@ -124,20 +200,21 @@ public sealed class ConestTrialScan {
         }
     }
 
-    public static Row[] Read(string root, bool seed) {
+    public static Row[] Read(string root, bool seed, string trialDigest) {
         Check(root.Length > 3 && root.Length <= 1024 && root.Substring(1, 2) == @":\" &&
               root.IndexOf(':', 2) == -1 && Path.GetFullPath(root) == root && !root.EndsWith(@"\"));
         var drive = new DriveInfo(root.Substring(0, 3));
         Check(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS");
         string[] parts = root.Substring(3).Split('\\');
         Check(parts.Length <= 64);
-        var scan = new ConestTrialScan { seed = seed };
+        var scan = new ConestTrialScan { seed = seed, trialDigest = trialDigest };
         scan.Descend(root.Substring(0, 3), parts, 0);
         return scan.rows.ToArray();
     }
 }
 '@
-    $rows = [ConestTrialScan]::Read($Root, $Seed.IsPresent)
+    if ($LoadCollector) { return }
+    $rows = [ConestTrialScan]::Read($Root, $Seed.IsPresent, $TrialDigest)
     $inventory = @{schema = 1; root = $Root; seed = $Seed.IsPresent; entries = $rows}
     $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
     $bytes = $utf8.GetBytes(($inventory | ConvertTo-Json -Compress -Depth 4))

@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:path/path.dart' as p;
 
 import 'native_attachment_crypto.dart';
 import 'staged_attachment.dart';
@@ -57,6 +58,42 @@ final class AttachmentBlockFile {
 // cannot capture a controller, platform channel, or UI progress callback.
 Future<AttachmentFileDigest> hashAttachmentFile(String path) =>
     Isolate.run(() => _hashFile(path));
+
+/// Check the exact app-owned copy before giving up another durable source.
+/// A matching cache name or length alone cannot establish file integrity.
+Future<bool> verifyAttachmentCopy(
+  Directory root,
+  String relative, {
+  required int sizeBytes,
+  required String sha256Base64,
+}) async {
+  if (sizeBytes <= 0 ||
+      sha256Base64.isEmpty ||
+      p.isAbsolute(relative) ||
+      p.split(relative).contains('..')) {
+    return false;
+  }
+  final file = File(p.join(root.path, relative));
+  try {
+    final base = await root.resolveSymbolicLinks();
+    final expected = p.normalize(p.join(base, relative));
+    if (!p.isWithin(base, expected) ||
+        await FileSystemEntity.type(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        !p.equals(await file.resolveSymbolicLinks(), expected)) {
+      return false;
+    }
+    final stat = await file.stat();
+    if (stat.size != sizeBytes) return false;
+    final digest = await hashAttachmentFile(file.path);
+    return digest.sizeBytes == sizeBytes &&
+        digest.sha256Base64 == sha256Base64 &&
+        p.equals(await file.resolveSymbolicLinks(), expected) &&
+        (await file.stat()).modified == stat.modified;
+  } on FileSystemException {
+    return false;
+  }
+}
 
 Future<AttachmentFileDigest> _hashFile(String path) async {
   final native = NativeAttachmentCrypto.tryCreate()?.hashFile(path);

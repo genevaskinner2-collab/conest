@@ -25,6 +25,7 @@ class _FailFullCheckpoint extends _MemoryVaultStore {
 }
 
 void registerMessengerControllerShard17() {
+  registerDirectAttachmentLifetimeCases();
   for (final accepted in [false, true]) {
     test(
       accepted
@@ -402,6 +403,44 @@ void registerMessengerControllerShard17() {
   });
 
   group('nightly.10 staged-attachment API', () {
+    for (final retire in ['removed', 'cleared', 'new profile']) {
+      test('Staged lifetime drops late refusals after $retire', () async {
+        final relay = _FakeRelayClient();
+        final alice = await _createController(relayClient: relay, displayName: 'Alice');
+        final bob = await _createController(relayClient: relay, displayName: 'Bob');
+        addTearDown(alice.dispose);
+        addTearDown(bob.dispose);
+        await _pairControllers(alice, bob);
+        final peer = alice.contacts.firstWhere((row) => row.alias == 'Bob');
+        void stage(String id) => alice.stageAttachments(contact: peer, items: [
+          StagedAttachment(
+            id: id,
+            fileName: 'over-limit.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: alice.effectiveMaxAttachmentSizeFor(peer) + 1,
+            filePath: 'over-limit.bin',
+          ),
+        ]);
+        stage('pending');
+        final delivery = alice.sendStagedBundle(contact: peer);
+        stage('second');
+        if (retire == 'removed') {
+          await alice.removeContact(peer.deviceId, notifyPeer: false);
+        } else if (retire == 'cleared') {
+          alice.clearStagedFor(peer.deviceId);
+          stage('replacement');
+        } else {
+          await alice.resetIdentity();
+        }
+        await delivery;
+        expect(
+          alice.stagedAttachmentsFor(peer.deviceId).map((entry) => entry.id),
+          retire == 'cleared' ? ['replacement'] : isEmpty,
+        );
+        expect(alice.statusMessage, isNot(contains('over-limit.bin')));
+      });
+    }
+
     test(
       'stageAttachments + sendStagedBundle round-trips a 3-item album',
       () async {

@@ -60,6 +60,7 @@ import 'src/iroh_ffi_bridge.dart';
 import 'src/iroh_transport.dart';
 import 'src/media_picker_sheet.dart';
 import 'src/ui/file_metadata_consent.dart';
+import 'src/file_metadata_consent.dart' show fileMetadataConsentText;
 import 'src/ui/voice_call_output.dart';
 import 'src/ui/voice_call_status.dart';
 import 'src/ui/voice_settings_panel.dart';
@@ -2159,11 +2160,46 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
+/// A chooser and any later request to send an original belong to the
+/// conversation that opened them, including its membership at that time.
+class _AttachmentTarget {
+  _AttachmentTarget(this.profile, this.contact, this.group);
+
+  final Object? profile;
+  final ContactRecord? contact;
+  final GroupRecord? group;
+  bool picking = false;
+  int pending = 0;
+  DialogRoute<bool>? prompt;
+
+  bool matches(Object? owner, ContactRecord? peer, GroupRecord? room) {
+    if (owner == null || !identical(profile, owner)) return false;
+    final selected = contact;
+    if (selected != null) {
+      return peer != null &&
+          peer.canComposeOutbound &&
+          !peer.isHiddenDevice &&
+          selected.sameRecipientAs(peer);
+    }
+    final chat = group;
+    if (chat == null) return peer == null && room == null;
+    return room != null &&
+        chat.groupId == room.groupId &&
+        chat.ownerDeviceId == room.ownerDeviceId &&
+        chat.createdAt == room.createdAt &&
+        chat.membershipVersion == room.membershipVersion &&
+        chat.mirroredVia == room.mirroredVia &&
+        (identical(chat, room) ||
+            listEquals(chat.activeMemberDeviceIds, room.activeMemberDeviceIds));
+  }
+}
+
 class _HomeScreenState extends State<HomeScreen> {
   late final MatrixVerificationRequests _matrixVerificationRequests;
 
   String? _selectedContactId;
   String? _selectedGroupId;
+  _AttachmentTarget? _attachmentTarget;
   bool _lanLobbySelected = false;
   ({
     String seed,
@@ -2182,6 +2218,27 @@ class _HomeScreenState extends State<HomeScreen> {
   final _composers = <(ConversationKind, String), TextEditingController>{};
   final _emptyComposer = TextEditingController();
   final _latestSend = Expando<Object>();
+  final _draftRecipient = Expando<ContactRecord>();
+  final _draftRevision = Expando<Object>();
+
+  void _checkDirectDraft(String id, ContactRecord? peer) {
+    final key = (ConversationKind.direct, id);
+    final composer = _composers[key];
+    if (composer == null) return;
+    if (peer != null &&
+        _draftRecipient[composer]?.sameRecipientAs(peer) == true) {
+      if (!identical(_draftRecipient[composer], peer)) {
+        _draftRecipient[composer] = peer;
+      }
+      return;
+    }
+    // A replacement may reuse the device id. Detach the old editor before
+    // disposing it, and reload only the draft the controller still owns.
+    _composers.remove(key);
+    _latestSend[composer] = null;
+    _replyTarget = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) => composer.dispose());
+  }
 
   TextEditingController get _composerController {
     final (ConversationKind, String) key;
@@ -2195,10 +2252,21 @@ class _HomeScreenState extends State<HomeScreen> {
       return _emptyComposer;
     }
     return _composers.putIfAbsent(key, () {
+      final binding = _inputBinding;
       final composer = TextEditingController(
         text: widget.controller.conversationDraft(key.$1, key.$2),
       );
+      if (_selectedContact case final peer?) {
+        _draftRecipient[composer] = peer;
+      }
+      var previousText = composer.text;
       composer.addListener(() {
+        if (!_currentInput(binding) || !identical(_composers[key], composer)) {
+          return;
+        }
+        if (previousText == composer.text) return;
+        previousText = composer.text;
+        _draftRevision[composer] = Object();
         if (composer.text.isNotEmpty) _latestSend[composer] = null;
         unawaited(
           widget.controller
@@ -2228,30 +2296,78 @@ class _HomeScreenState extends State<HomeScreen> {
     _userNoticeSubscription = widget.controller.userNotices.listen(
       _showUserNotice,
     );
-    // Shared from another app's share menu: now, or at a cold start.
-    _shareSubscription = widget.controller.shareAvailableEvents.listen(
-      (_) => unawaited(_takeShare()),
-    );
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => unawaited(_takeShare()),
-    );
-    // A message notification tapped: its chat opens (now, or at a cold
-    // start on Android).
-    _notificationOpenSubscription = widget
-        .controller
-        .platformBridge
-        .notificationOpens
-        .listen(_openNotifiedChat);
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final pending = await widget.controller.platformBridge
-          .takePendingConversation();
-      if (pending != null && mounted) _openNotifiedChat(pending);
-    });
+    _bindInputEvents(coldStart: true);
   }
 
   StreamSubscription<String>? _userNoticeSubscription;
   StreamSubscription<void>? _shareSubscription;
   StreamSubscription<String>? _notificationOpenSubscription;
+  Object _inputBinding = Object();
+  Object? _inputProfile;
+  DialogRoute<Object>? _shareDialog;
+  bool _readingShare = false;
+  bool _shareWaiting = false;
+  // The current choice and, like Android's single pending slot, the latest
+  // arrival behind it. These contain paths and names, never file bytes.
+  final _shares = <SharedContent>[];
+
+  bool _currentInput(Object binding) =>
+      mounted &&
+      identical(_inputBinding, binding) &&
+      _inputProfile != null &&
+      identical(_inputProfile, widget.controller.appModeOwner) &&
+      widget.controller.conestActive;
+
+  void _bindInputEvents({required bool coldStart}) {
+    final controller = widget.controller;
+    final binding = _inputBinding = Object();
+    _inputProfile = controller.appModeOwner;
+    unawaited(_shareSubscription?.cancel());
+    unawaited(_notificationOpenSubscription?.cancel());
+    _removeInputDialog(_shareDialog);
+    _shareDialog = null;
+    _readingShare = _shareWaiting = false;
+    _shares.clear();
+    _retireAttachmentTarget();
+    _replyTarget = null;
+    _provider = null;
+    // Drop just the old profile's view state. Its saved drafts remain in
+    // that profile. Mounted text fields detach from their controllers in build.
+    if (_composers.isNotEmpty) {
+      final retired = _composers.values.toList(growable: false);
+      _composers.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final composer in retired) {
+          composer.dispose();
+        }
+      });
+    }
+    if (_inputProfile == null) return;
+    _shareSubscription = controller.shareAvailableEvents.listen((_) {
+      if (_currentInput(binding)) _requestShare(binding);
+    });
+    final bridge = controller.platformBridge;
+    _notificationOpenSubscription = bridge.notificationOpens.listen((id) {
+      if (_currentInput(binding)) _openNotifiedChat(id);
+    });
+    if (!coldStart) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!_currentInput(binding)) return;
+      _requestShare(binding);
+      final pending = await bridge.takePendingConversation();
+      if (pending != null && _currentInput(binding)) _openNotifiedChat(pending);
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_shares.isEmpty || _shareDialog != null) return;
+    final binding = _inputBinding;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_currentInput(binding)) unawaited(_presentShare(binding));
+    });
+  }
 
   void _openNotifiedChat(String conversationId) {
     if (!mounted) return;
@@ -2268,66 +2384,22 @@ class _HomeScreenState extends State<HomeScreen> {
     if (chat?.group case final group?) _selectHomeGroup(group);
   }
 
-  /// Stages [files] in the selected chat: one to one into the composer,
-  /// in a group shared at once (asking first if their details stay).
-  Future<void> _stageFilesIntoSelected(
-    List<({String path, String name, String mimeType})> files,
-  ) async {
-    if (files.isEmpty || !mounted) return;
-    final contact = _selectedContact;
-    final group = _selectedGroup;
-    if (contact != null) {
-      final items =
-          <
-            ({
-              Uint8List? bytes,
-              String? filePath,
-              int sizeBytes,
-              String fileName,
-              String mimeType,
-              String caption,
-              Uint8List? poster,
-            })
-          >[];
-      for (final file in files) {
-        try {
-          items.add((
-            bytes: null,
-            filePath: file.path,
-            sizeBytes: await File(file.path).length(),
-            fileName: file.name,
-            mimeType: file.mimeType,
-            caption: '',
-            poster: null,
-          ));
-        } catch (error) {
-          widget.controller.setStatus('Could not read ${file.name}: $error');
-        }
-      }
-      if (items.isNotEmpty) {
-        await _stageMultipleAttachments(contact: contact, items: items);
-      }
-    } else if (group != null) {
-      for (final file in files) {
-        if (!mounted) return;
-        try {
-          await publishGroupFileAsking(
-            context,
-            widget.controller,
-            groupId: group.groupId,
-            path: file.path,
-            fileName: file.name,
-            mimeType: file.mimeType,
-          );
-        } catch (error) {
-          widget.controller.setStatus('Could not share ${file.name}: $error');
-        }
-      }
-    }
-  }
+  /// Files inserted by the keyboard and Android share/clipboard events all
+  /// follow the same destination checks as a file selected in the chooser.
+  Future<void> _stagePathFiles(
+    _AttachmentTarget target,
+    Iterable<({String path, String name, String mimeType})> files,
+  ) => _stageInputFiles(
+    target,
+    files.map((file) => (
+      path: file.path, name: file.name, mimeType: file.mimeType, pathless: null,
+    )),
+  );
 
-  /// An image or GIF the keyboard inserted (Android): staged like a paste.
-  Future<void> _stageInsertedContent(KeyboardInsertedContent content) async {
+  Future<void> _stageInsertedContent(
+    _AttachmentTarget target,
+    KeyboardInsertedContent content,
+  ) async {
     final data = content.data;
     if (data == null || data.isEmpty) return;
     final extension = switch (content.mimeType) {
@@ -2337,39 +2409,122 @@ class _HomeScreenState extends State<HomeScreen> {
       _ => 'jpg',
     };
     final folder = await Directory.systemTemp.createTemp('conest-inserted-');
-    final file = File('${folder.path}/keyboard.$extension');
-    await file.writeAsBytes(data);
-    await _stageFilesIntoSelected([
-      (
-        path: file.path,
-        name: 'keyboard.$extension',
-        mimeType: content.mimeType,
-      ),
-    ]);
+    var keep = false;
+    try {
+      if (!_attachmentVisible(target)) return;
+      final file = File('${folder.path}/keyboard.$extension');
+      await file.writeAsBytes(data);
+      if (!_attachmentVisible(target)) return;
+      if (target.contact case final peer?) {
+        keep = _stageAttachmentBytes(
+          contact: peer,
+          filePath: file.path,
+          sizeBytes: data.length,
+          fileName: 'keyboard.$extension',
+          mimeType: content.mimeType,
+        );
+      } else {
+        await _sharePickedGroupFile(
+          target,
+          target.group!,
+          file.path,
+          'keyboard.$extension',
+          content.mimeType,
+        );
+      }
+    } finally {
+      if (!keep) {
+        try {
+          await folder.delete(recursive: true);
+        } on FileSystemException {
+          // The system can clean its temporary directory independently.
+        }
+      }
+    }
   }
 
-  /// Takes what another app shared: the user picks a chat, the files are
-  /// staged (one to one) or shared (groups), and text goes into the
-  /// composer.
-  Future<void> _takeShare() async {
-    final shared = await widget.controller.takePendingShare();
-    if (shared == null || !mounted) return;
-    final target = await showDialog<Object>(
-      context: context,
-      builder: (context) =>
-          _ShareTargetDialog(controller: widget.controller, shared: shared),
-    );
-    if (target == null || !mounted) return;
-    switch (target) {
-      case ContactRecord contact:
-        _selectHomeContact(contact);
-      case GroupRecord group:
-        _selectHomeGroup(group);
+  bool get _inputVisible =>
+      mounted &&
+      TickerMode.valuesOf(context).enabled &&
+      allContainingRoutesCurrent(context);
+
+  void _requestShare(Object binding) {
+    if (_readingShare) {
+      _shareWaiting = true;
+    } else {
+      unawaited(_takeShare(binding));
     }
-    await _stageFilesIntoSelected(shared.files);
-    final text = shared.text;
-    if (mounted && text != null && text.isNotEmpty) {
-      _composerController.text = text;
+  }
+
+  /// Claim the platform slot for this profile even when another route covers
+  /// Home. A replacement profile must not receive the old pending share.
+  Future<void> _takeShare(Object binding) async {
+    _readingShare = true;
+    try {
+      do {
+        _shareWaiting = false;
+        final shared = await widget.controller.takePendingShare();
+        if (!_currentInput(binding)) return;
+        if (shared == null) continue;
+        if (_shares.length == 2) _shares.removeLast();
+        _shares.add(shared);
+        unawaited(_presentShare(binding));
+      } while (_shareWaiting);
+    } finally {
+      if (identical(binding, _inputBinding)) _readingShare = false;
+    }
+  }
+
+  Future<void> _presentShare(Object binding) async {
+    if (_shareDialog != null || _shares.isEmpty ||
+        !_currentInput(binding) || !_inputVisible) {
+      return;
+    }
+    final shared = _shares.first;
+    final owner = widget.controller;
+    try {
+      final route = DialogRoute<Object>(
+        context: context,
+        builder: (_) => _ShareTargetDialog(controller: owner, shared: shared),
+      );
+      _shareDialog = route;
+      final choice = await Navigator.of(context, rootNavigator: true).push(route);
+      if (!_currentInput(binding) || !_inputVisible) return;
+      switch (choice) {
+        case ContactRecord peer:
+          final live = owner.contactByDeviceId(peer.deviceId);
+          if (live == null || !live.canSendOutbound ||
+              !_AttachmentTarget(_inputProfile, peer, null)
+                  .matches(owner.appModeOwner, live, null)) {
+            return;
+          }
+          _selectHomeContact(live);
+        case GroupRecord room:
+          final live = owner.groups.where((g) => g.groupId == room.groupId).firstOrNull;
+          if (live == null || !owner.isActiveInGroup(live) ||
+              !_AttachmentTarget(_inputProfile, null, room)
+                  .matches(owner.appModeOwner, null, live)) {
+            return;
+          }
+          _selectHomeGroup(live);
+        default:
+          return;
+      }
+      final target = _bindAttachmentTarget(_selectedContact, _selectedGroup);
+      if (!_attachmentVisible(target)) return;
+      // Apply text at the explicit selection, before a long group upload can
+      // complete over later edits or a different conversation's draft.
+      final text = shared.text;
+      if (text != null && text.isNotEmpty) _composerController.text = text;
+      await _receiveAttachment(target, () => _stagePathFiles(target, shared.files));
+    } finally {
+      if (identical(binding, _inputBinding)) {
+        _shareDialog = null;
+        _shares.removeAt(0);
+        if (_shares.isNotEmpty && _currentInput(binding)) {
+          unawaited(_presentShare(binding));
+        }
+      }
     }
   }
 
@@ -2390,7 +2545,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void didUpdateWidget(covariant HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      _provider = null;
+      _bindInputEvents(coldStart: true);
+      _matrixVerificationRequests.bind(widget.controller.matrixClient);
       oldWidget.controller.removeListener(_handleControllerChanged);
       oldWidget.controller.conversationRevision.removeListener(
         _handleConversationRevision,
@@ -2408,6 +2564,20 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _handleControllerChanged() {
     if (!mounted) return;
+    if (!identical(_inputProfile, widget.controller.appModeOwner)) {
+      _bindInputEvents(coldStart: false);
+    }
+    if (_selectedContactId case final id?) {
+      _checkDirectDraft(id, _selectedContact);
+    }
+    // A remove followed by re-adding the same id can span two notifications
+    // in a single frame. Retire pending work at the first one.
+    final target = _attachmentTarget;
+    if (target != null &&
+        (target.picking || target.pending > 0) &&
+        !_attachmentSelected(target)) {
+      _retireAttachmentTarget();
+    }
     _matrixVerificationRequests.bind(widget.controller.matrixClient);
     setState(() {});
   }
@@ -2439,6 +2609,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _inputBinding = Object();
+    _shares.clear();
+    _removeInputDialog(_shareDialog);
+    _retireAttachmentTarget();
     unawaited(_userNoticeSubscription?.cancel());
     unawaited(_shareSubscription?.cancel());
     unawaited(_notificationOpenSubscription?.cancel());
@@ -2457,18 +2631,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   ContactRecord? get _selectedContact {
     final current = _selectedContactId;
-    if (current == null) {
-      return null;
-    }
-    if (widget.controller.isSavedMessages(current)) {
-      return widget.controller.savedMessagesContact;
-    }
-    for (final contact in widget.controller.contacts) {
-      if (contact.deviceId == current) {
-        return contact;
-      }
-    }
-    return null;
+    return current == null ? null : _directContact(current);
+  }
+
+  ContactRecord? _directContact(String id) {
+    final owner = widget.controller;
+    if (owner.isSavedMessages(id)) return owner.savedMessagesContact;
+    final peer = owner.contactByDeviceId(id);
+    return peer == null || peer.isHiddenDevice ? null : peer;
   }
 
   GroupRecord? get _selectedGroup {
@@ -2491,7 +2661,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _selectHomeContact(ContactRecord contact) {
     setState(() {
-      if (_selectedContactId != contact.deviceId) _replyTarget = null;
+      if (_selectedContactId != contact.deviceId) {
+        _retireAttachmentTarget();
+        _replyTarget = null;
+      }
       _provider = null;
       _lanLobbySelected = false;
       _selectedGroupId = null;
@@ -2502,7 +2675,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _selectHomeGroup(GroupRecord group) {
     setState(() {
-      if (_selectedGroupId != group.groupId) _replyTarget = null;
+      if (_selectedGroupId != group.groupId) {
+        _retireAttachmentTarget();
+        _replyTarget = null;
+      }
       _provider = null;
       _lanLobbySelected = false;
       _selectedContactId = null;
@@ -2775,18 +2951,23 @@ class _HomeScreenState extends State<HomeScreen> {
   /// write fails after the user has switched chats or submitted another draft.
   void Function(String) _takeComposer(String body) {
     final owner = widget.controller;
-    final profile = owner.nostrSettingsOwner;
+    final binding = _inputBinding;
     final composer = _composerController;
+    final id = _selectedContactId;
     final reply = _replyTarget;
     final attempt = Object();
     _latestSend[composer] = attempt;
     composer.clear();
     if (reply != null) setState(() => _replyTarget = null);
     return (error) {
-      if (!mounted ||
-          !identical(widget.controller, owner) ||
-          !identical(profile, owner.nostrSettingsOwner)) {
-        return;
+      if (!_currentInput(binding)) return;
+      if (id != null) {
+        final peer = _directContact(id);
+        if (peer == null ||
+            !identical(_composers[(ConversationKind.direct, id)], composer) ||
+            _draftRecipient[composer]?.sameRecipientAs(peer) != true) {
+          return;
+        }
       }
       owner.setStatus(error);
       if (!identical(_latestSend[composer], attempt) ||
@@ -2800,7 +2981,8 @@ class _HomeScreenState extends State<HomeScreen> {
     };
   }
 
-  Future<void> _sendCurrentMessage() async {
+  Future<void> _sendCurrentMessage(_AttachmentTarget target) async {
+    if (!_attachmentVisible(target)) return;
     final contact = _selectedContact;
     if (contact == null) return;
     final staged = widget.controller.stagedAttachmentsFor(contact.deviceId);
@@ -2815,14 +2997,24 @@ class _HomeScreenState extends State<HomeScreen> {
     if (staged.isNotEmpty) {
       final failed =
           useDraft ? _takeComposer(body) : widget.controller.setStatus;
+      target.pending++;
       try {
         await widget.controller.sendStagedBundle(
           contact: contact,
           caption: body,
-          confirmOriginalSourceFallback: _confirmOriginalSourceFallback,
+          confirmOriginalSourceFallback: (entry, error) => _confirmAttachment(
+            target,
+            entry.fileName,
+            spool: error,
+            partial: error.partialMetadata,
+          ),
         );
       } catch (error) {
-        failed('Could not send attachment: $error');
+        if (useDraft || _attachmentSelected(target)) {
+          failed('Could not send attachment: $error');
+        }
+      } finally {
+        target.pending--;
       }
       return;
     }
@@ -2841,49 +3033,138 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<bool> _confirmOriginalSourceFallback(
-    StagedAttachment attachment,
-    AttachmentSpoolException error,
-  ) async {
-    if (!mounted) return false;
-    if (error.partialMetadata) {
-      return confirmSendingMetadata(
-        context,
-        attachment.fileName,
-        partial: true,
-      );
+  _AttachmentTarget _bindAttachmentTarget(
+    ContactRecord? contact,
+    GroupRecord? group,
+  ) {
+    final owner = widget.controller.appModeOwner;
+    if (contact != null) _checkDirectDraft(contact.deviceId, contact);
+    if (_attachmentTarget?.matches(owner, contact, group) == false) {
+      _retireAttachmentTarget();
     }
-    return await showDialog<bool>(
-          context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: Text(
-              error.keepsMetadata
-                  ? l10nOf(context).uiSendWithItsDetailsF287FB
-                  : l10nOf(context).uiSendWithoutResumableCopy0475F4,
-            ),
-            content: Text(
-              l10nOf(context).uiValueCouldNotBeCopied06F61A(
-                (attachment.fileName).toString(),
-                (error).toString(),
-                (error.keepsMetadata
-                        ? '\n\n${l10nOf(context).fileOriginalMetadataWarning}'
-                        : '')
-                    .toString(),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: Text(l10nOf(context).actionCancel),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: Text(l10nOf(context).uiSendFromOriginalFFF29A),
-              ),
-            ],
+    return _attachmentTarget ??= _AttachmentTarget(owner, contact, group);
+  }
+
+  void _retireAttachmentTarget() {
+    final dialog = _attachmentTarget?.prompt;
+    _attachmentTarget = null;
+    _removeInputDialog(dialog);
+  }
+
+  void _removeInputDialog(DialogRoute<Object>? dialog) {
+    if (dialog == null) return;
+    // The target may be retired in build or disposal. Only dismiss the
+    // owned confirmation, even when another route now covers it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _attachmentSelected(_AttachmentTarget target) =>
+      mounted &&
+      identical(target, _attachmentTarget) &&
+      target.contact?.deviceId == _selectedContactId &&
+      target.group?.groupId == _selectedGroupId &&
+      _attachmentCurrent(target);
+
+  bool _attachmentCurrent(_AttachmentTarget target) {
+    final owner = widget.controller;
+    if (!owner.conestActive || (target.contact == null && target.group == null)) {
+      return false;
+    }
+    final id = target.contact?.deviceId;
+    final peer = id == null ? null : _directContact(id);
+    final groupId = target.group?.groupId;
+    final group = groupId == null
+        ? null
+        : owner.groups.where((room) => room.groupId == groupId).firstOrNull;
+    return target.matches(owner.appModeOwner, peer, group) &&
+        (group == null || owner.isActiveInGroup(group));
+  }
+
+  bool _attachmentVisible(_AttachmentTarget target) =>
+      _attachmentSelected(target) && _inputVisible;
+
+  Future<void> _receiveAttachment(
+    _AttachmentTarget target,
+    Future<void> Function() receive,
+  ) async {
+    if (!_attachmentVisible(target)) return;
+    target.pending++;
+    try {
+      await receive();
+    } catch (_) {
+      if (mounted && _attachmentVisible(target)) {
+        final labels = l10nOf(context);
+        widget.controller.setStatus(
+          labels.uiCouldNotOpenFilePicker8FF0C0(labels.uiUnavailable1D5EE3),
+        );
+      }
+    } finally {
+      target.pending--;
+    }
+  }
+
+  Future<bool> _confirmAttachment(
+    _AttachmentTarget target,
+    String fileName, {
+    AttachmentSpoolException? spool,
+    bool partial = false,
+  }) async {
+    if (!_attachmentVisible(target) || target.prompt != null) return false;
+    final labels = l10nOf(context);
+    final original = spool?.partialMetadata == false ? spool : null;
+    final title = original != null && !original.keepsMetadata
+        ? labels.uiSendWithoutResumableCopy0475F4
+        : labels.uiSendWithItsDetailsF287FB;
+    final content = original != null
+        ? labels.uiValueCouldNotBeCopied06F61A(
+            fileName,
+            original.toString(),
+            original.keepsMetadata
+                ? '\n\n${labels.fileOriginalMetadataWarning}'
+                : '',
+          )
+        : fileMetadataConsentText(fileName, partial: partial);
+    late final DialogRoute<bool> route;
+    void answer(bool accepted) {
+      if (route.isCurrent && identical(route, target.prompt)) {
+        route.navigator?.pop(accepted && _attachmentSelected(target));
+      }
+    }
+
+    route = DialogRoute<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => answer(false),
+            child: Text(labels.actionCancel),
           ),
-        ) ??
-        false;
+          FilledButton(
+            onPressed: () => answer(true),
+            child: Text(
+              original != null
+                  ? labels.uiSendFromOriginalFFF29A
+                  : labels.uiSendAnyway911263,
+            ),
+          ),
+        ],
+      ),
+    );
+    target.prompt = route;
+    try {
+      final accepted = await Navigator.of(
+        context,
+        rootNavigator: true,
+      ).push(route);
+      return accepted == true && _attachmentVisible(target);
+    } finally {
+      target.prompt = null;
+    }
   }
 
   Future<void> _sendCurrentGroupMessage() async {
@@ -2924,11 +3205,25 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _handleDroppedFiles(List<XFile> files) async {
-    final contact = _selectedContact;
-    if (contact == null || files.isEmpty) {
+  Future<void> _stageInputFiles(
+    _AttachmentTarget target,
+    Iterable<({String path, String name, String mimeType, XFile? pathless})> files,
+  ) async {
+    if (!_attachmentVisible(target)) return;
+    if (target.group case final group?) {
+      for (final file in files) {
+        if (!_attachmentVisible(target)) return;
+        if (file.path.isEmpty) {
+          widget.controller.setStatus('${file.name}: local file path unavailable.');
+          continue;
+        }
+        await _sharePickedGroupFile(
+          target, group, file.path, file.name, file.mimeType,
+        );
+      }
       return;
     }
+    final contact = target.contact!;
     final items =
         <
           ({
@@ -2941,12 +3236,13 @@ class _HomeScreenState extends State<HomeScreen> {
             Uint8List? poster,
           })
         >[];
-    for (final file in files) {
+    for (final file in _attachmentBatch(files)) {
       try {
         final path = file.path;
         final sizeBytes = path.isNotEmpty
             ? await File(path).length()
-            : await file.length();
+            : await file.pathless!.length();
+        if (!_attachmentVisible(target)) return;
         const maxPathlessDropBytes = 8 * 1024 * 1024;
         if (path.isEmpty && sizeBytes > maxPathlessDropBytes) {
           widget.controller.setStatus(
@@ -2955,85 +3251,89 @@ class _HomeScreenState extends State<HomeScreen> {
           );
           continue;
         }
+        final bytes = path.isEmpty ? await file.pathless!.readAsBytes() : null;
+        if (!_attachmentVisible(target)) return;
         items.add((
-          bytes: path.isEmpty ? await file.readAsBytes() : null,
+          bytes: bytes,
           filePath: path.isEmpty ? null : path,
           sizeBytes: sizeBytes,
           fileName: file.name,
-          mimeType: _guessMimeType(file.name),
+          mimeType: file.mimeType,
           caption: '',
           poster: null,
         ));
       } catch (error) {
+        if (!_attachmentVisible(target)) return;
         widget.controller.setStatus('Could not read ${file.name}: $error');
       }
     }
-    await _stageMultipleAttachments(contact: contact, items: items);
+    if (_attachmentVisible(target)) {
+      _stageMultipleAttachments(contact: contact, items: items);
+    }
   }
 
   /// Ctrl/Cmd+V handler that prefers binary paste. Tries the
   /// image-or-file path first; on no-binary-content, falls back to a
   /// manual text paste into the composer TextField so the keystroke
   /// still feels natural for plain-text content.
-  Future<void> _handleSmartPaste() async {
-    final didBinary = await _pasteFromClipboard();
-    if (didBinary) return;
-    // Fall back to text paste. The Shortcuts override consumed Ctrl+V
-    // before the TextField could handle it, so we replay it ourselves.
-    try {
-      final data = await Clipboard.getData('text/plain');
-      final text = data?.text;
-      if (text == null || text.isEmpty) return;
-      final tc = _composerController;
-      final selection = tc.selection;
-      final start = selection.start >= 0 ? selection.start : tc.text.length;
-      final end = selection.end >= 0 ? selection.end : tc.text.length;
-      final before = tc.text.substring(0, start);
-      final after = tc.text.substring(end);
-      tc.value = TextEditingValue(
-        text: "${(before)}${(text)}${(after)}",
-        selection: TextSelection.collapsed(offset: start + text.length),
-      );
-    } catch (error) {
-      widget.controller.appendDebugLog('Text-paste fallback failed: $error');
+  Future<void> _handleSmartPaste(_AttachmentTarget target) async {
+    final composer = _composerController;
+    final draft = composer.value;
+    final didBinary = await _pasteFromClipboard(target);
+    if (didBinary || !_attachmentVisible(target)) return;
+    // The shortcut consumed Ctrl+V. Replay a plain text paste only into
+    // the field and the selection that originally requested it.
+    final text = (await Clipboard.getData('text/plain'))?.text;
+    if (text == null || text.isEmpty ||
+        !_attachmentVisible(target) ||
+        !identical(composer, _composerController) ||
+        composer.value != draft) {
+      return;
     }
+    final selection = draft.selection;
+    final start = selection.isValid ? selection.start : draft.text.length;
+    final end = selection.isValid ? selection.end : draft.text.length;
+    composer.value = TextEditingValue(
+      text: draft.text.replaceRange(start, end, text),
+      selection: TextSelection.collapsed(offset: start + text.length),
+    );
   }
 
-  /// Pastes an image / file from the OS clipboard into the active chat.
-  /// Returns true when something was sent so caller-side Shortcuts can
-  /// consume the event; returns false for plain-text-only clipboard.
-  Future<bool> _pasteFromClipboard() async {
-    final contact = _selectedContact;
-    final group = _selectedGroup;
-    if (contact == null && group == null) return false;
-    if (Platform.isAndroid) {
-      // super_clipboard cannot read images on Android: the system
-      // clipboard's content item, copied by the platform side.
-      final file = await widget.controller.takeClipboardMedia();
+  /// Returns false for a plain text clipboard. Never retry as text on
+  /// behalf of a different conversation when a binary read finishes late.
+  Future<bool> _pasteFromClipboard(_AttachmentTarget target) async {
+    final controller = widget.controller;
+    if (controller.platformBridge.runsOnAndroid) {
+      final file = await controller.takeClipboardMedia();
       if (file == null) return false;
-      await _stageFilesIntoSelected([file]);
+      await _stagePathFiles(target, [file]);
       return true;
     }
-    final clipboard = SystemClipboard.instance;
-    if (clipboard == null) return false;
     final ClipboardReader reader;
     try {
+      final clipboard = SystemClipboard.instance;
+      if (clipboard == null) return false;
       reader = await clipboard.read();
     } catch (error) {
-      widget.controller.appendDebugLog('Clipboard read failed: $error');
+      if (_attachmentVisible(target)) {
+        controller.appendDebugLog('Clipboard read failed: $error');
+      }
       return false;
     }
-    // Try image formats first.
+    if (!_attachmentVisible(target)) return true;
     final bytes = await readClipboardImage(
       reader,
-      log: widget.controller.appendDebugLog,
+      log: (message) {
+        if (_attachmentVisible(target)) controller.appendDebugLog(message);
+      },
     );
+    if (!_attachmentVisible(target)) return true;
     if (bytes != null) {
       final mime = sniffImageMimeType(bytes) ?? 'image/png';
       final ext = mime == 'image/jpeg' ? 'jpg' : mime.split('/').last;
       final fileName = 'pasted-${DateTime.now().millisecondsSinceEpoch}.$ext';
-      if (contact != null) {
-        await _sendAttachmentBytes(
+      if (target.contact case final contact?) {
+        _stageAttachmentBytes(
           contact: contact,
           bytes: bytes,
           fileName: fileName,
@@ -3041,7 +3341,7 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       } else {
         await _publishGroupClipboardBytes(
-          group!,
+          target,
           bytes: bytes,
           fileName: fileName,
           mimeType: mime,
@@ -3049,59 +3349,29 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       return true;
     }
-    // Fall through to file URI (Linux file managers / Windows Explorer).
-    if (reader.canProvide(Formats.fileUri)) {
-      // Read so that a failure ends the paste instead of waiting forever.
+    if (!reader.canProvide(Formats.fileUri)) return false;
+    try {
       final uri = await reader
           .readValue(Formats.fileUri)
-          .timeout(const Duration(seconds: 10), onTimeout: () => null)
-          .catchError((Object error) {
-            widget.controller.appendDebugLog('Clipboard file read: $error');
-            return null;
-          });
-      if (!mounted) return false;
-      if (uri != null) {
-        try {
-          final file = File.fromUri(uri);
-          final name = file.uri.pathSegments.isNotEmpty
-              ? file.uri.pathSegments.last
-              : 'pasted';
-          if (contact != null) {
-            await _stageMultipleAttachments(
-              contact: contact,
-              items: [
-                (
-                  bytes: null,
-                  filePath: file.path,
-                  sizeBytes: await file.length(),
-                  fileName: name,
-                  mimeType: _guessMimeType(name),
-                  caption: '',
-                  poster: null,
-                ),
-              ],
-            );
-          } else {
-            await publishGroupFileAsking(
-              context,
-              widget.controller,
-              groupId: group!.groupId,
-              path: file.path,
-              fileName: name,
-              mimeType: _guessMimeType(name),
-            );
-          }
-          return true;
-        } catch (error) {
-          widget.controller.appendDebugLog('Paste file read failed: $error');
-        }
+          .timeout(const Duration(seconds: 10), onTimeout: () => null);
+      if (!_attachmentVisible(target)) return true;
+      if (uri == null) return false;
+      final file = File.fromUri(uri);
+      final name = file.uri.pathSegments.lastOrNull ?? 'pasted';
+      await _stagePathFiles(target, [
+        (path: file.path, name: name, mimeType: _guessMimeType(name)),
+      ]);
+      return true;
+    } catch (error) {
+      if (_attachmentVisible(target)) {
+        controller.appendDebugLog('Clipboard file read: $error');
       }
+      return false;
     }
-    return false;
   }
 
   Future<void> _publishGroupClipboardBytes(
-    GroupRecord group, {
+    _AttachmentTarget target, {
     required Uint8List bytes,
     required String fileName,
     required String mimeType,
@@ -3109,15 +3379,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final temp = await Directory.systemTemp.createTemp('conest-group-paste-');
     final path = p.join(temp.path, fileName);
     try {
+      if (!_attachmentVisible(target)) return;
       await File(path).writeAsBytes(bytes, flush: true);
-      if (!mounted) return;
-      await publishGroupFileAsking(
-        context,
-        widget.controller,
-        groupId: group.groupId,
-        path: path,
-        fileName: fileName,
-        mimeType: mimeType,
+      if (!_attachmentVisible(target)) return;
+      await _sharePickedGroupFile(
+        target, target.group!, path, fileName, mimeType,
       );
     } finally {
       try {
@@ -3126,89 +3392,64 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _handleDroppedFilesForGroup(List<XFile> files) {
-    if (files.isEmpty) {
-      return;
-    }
-    final group = _selectedGroup;
-    if (group == null) {
-      widget.controller.setStatus('Select a group before dropping files.');
-      return;
-    }
-    unawaited(() async {
-      for (final file in files) {
-        final path = file.path;
-        if (path.isEmpty) {
-          widget.controller.setStatus(
-            '${file.name}: local file path unavailable.',
+  Future<void> _openMediaPicker(
+    _AttachmentTarget target, {
+    bool schedule = false,
+  }) async {
+    if (target.picking || !_attachmentVisible(target)) return;
+    target.picking = true;
+    try {
+      final group = target.group;
+      if (schedule) {
+        if (group != null) await _scheduleGroupAttachment(target, group);
+        return;
+      }
+      final contact = _selectedContact;
+      final result = await showMediaPickerSheet(
+        context: context,
+        palette: widget.palette,
+        // Group files go by path without the per-contact limit.
+        maxBytes: contact == null
+            ? 1 << 40
+            : widget.controller.effectiveMaxAttachmentSizeFor(contact),
+      );
+      if (result == null || !_attachmentVisible(target)) return;
+      if (result.fallbackToFilePicker) {
+        await _pickAndSendAttachment(target);
+      } else if (group != null) {
+        await _shareGroupSelection(target, group, result);
+      } else if (contact != null) {
+        if (result.items != null) {
+          _stageMultipleAttachments(contact: contact, items: result.items!);
+        } else {
+          _stageAttachmentBytes(
+            contact: contact,
+            bytes: result.bytes,
+            filePath: result.filePath,
+            sizeBytes: result.sizeBytes!,
+            fileName: result.fileName!,
+            mimeType: result.mimeType ?? 'application/octet-stream',
+            asFile: result.asFile,
           );
-          continue;
-        }
-        try {
-          await publishGroupFileAsking(
-            context,
-            widget.controller,
-            groupId: group.groupId,
-            path: path,
-            fileName: file.name,
-            mimeType: _guessMimeType(file.name),
-          );
-        } catch (error) {
-          widget.controller.setStatus('Could not share ${file.name}: $error');
         }
       }
-    }());
+    } catch (_) {
+      if (mounted && _attachmentVisible(target)) {
+        final labels = l10nOf(context);
+        widget.controller.setStatus(
+          labels.uiCouldNotOpenFilePicker8FF0C0(labels.uiUnavailable1D5EE3),
+        );
+      }
+    } finally {
+      target.picking = false;
+    }
   }
 
-  Future<void> _openMediaPicker() async {
-    final contact = _selectedContact;
-    if (contact == null) {
-      if (_selectedGroup != null) await _openGroupMediaPicker();
-      return;
-    }
-    final result = await showMediaPickerSheet(
-      context: context,
-      palette: widget.palette,
-      // nightly.10: per-contact + LAN-aware cap.
-      maxBytes: widget.controller.effectiveMaxAttachmentSizeFor(contact),
-    );
-    if (!mounted || result == null) {
-      return;
-    }
-    if (result.fallbackToFilePicker) {
-      await _pickAndSendAttachment();
-      return;
-    }
-    if (result.items != null) {
-      await _stageMultipleAttachments(contact: contact, items: result.items!);
-      return;
-    }
-    await _sendAttachmentBytes(
-      contact: contact,
-      bytes: result.bytes,
-      filePath: result.filePath,
-      sizeBytes: result.sizeBytes!,
-      fileName: result.fileName!,
-      mimeType: result.mimeType ?? 'application/octet-stream',
-      asFile: result.asFile,
-    );
-  }
-
-  /// Photos and videos for a group: the same gallery sheet as in chats,
-  /// shared as group files (no size cap: group files go by path).
-  Future<void> _openGroupMediaPicker() async {
-    final group = _selectedGroup;
-    if (group == null) return;
-    final result = await showMediaPickerSheet(
-      context: context,
-      palette: widget.palette,
-      maxBytes: 1 << 40,
-    );
-    if (!mounted || result == null) return;
-    if (result.fallbackToFilePicker) {
-      await _pickAndShareGroupFiles();
-      return;
-    }
+  Future<void> _shareGroupSelection(
+    _AttachmentTarget target,
+    GroupRecord group,
+    MediaPickerResult result,
+  ) async {
     final items = [
       ...?result.items,
       if (result.items == null)
@@ -3223,89 +3464,191 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
     ];
     for (final item in items) {
-      if (!mounted) return;
-      try {
-        if (item.filePath case final path?) {
-          try {
-            await publishGroupFileAsking(
-              context,
-              widget.controller,
-              groupId: group.groupId,
-              path: path,
-              fileName: item.fileName,
-              mimeType: item.mimeType,
-              caption: item.caption,
-            );
-          } on StateError catch (error) {
-            // Some members cannot show captions: share it without one.
-            if (!mounted) return;
-            if (item.caption.isEmpty) rethrow;
-            widget.controller.setStatus('${error.message} Sent without it.');
-            await publishGroupFileAsking(
-              context,
-              widget.controller,
-              groupId: group.groupId,
-              path: path,
-              fileName: item.fileName,
-              mimeType: item.mimeType,
-            );
-          }
-        } else if (item.bytes case final bytes?) {
+      if (!_attachmentVisible(target)) return;
+      if (item.filePath case final path?) {
+        await _sharePickedGroupFile(
+          target,
+          group,
+          path,
+          item.fileName,
+          item.mimeType,
+          caption: item.caption,
+        );
+      } else if (item.bytes case final bytes?) {
+        try {
           await _publishGroupClipboardBytes(
-            group,
+            target,
             bytes: bytes,
             fileName: item.fileName,
             mimeType: item.mimeType,
           );
+        } catch (error) {
+          if (!_attachmentVisible(target)) return;
+          widget.controller.setStatus('Could not share ${item.fileName}: $error');
         }
-      } catch (error) {
-        if (!mounted) return;
-        widget.controller.setStatus('Could not share ${item.fileName}: $error');
       }
     }
   }
 
-  Future<void> _pickAndShareGroupFiles() async {
-    final group = _selectedGroup;
-    if (group == null) return;
-    final result = await FilePicker.pickFiles(
-      type: FileType.any,
-      allowMultiple: true,
-      withData: false,
+  Future<void> _sharePickedGroupFile(
+    _AttachmentTarget target,
+    GroupRecord group,
+    String path,
+    String fileName,
+    String mimeType, {
+    String caption = '',
+  }) async {
+    Future<bool> publish(String text) => publishGroupFileAsking(
+      context,
+      widget.controller,
+      groupId: group.groupId,
+      path: path,
+      fileName: fileName,
+      mimeType: mimeType,
+      caption: text,
+      stillCurrent: () => _attachmentVisible(target),
+      confirmKeepingMetadata: (error) =>
+          _confirmAttachment(target, fileName, partial: error.partial),
     );
-    if (!mounted || result == null) return;
-    for (final file in result.files) {
-      final path = file.path;
-      if (path == null || path.isEmpty) {
-        widget.controller.setStatus(
-          '${file.name}: local file path unavailable.',
-        );
-        continue;
-      }
+
+    try {
       try {
-        await publishGroupFileAsking(
-          context,
-          widget.controller,
-          groupId: group.groupId,
-          path: path,
-          fileName: file.name,
-          mimeType: _guessMimeType(file.name),
-        );
-      } catch (error) {
-        widget.controller.setStatus('Could not share ${file.name}: $error');
+        await publish(caption);
+      } on StateError catch (error) {
+        // Some members cannot show captions: share it without one.
+        if (!_attachmentVisible(target)) return;
+        if (caption.isEmpty) rethrow;
+        widget.controller.setStatus('${error.message} Sent without it.');
+        await publish('');
       }
+    } catch (error) {
+      if (!_attachmentVisible(target)) return;
+      widget.controller.setStatus('Could not share $fileName: $error');
     }
   }
 
-  Future<void> _scheduleGroupAttachment() async {
+  Future<void> _scheduleComposer(_AttachmentTarget target) async {
+    if (!_attachmentVisible(target) || target.pending > 0) return;
+    final controller = widget.controller;
+    final binding = _inputBinding;
+    final contact = _selectedContact;
     final group = _selectedGroup;
-    if (group == null) return;
+    if (contact != null && !contact.canSendOutbound) return;
+    final kind = contact == null
+        ? ConversationKind.group
+        : ConversationKind.direct;
+    final id = contact?.deviceId ?? group!.groupId;
+    final staged = contact == null ? null : controller.stagedAttachmentsFor(id);
+    if (staged != null && staged.length > 1) {
+      controller.setStatus('Schedule one attachment at a time.');
+      return;
+    }
+    final file = staged?.firstOrNull;
+    final composer = _composerController;
+    final useDraft = file == null || file.caption.isEmpty;
+    if (useDraft) finishComposerLinks(composer);
+    final revision = _draftRevision[composer];
+    final body = useDraft ? composer.text.trim() : file.caption;
+    if (file == null && body.isEmpty) return;
+
+    bool sameDraft() =>
+        identical(_composers[(kind, id)], composer) &&
+        identical(revision, _draftRevision[composer]);
+    bool current() {
+      if (!_currentInput(binding) ||
+          !_attachmentVisible(target) ||
+          (useDraft && !sameDraft())) {
+        return false;
+      }
+      if (contact == null) return true;
+      if (_directContact(id)?.canSendOutbound != true) return false;
+      final tray = controller.stagedAttachmentsFor(id);
+      return file == null
+          ? tray.isEmpty
+          : tray.length == 1 && identical(tray.single, file);
+    }
+
+    target.pending++;
+    try {
+      final date = await showDatePicker(
+        context: context,
+        firstDate: DateTime.now(),
+        lastDate: DateTime.now().add(const Duration(days: 365)),
+        initialDate: DateTime.now(),
+      );
+      if (!mounted || date == null || !current()) return;
+      final time = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.now(),
+      );
+      if (time == null || !current()) return;
+      final due = DateTime(
+        date.year,
+        date.month,
+        date.day,
+        time.hour,
+        time.minute,
+      );
+      if (file == null) {
+        await controller.scheduleTextMessage(
+          kind: kind,
+          conversationId: id,
+          body: body,
+          scheduledAt: due,
+        );
+      } else {
+        await controller.scheduleAttachment(
+          contact: contact!,
+          source: file,
+          caption: body,
+          scheduledAt: due,
+          confirmKeepingMetadata: (error) async =>
+              current() &&
+              await _confirmAttachment(
+                target,
+                error.fileName,
+                partial: error.partial,
+              ) &&
+              current(),
+        );
+      }
+      // A completed schedule owns just the captured item and editor revision,
+      // including when a different chat is now on screen.
+      if (!_currentInput(binding) || !_attachmentCurrent(target)) return;
+      if (file != null &&
+          controller
+              .stagedAttachmentsFor(id)
+              .any((item) => identical(item, file))) {
+        controller.removeStaged(deviceId: id, stagedId: file.id);
+      }
+      if (_currentInput(binding) && useDraft && sameDraft()) composer.clear();
+      if (_attachmentSelected(target)) {
+        controller.setStatus('Message scheduled for ${due.toLocal()}.');
+      }
+    } catch (error) {
+      if (_attachmentSelected(target)) {
+        controller.setStatus(
+          'Could not schedule ${file?.fileName ?? 'message'}: $error',
+        );
+      }
+    } finally {
+      target.pending--;
+    }
+  }
+
+  Future<void> _scheduleGroupAttachment(
+    _AttachmentTarget target,
+    GroupRecord group,
+  ) async {
     final result = await FilePicker.pickFiles(
       type: FileType.any,
       allowMultiple: false,
       withData: false,
     );
-    if (!mounted || result == null || result.files.isEmpty) return;
+    if (!mounted || result == null || result.files.isEmpty ||
+        !_attachmentVisible(target)) {
+      return;
+    }
     final file = result.files.single;
     final path = file.path;
     if (path == null || path.isEmpty) {
@@ -3318,22 +3661,17 @@ class _HomeScreenState extends State<HomeScreen> {
       lastDate: DateTime.now().add(const Duration(days: 365)),
       initialDate: DateTime.now(),
     );
-    if (date == null || !mounted) return;
+    if (!mounted || date == null || !_attachmentVisible(target)) return;
     final time = await showTimePicker(
       context: context,
       initialTime: TimeOfDay.now(),
     );
-    if (time == null || !mounted) return;
+    if (time == null || !_attachmentVisible(target)) return;
     try {
       await widget.controller.scheduleGroupAttachment(
         groupId: group.groupId,
-        confirmKeepingMetadata: (error) async =>
-            mounted &&
-            await confirmSendingMetadata(
-              context,
-              error.fileName,
-              partial: error.partial,
-            ),
+        confirmKeepingMetadata: (error) =>
+            _confirmAttachment(target, error.fileName, partial: error.partial),
         source: StagedAttachment(
           id: 'scheduled-file-${DateTime.now().microsecondsSinceEpoch}',
           fileName: file.name,
@@ -3349,31 +3687,44 @@ class _HomeScreenState extends State<HomeScreen> {
           time.minute,
         ),
       );
-      widget.controller.setStatus('Group file scheduled.');
+      if (_attachmentVisible(target)) {
+        widget.controller.setStatus('Group file scheduled.');
+      }
     } catch (error) {
+      if (!_attachmentVisible(target)) return;
       widget.controller.setStatus('Could not schedule ${file.name}: $error');
     }
   }
 
-  Future<void> _pickAndSendAttachment() async {
+  Future<void> _pickAndSendAttachment(_AttachmentTarget target) async {
+    final picked = await FilePicker.pickFiles(
+      type: FileType.any,
+      withData: false,
+      allowMultiple: true,
+    );
+    if (picked == null || picked.files.isEmpty || !_attachmentVisible(target)) {
+      return;
+    }
+    if (target.group case final group?) {
+      for (final file in picked.files) {
+        if (!_attachmentVisible(target)) return;
+        final path = file.path;
+        if (path == null || path.isEmpty) {
+          widget.controller.setStatus('${file.name}: local file path unavailable.');
+          continue;
+        }
+        await _sharePickedGroupFile(
+          target,
+          group,
+          path,
+          file.name,
+          _guessMimeType(file.name),
+        );
+      }
+      return;
+    }
     final contact = _selectedContact;
-    if (contact == null) {
-      return;
-    }
-    FilePickerResult? picked;
-    try {
-      picked = await FilePicker.pickFiles(
-        type: FileType.any,
-        withData: false,
-        allowMultiple: true,
-      );
-    } catch (error) {
-      widget.controller.setStatus('Could not open file picker: $error');
-      return;
-    }
-    if (picked == null || picked.files.isEmpty) {
-      return;
-    }
+    if (contact == null) return;
     final items =
         <
           ({
@@ -3386,7 +3737,7 @@ class _HomeScreenState extends State<HomeScreen> {
             Uint8List? poster,
           })
         >[];
-    for (final file in picked.files) {
+    for (final file in _attachmentBatch(picked.files)) {
       final path = file.path;
       if (path == null || path.isEmpty) {
         widget.controller.setStatus('${file.name}: picker returned no data.');
@@ -3402,10 +3753,10 @@ class _HomeScreenState extends State<HomeScreen> {
         poster: null,
       ));
     }
-    await _stageMultipleAttachments(contact: contact, items: items);
+    _stageMultipleAttachments(contact: contact, items: items);
   }
 
-  Future<void> _sendAttachmentBytes({
+  bool _stageAttachmentBytes({
     required ContactRecord contact,
     Uint8List? bytes,
     String? filePath,
@@ -3433,6 +3784,18 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Apply the existing direct-message limit before opening files or
+  /// reading pathless drops. Mapped lists keep a constant-time length.
+  Iterable<T> _attachmentBatch<T>(Iterable<T> inputs) {
+    const cap = MessengerController.maxAttachmentsPerSend;
+    final count = inputs.length;
+    if (count <= cap) return inputs;
+    widget.controller.setStatus(
+      'Only the first $cap files will be staged (got $count).',
+    );
+    return inputs.take(cap);
+  }
+
   /// nightly.10: every input pipeline (media picker, drag-drop, paste,
   /// Ctrl+V, file picker) calls THIS to add to the staging tray instead
   /// of immediately sending. The Send button reads the staged bucket via
@@ -3441,7 +3804,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Album packing + per-item delays now live on `sendStagedBundle` in
   /// the controller; this function only filters by per-contact cap and
   /// converts the tuple into [StagedAttachment].
-  Future<void> _stageMultipleAttachments({
+  bool _stageMultipleAttachments({
     required ContactRecord contact,
     required List<
       ({
@@ -3456,21 +3819,20 @@ class _HomeScreenState extends State<HomeScreen> {
     >
     items,
     AttachmentPresentation presentation = AttachmentPresentation.media,
-  }) async {
-    if (items.isEmpty) return;
-    final cap = MessengerController.maxAttachmentsPerSend;
-    final clamped = items.take(cap).toList(growable: false);
-    if (items.length > cap) {
-      widget.controller.setStatus(
-        'Only the first $cap files will be staged (got ${items.length}).',
-      );
-    }
+  }) {
+    if (items.isEmpty) return false;
     final perContactCap = widget.controller.effectiveMaxAttachmentSizeFor(
       contact,
     );
     final capMb = perContactCap ~/ (1024 * 1024);
     final staged = <StagedAttachment>[];
-    for (final item in clamped) {
+    for (final item in _attachmentBatch(items)) {
+      if (item.sizeBytes <= 0) {
+        widget.controller.setStatus(
+          l10nOf(context).uiValuePickerReturnedNoData4670CA(item.fileName),
+        );
+        continue;
+      }
       if (item.sizeBytes > perContactCap) {
         widget.controller.setStatus(
           '${item.fileName} skipped: ${(item.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} '
@@ -3492,8 +3854,9 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     }
-    if (staged.isEmpty) return;
+    if (staged.isEmpty) return false;
     widget.controller.stageAttachments(contact: contact, items: staged);
+    return true;
   }
 
   static String _guessMimeType(String fileName) {
@@ -3540,6 +3903,26 @@ class _HomeScreenState extends State<HomeScreen> {
     final palette = widget.palette;
     final selectedContact = _selectedContact;
     final selectedGroup = _selectedGroup;
+    final attachment = _bindAttachmentTarget(selectedContact, selectedGroup);
+    void paste() => unawaited(_receiveAttachment(
+      attachment, () => _handleSmartPaste(attachment),
+    ));
+    void insert(KeyboardInsertedContent content) => unawaited(_receiveAttachment(
+      attachment, () => _stageInsertedContent(attachment, content),
+    ));
+    void drop(List<XFile> files) => unawaited(_receiveAttachment(
+      attachment,
+      () => _stageInputFiles(
+        attachment,
+        files.map((file) => (
+          path: file.path,
+          name: file.name,
+          mimeType: _guessMimeType(file.name),
+          pathless: file.path.isEmpty ? file : null,
+        )),
+      ),
+    ));
+
     final lanLobbySelected =
         _lanLobbySelected && selectedContact == null && selectedGroup == null;
     final provider = widget.themeController.shell == ConestShell.courier
@@ -3732,12 +4115,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               setState(() => _replyTarget = message),
                           onShowProfile: () =>
                               _showContactProfile(selectedContact),
-                          onSend: _sendCurrentMessage,
-                          onAttach: _openMediaPicker,
-                          onDropFiles: _handleDroppedFiles,
-                          onSmartPaste: () => unawaited(_handleSmartPaste()),
-                          onContentInserted: (content) =>
-                              unawaited(_stageInsertedContent(content)),
+                          onSend: () => _sendCurrentMessage(attachment),
+                          onSchedule: () => _scheduleComposer(attachment),
+                          onAttach: () => _openMediaPicker(attachment),
+                          onDropFiles: drop,
+                          onSmartPaste: paste,
+                          onContentInserted: insert,
                         );
                       }
                       if (!isWide && selectedGroup != null) {
@@ -3761,12 +4144,13 @@ class _HomeScreenState extends State<HomeScreen> {
                               setState(() => _replyTarget = message),
                           onShowDetails: () => _showGroupDetails(selectedGroup),
                           onSend: _sendCurrentGroupMessage,
-                          onDropFiles: _handleDroppedFilesForGroup,
-                          onAttach: _openMediaPicker,
-                          onScheduleAttachment: _scheduleGroupAttachment,
-                          onSmartPaste: () => unawaited(_handleSmartPaste()),
-                          onContentInserted: (content) =>
-                              unawaited(_stageInsertedContent(content)),
+                          onSchedule: () => _scheduleComposer(attachment),
+                          onDropFiles: drop,
+                          onAttach: () => _openMediaPicker(attachment),
+                          onScheduleAttachment: () =>
+                              _openMediaPicker(attachment, schedule: true),
+                          onSmartPaste: paste,
+                          onContentInserted: insert,
                         );
                       }
                       if (!isWide && lanLobbySelected) {
@@ -3929,15 +4313,13 @@ class _HomeScreenState extends State<HomeScreen> {
                                       onShowDetails: () =>
                                           _showGroupDetails(selectedGroup),
                                       onSend: _sendCurrentGroupMessage,
-                                      onDropFiles: _handleDroppedFilesForGroup,
-                                      onAttach: _openMediaPicker,
-                                      onScheduleAttachment:
-                                          _scheduleGroupAttachment,
-                                      onSmartPaste: () =>
-                                          unawaited(_handleSmartPaste()),
-                                      onContentInserted: (content) => unawaited(
-                                        _stageInsertedContent(content),
-                                      ),
+                                      onSchedule: () => _scheduleComposer(attachment),
+                                      onDropFiles: drop,
+                                      onAttach: () => _openMediaPicker(attachment),
+                                      onScheduleAttachment: () =>
+                                          _openMediaPicker(attachment, schedule: true),
+                                      onSmartPaste: paste,
+                                      onContentInserted: insert,
                                     )
                                   : selectedContact == null
                                   ? (widget.themeController.shell == ConestShell.courier
@@ -3972,14 +4354,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                       ),
                                       onShowProfile: () =>
                                           _showContactProfile(selectedContact),
-                                      onSend: _sendCurrentMessage,
-                                      onAttach: _openMediaPicker,
-                                      onDropFiles: _handleDroppedFiles,
-                                      onSmartPaste: () =>
-                                          unawaited(_handleSmartPaste()),
-                                      onContentInserted: (content) => unawaited(
-                                        _stageInsertedContent(content),
-                                      ),
+                                      onSend: () => _sendCurrentMessage(attachment),
+                                      onSchedule: () => _scheduleComposer(attachment),
+                                      onAttach: () => _openMediaPicker(attachment),
+                                      onDropFiles: drop,
+                                      onSmartPaste: paste,
+                                      onContentInserted: insert,
                                     ),
                             ),
                           if (showDetailsPane && selectedContact != null)
@@ -4110,7 +4490,7 @@ class _HomeScreenState extends State<HomeScreen> {
       // Ctrl+V with the focus anywhere in an open chat, not only the
       // message box (another text field keeps its own paste).
       active: () => _selectedContact != null || _selectedGroup != null,
-      onPaste: () => unawaited(_handleSmartPaste()),
+      onPaste: paste,
       child: shell,
     );
   }
@@ -9480,47 +9860,36 @@ class _TelegramChatHeader extends StatelessWidget {
           color: palette.ink,
           icon: const Icon(Icons.call_outlined),
         ),
-      PopupMenuButton<String>(
+      PopupMenuButton<VoidCallback>(
         tooltip: l10nOf(context).uiChatOptionsA40D0F,
         iconColor: palette.ink,
         icon: const Icon(Icons.more_vert),
-        onSelected: (action) {
-          switch (action) {
-            case 'details':
-              onDetails();
-            case 'connection':
-              onConnectionDetails?.call();
-            case 'routing':
-              onRouting?.call();
-            case 'schedule':
-              onSchedule?.call();
-            case 'older':
-              onLoadOlder?.call();
-          }
-        },
+        // Invoke the callback captured when the menu opened. A rebuild
+        // behind this route may already have selected another profile.
+        onSelected: (action) => action(),
         itemBuilder: (_) => [
           PopupMenuItem(
-            value: 'details',
+            value: onDetails,
             child: Text(l10nOf(context).uiChatDetails15DAEC),
           ),
           if (onSchedule != null)
             PopupMenuItem(
-              value: 'schedule',
+              value: onSchedule,
               child: Text(l10nOf(context).composerSchedule),
             ),
           if (onLoadOlder != null)
             PopupMenuItem(
-              value: 'older',
+              value: onLoadOlder,
               child: Text(l10nOf(context).uiLoadOlderMessages07471F),
             ),
           if (onRouting != null)
             PopupMenuItem(
-              value: 'routing',
+              value: onRouting,
               child: Text(l10nOf(context).uiTransportPolicy088D79),
             ),
           if (onConnectionDetails != null)
             PopupMenuItem(
-              value: 'connection',
+              value: onConnectionDetails,
               child: Text(l10nOf(context).uiConnectionDetailsAB30A5),
             ),
         ],
@@ -9541,6 +9910,7 @@ class _GroupChatPanel extends StatefulWidget {
     required this.onCancelReply,
     required this.onReplyToMessage,
     required this.onSend,
+    required this.onSchedule,
     required this.onShowDetails,
     required this.onDropFiles,
     this.onAttach,
@@ -9559,6 +9929,7 @@ class _GroupChatPanel extends StatefulWidget {
   final VoidCallback onCancelReply;
   final ValueChanged<ChatMessage> onReplyToMessage;
   final VoidCallback onSend;
+  final VoidCallback onSchedule;
   final VoidCallback onShowDetails;
   final ValueChanged<List<XFile>> onDropFiles;
   final VoidCallback? onAttach;
@@ -10202,39 +10573,6 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
   @override
   ConestPalette get palette => widget.palette;
   GroupRecord get group => widget.group;
-
-  Future<void> _scheduleText() async {
-    finishComposerLinks(widget.composerController);
-    final body = widget.composerController.text.trim();
-    if (body.isEmpty) return;
-    final date = await showDatePicker(
-      context: context,
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
-      initialDate: DateTime.now(),
-    );
-    if (date == null || !mounted) return;
-    final time = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.now(),
-    );
-    if (time == null || !mounted) return;
-    final due = DateTime(
-      date.year,
-      date.month,
-      date.day,
-      time.hour,
-      time.minute,
-    );
-    await controller.scheduleTextMessage(
-      kind: ConversationKind.group,
-      conversationId: group.groupId,
-      body: body,
-      scheduledAt: due,
-    );
-    widget.composerController.clear();
-    controller.setStatus('Message scheduled for ${due.toLocal()}.');
-  }
 
   bool _voiceRecordingStarting = false;
   bool _voiceRecordingLocked = false;
@@ -11767,7 +12105,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   context,
                 ).uiValueMembersCEF563((group.activeMemberDeviceIds.length)),
                 seed: group.groupId,
-                onSchedule: canSend ? _scheduleText : null,
+                onSchedule: canSend ? widget.onSchedule : null,
                 onLoadOlder: _historyExhausted || _loadingHistory
                     ? null
                     : _loadOlderHistory,
@@ -12046,33 +12384,27 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                   Row(
                     children: [
                       if (widget.onAttach != null) ...[
-                        PopupMenuButton<String>(
+                        // Keep the action that opened this menu. A profile or
+                        // group can be replaced before the menu is dismissed.
+                        PopupMenuButton<VoidCallback>(
                           enabled: canSend,
                           tooltip: l10nOf(
                             context,
                           ).uiShareOrScheduleAGroup2989F0,
                           icon: const Icon(Icons.attach_file_outlined),
-                          onSelected: (action) {
-                            if (action == 'poll') {
-                              createPoll();
-                            } else if (action == 'schedule') {
-                              widget.onScheduleAttachment?.call();
-                            } else {
-                              widget.onAttach?.call();
-                            }
-                          },
+                          onSelected: (action) => action(),
                           itemBuilder: (_) => [
                             PopupMenuItem(
-                              value: 'send',
+                              value: widget.onAttach,
                               child: Text(l10nOf(context).uiShareFileNow96E2A2),
                             ),
                             PopupMenuItem(
-                              value: 'schedule',
+                              value: widget.onScheduleAttachment,
                               child: Text(l10nOf(context).uiScheduleFile690A92),
                             ),
                             if (widget.telegramLayout)
                               PopupMenuItem(
-                                value: 'poll',
+                                value: createPoll,
                                 child: Text(l10nOf(context).uiCreatePoll8F5663),
                               ),
                           ],
@@ -12178,7 +12510,7 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
                         const SizedBox(width: 12),
                       if (!widget.telegramLayout) IconButton(
                         tooltip: l10nOf(context).composerSchedule,
-                        onPressed: canSend ? _scheduleText : null,
+                        onPressed: canSend ? widget.onSchedule : null,
                         icon: const Icon(Icons.schedule_send_outlined),
                       ),
                       if (!widget.telegramLayout)
@@ -12503,6 +12835,7 @@ class _ChatPanel extends StatefulWidget {
     required this.onCancelReply,
     required this.onReplyToMessage,
     required this.onSend,
+    required this.onSchedule,
     required this.onShowProfile,
     required this.onAttach,
     required this.onDropFiles,
@@ -12521,6 +12854,7 @@ class _ChatPanel extends StatefulWidget {
   final VoidCallback onCancelReply;
   final ValueChanged<ChatMessage> onReplyToMessage;
   final VoidCallback onSend;
+  final VoidCallback onSchedule;
   final VoidCallback onShowProfile;
   final VoidCallback onAttach;
   final ValueChanged<List<XFile>> onDropFiles;
@@ -12575,71 +12909,6 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
   @override
   ConestPalette get palette => widget.palette;
   ContactRecord get contact => widget.contact;
-
-  Future<void> _scheduleText() async {
-    finishComposerLinks(widget.composerController);
-    final body = widget.composerController.text.trim();
-    final staged = controller.stagedAttachmentsFor(contact.deviceId);
-    if (staged.length > 1) {
-      controller.setStatus('Schedule one attachment at a time.');
-      return;
-    }
-    if (body.isEmpty && staged.isEmpty) return;
-    final date = await showDatePicker(
-      context: context,
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
-      initialDate: DateTime.now(),
-    );
-    if (date == null || !mounted) return;
-    final time = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.now(),
-    );
-    if (time == null || !mounted) return;
-    final due = DateTime(
-      date.year,
-      date.month,
-      date.day,
-      time.hour,
-      time.minute,
-    );
-    if (staged case [final attachment]) {
-      try {
-        await controller.scheduleAttachment(
-          contact: contact,
-          confirmKeepingMetadata: (error) async =>
-              mounted &&
-              await confirmSendingMetadata(
-                context,
-                error.fileName,
-                partial: error.partial,
-              ),
-          source: attachment,
-          scheduledAt: due,
-          caption: body,
-        );
-      } catch (error) {
-        controller.setStatus(
-          'Could not schedule ${attachment.fileName}: $error',
-        );
-        return;
-      }
-      controller.removeStaged(
-        deviceId: contact.deviceId,
-        stagedId: attachment.id,
-      );
-    } else {
-      await controller.scheduleTextMessage(
-        kind: ConversationKind.direct,
-        conversationId: contact.deviceId,
-        body: body,
-        scheduledAt: due,
-      );
-    }
-    widget.composerController.clear();
-    controller.setStatus('Message scheduled for ${due.toLocal()}.');
-  }
 
   Future<void> _beginVoiceRecording() async {
     if (_voiceRecording || _voiceRecordingStarting) return;
@@ -13851,7 +14120,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                     ? ''
                     : reachabilityLabel(context, reachabilityState),
                 seed: contact.deviceId,
-                onSchedule: contact.canSendOutbound ? _scheduleText : null,
+                onSchedule: contact.canSendOutbound ? widget.onSchedule : null,
                 avatar: saved
                     ? ColoredBox(
                         color: palette.panel2,
@@ -14432,7 +14701,7 @@ class _ChatPanelState extends State<_ChatPanel> with _ChatSelection<_ChatPanel> 
                       if (!widget.telegramLayout) IconButton(
                         tooltip: l10nOf(context).composerSchedule,
                         onPressed: contact.canSendOutbound
-                            ? _scheduleText
+                            ? widget.onSchedule
                             : null,
                         icon: const Icon(Icons.schedule_send_outlined),
                       ),
@@ -26299,7 +26568,9 @@ Future<bool> publishGroupFileAsking(
   required String mimeType,
   String caption = '',
   bool Function()? stillCurrent,
+  Future<bool> Function(FileMetadataException)? confirmKeepingMetadata,
 }) async {
+  if (!(stillCurrent?.call() ?? true)) return false;
   try {
     await controller.publishGroupFile(
       groupId: groupId,
@@ -26310,14 +26581,14 @@ Future<bool> publishGroupFileAsking(
     );
     return true;
   } on FileMetadataException catch (error) {
-    if (!context.mounted ||
-        !await confirmSendingMetadata(
+    if (!context.mounted || !(stillCurrent?.call() ?? true)) return false;
+    final approved = await (confirmKeepingMetadata?.call(error) ??
+        confirmSendingMetadata(
           context,
           fileName,
           partial: error.partial,
-        ) ||
-        !context.mounted ||
-        !(stillCurrent?.call() ?? true)) {
+        ));
+    if (!approved || !context.mounted || !(stillCurrent?.call() ?? true)) {
       return false;
     }
     await controller.publishGroupFile(
@@ -26351,6 +26622,12 @@ class _ShareTargetDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    void choose([Object? target]) {
+      if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
+        Navigator.of(context).pop(target);
+      }
+    }
+
     final me = controller.identity?.deviceId;
     final contacts = [
       for (final contact in controller.contacts)
@@ -26382,20 +26659,20 @@ class _ShareTargetDialog extends StatelessWidget {
                     ListTile(
                       leading: const Icon(Icons.person_outline),
                       title: Text(contact.alias),
-                      onTap: () => Navigator.of(context).pop(contact),
+                      onTap: () => choose(contact),
                     ),
                   for (final group in groups)
                     ListTile(
                       leading: const Icon(Icons.group_outlined),
                       title: Text(group.title),
-                      onTap: () => Navigator.of(context).pop(group),
+                      onTap: () => choose(group),
                     ),
                 ],
               ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: choose,
           child: Text(l10nOf(context).actionCancel),
         ),
       ],

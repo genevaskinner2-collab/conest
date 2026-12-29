@@ -3,6 +3,7 @@ import 'dart:collection' show ListBase, UnmodifiableListView;
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate' show ReceivePort, SendPort;
 import 'dart:math';
 
 import 'file_privacy_controller_cases.dart';
@@ -234,6 +235,7 @@ part 'messenger_controller_shard_08_cases.dart';
 part 'messenger_controller_shard_09_cases.dart';
 part 'messenger_controller_shard_10_cases.dart';
 part 'm33_transfer_integrity_cases.dart';
+part 'direct_attachment_lifetime_cases.dart';
 part 'attachment_checkpoint_controller_cases.dart';
 part 'attachment_hedge_controller_cases.dart';
 part 'messenger_controller_shard_11_cases.dart';

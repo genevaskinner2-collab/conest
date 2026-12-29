@@ -2,15 +2,16 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import unittest
 
 if __package__:
     from . import desktop_rollback as dr, windows_qualification as wq
-    from .test_desktop_rollback import build, evidence, inventory, roots, sha
+    from .test_desktop_rollback import build, evidence, exact_package, inventory, roots, sha
 else:
     import desktop_rollback as dr
     import windows_qualification as wq
-    from test_desktop_rollback import build, evidence, inventory, roots, sha
+    from test_desktop_rollback import build, evidence, exact_package, inventory, roots, sha
 
 
 class WindowsTrialTest(unittest.TestCase):
@@ -33,8 +34,13 @@ class WindowsTrialTest(unittest.TestCase):
                                    identity=f'f0000000:{index:016x}')
         rows[dr.DESCRIPTOR].update(size=len(wq.PORTABLE_MARKER),
                                    sha256=hashlib.sha256(wq.PORTABLE_MARKER).hexdigest())
+        for path in ('conest.exe', 'conest_native.dll', 'plugin.dll'):
+            rows[path]['size'] = 6
+        rows['data/app.so']['size'] = len('app-' + image.protocol_id.split('-')[1])
         components = {k: dict(bytes=rows[k]['size'], sha256=rows[k]['sha256'])
                       for k in ('conest.exe', 'data/app.so', 'conest_native.dll')}
+        if hasattr(self, 'packages'):
+            components = self.packages[candidate]
         if change:
             change(rows)
         report = dict(schema=1, root=root, seed=seed, entries=list(rows.values()))
@@ -69,6 +75,72 @@ class WindowsTrialTest(unittest.TestCase):
                          ('upgraded', case['baseline']), ('baseline_after', case['seed'])]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 wq.verify(**{**case, key: bad})
+
+    def test_collector_checks_the_staged_sid_and_exact_files_before_profile_access(self):
+        source = Path(__file__).with_name('windows_qualification.ps1').read_text()
+        stage = Path(__file__).with_name('windows_trial_stage.ps1').read_text()
+        root = re.search(r"\$Root -cnotmatch '([^']+)'", source).group(1).replace(r'\z', r'\Z')
+        trial = 'D:\\private lab\\conest-trial-' + 'a' * 32
+        self.assertRegex(trial, root)
+        for bad in [trial + '.pending', trial + '\n', trial[:-1], trial.upper(),
+                    r'D:\private lab\conest-debug-windows-x64', trial + r'\conest_data']:
+            self.assertNotRegex(bad, root)
+        gate = source.split('void ReadTrial(', 1)[1].split('void Descend(', 1)[0]
+        checks = ['CheckPrivate(Path.GetDirectoryName(root)', 'CheckPrivate(root',
+                  'Visit(exe,', 'Visit(app,', 'Visit(native,', '== trialDigest', 'Visit(root, ".", 0)']
+        self.assertEqual([gate.index(item) for item in checks], sorted(gate.index(item) for item in checks))
+        hashes = re.findall(r"\$nodes\['([^']+)'\]\.Hash", stage.split('$binding =', 1)[1])
+        self.assertEqual(hashes, re.findall(r'Visit\(\w+, "([^"]+)", [12], true\);', gate))
+        self.assertIn('identity.User.Value, root, rows[0].sha256, rows[1].sha256, rows[2].sha256, ""', gate)
+        self.assertIn('String.Join("\\n", new [] { "conest-windows-trial-v1"', gate)
+        self.assertIn('[ConestTrialScan]::Read($Root, $Seed.IsPresent, $TrialDigest)', source)
+        self.assertNotRegex(source, r'(?i)Start-Process|Remove-Item|::Delete|FileAccess.Write')
+
+    def test_disposable_trial_355_to_387_rechecks_the_protected_baseline_after_failure(self):
+        lab = 'D:\\private lab\\'
+        old, new = (lab + 'conest-trial-' + digit * 32 for digit in ('a', 'b'))
+        self.layout = dr.Layout.create('windows', lab + 'archive', old, new, lab + 'evidence')
+        self.old, self.new = build(355), build(387)
+        self.packages = (exact_package('windows', 355), exact_package('windows', 387))
+        job = self.trial()
+        self.assertTrue(wq.verify(**job, require_exact=True)['identityPreserved'])
+        for phase in dr.PHASES:
+            argv = self.layout.launch(phase)
+            self.assertEqual(argv[0], (old if phase == 'baseline' else new) + r'\conest.exe')
+            self.assertIn('--debug-report=' + lab + 'evidence\\' + phase + '.json', argv)
+            self.assertEqual('--debug-name=lab-upgrade' in argv, phase == 'baseline')
+        # A failed upgrade produces no restart. Recovery can still collect
+        # and compare the baseline, but cannot be reported as a passing trial.
+        with self.assertRaisesRegex(ValueError, 'missing startup'):
+            wq.verify(**{**job, 'startups': job['startups'][:1]}, require_exact=True)
+        self.assertEqual(job['baseline'], self.capture())
+        for change in (lambda rows: rows[dr.VAULT].update(sha256=sha('edited')),
+                       lambda rows: rows[dr.KEY].update(identity='f0000000:0000000000009999'),
+                       lambda rows: rows[dr.PROFILE].update(attributes=0x12)):
+            after = self.capture(change=change)
+            self.assertNotEqual(job['baseline'], after)
+            with self.assertRaisesRegex(ValueError, 'package changed'):
+                wq.verify(**{**job, 'baseline_after': after}, require_exact=True)
+
+    def test_exact_package_requires_all_dlls_and_disallows_extra_code(self):
+        self.packages = (exact_package('windows', 12), exact_package('windows', 13))
+        case = self.trial()
+        wq.verify_clone(self.layout, case['baseline'], case['clone'], require_exact=True)
+        self.assertTrue(wq.verify(**case, require_exact=True)['exactPackages'])
+        for change in (lambda rows: rows.pop('plugin.dll'),
+                       lambda rows: rows['plugin.dll'].update(sha256=sha('edited')),
+                       lambda rows: rows.update(other=dict(rows['plugin.dll'], path='other.dll',
+                                                           identity='f0000000:0000000000000abc'))):
+            with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+                self.capture(True, change=change)
+        del self.packages
+        partial = self.capture(True)
+        with self.assertRaises(ValueError):
+            wq.verify_clone(self.layout, case['baseline'], partial)
+        with self.assertRaises(ValueError):
+            wq.verify(**{**case, 'upgraded': partial}, require_exact=True)
+        with self.assertRaises(ValueError):
+            wq.verify(**self.trial(), require_exact=True)
 
     def test_profile_and_package_aliases_include_unlisted_plugins(self):
         base = self.capture()

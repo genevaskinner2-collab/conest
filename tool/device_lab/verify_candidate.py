@@ -29,8 +29,8 @@ MAX_EXPANDED = 1024**3
 # Keep these in sync with the production Dart adapters. Older libraries can
 # trigger compatibility fallbacks and invalidate native performance evidence.
 CORE = {'conest_' + name for name in """
-    build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 saved_recovery_v1
-    cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 block_schedule_v1
+    build_identity_v1 vault_envelope_v1 vault_validation_v1 vault_append_rows_v1 vault_append_rows_v2 saved_recovery_v1
+    scheduled_recovery_v1 cache_inventory_v1 energy_plan_v1 route_retry_ms_v1 block_schedule_v1
     history_digest_v1 history_order_v1 history_service_v1 history_step_v1 history_window_v1
     contact_cursor_v1 contact_held_v1 contact_inbox_space_v1 contact_link_v1
     contact_page_v1 contact_page_v2 contact_roster_v1 sibling_protocols_v1

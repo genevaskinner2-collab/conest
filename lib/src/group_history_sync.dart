@@ -243,6 +243,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<bool> importEvent(
     GroupHistoryEvent event, {
     required String carrierDeviceId,
+    void Function()? validatePublication,
   }) => _serialize(() async {
     if (behind ||
         !await _membership.canForward(
@@ -252,6 +253,9 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         )) {
       throw const FormatException('Unauthorized group history event.');
     }
+    // Both the replica queue and forwarding checks may have suspended.
+    // The journal dispatches its command synchronously on entry.
+    validatePublication?.call();
     final added = await journal.append(event);
     if (added) onImported?.call(event);
     return added;

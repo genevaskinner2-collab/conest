@@ -231,6 +231,11 @@ class TelegramClient extends ChangeNotifier {
   }
 
   final Map<int, List<TgMessage>> _messages = {};
+  // TDLib can send messages before the chat or after its eviction. Reserve
+  // one ordinary window in total, split into opening pages for unseen chats.
+  static const _orphanLimit = 8;
+  static const _orphanPage = maxTelegramMessagesPerChat ~/ _orphanLimit;
+  final _orphanChats = <int>{};
   // Cache complete sets of (chat, message) pairs, including empty sets.
   // Indexes are hints since inserts and trims can shift existing rows.
   static const _trackedFiles = 8;
@@ -764,7 +769,7 @@ class TelegramClient extends ChangeNotifier {
             chat!.lastMessage = list?.lastOrNull;
           }
           _addMessage(message);
-          _relay(message);
+          if (chat != null) _relay(message);
         }
       case 'updateMessageSendFailed':
         final chatId = tdInt(update['chat_id']) ??
@@ -801,6 +806,10 @@ class TelegramClient extends ChangeNotifier {
       value is List ? value.take(256) : const [];
 
   void _onAuthState(Object? state) {
+    // A superseded first getMe never established who owned early rows,
+    // even those already joined by updateNewChat. Confirmed caches still
+    // follow the usual actor check in _afterReady.
+    if (auth == TgAuth.ready && _cachedActor == 0) _clear();
     _drafts.clear();
     _resetListPages();
     _retryChats = null;
@@ -869,6 +878,7 @@ class TelegramClient extends ChangeNotifier {
     _resetListPages();
     chats.clear();
     _fileLocations.clear();
+    _orphanChats.clear();
     _messages.clear();
     _pendingPreview.clear();
     userNames.clear();
@@ -1095,20 +1105,42 @@ class TelegramClient extends ChangeNotifier {
       chats.remove(removed);
       _drafts.remove(removed);
       onNotificationState?.call(removed);
-      _pendingPreview.remove(removed);
-      if (_messages.remove(removed) != null) _fileLocations.clear();
-      _fullyLoaded.remove(removed);
-      _noteHistoryChange(removed);
+      _discardHistory(removed);
     }
     if (chat.kind == TgChatKind.saved && chat.title.isEmpty) {
       chat.title = 'Saved Messages';
     }
     _noteHistoryChange(chat.id);
     _pendingPreview.remove(chat.id);
+    if (_orphanChats.remove(chat.id)) {
+      final window = _messages[chat.id];
+      if (window != null &&
+          window.isNotEmpty &&
+          (chat.lastMessage?.id ?? 0) > window.last.id) {
+        _partialHistory[window] = true;
+      }
+    }
     chats[chat.id] = chat;
     onNotificationState?.call(chat.id);
     if (_earlier?.current == false) _earlier?.close();
     notifyListeners();
+  }
+
+  void _discardHistory(int id) {
+    for (final row in _messages[id] ?? const <TgMessage>[]) {
+      if (_fileLocations.isEmpty) break;
+      _fileChanged(row, null);
+    }
+    _messages.remove(id);
+    _pendingPreview.remove(id);
+    _fullyLoaded.remove(id);
+    _noteHistoryChange(id);
+  }
+
+  void _discardOldestOrphan() {
+    final id = _orphanChats.first;
+    _orphanChats.remove(id);
+    if (!chats.containsKey(id)) _discardHistory(id);
   }
 
   void _relay(TgMessage message) {
@@ -1140,6 +1172,12 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _addMessage(TgMessage message, {bool live = false}) {
+    final known = chats.containsKey(message.chatId);
+    if (!known &&
+        _orphanChats.add(message.chatId) &&
+        _orphanChats.length > _orphanLimit) {
+      _discardOldestOrphan();
+    }
     _noteHistoryChange(message.chatId);
     final pending = _pendingPreview[message.chatId];
     if (pending != null && message.id >= pending) {
@@ -1154,8 +1192,12 @@ class TelegramClient extends ChangeNotifier {
       _fileChanged(null, message);
       list.insert(index, message);
       // Pending outgoing messages are relayed once, when they are sent.
-      if (live && message.sendState == TgSendState.sent) _relay(message);
-      while (list.length > maxTelegramMessagesPerChat) {
+      if (live && known && message.sendState == TgSendState.sent) {
+        _relay(message);
+      }
+      final limit = known ? maxTelegramMessagesPerChat : _orphanPage;
+      while (list.length > limit) {
+        if (!known) _partialHistory[list] = true;
         _fullyLoaded.remove(message.chatId);
         _fileChanged(list.removeAt(0), null);
       }

@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 if __package__:
     from . import linux_qualification as lq
-    from .test_desktop_rollback import build, evidence, sha
+    from .test_desktop_rollback import build, evidence, exact_package, sha
 else:
     import linux_qualification as lq
-    from test_desktop_rollback import build, evidence, sha
+    from test_desktop_rollback import build, evidence, exact_package, sha
 
 dr = lq.desktop
 
@@ -46,6 +46,8 @@ class LinuxQualificationTest(unittest.TestCase):
         self.marker = put(self.base, dr.DESCRIPTOR, json.dumps(dr.portable_descriptor()))
 
     def capture(self, *, candidate=False, seed=False, components=None):
+        if components is None and hasattr(self, 'packages'):
+            components = self.packages[candidate]
         return lq.collect(self.layout, self.layout.candidate if candidate else self.layout.baseline,
                           self.new if candidate else self.old, seed=seed, components=components)
 
@@ -80,6 +82,34 @@ class LinuxQualificationTest(unittest.TestCase):
         for field in ('startups', 'archive_after'):
             with self.assertRaises(ValueError):
                 lq.verify(**{**case, field: [] if field == 'startups' else sha('other')})
+
+    def test_exact_package_binds_every_trial_phase(self):
+        self.packages = (exact_package('linux', 12), exact_package('linux', 13))
+        case = self.trial()
+        lq.verify_clone(self.layout, case['baseline'], case['clone'], require_exact=True)
+        self.assertTrue(lq.verify(**case, require_exact=True)['exactPackages'])
+        del self.packages
+        partial = self.capture(candidate=True)
+        with self.assertRaises(ValueError):
+            lq.verify_clone(self.layout, case['baseline'], partial)
+        with self.assertRaises(ValueError):
+            lq.verify(**{**case, 'restarted': partial}, require_exact=True)
+
+    def test_unexpected_or_changed_initial_files_do_not_become_a_baseline(self):
+        trusted = exact_package('linux', 12)
+        self.capture(seed=True, components=trusted)
+        for package in [exact_package('linux', 13), exact_package('linux', 12, native_mode=0o755),
+                        exact_package('linux', 12, extras=[('missing.so', b'sidecar', 0o644)]),
+                        exact_package('linux', 12, extras=[('empty/', b'', 0o40755)])]:
+            with self.assertRaises(ValueError):
+                self.capture(seed=True, components=package)
+        injected = put(self.base, 'lib/unlisted.so', 'sidecar')
+        with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+            self.capture(seed=True, components=trusted)
+        injected.unlink()
+        put(self.base, 'lib/libconest_native.so', 'change', 0o644)
+        with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+            self.capture(seed=True, components=trusted)
 
     def test_only_declared_copy_roots_are_eligible(self):
         for other in (self.layout.archive, self.layout.evidence, str(self.root),

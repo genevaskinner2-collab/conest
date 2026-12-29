@@ -35,6 +35,7 @@ mod quota;
 mod receipts;
 mod route_lifecycle;
 mod saved_recovery;
+mod scheduled;
 mod settings;
 mod signed_accounts;
 pub mod ratchet;

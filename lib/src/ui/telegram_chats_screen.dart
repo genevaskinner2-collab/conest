@@ -520,6 +520,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
   StreamSubscription<int>? _draftChanges;
   bool _syncingDraft = false;
   bool _busy = false;
+  bool _picking = false;
   final _scroll = ScrollController();
   final _viewportKey = GlobalKey();
   final _stoppingDownloads = <int>{};
@@ -671,7 +672,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
           admitted &&
           widget.canaryFeatures &&
           !_scrolledWhileOpening &&
-          _visible;
+          _routeVisible;
       setState(() {
         _initialUnreadAnchor = positionUnread
             ? client.firstUnreadAnchor(widget.chatId)
@@ -740,7 +741,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
   }
 
   void _scheduleVisible() {
-    if (!_ready || _scheduled || !_current()) return;
+    if (!_ready || _scheduled || _picking || !_current()) return;
     _scheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scheduled = false;
@@ -752,7 +753,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  bool get _visible {
+  bool get _visible => !_picking && _routeVisible;
+
+  bool get _routeVisible {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     return (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
         TickerMode.valuesOf(context).enabled &&
@@ -984,6 +987,19 @@ class _TelegramChatScreenState extends State<_ChatSession>
     await _send(sendAt: sendAt);
   }
 
+  // A native chooser can cover the chat without pushing a Flutter route
+  // or pausing the app. Recheck visibility as soon as it closes, even if
+  // the user cancelled or the selected file is still uploading.
+  Future<T> _withFilePicker<T>(Future<T> Function() choose) async {
+    _picking = true;
+    try {
+      return await choose();
+    } finally {
+      _picking = false;
+      _scheduleVisible();
+    }
+  }
+
   Future<void> _attach() async {
     final client = _client;
     final id = widget.chatId;
@@ -1017,21 +1033,31 @@ class _TelegramChatScreenState extends State<_ChatSession>
         _editing == null &&
         identical(reply, _replyTo);
 
-    _text.addListener(trackCaption);
-    try {
-      await _run(() async {
-        final picked = await FilePicker.pickFiles();
-        if (!mounted || !_current() || picked == null) return;
-        final path = picked.files.single.path;
-        if (path == null || path.isEmpty) return;
-        // A platform result can precede the app's resumed notification.
-        if (!allContainingRoutesCurrent(context)) return;
-        if (!sameDraft() ||
-            (reply != null && !client.hasCurrentTarget(reply))) {
-          _toast(StateError(l10nOf(context).uiNotSentBE2B9D));
-          return;
-        }
-        final saved = identical(client.draftOf(id), _draft) ? _draft : null;
+    final labels = l10nOf(context);
+    Future<void> pickAndSend() async {
+      final FilePickerResult? picked;
+      try {
+        picked = await _withFilePicker(FilePicker.pickFiles);
+      } catch (_) {
+        throw StateError(
+          labels.uiCouldNotOpenFilePicker8FF0C0(labels.uiUnavailable2C9C1F),
+        );
+      }
+      if (!mounted || picked == null || !_current()) return;
+      // A platform result can precede the app's resumed notification.
+      if (!allContainingRoutesCurrent(context)) return;
+      if (!sameDraft() || (reply != null && !client.hasCurrentTarget(reply))) {
+        _toast(StateError(labels.uiNotSentBE2B9D));
+        return;
+      }
+      final path = picked.files.singleOrNull?.path;
+      if (path == null || path.trim().isEmpty) {
+        throw StateError(
+          labels.uiValueLocalFilePathUnavailable217177(labels.uiFile2C3CAF),
+        );
+      }
+      final saved = identical(client.draftOf(id), _draft) ? _draft : null;
+      try {
         await client.sendFile(
           id,
           path,
@@ -1039,8 +1065,24 @@ class _TelegramChatScreenState extends State<_ChatSession>
           caption: caption.trim(),
           replyTo: reply?.id,
         );
-        if (saved == null && sameDraft()) setState(_restoreDraft);
-      });
+      } catch (error) {
+        throw StateError(
+          labels.uiCouldNotSendAttachmentValueEFF771(
+            isTransientNetworkError(error)
+                ? labels.uiServerNotReached62FED2
+                : labels.uiUnavailable2C9C1F,
+          ),
+        );
+      }
+      if (saved == null && sameDraft()) setState(_restoreDraft);
+    }
+
+    _text.addListener(trackCaption);
+    try {
+      await _run(
+        pickAndSend,
+        stillCurrent: () => _visible && identical(chat, client.chats[id]),
+      );
     } finally {
       _text.removeListener(trackCaption);
     }
@@ -1053,9 +1095,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
     if (chat == null) return;
     final bytes = utf8.encode(client.exportChat(widget.chatId));
     try {
-      await FilePicker.saveFile(
-        fileName: 'telegram-chat-${widget.chatId}.json',
-        bytes: bytes,
+      await _withFilePicker(
+        () => FilePicker.saveFile(
+          fileName: 'telegram-chat-${widget.chatId}.json',
+          bytes: bytes,
+        ),
       );
     } catch (error) {
       if (_current() &&
@@ -1412,7 +1456,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final messages = client.messagesOf(widget.chatId);
     if (!_anchorPositioned &&
         _initialUnreadAnchor != null &&
-        (!_visible ||
+        (!_routeVisible ||
             client.firstUnreadAnchor(widget.chatId) != _initialUnreadAnchor)) {
       _initialUnreadAnchor = null;
     }

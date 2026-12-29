@@ -67,7 +67,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import 'activity_counters.dart';
@@ -872,6 +872,8 @@ Future<String> _runDebugRequest(
   // ends) still leaves a report by its deadline.
   Future<void> Function()? writeDeadlineReport;
   Timer? deadlineTimer;
+  DebugBurstDownloads? downloads;
+  var burstExpired = false;
   var expired = false;
   final limit = request.deadline;
   final runClock = isolated && request.what == 'contacts'
@@ -879,6 +881,8 @@ Future<String> _runDebugRequest(
       : null;
   if (limit != null) {
     deadlineTimer = Timer(limit, () {
+      burstExpired = true;
+      downloads?.close();
       if (order != null || runClock != null) {
         expired = true;
         controller.isolatedLabFiles = null;
@@ -1140,6 +1144,7 @@ Future<String> _runDebugRequest(
 
   final ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
     observe();
+    downloads?.poll(step);
     if (request.approve) unawaited(approvePending());
     watchCalls();
   });
@@ -1648,7 +1653,17 @@ Future<String> _runDebugRequest(
       await _callEveryone(controller, step, request, timings);
     }
     if (what == 'burst') {
-      final files = await _burst(controller, step, request.burstFileSizes, only);
+      if (!burstExpired && steps.every((s) => s['ok'] == true)) {
+        downloads = DebugBurstDownloads.start(controller, request, startedAt);
+        if (downloads case final active?) cleanup.add(active.close);
+      }
+      final files = await _burst(
+        controller,
+        step,
+        request.burstFileSizes,
+        only,
+        awaitLargeFiles: downloads != null,
+      );
       progress?.mark(IsolatedMilestone.burstSubmitted);
       await _untilConfirmed(controller, const Duration(minutes: 3), files);
     }
@@ -1746,15 +1761,16 @@ Future<String> _runDebugRequest(
     // A peer can send its done marker before we have even seen its last
     // manifest. Keep receiving within the same linger and run deadlines.
     bool inboundPending() =>
+        downloads?.pending == true ||
         isolated &&
-        (what == 'burst' || what == 'files') &&
-        fixture?.inboundComplete(
-              directAvailable: controller.attachmentAvailableLocally,
-              groupAvailable: (id) =>
-                  controller.groupFileDownloadState(id) ==
-                  GroupFileDownloadState.complete,
-            ) !=
-            true;
+            (what == 'burst' || what == 'files') &&
+            fixture?.inboundComplete(
+                  directAvailable: controller.attachmentAvailableLocally,
+                  groupAvailable: (id) =>
+                      controller.groupFileDownloadState(id) ==
+                      GroupFileDownloadState.complete,
+                ) !=
+                true;
     while (!expired) {
       var remaining = request.linger - linger.elapsed;
       if (runClock != null && limit != null) {
@@ -2028,6 +2044,7 @@ Future<String> _runDebugRequest(
     );
   }
   deadlineTimer?.cancel();
+  downloads?.close();
   ticker.cancel();
   observe();
   // Without this run's own 250 ms ticker, which would cost what is measured.
@@ -2601,6 +2618,218 @@ Future<void> _callEveryone(
   });
 }
 
+typedef _BurstPeer = ({String name, String key, String account});
+
+/// Exercise the same explicit large-file action as the group chat tile.
+/// Only the standard, fresh three-device gate arms this for its two peers.
+/// Never change a download policy, bypass a reserve, or resume a paused file.
+@visibleForTesting
+class DebugBurstDownloads {
+  DebugBurstDownloads._(
+    this.controller,
+    this.request,
+    this.startedAt,
+    this.groupId,
+    this.owner,
+    this._peers,
+  );
+
+  static const size = 50 * 1024 * 1024;
+  final MessengerController controller;
+  final DebugRunRequest request;
+  final DateTime startedAt;
+  final String groupId;
+  final String owner;
+  final Map<String, _BurstPeer> _peers;
+  final _offers = <String, String>{};
+  bool _closed = false;
+  int _accepting = 0;
+
+  static DebugBurstDownloads? start(
+    MessengerController controller,
+    DebugRunRequest request,
+    DateTime startedAt,
+  ) {
+    if (const bool.fromEnvironment('CONEST_ISOLATED_LAB') ||
+        controller.debugBuildId == null ||
+        request.what != 'burst' ||
+        !request._validAccountRun ||
+        !request.approve ||
+        request.deadline == null ||
+        request.expectContacts != 2 ||
+        request.burstFileSizes.where((n) => n == size).length != 1 ||
+        (request.onlyTransport != null &&
+            request.onlyTransport != TransportKind.iroh)) {
+      return null;
+    }
+    final group = controller.groups.singleOrNull;
+    if (group == null) return null;
+    final peers = _roster(controller, group);
+    if (peers == null) return null;
+    final roles = IsolatedLabOrder.values
+        .where((order) => order.roles.last == peers[group.ownerDeviceId]?.name)
+        .firstOrNull
+        ?.roles;
+    if (roles == null) return null;
+    final position = roles.indexOf(request.name ?? '');
+    if (position != request.invites.length ||
+        controller.identity?.displayName != request.name ||
+        request.group != (position == 2 ? 'lab-all' : null) ||
+        request.expectGroup != (position == 2 ? null : 'lab-all')) {
+      return null;
+    }
+    for (final (index, encoded) in request.invites.indexed) {
+      final invite = ContactInvite.tryDecodePayload(encoded);
+      if (invite == null) return null;
+      final peer = peers[invite.deviceId];
+      if (peer == null ||
+          peer.name != roles[index] ||
+          peer.key != invite.signingPublicKeyBase64 ||
+          peer.account != invite.accountId) {
+        return null;
+      }
+    }
+    return DebugBurstDownloads._(
+      controller,
+      request,
+      startedAt,
+      group.groupId,
+      group.ownerDeviceId,
+      peers,
+    );
+  }
+
+  static Map<String, _BurstPeer>? _roster(
+    MessengerController controller,
+    GroupRecord group,
+  ) {
+    final me = controller.identity;
+    final contacts = controller.contacts;
+    if (me == null ||
+        contacts.length != 2 ||
+        group.title != 'lab-all' ||
+        group.localRemovedAt != null ||
+        group.activeMemberDeviceIds.length != 3) {
+      return null;
+    }
+    final pins = <String, _BurstPeer>{
+      me.deviceId: (
+        name: me.displayName,
+        key: me.signingPublicKeyBase64 ?? '',
+        account: me.accountId,
+      ),
+      for (final c in contacts)
+        if (c.canShareOnLink &&
+            c.transportIdentityVerifiedAt != null &&
+            controller.effectiveMaxAttachmentSizeFor(c) >= size)
+          c.deviceId: (
+            name: c.displayName,
+            key: c.signingPublicKeyBase64 ?? '',
+            account: c.accountId,
+          ),
+    };
+    if (pins.length != 3 ||
+        !pins.values
+            .map((p) => p.name)
+            .toSet()
+            .containsAll(IsolatedLabOrder.normal.roles) ||
+        pins.values.map((p) => p.key).toSet().length != 3 ||
+        pins.values.map((p) => p.account).toSet().length != 3) {
+      return null;
+    }
+    for (final id in group.activeMemberDeviceIds) {
+      final pin = pins[id];
+      final profile = group.memberProfileFor(id);
+      if (pin == null ||
+          pin.key.isEmpty ||
+          pin.account.isEmpty ||
+          profile == null ||
+          profile.displayName != pin.name ||
+          profile.accountId != pin.account ||
+          profile.signingPublicKeyBase64 != pin.key) {
+        return null;
+      }
+    }
+    return pins;
+  }
+
+  bool get pending =>
+      !_closed &&
+      (_accepting != 0 ||
+          _offers.length != 2 ||
+          _offers.values.any(
+            (id) =>
+                controller.groupFileDownloadState(id) !=
+                GroupFileDownloadState.complete,
+          ));
+
+  void close() => _closed = true;
+
+  bool _current() {
+    if (_closed) return false;
+    final group = controller.groups.singleOrNull;
+    if (group == null ||
+        group.groupId != groupId ||
+        group.ownerDeviceId != owner ||
+        controller.identity?.displayName != request.name ||
+        !mapEquals(_peers, _roster(controller, group))) {
+      close();
+      return false;
+    }
+    return true;
+  }
+
+  void poll(Future<void> Function(String, Future<Object?> Function()) step) {
+    if (_closed || _offers.length == 2) return;
+    for (final message in controller.messagesForGroup(groupId)) {
+      final file = message.groupFile;
+      if (file == null || file.sizeBytes != size) continue;
+      final peer = _peers[message.senderDeviceId];
+      if (peer == null ||
+          peer.name == request.name ||
+          message.outbound ||
+          message.untrusted ||
+          message.deleted ||
+          message.createdAt.isBefore(startedAt) ||
+          message.conversationId != groupId ||
+          message.recipientDeviceId != groupId ||
+          message.id.isEmpty ||
+          message.groupHistoryClaimed ||
+          message.groupHistoryEventId != message.id ||
+          message.groupHistoryAuthorDeviceId != message.senderDeviceId ||
+          file.fileName != 'lab-$size.bin' ||
+          file.mimeType != 'application/octet-stream' ||
+          file.caption.isNotEmpty ||
+          file.voiceMetadata != null ||
+          _offers.containsKey(message.senderDeviceId) ||
+          _offers.containsValue(message.id)) {
+        continue;
+      }
+      final state = controller.groupFileDownloadState(message.id);
+      if (state == GroupFileDownloadState.checking) continue;
+      _offers[message.senderDeviceId] = message.id;
+      if (state != GroupFileDownloadState.waiting) continue;
+      final preference = controller.groupFilePreference(groupId, message.id);
+      if (preference.accepted || preference.paused) continue;
+      if (!_current()) return;
+      _accepting++;
+      unawaited(
+        step('accept group file ${peer.name} $size', () async {
+          if (!_current()) return null;
+          final latest = controller.groupFilePreference(groupId, message.id);
+          if (latest.accepted || latest.paused ||
+              controller.groupFileDownloadState(message.id) !=
+                  GroupFileDownloadState.waiting) {
+            return null;
+          }
+          await controller.downloadGroupFile(groupId, message.id);
+          return null;
+        }).whenComplete(() => _accepting--),
+      );
+    }
+  }
+}
+
 /// Twenty messages to every chat and lab group, half a second apart (not
 /// waiting for each), then a 1, a 10 and a 50 MB file to each: how long
 /// each took shows in its marks ([_chatReport]).
@@ -2622,8 +2851,9 @@ Future<Set<String>> _burst(
   MessengerController controller,
   _Step step,
   List<int> sizes,
-  TransportKind? only,
-) async {
+  TransportKind? only, {
+  required bool awaitLargeFiles,
+}) async {
   final groupFiles = <String>{};
   final me = controller.identity?.displayName ?? 'lab';
   for (var i = 1; i <= 20; i++) {
@@ -2701,11 +2931,12 @@ Future<Set<String>> _burst(
         );
         // Iroh announcements schedule a later history pull. A premature done
         // can retire the receiver before that pull. Take only successful
-        // publications in this phase, below the automatic download limit.
+        // publications in this phase, with automatic or explicit acceptance.
         final id = publication;
         if (id != null &&
-            only == TransportKind.iroh &&
-            size < GroupFileManifest.onlineAutoDownloadLimit &&
+            (only == TransportKind.iroh &&
+                    size < GroupFileManifest.onlineAutoDownloadLimit ||
+                awaitLargeFiles && size == DebugBurstDownloads.size) &&
             groupFiles.length < DebugFileTimings.maxMessages) {
           groupFiles.add(id);
         }

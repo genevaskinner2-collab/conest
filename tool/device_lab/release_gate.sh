@@ -19,6 +19,8 @@
 # why). The private adapter validates existing lab accounts and the
 # authorized candidate profiles without writing anything on preflight.
 set -uo pipefail
+umask 077
+unset MATRIX_PASSWORD
 
 here=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-quick}
@@ -29,6 +31,21 @@ planned=()
 planning=1
 lab_failures=()
 
+# These values participate in shell arithmetic and must fit the app's parser.
+wait_seconds=${WAIT:-20}
+linger_seconds=${LINGER:-180}
+deadline_seconds=${DEADLINE:-2700}
+# Both plans include calls. Reserve the owner's three one-minute calls,
+# both connection windows, the initial and final waits and two handovers.
+if [[ ! "$wait_seconds" =~ ^(0|[1-9][0-9]{0,2})$ ||
+      ! "$linger_seconds" =~ ^(0|[1-9][0-9]{0,3})$ ||
+      ! "$deadline_seconds" =~ ^[1-9][0-9]{0,4}$ ]] ||
+   (( wait_seconds > 600 || linger_seconds > 3600 ||
+      deadline_seconds < 240 + 4 * wait_seconds )); then
+  echo 'gate FAILED: invalid wait, linger or calls deadline' >&2
+  exit 1
+fi
+
 run_lab() { # label, then env assignments for lab.sh
   local label=$1
   if [ "$planning" = 1 ]; then
@@ -36,20 +53,27 @@ run_lab() { # label, then env assignments for lab.sh
     return 0
   fi
   shift
-  local before run
-  before=$(ls device-lab-reports 2>/dev/null | tail -1)
+  local run
+  run="$(date -u +%Y%m%dT%H%M%SZ)-$BASHPID-${#labels[@]}"
   echo "=== $label $(date -u +%FT%TZ)"
-  local status=0 linger=${LINGER:-180}
+  local status=0 linger=$linger_seconds
   # Answerers start lingering while the owner still has two direct
   # calls, two waits and a group call ahead (220 s before connection time).
   # They finish promptly when all peers have actually signalled completion.
-  if [[ "$label" == *-calls ]] && [ "$linger" -lt 600 ]; then linger=600; fi
+  # Include both 30s connection windows and a minute for the group join.
+  if [[ "$label" == *-calls ]]; then
+    local minimum=$((300 + 2 * wait_seconds))
+    (( minimum >= 600 )) || minimum=600
+    (( linger >= minimum )) || linger=$minimum
+  elif [[ "$label" == deltaChat-* ]] && (( linger < 600 )); then
+    linger=600
+  fi
   env -u ANDROID_CARRIERS -u LINUX_CARRIERS -u WINDOWS_CARRIERS \
-    EXISTING_ACCOUNTS_ONLY=1 \
-    LINGER="$linger" WAIT="${WAIT:-20}" "$@" \
+    EXISTING_ACCOUNTS_ONLY=1 CONEST_LAB_RUN_ID="$run" \
+    LINGER="$linger" WAIT="$wait_seconds" "$@" \
     "$here/lab.sh" >"gate-$label.log" 2>&1 || status=$?
-  run=$(ls device-lab-reports 2>/dev/null | tail -1)
-  if [ "$run" = "$before" ]; then
+  if [[ ! -d "device-lab-reports/$run" || -L "device-lab-reports/$run" ]]; then
+    (( status != 0 )) || status=1
     echo "$label: no reports (see gate-$label.log)"
     labels+=("$label=device-lab-reports/missing-$label")
   else
@@ -62,16 +86,16 @@ run_lab() { # label, then env assignments for lab.sh
 }
 
 alone() { # transport, order, scenario
-  local carriers="" matrix_url="" linger=""
+  local carriers="" matrix_url=""
   case "$1" in
     nostr | tor | reticulum | bitchat) carriers=$1 ;;
     # Mail is paced by its quota (50 a minute shared with receipts, by
     # design): judged on eventual delivery, so the devices stay up longer.
-    deltaChat) carriers=email linger=600 ;;
+    deltaChat) carriers=email ;;
   esac
   [ "$1" = matrix ] && matrix_url=${MATRIX_URL:-http://localhost:${MATRIX_TUNNEL:-8008}}
   run_lab "$1-$2-$3" FRESH=1 ORDER="$2" ONLY="$1" CARRIERS="$carriers" \
-    ${linger:+LINGER=$linger} MATRIX_URL="$matrix_url" RUN="$3"
+    MATRIX_URL="$matrix_url" RUN="$3"
 }
 
 together() { # order, scenario
@@ -110,14 +134,21 @@ scenarios() {
 
 # Generate the preflight from the same cases the live run will dispatch.
 scenarios
-unset MATRIX_PASSWORD
+# Validate before dispatch. The Matrix value used by a single-route run
+# is a public endpoint. Only the private adapter handles login material.
+if ! python3 -I -B "$here/lab_endpoint.py"; then
+  echo 'gate FAILED: invalid public Matrix endpoint or tunnel port' >&2
+  exit 1
+fi
 python3 "$here/gate.py" preflight "$baseline" "${planned[@]}" || exit 1
 helper=${CONEST_LAB_ACCOUNT_HELPER:-}
 if [[ "$helper" != /* || ! -f "$helper" || ! -x "$helper" || -L "$helper" ]] ||
-   ! "$helper" preflight </dev/null >/dev/null 2>&1; then
+   ! trial=$("$helper" preflight </dev/null 2>/dev/null) ||
+   [[ ! "$trial" =~ ^[0-9a-f]{64}$ || "${CONEST_WINDOWS_TRIAL_PIN-$trial}" != "$trial" ]]; then
   echo 'gate FAILED: set CONEST_LAB_ACCOUNT_HELPER to an approved private adapter with existing email and Matrix fixtures for all three devices' >&2
   exit 1
 fi
+export CONEST_WINDOWS_TRIAL_PIN=$trial CONEST_LAB_GATE=1
 planning=0
 scenarios
 

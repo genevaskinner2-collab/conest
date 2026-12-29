@@ -682,11 +682,19 @@ class EmailCarrierChannel
   }
 
   /// Sends [message] (RFC 5322 text) from this account to [to].
-  Future<void> sendMail(List<String> to, String message) async {
+  Future<void> sendMail(
+    List<String> to,
+    String message, {
+    bool Function()? current,
+  }) async {
     if (!_started) throw StateError('The email carrier is stopped.');
     if (to.isEmpty) return;
-    await _paced(
-      () => SmtpSender.send(
+    final generation = _generation;
+    await _paced(() {
+      if (!_started || generation != _generation || !(current?.call() ?? true)) {
+        throw StateError('The mailbox changed while waiting to send.');
+      }
+      return SmtpSender.send(
         host: _config.smtpHost,
         port: _config.smtpPort,
         user: _config.mail,
@@ -697,8 +705,8 @@ class EmailCarrierChannel
         tls: tls,
         connector: _connector,
         message: message,
-      ),
-    );
+      );
+    });
   }
 
   Future<void> _readLoop(int generation) async {

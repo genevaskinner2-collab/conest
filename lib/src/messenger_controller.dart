@@ -195,6 +195,8 @@ import 'transfer/own_device_serve_gate.dart';
 import 'transfer/own_device_sync_policy.dart';
 import 'transfer/relay_blobs.dart';
 import 'transfer/route_lifecycle.dart';
+import 'transfer/scheduled_handoff.dart';
+import 'transfer/scheduled_outbox.dart';
 import 'transfer/route_striper.dart';
 import 'transfer/verified_blocks.dart';
 import 'content_routing.dart';
@@ -1137,7 +1139,7 @@ class MessengerController extends ChangeNotifier {
   /// X-to-cancel; the Send button calls `sendStagedBundle` to commit.
   /// Lives on the controller (not the chat screen state) so navigation
   /// between contacts doesn't lose the staged items.
-  final Map<String, List<StagedAttachment>> _stagedAttachments = {};
+  final Map<String, _StagedBucket> _stagedAttachments = {};
   VaultSnapshot _snapshot = VaultSnapshot.empty();
   // Reset awaits service shutdown while the old identity is still visible.
   // Retire relay work synchronously and never reuse a prior profile's token.
@@ -1360,6 +1362,8 @@ class MessengerController extends ChangeNotifier {
   var _earlyBlobs = _EarlyBlobOffers();
 
   void _invalidateProfileScope() {
+    _stagedAttachments.clear();
+    _retireDelta();
     _retireRetainedProviders();
     _quietChecks.reset();
     _retireLanRefresh();
@@ -6132,68 +6136,202 @@ class MessengerController extends ChangeNotifier {
     return newest;
   }
 
+  ScheduledRecovery _scheduledHandoff(
+    ScheduledEvidence evidence,
+    ChatMessage? row,
+    TransferSession? session, {
+    bool fileVerified = true,
+  }) {
+    final entry = evidence.entry;
+    final binding = entry.recipientBinding;
+    final peer = session == null
+        ? null
+        : contactByDeviceId(entry.conversationId);
+    // Session restoration may retire a queued file after a key change.
+    // Never consume the only other copy based on that provisional handoff.
+    final current =
+        session == null ||
+        (identity != null &&
+            peer != null &&
+            peer.canSendOutbound &&
+            _transferRecipientMatches(session, peer) &&
+            (binding == null ||
+                binding == session.recipientBinding ||
+                binding ==
+                    _transferRecipientBinding(
+                      peer,
+                      account: binding.startsWith('account:'),
+                    )));
+    return evidence.resolve(row, session, consistent: current && fileVerified);
+  }
+
+  /// Only a crash between the outbox commit and schedule retirement needs
+  /// this extra disk read. Regular sends have just hashed the file.
+  Future<bool> _scheduledFileIntact(ScheduledEvidence evidence) async {
+    final descriptor = evidence.message!.attachment!;
+    final session = evidence.session;
+    final root = await _attachmentRoot();
+    Future<bool> verify(String relative) => verifyAttachmentCopy(
+      root,
+      relative,
+      sizeBytes: descriptor.sizeBytes,
+      sha256Base64: descriptor.fileHashBase64,
+    );
+    if (session == null) {
+      // Saved uses the same content cache as received files. A legacy
+      // id-based copy is usable only if the preferred hash path is absent.
+      final key = attachmentStorageKey('sha256:${descriptor.fileHashBase64}');
+      final managed = p.join('cache', key);
+      if (await FileSystemEntity.type(
+            p.join(root.path, managed),
+            followLinks: false,
+          ) ==
+          FileSystemEntityType.notFound) {
+        return verify(p.join('cache', attachmentStorageKey(descriptor.id)));
+      }
+      return verify(managed);
+    }
+    if (!_ownsTransferSpool(session) ||
+        session.sourcePath != null ||
+        session.chatDeviceId != null ||
+        descriptor.protocolVersion != 2 ||
+        jsonEncode(session.attachment.toJson()) !=
+            jsonEncode(descriptor.toJson())) {
+      return false;
+    }
+    final path = p.join(root.path, session.relativePath);
+    if (await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return verify(session.relativePath);
+    }
+    // A receipt can move the spool to cache just before a crash.
+    final contact = _contactByDeviceId(evidence.entry.conversationId);
+    return contact != null &&
+        await _verifiedPromotedSpool(root, session, contact) != null;
+  }
+
   Future<void> _recoverScheduledMessageTransitions() async {
+    final owner = appModeOwner;
+    if (owner == null) return;
+    final source = _snapshot;
+    var pending = ScheduledEvidence.collect(source);
+    if (pending.isEmpty) return;
+    final verified = <ScheduledMessage, ScheduledEvidence>{};
+    for (final item in pending.values) {
+      if (item.entry.conversationKind != ConversationKind.direct.name ||
+          item.message?.attachment == null ||
+          _scheduledHandoff(item, item.message, item.session) !=
+              ScheduledRecovery.committed) {
+        continue;
+      }
+      if (await _scheduledFileIntact(item)) verified[item.entry] = item;
+      if (!identical(owner, appModeOwner)) return;
+    }
+    // A slow file check must not overwrite edits made during unlock or
+    // release the staged copy against a different row or transfer.
+    if (!identical(source.scheduledMessages, _snapshot.scheduledMessages) ||
+        !identical(source.transferSessions, _snapshot.transferSessions) ||
+        !identical(source.conversations, _snapshot.conversations)) {
+      pending = ScheduledEvidence.collect(_snapshot);
+    }
     final entries = [..._snapshot.scheduledMessages];
     final handedOff = <ScheduledMessage>[];
-    var changed = false;
+    final edits = <String, Map<ChatMessage, ChatMessage?>>{};
+    void change(String peer, ChatMessage row, ChatMessage? next) {
+      (edits[peer] ??= Map<ChatMessage, ChatMessage?>.identity())[row] = next;
+    }
+
+    ConversationRecord applyChanges(ConversationRecord chat) {
+      final changes = edits[chat.peerDeviceId];
+      if (changes == null || chat.kind != ConversationKind.direct) return chat;
+      return chat.copyWith(
+        messages: _OwnedChatHistory([
+          for (final row in chat.messages)
+            if (!changes.containsKey(row)) row else ?changes[row],
+        ]),
+      );
+    }
+
+    final preparing = Set<TransferSession>.identity();
+    final stopped = Set<TransferSession>.identity();
     for (var index = 0; index < entries.length; index++) {
       final entry = entries[index];
-      if (entry.state != ScheduledMessageState.sending) continue;
-      final message = _snapshot.conversations
-          .expand((conversation) => conversation.messages)
-          .where((message) => message.id == entry.id && message.outbound)
-          .firstOrNull;
-      final outboundTransfer = _snapshot.transferSessions
-          .where((session) => session.messageId == entry.id)
-          .firstOrNull;
-      final attachmentHandoff =
-          entry.attachmentPath != null &&
-          entry.conversationKind != ConversationKind.group.name &&
-          message != null &&
-          outboundTransfer != null &&
-          outboundTransfer.state != TransferState.preparing &&
-          outboundTransfer.state != TransferState.failed &&
-          outboundTransfer.state != TransferState.canceled;
-      final groupFileWasCommitted =
-          entry.conversationKind == ConversationKind.group.name &&
-          entry.attachmentPath != null &&
-          entry.outgoingMessageId != null &&
-          _groupConversation(entry.conversationId).messages.any(
-            (message) =>
-                message.groupFile != null &&
-                message.id == entry.outgoingMessageId,
-          );
-      final textWasCommitted = entry.attachmentPath == null && message != null;
-      final found =
-          textWasCommitted || attachmentHandoff || groupFileWasCommitted;
-      if (!found &&
-          entry.attachmentPath != null &&
-          entry.conversationKind != ConversationKind.group.name &&
-          message != null) {
-        // The provisional direct bubble is saved before attachment hashing.
-        // It does not mean that handoff to the normal transfer queue finished.
-        _deleteMessage(entry.conversationId, entry.id);
-        if (outboundTransfer != null) {
-          _removeTransferSession(outboundTransfer.id);
-          _outboundRetryTimers.remove(outboundTransfer.id)?.cancel();
-          _closeRemovedOutbound(outboundTransfer.id);
-          _preparationProgressBytes.remove(outboundTransfer.id);
-        }
+      final evidence = pending[entry];
+      if (evidence == null) continue;
+      final checked = verified[entry];
+      final plan = _scheduledHandoff(
+        evidence,
+        evidence.message,
+        evidence.session,
+        fileVerified:
+            entry.conversationKind != ConversationKind.direct.name ||
+            evidence.message?.attachment == null ||
+            evidence.recovery != ScheduledRecovery.committed ||
+            (checked != null &&
+                identical(checked.message, evidence.message) &&
+                identical(checked.session, evidence.session)),
+      );
+      switch (plan) {
+        case ScheduledRecovery.committed:
+          handedOff.add(entry);
+        case ScheduledRecovery.restartPreparation:
+          // An unfinished preparation is not a local deletion. Remove only
+          // this bubble and its exact session, without a history tombstone.
+          change(entry.conversationId, evidence.message!, null);
+          preparing.add(evidence.session!);
+        case ScheduledRecovery.blocked:
+          // Generic transfer restoration runs next. A failed transfer must
+          // not independently send the file around the blocked schedule.
+          final session = evidence.session;
+          final row = evidence.message;
+          if (session != null &&
+              row != null &&
+              row.outbound &&
+              row.senderDeviceId == identity?.deviceId &&
+              row.recipientDeviceId == entry.conversationId &&
+              session.id == row.attachment?.id) {
+            if (session.state != TransferState.canceled) stopped.add(session);
+            if (row.state.awaitsRecipientAck) {
+              change(
+                entry.conversationId,
+                row,
+                row.copyWith(state: DeliveryState.canceled),
+              );
+            }
+          }
+        case ScheduledRecovery.waiting:
+          break;
       }
       entries[index] = entry.copyWith(
-        state: found
-            ? ScheduledMessageState.sent
-            : ScheduledMessageState.waiting,
-        clearFailureReason: true,
+        state: switch (plan) {
+          ScheduledRecovery.committed => ScheduledMessageState.sent,
+          ScheduledRecovery.blocked => ScheduledMessageState.blocked,
+          _ => ScheduledMessageState.waiting,
+        },
+        failureReason: plan == ScheduledRecovery.blocked
+            ? 'Delivery was interrupted. Review this message before retrying.'
+            : null,
+        clearFailureReason: plan != ScheduledRecovery.blocked,
       );
-      changed = true;
-      if (found) handedOff.add(entry);
     }
-    if (changed) {
-      _snapshot = _snapshot.copyWith(scheduledMessages: entries);
-      await _saveSnapshotSilently(notify: false);
-    }
+    _snapshot = _snapshot.copyWith(
+      scheduledMessages: entries,
+      conversations: edits.isEmpty
+          ? null
+          : _snapshot.conversations.map(applyChanges).toList(growable: false),
+      transferSessions: preparing.isEmpty && stopped.isEmpty
+          ? null
+          : [
+              for (final session in _snapshot.transferSessions)
+                if (!preparing.contains(session))
+                  stopped.contains(session)
+                      ? session.copyWith(state: TransferState.canceled)
+                      : session,
+            ],
+    );
+    await _saveSnapshotSilently(notify: false);
     for (final entry in handedOff) {
+      if (!identical(owner, appModeOwner)) return;
       await _deleteScheduledAttachment(entry);
     }
   }
@@ -8312,14 +8450,77 @@ class MessengerController extends ChangeNotifier {
     return json is Map<String, dynamic> ? json : null;
   }
 
+  // A single-mailbox reader can replace deltaChats on an address change
+  // while retaining networkChats. A companion entry survives that rewrite.
+  // Never assign an already bound timeline to a replacement mailbox.
+  bool _deltaHistoryMatches(Map<String, dynamic>? config) {
+    final accounts = _snapshot.carrierAccounts;
+    final binding = accounts['deltaHistoryOwner'];
+    final owner = config?['historyOwner'];
+    if (config == null) {
+      return binding == null &&
+          !accounts.containsKey('deltaChatProfiles') &&
+          !_snapshot.networkChats.containsKey('deltaChat');
+    }
+    if (accounts['deltaChatProfiles']?.containsKey(config['addr']) == true) {
+      return false;
+    }
+    if (binding == null) return !config.containsKey('historyOwner');
+    return owner is String &&
+        owner.isNotEmpty &&
+        binding['id'] == owner &&
+        binding['addr'] == config['addr'];
+  }
+
+  Map<String, Map<String, dynamic>> _boundDeltaAccount(
+    Map<String, dynamic> config,
+  ) {
+    final token = config['historyOwner'] ?? _randomId('mailbox');
+    if (token is! String || token.isEmpty) {
+      throw StateError('The selected Delta Chat mailbox needs recovery.');
+    }
+    return {
+      'deltaChats': {...config, 'historyOwner': token},
+      'deltaHistoryOwner': {'addr': config['addr'], 'id': token},
+    };
+  }
+
   /// Delta Chat chats are on, for the email account they were set up with.
   bool get deltaChatEnabled {
     final config = _deltaConfig;
-    final email = emailCarrierConfig;
-    return config != null &&
-        config['enabled'] == true &&
-        email != null &&
-        config['addr'] == email.mail;
+    if (config == null || config['enabled'] != true ||
+        !_deltaHistoryMatches(config)) {
+      return false;
+    }
+    final email = _snapshot.carrierAccounts[TransportKind.deltaChat.name];
+    if (email == null || config['addr'] != email['mail']) return false;
+    // The carrier replaces this map on every edit and cursor update.
+    // Avoid parsing the mailbox key for every unified inbox row.
+    return _validDeltaMailbox[email] ??=
+        EmailCarrierConfig.fromJson(email) != null;
+  }
+
+  final _validDeltaMailbox = Expando<bool>();
+
+  // A queued action belongs to one open profile and one activation of
+  // its mailbox. Reusing the same address never revives old callbacks.
+  Object _deltaLifetime = Object();
+  Object? _deltaEdit;
+
+  Object? get deltaChatOwner =>
+      appModeOwner != null && deltaChatEnabled ? _deltaLifetime : null;
+
+  bool _deltaCurrent(Object owner) => identical(owner, deltaChatOwner);
+
+  void _retireDelta() {
+    _deltaLifetime = Object();
+    if (voiceMessageService.previewDestinationKey?.startsWith('delta:') == true) {
+      unawaited(voiceMessageService.cancel().catchError((Object _) {}));
+    }
+    _deltaEdit = null;
+    _deltaStarting = null;
+    _deltaProtocol = null;
+    _deltaChatsCache = null;
   }
 
   DeltaProtocol? _deltaProtocol;
@@ -8327,7 +8528,10 @@ class MessengerController extends ChangeNotifier {
   Future<void> _deltaQueue = Future.value();
   (Object?, DeltaChats)? _deltaChatsCache;
 
-  DeltaChats get deltaChats {
+  DeltaChats get deltaChats =>
+      deltaChatOwner != null ? _storedDeltaChats : const DeltaChats();
+
+  DeltaChats get _storedDeltaChats {
     final json = _snapshot.networkChats['deltaChat'];
     final cached = _deltaChatsCache;
     if (cached != null && identical(cached.$1, json)) return cached.$2;
@@ -8355,7 +8559,40 @@ class MessengerController extends ChangeNotifier {
         'uses it.',
       );
     }
-    final existing = _deltaConfig;
+    final original = _deltaConfig;
+    if (!_deltaHistoryMatches(original)) {
+      throw StateError('The previous Delta Chat mailbox needs recovery.');
+    }
+    final owner = appModeOwner;
+    if (owner == null) throw StateError('The profile is no longer active.');
+    final edit = _deltaEdit = Object();
+    bool current() =>
+        identical(edit, _deltaEdit) &&
+        identical(owner, appModeOwner) &&
+        email.mail == emailCarrierConfig?.mail;
+    // Keep the active mailbox in the original fields for older releases.
+    // Rotating the address swaps its key and history in the same snapshot.
+    final previous = _snapshot.carrierAccounts['deltaChatProfiles'];
+    final profiles = <String, dynamic>{...?previous};
+    final changed = original != null && original['addr'] != email.mail;
+    final address = original?['addr'];
+    if (changed && (address is! String || !isPlausibleMailAddress(address) ||
+        profiles.containsKey(address))) {
+      throw StateError('The previous Delta Chat mailbox needs recovery.');
+    }
+    Map<String, dynamic>? restored;
+    Map<String, dynamic>? existing = changed ? null : original;
+    if (changed && profiles.containsKey(email.mail)) {
+      final stored = profiles.remove(email.mail);
+      if (stored is! Map<String, dynamic> ||
+          stored['config'] is! Map<String, dynamic> ||
+          stored['config']['addr'] != email.mail ||
+          stored['chats'] is! Map<String, dynamic>) {
+        throw StateError('The selected Delta Chat mailbox needs recovery.');
+      }
+      existing = stored['config'] as Map<String, dynamic>;
+      restored = stored['chats'] as Map<String, dynamic>;
+    }
     final Map<String, dynamic> config;
     if (existing != null && existing['addr'] == email.mail) {
       config = {...existing, 'enabled': true};
@@ -8368,25 +8605,41 @@ class MessengerController extends ChangeNotifier {
         'tokens': DeltaTokens.create(Random.secure()).toJson(),
       };
     }
+    if (!current()) throw StateError('The mailbox changed during setup.');
+    final networks = {..._snapshot.networkChats};
+    if (changed) {
+      profiles[address as String] = {
+        'config': _deltaConfig!,
+        'chats': networks.remove('deltaChat') ?? <String, dynamic>{},
+      };
+      if (restored != null) networks['deltaChat'] = restored;
+    }
+    _retireDelta();
+    final session = _deltaLifetime;
     _snapshot = _snapshot.copyWith(
-      carrierAccounts: {..._snapshot.carrierAccounts, 'deltaChats': config},
+      carrierAccounts: {
+        ..._snapshot.carrierAccounts,
+        if (changed) 'deltaChatProfiles': profiles,
+        ..._boundDeltaAccount(config),
+      },
+      networkChats: networks,
     );
-    _deltaProtocol = null;
-    _deltaStarting = null;
     await _persist('Delta Chat on.');
-    await _startDeltaChat();
+    if (_deltaCurrent(session)) await _startDeltaChat();
   }
 
   /// Turns Delta Chat chats off; the key and the chats are kept.
   Future<void> disableDeltaChat() async {
     final config = _deltaConfig;
-    _deltaProtocol = null;
-    _deltaStarting = null;
+    _retireDelta();
     if (config == null) return;
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {
         ..._snapshot.carrierAccounts,
-        'deltaChats': {...config, 'enabled': false},
+        if (_deltaHistoryMatches(config))
+          ..._boundDeltaAccount({...config, 'enabled': false})
+        else
+          'deltaChats': {...config, 'enabled': false},
       },
     );
     await _persist('Delta Chat off.');
@@ -8394,28 +8647,31 @@ class MessengerController extends ChangeNotifier {
 
   /// The protocol for the saved key, made once.
   Future<DeltaProtocol?> _startDeltaChat() {
-    if (!deltaChatEnabled) return Future.value(null);
+    final owner = deltaChatOwner;
+    if (owner == null) return Future.value(null);
     return _deltaStarting ??= () async {
       final config = _deltaConfig!;
       try {
         final key = await PgpSecretKey.fromJson(
           config['key'] as Map<String, dynamic>,
         );
+        if (!_deltaCurrent(owner)) return null;
         final protocol = DeltaProtocol(
           key: key,
           self: config['addr'] as String,
           selfName: _snapshot.identity?.displayName,
-          saveFile: _saveDeltaAttachment,
+          saveFile: (file, chat, id, index) =>
+              _saveDeltaAttachment(owner, file, chat, id, index),
           tokens:
               DeltaTokens.fromJson(config['tokens']) ??
               DeltaTokens.create(Random.secure()),
           now: _now,
         );
-        if (deltaChatEnabled) _deltaProtocol = protocol;
+        _deltaProtocol = protocol;
         notifyListeners();
-        return _deltaProtocol;
+        return _deltaCurrent(owner) ? protocol : null;
       } catch (_) {
-        _deltaStarting = null;
+        if (_deltaCurrent(owner)) _deltaStarting = null;
         return null;
       }
     }();
@@ -8428,18 +8684,28 @@ class MessengerController extends ChangeNotifier {
     change, {
     bool retryMailOnSaveFailure = false,
   }) {
+    final owner = deltaChatOwner;
+    if (owner == null) return Future.value(null);
     final result = _deltaQueue.then((_) async {
+      if (!_deltaCurrent(owner)) return null;
       final DeltaProtocol? protocol;
       try {
         protocol = await _startDeltaChat();
+        if (!_deltaCurrent(owner)) return null;
         await flushPendingChanges();
       } catch (_) {
         if (retryMailOnSaveFailure) throw const OtherMailRetryException();
         rethrow;
       }
-      if (protocol == null) return null;
+      if (protocol == null || !_deltaCurrent(owner)) return null;
       final tokens = protocol.tokens;
-      final step = await change(protocol, deltaChats);
+      final before = deltaChats;
+      final step = await change(protocol, before);
+      if (!_deltaCurrent(owner)) return null;
+      if (identical(step.chats, before) && protocol.tokens == tokens &&
+          step.mails.isEmpty && !step.consumed && !step.retry) {
+        return step;
+      }
       try {
         await _saveDeltaChats(
           step.chats,
@@ -8451,7 +8717,8 @@ class MessengerController extends ChangeNotifier {
         }
         rethrow;
       }
-      unawaited(_sendDeltaMails(step.mails));
+      if (!_deltaCurrent(owner)) return null;
+      unawaited(_sendDeltaMails(owner, step.mails));
       return step;
     });
     _deltaQueue = result.then((_) {}, onError: (Object _) {});
@@ -8470,13 +8737,22 @@ class MessengerController extends ChangeNotifier {
     return step?.consumed ?? false;
   }
 
-  Future<void> _sendDeltaMails(List<DeltaOutgoingMail> mails) async {
+  Future<void> _sendDeltaMails(
+    Object owner,
+    List<DeltaOutgoingMail> mails,
+  ) async {
     for (final mail in mails) {
+      if (!_deltaCurrent(owner)) return;
       try {
         final channel = _emailChannel;
         if (channel == null) throw StateError('Email is off.');
-        await channel.sendMail(mail.to, mail.mail);
+        await channel.sendMail(
+          mail.to,
+          mail.mail,
+          current: () => _deltaCurrent(owner) && identical(channel, _emailChannel),
+        );
       } catch (_) {
+        if (!_deltaCurrent(owner)) return;
         final chatKey = mail.chatKey;
         final messageId = mail.messageId;
         if (chatKey != null && messageId != null) {
@@ -8496,11 +8772,15 @@ class MessengerController extends ChangeNotifier {
     final config = _deltaConfig;
     _snapshot = _snapshot.copyWith(
       networkChats: {..._snapshot.networkChats, 'deltaChat': json},
-      carrierAccounts: tokens == null || config == null
+      carrierAccounts: config == null ||
+              (tokens == null && config.containsKey('historyOwner'))
           ? null
           : {
               ..._snapshot.carrierAccounts,
-              'deltaChats': {...config, 'tokens': tokens.toJson()},
+              ..._boundDeltaAccount({
+                ...config,
+                if (tokens != null) 'tokens': tokens.toJson(),
+              }),
             },
     );
     _deltaChatsCache = (json, chats);
@@ -8537,8 +8817,17 @@ class MessengerController extends ChangeNotifier {
       _deltaRequired((protocol, chats) => protocol.send(chats, key, text));
 
   /// Chat [key] read, with read receipts to those who asked.
-  Future<void> markDeltaChatRead(String key) =>
-      _deltaRequired((protocol, chats) => protocol.markRead(chats, key));
+  Future<void> markDeltaChatRead(String key) {
+    final visible = deltaChats.chats[key];
+    return _deltaRequired((protocol, chats) async {
+      // New arrivals can be ahead of this read in the protocol queue.
+      // Let the view acknowledge them after a frame in which they appear.
+      if (visible == null || !identical(visible, chats.chats[key])) {
+        return DeltaStep(chats);
+      }
+      return protocol.markRead(chats, key);
+    });
+  }
 
   Future<void> deleteDeltaChat(String key) => _deltaRequired(
     (_, chats) async => DeltaStep(chats.withoutChat(key, _now().toUtc())),
@@ -10396,6 +10685,8 @@ class MessengerController extends ChangeNotifier {
     }
     final owner = _contactApprovalGeneration;
     final turn = _carrierRegistrationTurns[TransportKind.deltaChat];
+    _retireDelta();
+    _emailChannel = null;
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {
         ..._snapshot.carrierAccounts,
@@ -10408,6 +10699,9 @@ class MessengerController extends ChangeNotifier {
         identical(turn, _carrierRegistrationTurns[TransportKind.deltaChat]) &&
         emailCarrierConfig?.mail == config.mail) {
       await _startEmailCarrier();
+      if (identical(owner, appModeOwner) && deltaChatEnabled) {
+        await _startDeltaChat();
+      }
     }
   }
 
@@ -10441,6 +10735,7 @@ class MessengerController extends ChangeNotifier {
         !identical(turn, _carrierRegistrationTurns[TransportKind.deltaChat])) {
       return;
     }
+    _retireDelta();
     _emailChannel = null;
     _snapshot = _snapshot.copyWith(
       carrierAccounts: {..._snapshot.carrierAccounts}
@@ -10457,19 +10752,25 @@ class MessengerController extends ChangeNotifier {
     final adapter =
         _carrierTransports[TransportKind.deltaChat] ??
         createEmailCarrierAdapter(sealer: carrierSealer, now: _now);
-    final channel = EmailCarrierChannel(
+    late final EmailCarrierChannel channel;
+    bool active() =>
+        identical(channel, _emailChannel) && identical(owner, appModeOwner);
+    channel = EmailCarrierChannel(
       config: config,
       limiter: _limiterFor(TransportKind.deltaChat),
       connector: _mailConnector,
       now: _now,
       log: (line) => appendDebugLog('Email: $line'),
       onFrame: adapter.receiveFrame,
-      onCursor: (validity, uid) => _saveEmailCursor(config.mail, validity, uid),
+      onCursor: (validity, uid) {
+        if (active()) _saveEmailCursor(config.mail, validity, uid);
+      },
       onStatusChanged: notifyListeners,
       onStalls: () => unawaited(_moveFrozenChatmailAccount()),
       readTimeout: emailReadTimeout,
-      onOtherMail: _onOtherMail,
+      onOtherMail: (raw) => active() ? _onOtherMail(raw) : Future.value(false),
       onOtherMailGaveUp: (_) {
+        if (!active()) return;
         recordError(
           'delta',
           'A Delta Chat message could not be saved after several tries and '
@@ -11513,24 +11814,36 @@ class MessengerController extends ChangeNotifier {
       }
       // The chats a device gave up when it joined an account stay readable.
       _archivedMessages.forEach(include);
-      _deltaAttachments.forEach(add);
+      _retainedDeltaAttachments.forEach(add);
       return keys;
     }
 
     // Empty caches need neither filename hashing nor a history-wide index.
     late final cacheAttachmentIds = indexCache();
     final verifiedSizes = <String, int>{};
-    final referencedInternalPaths = <String>{
-      for (final session in _snapshot.transferSessions)
-        if (session.relativePath.isNotEmpty)
-          p.normalize(p.join(root.path, session.relativePath)),
+    // A canceled send may have stopped between saving and removing its
+    // private copy. Do not retain it forever or touch another owner's path.
+    final retiredSpools = <String>{};
+    final referencedInternalPaths = <String>{};
+    for (final session in _snapshot.transferSessions) {
+      if (session.relativePath.isEmpty) continue;
+      final path = p.normalize(p.join(root.path, session.relativePath));
+      if (session.state == TransferState.canceled &&
+          session.recipientBinding != null &&
+          _ownsTransferSpool(session)) {
+        retiredSpools.add(path);
+      } else {
+        referencedInternalPaths.add(path);
+      }
+    }
+    referencedInternalPaths.addAll({
       for (final entry in _snapshot.scheduledMessages)
         if (entry.state != ScheduledMessageState.sent &&
             entry.state != ScheduledMessageState.canceled &&
             entry.attachmentPath != null &&
             entry.attachmentPath!.isNotEmpty)
           p.normalize(p.join(root.path, entry.attachmentPath!)),
-    };
+    });
 
     await _copyFromLegacyAttachmentRoot(
       root, cacheDir, () => cacheAttachmentIds.keys, current,
@@ -11583,6 +11896,7 @@ class MessengerController extends ChangeNotifier {
         // message the vault had not saved yet when the app last stopped.
         final recent =
             !keep &&
+            !retiredSpools.contains(normalized) &&
             !basename.endsWith('.tmp') &&
             await entity
                 .lastModified()
@@ -11637,7 +11951,7 @@ class MessengerController extends ChangeNotifier {
 
     final retainedSessions = <TransferSession>[];
     var restoredSessionsChanged = false;
-    for (final session in _snapshot.transferSessions) {
+    for (var session in _snapshot.transferSessions) {
       if (!current()) return;
       if (session.state == TransferState.canceled) {
         retainedSessions.add(session);
@@ -11671,6 +11985,63 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (session.direction == TransferDirection.outbound) {
+        final row = _messageById(peerId, session.messageId);
+        // A linked chat may contain another device's outgoing message.
+        // Leave its durable copy intact. This device cannot resume its
+        // send, including on legacy snapshots without a recipient pin.
+        if (row != null &&
+            row.outbound &&
+            row.senderDeviceId != identity?.deviceId &&
+            session.state != TransferState.completed) {
+          _locallyAvailableAttachments.remove(session.id);
+          if (row.attachment?.id == session.id &&
+              row.state.awaitsRecipientAck) {
+            _updateMessageState(
+              peerId,
+              session.messageId,
+              DeliveryState.failed,
+            );
+            restoredSessionsChanged = true;
+          }
+          if (session.state != TransferState.failed) {
+            session = session.copyWith(
+              state: TransferState.failed,
+              lastError: 'This transfer belongs to another device.',
+              updatedAt: _now().toUtc(),
+            );
+            restoredSessionsChanged = true;
+          }
+          retainedSessions.add(session);
+          continue;
+        }
+        if (session.recipientBinding == null &&
+            session.state != TransferState.completed &&
+            session.peerDeviceIds.length == 1 &&
+            contact.canComposeOutbound &&
+            row != null && row.outbound && !row.deleted &&
+            row.recipientDeviceId == contact.deviceId &&
+            row.attachment?.id == session.id &&
+            row.attachment?.fileHashBase64 == session.attachment.fileHashBase64) {
+          // A legacy send has no historical key binding. Keep its original
+          // resume rules, then pin this first verified contact for later runs.
+          session = session.copyWith(
+            recipientBinding: _transferRecipientBinding(contact),
+          );
+          restoredSessionsChanged = true;
+        }
+        if (!_transferRecipientMatches(session, contact)) {
+          // A replacement may reuse an address. Never release an earlier
+          // transfer or its retained relay copy to the replacement.
+          if (_messageById(peerId, session.messageId)?.attachment?.id ==
+              session.id) {
+            _updateMessageState(peerId, session.messageId, DeliveryState.canceled);
+          }
+          retainedSessions.add(session.copyWith(state: TransferState.canceled));
+          restoredSessionsChanged = true;
+          await _reclaimRetiredSpool(session, current, directory: root);
+          if (!current()) return;
+          continue;
+        }
         var sourcePath = session.sourceKind == TransferSourceKind.originalPath
             ? session.sourcePath
             : p.join(root.path, session.relativePath);
@@ -11722,8 +12093,8 @@ class MessengerController extends ChangeNotifier {
           continue;
         }
         final outboundState = _OutboundAttachmentState(
+          recipient: contact,
           messageId: session.messageId,
-          peerDeviceId: peerId,
           sourcePath: sourcePath,
           promoted: promoted,
           sourceKind: session.sourceKind,
@@ -11855,6 +12226,9 @@ class MessengerController extends ChangeNotifier {
       conversation.messages.forEach(remember);
     }
     _archivedMessages.forEach(remember);
+    for (final file in _retainedDeltaAttachments) {
+      hashes.putIfAbsent(file.id, () => file.fileHashBase64);
+    }
     final existing = _snapshot.attachmentCacheReferences;
     final retained = existing
         .where((entry) => hashes.containsKey(entry.attachmentId))
@@ -11863,7 +12237,7 @@ class MessengerController extends ChangeNotifier {
     final known = {for (final record in retained) record.attachmentId};
     for (final id in _locallyAvailableAttachments) {
       if (known.contains(id)) continue;
-      final hash = hashes[id] ?? _deltaAttachmentDescriptorFor(id)?.fileHashBase64;
+      final hash = hashes[id];
       if (hash == null || hash.isEmpty) continue;
       retained.add(AttachmentCacheReference(
         attachmentId: id,
@@ -14527,6 +14901,9 @@ class MessengerController extends ChangeNotifier {
       for (final contact in _snapshot.contacts)
         if (contact.accountAnchorDeviceId == deviceId) contact.deviceId,
     };
+    for (final id in leaving) {
+      _stagedAttachments.remove(id);
+    }
     if (_carriedPairs.isNotEmpty || _snapshot.pendingForwards.isNotEmpty ||
         _forwardReturnPaths.isNotEmpty) {
       _withdrawForwards(leaving.contains, destinations: true);
@@ -15675,7 +16052,7 @@ class MessengerController extends ChangeNotifier {
   /// Returns the contact identified by [deviceId] when it exists. Public
   /// for the conversation UI which needs to look up the predecessor by id.
   ContactRecord? contactByDeviceId(String deviceId) =>
-      _contactByDeviceId(deviceId);
+      _indexedContactByDeviceId(deviceId) ?? _contactByDeviceId(deviceId);
 
   /// Confirms that a `pendingVerification` contact is the legitimate
   /// reinstall of its predecessor. Lifts the hard block, drains held
@@ -16203,6 +16580,7 @@ class MessengerController extends ChangeNotifier {
   /// message.
   Future<void> _saveAttachment(
     StagedAttachment source, {
+    required bool Function() current,
     String caption = '',
     String? albumId,
     VoiceMessageMetadata? voiceMetadata,
@@ -16213,13 +16591,60 @@ class MessengerController extends ChangeNotifier {
       throw ArgumentError('Cannot save an empty file.');
     }
     final attachmentId = _randomId('att');
+    final key = await SecretKeyData.random(length: 32).extractBytes();
+    if (!current()) return;
     final prepared = await _prepareOutboundAttachmentSource(
+      current: current,
       // The user's own archive keeps what the file says.
       cleanMetadata: false,
       attachmentId: attachmentId,
       source: source,
       allowOriginalFallback: false,
     );
+    // Finish private I/O before exposing a row or syncing it to other devices.
+    // The shared content cache must never be rolled back by a stale writer.
+    Uint8List? bytes;
+    var moved = false;
+    try {
+      if (!current()) return;
+      final cache = await _attachmentCacheFile(
+        attachmentId,
+        knownHash: prepared.fileHashBase64,
+      );
+      if (!current()) return;
+      final spooled = File(prepared.path);
+      if (prepared.sizeBytes <= 8 * 1024 * 1024) {
+        bytes = await spooled.readAsBytes();
+      }
+      // A retry can find the damaged cache entry that caused recovery
+      // to retain the staged copy. Only reuse verified content.
+      final root = await _attachmentRoot();
+      final type = await FileSystemEntity.type(cache.path, followLinks: false);
+      if ((type != FileSystemEntityType.file &&
+              type != FileSystemEntityType.notFound) ||
+          !p.equals(
+            await cache.parent.resolveSymbolicLinks(),
+            p.join(await root.resolveSymbolicLinks(), 'cache'),
+          )) {
+        throw StateError('Saved file storage is unavailable.');
+      }
+      final reusable =
+          type == FileSystemEntityType.file &&
+          await verifyAttachmentCopy(
+            root,
+            p.join('cache', p.basename(cache.path)),
+            sizeBytes: prepared.sizeBytes,
+            sha256Base64: prepared.fileHashBase64,
+          );
+      if (!current()) return;
+      if (!reusable) {
+        await spooled.rename(cache.path);
+        moved = true;
+      }
+    } finally {
+      if (!moved) await _discardPrivateSpool(attachmentId, prepared);
+    }
+    if (!current()) return;
     final createdAt = _now().toUtc();
     final descriptor = AttachmentDescriptor(
       id: attachmentId,
@@ -16232,9 +16657,7 @@ class MessengerController extends ChangeNotifier {
           (prepared.sizeBytes + _lanAttachmentChunkSize - 1) ~/
           _lanAttachmentChunkSize,
       fileHashBase64: prepared.fileHashBase64,
-      encryptionKeyBase64: base64Encode(
-        await SecretKeyData.random(length: 32).extractBytes(),
-      ),
+      encryptionKeyBase64: base64Encode(key),
       protocolVersion: 2,
       noncePrefixBase64: base64Encode(
         List<int>.generate(16, (_) => Random.secure().nextInt(256)),
@@ -16262,22 +16685,8 @@ class MessengerController extends ChangeNotifier {
         albumId: albumId,
       ),
     );
-    // The cache is named by content, so a file saved twice is stored once.
-    final cache = await _attachmentCacheFile(attachmentId);
-    final spooled = File(prepared.path);
-    if (await cache.exists()) {
-      if (prepared.sourceKind == TransferSourceKind.privateSpool) {
-        await spooled.delete().catchError((Object _) => spooled);
-      }
-    } else if (prepared.sourceKind == TransferSourceKind.privateSpool) {
-      await spooled.rename(cache.path);
-    } else {
-      await spooled.copy(cache.path);
-    }
     _locallyAvailableAttachments.add(attachmentId);
-    if (prepared.sizeBytes <= 8 * 1024 * 1024) {
-      _assembledAttachments[attachmentId] = await cache.readAsBytes();
-    }
+    if (bytes != null) _assembledAttachments[attachmentId] = bytes;
     if (source.poster case final poster? when poster.isNotEmpty) {
       _videoPosters[attachmentId] = poster;
     }
@@ -16315,7 +16724,12 @@ class MessengerController extends ChangeNotifier {
       );
     }
 
+    final owner = appModeOwner;
     final attached = await _previewToSend(linkPreview, trimmed);
+    if (owner == null || !identical(owner, appModeOwner) ||
+        (outgoingMessageId != null && _acceptedFileRecipient(contact) == null)) {
+      throw StateError('The message destination changed.');
+    }
     final message = ChatMessage(
       id: outgoingMessageId ?? _randomId('msg'),
       conversationId: _crypto.conversationIdFor(contact.deviceId),
@@ -16646,9 +17060,19 @@ class MessengerController extends ChangeNotifier {
     String? outgoingMessageId,
   }) async {
     final me = _requireIdentity();
+    final owner = appModeOwner;
+    bool current() => owner != null &&
+        identical(owner, appModeOwner) &&
+        identity?.deviceId == me.deviceId &&
+        identity?.accountId == me.accountId &&
+        identity?.publicKeyBase64 == me.publicKeyBase64 &&
+        identity?.signingPublicKeyBase64 == me.signingPublicKeyBase64 &&
+        _attachmentRecipientCurrent(contact);
+    if (!current()) throw StateError('Attachment recipient changed.');
     if (contact.deviceId == me.deviceId) {
       await _saveAttachment(
         source,
+        current: current,
         caption: caption,
         albumId: albumId,
         voiceMetadata: voiceMetadata,
@@ -16712,6 +17136,7 @@ class MessengerController extends ChangeNotifier {
         ? _directChunkSizeFor(contact)
         : _effectiveChunkSizeFor(contact);
     final chunkCount = (source.sizeBytes + chunkSize - 1) ~/ chunkSize;
+    final recipientBinding = _transferRecipientBinding(contact);
     final attachmentKey = SecretKeyData.random(length: 32);
     final noncePrefix = Uint8List.fromList(
       List<int>.generate(16, (_) => Random.secure().nextInt(256)),
@@ -16742,6 +17167,7 @@ class MessengerController extends ChangeNotifier {
       createdAt: createdAt,
     );
 
+    if (!current()) return;
     var message = ChatMessage(
       id: outgoingMessageId ?? _randomId('msg'),
       conversationId: _crypto.conversationIdFor(contact.deviceId),
@@ -16760,6 +17186,7 @@ class MessengerController extends ChangeNotifier {
       TransferSession(
         id: attachmentId,
         attachment: provisionalDescriptor,
+        recipientBinding: recipientBinding,
         peerDeviceIds: <String>[contact.deviceId],
         state: TransferState.preparing,
         completedChunks: const <int>[],
@@ -16773,12 +17200,41 @@ class MessengerController extends ChangeNotifier {
         lanOnly: forceLanOnly,
       ),
     );
-    await _saveSnapshotSilently(notify: true);
-    if (_canceledTransferPreparations.remove(attachmentId)) return;
+    bool ownsRow() {
+      final row = _messageById(contact.deviceId, message.id);
+      return row != null && !row.deleted &&
+          row.state != DeliveryState.canceled &&
+          row.attachment?.id == attachmentId;
+    }
+
+    bool preparing() => current() &&
+        !_canceledTransferPreparations.contains(attachmentId) &&
+        _transferSessionById(attachmentId)?.state == TransferState.preparing &&
+        ownsRow();
+
+    Future<void> discardPreparation() async {
+      if (!identical(owner, appModeOwner)) return;
+      final session = _transferSessionById(attachmentId);
+      if (session?.state == TransferState.canceled) return;
+      if (ownsRow()) {
+        _deleteMessage(contact.deviceId, message.id);
+      } else if (session?.state == TransferState.preparing) {
+        _removeTransferSession(attachmentId);
+      } else {
+        return;
+      }
+      await _saveSnapshotSilently(notify: true);
+    }
 
     final _PreparedAttachmentSource prepared;
     try {
+      await _saveSnapshotSilently(notify: true);
+      if (!preparing()) {
+        await discardPreparation();
+        return;
+      }
       prepared = await _prepareOutboundAttachmentSource(
+        current: preparing,
         cleanMetadata: cleanMetadata,
         attachmentId: attachmentId,
         source: source,
@@ -16786,47 +17242,27 @@ class MessengerController extends ChangeNotifier {
         preferOriginalSource: debugUseSourceInPlace,
         labSource: labSource,
         onProgress: (bytes) {
+          if (!current() || _canceledTransferPreparations.contains(attachmentId)) {
+            return;
+          }
           _preparationProgressBytes[attachmentId] = bytes;
-          // Hash/copy progress can arrive for every worker read. Keep the
-          // 100 ms progress cadence local to transfer widgets; rebuilding the
-          // whole conversation shell while staging a large file causes the
-          // visible freezes reported during preparation.
+          // Keep the 100 ms cadence local to transfer widgets.
           _notifyTransferProgress();
         },
       );
-    } catch (_) {
-      _preparationProgressBytes.remove(attachmentId);
-      if (_canceledTransferPreparations.remove(attachmentId)) {
-        _setTransferSessionState(attachmentId, TransferState.canceled);
-        _updateMessageState(
-          contact.deviceId,
-          message.id,
-          DeliveryState.canceled,
-        );
-        await _saveSnapshotSilently(notify: true);
+      if (!preparing()) {
+        await _discardPrivateSpool(attachmentId, prepared);
+        await discardPreparation();
         return;
       }
-      _removeTransferSession(attachmentId);
-      _deleteMessage(contact.deviceId, message.id);
-      await _saveSnapshotSilently(notify: true);
+    } catch (_) {
+      final stale = !preparing();
+      await discardPreparation();
+      if (stale) return;
       rethrow;
-    }
-    _preparationProgressBytes.remove(attachmentId);
-    if (_canceledTransferPreparations.remove(attachmentId)) {
-      if (prepared.sourceKind == TransferSourceKind.privateSpool) {
-        try {
-          final root = await _attachmentRoot();
-          final path = p.normalize(p.absolute(prepared.path));
-          if (isContainedPath(root.path, path)) {
-            final file = File(path);
-            if (await file.exists()) await file.delete();
-          }
-        } catch (_) {}
-      }
-      _setTransferSessionState(attachmentId, TransferState.canceled);
-      _updateMessageState(contact.deviceId, message.id, DeliveryState.canceled);
-      await _saveSnapshotSilently(notify: true);
-      return;
+    } finally {
+      _preparationProgressBytes.remove(attachmentId);
+      _canceledTransferPreparations.remove(attachmentId);
     }
     _locallyAvailableAttachments.add(attachmentId);
     final descriptor = AttachmentDescriptor(
@@ -16854,8 +17290,8 @@ class MessengerController extends ChangeNotifier {
     // The account's other devices show it too (and fetch it from here).
     if (debugTest == null) _syncSentMessage(contact.deviceId, message);
     final outboundState = _OutboundAttachmentState(
+      recipient: contact,
       messageId: message.id,
-      peerDeviceId: contact.deviceId,
       sourcePath: prepared.path,
       sourceKind: prepared.sourceKind,
       descriptor: descriptor,
@@ -16880,6 +17316,7 @@ class MessengerController extends ChangeNotifier {
       TransferSession(
         id: attachmentId,
         attachment: descriptor,
+        recipientBinding: recipientBinding,
         peerDeviceIds: <String>[contact.deviceId],
         state: requiresLan && !_hasUsableLargeDirectTransport(contact)
             ? TransferState.waitingForLan
@@ -16902,6 +17339,12 @@ class MessengerController extends ChangeNotifier {
     );
     _markRuntimeActivity();
     await _saveSnapshotSilently(notify: true);
+
+    if (!identical(_outboundAttachments[attachmentId], outboundState)) return;
+    if (!current() || !ownsRow()) {
+      await discardPreparation();
+      return;
+    }
 
     // Let one small image/file proceed beside the current transfer. A
     // smaller stalled attachment must not block later photos, and the
@@ -17162,7 +17605,50 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
+  bool _ownsTransferSpool(TransferSession session) =>
+      session.direction == TransferDirection.outbound &&
+      session.sourceKind == TransferSourceKind.privateSpool &&
+      session.relativePath ==
+          p.join('spool', '${attachmentStorageKey(session.id)}.bin');
+
+  Future<void> _reclaimRetiredSpool(
+    TransferSession session,
+    bool Function() current, {
+    Directory? directory,
+  }) async {
+    if (!current()) return;
+    _locallyAvailableAttachments.remove(session.id);
+    _assembledAttachments.remove(session.id);
+    _videoPosters.remove(session.id);
+    // A promoted source can point to shared cached content.
+    if (!_ownsTransferSpool(session)) return;
+    try {
+      final root = directory ?? await _attachmentRoot();
+      final file = File(p.join(root.path, session.relativePath));
+      if (await file.exists() && current()) await file.delete();
+    } on FileSystemException {
+      // Removing a contact can reclaim the same private spool concurrently.
+    }
+  }
+
+  Future<void> _discardPrivateSpool(
+    String id,
+    _PreparedAttachmentSource prepared,
+  ) async {
+    // An original file or an in-place diagnostic belongs to the caller.
+    if (prepared.sourceKind != TransferSourceKind.privateSpool ||
+        prepared.relativePath != p.join('spool', '${attachmentStorageKey(id)}.bin')) {
+      return;
+    }
+    try {
+      await File(prepared.path).delete();
+    } on FileSystemException {
+      // Concurrent removal may have already reclaimed this file.
+    }
+  }
+
   Future<_PreparedAttachmentSource> _prepareOutboundAttachmentSource({
+    required bool Function() current,
     bool cleanMetadata = true,
     required String attachmentId,
     required StagedAttachment source,
@@ -17210,6 +17696,7 @@ class MessengerController extends ChangeNotifier {
       );
     }
     final capacity = await _storageCapacityProvider(root.path);
+    if (!current()) throw StateError('Attachment preparation expired.');
     if (labSource != null && !labSource.hasRoom(capacity)) {
       throw AttachmentSpoolException('Insufficient measured isolated fixture space.');
     }
@@ -17225,6 +17712,7 @@ class MessengerController extends ChangeNotifier {
           temporary.path,
           onProgress: onProgress,
         );
+        if (!current()) throw StateError('Attachment preparation expired.');
         if (cleanMetadata && removesFileMetadata) {
           switch (await MediaSanitizer.sanitizeFile(temporary.path)) {
             case SanitizeStatus.cleaned:
@@ -17243,6 +17731,8 @@ class MessengerController extends ChangeNotifier {
               break;
           }
         }
+        if (!current()) throw StateError('Attachment preparation expired.');
+        final modified = await temporary.lastModified();
         await temporary.rename(target.path);
         return _PreparedAttachmentSource(
           path: target.path,
@@ -17250,7 +17740,7 @@ class MessengerController extends ChangeNotifier {
           sourceKind: TransferSourceKind.privateSpool,
           sizeBytes: digest.sizeBytes,
           fileHashBase64: digest.sha256Base64,
-          sourceModifiedAt: await target.lastModified(),
+          sourceModifiedAt: modified,
         );
       } catch (error) {
         spoolError = error;
@@ -17259,6 +17749,7 @@ class MessengerController extends ChangeNotifier {
         } catch (_) {}
       }
     }
+    if (!current()) throw StateError('Attachment preparation expired.');
     final metadataFailed = spoolError is _MetadataNotRemoved;
     final metadataPartial =
         spoolError is _MetadataNotRemoved && spoolError.partial;
@@ -17431,6 +17922,7 @@ class MessengerController extends ChangeNotifier {
   ) {
     final primaryId = _activeOutboundByContact[contact.deviceId];
     if (primaryId == null ||
+        _acceptedFileRecipient(state.recipient) == null ||
         state.paused ||
         primaryId == state.descriptor.id ||
         state.descriptor.sizeBytes > _outboundSmallFileFastLaneBytes ||
@@ -17458,6 +17950,11 @@ class MessengerController extends ChangeNotifier {
   void _pumpOutboundQueue(ContactRecord contact) {
     final queue = _outboundQueueByContact[contact.deviceId];
     if (queue == null || queue.isEmpty) return;
+    // Keep pending requests queued. Acceptance pumps both lanes with the
+    // latest contact, including acceptance while the copy was in progress.
+    final accepted = _indexedContactByDeviceId(contact.deviceId);
+    if (accepted == null || !accepted.canSendOutbound) return;
+    contact = accepted;
     final now = DateTime.now().toUtc();
     final primaryActive = _activeOutboundByContact.containsKey(
       contact.deviceId,
@@ -17523,13 +18020,58 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final descriptor = state.descriptor;
+    final owner = appModeOwner;
+    bool ownsState() => owner != null &&
+        identical(owner, appModeOwner) &&
+        identical(_outboundAttachments[descriptor.id], state);
+
+    bool valid() => ownsState() &&
+        !state.paused &&
+        _isActiveOutbound(contact.deviceId, descriptor.id) &&
+        _acceptedFileRecipient(state.recipient) != null &&
+        _attachmentRecipientCurrent(contact);
+
+    Future<void> retireIfReplaced() async {
+      if (!ownsState() || _attachmentRecipientCurrent(state.recipient)) return;
+      final session = _transferSessionById(descriptor.id);
+      state.retainedTrial?.cancel();
+      _outboundRetryTimers.remove(descriptor.id)?.cancel();
+      _dropLeftBlobs(descriptor.id);
+      _outboundAttachments.remove(descriptor.id);
+      _clearActiveOutbound(contact.deviceId, descriptor.id);
+      _setTransferSessionState(descriptor.id, TransferState.canceled, notify: false);
+      if (_messageById(contact.deviceId, state.messageId)?.attachment?.id ==
+          descriptor.id) {
+        _updateMessageState(contact.deviceId, state.messageId, DeliveryState.canceled);
+      }
+      final closing = state.closeFile().catchError((Object error) {
+        appendDebugLog('Retiring an attachment failed: ${error.runtimeType}');
+      });
+      await _saveSnapshotSilently(notify: true);
+      await closing;
+      if (session != null) {
+        await _reclaimRetiredSpool(session, () => identical(owner, appModeOwner));
+      }
+      if (!identical(owner, appModeOwner)) return;
+      final live = _indexedContactByDeviceId(contact.deviceId);
+      if (live != null) _pumpOutboundQueue(live);
+    }
+
+    if (!ownsState()) return;
+    final accepted = _acceptedFileRecipient(state.recipient);
+    if (accepted != null) contact = accepted;
     final message = _messageById(contact.deviceId, state.messageId);
-    if (message == null) {
+    if (message == null || message.deleted ||
+        message.attachment?.id != descriptor.id) {
       // Parent ChatMessage was deleted between enqueue + dispatch.
       _outboundRetryTimers.remove(descriptor.id)?.cancel();
       _closeRemovedOutbound(descriptor.id);
       _clearActiveOutbound(contact.deviceId, descriptor.id);
       _pumpOutboundQueue(contact);
+      return;
+    }
+    if (!valid()) {
+      await retireIfReplaced();
       return;
     }
     try {
@@ -17559,7 +18101,15 @@ class MessengerController extends ChangeNotifier {
         }),
         createdAt: message.createdAt,
       );
+      void check() {
+        if (!valid()) {
+          throw const TransportSendCancelled('Attachment recipient changed.');
+        }
+      }
+
+      check();
       final route = await _deliverToContact(
+        beforeHandoff: check,
         contact: contact,
         recipientDeviceId: contact.deviceId,
         envelope: envelope,
@@ -17570,7 +18120,8 @@ class MessengerController extends ChangeNotifier {
             ? {TransportKind.iroh}
             : null,
       );
-      if (_disposed || !identical(_outboundAttachments[descriptor.id], state)) {
+      if (!valid()) {
+        await retireIfReplaced();
         return;
       }
       _updateMessageState(
@@ -17595,7 +18146,8 @@ class MessengerController extends ChangeNotifier {
             route.kind == PeerRouteKind.relay,
       );
     } catch (error) {
-      if (_disposed || !identical(_outboundAttachments[descriptor.id], state)) {
+      if (!valid()) {
+        await retireIfReplaced();
         return;
       }
       state.retainedTrial?.cancel();
@@ -18656,13 +19208,15 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  Future<File> _attachmentCacheFile(String attachmentId) async {
+  Future<File> _attachmentCacheFile(
+    String attachmentId, {
+    String? knownHash,
+  }) async {
     final root = await _attachmentRoot();
     final cache = Directory(p.join(root.path, 'cache'));
     if (!await cache.exists()) await cache.create(recursive: true);
     final legacy = File(p.join(cache.path, attachmentStorageKey(attachmentId)));
-    final descriptor = attachmentDescriptorFor(attachmentId);
-    final hash = descriptor?.fileHashBase64;
+    final hash = knownHash ?? attachmentDescriptorFor(attachmentId)?.fileHashBase64;
     if (hash == null || hash.isEmpty) return legacy;
     final managed = File(
       p.join(cache.path, attachmentStorageKey('sha256:$hash')),
@@ -18686,7 +19240,7 @@ class MessengerController extends ChangeNotifier {
         }
       }
     }
-    references += _deltaAttachments
+    references += _retainedDeltaAttachments
         .where((a) => a.fileHashBase64 == fileHashBase64)
         .length;
     for (final message in _archivedMessages) {
@@ -18753,17 +19307,27 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<void> evictAttachment(String attachmentId) async {
+    final owner = appModeOwner;
+    if (owner == null) throw StateError('The profile is no longer active.');
+    final before = _snapshot;
+    final mailbox = _deltaLifetime;
     final descriptor = attachmentDescriptorFor(attachmentId);
     if (descriptor == null) return;
+    final hash = descriptor.fileHashBase64;
     final sameContent = <String>{
-      for (final conversation in _snapshot.conversations)
-        for (final message in conversation.messages)
-          if (message.attachment?.fileHashBase64 == descriptor.fileHashBase64)
-            message.attachment!.id,
+      attachmentId,
+      if (hash.isNotEmpty) ...[
+        for (final conversation in _snapshot.conversations)
+          for (final message in conversation.messages)
+            if (message.attachment?.fileHashBase64 == hash) message.attachment!.id,
+        for (final file in _retainedDeltaAttachments)
+          if (file.fileHashBase64 == hash) file.id,
+      ],
     };
     final protected = _snapshot.attachmentCacheReferences.any(
       (entry) =>
-          sameContent.contains(entry.attachmentId) &&
+          (sameContent.contains(entry.attachmentId) ||
+              (hash.isNotEmpty && entry.fileHashBase64 == hash)) &&
           (entry.keepOffline || entry.explicitlySaved),
     );
     final active = _snapshot.transferSessions.any(
@@ -18798,8 +19362,32 @@ class MessengerController extends ChangeNotifier {
         'This attachment still has an active transfer session ($activeStates).',
       );
     }
-    final cache = await _attachmentCacheFile(attachmentId);
-    if (await cache.exists()) await cache.delete();
+    // Resolve the original file without migrating it. A shared hash may
+    // have been pinned while the filesystem operations were in flight.
+    final root = await _attachmentRoot();
+    File file(String key) =>
+        File(p.join(root.path, 'cache', attachmentStorageKey(key)));
+    var cache = file(attachmentId);
+    if (hash.isNotEmpty) {
+      final managed = file('sha256:$hash');
+      if (await managed.exists()) cache = managed;
+    }
+    final exists = await cache.exists();
+    bool current() =>
+        identical(owner, appModeOwner) &&
+        identical(mailbox, _deltaLifetime) &&
+        identical(before.conversations, _snapshot.conversations) &&
+        identical(before.linkArchives, _snapshot.linkArchives) &&
+        identical(before.networkChats['deltaChat'], _snapshot.networkChats['deltaChat']) &&
+        identical(before.carrierAccounts['deltaChatProfiles'],
+            _snapshot.carrierAccounts['deltaChatProfiles']) &&
+        identical(before.transferSessions, _snapshot.transferSessions) &&
+        identical(before.attachmentCacheReferences, _snapshot.attachmentCacheReferences);
+    if (!current()) {
+      throw StateError('Attachment references changed. Check the file again.');
+    }
+    if (exists) await cache.delete();
+    if (!identical(owner, appModeOwner)) return;
     for (final id in sameContent) {
       _locallyAvailableAttachments.remove(id);
       _assembledAttachments.remove(id);
@@ -19650,7 +20238,17 @@ class MessengerController extends ChangeNotifier {
     if (recipientContacts.isEmpty) {
       throw ArgumentError('No reachable group member profiles are available.');
     }
+    final owner = appModeOwner;
     final attached = await _previewToSend(linkPreview, trimmed);
+    final live = _groupById(groupId);
+    if (owner == null || !identical(owner, appModeOwner) ||
+        live == null || live.localRemovedAt != null ||
+        !live.hasActiveMember(me.deviceId) ||
+        live.ownerDeviceId != group.ownerDeviceId ||
+        live.createdAt != group.createdAt ||
+        live.membershipVersion != group.membershipVersion) {
+      throw StateError('The group message destination changed.');
+    }
     final message = ChatMessage(
       id: outgoingMessageId ?? _randomId('gmsg'),
       conversationId: profiledGroup.groupId,
@@ -20120,6 +20718,29 @@ class MessengerController extends ChangeNotifier {
     bool randomizeFileName = true,
   }) async {
     final group = _requireGroup(groupId);
+    final owner = appModeOwner;
+    final me = _requireIdentity();
+    final history = _groupHistory;
+    final view = _deviceListViews[groupId];
+    final epoch = view?.epoch;
+    bool current() {
+      if (owner == null ||
+          !identical(owner, appModeOwner) ||
+          identity?.deviceId != me.deviceId ||
+          !identical(history, _groupHistoryService) ||
+          !identical(view, _deviceListViews[groupId]) ||
+          view?.epoch != epoch) {
+        return false;
+      }
+      final live = _groupById(groupId);
+      return live != null &&
+          live.createdAt == group.createdAt &&
+          live.ownerDeviceId == group.ownerDeviceId &&
+          live.membershipVersion == group.membershipVersion &&
+          live.localRemovedAt == null &&
+          live.hasActiveMember(me.deviceId);
+    }
+
     final captionSupported = _groupSupportsFeatureForAllOtherMembers(
       group,
       ApplicationCapability.groupFileCaptionsV2,
@@ -20145,6 +20766,7 @@ class MessengerController extends ChangeNotifier {
           );
     try {
       return await _publishGroupFile(
+        current: current,
         groupId: groupId,
         group: group,
         path: cleaned ?? path,
@@ -20166,6 +20788,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   Future<String> _publishGroupFile({
+    required bool Function() current,
     required String groupId,
     required GroupRecord group,
     required String path,
@@ -20177,6 +20800,11 @@ class MessengerController extends ChangeNotifier {
     required VoiceMessageMetadata? manifestVoiceMetadata,
     required bool voiceMetadataSupported,
   }) async {
+    void checkDestination() {
+      if (!current()) throw StateError('The group file destination changed.');
+    }
+
+    checkDestination();
     final manifest = await hashGroupFile(
       path: path,
       fileName: fileName,
@@ -20184,14 +20812,18 @@ class MessengerController extends ChangeNotifier {
       caption: caption,
       voiceMetadata: manifestVoiceMetadata,
     );
+    checkDestination();
     final event = await _groupHistory.publishFile(
       group,
       manifest,
+      current: current,
       scheduledOperationId: scheduledOperationId,
     );
+    checkDestination();
     // Register before projection so the author does not try to download
     // this file from members who have yet to receive its announcement.
     final session = await _registerGroupFile(event);
+    checkDestination();
     _projectGroupFile(groupId, event, manifest);
     if (_debugFileTimings.capturing) {
       final message = _groupMessageById(groupId, event.eventId);
@@ -20200,10 +20832,12 @@ class MessengerController extends ChangeNotifier {
       }
     }
     await session.seedExisting(path);
+    checkDestination();
     // Acceptance persists the projected message and all file preferences
     // together. Sharing defaults to true for a new file. Forcing it again
     // here could undo a stop requested while seeding or on a scheduled retry.
     await session.setAccepted(true);
+    checkDestination();
     // Admission may have changed during the vault write. Recheck it without
     // rewriting the same snapshot before announcing the signed event.
     if (_disposed ||
@@ -20216,6 +20850,7 @@ class MessengerController extends ChangeNotifier {
         !identical(_groupFileSessions[event.eventId], session)) {
       throw StateError('This group file is not available to you.');
     }
+    checkDestination();
     for (final peer in group.activeMemberDeviceIds) {
       if (peer == _requireIdentity().deviceId) continue;
       unawaited(
@@ -20511,6 +21146,70 @@ class MessengerController extends ChangeNotifier {
 
   // ---- nightly.10 staged attachment API ----
 
+  // The pairing request id may converge during simultaneous approval.
+  // Local trust and revival dates distinguish an actual new relationship.
+  String _transferRecipientBinding(ContactRecord peer, {bool? account}) {
+    final pinAccount = account ?? (peer.accountKeyBase64 != null);
+    final me = _requireIdentity();
+    final digest = _historyStamp([
+      'file-recipient-v1',
+      me.deviceId,
+      me.accountId,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      peer.deviceId,
+      peer.accountId,
+      peer.publicKeyBase64,
+      peer.signingPublicKeyBase64,
+      peer.ownDevice,
+      peer.trustedAt.toIso8601String(),
+      peer.revivedAt?.toUtc().toIso8601String(),
+      if (pinAccount) ...[peer.accountKeyBase64, peer.accountAnchorDeviceId],
+    ]);
+    return pinAccount ? 'account:$digest' : 'device:$digest';
+  }
+
+  bool _transferRecipientMatches(TransferSession session, ContactRecord peer) {
+    final binding = session.recipientBinding;
+    return binding == null ||
+        binding ==
+            _transferRecipientBinding(
+              peer,
+              account: binding.startsWith('account:'),
+            );
+  }
+
+  ContactRecord? _acceptedFileRecipient(ContactRecord peer) {
+    final live = _indexedContactByDeviceId(peer.deviceId);
+    return live != null && live.canSendOutbound && peer.sameRecipientAs(live)
+        ? live
+        : null;
+  }
+
+  bool _attachmentRecipientCurrent(ContactRecord peer) {
+    final me = identity;
+    if (me == null) return false;
+    if (peer.deviceId == me.deviceId) {
+      return peer.accountId == me.accountId &&
+          peer.publicKeyBase64 == me.publicKeyBase64;
+    }
+    final live = contactByDeviceId(peer.deviceId);
+    return live != null &&
+        live.canComposeOutbound &&
+        peer.sameRecipientAs(live);
+  }
+
+  _StagedBucket? _stagedBucket(String deviceId) {
+    final bucket = _stagedAttachments[deviceId];
+    if (bucket == null) return null;
+    if (identical(bucket.owner, appModeOwner) &&
+        _attachmentRecipientCurrent(bucket.contact)) {
+      return bucket;
+    }
+    _stagedAttachments.remove(deviceId);
+    return null;
+  }
+
   /// Append [items] to the staged bucket for [contact]. The composer's
   /// preview tray will pick this up via `stagedAttachmentsFor` on the
   /// next notify.
@@ -20518,12 +21217,13 @@ class MessengerController extends ChangeNotifier {
     required ContactRecord contact,
     required List<StagedAttachment> items,
   }) {
-    if (items.isEmpty) return;
-    final list = _stagedAttachments.putIfAbsent(
-      contact.deviceId,
-      () => <StagedAttachment>[],
-    );
-    list.addAll(items);
+    final owner = appModeOwner;
+    if (items.isEmpty || owner == null || !_attachmentRecipientCurrent(contact)) {
+      return;
+    }
+    final bucket = _stagedBucket(contact.deviceId) ??
+        (_stagedAttachments[contact.deviceId] = _StagedBucket(owner, contact));
+    bucket.items.addAll(items);
     notifyListeners();
   }
 
@@ -20531,7 +21231,7 @@ class MessengerController extends ChangeNotifier {
   /// the empty list when no staging exists — the composer treats that as
   /// "no preview tray to show".
   List<StagedAttachment> stagedAttachmentsFor(String deviceId) {
-    final list = _stagedAttachments[deviceId];
+    final list = _stagedBucket(deviceId)?.items;
     if (list == null) return const <StagedAttachment>[];
     return List<StagedAttachment>.unmodifiable(list);
   }
@@ -20539,10 +21239,10 @@ class MessengerController extends ChangeNotifier {
   /// Drop a single staged item via its [stagedId]. Wired to the X button
   /// on each preview tile.
   void removeStaged({required String deviceId, required String stagedId}) {
-    final list = _stagedAttachments[deviceId];
+    final list = _stagedBucket(deviceId)?.items;
     if (list == null) return;
     list.removeWhere((item) => item.id == stagedId);
-    if (list.isEmpty) {
+    if (list.isEmpty && _stagedAttachments[deviceId]?.pending == 0) {
       _stagedAttachments.remove(deviceId);
     }
     notifyListeners();
@@ -20553,7 +21253,7 @@ class MessengerController extends ChangeNotifier {
     required int oldIndex,
     required int newIndex,
   }) {
-    final list = _stagedAttachments[deviceId];
+    final list = _stagedBucket(deviceId)?.items;
     if (list == null || oldIndex < 0 || oldIndex >= list.length) return;
     final target = newIndex.clamp(0, list.length - 1);
     final item = list.removeAt(oldIndex);
@@ -20566,7 +21266,7 @@ class MessengerController extends ChangeNotifier {
     required String stagedId,
     required AttachmentPresentation presentation,
   }) {
-    final list = _stagedAttachments[deviceId];
+    final list = _stagedBucket(deviceId)?.items;
     if (list == null) return;
     final index = list.indexWhere((entry) => entry.id == stagedId);
     if (index < 0 || list[index].presentation == presentation) return;
@@ -20600,11 +21300,37 @@ class MessengerController extends ChangeNotifier {
     )?
     confirmOriginalSourceFallback,
   }) async {
-    final staged = _stagedAttachments[contact.deviceId];
-    if (staged == null || staged.isEmpty) return;
-    final items = List<StagedAttachment>.from(staged);
-    _stagedAttachments.remove(contact.deviceId);
-    notifyListeners();
+    final id = contact.deviceId;
+    final bucket = _stagedBucket(id);
+    if (bucket == null ||
+        bucket.items.isEmpty ||
+        !_attachmentRecipientCurrent(contact)) {
+      return;
+    }
+    final items = List<StagedAttachment>.of(bucket.items);
+    bucket.items.clear();
+    bucket.pending++;
+    try {
+      notifyListeners();
+      await _prepareStagedBundle(contact, bucket, items, caption, confirmOriginalSourceFallback);
+    } finally {
+      bucket.pending--;
+      if (bucket.pending == 0 && bucket.items.isEmpty &&
+          identical(bucket, _stagedAttachments[id])) {
+        _stagedAttachments.remove(id);
+      }
+    }
+  }
+
+  Future<void> _prepareStagedBundle(
+    ContactRecord contact,
+    _StagedBucket bucket,
+    List<StagedAttachment> items,
+    String caption,
+    Future<bool> Function(StagedAttachment, AttachmentSpoolException)? confirmOriginalSourceFallback,
+  ) async {
+    bool active() => identical(bucket, _stagedBucket(contact.deviceId));
+    if (!active()) return;
 
     // Album packing identical to the pre-staging flow.
     final albums = <List<StagedAttachment>>[];
@@ -20650,8 +21376,12 @@ class MessengerController extends ChangeNotifier {
       fallbackDialogTail = () async {
         await previous;
         try {
-          result.complete(await confirm(entry, error));
+          result.complete(active() && await confirm(entry, error) && active());
         } catch (callbackError) {
+          if (!active()) {
+            result.complete(false);
+            return;
+          }
           appendDebugLog(
             'sendStagedBundle: fallback confirmation failed for '
             '${entry.fileName}: $callbackError',
@@ -20672,9 +21402,11 @@ class MessengerController extends ChangeNotifier {
     }
 
     for (var a = 0; a < albums.length; a++) {
+      if (!active()) return;
       final album = albums[a];
       final albumId = album.length > 1 ? newAlbumId() : null;
       Future<void> sendEntry(int i) async {
+        if (!active()) return;
         final entry = album[i];
         try {
           await sendAttachmentSource(
@@ -20686,7 +21418,9 @@ class MessengerController extends ChangeNotifier {
             albumId: albumId,
           );
         } on AttachmentSpoolException catch (error) {
+          if (!active()) return;
           final useOriginal = await confirmFallback(entry, error);
+          if (!active()) return;
           if (useOriginal) {
             try {
               await sendAttachmentSource(
@@ -20699,6 +21433,7 @@ class MessengerController extends ChangeNotifier {
                 allowOriginalFallback: true,
               );
             } catch (retryError) {
+              if (!active()) return;
               appendDebugLog(
                 'sendStagedBundle: ${entry.fileName} failed — $retryError',
               );
@@ -20711,6 +21446,7 @@ class MessengerController extends ChangeNotifier {
             keepStaged(entry, error);
           }
         } catch (error) {
+          if (!active()) return;
           appendDebugLog('sendStagedBundle: ${entry.fileName} failed — $error');
           keepStaged(entry, error);
         }
@@ -20726,7 +21462,7 @@ class MessengerController extends ChangeNotifier {
       // unbounded disk and crypto work.
       var nextEntry = 0;
       Future<void> prepareAlbumEntries() async {
-        while (nextEntry < album.length) {
+        while (nextEntry < album.length && active()) {
           final index = nextEntry++;
           await sendEntry(index);
           if (nextEntry < album.length) {
@@ -20749,13 +21485,11 @@ class MessengerController extends ChangeNotifier {
         );
       }
     }
-    if (notSent.isNotEmpty) {
+    if (notSent.isNotEmpty && active()) {
       // In the order they were staged (two are prepared at a time).
       final order = {for (final (i, item) in items.indexed) item.id: i};
       notSent.sort((a, b) => (order[a.id] ?? 0).compareTo(order[b.id] ?? 0));
-      _stagedAttachments
-          .putIfAbsent(contact.deviceId, () => <StagedAttachment>[])
-          .insertAll(0, notSent);
+      bucket.items.insertAll(0, notSent);
       setStatus('Not sent, still above the message box: ${reasons.join('; ')}');
     }
   }
@@ -22946,6 +23680,88 @@ class MessengerController extends ChangeNotifier {
     await _saveSnapshotSilently();
   }
 
+  // Pin the audience, independent of display names, delivery routes and
+  // pairing request ids. A later account-key discovery is not a new peer.
+  String? _scheduleBinding(String kind, String id, {String? expected}) {
+    final me = identity;
+    if (me == null) return null;
+    if (kind == ConversationKind.direct.name) {
+      final peer = id == me.deviceId
+          ? savedMessagesContact
+          : contactByDeviceId(id);
+      if (peer == null || !peer.canSendOutbound) return null;
+      return _transferRecipientBinding(
+        peer,
+        account: expected?.startsWith('account:'),
+      );
+    }
+    if (kind != ConversationKind.group.name) return null;
+    final group = _groupById(id);
+    if (group == null || !isActiveInGroup(group)) return null;
+    final profiles = {
+      for (final profile in [...group.memberProfiles, ...group.siblingProfiles])
+        profile.deviceId: profile,
+    };
+    return _historyStamp([
+      'scheduled-group-v1',
+      me.deviceId,
+      me.accountId,
+      me.publicKeyBase64,
+      me.signingPublicKeyBase64,
+      group.groupId,
+      group.ownerDeviceId,
+      group.createdAt.toUtc().toIso8601String(),
+      group.membershipVersion,
+      group.mirroredVia,
+      for (final member in group.activeMemberDeviceIds.toList()..sort())
+        [
+          member,
+          profiles[member]?.accountId,
+          profiles[member]?.publicKeyBase64,
+          profiles[member]?.signingPublicKeyBase64,
+        ],
+    ]);
+  }
+
+  Future<ScheduledMessage> _commitSchedule(
+    ScheduledMessage entry, {
+    String? stagedPath,
+  }) async {
+    final owner = appModeOwner;
+    final binding = entry.recipientBinding;
+    bool current() => owner != null && identical(owner, appModeOwner);
+    // Keep an uncommitted schedule out of the due queue and other saves.
+    // Once the atomic write succeeds, a later change is handled at dispatch.
+    try {
+      await _publishVaultDecision(
+        current: current,
+        withinWindow: () =>
+            binding == '' ||
+            binding ==
+                _scheduleBinding(
+                  entry.conversationKind,
+                  entry.conversationId,
+                  expected: binding,
+                ),
+        apply: (source) => source.copyWith(
+          scheduledMessages: [...source.scheduledMessages, entry],
+        ),
+      );
+    } catch (_) {
+      if (current() && stagedPath != null) {
+        try {
+          await File(stagedPath).delete();
+        } on FileSystemException {
+          // A concurrent cleanup can already have removed this unique copy.
+        }
+      }
+      rethrow;
+    }
+    _scheduleScheduledMessagePump();
+    notifyListeners();
+    return entry;
+  }
+
   Future<ScheduledMessage> scheduleTextMessage({
     required ConversationKind kind,
     required String conversationId,
@@ -22954,78 +23770,19 @@ class MessengerController extends ChangeNotifier {
   }) async {
     final trimmed = body.trim();
     if (trimmed.isEmpty) throw ArgumentError('Scheduled message is empty.');
-    final due = scheduledAt.toUtc();
-    final entry = ScheduledMessage(
-      id: _randomId('scheduled'),
-      conversationId: conversationId,
-      conversationKind: kind.name,
-      body: trimmed,
-      scheduledAtUtc: due,
-      createdAt: _now().toUtc(),
+    return _commitSchedule(
+      ScheduledMessage(
+        id: _randomId('scheduled'),
+        conversationId: conversationId,
+        conversationKind: kind.name,
+        body: trimmed,
+        scheduledAtUtc: scheduledAt.toUtc(),
+        createdAt: _now().toUtc(),
+        // A missing destination may be displayed as blocked. It must never
+        // automatically adopt a new contact with the same id.
+        recipientBinding: _scheduleBinding(kind.name, conversationId) ?? '',
+      ),
     );
-    _snapshot = _snapshot.copyWith(
-      scheduledMessages: [..._snapshot.scheduledMessages, entry],
-    );
-    await _saveSnapshotSilently();
-    _scheduleScheduledMessagePump();
-    return entry;
-  }
-
-  /// Stages a scheduled direct attachment into app-owned storage before the
-  /// schedule is confirmed. The original picker path is never retained, so
-  /// dispatch remains safe after restart or source removal.
-  Future<({String id, String path, String relativePath})>
-  _stageScheduledAttachmentSource(
-    StagedAttachment source, {
-    bool cleanMetadata = true,
-    Future<bool> Function(FileMetadataException)? confirmKeepingMetadata,
-  }) async {
-    final id = _randomId('scheduled');
-    final root = await _attachmentRoot();
-    final capacity = await _storageCapacityProvider(root.path);
-    if (!_canAllocateStorage(capacity, source.sizeBytes)) {
-      throw AttachmentSpoolException(
-        _storageReserveFraction > 0
-            ? 'Not enough storage to stage this scheduled file while keeping the 10% free-space reserve.'
-            : 'Not enough free storage to stage this scheduled file.',
-      );
-    }
-    final directory = Directory(p.join(root.path, 'scheduled'));
-    await directory.create(recursive: true);
-    final relativePath = p.join('scheduled', '$id.bin');
-    final target = File(p.join(root.path, relativePath));
-    final temporary = File('${target.path}.tmp');
-    try {
-      await temporary.create(recursive: true);
-      await restrictFileToOwner(temporary);
-      await copyAndHashAttachment(source, temporary.path);
-      if (cleanMetadata && removesFileMetadata) {
-        final status = await MediaSanitizer.sanitizeFile(temporary.path);
-        if (status == SanitizeStatus.failed ||
-            status == SanitizeStatus.partial) {
-          final error = FileMetadataException(
-            source.fileName,
-            partial: status == SanitizeStatus.partial,
-          );
-          if (confirmKeepingMetadata == null ||
-              !await confirmKeepingMetadata(error)) {
-            throw error;
-          }
-          if (status == SanitizeStatus.failed) {
-            // An I/O failure may have left a partly written candidate.
-            // Consent authorizes the intact source, never that candidate.
-            await copyAndHashAttachment(source, temporary.path);
-          }
-        }
-      }
-      await temporary.rename(target.path);
-    } catch (_) {
-      try {
-        if (await temporary.exists()) await temporary.delete();
-      } catch (_) {}
-      rethrow;
-    }
-    return (id: id, path: target.path, relativePath: relativePath);
   }
 
   Future<ScheduledMessage> scheduleAttachment({
@@ -23035,48 +23792,21 @@ class MessengerController extends ChangeNotifier {
     String caption = '',
     Future<bool> Function(FileMetadataException)? confirmKeepingMetadata,
   }) async {
-    if (!contact.canSendOutbound) {
+    if (!contact.canSendOutbound || !_attachmentRecipientCurrent(contact)) {
       throw StateError('This contact is not approved for scheduled delivery.');
     }
     final trimmedCaption = caption.trim();
     if (trimmedCaption.length > 4096) {
       throw ArgumentError('Scheduled captions are limited to 4096 characters.');
     }
-    final staged = await _stageScheduledAttachmentSource(
+    return _stageScheduledAttachmentSource(
       source,
-      cleanMetadata: contact.deviceId != identity?.deviceId,
+      kind: ConversationKind.direct,
+      conversationId: contact.deviceId,
+      scheduledAt: scheduledAt,
+      caption: trimmedCaption,
       confirmKeepingMetadata: confirmKeepingMetadata,
     );
-    final id = staged.id;
-    final entry = ScheduledMessage(
-      id: id,
-      conversationId: contact.deviceId,
-      conversationKind: ConversationKind.direct.name,
-      body: trimmedCaption,
-      scheduledAtUtc: scheduledAt.toUtc(),
-      createdAt: _now().toUtc(),
-      attachmentId: id,
-      attachmentPath: staged.relativePath,
-      attachmentFileName: contact.deviceId == identity?.deviceId
-          ? source.fileName
-          : _outgoingFileName(source.fileName),
-      attachmentMimeType: source.mimeType,
-      attachmentSizeBytes: await File(staged.path).length(),
-      attachmentPrivacyPrepared: true,
-    );
-    try {
-      _snapshot = _snapshot.copyWith(
-        scheduledMessages: [..._snapshot.scheduledMessages, entry],
-      );
-      await _saveSnapshotSilently();
-    } catch (_) {
-      try {
-        if (await File(staged.path).exists()) await File(staged.path).delete();
-      } catch (_) {}
-      rethrow;
-    }
-    _scheduleScheduledMessagePump();
-    return entry;
   }
 
   Future<ScheduledMessage> scheduleGroupAttachment({
@@ -23093,35 +23823,124 @@ class MessengerController extends ChangeNotifier {
     if (group.activeMemberDeviceIds.length < 2) {
       throw StateError('A group file needs at least one other member.');
     }
-    final staged = await _stageScheduledAttachmentSource(
+    return _stageScheduledAttachmentSource(
       source,
+      kind: ConversationKind.group,
+      conversationId: groupId,
+      scheduledAt: scheduledAt,
+      caption: '',
       confirmKeepingMetadata: confirmKeepingMetadata,
     );
-    final entry = ScheduledMessage(
-      id: staged.id,
-      conversationId: groupId,
-      conversationKind: ConversationKind.group.name,
-      body: '',
-      scheduledAtUtc: scheduledAt.toUtc(),
-      createdAt: _now().toUtc(),
-      attachmentId: staged.id,
-      attachmentPath: staged.relativePath,
-      attachmentFileName: _outgoingFileName(source.fileName),
-      attachmentMimeType: source.mimeType,
-      attachmentSizeBytes: await File(staged.path).length(),
-      attachmentPrivacyPrepared: true,
-    );
-    try {
-      _snapshot = _snapshot.copyWith(
-        scheduledMessages: [..._snapshot.scheduledMessages, entry],
+  }
+
+  /// Consent, staging and durable publication belong to the same audience.
+  /// Only the app-owned copy may survive to be dispatched after restart.
+  Future<ScheduledMessage> _stageScheduledAttachmentSource(
+    StagedAttachment source, {
+    required ConversationKind kind,
+    required String conversationId,
+    required DateTime scheduledAt,
+    required String caption,
+    Future<bool> Function(FileMetadataException)? confirmKeepingMetadata,
+  }) async {
+    final owner = appModeOwner;
+    final binding = _scheduleBinding(kind.name, conversationId);
+    if (owner == null || binding == null) {
+      throw StateError('Scheduled attachment destination is unavailable.');
+    }
+    final saved =
+        kind == ConversationKind.direct && isSavedMessages(conversationId);
+    final view = kind == ConversationKind.group
+        ? _deviceListViews[conversationId]
+        : null;
+    final epoch = view?.epoch;
+    void checkDestination() {
+      if (!identical(owner, appModeOwner) ||
+          (kind == ConversationKind.group &&
+              (!identical(view, _deviceListViews[conversationId]) ||
+                  view?.epoch != epoch)) ||
+          _scheduleBinding(kind.name, conversationId, expected: binding) !=
+              binding) {
+        throw StateError('The scheduled attachment destination changed.');
+      }
+    }
+
+    final id = _randomId('scheduled');
+    final root = await _attachmentRoot();
+    checkDestination();
+    final capacity = await _storageCapacityProvider(root.path);
+    checkDestination();
+    if (!_canAllocateStorage(capacity, source.sizeBytes)) {
+      throw AttachmentSpoolException(
+        _storageReserveFraction > 0
+            ? 'Not enough storage to stage this scheduled file while keeping the 10% free-space reserve.'
+            : 'Not enough free storage to stage this scheduled file.',
       );
-      await _saveSnapshotSilently();
+    }
+    final relativePath = p.join('scheduled', '$id.bin');
+    final target = File(p.join(root.path, relativePath));
+    final temporary = File('${target.path}.tmp');
+    var promoted = false;
+    late final ScheduledMessage entry;
+    await temporary.create(recursive: true, exclusive: true);
+    try {
+      checkDestination();
+      await restrictFileToOwner(temporary);
+      checkDestination();
+      await copyAndHashAttachment(source, temporary.path);
+      checkDestination();
+      if (!saved && removesFileMetadata) {
+        final status = await MediaSanitizer.sanitizeFile(temporary.path);
+        checkDestination();
+        if (status == SanitizeStatus.failed ||
+            status == SanitizeStatus.partial) {
+          final error = FileMetadataException(
+            source.fileName,
+            partial: status == SanitizeStatus.partial,
+          );
+          if (confirmKeepingMetadata == null) throw error;
+          final accepted = await confirmKeepingMetadata(error);
+          checkDestination();
+          if (!accepted) throw error;
+          if (status == SanitizeStatus.failed) {
+            // Consent authorizes the intact source, never a partial rewrite.
+            await copyAndHashAttachment(source, temporary.path);
+            checkDestination();
+          }
+        }
+      }
+      final size = await temporary.length();
+      checkDestination();
+      await temporary.rename(target.path);
+      promoted = true;
+      checkDestination();
+      entry = ScheduledMessage(
+        id: id,
+        conversationId: conversationId,
+        conversationKind: kind.name,
+        recipientBinding: binding,
+        body: caption,
+        scheduledAtUtc: scheduledAt.toUtc(),
+        createdAt: _now().toUtc(),
+        attachmentId: id,
+        attachmentPath: relativePath,
+        attachmentFileName: saved
+            ? source.fileName
+            : _outgoingFileName(source.fileName),
+        attachmentMimeType: source.mimeType,
+        attachmentSizeBytes: size,
+        attachmentPrivacyPrepared: true,
+      );
     } catch (_) {
-      await _deleteScheduledAttachment(entry);
+      try {
+        await (promoted ? target : temporary).delete();
+      } on FileSystemException {
+        // A profile reset can remove the directory during consent.
+      }
+      checkDestination();
       rethrow;
     }
-    _scheduleScheduledMessagePump();
-    return entry;
+    return _commitSchedule(entry, stagedPath: target.path);
   }
 
   Future<void> cancelScheduledMessage(String id) async {
@@ -23236,6 +24055,7 @@ class MessengerController extends ChangeNotifier {
 
   Future<void> _pumpScheduledMessages() async {
     if (!conestActive) return;
+    final owner = appModeOwner;
     final due = _snapshot.scheduledMessages
         .where(
           (entry) =>
@@ -23244,9 +24064,10 @@ class MessengerController extends ChangeNotifier {
         )
         .toList(growable: false);
     for (final entry in due) {
+      if (owner == null || !identical(owner, appModeOwner)) return;
       await _dispatchScheduledMessage(entry, onlyIfDue: true);
     }
-    _scheduleScheduledMessagePump();
+    if (identical(owner, appModeOwner)) _scheduleScheduledMessagePump();
   }
 
   Future<void> _dispatchScheduledMessage(
@@ -23270,13 +24091,41 @@ class MessengerController extends ChangeNotifier {
             entry.scheduledAtUtc.isAfter(_now().toUtc()))) {
       return;
     }
+    final owner = appModeOwner;
+    if (owner == null) return;
+    // Legacy rows have no pin. Capture their live audience before the first
+    // write so even a legacy delivery cannot be redirected mid-dispatch.
+    final binding =
+        entry.recipientBinding ??
+        _scheduleBinding(entry.conversationKind, entry.conversationId);
+    void checkDestination() {
+      if (!identical(owner, appModeOwner) ||
+          binding == null ||
+          _scheduleBinding(
+                entry.conversationKind,
+                entry.conversationId,
+                expected: binding,
+              ) !=
+              binding) {
+        if (identical(owner, appModeOwner) &&
+            entry.conversationKind == ConversationKind.direct.name &&
+            !isSavedMessages(entry.conversationId) &&
+            contactByDeviceId(entry.conversationId) == null) {
+          throw StateError('Contact is no longer available.');
+        }
+        throw StateError('The scheduled message destination changed.');
+      }
+    }
+
     _scheduledDispatches.add(entry.id);
     entries[index] = entries[index].copyWith(
       state: ScheduledMessageState.sending,
+      recipientBinding: binding,
     );
     _snapshot = _snapshot.copyWith(scheduledMessages: entries);
     try {
       await _saveSnapshotSilently(notify: false);
+      checkDestination();
       var dispatchedMessageId = entry.id;
       if (entry.conversationKind == ConversationKind.group.name) {
         if (entry.attachmentPath != null) {
@@ -23291,6 +24140,7 @@ class MessengerController extends ChangeNotifier {
               'Scheduled group attachment is no longer available.',
             );
           }
+          checkDestination();
           // Older members reject captioned manifests. Deliver the scheduled
           // text as a follow-up message instead of failing the whole item.
           final captionSupported = _groupSupportsFeatureForAllOtherMembers(
@@ -23307,7 +24157,8 @@ class MessengerController extends ChangeNotifier {
             keepMetadata: entry.attachmentPrivacyPrepared,
             randomizeFileName: !entry.attachmentPrivacyPrepared,
           );
-          if (!captionSupported) {
+          if (!captionSupported && entry.body.isNotEmpty) {
+            checkDestination();
             await sendGroupMessage(
               groupId: entry.conversationId,
               body: entry.body,
@@ -23338,13 +24189,15 @@ class MessengerController extends ChangeNotifier {
           if (!await file.exists()) {
             throw StateError('Scheduled attachment is no longer available.');
           }
+          final size = entry.attachmentSizeBytes ?? await file.length();
+          checkDestination();
           await sendAttachmentSource(
             contact: contact,
             source: StagedAttachment(
               id: entry.attachmentId ?? entry.id,
               fileName: entry.attachmentFileName ?? 'attachment',
               mimeType: entry.attachmentMimeType ?? 'application/octet-stream',
-              sizeBytes: entry.attachmentSizeBytes ?? await file.length(),
+              sizeBytes: size,
               filePath: path,
             ),
             caption: entry.body,
@@ -23352,6 +24205,17 @@ class MessengerController extends ChangeNotifier {
             cleanMetadata: !entry.attachmentPrivacyPrepared,
             randomizeFileName: !entry.attachmentPrivacyPrepared,
           );
+          if (!identical(owner, appModeOwner)) return;
+          final row = _messageById(entry.conversationId, entry.id);
+          final attachmentId = row?.attachment?.id;
+          final plan = _scheduledHandoff(
+            ScheduledEvidence(entry, identity?.deviceId),
+            row,
+            attachmentId == null ? null : _transferSessionById(attachmentId),
+          );
+          if (plan != ScheduledRecovery.committed) {
+            throw StateError('The scheduled file could not be queued.');
+          }
         } else {
           await sendMessage(
             contact: contact,
@@ -23360,6 +24224,7 @@ class MessengerController extends ChangeNotifier {
           );
         }
       }
+      if (!identical(owner, appModeOwner)) return;
       final latest = [..._snapshot.scheduledMessages];
       final latestIndex = latest.indexWhere((value) => value.id == entry.id);
       if (latestIndex >= 0) {
@@ -23370,9 +24235,12 @@ class MessengerController extends ChangeNotifier {
         );
         _snapshot = _snapshot.copyWith(scheduledMessages: latest);
         await _saveSnapshotSilently();
-        await _deleteScheduledAttachment(latest[latestIndex]);
+        if (identical(owner, appModeOwner)) {
+          await _deleteScheduledAttachment(latest[latestIndex]);
+        }
       }
     } catch (error) {
+      if (!identical(owner, appModeOwner)) return;
       final latest = [..._snapshot.scheduledMessages];
       final latestIndex = latest.indexWhere((value) => value.id == entry.id);
       if (latestIndex >= 0) {
@@ -26943,9 +27811,11 @@ class MessengerController extends ChangeNotifier {
           state,
         ) &&
         !state.paused &&
-        (!state.servesOwnDevice ||
-            (_mayContinueOwnFile(requester, authorizedList) &&
-                _automaticOwnFile(state.chatId, state.descriptor)));
+        (state.servesOwnDevice
+            ? _mayContinueOwnFile(requester, authorizedList) &&
+                _automaticOwnFile(state.chatId, state.descriptor)
+            : _acceptedFileRecipient(state.recipient) != null &&
+                state.recipient.sameRecipientAs(requester));
     void beforeBlockHandoff() {
       if (!stillActive() ||
           (state.servesOwnDevice &&
@@ -28727,6 +29597,7 @@ class MessengerController extends ChangeNotifier {
           !_disposed;
       bool permitted() =>
           active() &&
+          _acceptedFileRecipient(state.recipient) != null &&
           !receiverBack() &&
           _blobUploadAllowed &&
           _mayLeaveBlobs(contact, descriptor.sizeBytes);
@@ -45664,6 +46535,22 @@ class MessengerController extends ChangeNotifier {
   Map<String, ChatDigest> _summarizeChats(List<String> chats, DateTime since) {
     final digests = <String, ChatDigest>{};
     for (final (chat, record) in _digestHistories(chats)) {
+      // A prior page may already cover this digest's full time range.
+      // Keep short, cold histories on the single pass below.
+      final cached = _historyTimes.select(
+        record.messages,
+        immutable: _hasImmutableHistory(record),
+        limit: 200,
+        distinct: false,
+        oldest: since.microsecondsSinceEpoch,
+        cachedOnly: true,
+      );
+      if (cached != null) {
+        if (cached.isNotEmpty) {
+          digests[chat] = ChatDigest.of(cached.map((m) => m.id));
+        }
+        continue;
+      }
       // What history carries, no more (polls and group files it does not).
       var ids = <ChatMessage>[];
       for (final message in record.messages) {
@@ -45817,6 +46704,14 @@ class MessengerController extends ChangeNotifier {
 
   @visibleForTesting
   Map<String, ChatDigest> chatDigestsForTesting() => _chatDigests();
+
+  @visibleForTesting
+  int? historyPageSizeForTesting(String chat, DateTime now) {
+    final record = _historyRecord(chat);
+    if (record == null) return null;
+    final page = _currentHistoryPage({'chat': chat}, record, now);
+    return (page?.event['messages'] as List?)?.length;
+  }
 
   void _takeReach(ContactRecord sender, Object? heard) {
     if (heard is! Map || heard.length > _maxReachContacts) return;
@@ -46273,8 +47168,8 @@ class MessengerController extends ChangeNotifier {
     }
     _ownServingCheckedAt[key] = _now();
     return _ownServing[key] = _OutboundAttachmentState(
+      recipient: requester,
       messageId: message.id,
-      peerDeviceId: requester.deviceId,
       // Read as from a private copy: the size was checked just now, and
       // the receiver checks the whole file's hash.
       sourcePath: path,
@@ -49279,6 +50174,9 @@ class MessengerController extends ChangeNotifier {
       // only for pure appends. A restored older list must rebuild its own.
       if (updatedMessages.length == previous.length + 1) {
         _historyIds.appended(previous, next);
+        if (found < 0 && _hasImmutableHistory(current)) {
+          _historyTimes.appended(previous, next);
+        }
         final rows = _attachmentRows[previous];
         if (rows != null) {
           _attachmentRows[previous] = null;
@@ -50946,8 +51844,8 @@ class _OutboundAttachmentState with _AttachmentPause {
   final Map<MessageRoute, int> routeBytes = {};
 
   _OutboundAttachmentState({
+    required this.recipient,
     required this.messageId,
-    required this.peerDeviceId,
     required this.sourcePath,
     required this.sourceKind,
     required this.descriptor,
@@ -50958,8 +51856,9 @@ class _OutboundAttachmentState with _AttachmentPause {
   });
 
   final String messageId;
+  final ContactRecord recipient;
   @override
-  final String peerDeviceId;
+  String get peerDeviceId => recipient.deviceId;
 
   /// Set when this serves a file to an own device of the account: the chat
   /// the message is in (the contact's, or Saved). Such a state is not part
@@ -51136,6 +52035,15 @@ bool _hasImmutableHistory(ConversationRecord chat) =>
 // supplied by a caller may still have a mutable backing list.
 final class _OwnedChatHistory extends UnmodifiableListView<ChatMessage> {
   _OwnedChatHistory(super.source);
+}
+
+// An explicit clear also retires failed entries still waiting to requeue.
+final class _StagedBucket {
+  _StagedBucket(this.owner, this.contact);
+  final Object owner;
+  final ContactRecord contact;
+  final items = <StagedAttachment>[];
+  int pending = 0;
 }
 
 // Scoped to a live attempt. Routine updates to a peer's name, capability

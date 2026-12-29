@@ -16,6 +16,7 @@ BACKENDS = {
     'test/vault_cipher_test.dart': 'CONEST_VAULT_ACCELERATION',
     'test/storage_test.dart': 'CONEST_VALIDATION_NATIVE',
     'test/saved_deletion_store_test.dart': 'CONEST_SAVED_RECOVERY_NATIVE',
+    'test/scheduled_handoff_test.dart': 'CONEST_SCHEDULED_RECOVERY_NATIVE',
     'test/vault_envelope_test.dart': 'CONEST_ENVELOPE_NATIVE',
     'test/group_owner_projection_test.dart': 'CONEST_OWNER_PROJECTION_NATIVE',
     'test/block_schedule_test.dart': 'CONEST_BLOCK_SCHEDULE_NATIVE',

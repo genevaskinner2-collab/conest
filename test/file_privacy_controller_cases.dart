@@ -1,6 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:conest/src/feature_models.dart';
+import 'package:conest/src/models.dart';
 import 'package:conest/src/messenger_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -25,6 +26,129 @@ void registerFilePrivacyControllerTests({
         sizeBytes: length,
         filePath: file.path,
       );
+
+  for (final scope in ['peer', 'group', 'profile']) {
+    test('scheduled lifetime retires $scope during metadata consent', () async {
+      final (alice, _, root) = await pair();
+      final peer = alice.contacts.single;
+      final group = scope == 'group'
+          ? await alice.createGroup(title: 'Scope', members: [peer])
+          : null;
+      final bytes = partialPdf();
+      final file = await File('${root.path}/partial.pdf').writeAsBytes(bytes);
+      final upload = source(file, 'partial.pdf', bytes.length);
+      final due = DateTime.now().toUtc().add(const Duration(hours: 1));
+      var asked = 0;
+      Future<bool> consent(FileMetadataException error) async {
+        asked++;
+        if (group != null) {
+          await alice.removeGroupMember(
+            groupId: group.groupId,
+            memberDeviceId: peer.deviceId,
+          );
+        } else if (scope == 'profile') {
+          await alice.resetIdentity();
+          await alice.createIdentity(displayName: 'Replacement');
+        } else {
+          await alice.setContactSigningKeyForTesting(
+            peer.deviceId,
+            base64Encode(List.filled(32, 7)),
+          );
+        }
+        return true;
+      }
+
+      final pending = group != null
+          ? alice.scheduleGroupAttachment(
+              groupId: group.groupId,
+              source: upload,
+              scheduledAt: due,
+              confirmKeepingMetadata: consent,
+            )
+          : alice.scheduleAttachment(
+              contact: peer,
+              source: upload,
+              scheduledAt: due,
+              confirmKeepingMetadata: consent,
+            );
+      await expectLater(pending, throwsStateError);
+      expect(asked, 1);
+      expect(alice.scheduledMessages, isEmpty);
+      final staged = Directory('${root.path}/scheduled');
+      if (await staged.exists()) expect(await staged.list().toList(), isEmpty);
+    });
+  }
+
+  test(
+    'scheduled lifetime keeps group text and file bound to their roster',
+    () async {
+      final (alice, _, root) = await pair();
+      final peer = alice.contacts.single;
+      final group = await alice.createGroup(title: 'Scope', members: [peer]);
+      final due = DateTime.now().toUtc().add(const Duration(hours: 1));
+      final file = await File('${root.path}/only.bin').writeAsBytes([1, 2, 3]);
+      final text = await alice.scheduleTextMessage(
+        kind: ConversationKind.group,
+        conversationId: group.groupId,
+        body: 'Private',
+        scheduledAt: due,
+      );
+      final entry = await alice.scheduleGroupAttachment(
+        groupId: group.groupId,
+        source: source(file, 'only.bin', 3),
+        scheduledAt: due,
+      );
+      await alice.removeGroupMember(
+        groupId: group.groupId,
+        memberDeviceId: peer.deviceId,
+      );
+      for (final item in [entry, text]) {
+        await alice.sendScheduledMessageNow(item.id);
+        final row = alice.scheduledMessages.singleWhere(
+          (other) => other.id == item.id,
+        );
+        expect(row.state, ScheduledMessageState.blocked);
+        expect(row.failureReason, contains('destination changed'));
+      }
+      expect(
+        await File('${root.path}/${entry.attachmentPath}').exists(),
+        isTrue,
+      );
+      expect(
+        alice
+            .messagesForGroup(group.groupId)
+            .where((m) => m.groupFile != null || m.body == text.body),
+        isEmpty,
+      );
+    },
+  );
+
+  test('scheduled lifetime blocks a replacement at delivery', () async {
+    final (alice, _, root) = await pair();
+    final peer = alice.contacts.single;
+    final file = await File('${root.path}/only.bin').writeAsBytes([1, 2, 3]);
+    final entry = await alice.scheduleAttachment(
+      contact: peer,
+      source: source(file, 'only.bin', 3),
+      scheduledAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+    );
+    await alice.setContactSigningKeyForTesting(
+      peer.deviceId,
+      base64Encode(List.filled(32, 7)),
+    );
+    await alice.sendScheduledMessageNow(entry.id);
+    expect(alice.scheduledMessages.single.state, ScheduledMessageState.blocked);
+    expect(
+      alice.messagesFor(peer.deviceId).where((m) => m.attachment != null),
+      isEmpty,
+    );
+    expect(await File('${root.path}/${entry.attachmentPath}').exists(), isTrue);
+    await alice.cancelScheduledMessage(entry.id);
+    expect(
+      await File('${root.path}/${entry.attachmentPath}').exists(),
+      isFalse,
+    );
+  });
 
   test(
     'partial file cleaning requires consent for direct and group sends',

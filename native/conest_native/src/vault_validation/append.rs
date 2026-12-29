@@ -1,10 +1,11 @@
 //! Optional append encoder for one immutable, already published message
 //! prefix. The old input must be the full authenticated, validated primary,
-//! never the compacted backup projection. Nothing survives this call.
+//! never the compacted backup projection. No plaintext survives this call.
 use super::{Field, INVALID};
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use std::sync::{LazyLock, Mutex};
 use std::{fmt, ops::Range};
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -12,6 +13,77 @@ const CHATS: usize = 64;
 const ROWS: usize = 4096;
 const MAX_APPENDED: usize = 100;
 const DIGEST: usize = 32;
+const TICKET: usize = 8;
+
+// Each v2 append can carry one Rust-parsed range across commit workers.
+// Never look up a range by digest alone or accept offsets from the caller.
+// A ticket is consumed once and belongs to the store's published witness.
+// An eviction, restart, retry or busy lock just takes the v1 parse path.
+#[derive(Default)]
+struct Memo {
+    serial: u64,
+    slots: [Option<Stored>; 8],
+}
+
+struct Stored {
+    ticket: u64,
+    digest: [u8; DIGEST],
+    chat: usize,
+    count: usize,
+    span: Range<usize>,
+}
+
+impl Memo {
+    fn take(
+        &mut self,
+        ticket: u64,
+        digest: &[u8; DIGEST],
+        chat: usize,
+        prefix: usize,
+    ) -> Option<Range<usize>> {
+        let index = ticket as usize % self.slots.len();
+        let slot = &mut self.slots[index];
+        let stored = slot.as_ref()?;
+        if stored.ticket != ticket
+            || &stored.digest != digest
+            || stored.chat != chat
+            || stored.count != prefix
+        {
+            return None;
+        }
+        Some(slot.take()?.span)
+    }
+
+    fn remember(
+        &mut self,
+        digest: [u8; DIGEST],
+        chat: usize,
+        count: usize,
+        span: Range<usize>,
+    ) -> Option<u64> {
+        let ticket = self.serial.checked_add(1)?;
+        self.serial = ticket;
+        let index = ticket as usize % self.slots.len();
+        self.slots[index] = Some(Stored {
+            ticket,
+            digest,
+            chat,
+            count,
+            span,
+        });
+        Some(ticket)
+    }
+}
+
+static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Default::default);
+
+fn width(memo: Option<&Mutex<Memo>>) -> usize {
+    if memo.is_some() {
+        DIGEST + TICKET
+    } else {
+        DIGEST
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -134,24 +206,37 @@ fn encode(
     chat: usize,
     prefix: usize,
     count: usize,
+    memo: Option<&Mutex<Memo>>,
 ) -> Option<usize> {
-    let (digest, clear) = data.split_at_mut(DIGEST);
-    let len = if old_len == 0 {
+    let (witness, clear) = data.split_at_mut(width(memo));
+    let (digest, handle) = witness.split_at_mut(DIGEST);
+    let (len, next) = if old_len == 0 {
         // Establish a witness on a full encoding. The caller adopts it
-        // only after publication, discarding it on any failed write.
-        clear.len()
+        // only after publication. Defer parsing until a real append.
+        (clear.len(), None)
     } else {
         let (old, sparse) = clear.split_at(old_len);
-        if Sha256::digest(old)[..] != *digest {
+        let actual: [u8; DIGEST] = Sha256::digest(old).into();
+        if actual[..] != *digest {
             return None;
         }
-        let held = rows(old, chat, prefix)?;
-        let at = rows(sparse, chat, count - prefix)?.start;
+        let held = memo
+            .and_then(|table| {
+                let ticket = u64::from_le_bytes(handle[..].try_into().ok()?);
+                if ticket == 0 {
+                    return None;
+                }
+                table.try_lock().ok()?.take(ticket, &actual, chat, prefix)
+            })
+            .or_else(|| rows(old, chat, prefix))?;
+        let fresh = rows(sparse, chat, count - prefix)?;
+        let at = fresh.start;
         // The sparse header usually fits in the non-row bytes of the
         // old snapshot. Put the rows directly in their final position,
         // keeping the incoming header intact until it can be copied.
         let end = at + held.len();
         let len = sparse.len() + held.len() + 1;
+        let next = at..fresh.end + held.len() + 1;
         if end <= old_len {
             if held.start != at {
                 clear.copy_within(held, at);
@@ -168,9 +253,14 @@ fn encode(
             clear.copy_within(old_len.., insert);
             clear[..insert + at].rotate_right(at);
         }
-        len
+        (len, Some(next))
     };
-    digest.copy_from_slice(&Sha256::digest(&clear[..len]));
+    let hash: [u8; DIGEST] = Sha256::digest(&clear[..len]).into();
+    digest.copy_from_slice(&hash);
+    if let Some(table) = memo {
+        let ticket = next.and_then(|span| table.try_lock().ok()?.remember(hash, chat, count, span));
+        handle.copy_from_slice(&ticket.unwrap_or_default().to_le_bytes());
+    }
     Some(len)
 }
 
@@ -191,9 +281,42 @@ pub unsafe extern "C" fn conest_vault_append_rows_v1(
     prefix: usize,
     count: usize,
 ) -> i64 {
+    // SAFETY: v1 supplies a 32-byte witness before the two inputs.
+    unsafe { dispatch(data, old_len, new_len, chat, prefix, count, None) }
+}
+
+/// As v1, with an additional 8-byte opaque ticket after the digest. A null
+/// pointer with zero lengths requests ABI 2. Only Rust retains row offsets,
+/// for at most eight recent appends. No pointer or clear bytes are retained.
+///
+/// # Safety
+/// The caller supplies exclusive access to 40 + old_len + new_len initialized
+/// bytes and wipes this entire allocation before releasing it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_vault_append_rows_v2(
+    data: *mut u8,
+    old_len: usize,
+    new_len: usize,
+    chat: usize,
+    prefix: usize,
+    count: usize,
+) -> i64 {
+    // SAFETY: v2 supplies a 40-byte witness before the two inputs.
+    unsafe { dispatch(data, old_len, new_len, chat, prefix, count, Some(&MEMO)) }
+}
+
+unsafe fn dispatch(
+    data: *mut u8,
+    old_len: usize,
+    new_len: usize,
+    chat: usize,
+    prefix: usize,
+    count: usize,
+    memo: Option<&Mutex<Memo>>,
+) -> i64 {
     if data.is_null() {
         return if old_len == 0 && new_len == 0 {
-            1
+            if memo.is_some() { 2 } else { 1 }
         } else {
             INVALID
         };
@@ -209,35 +332,62 @@ pub unsafe extern "C" fn conest_vault_append_rows_v1(
     {
         return INVALID;
     }
-    let size = DIGEST + old_len + new_len;
+    let size = width(memo) + old_len + new_len;
     if data.addr().checked_add(size).is_none() {
         return INVALID;
     }
     // SAFETY: the combined size is bounded above and the caller owns data.
     let bytes = unsafe { std::slice::from_raw_parts_mut(data, size) };
-    encode(bytes, old_len, chat, prefix, count).map_or(INVALID, |len| len as i64)
+    encode(bytes, old_len, chat, prefix, count, memo).map_or(INVALID, |len| len as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    type Append = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> i64;
+
+    #[test]
+    fn probes_preserve_v1_and_require_the_extended_v2_witness() {
+        let null = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(conest_vault_append_rows_v1(null, 0, 0, 0, 0, 0), 1);
+            assert_eq!(conest_vault_append_rows_v2(null, 0, 0, 0, 0, 0), 2);
+            assert_eq!(conest_vault_append_rows_v2(null, 1, 0, 0, 0, 0), INVALID);
+        }
+    }
+
     fn call(old: &[u8], fresh: &[u8], chat: usize, prefix: usize, count: usize) -> Option<Vec<u8>> {
-        let mut bytes = vec![0; DIGEST];
+        let run =
+            |width, invoke: Append| run_append(width, invoke, old, fresh, chat, prefix, count);
+        let result = run(DIGEST, conest_vault_append_rows_v1);
+        assert_eq!(run(DIGEST + TICKET, conest_vault_append_rows_v2), result);
+        result
+    }
+
+    fn run_append(
+        width: usize,
+        invoke: Append,
+        old: &[u8],
+        fresh: &[u8],
+        chat: usize,
+        prefix: usize,
+        count: usize,
+    ) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; width];
         bytes.extend_from_slice(old);
         if !old.is_empty() {
-            let prime = unsafe {
-                conest_vault_append_rows_v1(bytes.as_mut_ptr(), 0, old.len(), chat, 0, prefix)
-            };
+            let prime = unsafe { invoke(bytes.as_mut_ptr(), 0, old.len(), chat, 0, prefix) };
             if prime != old.len() as i64 {
                 return None;
             }
-            assert_eq!(bytes[DIGEST..], *old);
+            assert_eq!(bytes[width..], *old);
+            assert!(bytes[DIGEST..width].iter().all(|b| *b == 0));
         }
         bytes.extend_from_slice(fresh);
         let original = bytes.clone();
         let result = unsafe {
-            conest_vault_append_rows_v1(
+            invoke(
                 bytes.as_mut_ptr(),
                 old.len(),
                 fresh.len(),
@@ -250,7 +400,7 @@ mod tests {
             assert_eq!(bytes, original);
             return None;
         }
-        let clear = &bytes[DIGEST..DIGEST + result as usize];
+        let clear = &bytes[width..width + result as usize];
         assert_eq!(bytes[..DIGEST], Sha256::digest(clear)[..]);
         Some(clear.to_vec())
     }
@@ -313,8 +463,15 @@ mod tests {
 
     #[test]
     fn appended_data_and_next_witness_are_reusable_without_repriming() {
+        chain(None);
+        chain(Some(&Mutex::new(Memo::default())));
+    }
+
+    fn chain(memo: Option<&Mutex<Memo>>) {
+        let width = width(memo);
         let mut old = br#"{"conversations":[{"messages":[{"n":0}]}]}"#.to_vec();
         let mut digest = Sha256::digest(&old).to_vec();
+        digest.resize(width, 0);
         for i in 1..=12 {
             let pad = "x".repeat(if i % 2 == 0 { 3500 } else { i });
             let doc = |body: &str| {
@@ -327,14 +484,95 @@ mod tests {
             work.extend_from_slice(&old);
             work.extend_from_slice(&sparse);
             let result = unsafe {
-                conest_vault_append_rows_v1(work.as_mut_ptr(), old.len(), sparse.len(), 0, i, i + 1)
+                dispatch(
+                    work.as_mut_ptr(),
+                    old.len(),
+                    sparse.len(),
+                    0,
+                    i,
+                    i + 1,
+                    memo,
+                )
             };
             let expected = doc(&(0..=i).map(row).collect::<Vec<_>>().join(","));
             assert_eq!(result, expected.len() as i64);
-            assert_eq!(work[DIGEST..DIGEST + expected.len()], expected);
-            digest = work[..DIGEST].to_vec();
+            assert_eq!(work[width..width + expected.len()], expected);
+            digest = work[..width].to_vec();
+            if let Some(table) = memo {
+                let ticket = u64::from_le_bytes(digest[DIGEST..].try_into().unwrap());
+                let entries = table.lock().unwrap();
+                let mut live = entries.slots.iter().flatten();
+                let stored = live.next().unwrap();
+                assert_eq!(stored.ticket, ticket);
+                assert_eq!(stored.span, rows(&expected, 0, i + 1).unwrap());
+                assert!(live.next().is_none(), "prior ticket was not consumed");
+            }
             old = expected;
         }
+    }
+
+    #[test]
+    fn ticket_requires_exact_turn_and_owner_and_is_bounded() {
+        let mut memo = Memo::default();
+        let digest = [1; DIGEST];
+        let ticket = memo.remember(digest, 2, 200, 400..500).unwrap();
+        assert!(memo.take(ticket, &[2; DIGEST], 2, 200).is_none());
+        assert!(memo.take(ticket, &digest, 1, 200).is_none());
+        assert!(memo.take(ticket, &digest, 2, 201).is_none());
+        assert_eq!(memo.take(ticket, &digest, 2, 200), Some(400..500));
+        assert!(memo.take(ticket, &digest, 2, 200).is_none());
+        let evicted = memo.remember(digest, 2, 200, 400..500).unwrap();
+        for _ in 0..memo.slots.len() {
+            memo.remember(digest, 2, 200, 400..500).unwrap();
+        }
+        assert!(memo.take(evicted, &digest, 2, 200).is_none());
+        memo.serial = u64::MAX;
+        assert!(memo.remember(digest, 2, 200, 400..500).is_none());
+    }
+
+    #[test]
+    fn v2_uses_the_old_reader_on_a_busy_or_missing_ticket_and_rejects_stale_bytes() {
+        let memo = Mutex::new(Memo::default());
+        let width = width(Some(&memo));
+        let old = br#"{"conversations":[{"messages":[{},{}]}]}"#.as_slice();
+        let fresh = br#"{"conversations":[{"messages":[{"id":"new"}]}]}"#.as_slice();
+        let expected = call(old, fresh, 0, 2, 3).unwrap();
+        let digest = Sha256::digest(old).into();
+        let ticket = memo
+            .lock()
+            .unwrap()
+            .remember(digest, 0, 2, rows(old, 0, 2).unwrap())
+            .unwrap();
+
+        let work = |handle: u64| {
+            let mut work = digest.to_vec();
+            work.extend_from_slice(&handle.to_le_bytes());
+            work.extend_from_slice(old);
+            work.extend_from_slice(fresh);
+            work
+        };
+        let run = |bytes: &mut [u8]| encode(bytes, old.len(), 0, 2, 3, Some(&memo));
+        let mut stale = work(ticket);
+        stale[width + rows(old, 0, 2).unwrap().start] = b'!';
+        let original = stale.clone();
+        assert!(run(&mut stale).is_none());
+        assert_eq!(stale, original);
+        // Even a caller-supplied digest matching different bytes does not
+        // convey authority to splice without parsing the old rows.
+        let changed = Sha256::digest(&stale[width..width + old.len()]);
+        stale[..DIGEST].copy_from_slice(&changed);
+        let original = stale.clone();
+        assert!(run(&mut stale).is_none());
+        assert_eq!(stale, original);
+
+        let mut absent = work(ticket + 1);
+        assert_eq!(run(&mut absent), Some(expected.len()));
+        assert_eq!(absent[width..width + expected.len()], expected);
+        let _held = memo.lock().unwrap();
+        let mut busy = work(ticket);
+        assert_eq!(run(&mut busy), Some(expected.len()));
+        assert_eq!(busy[width..width + expected.len()], expected);
+        assert_eq!(busy[DIGEST..width], [0; TICKET]);
     }
 
     #[test]
@@ -344,7 +582,7 @@ mod tests {
         stale.extend_from_slice(one);
         stale.extend_from_slice(one);
         let original = stale.clone();
-        assert!(encode(&mut stale, one.len(), 0, 1, 2).is_none());
+        assert!(encode(&mut stale, one.len(), 0, 1, 2, None).is_none());
         assert_eq!(stale, original);
         for bad in [
             r#"{"conversations":[{"messages":[{}],"messag\u0065s":[{}]}]}"#,

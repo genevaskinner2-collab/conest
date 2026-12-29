@@ -11,6 +11,7 @@ import '../email/delta_content.dart';
 import '../media_picker_sheet.dart';
 import '../messenger_controller.dart';
 import '../voice_message_service.dart';
+import 'route_visibility.dart';
 
 Future<void> interruptDeltaVoiceOnClose(
   VoiceMessageService service,
@@ -54,12 +55,20 @@ Widget deltaChatAvatar(
 Future<void> sendDeltaFileAsking(
   BuildContext context,
   String fileName,
-  Future<void> Function(bool keepMetadata) send,
-) async {
+  Future<void> Function(bool keepMetadata) send, {
+  bool Function()? stillCurrent,
+}) async {
+  bool current() =>
+      context.mounted &&
+      allContainingRoutesCurrent(context) &&
+      TickerMode.valuesOf(context).enabled &&
+      (stillCurrent?.call() ?? true);
+  if (!current()) return;
   try {
     await send(false);
   } on FileMetadataException catch (error) {
     if (!context.mounted ||
+        !current() ||
         !await confirmSendingMetadata(
           context,
           fileName,
@@ -67,7 +76,7 @@ Future<void> sendDeltaFileAsking(
         )) {
       return;
     }
-    await send(true);
+    if (current()) await send(true);
   }
 }
 
@@ -77,7 +86,15 @@ Future<void> pickDeltaFiles(
   String chatKey, {
   bool photos = false,
   String caption = '',
+  required bool Function() stillCurrent,
+  required ValueChanged<bool> picking,
 }) async {
+  bool current() =>
+      context.mounted &&
+      stillCurrent() &&
+      allContainingRoutesCurrent(context) &&
+      TickerMode.valuesOf(context).enabled;
+  if (!current()) return;
   Future<void> send(StagedAttachment source, String text) =>
       sendDeltaFileAsking(
         context,
@@ -88,6 +105,7 @@ Future<void> pickDeltaFiles(
           caption: text,
           keepMetadata: keepMetadata,
         ),
+        stillCurrent: stillCurrent,
       );
 
   if (photos) {
@@ -96,10 +114,11 @@ Future<void> pickDeltaFiles(
       palette: ConestPalette(brightness: Theme.of(context).brightness),
       maxBytes: DeltaLimits.fileBytes,
     );
-    if (result == null || !context.mounted) return;
+    if (result == null || !context.mounted || !current()) return;
     if (!result.fallbackToFilePicker) {
       if (result.hasItems) {
         for (final item in result.items!.take(DeltaLimits.attachments)) {
+          if (!current()) return;
           await send(
             StagedAttachment(
               id: UniqueKey().toString(),
@@ -129,18 +148,32 @@ Future<void> pickDeltaFiles(
       return;
     }
   }
-  final picked = await FilePicker.pickFiles(
-    type: photos ? FileType.media : FileType.any,
-    withData: false,
-    allowMultiple: true,
-  );
-  if (picked == null || !context.mounted) return;
+  final FilePickerResult? picked;
+  picking(true);
+  try {
+    picked = await FilePicker.pickFiles(
+      type: photos ? FileType.media : FileType.any,
+      withData: false,
+      allowMultiple: true,
+    );
+  } finally {
+    picking(false);
+  }
+  if (picked == null || !context.mounted || !current()) return;
   if (picked.files.length > DeltaLimits.attachments) {
     throw ArgumentError('Choose at most 20 files.');
   }
   for (final file in picked.files) {
+    if (!current()) return;
     if (file.size > DeltaLimits.fileBytes) {
       throw ArgumentError('Delta Chat files must be at most 21 MiB.');
+    }
+    if ((file.path?.trim().isEmpty ?? true) && (file.bytes?.isEmpty ?? true)) {
+      if (!context.mounted) return;
+      final labels = l10nOf(context);
+      throw ArgumentError(
+        labels.uiValueLocalFilePathUnavailable217177(labels.uiFile2C3CAF),
+      );
     }
     await send(
       StagedAttachment(
@@ -248,6 +281,12 @@ class DeltaMessageMenu extends StatelessWidget {
   final DeltaChatMessage message;
   final Future<void> Function(Future<void> Function()) act;
 
+  bool _current(BuildContext context) {
+    if (!context.mounted || !allContainingRoutesCurrent(context)) return false;
+    final thread = controller.deltaChats.chats[chat.key];
+    return thread != null && !thread.left && thread.messages.contains(message);
+  }
+
   Future<void> _react(BuildContext context) async {
     final selected = await showDialog<String>(
       context: context,
@@ -269,7 +308,7 @@ class DeltaMessageMenu extends StatelessWidget {
         ),
       ),
     );
-    if (selected != null) {
+    if (selected != null && context.mounted && _current(context)) {
       await controller.reactDeltaMessage(chat.key, message.id, selected);
     }
   }
@@ -294,7 +333,7 @@ class DeltaMessageMenu extends StatelessWidget {
       ),
     );
     text.dispose();
-    if (result != null) {
+    if (result != null && context.mounted && _current(context)) {
       await controller.editDeltaMessage(chat.key, message.id, result);
     }
   }
@@ -305,6 +344,7 @@ class DeltaMessageMenu extends StatelessWidget {
     icon: const Icon(Icons.more_horiz, size: 18),
     onSelected: (action) => unawaited(
       act(() async {
+        if (!_current(context)) return;
         switch (action) {
           case 'react':
             await _react(context);

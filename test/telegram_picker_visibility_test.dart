@@ -1,0 +1,301 @@
+import 'dart:async';
+
+import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/models.dart' show IdentityRecord;
+import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_bridge.dart';
+import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_service.dart';
+import 'package:conest/src/ui/telegram_chats_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_td_engine.dart';
+
+class _Engine extends FakeTdEngine {
+  _Engine() : super(loggedIn: true) {
+    addChat(
+      10,
+      'Synthetic',
+      messages: [FakeTdEngine.message(id: 1, chatId: 10)],
+    );
+  }
+
+  final upload = Completer<void>();
+  int sends = 0;
+
+  List<int> get reads => [
+    for (final r in requests)
+      if (r['@type'] == 'viewMessages')
+        (r['message_ids'] as List).single as int,
+  ];
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    if (request['@type'] == 'sendMessage') {
+      sends++;
+      await upload.future;
+    }
+    return super.send(request, timeout: timeout);
+  }
+}
+
+class _Service extends Fake implements TelegramService {
+  _Service(this.client);
+  @override
+  final TelegramClient client;
+  @override
+  final bridge = TelegramBridgeSettings();
+  @override
+  bool get bridgeAvailable => false;
+  @override
+  void addListener(VoidCallback listener) => client.addListener(listener);
+  @override
+  void removeListener(VoidCallback listener) => client.removeListener(listener);
+}
+
+class _Owner extends Fake implements MessengerController {
+  _Owner(TelegramClient client) : telegram = _Service(client);
+  @override
+  final _Service telegram;
+  @override
+  IdentityRecord? get identity => null;
+}
+
+void main() {
+  const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+  const selected = [
+    {'name': 'demo.txt', 'path': '/synthetic/demo.txt', 'size': 1},
+  ];
+  final field = find.byKey(const ValueKey('telegram-composer'));
+  final attach = find.byIcon(Icons.attach_file);
+  late _Engine engine;
+  late TelegramClient client;
+  late AppLocalizations labels;
+  late Completer<Object?> result;
+  late List<String> launches;
+
+  Future<void> start(WidgetTester tester, {bool export = false}) async {
+    engine = _Engine();
+    client = TelegramClient(
+      engine: engine,
+      keys: const TelegramApiKeys(1, 'fake'),
+      databaseDirectory: '/tmp/fake/db',
+      filesDirectory: '/tmp/fake/files',
+      databaseKey: 'fixture',
+    );
+    addTearDown(client.dispose);
+    result = Completer<Object?>();
+    launches = [];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) {
+      launches.add(call.method);
+      return result.future;
+    });
+    await client.start();
+    await tester.pump();
+    final screen = TelegramChatScreen(controller: _Owner(client), chatId: 10);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Navigator(
+          onGenerateRoute: (_) =>
+              MaterialPageRoute<void>(builder: (_) => screen),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(engine.reads, [1]);
+    labels = AppLocalizations.of(tester.element(field));
+    await tester.enterText(field, 'My caption');
+    if (export) {
+      await tester.tap(find.byKey(const ValueKey('telegram-chat-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(labels.telegramExport));
+    } else {
+      await tester.tap(attach);
+    }
+    await tester.pumpAndSettle();
+    expect(launches, [export ? 'save' : 'any']);
+  }
+
+  Future<void> incoming(WidgetTester tester, int id) async {
+    engine.emit({
+      '@type': 'updateNewMessage',
+      'message': FakeTdEngine.message(id: id, chatId: 10, text: 'Row $id'),
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Row $id'), findsOneWidget);
+  }
+
+  for (final action in ['cancel', 'export', 'upload']) {
+    testWidgets('Telegram picker waits to read until $action returns', (
+      tester,
+    ) async {
+      await start(tester, export: action == 'export');
+      await incoming(tester, 2);
+      await incoming(tester, 3);
+      expect(engine.reads, [1]);
+      final upload = action == 'upload';
+      result.complete(upload ? selected : null);
+      await tester.pumpAndSettle();
+      expect(engine.reads, [1, 3]);
+      expect(engine.sends, upload ? 1 : 0);
+      if (upload) {
+        engine.upload.complete();
+        await tester.pumpAndSettle();
+      } else {
+        expect(client.draftOf(10)?.text, 'My caption');
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('Telegram picker blocks a second chooser during export', (
+    tester,
+  ) async {
+    await start(tester, export: true);
+    await tester.tap(attach);
+    await tester.pumpAndSettle();
+    expect(launches, ['save']);
+    result.complete(null);
+    await tester.pumpAndSettle();
+    await tester.tap(attach);
+    await tester.pumpAndSettle();
+    expect(launches, ['save', 'any']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Telegram picker drops a covered failure and reads on dialog dismissal',
+    (tester) async {
+      await start(tester);
+      final context = tester.element(field);
+      unawaited(
+        showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(content: Text('Cover')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await incoming(tester, 2);
+      result.completeError(PlatformException(code: 'fixture'));
+      await tester.pumpAndSettle();
+      expect(engine.reads, [1]);
+      Navigator.of(context, rootNavigator: true).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+      expect(engine.reads, [1, 2]);
+      expect(engine.sends, 0);
+      expect(client.draftOf(10)?.text, 'My caption');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Telegram picker cannot send or read after signing back into the same user',
+    (tester) async {
+      await start(tester);
+      final old = client.bridgeLogin!;
+      await incoming(tester, 2);
+      engine.emit({
+        '@type': 'updateAuthorizationState',
+        'authorization_state': {'@type': 'authorizationStateReady'},
+      });
+      await tester.pumpAndSettle();
+      expect(client.bridgeLogin, isNot(same(old)));
+      expect(field, findsNothing);
+      client.saveDraft(client.bridgeLogin!, 10, 'New login');
+      result.complete(selected);
+      await tester.pumpAndSettle();
+      expect(engine.sends, 0);
+      expect(engine.reads, [1]);
+      expect(client.draftOf(10)?.text, 'New login');
+      expect(find.byType(SnackBar), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Telegram picker accepts selection before resume but waits to read',
+    (tester) async {
+      await start(tester);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      try {
+        await incoming(tester, 2);
+        result.complete(selected);
+        await tester.pumpAndSettle();
+        expect(engine.sends, 1);
+        expect(engine.reads, [1]);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(engine.reads, [1, 2]);
+      engine.upload.completeError(StateError('provider detail'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('provider detail'), findsNothing);
+      expect(
+        find.text(
+          labels.uiCouldNotSendAttachmentValueEFF771(
+            labels.uiUnavailable2C9C1F,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(client.draftOf(10)?.text, 'My caption');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Telegram picker explains pathless selection and preserves draft',
+    (tester) async {
+      await start(tester);
+      result.complete([
+        {'name': 'demo.txt', 'size': 1},
+      ]);
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          labels.uiValueLocalFilePathUnavailable217177(labels.uiFile2C3CAF),
+        ),
+        findsOneWidget,
+      );
+      expect(engine.sends, 0);
+      expect(client.draftOf(10)?.text, 'My caption');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Telegram picker hides platform error details and resumes reads',
+    (tester) async {
+      await start(tester);
+      await incoming(tester, 2);
+      result.completeError(
+        PlatformException(code: 'fixture', message: 'provider detail'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('provider detail'), findsNothing);
+      expect(
+        find.text(
+          labels.uiCouldNotOpenFilePicker8FF0C0(labels.uiUnavailable2C9C1F),
+        ),
+        findsOneWidget,
+      );
+      expect(engine.reads, [1, 2]);
+      expect(client.draftOf(10)?.text, 'My caption');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+}

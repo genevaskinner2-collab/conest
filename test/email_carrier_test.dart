@@ -55,6 +55,20 @@ void main() {
     return result;
   }
 
+  test('retired Delta operation cannot cross the send limiter', () async {
+    final alice = channel(account('alice'), [])..start();
+    var current = true;
+    final recipient = account('bob').mail;
+    final pending = alice.sendMail(
+      [recipient],
+      'old request',
+      current: () => current,
+    );
+    current = false;
+    await expectLater(pending, throwsStateError);
+    expect(server.mailboxes[recipient] ?? [], isEmpty);
+  });
+
   Future<void> until(bool Function() condition) async {
     final deadline = DateTime.now().add(const Duration(seconds: 10));
     while (!condition()) {

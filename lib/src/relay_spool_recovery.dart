@@ -39,30 +39,19 @@ extension _RelaySpoolRecovery on MessengerController {
       return null;
     }
     final key = attachmentStorageKey('sha256:${descriptor.fileHashBase64}');
-    final file = File(p.join(root.path, 'cache', key));
-    try {
-      final expected = p.join(await root.resolveSymbolicLinks(), 'cache', key);
-      if (await FileSystemEntity.type(file.path, followLinks: false) !=
-              FileSystemEntityType.file ||
-          !p.equals(await file.resolveSymbolicLinks(), expected)) {
-        return null;
-      }
-      final stat = await file.stat();
-      if (stat.size != descriptor.sizeBytes) return null;
-      final digest = await hashAttachmentFile(file.path);
-      if (digest.sizeBytes != descriptor.sizeBytes ||
-          digest.sha256Base64 != descriptor.fileHashBase64 ||
-          !p.equals(await file.resolveSymbolicLinks(), expected) ||
-          (await file.stat()).modified != stat.modified ||
-          !identical(_transferSessionById(id), session) ||
-          !identical(_messageById(peer, session.messageId), message) ||
-          !identical(_contactByDeviceId(peer), contact)) {
-        return null;
-      }
-      return file.path;
-    } on FileSystemException {
+    final relative = p.join('cache', key);
+    if (!await verifyAttachmentCopy(
+          root,
+          relative,
+          sizeBytes: descriptor.sizeBytes,
+          sha256Base64: descriptor.fileHashBase64,
+        ) ||
+        !identical(_transferSessionById(id), session) ||
+        !identical(_messageById(peer, session.messageId), message) ||
+        !identical(_contactByDeviceId(peer), contact)) {
       return null;
     }
+    return p.join(root.path, relative);
   }
 
   TransferSession? _missingRelayTransfer(String id, [String? peer]) {
@@ -175,6 +164,7 @@ extension _RelaySpoolRecovery on MessengerController {
           session.pausedByMe ||
           session.pausedByPeer ||
           contact == null ||
+          !_transferRecipientMatches(session, contact) ||
           key is! String ||
           key.isEmpty ||
           contact.signingPublicKeyBase64 != key ||
@@ -331,7 +321,7 @@ extension _RelaySpoolRecovery on MessengerController {
           !p.equals(await temporary.resolveSymbolicLinks(), temporary.path)) {
         throw StateError('Staging file changed.');
       }
-      check();
+      final recipient = check();
       if (!used.every(authorized) ||
           FileSystemEntity.typeSync(target.path, followLinks: false) !=
               FileSystemEntityType.notFound) {
@@ -343,7 +333,7 @@ extension _RelaySpoolRecovery on MessengerController {
       staged = null;
       final state = _OutboundAttachmentState(
         messageId: session.messageId,
-        peerDeviceId: peer,
+        recipient: recipient,
         sourcePath: target.path,
         sourceKind: TransferSourceKind.privateSpool,
         descriptor: descriptor,

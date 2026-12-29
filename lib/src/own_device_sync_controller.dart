@@ -1036,9 +1036,12 @@ extension OwnDeviceSyncController on MessengerController {
     final oldest = window == null ? null : now.subtract(window);
     final limit = MessengerController.historyPageMessages;
     Iterable<ChatMessage> scan() {
-      final candidates = SplayTreeSet<ChatMessage>(
+      // Short and sparse histories often fit without any pruning.
+      final firstPage = SplayTreeSet<ChatMessage>(
         MessengerController._historyOrder,
       );
+      final candidates = <ChatMessage>[];
+      messages:
       for (final message in record.messages) {
         if (message.groupFile != null ||
             message.poll != null ||
@@ -1050,12 +1053,47 @@ extension OwnDeviceSyncController on MessengerController {
                         message.id.compareTo(beforeId) >= 0)))) {
           continue;
         }
-        candidates.add(message);
-        if (candidates.length > limit + 1) {
-          candidates.remove(candidates.last);
+        if (candidates.isEmpty) {
+          firstPage.add(message);
+          if (firstPage.length > limit + 1) {
+            // Once pruning starts, keep a fixed number of rows, oldest
+            // first. Later arrivals no longer allocate a tree node each.
+            firstPage.remove(firstPage.last);
+            candidates.addAll(firstPage.toList(growable: false).reversed);
+            firstPage.clear();
+          }
+          continue;
         }
+        final tail = MessengerController._historyOrder(
+          message,
+          candidates.first,
+        );
+        if (tail >= 0) continue;
+
+        // The deployed comparator is newest first. Search in reverse and
+        // keep the first occurrence of every (timestamp, id) pair.
+        var low = 1;
+        var high = candidates.length;
+        if (MessengerController._historyOrder(message, candidates.last) < 0) {
+          low = high;
+        }
+        while (low < high) {
+          final middle = (low + high) >> 1;
+          final order = MessengerController._historyOrder(
+            message,
+            candidates[middle],
+          );
+          if (order == 0) continue messages;
+          if (order < 0) {
+            low = middle + 1;
+          } else {
+            high = middle;
+          }
+        }
+        candidates.removeAt(0);
+        candidates.insert(low - 1, message);
       }
-      return candidates;
+      return candidates.isEmpty ? firstPage : candidates.reversed;
     }
 
     final candidates =

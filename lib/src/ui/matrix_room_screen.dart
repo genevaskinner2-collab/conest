@@ -12,6 +12,7 @@ import '../conest_theme.dart';
 import '../matrix_media.dart';
 import '../matrix_service.dart';
 import '../matrix_timeline.dart';
+import '../network_errors.dart';
 import '../chat/matrix_message_actions.dart';
 import '../chat/message_action.dart';
 import 'matrix_verification_dialog.dart';
@@ -20,6 +21,13 @@ import 'link_cleaning.dart';
 import 'courier_chat.dart';
 import 'linked_text.dart';
 import 'route_visibility.dart';
+
+String _mediaFailure(BuildContext context, Object error) {
+  final labels = l10nOf(context);
+  return isTransientNetworkError(error)
+      ? labels.uiServerNotReached62FED2
+      : labels.uiUnavailable2C9C1F;
+}
 
 /// Asks for a Matrix ID, opens (or creates) the direct chat with it and
 /// shows the room.
@@ -123,6 +131,10 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   bool _handlingInvite = false;
   bool _acceptingInvite = false;
   bool _sending = false;
+  bool _pickingAttachment = false;
+  // Live messages move rows between list indices. Keep each save with the
+  // event for as long as it remains loaded, without retaining its media.
+  Expando<_MatrixDownload> _downloads = Expando();
   String? _sendFailure;
   String? _lastRead;
   late MatrixClientService _boundClient;
@@ -169,6 +181,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     _handlingInvite = false;
     _acceptingInvite = false;
     _sending = false;
+    _pickingAttachment = false;
+    _downloads = Expando();
     _sendFailure = null;
   }
 
@@ -365,7 +379,9 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   }
 
   void _markRead() {
-    if (!_currentView) return;
+    // A native chooser can cover the room without changing the Flutter
+    // route or app lifecycle. Recheck after it closes, even on cancellation.
+    if (_pickingAttachment || !_currentView) return;
     final generation = _viewGeneration;
     final timeline = _client.timeline(widget.roomId);
     final room = _client.room(widget.roomId);
@@ -558,15 +574,27 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     bool current() =>
         _canAct(generation) && client.room(roomId)?.invited == false;
     if (client.room(roomId)?.invited != false) return;
+    final labels = l10nOf(context);
     setState(() {
       _sending = true;
+      _pickingAttachment = true;
       _sendFailure = null;
     });
     try {
       final picked = await widget.pickAttachment();
+      if (!current()) return;
+      // The room is visible again even if the upload will take minutes.
+      _pickingAttachment = false;
+      _scheduleRead();
       final file = picked?.files.singleOrNull;
-      final path = file?.path;
-      if (file == null || path == null || !current()) return;
+      if (file == null) return;
+      final path = file.path;
+      if (path == null || path.trim().isEmpty) {
+        _sendFailure = labels.uiValueLocalFilePathUnavailable217177(
+          labels.uiFile2C3CAF,
+        );
+        return;
+      }
       await client.sendFile(
         roomId,
         path: path,
@@ -574,11 +602,78 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         mimeType: _mimeFor(file.name),
       );
     } catch (error) {
-      if (current()) _sendFailure = 'File not sent: $error';
+      if (mounted && current()) {
+        // Platform errors may include full paths and private server details.
+        _sendFailure = _pickingAttachment
+            ? labels.uiCouldNotOpenFilePicker8FF0C0(labels.uiUnavailable2C9C1F)
+            : labels.uiCouldNotSendAttachmentValueEFF771(
+                _mediaFailure(context, error),
+              );
+      }
     } finally {
       if (mounted && identical(generation, _viewGeneration)) {
-        setState(() => _sending = false);
+        setState(() {
+          _pickingAttachment = false;
+          _sending = false;
+        });
       }
+    }
+  }
+
+  Widget _fileRow(MatrixTimelineItem item, Color color) {
+    final old = _downloads[item];
+    final download = old != null && old.revision == item.contentRevision
+        ? old
+        : _downloads[item] = _MatrixDownload(item.contentRevision);
+    final generation = _viewGeneration;
+    return _MatrixFile(
+      item: item,
+      color: color,
+      download: download,
+      onDownload: () => _saveFile(generation, item, download),
+    );
+  }
+
+  Future<void> _saveFile(
+    Object generation,
+    MatrixTimelineItem item,
+    _MatrixDownload download,
+  ) async {
+    bool visible() {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      return !_pickingAttachment &&
+          (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+          _canAct(generation);
+    }
+
+    if (download.value.busy ||
+        download.value.savedPath != null ||
+        item.contentRevision != download.revision ||
+        !visible()) {
+      return;
+    }
+    final media = MatrixRoomMedia(_client, widget.roomId, item);
+    if (!media.current) return;
+    download.value = (busy: true, savedPath: null);
+    String? savedPath;
+    try {
+      final target = await media.save(
+        () async =>
+            await getDownloadsDirectory() ??
+            await getApplicationDocumentsDirectory(),
+        visible: visible,
+      );
+      if (target != null && visible() && media.current) savedPath = target.path;
+    } catch (error) {
+      if (mounted && visible() && media.current) {
+        _show(
+          l10nOf(
+            context,
+          ).uiDownloadFailedValueB18BB6(_mediaFailure(context, error)),
+        );
+      }
+    } finally {
+      download.value = (busy: false, savedPath: savedPath);
     }
   }
 
@@ -884,6 +979,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
                         : timeline[item.replyToEventId!],
                     client: _client,
                     palette: palette,
+                    buildFile: _fileRow,
                     onLongPress: () =>
                         unawaited(_actions(generation, item, revision)),
                     onReact: (key) => unawaited(
@@ -1119,6 +1215,7 @@ class _MatrixBubble extends StatelessWidget {
     required this.quoted,
     required this.client,
     required this.palette,
+    required this.buildFile,
     required this.onLongPress,
     required this.onReact,
   });
@@ -1130,6 +1227,7 @@ class _MatrixBubble extends StatelessWidget {
   final MatrixTimelineItem? quoted;
   final MatrixClientService client;
   final ConestPalette palette;
+  final Widget Function(MatrixTimelineItem item, Color color) buildFile;
   final VoidCallback onLongPress;
   final ValueChanged<String> onReact;
 
@@ -1222,10 +1320,7 @@ class _MatrixBubble extends StatelessWidget {
         return _MatrixImage(media: MatrixRoomMedia(client, roomId, item));
       case MatrixItemKind.file || MatrixItemKind.audio || MatrixItemKind.video
           when item.media != null:
-        return _MatrixFile(
-          media: MatrixRoomMedia(client, roomId, item),
-          color: foreground,
-        );
+        return buildFile(item, foreground);
       case MatrixItemKind.emote:
         return Text(
           '* ${_shortName(item.sender)} ${item.body}',
@@ -1266,9 +1361,9 @@ class _MatrixImageState extends State<_MatrixImage> {
       final file = snapshot.data;
       if (snapshot.hasError) {
         return Text(
-          l10nOf(
-            context,
-          ).uiImageUnavailableValueB024FC((snapshot.error).toString()),
+          l10nOf(context).uiImageUnavailableValueB024FC(
+            _mediaFailure(context, snapshot.error!),
+          ),
         );
       }
       if (file == null) {
@@ -1293,73 +1388,51 @@ class _MatrixImageState extends State<_MatrixImage> {
   );
 }
 
-class _MatrixFile extends StatefulWidget {
-  const _MatrixFile({required this.media, required this.color});
-  final MatrixRoomMedia media;
-  MatrixTimelineItem get item => media.item;
-  final Color color;
-
-  @override
-  State<_MatrixFile> createState() => _MatrixFileState();
+class _MatrixDownload extends ValueNotifier<({bool busy, String? savedPath})> {
+  _MatrixDownload(this.revision) : super((busy: false, savedPath: null));
+  final int revision;
 }
 
-class _MatrixFileState extends State<_MatrixFile> {
-  String? _savedPath;
-  bool _busy = false;
-
-  Future<void> _download() async {
-    if (_busy) return;
-    final media = widget.media;
-    bool visible() => mounted && allContainingRoutesCurrent(context);
-    setState(() => _busy = true);
-    try {
-      final target = await media.save(
-        () async =>
-            await getDownloadsDirectory() ??
-            await getApplicationDocumentsDirectory(),
-        visible: visible,
-      );
-      if (target != null && visible() && media.current) {
-        setState(() => _savedPath = target.path);
-      }
-    } catch (error) {
-      if (mounted && visible() && media.current) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              l10nOf(context).uiDownloadFailedValueB18BB6((error).toString()),
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
+class _MatrixFile extends StatelessWidget {
+  const _MatrixFile({
+    required this.item,
+    required this.color,
+    required this.download,
+    required this.onDownload,
+  });
+  final MatrixTimelineItem item;
+  final Color color;
+  final _MatrixDownload download;
+  final VoidCallback onDownload;
 
   @override
-  Widget build(BuildContext context) {
-    final size = widget.item.sizeBytes;
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: download,
+    builder: (context, state, _) => _row(context, state.busy, state.savedPath),
+  );
+
+  Widget _row(BuildContext context, bool busy, String? savedPath) {
+    final size = item.sizeBytes;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(switch (widget.item.kind) {
+        Icon(switch (item.kind) {
           MatrixItemKind.audio => Icons.audiotrack,
           MatrixItemKind.video => Icons.movie_outlined,
           _ => Icons.insert_drive_file_outlined,
-        }, color: widget.color),
+        }, color: color),
         const SizedBox(width: 8),
         Flexible(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                widget.item.fileName ?? widget.item.body,
-                style: TextStyle(color: widget.color),
+                item.fileName ?? item.body,
+                style: TextStyle(color: color),
                 overflow: TextOverflow.ellipsis,
               ),
               Text(
-                _savedPath ??
+                savedPath ??
                     (size == null
                         ? l10nOf(context).uiFile2C3CAF
                         : l10nOf(context).uiValueKiBEC48AF(
@@ -1367,7 +1440,7 @@ class _MatrixFileState extends State<_MatrixFile> {
                               size < 10240 ? 1 : 0,
                             )).toString(),
                           )),
-                style: TextStyle(fontSize: 11, color: widget.color),
+                style: TextStyle(fontSize: 11, color: color),
                 overflow: TextOverflow.ellipsis,
               ),
             ],
@@ -1375,16 +1448,16 @@ class _MatrixFileState extends State<_MatrixFile> {
         ),
         IconButton(
           tooltip: l10nOf(context).uiDownloadA479C9,
-          onPressed: _busy || _savedPath != null ? null : _download,
-          icon: _busy
+          onPressed: busy || savedPath != null ? null : onDownload,
+          icon: busy
               ? const SizedBox(
                   width: 18,
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : Icon(
-                  _savedPath != null ? Icons.check : Icons.download,
-                  color: widget.color,
+                  savedPath != null ? Icons.check : Icons.download,
+                  color: color,
                 ),
         ),
       ],

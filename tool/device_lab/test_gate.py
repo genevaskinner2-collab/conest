@@ -157,7 +157,8 @@ class ProfileGateTest(unittest.TestCase):
                             "firstFrameRasterized": True},
             }
             self.reports[device] = dict(
-                report(perf=data), kind="contacts", onlyTransport="lan",
+                report(perf=data, steps=[dict(step="only TransportKind.lan", ok=True, result="lan")]),
+                kind="contacts", onlyTransport="lan",
                 name=f"lab-{device}", deviceId=f"peer-{device}", build=self.build)
 
     def write(self):
@@ -258,6 +259,49 @@ class ProfileGateTest(unittest.TestCase):
         self.assertIn("linux: missing performance", out)
         self.assertIn("windows: incomplete or mismatched run", out)
         self.assertIn("android: missing report", out)
+
+    def test_route_requires_one_completed_selector_per_device(self):
+        for invalid in ([], [None], [dict(step="only TransportKind.lan", ok=True)],
+                        [dict(step="only TransportKind.lan", ok=True, result="iroh")],
+                        [dict(step="only TransportKind.lan", ok=1, result="lan")],
+                        [dict(step="only TransportKind.lan", ok=False, result="lan")],
+                        [dict(step="only TransportKind.lan", ok=True, result="lan")] * 2,
+                        [dict(step="only TransportKind.iroh", ok=True, result="lan")]):
+            with self.subTest(steps=invalid):
+                self.reports["windows"]["steps"] = invalid
+                with self.assertRaisesRegex(SystemExit, "route evidence"):
+                    gate._validate_reports("lan-normal-contacts", self.reports, self.build)
+
+    def test_combined_run_rejects_an_unreported_route_override(self):
+        for report in self.reports.values():
+            report.update(onlyTransport=None, steps=[])
+        gate._validate_reports("all-normal-contacts", self.reports, self.build)
+        self.reports["linux"]["steps"] = [dict(step="only TransportKind.lan", ok=True, result="lan")]
+        with self.assertRaisesRegex(SystemExit, "route evidence"):
+            gate._validate_reports("all-normal-contacts", self.reports, self.build)
+
+    def test_setup_must_succeed_before_selecting_a_carrier(self):
+        for route, setup in (("nostr", "carrier nostr"), ("matrix", "matrix"),
+                             ("deltaChat", "carrier email"), ("tor", "carrier tor"),
+                             ("bitchat", "carrier bitchat"), ("reticulum", "carrier reticulum")):
+            label = f"{route}-normal-contacts"
+            selected = dict(step="only TransportKind." + route, ok=True, result=route)
+            for device, report in self.reports.items():
+                ready = dict(step=setup, ok=True)
+                if route == "matrix":
+                    ready.update(result=f"lab-{device}")
+                report.update(onlyTransport=route, steps=[ready, selected])
+            self.assertEqual(gate._validate_reports(label, self.reports, None), self.build)
+            ready = self.reports["linux"]["steps"][0]
+            failed = [[selected], [selected, ready], [ready, ready, selected],
+                      [dict(ready, ok=False), selected]]
+            if route == "matrix":
+                failed.append([dict(ready, result="lab-windows"), selected])
+            for bad in failed:
+                with self.subTest(route=route, steps=bad):
+                    self.reports["linux"]["steps"] = bad
+                    with self.assertRaisesRegex(SystemExit, "route evidence"):
+                        gate._validate_reports(label, self.reports, self.build)
 
     def test_only_full_qualification_requires_profile_evidence_before_promotion(self):
         baseline = self.folder / "baseline.out"

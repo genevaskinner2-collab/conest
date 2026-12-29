@@ -19,6 +19,25 @@ void main() {
   int used(QuotaFlow flow) =>
       ((quota.snapshot![3] as List).first as List)[flow.index + 1];
 
+  Future<(VaultStore Function(), Future<void> Function())> openDisk() async {
+    final dir = await Directory.systemTemp.createTemp('quota-');
+    addTearDown(() => dir.delete(recursive: true));
+    VaultStore store() => VaultStore(
+      vaultFileProvider: () async => File('${dir.path}/vault'),
+      keyProvider: FileVaultKeyProvider(
+        fileProvider: () async => File('${dir.path}/key'),
+      ),
+    );
+    final disk = store();
+    Future<void> persist() async {
+      final record = quota.snapshot;
+      await disk.save(VaultSnapshot.empty().copyWith(syncQuota: record));
+      quota.saved(record);
+    }
+
+    return (store, persist);
+  }
+
   test('native and compatibility quota boundaries', () {
     final mode = Platform.environment['CONEST_QUOTA_NATIVE'];
     if (mode != null) {
@@ -57,21 +76,7 @@ void main() {
   test(
     'clean flush returns unused credit and crash charges the sealed upper bound',
     () async {
-      final dir = await Directory.systemTemp.createTemp('quota-');
-      addTearDown(() => dir.delete(recursive: true));
-      VaultStore store() => VaultStore(
-        vaultFileProvider: () async => File('${dir.path}/vault'),
-        keyProvider: FileVaultKeyProvider(
-          fileProvider: () async => File('${dir.path}/key'),
-        ),
-      );
-      final disk = store();
-      Future<void> persist() async {
-        final record = quota.snapshot;
-        await disk.save(VaultSnapshot.empty().copyWith(syncQuota: record));
-        quota.saved(record);
-      }
-
+      final (store, persist) = await openDisk();
       final turn = quota.reserve(a, files, QuotaRate.file, 1, now)!;
       expect(turn.durable, isFalse);
       expect(await turn.ensure(persist), isTrue);
@@ -99,6 +104,26 @@ void main() {
       expect(clean.reserve(a, files, QuotaRate.file, 1, now), isNull);
     },
   );
+
+  test('vault serialization cannot change a captured byte allowance', () {
+    const rate = QuotaRate.metered;
+    quota.reserve(a, outgoing, rate, 8 * mib, now)!.commit();
+    final captured = quota.snapshot;
+    final vault = VaultSnapshot.empty().copyWith(syncQuota: captured);
+    final record = vault.toJson()['syncQuotaV1'] as List;
+    final rows = record[3] as List;
+    final row = rows.single as List;
+    expect(() => row[2] = 0, throwsUnsupportedError);
+    expect(() => rows.clear(), throwsUnsupportedError);
+    expect(() => record[2] = 0, throwsUnsupportedError);
+    expect(quota.snapshot, same(captured));
+    final saved = VaultSnapshot.fromJson(
+      jsonDecode(jsonEncode(vault.toJson())),
+    );
+    final reopened = SyncQuota('owner', saved.syncQuota);
+    expect(reopened.locked, isFalse);
+    expect(reopened.reserve(b, outgoing, rate, 1, now), isNull);
+  });
 
   test('a failed grant never allows a handoff, even during overlap', () async {
     final first = quota.reserve(a, files, QuotaRate.file, 30, now)!;
@@ -263,6 +288,235 @@ void main() {
       );
     },
   );
+
+  for (final reason in ['cancelled', 'failed', 'late write']) {
+    test(
+      'a $reason rollover retains the prior allowance after correction',
+      () async {
+        const rate = QuotaRate.metered;
+        final tomorrow = now.add(const Duration(minutes: 1));
+        final full = quota.reserve(a, outgoing, rate, 8 * mib, now)!;
+        expect(await full.ensure(() async {}), isTrue);
+        full.commit();
+        final old = quota.reserve(a, incoming, rate, 1, now)!;
+        expect(await old.ensure(() async {}), isTrue);
+        quota.saved(quota.snapshot);
+        final next = quota.reserve(b, incoming, rate, 1, tomorrow)!;
+        final record = quota.snapshot;
+        final writing = Completer<void>();
+        final waiting = reason == 'late write'
+            ? next.ensure(() => writing.future)
+            : null;
+        if (reason == 'failed') {
+          expect(
+            await next.ensure(
+              () async => throw const FileSystemException('full'),
+            ),
+            isFalse,
+          );
+        }
+        next.refund();
+        next.refund();
+        quota.trim();
+        expect(old.current, isFalse);
+        expect(old.permits(rate, now), isFalse);
+        if (waiting != null) {
+          quota.saved(record);
+          writing.complete();
+          expect(await waiting, isFalse);
+          expect(quota.dirty, isTrue);
+        }
+        final reopened = SyncQuota(
+          'owner',
+          jsonDecode(jsonEncode(quota.snapshot)),
+        );
+        for (final ledger in [quota, reopened]) {
+          expect(ledger.reserve(b, outgoing, rate, 1, now), isNull);
+          final retry = ledger.reserve(a, incoming, rate, 1, now)!;
+          expect(retry.durable, isFalse);
+          expect(await retry.ensure(() async {}), isTrue);
+          expect(retry.permits(rate, now), isTrue);
+          expect(
+            ledger.reserve(b, outgoing, rate, 8 * mib, tomorrow),
+            isNotNull,
+          );
+        }
+      },
+    );
+  }
+
+  test('a prepaid rollover must survive a correction before handoff', () async {
+    const rate = QuotaRate.metered;
+    quota.reserve(a, outgoing, rate, 8 * mib, now)!.commit();
+    final tomorrow = now.add(const Duration(minutes: 1));
+    final grant = quota.reserve(b, incoming, rate, 1, tomorrow)!;
+    expect(await grant.ensure(() async => quota.saved(quota.snapshot)), isTrue);
+    expect(grant.permits(rate, tomorrow), isTrue);
+    expect(grant.permits(rate, now), isFalse);
+    grant.refund();
+    quota.trim();
+    expect(quota.dirty, isTrue);
+    expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+    final reopened = SyncQuota('owner', jsonDecode(jsonEncode(quota.snapshot)));
+    expect(reopened.reserve(b, outgoing, rate, 1, now), isNull);
+    expect(reopened.reserve(b, incoming, rate, 8 * mib, now), isNotNull);
+  });
+
+  test('a paid pending handoff survives another abandoned day', () async {
+    const rate = QuotaRate.metered;
+    quota.reserve(a, outgoing, rate, 1, now)!.commit();
+    final tomorrow = now.add(const Duration(minutes: 1));
+    final grant = quota.reserve(b, outgoing, rate, 8 * mib, tomorrow)!;
+    expect(await grant.ensure(() async {}), isTrue);
+    expect(grant.permits(rate, tomorrow), isTrue);
+    final later = tomorrow.add(const Duration(days: 1));
+    final next = quota.reserve(a, incoming, rate, 1, later)!;
+    grant.commit();
+    next.refund();
+    expect(quota.reserve(a, outgoing, rate, 1, tomorrow), isNull);
+    expect(quota.reserve(b, outgoing, rate, 8 * mib, later), isNotNull);
+  });
+
+  test(
+    'encrypted flush retains a spent day after prepaid cancellation',
+    () async {
+      final (store, persist) = await openDisk();
+      const rate = QuotaRate.metered;
+      final today = quota.reserve(a, outgoing, rate, 8 * mib, now)!;
+      expect(await today.ensure(persist), isTrue);
+      today.commit();
+      final tomorrow = now.add(const Duration(minutes: 1));
+      final next = quota.reserve(b, incoming, rate, 1, tomorrow)!;
+      expect(await next.ensure(persist), isTrue);
+      expect(quota.dirty, isFalse);
+      next.refund();
+      quota.trim();
+      expect(quota.dirty, isTrue);
+      await persist();
+      final reopened = SyncQuota('owner', (await store().load()).syncQuota);
+      expect(reopened.locked, isFalse);
+      expect(reopened.reserve(b, outgoing, rate, 1, now), isNull);
+      expect(reopened.reserve(b, incoming, rate, 8 * mib, now), isNotNull);
+      expect(reopened.reserve(a, outgoing, rate, 8 * mib, tomorrow), isNotNull);
+    },
+  );
+
+  group('metered recovery', () {
+    const rate = QuotaRate.metered;
+    const cap = 8 * mib;
+    final c = 'c' * 64;
+    final tomorrow = now.add(const Duration(minutes: 1));
+    final later = tomorrow.add(const Duration(days: 1));
+
+    Future<QuotaTicket> prepay(Future<void> Function() persist) async {
+      final full = quota.reserve(a, outgoing, rate, cap, now)!;
+      expect(await full.ensure(persist), isTrue);
+      full.commit();
+      final grant = quota.reserve(b, outgoing, rate, 128, tomorrow)!;
+      expect(await grant.ensure(persist), isTrue);
+      expect(grant.permits(rate, now), isFalse);
+      return grant;
+    }
+
+    for (final before in ['handoff', 'refund flush']) {
+      test('restart before $before keeps the spent day closed', () async {
+        final (store, persist) = await openDisk();
+        final grant = await prepay(persist);
+        if (before == 'refund flush') {
+          grant.refund();
+          expect(quota.dirty, isTrue);
+        }
+        // Reopen the last encrypted write, even if a refund changed memory.
+        quota.close();
+        quota = SyncQuota('owner', (await store().load()).syncQuota);
+        expect(quota.reserve(c, outgoing, rate, 1, now), isNull);
+        expect(quota.reserve(c, outgoing, rate, cap, tomorrow), isNull);
+        final retry = quota.reserve(c, outgoing, rate, 128, tomorrow)!;
+        expect(await retry.ensure(persist), isTrue);
+        expect(retry.permits(rate, now), isFalse);
+        expect(retry.permits(rate, tomorrow), isTrue);
+        retry.commit();
+        expect(quota.reserve(a, outgoing, rate, 1, now), isNotNull);
+        expect(quota.reserve(c, outgoing, rate, cap, later), isNotNull);
+      });
+    }
+
+    test('a second abandoned rollover keeps the spent day closed', () async {
+      final pending = await prepay(() async => quota.saved(quota.snapshot));
+      final next = quota.reserve(a, outgoing, rate, 128, later)!;
+      expect(
+        await next.ensure(() async => throw const FileSystemException('full')),
+        isFalse,
+      );
+      pending.refund();
+      next.refund();
+      quota.trim();
+      final reopened = SyncQuota(
+        'owner',
+        jsonDecode(jsonEncode(quota.snapshot)),
+      );
+      for (final ledger in [quota, reopened]) {
+        expect(ledger.reserve(c, outgoing, rate, 1, now), isNull);
+        expect(ledger.reserve(c, outgoing, rate, cap, tomorrow), isNull);
+        expect(ledger.reserve(c, outgoing, rate, 128, tomorrow), isNotNull);
+      }
+    });
+  });
+
+  test('an old write cannot acknowledge a reissued same-day ticket', () async {
+    const rate = QuotaRate.metered;
+    final first = quota.reserve(a, incoming, rate, 1, now)!;
+    final oldWrite = Completer<void>();
+    final waiting = first.ensure(() => oldWrite.future);
+    final tomorrow = now.add(const Duration(minutes: 1));
+    quota.reserve(b, outgoing, rate, 1, tomorrow)!.refund();
+    final retry = quota.reserve(a, incoming, rate, 1, now)!;
+    final newWrite = Completer<void>();
+    final saving = retry.ensure(() => newWrite.future);
+    oldWrite.complete();
+    expect(await waiting, isFalse);
+    expect(first.current, isFalse);
+    expect(retry.durable, isFalse);
+    newWrite.complete();
+    expect(await saving, isTrue);
+    expect(retry.permits(rate, now), isTrue);
+  });
+
+  test('only the final unconfirmed refund can undo a rollover', () async {
+    const rate = QuotaRate.metered;
+    quota.reserve(a, outgoing, rate, 8 * mib, now)!.commit();
+    final tomorrow = now.add(const Duration(minutes: 1));
+    final next = quota.reserve(a, outgoing, rate, 1, tomorrow)!;
+    final other = quota.reserve(b, files, QuotaRate.file, 1, tomorrow)!;
+    next.refund();
+    expect(other.current, isTrue);
+    expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+    other.refund();
+    expect(quota.reserve(a, outgoing, rate, 1, now), isNull);
+    final paid = quota.reserve(a, incoming, rate, 1, tomorrow)!;
+    expect(await paid.ensure(() async {}), isTrue);
+    paid.commit();
+    next.refund();
+    expect(quota.reserve(a, outgoing, rate, 8 * mib, now), isNotNull);
+    expect(quota.reserve(b, outgoing, rate, 1, tomorrow), isNull);
+  });
+
+  test('several abandoned days retain only the last charged ledger', () {
+    const rate = QuotaRate.metered;
+    quota.reserve(a, outgoing, rate, 8 * mib, now)!.commit();
+    final abandoned = <QuotaTicket>[];
+    for (var days = 1; days <= 60; days++) {
+      final then = now.add(Duration(days: days));
+      abandoned.add(quota.reserve(a, incoming, rate, 1, then)!);
+    }
+    for (final grant in abandoned.reversed) {
+      grant.refund();
+      expect(grant.current, isFalse);
+    }
+    expect(quota.reserve(b, outgoing, rate, 1, now), isNull);
+    final tomorrow = now.add(const Duration(days: 1));
+    expect(quota.reserve(a, outgoing, rate, 8 * mib, tomorrow), isNotNull);
+  });
 
   test(
     'refused rollover preserves the shared budget and a pending grant',

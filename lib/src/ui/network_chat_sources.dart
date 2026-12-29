@@ -128,7 +128,7 @@ List<NetworkChatSource> networkChatSources(
 }) => [
   MatrixChatSource(controller, palette, ownerCurrent: discordOwnerCurrent),
   NostrChatSource(controller),
-  DeltaChatSource(controller),
+  DeltaChatSource(controller, ownerCurrent: discordOwnerCurrent),
   XmppChatSource(controller, ownerCurrent: discordOwnerCurrent),
   TelegramChatSource(
     controller,
@@ -232,9 +232,10 @@ class NostrChatSource extends NetworkChatSource {
 
 /// Delta Chat chats over the email account.
 class DeltaChatSource extends NetworkChatSource {
-  const DeltaChatSource(this.controller);
+  const DeltaChatSource(this.controller, {this.ownerCurrent});
 
   final MessengerController controller;
+  final bool Function()? ownerCurrent;
 
   @override
   String get id => 'deltaChat';
@@ -243,27 +244,46 @@ class DeltaChatSource extends NetworkChatSource {
   String get label => 'Delta Chat';
 
   @override
-  bool get active => controller.conestActive && controller.deltaChatEnabled;
+  bool get active =>
+      controller.conestActive && controller.deltaChatOwner != null;
 
   @override
   List<NetworkChat> chats([BuildContext? context]) => [
     if (active)
       for (final chat in controller.deltaChats.chats.values)
-        NetworkChat(
-          network: id,
-          id: chat.key,
-          title: deltaChatTitle(controller, chat),
-          preview:
-              chat.messages.lastOrNull?.preview(DateTime.now()) ??
-              l10nOf(context).uiNewChat009BF6,
-          at: chat.messages.lastOrNull?.at.toLocal(),
-          unread: chat.unread,
-          isGroup: chat.isGroup,
-          memberCount: chat.isGroup ? chat.members.length + 1 : 0,
-          searchText: () =>
-              chat.messages.map((message) => message.text).join('\n'),
-          open: (context) => openDeltaChat(context, controller, chat.key),
-        ),
+        () {
+          final key = chat.key;
+          final session = deltaChatSession(controller, key);
+          final last = chat.messages.lastOrNull;
+          bool current() =>
+              session != null &&
+              (ownerCurrent?.call() ?? true) &&
+              identical(deltaChatSession(controller, key), session) &&
+              controller.showsChatNetwork(id);
+          return NetworkChat(
+            network: id,
+            id: key,
+            session: session,
+            current: current,
+            title: deltaChatTitle(controller, chat),
+            preview:
+                last?.preview(DateTime.now()) ??
+                l10nOf(context).uiNewChat009BF6,
+            previewVisible: () => identical(
+              controller.deltaChats.chats[key]?.messages.lastOrNull,
+              last,
+            ),
+            at: last?.at.toLocal(),
+            unread: chat.unread,
+            isGroup: chat.isGroup,
+            memberCount: chat.isGroup ? chat.members.length + 1 : 0,
+            messages: () =>
+                controller.deltaChats.chats[key]?.messages.map((m) => m.text) ??
+                const [],
+            open: (context) =>
+                openDeltaChat(context, controller, key, ownerCurrent: current),
+          );
+        }(),
   ];
 }
 

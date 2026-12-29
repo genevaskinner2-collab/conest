@@ -1,13 +1,15 @@
 """Offline command-stub checks for the lab's actual EXIT handler."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 SOURCE = Path(__file__).with_name("lab.sh").read_text()
-FUNCTIONS = SOURCE[SOURCE.index("cleanup_step() {"):SOURCE.index("trap cleanup_lab EXIT")]
+FUNCTIONS = SOURCE[SOURCE.index("cleanup_step() {"):SOURCE.index("# A protected run needs")]
 
 
 class LabCleanupTest(unittest.TestCase):
@@ -68,7 +70,7 @@ kill() {
 }
 """ + FUNCTIONS + (body if body is not None else
                 "trap cleanup_lab EXIT\nexit " + str(workload) + "\n"))
-            environment = dict(os.environ, TRACE_PATH=str(trace),
+            environment = dict(PATH=os.environ["PATH"], TRACE_PATH=str(trace),
                                FIXTURE_ROOT=str(root), FAIL_STAGE=failure,
                                SETTINGS_MATCH="1" if unchanged else "0")
             result = subprocess.run(["bash", str(fixture)], env=environment,
@@ -84,6 +86,98 @@ kill() {
                                  "screen_get", "screen", "stay_get", "stay",
                                  "stay_get", "stay", "bluetooth", "energy"])
         self.assertNotIn("SENSITIVE", result.stderr)
+
+    def test_strict_shutdown_binds_child_and_executable_to_one_handle(self):
+        begin = SOURCE.index("import os, select, signal, sys")
+        code = SOURCE[begin:SOURCE.index("\nPY\n", begin)]
+        for case in ("done", "other-parent", "other-exe", "exited", "slow", "stuck"):
+            parent = "987" if case == "other-parent" else "123"
+            readers = [([], [], [])] if case in ("slow", "stuck") else []
+            readers.append(([] if case == "stuck" else [9], [], []))
+            with self.subTest(case=case), \
+                    mock.patch("sys.argv", ["-", "456", "123", "test-binary"]), \
+                    mock.patch("os.pidfd_open", return_value=9, create=True) as pin, \
+                    mock.patch("builtins.open", mock.mock_open(read_data=f"PPid: {parent}\n")), \
+                    mock.patch("os.path.samefile", return_value=case != "other-exe"), \
+                    mock.patch("select.select", side_effect=readers), \
+                    mock.patch("signal.pidfd_send_signal", create=True) as send:
+                if case == "exited":
+                    pin.side_effect = ProcessLookupError
+                if case in ("other-parent", "other-exe", "stuck"):
+                    with self.assertRaises(SystemExit):
+                        exec(code, {})
+                else:
+                    exec(code, {})
+                pin.assert_called_once_with(456)
+                expected = []
+                if case in ("done", "slow", "stuck"):
+                    expected.append(mock.call(9, signal.SIGTERM))
+                if case in ("slow", "stuck"):
+                    expected.append(mock.call(9, signal.SIGKILL))
+                self.assertEqual(send.call_args_list, expected)
+
+    def test_strict_linux_cleanup_on_failure_precedes_private_restore(self):
+        result, calls = self.run_cleanup(body=r"""
+EXISTING_ACCOUNTS_ONLY=1 LINUX_BUNDLE=fixture linux_pid=123
+ANDROID2= ENERGY=0 screen_timeout= screen_timeout2= stay_on= tunnel_pid= tunnel_ports=
+cleanup_accounts=1 CONEST_LAB_ACCOUNT_HELPER=adapter
+stop_strict_child() { echo "$*" >>"$TRACE_PATH"; return 7; }
+adapter() { echo "$*" >>"$TRACE_PATH"; }
+arm_lab_cleanup
+exit 19
+""")
+        self.assertEqual(calls, ["123 fixture/conest", "cleanup"])
+        self.assertEqual(result.returncode, 19)
+        self.assertIn("stage=linux_app status=7", result.stderr)
+
+    def test_strict_reverse_port_ownership(self):
+        body = r"""
+EXISTING_ACCOUNTS_ONLY=1
+ANDROID2= ENERGY=0 screen_timeout= screen_timeout2= stay_on= tunnel_pid= tunnel_ports=
+MATRIX_TUNNEL=8008 TUNNELS='8008 4242 5000'
+strict_adb() {
+  printf '%s\n' "$*" >>"$TRACE_PATH"
+  case "$*" in
+    'reverse --no-rebind tcp:8008 tcp:8008') return 0 ;;
+    'reverse --no-rebind tcp:4242 tcp:4242') return 19 ;;
+    'reverse --list')
+      printf 'device tcp:4242 tcp:4242\r\n'
+      case "$FAIL_STAGE" in
+        different) printf 'device tcp:8008 tcp:5001\r\n' ;;
+        ambiguous) printf 'device tcp:8008 tcp:8008\r\ndevice tcp:8008 tcp:5001\r\n' ;;
+        malformed) printf 'tcp:8008 tcp:8008\r\n' ;;
+        gone) ;;
+        read) return 7 ;;
+        *) printf 'device tcp:8008 tcp:8008\r\n' ;;
+      esac ;;
+    'reverse --remove tcp:8008') return 0 ;;
+    *) return 44 ;;
+  esac
+}
+arm_lab_cleanup
+acquire_strict_tunnels
+"""
+        for failure in ("", "different", "ambiguous", "malformed", "gone", "read"):
+            with self.subTest(failure=failure):
+                result, calls = self.run_cleanup(failure, body=body)
+                self.assertEqual(result.returncode, 19, result.stderr)
+                expected = ["reverse --no-rebind tcp:8008 tcp:8008",
+                            "reverse --no-rebind tcp:4242 tcp:4242", "reverse --list"]
+                if not failure:
+                    expected.append("reverse --remove tcp:8008")
+                self.assertEqual(calls, expected)
+                self.assertEqual("stage=android_reverse" in result.stderr,
+                                 failure not in ("", "gone"))
+
+    def test_strict_reverse_no_implicit_or_invalid_port(self):
+        for ports in ("", "*", "0", "8008x", "0700", "65536", "22\n99"):
+            with self.subTest(ports=ports):
+                result, calls = self.run_cleanup(ports, body="""
+MATRIX_TUNNEL= TUNNELS=$FAIL_STAGE tunnel_ports=
+acquire_strict_tunnels
+""")
+                self.assertEqual(result.returncode, int(bool(ports)), result.stderr)
+                self.assertEqual(calls, [])
 
     def test_each_failed_stage_keeps_later_cleanup_running(self):
         for stage, status in [("tunnel", 23), ("reverse", 255), ("screen", 255),

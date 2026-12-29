@@ -105,14 +105,14 @@ class QuotaTicket {
   QuotaTicket._(
     this._owner,
     this._cell,
-    this._day,
+    this._generation,
     this._bytes,
     this._flow,
     this._rate,
   ) : _required = _cell.spent;
   final SyncQuota _owner;
   final _Cell _cell;
-  final int _day;
+  final int _generation;
   final int _bytes;
   final QuotaFlow _flow;
   final QuotaRate _rate;
@@ -120,11 +120,13 @@ class QuotaTicket {
   bool permits(QuotaRate rate, DateTime now) {
     final stamp = now.millisecondsSinceEpoch;
     if (!durable || stamp < 0) return false;
+    final today = stamp ~/ Duration.millisecondsPerDay;
+    if (!_owner._acceptsDay(today)) return false;
     return SyncQuota._backend.permit(
           _rate.index,
           rate.index,
-          _day,
-          stamp ~/ Duration.millisecondsPerDay,
+          _owner._day,
+          today,
           _owner._total[_flow.index],
         ) ==
         1;
@@ -132,7 +134,8 @@ class QuotaTicket {
 
   bool _settled = false;
 
-  bool get current => !_settled && _owner._day == _day && !_owner._closed;
+  bool get _active => !_owner._closed && _owner._generation == _generation;
+  bool get current => !_settled && _active;
   // Later reservations cannot force this ticket to extend an older write.
   // An earlier refund may instead reduce the total still in flight.
   bool get durable => current && _cell.durable >= min(_required, _cell.spent);
@@ -162,12 +165,17 @@ class QuotaTicket {
     } catch (_) {
       return false;
     }
-    if (_owner._day != _day || _owner._closed) return false;
+    if (!_active) return false;
     _cell.durable = _cell.writingLimit;
     return true;
   }
 
-  void commit() => _settled = true;
+  void commit() {
+    if (!current) return;
+    _owner._lastCommittedDay = _owner._day;
+    _owner._previous = null;
+    _settled = true;
+  }
 
   void refund() {
     if (!current) return;
@@ -176,6 +184,7 @@ class QuotaTicket {
     // Keep confirmed prepayment reusable until a clean flush. A failed
     // write must not hold any unconfirmed capacity from another peer.
     _owner._shrink(_cell, _flow.index, max(_cell.spent, _cell.durable));
+    _owner._restoreUnusedDay();
   }
 }
 
@@ -234,7 +243,12 @@ class SyncQuota {
   final String owner;
   bool _closed = false;
   int _day = -1;
-  final _rows = <String, List<_Cell>>{};
+  // A sealed grant may predate handoff. Only a commit observed by this
+  // open ledger establishes that the new day actually carried traffic.
+  int _lastCommittedDay = -1;
+  int _generation = 0;
+  var _rows = <String, List<_Cell>>{};
+  ({int day, Map<String, List<_Cell>> rows})? _previous;
   final _total = [0, 0, 0, 0];
   List<Object>? _cached;
   bool _dirty = false;
@@ -245,19 +259,53 @@ class SyncQuota {
 
   List<Object>? get snapshot {
     if (_closed || _day < 0) return null;
-    return _cached ??= <Object>[
+    // Identity acknowledges the whole record, including each peer row.
+    return _cached ??= List<Object>.unmodifiable([
       1,
       owner,
       _day,
-      [
-        for (final entry in _rows.entries)
-          [entry.key, for (final cell in entry.value) cell.covered],
-      ],
-    ];
+      List<List<Object>>.unmodifiable(
+        _rows.entries.map(
+          (entry) => List<Object>.unmodifiable([
+            entry.key,
+            for (final cell in entry.value) cell.covered,
+          ]),
+        ),
+      ),
+    ]);
   }
 
   void saved(Object? record) {
     if (record != null && identical(record, _cached)) _dirty = false;
+  }
+
+  // Only a committed day accepts earlier timestamps after a correction.
+  bool _acceptsDay(int day) => day >= _day || _lastCommittedDay == _day;
+
+  // A cancelled or failed reservation must not erase a spent day when
+  // the clock is corrected. Retire both sets of tickets, including writes
+  // still waiting on disk. Only actual or pending traffic carries over.
+  void _restoreUnusedDay() {
+    final prior = _previous;
+    if (prior == null) return;
+    for (final row in _rows.values) {
+      if (row.any((cell) => cell.spent != 0)) return;
+    }
+    _previous = null;
+    _generation++;
+    _day = prior.day;
+    _rows = prior.rows;
+    _total.fillRange(0, 4, 0);
+    for (final cells in _rows.values) {
+      for (var i = 0; i < cells.length; i++) {
+        final cell = cells[i];
+        cell.writing = null;
+        cell.durable = 0;
+        cell.covered = cell.spent;
+        _total[i] += cell.spent;
+      }
+    }
+    _changed();
   }
 
   void _changed() {
@@ -316,6 +364,7 @@ class SyncQuota {
     final stamp = now.millisecondsSinceEpoch;
     if (stamp < 0) return null;
     final day = stamp ~/ Duration.millisecondsPerDay;
+    if (!_acceptsDay(day)) return null;
     final old = _rows[peer];
     // Restored and admitted rows already have validated peer keys.
     if (old == null && !_hash.hasMatch(peer)) return null;
@@ -367,7 +416,17 @@ class SyncQuota {
     // Never change a ledger on refusal, including a failed request that
     // observed a later date just before a clock correction.
     if (rollover) {
-      _rows.clear();
+      // Keep just one predecessor. A paid turn could already be in the
+      // transport while completion is pending, so count it conservatively.
+      if (_day >= 0 &&
+          (_previous == null ||
+              _rows.values.any(
+                (row) => row.any((c) => c.durable > 0 && c.spent > 0),
+              ))) {
+        _previous = (day: _day, rows: _rows);
+      }
+      _generation++;
+      _rows = {};
       _total.fillRange(0, 4, 0);
       _day = day;
     } else if (previous == null && _rows.length >= 32) {
@@ -394,7 +453,7 @@ class SyncQuota {
       cell.covered = next;
       _changed();
     }
-    return QuotaTicket._(this, cell, _day, bytes, flow, rate);
+    return QuotaTicket._(this, cell, _generation, bytes, flow, rate);
   }
 
   // Older libraries have no scalar quota entry point.

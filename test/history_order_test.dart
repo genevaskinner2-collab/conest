@@ -48,6 +48,16 @@ void main() {
     const item = (stamp: 1, id: 'm', original: 0);
     final rows = List<_Row>.filled(512, item);
     expect(
+      index.select(
+        rows,
+        immutable: true,
+        limit: 200,
+        distinct: false,
+        cachedOnly: true,
+      ),
+      isNull,
+    );
+    expect(
       index.select(rows, immutable: true, limit: 1, distinct: true),
       available ? [item] : isNull,
     );
@@ -75,6 +85,166 @@ void main() {
   });
 
   if (!available) return;
+
+  test('pure appends carry pages, cursors and unresolved UTF-16 ties', () {
+    const ids = ['é', 'a', '😀', '🙂', '\ue000', 'A', 'я', 'z'];
+    var rows = List<_Row>.unmodifiable(
+      List.generate(
+        512,
+        (i) => (stamp: i ~/ ids.length, id: ids[i % ids.length], original: i),
+      ),
+    );
+    var reads = 0;
+    var names = 0;
+    final index = HistoryOrder<_Row>(
+      timestamp: (row) {
+        reads++;
+        return row.stamp;
+      },
+      id: (row) {
+        names++;
+        return row.id;
+      },
+      enabled: true,
+    );
+    List<_Row>? read({
+      List<_Row>? source,
+      int? oldest = 16,
+      _Row? cursor,
+      bool cached = true,
+      bool distinct = true,
+    }) => index.select(
+      source ?? rows,
+      immutable: true,
+      limit: distinct ? 51 : 200,
+      distinct: distinct,
+      oldest: oldest,
+      before: cursor?.stamp,
+      beforeId: cursor?.id ?? '',
+      cachedOnly: cached,
+    );
+    void append(int? at) {
+      final next = List<_Row>.unmodifiable([
+        ...rows,
+        (stamp: at, id: 'm', original: rows.length),
+      ]);
+      index.appended(rows, next);
+      rows = next;
+    }
+
+    final initial = rows;
+    final first = read(cached: false)!;
+    expect(first, _scan(rows, oldest: 16, limit: 51));
+    reads = names = 0;
+    for (final at in [null, 16, 64, 65]) {
+      append(at);
+    }
+    expect(read(source: initial), isNull);
+    expect(read(oldest: 15), isNull);
+    expect(read(oldest: null), isNull);
+    expect(reads, 0);
+    expect(names, 0);
+    expect(read(oldest: 64), [rows.last]);
+    expect(reads, lessThan(10));
+    expect(names, 0);
+    // A narrower first selection must not discard the earlier window.
+    expect(read(), _scan(rows, oldest: 16, limit: 51));
+    expect(read(cursor: first[49])!.first, first.last);
+    for (var i = 0; i < 110; i++) {
+      append(66 + i);
+      reads = 0;
+      expect(read()!.first, rows.last);
+      expect(reads, lessThan(60));
+    }
+    const cursor = (stamp: 30, id: '😀', original: 0);
+    expect(
+      read(cursor: cursor),
+      _scan(rows, oldest: 16, limit: 51, before: 30, beforeId: cursor.id),
+    );
+    expect(
+      read(distinct: false),
+      _index().select(
+        rows,
+        immutable: true,
+        limit: 200,
+        distinct: false,
+        oldest: 16,
+      ),
+    );
+    expect(read(oldest: null, cached: false), _scan(rows, limit: 51));
+    expect(read(source: initial, cached: false), first);
+  });
+
+  test(
+    'append promotion misses on new ties, mixed order and bounded overflow',
+    () {
+      var rows = List<_Row>.unmodifiable(
+        List.generate(512, (i) => (stamp: i, id: 'm', original: i)),
+      );
+      final index = _index();
+      List<_Row>? page({bool cached = true}) => index.select(
+        rows,
+        immutable: true,
+        limit: 51,
+        distinct: true,
+        oldest: 511,
+        cachedOnly: cached,
+      );
+      void append(int? at) {
+        final next = List<_Row>.unmodifiable([
+          ...rows,
+          (stamp: at, id: 'm', original: rows.length),
+        ]);
+        index.appended(rows, next);
+        rows = next;
+      }
+
+      void rebuild() {
+        expect(page(), isNull);
+        expect(page(cached: false), _scan(rows, oldest: 511, limit: 51));
+      }
+
+      rebuild();
+      append(null);
+      append(511);
+      expect(page(), isEmpty);
+      append(512);
+      final first = rows.last;
+      expect(page(), [first]);
+      append(512);
+      rebuild();
+      expect(page(), [first]);
+      expect(
+        index.select(
+          rows,
+          immutable: true,
+          limit: 2,
+          distinct: false,
+          oldest: 511,
+          cachedOnly: true,
+        ),
+        [first, rows.last],
+      );
+      append(520);
+      append(515);
+      rebuild();
+      for (var i = 0; i < 51; i++) {
+        append(521 + i);
+      }
+      expect(page(), _scan(rows, oldest: 511, limit: 51));
+      for (var i = 0; i < 52; i++) {
+        append(572 + i);
+      }
+      rebuild();
+      // List identity matters even when all preceding values compare equal.
+      rows = List<_Row>.unmodifiable([...rows]);
+      append(624);
+      rebuild();
+      index.clear();
+      append(625);
+      rebuild();
+    },
+  );
 
   test(
     'digest overflow keeps duplicate ids up to the exact 200-row cutoff',
@@ -111,12 +281,90 @@ void main() {
         index.select(
           rows,
           immutable: true,
+          limit: 200,
+          oldest: 98,
+          distinct: false,
+          cachedOnly: true,
+        ),
+        digest,
+      );
+      expect(
+        index.select(
+          rows,
+          immutable: true,
           limit: 51,
           distinct: true,
           oldest: 98,
         ),
         _scan(rows, oldest: 98, limit: 51),
       );
+    },
+  );
+
+  test(
+    'cached digests skip the expired prefix and preserve page lookahead',
+    () {
+      final rows = List<_Row>.generate(
+        100000,
+        (i) => (stamp: i, id: 'm', original: i),
+      );
+      var reads = 0;
+      final index = HistoryOrder<_Row>(
+        timestamp: (row) {
+          reads++;
+          return row.stamp;
+        },
+        id: (row) => row.id,
+        enabled: true,
+      );
+      List<_Row>? digest(
+        List<_Row> source,
+        int? oldest, {
+        bool immutable = true,
+      }) => index.select(
+        source,
+        immutable: immutable,
+        oldest: oldest,
+        limit: 200,
+        distinct: false,
+        cachedOnly: true,
+      );
+      List<_Row> page([_Row? cursor]) => index.select(
+        rows,
+        immutable: true,
+        oldest: 99000,
+        before: cursor?.stamp,
+        beforeId: cursor?.id ?? '',
+        limit: 51,
+        distinct: true,
+      )!;
+
+      expect(digest(rows, 99798), isNull);
+      expect(reads, 0);
+      final first = page();
+      reads = 0;
+      expect(digest(rows, 99798), rows.reversed.take(200));
+      expect(reads, 200);
+      reads = 0;
+      expect(digest(rows, 99997), rows.reversed.take(2));
+      expect(reads, 3);
+      reads = 0;
+      expect(digest(rows, 99999), isEmpty);
+      expect(reads, 1);
+
+      // An earlier clock, mutable source or replacement must still scan.
+      reads = 0;
+      expect(digest(rows, 98999), isNull);
+      expect(digest(rows, null), isNull);
+      expect(digest(rows, 99798, immutable: false), isNull);
+      expect(digest([...rows], 99798), isNull);
+      expect(reads, 0);
+      expect(page(first[49]).first, first.last);
+      expect(reads, 52);
+      index.clear();
+      reads = 0;
+      expect(digest(rows, 99798), isNull);
+      expect(reads, 0);
     },
   );
 

@@ -121,10 +121,11 @@ void main() {
     ),
   );
 
-  void checkReuse(bool expected) {
+  void checkReuse(bool expected, [VaultStore? target]) {
     final eligible =
         VaultStore.appendRowsEnabled && VaultStore.nativeAppendAvailable;
-    expect(store.reusedEncodeBytes, expected && eligible ? greaterThan(0) : 0);
+    final reused = (target ?? store).reusedEncodeBytes;
+    expect(reused, expected && eligible ? greaterThan(0) : 0);
   }
 
   setUp(() async {
@@ -187,6 +188,29 @@ void main() {
     await store.save(snapshot);
     expect(await read(file), jsonEncode(current.toJson()));
     expect(store.hasAppendWitness, isFalse);
+  });
+
+  test('interleaved stores keep distinct published prefixes', () async {
+    final otherFile = File('${root.path}/other');
+    final other = VaultStore(
+      vaultFileProvider: () async => otherFile,
+      keyProvider: keys,
+    );
+    final left = rows;
+    final right = List.of(rows);
+    right[0] = row(0, body: 'other store 🌍');
+    for (var turn = 0; turn < 5; turn++) {
+      for (final second in [false, true]) {
+        rows = second ? right : left;
+        if (turn > 0) rows.add(row(199 + turn, body: '$second $turn'));
+        final snapshot = image(turn.isEven ? 'a' : '🌍' * 2000);
+        final target = second ? other : store;
+        await target.save(snapshot);
+        final expected = jsonEncode(snapshot.toJson());
+        expect(await read(second ? otherFile : file), expected);
+        checkReuse(turn > 0, target);
+      }
+    }
   });
 
   test('append keeps detached view eligibility and enforces the total limit', () async {

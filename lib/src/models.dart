@@ -2349,6 +2349,21 @@ class ContactRecord {
   String get shortSafetyNumber => _truncateSafetyNumber(safetyNumber);
 
   bool get isArchived => replacedByDeviceId != null || remoteRemovedAt != null;
+  /// An acceptance may refresh the pairing request or supply an account
+  /// key. An already known key and the original local trust must survive.
+  bool sameRecipientAs(ContactRecord live) =>
+      identical(this, live) ||
+      (deviceId == live.deviceId &&
+          accountId == live.accountId &&
+          ownDevice == live.ownDevice &&
+          trustedAt == live.trustedAt &&
+          revivedAt == live.revivedAt &&
+          publicKeyBase64 == live.publicKeyBase64 &&
+          signingPublicKeyBase64 == live.signingPublicKeyBase64 &&
+          (accountKeyBase64 == null ||
+              (accountKeyBase64 == live.accountKeyBase64 &&
+                  accountAnchorDeviceId == live.accountAnchorDeviceId)));
+
   bool get canComposeOutbound =>
       !pendingVerification &&
       !isArchived &&
@@ -4928,6 +4943,7 @@ class TransferSession {
     this.storageReserveBlocked = false,
     this.chatDeviceId,
     this.relayBlobOffer,
+    this.recipientBinding,
     this.automaticAdmission = false,
   });
 
@@ -4943,6 +4959,9 @@ class TransferSession {
   /// Authenticated relay locations and block metadata for an unfinished
   /// transfer. Private to the encrypted vault, like the file key.
   final Map<String, dynamic>? relayBlobOffer;
+
+  /// Local recipient identity at preparation. Absent on legacy transfers.
+  final String? recipientBinding;
 
   /// Automatic partials must keep observing network limits after restart.
   /// Legacy partials retain the consent they had before this field existed.
@@ -4980,6 +4999,7 @@ class TransferSession {
     bool clearLastError = false,
     bool? storageReserveBlocked,
     Map<String, dynamic>? relayBlobOffer,
+    String? recipientBinding,
     bool? automaticAdmission,
   }) {
     return TransferSession(
@@ -5009,6 +5029,7 @@ class TransferSession {
           : (storageReserveBlocked ?? this.storageReserveBlocked),
       chatDeviceId: chatDeviceId,
       automaticAdmission: automaticAdmission ?? this.automaticAdmission,
+      recipientBinding: this.recipientBinding ?? recipientBinding,
       relayBlobOffer:
           state == TransferState.canceled || state == TransferState.completed
           ? null
@@ -5023,6 +5044,7 @@ class TransferSession {
       if (chatDeviceId != null) 'chatDeviceId': chatDeviceId,
       if (automaticAdmission) 'automaticAdmission': true,
       if (relayBlobOffer != null) 'relayBlobOffer': relayBlobOffer,
+      if (recipientBinding != null) 'recipientBinding': recipientBinding,
       'peerDeviceIds': peerDeviceIds,
       'state': state.name,
       'completedRanges': _encodeChunkRanges(completedChunks),
@@ -5053,6 +5075,9 @@ class TransferSession {
       attachment: AttachmentDescriptor.fromJson(
         json['attachment'] as Map<String, dynamic>,
       ),
+      recipientBinding: json.containsKey('recipientBinding')
+          ? (json['recipientBinding'] is String ? json['recipientBinding'] as String : '')
+          : null,
       peerDeviceIds: (json['peerDeviceIds'] as List<dynamic>? ?? const [])
           .cast<String>(),
       state: TransferState.values.byName(json['state'] as String),

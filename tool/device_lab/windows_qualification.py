@@ -65,7 +65,7 @@ def _entry(row):
 
 
 def collect(layout, root, build, payload, *, seed=False, components):
-    """Match one collector result to a trial, build and trusted component map."""
+    """Use desktop.package_inventory() for the gate. Maps check listed files only."""
     _check(layout.platform == 'windows' and root in (layout.baseline, layout.candidate)
            and type(seed) is bool and (not seed or root == layout.baseline), 'unexpected trial')
     _check(type(payload) is bytes and 0 < len(payload) <= MAX_OUTPUT, 'invalid inventory size')
@@ -107,13 +107,9 @@ def collect(layout, root, build, payload, *, seed=False, components):
     _check(marker and marker.size == len(PORTABLE_MARKER)
            and marker.sha256 == hashlib.sha256(PORTABLE_MARKER).hexdigest(),
            'unexpected portable marker')
-    _check(type(components) is dict and runner in components and app in components,
-           'missing trusted package components')
-    for path, expected in components.items():
-        _check(path in image and type(expected) is dict and image[path][0].kind == 'file'
-               and type(expected.get('bytes')) is int and image[path][0].size == expected['bytes']
-               and image[path][0].sha256 == expected.get('sha256'), 'package component mismatch')
-    bundle = desktop.inspect_bundle(layout, root, build, desktop.portable_descriptor(), entries, seed=seed)
+    _check(components is not None, 'missing trusted package components')
+    bundle = desktop.inspect_bundle(layout, root, build, desktop.portable_descriptor(), entries,
+                                    seed=seed, image=image, components=components)
     return Inventory(bundle, tuple(image[k] for k in sorted(image)), tuple(sorted(profile.items())))
 
 
@@ -125,20 +121,20 @@ def _independent(baseline, candidate):
            'shared Windows trial object')
 
 
-def verify_clone(layout, baseline, clone):
-    desktop.verify_clone(layout, baseline.bundle, clone.bundle)
+def verify_clone(layout, baseline, clone, *, require_exact=False):
+    desktop.verify_clone(layout, baseline.bundle, clone.bundle, require_exact=require_exact)
     _check(baseline.profile_attributes == clone.profile_attributes, 'profile attributes changed')
     _independent(baseline, clone)
 
 
 def verify(layout, *, archive_before, archive_after, seed, baseline, baseline_after,
-           clone, upgraded, restarted, startups):
+           clone, upgraded, restarted, startups, require_exact=False):
     _check(seed.image == baseline.image and baseline_after == baseline
            and clone.image == upgraded.image == restarted.image, 'trial package changed')
-    verify_clone(layout, baseline, clone)
+    verify_clone(layout, baseline, clone, require_exact=require_exact)
     for result in (upgraded, restarted):
         _independent(baseline, result)
     return desktop.verify(layout, archive_before=archive_before, archive_after=archive_after,
                           seed=seed.bundle, baseline=baseline.bundle, baseline_after=baseline_after.bundle,
                           clone=clone.bundle, upgraded=upgraded.bundle, restarted=restarted.bundle,
-                          startups=startups)
+                          startups=startups, require_exact=require_exact)

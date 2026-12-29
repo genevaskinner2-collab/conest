@@ -80,6 +80,96 @@ TUNNELS=${TUNNELS:-}
 # preflight runs for direct lab invocations in this mode.
 EXISTING_ACCOUNTS_ONLY=${EXISTING_ACCOUNTS_ONLY-0}
 cleanup_accounts=0
+android_uid="" android_pid="" instrument_helper="" instrument_armed=0
+
+# The private preflight leases the named phone and its sole owner profile.
+# Pin all further calls, including the bounded child-shell report probes.
+strict_adb() {
+  (unset SSHPASS; timeout -k 2 30 adb -s "$ANDROID_SERIAL" "$@" 2>/dev/null)
+}
+export -f strict_adb
+
+strict_android_target() {
+  local serial user uid
+  serial=$(strict_adb get-serialno) || return 1
+  user=$(strict_adb shell am get-current-user) || return 1
+  uid=$(strict_adb shell run-as "$PACKAGE" id -u) || return 1
+  uid=${uid%$'\r'}
+  [[ "${serial%$'\r'}" = "$ANDROID_SERIAL" && "${user%$'\r'}" = 0 &&
+     "$uid" =~ ^1[0-9]{4}$ && "${android_uid:-$uid}" = "$uid" ]] || return 1
+  android_uid=$uid
+}
+
+strict_android_process() {
+  local value
+  # Distinguish an inactive package from a failed adb connection.
+  value=$(strict_adb shell "pidof $PACKAGE || { [ \$? = 1 ] && echo inactive; }") || return 1
+  value=${value%$'\r'}
+  [[ "$value" = inactive || "$value" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s' "$value"
+}
+
+strict_instrument_preflight() {
+  ENERGY=${ENERGY:-0} SCREEN=${SCREEN:-on} BACKGROUND=${BACKGROUND:-foreground}
+  [[ "$ENERGY" =~ ^[01]$ && "$SCREEN" =~ ^(on|off)$ &&
+     "$BACKGROUND" =~ ^(foreground|home)$ ]] || return 1
+  [ "$SCREEN" != off ] || BACKGROUND=home
+  [[ "$ENERGY:$SCREEN:$BACKGROUND" != 0:on:foreground ]] || return 0
+  # Instrumented runs need an independent adapter with an explicit grant
+  # and its own recovery policy. Never use the legacy global battery reset.
+  instrument_helper=${CONEST_LAB_INSTRUMENT_HELPER:-}
+  [[ "$instrument_helper" = /* && -f "$instrument_helper" &&
+     -x "$instrument_helper" && ! -L "$instrument_helper" ]] || return 1
+  export ENERGY SCREEN BACKGROUND
+  "$instrument_helper" preflight </dev/null >/dev/null 2>&1
+}
+
+strict_ssh_options() {
+  local known=${CONEST_LAB_WINDOWS_KNOWN_HOSTS:-}
+  ssh_options=(-F /dev/null -o StrictHostKeyChecking=yes -o UpdateHostKeys=no
+    -o ConnectTimeout=10 -o ConnectionAttempts=1 -o ServerAliveInterval=10
+    -o ServerAliveCountMax=2 -o NumberOfPasswordPrompts=1)
+  if [ -n "$known" ]; then
+    [[ "$known" = /* && -f "$known" && ! -L "$known" &&
+       "$known" =~ ^[[:alnum:]_./-]+$ ]] || return 1
+    ssh_options+=(-o "UserKnownHostsFile=$known" -o GlobalKnownHostsFile=/dev/null)
+  fi
+}
+
+strict_remote() {
+  local command=$1; shift
+  local -a ssh_options
+  strict_ssh_options || return 1
+  timeout -k 2 60 sshpass -e "$command" "${ssh_options[@]}" "$@" 2>/dev/null
+}
+
+win() {
+  [ "$WIN_ON" = 1 ] || return 0
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    strict_remote ssh "$WINDOWS" "$@"
+  else
+    sshpass -e ssh -o StrictHostKeyChecking=accept-new "$WINDOWS" "$@"
+  fi
+}
+# The bounded wait_for probes run in a child shell.
+export -f win strict_remote strict_ssh_options
+export WIN_ON WINDOWS EXISTING_ACCOUNTS_ONLY
+
+check_windows_pin() {
+  # Private preflight emits only SHA256 of the UTF-8 lines (each ends in
+  # LF): conest-windows-trial-v1, SID, exact WINDOWS_DIR and the lowercase
+  # digests of conest.exe, data/app.so and conest_native.dll, in that order.
+  local expected=${CONEST_WINDOWS_TRIAL_PIN:-}
+  [[ "$windows_trial" =~ ^[a-f0-9]{64}$ &&
+     ( "$expected" = "$windows_trial" || ( -z "$expected" && "${CONEST_LAB_GATE:-0}" = 0 ) ) ]] || return 1
+  [[ "$WINDOWS" =~ ^([[:alnum:]_.-]+@)?[[:alnum:]][[:alnum:]_.-]*$ && "$WINDOWS" != -* ]] || return 1
+  script_sha=f9bde2133de36b31762ff6e960a560bd9cacb86c380be3a5ddb46eb94770f059
+  local actual
+  actual=$(sha256sum <"$(dirname "$0")/windows_strict.ps1") || return 1
+  [[ "${actual%% *}" = "$script_sha" ]] || return 1
+  win "exit 0" </dev/null >/dev/null 2>&1
+}
+
 account_preflight() {
   case "$EXISTING_ACCOUNTS_ONLY" in
     0) return 0 ;;
@@ -90,8 +180,17 @@ account_preflight() {
   local helper=${CONEST_LAB_ACCOUNT_HELPER:-}
   [[ "$helper" = /* && -f "$helper" && -x "$helper" && ! -L "$helper" &&
      "$PACKAGE" = dev.conest.conest.debug && "${FRESH:-0}" = 1 &&
+     "${ANDROID_SERIAL:-}" =~ ^[[:alnum:]][[:alnum:]_.:-]*$ &&
      "${ANDROID:-1}" = 1 && -z "${ANDROID2:-}" && "$WIN_ON" = 1 &&
      ! -v ANDROID_CARRIERS && ! -v LINUX_CARRIERS && ! -v WINDOWS_CARRIERS ]] || return 1
+  export ANDROID_SERIAL
+  # Endpoints are public host:port pairs. Account data belongs only in
+  # the helper's private fixture, never in the transport arguments.
+  local endpoint
+  for endpoint in "${RELAY:-}" "${RETICULUM:-}"; do
+    [[ -z "$endpoint" || "$endpoint" =~ ^([[:alnum:].-]+|\[[0-9a-fA-F:]+\]):[0-9]{1,5}$ ]] || return 1
+  done
+  [[ -z "$CARRIERS" || "$CARRIERS" =~ ^(nostr|tor|email|bitchat|reticulum)(,(nostr|tor|email|bitchat|reticulum))*$ ]] || return 1
   if [ "$ONLY" = deltaChat ]; then
     [ "$CARRIERS" = email ] || return 1
   elif [[ -n "$ONLY" && ",$CARRIERS," = *,email,* ]]; then
@@ -103,8 +202,15 @@ account_preflight() {
     MATRIX_URL=
   fi
   [ -n "$MATRIX_URL" ] || MATRIX_TUNNEL=
-  export MATRIX_URL MATRIX_TUNNEL
-  "$helper" preflight </dev/null >/dev/null 2>&1
+  export MATRIX_URL MATRIX_TUNNEL WINDOWS_DIR
+  python3 "$(dirname "$0")/lab_endpoint.py" </dev/null >/dev/null 2>&1 || return 1
+  windows_trial=$("$helper" preflight </dev/null 2>/dev/null) || return 1
+  check_windows_pin || return 1
+  # Strict cleanup requires a stable handle to the exact child process.
+  python3 -c 'import os, signal; os.close(os.pidfd_open(os.getpid())); signal.pidfd_send_signal' \
+    </dev/null >/dev/null 2>&1 || return 1
+  strict_android_target && [[ "$(strict_android_process)" = inactive ]] &&
+    strict_instrument_preflight
 }
 
 # The private helper stages one bounded, one-use account tuple directly
@@ -116,7 +222,6 @@ stage_accounts() {
   if [[ ",$CARRIERS," = *,email,* ]]; then selection=email; fi
   if [ -n "$MATRIX_URL" ]; then selection=${selection:+email,}matrix; fi
   [ -n "$selection" ] || return 0
-  cleanup_accounts=1
   if ! "$CONEST_LAB_ACCOUNT_HELPER" stage "$1" "$selection" </dev/null >/dev/null 2>&1; then
     echo 'Could not stage private lab accounts.' >&2
     return 1
@@ -130,6 +235,41 @@ valid_windows_dir() {
   [[ "$1" =~ $pattern && "$1\\" != *'.\'* && "$1\\" != *' \'* ]]
 }
 
+# Linux uptime is monotonic even if a lab host resynchronizes its wall clock.
+strict_now() {
+  IFS='. ' read -r strict_time _ </proc/uptime && [[ "$strict_time" =~ ^[0-9]+$ ]]
+}
+
+strict_budget() {
+  local value
+  for value in "$DEADLINE" "$IDLE" "$WAIT" "$LINGER" "${MAX_RUN:-1}"; do
+    [[ "$value" =~ ^(0|[1-9][0-9]{0,4})$ ]] || return 1
+  done
+  # Match DebugRunRequest. Leave room for orderly exit within the Windows
+  # task's two-hour limit. IDLE runs after the app cancels its own deadline.
+  (( DEADLINE >= 60 && DEADLINE <= 21600 && IDLE <= 14400 &&
+     WAIT <= 600 && LINGER <= 3600 && DEADLINE + IDLE + 120 <= 7200 )) || return 1
+  # Allow up to ten minutes to bring up the other participants and two
+  # minutes for shutdown and report collection. All waits share this cutoff.
+  local maximum=$((DEADLINE + IDLE + 720))
+  (( maximum <= 7200 )) || maximum=7200
+  strict_seconds=${MAX_RUN:-$maximum}
+  (( strict_seconds >= DEADLINE + IDLE && strict_seconds <= 7200 )) || return 1
+  strict_now
+}
+
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  IDLE=${IDLE:-0}
+  if ! strict_budget; then
+    echo 'Invalid strict lab deadline, task limit or wait intervals.' >&2
+    exit 1
+  fi
+  if [ "${CONEST_LAB_GATE:-0}" = 1 ]; then
+    [[ "${CONEST_LAB_RUN_ID:-}" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9]+$ ]] || exit 1
+    out=device-lab-reports/$CONEST_LAB_RUN_ID
+  fi
+fi
+
 if [ "$WIN_ON" = 1 ] && ! valid_windows_dir "$WINDOWS_DIR"; then
   echo 'Expected an absolute local Windows bundle path.' >&2
   exit 1
@@ -138,7 +278,13 @@ if ! account_preflight; then
   echo 'Existing account lab preflight failed. Check the private adapter and approved Debug targets.' >&2
   exit 1
 fi
-mkdir -p "$out"
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  umask 077
+  mkdir -p device-lab-reports
+  mkdir "$out"
+else
+  mkdir -p "$out"
+fi
 
 # Per device: ANDROID_CARRIERS, LINUX_CARRIERS, WINDOWS_CARRIERS.
 carrier_args() { # device name
@@ -168,15 +314,6 @@ carrier_args() { # device name
   echo "${args[*]:-}"
 }
 
-win() {
-  [ "$WIN_ON" = 1 ] || return 0
-  sshpass -e ssh -o StrictHostKeyChecking=accept-new "$WINDOWS" "$@"
-}
-# wait_for runs its probe in a child shell (with a time limit), which needs
-# these.
-export -f win
-export WIN_ON WINDOWS
-
 # ANDROID2=SERIAL: a second phone (adb serial) joins as lab-android2: every
 # device then has three contacts, and phone-to-phone routes (the Bluetooth
 # mesh over real radios) get tested too.
@@ -185,62 +322,6 @@ contacts_each=2
 [ -n "$ANDROID2" ] && contacts_each=3
 [ "$WIN_ON" = 0 ] && contacts_each=$((contacts_each - 1))
 
-# A protected run needs fresh synthetic profiles on all three devices.
-# Only the adapter holding the verified backup and exclusive lease can
-# prepare these profiles. Never fall through to the legacy reset path.
-if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
-  if ! "$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null >/dev/null 2>&1; then
-    echo 'Could not prepare reversible lab profiles.' >&2
-    exit 1
-  fi
-elif [ "${FRESH:-0}" = 1 ]; then
-  # pm clear needs a permission some phones (Xiaomi) withhold from adb;
-  # the debug app's own data can be removed with run-as instead.
-  if [ "${ANDROID:-1}" = 1 ]; then
-    adb shell am force-stop "$PACKAGE"
-    adb shell "su -c 'pm clear $PACKAGE'" >/dev/null 2>&1 ||
-      adb shell "run-as $PACKAGE sh -c 'for f in * .[!.]*; do [ \"\$f\" = lib ] || rm -rf \"\$f\"; done'" 2>/dev/null || true
-  fi
-  if [ -n "$ANDROID2" ]; then
-    adb -s "$ANDROID2" shell am force-stop "$PACKAGE"
-    adb -s "$ANDROID2" shell "su -c 'pm clear $PACKAGE'" >/dev/null 2>&1 ||
-      adb -s "$ANDROID2" shell "run-as $PACKAGE sh -c 'for f in * .[!.]*; do [ \"\$f\" = lib ] || rm -rf \"\$f\"; done'" 2>/dev/null || true
-  fi
-  rm -rf "$LINUX_BUNDLE/conest_data"
-  win "if exist \"$WINDOWS_DIR\\conest_data\" rmdir /S /Q \"$WINDOWS_DIR\\conest_data\"" || true
-fi
-
-# Android blocks a backgrounded app's network (netpolicy APP_BACKGROUND):
-# once another app came to the front the lab app failed every send. The
-# screen stays on for the run (on battery too), and the phone's own
-# setting is put back; using the phone mid-run still backgrounds the app.
-stay_on=""
-if [ "${ANDROID:-1}" = 1 ]; then
-  stay_on=$(adb shell settings get global stay_on_while_plugged_in 2>/dev/null | tr -d '\r')
-  adb shell svc power stayon true >/dev/null 2>&1 || true
-  adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-  adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
-fi
-stay_on2="" bluetooth2=""
-if [ -n "$ANDROID2" ]; then
-  stay_on2=$(adb -s "$ANDROID2" shell settings get global stay_on_while_plugged_in 2>/dev/null | tr -d '\r')
-  bluetooth2=$(adb -s "$ANDROID2" shell settings get global bluetooth_on 2>/dev/null | tr -d '\r')
-  adb -s "$ANDROID2" shell svc power stayon true >/dev/null 2>&1 || true
-  adb -s "$ANDROID2" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-  adb -s "$ANDROID2" shell wm dismiss-keyguard >/dev/null 2>&1 || true
-  [ "$bluetooth2" = 0 ] && adb -s "$ANDROID2" shell svc bluetooth enable >/dev/null 2>&1
-fi
-# SCREEN=off: once a phone's app is up and behind the home screen, the
-# screen may turn off (after 15 s) and the phone doze, as in a pocket: what
-# still arrives is the background service's doing. Each phone's own
-# timeout is put back at the end.
-SCREEN=${SCREEN:-on}
-screen_timeout="" screen_timeout2=""
-if [ "$SCREEN" = off ]; then
-  BACKGROUND=home
-  [ "${ANDROID:-1}" = 1 ] && screen_timeout=$(adb shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
-  [ -n "$ANDROID2" ] && screen_timeout2=$(adb -s "$ANDROID2" shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
-fi
 # Cleanup steps run in their own errexit shell: a failing command inside a
 # function cannot be hidden by that function's later successful command.
 # Only fixed stage names and statuses are logged; never command arguments.
@@ -267,22 +348,133 @@ restore_android_setting() {
   "$@" shell settings put "$namespace" "$setting" "$saved"
 }
 
+# The private adapter leases one phone. Never replace a service already
+# using a requested port, or claim a port before adb confirms acquisition.
+acquire_strict_tunnels() {
+  local requested="$MATRIX_TUNNEL $TUNNELS" port
+  local -a ports
+  [[ "$requested" =~ ^[0-9[:blank:]]+$ ]] || return 1
+  read -ra ports <<<"$requested"
+  for port in "${ports[@]}"; do
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || return 1
+    [[ " $tunnel_ports " == *" $port "* ]] && continue
+    strict_adb reverse --no-rebind "tcp:$port" "tcp:$port" >/dev/null || return $?
+    tunnel_ports="${tunnel_ports:+$tunnel_ports }$port"
+  done
+}
+
+release_strict_tunnel() {
+  local address="tcp:$1" records device remote local_address extra found=0
+  records=$(strict_adb reverse --list) || return $?
+  while read -r device remote local_address extra; do
+    [ -n "$device" ] || continue
+    [[ -n "$remote" && -n "$local_address" && -z "$extra" ]] || return 1
+    [ "$remote" = "$address" ] || continue
+    [[ "$local_address" = "$address" && "$found" = 0 ]] || return 1
+    found=1
+  done <<<"${records//$'\r'/}"
+  [ "$found" = 0 ] || strict_adb reverse --remove "$address"
+}
+
+release_strict_android() {
+  local current
+  strict_android_target || return 1
+  current=$(strict_android_process) || return 1
+  [ "$current" != inactive ] || return 0
+  [ "$current" = "$android_pid" ] || return 1
+  strict_adb shell am force-stop --user 0 "$PACKAGE" || return 1
+  [[ "$(strict_android_process)" = inactive ]]
+}
+
+# Pin the child before inspecting it, then signal only through this handle.
+# A stale numeric PID must never target another app after a timeout.
+stop_strict_child() {
+  python3 - "$1" "$$" "$2" <<'PY'
+import os, select, signal, sys
+pid, owner, executable = sys.argv[1:]
+try:
+    fd = os.pidfd_open(int(pid))
+    with open(f"/proc/{pid}/status") as status:
+        parent = next(line.split()[1] for line in status if line.startswith("PPid:"))
+    if parent != owner or not os.path.samefile(f"/proc/{pid}/exe", executable):
+        sys.exit(1)
+    for action, seconds in [(signal.SIGTERM, 10), (signal.SIGKILL, 2)]:
+        signal.pidfd_send_signal(fd, action)
+        if select.select([fd], [], [], seconds)[0]:
+            break
+    else:
+        sys.exit(1)
+except ProcessLookupError:
+    pass
+except FileNotFoundError:
+    if not select.select([fd], [], [], 0)[0]:
+        sys.exit(1)
+PY
+}
+
+strict_task_command() {
+  local digest
+  for digest in "$windows_trial" "$launch_sha" "$script_sha"; do
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  done
+  [[ "$windows_task" =~ ^ConestLab-[0-9]+-[0-9]+-[0-9]+$ &&
+     ( -z "$1" || "$1" = -Cleanup || "$1" = -Preflight ) ]] || return 1
+  # Verify the trusted script and the exact launch bytes before invocation.
+  # OpenRead keeps both files pinned without write or delete sharing.
+  win "powershell -NoProfile -NonInteractive -Command \"\
+\$ErrorActionPreference='Stop'; try { \
+\$d=Join-Path \$env:USERPROFILE 'conest-lab\\$windows_task'; \
+\$p=Join-Path \$d 'lab-task.ps1'; \
+\$s=[IO.File]::OpenRead(\$p); \$a=[IO.File]::OpenRead((Join-Path \$d 'launch.args')); \
+if ((Get-FileHash -InputStream \$s -Algorithm SHA256).Hash -ne '$script_sha' -or \
+(Get-FileHash -InputStream \$a -Algorithm SHA256).Hash -ne '$launch_sha') { exit 1 }; \
+& \$p -TrialDigest '$windows_trial' -LaunchDigest '$launch_sha' -ScriptDigest '$script_sha' $1; \
+if (-not \$?) { exit 1 }; exit 0 } catch { exit 1 }\"" </dev/null >/dev/null 2>&1
+}
+
+release_strict_windows() {
+  local dir="%USERPROFILE%\\conest-lab\\$windows_task" file
+  # A failed connection may still have registered the task. Keep the
+  # exact recovery inputs if Task Scheduler cannot confirm its removal.
+  if [ "$windows_task_started" = 1 ]; then
+    strict_task_command -Cleanup || return $?
+  fi
+  for file in launch.args lab-task.ps1; do
+    win "if exist \"$dir\\$file\" del \"$dir\\$file\"" || return $?
+  done
+  win "if exist \"$dir\" rmdir \"$dir\""
+}
+
 cleanup_lab() {
   local workload_status=$?
   local cleanup_status=0 port
   trap - EXIT
   # Capture each isolated step's status without stopping the remaining ones.
   set +e
-  if [ "${cleanup_accounts:-0}" = 1 ]; then
-    cleanup_step private_accounts "$CONEST_LAB_ACCOUNT_HELPER" cleanup </dev/null
+  if [[ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 && -n "${linux_pid:-}" ]]; then
+    cleanup_step linux_app stop_strict_child "$linux_pid" "$LINUX_BUNDLE/conest"
+  fi
+  if [[ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 && -n "${android_pid:-}" ]]; then
+    cleanup_step android_app release_strict_android
+  fi
+  if [[ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 && -n "${windows_task:-}" ]]; then
+    cleanup_step windows_task release_strict_windows
   fi
   if [ -n "${tunnel_pid:-}" ]; then
-    cleanup_step tunnel_stop kill "$tunnel_pid"
+    if [ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 ]; then
+      cleanup_step tunnel_stop stop_strict_child "$tunnel_pid" "$(type -P sshpass)"
+    else
+      cleanup_step tunnel_stop kill "$tunnel_pid"
+    fi
   fi
   for port in ${tunnel_ports:-}; do
-    cleanup_step android_reverse adb reverse --remove "tcp:$port"
-    if [ -n "${ANDROID2:-}" ]; then
-      cleanup_step android2_reverse adb -s "$ANDROID2" reverse --remove "tcp:$port"
+    if [ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 ]; then
+      cleanup_step android_reverse release_strict_tunnel "$port"
+    else
+      cleanup_step android_reverse adb reverse --remove "tcp:$port"
+      if [ -n "${ANDROID2:-}" ]; then
+        cleanup_step android2_reverse adb -s "$ANDROID2" reverse --remove "tcp:$port"
+      fi
     fi
   done
   if [ -n "$screen_timeout" ]; then
@@ -302,26 +494,112 @@ cleanup_lab() {
       cleanup_step android2_bluetooth adb -s "$ANDROID2" shell svc bluetooth disable
     fi
   fi
-  if [ "${ENERGY:-0}" = 1 ] && [ -f "$out/.energy-on" ]; then
+  if [ "${energy_armed:-1}" = 1 ] && [ "${ENERGY:-0}" = 1 ] && [ -f "$out/.energy-on" ]; then
     cleanup_step energy_stop "$(dirname "$0")/energy.sh" stop "$out"
+  fi
+  if [ "${instrument_armed:-0}" = 1 ]; then
+    cleanup_step instrumentation "$instrument_helper" cleanup "$out" </dev/null
+  fi
+  if [ "${cleanup_accounts:-0}" = 1 ]; then
+    cleanup_accounts=0
+    cleanup_step private_accounts "$CONEST_LAB_ACCOUNT_HELPER" cleanup </dev/null
   fi
   # A workload failure wins; cleanup failures still make a clean workload red.
   [ "$workload_status" -eq 0 ] || exit "$workload_status"
   exit "$cleanup_status"
 }
-trap cleanup_lab EXIT
+
+arm_lab_cleanup() {
+  trap cleanup_lab EXIT
+}
+
+# A protected run needs fresh synthetic profiles on all three devices.
+# Only the adapter holding the verified backup and exclusive lease can
+# prepare these profiles. Never fall through to the legacy reset path.
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  # The adapter's cleanup is idempotent even if prepare failed halfway,
+  # or no carrier needed account staging. Never use inherited cleanup state.
+  stay_on="" stay_on2="" bluetooth2="" screen_timeout="" screen_timeout2=""
+  tunnel_pid="" tunnel_ports="" windows_task="" windows_task_started=0 energy_armed=0
+  linux_pid="" android_pid="" instrument_armed=0
+  arm_lab_cleanup
+  cleanup_accounts=1
+  if ! "$CONEST_LAB_ACCOUNT_HELPER" prepare </dev/null >/dev/null 2>&1; then
+    echo 'Could not prepare reversible lab profiles.' >&2
+    exit 1
+  fi
+elif [ "${FRESH:-0}" = 1 ]; then
+  # pm clear needs a permission some phones (Xiaomi) withhold from adb;
+  # the debug app's own data can be removed with run-as instead.
+  if [ "${ANDROID:-1}" = 1 ]; then
+    adb shell am force-stop "$PACKAGE"
+    adb shell "su -c 'pm clear $PACKAGE'" >/dev/null 2>&1 ||
+      adb shell "run-as $PACKAGE sh -c 'for f in * .[!.]*; do [ \"\$f\" = lib ] || rm -rf \"\$f\"; done'" 2>/dev/null || true
+  fi
+  if [ -n "$ANDROID2" ]; then
+    adb -s "$ANDROID2" shell am force-stop "$PACKAGE"
+    adb -s "$ANDROID2" shell "su -c 'pm clear $PACKAGE'" >/dev/null 2>&1 ||
+      adb -s "$ANDROID2" shell "run-as $PACKAGE sh -c 'for f in * .[!.]*; do [ \"\$f\" = lib ] || rm -rf \"\$f\"; done'" 2>/dev/null || true
+  fi
+  rm -rf "$LINUX_BUNDLE/conest_data"
+  win "if exist \"$WINDOWS_DIR\\conest_data\" rmdir /S /Q \"$WINDOWS_DIR\\conest_data\"" || true
+fi
+
+# Android blocks a backgrounded app's network (netpolicy APP_BACKGROUND):
+# once another app came to the front the lab app failed every send. The
+# screen stays on for the run (on battery too), and the phone's own
+# setting is put back; using the phone mid-run still backgrounds the app.
+stay_on=""
+if [[ "$EXISTING_ACCOUNTS_ONLY" = 0 && "${ANDROID:-1}" = 1 ]]; then
+  stay_on=$(adb shell settings get global stay_on_while_plugged_in 2>/dev/null | tr -d '\r')
+  adb shell svc power stayon true >/dev/null 2>&1 || true
+  adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+  adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+fi
+stay_on2="" bluetooth2=""
+if [ -n "$ANDROID2" ]; then
+  stay_on2=$(adb -s "$ANDROID2" shell settings get global stay_on_while_plugged_in 2>/dev/null | tr -d '\r')
+  bluetooth2=$(adb -s "$ANDROID2" shell settings get global bluetooth_on 2>/dev/null | tr -d '\r')
+  adb -s "$ANDROID2" shell svc power stayon true >/dev/null 2>&1 || true
+  adb -s "$ANDROID2" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+  adb -s "$ANDROID2" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+  [ "$bluetooth2" = 0 ] && adb -s "$ANDROID2" shell svc bluetooth enable >/dev/null 2>&1
+fi
+# SCREEN=off: once a phone's app is up and behind the home screen, the
+# screen may turn off (after 15 s) and the phone doze, as in a pocket: what
+# still arrives is the background service's doing. Each phone's own
+# timeout is put back at the end.
+SCREEN=${SCREEN:-on}
+screen_timeout="" screen_timeout2=""
+if [[ "$EXISTING_ACCOUNTS_ONLY" = 0 && "$SCREEN" = off ]]; then
+  BACKGROUND=home
+  [ "${ANDROID:-1}" = 1 ] && screen_timeout=$(adb shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
+  [ -n "$ANDROID2" ] && screen_timeout2=$(adb -s "$ANDROID2" shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
+fi
+[ "$EXISTING_ACCOUNTS_ONLY" = 1 ] || arm_lab_cleanup
 
 tunnel_pid=""
-tunnel_ports=$(echo $MATRIX_TUNNEL $TUNNELS)
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  acquire_strict_tunnels
+else
+  tunnel_ports=$(echo $MATRIX_TUNNEL $TUNNELS)
+fi
 if [ -n "$tunnel_ports" ]; then
   forwards=()
   for port in $tunnel_ports; do
-    [ "${ANDROID:-1}" = 1 ] && adb reverse "tcp:$port" "tcp:$port" >/dev/null
-    [ -n "$ANDROID2" ] && adb -s "$ANDROID2" reverse "tcp:$port" "tcp:$port" >/dev/null
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 0 ]; then
+      [ "${ANDROID:-1}" = 1 ] && adb reverse "tcp:$port" "tcp:$port" >/dev/null
+      [ -n "$ANDROID2" ] && adb -s "$ANDROID2" reverse "tcp:$port" "tcp:$port" >/dev/null
+    fi
     forwards+=(-R "$port:localhost:$port")
   done
   if [ "$WIN_ON" = 1 ]; then
-    sshpass -e ssh -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+      strict_ssh_options
+    else
+      ssh_options=(-o StrictHostKeyChecking=accept-new)
+    fi
+    sshpass -e ssh "${ssh_options[@]}" -o ExitOnForwardFailure=yes \
       -N "${forwards[@]}" "$WINDOWS" 2>/dev/null &
     tunnel_pid=$!
   fi
@@ -329,6 +607,27 @@ if [ -n "$tunnel_ports" ]; then
 fi
 
 wait_for() { # description, command that succeeds when ready, tries
+  if [ "${EXISTING_ACCOUNTS_ONLY:-0}" = 1 ]; then
+    local cutoff=$strict_until remaining
+    strict_now || return 1
+    if [[ "$1" == *' invite' ]] && (( strict_time + 600 < cutoff )); then
+      cutoff=$((strict_time + 600))
+    fi
+    while (( strict_time < cutoff )); do
+      remaining=$((cutoff - strict_time))
+      if timeout -k 2 "$((remaining < 30 ? remaining : 30))" bash -c "$2" >/dev/null 2>&1; then
+        strict_now && (( strict_time < cutoff )) && return 0
+        break
+      fi
+      strict_now || return 1
+      remaining=$((cutoff - strict_time))
+      (( remaining > 0 )) || break
+      sleep "$((remaining < 2 ? remaining : 2))"
+      strict_now || return 1
+    done
+    echo "Timed out waiting for $1" >&2
+    return 1
+  fi
   for _ in $(seq 1 "${3:-120}"); do
     # Each probe has a hard limit: a hung adb or ssh call once held a run
     # for 11 hours.
@@ -379,29 +678,57 @@ start_phone() { # serial ("" = adb's default), name, group title or "", invitesâ
   local serial=$1 name=$2 group=$3; shift 3
   local adb=(adb)
   [ -n "$serial" ] && adb=(adb -s "$serial")
-  "${adb[@]}" shell am force-stop "$PACKAGE"
-  # The Bluetooth mesh asks for these and nobody is there to tap Allow;
-  # some phones (Xiaomi) refuse pm grant from adb, but not as root. One the
-  # app does not ask for (or the phone does not have) is refused: that must
-  # not end the run (set -e ended it silently on the second phone).
-  for permission in BLUETOOTH_SCAN BLUETOOTH_CONNECT BLUETOOTH_ADVERTISE \
-    ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS NEARBY_WIFI_DEVICES \
-    RECORD_AUDIO; do
-    ANDROID_SERIAL=${serial:-${ANDROID_SERIAL:-}} adb_root "pm grant $PACKAGE android.permission.$permission" || true
-  done
-  "${adb[@]}" shell run-as "$PACKAGE" rm -f "$android_report" "$android_report.invite" || true
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    [[ -z "$serial" || "$serial" = "$ANDROID_SERIAL" ]] || return 1
+    adb=(strict_adb)
+    strict_android_target || return 1
+    [[ "$(strict_android_process)" = inactive ]] || return 1
+    # The adapter must have prepared a fresh profile. Never erase stale
+    # evidence or attempt to change the package's permission state here.
+    strict_adb shell run-as "$PACKAGE" sh -c \
+      "'for f in $android_report $android_report.invite $android_report.email; do [ ! -e \"\$f\" ] && [ ! -L \"\$f\" ] || exit 1; done'" || return 1
+  else
+    "${adb[@]}" shell am force-stop "$PACKAGE"
+    # The Bluetooth mesh asks for these and nobody is there to tap Allow;
+    # some phones (Xiaomi) refuse pm grant from adb, but not as root. One the
+    # app does not ask for (or the phone does not have) is refused: that must
+    # not end the run (set -e ended it silently on the second phone).
+    for permission in BLUETOOTH_SCAN BLUETOOTH_CONNECT BLUETOOTH_ADVERTISE \
+      ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS NEARBY_WIFI_DEVICES \
+      RECORD_AUDIO; do
+      ANDROID_SERIAL=${serial:-${ANDROID_SERIAL:-}} adb_root "pm grant $PACKAGE android.permission.$permission" || true
+    done
+    "${adb[@]}" shell run-as "$PACKAGE" rm -f "$android_report" "$android_report.invite" || true
+  fi
   local args="--debug-run=$RUN --debug-name=$name --debug-power=$POWER --debug-approve --debug-no-reserve --debug-linger=$LINGER --debug-deadline=$DEADLINE --debug-idle=$IDLE --debug-serve=600 --debug-expect-contacts=$contacts_each --debug-wait=$WAIT ${relay_arg[*]:-} $(carrier_args "$name")"
   if [ -n "$group" ]; then args="$args --debug-group=$group"; else args="$args --debug-expect-group=lab-all"; fi
   for invite in "$@"; do args="$args --debug-accept-invite=$invite"; done
   stage_accounts "$name" || return 1
-  "${adb[@]}" shell am start -n "$PACKAGE/dev.conest.conest.MainActivity" \
-    --es conestDebugArgs "'$args'" >/dev/null
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    local launch component="$PACKAGE/dev.conest.conest.MainActivity"
+    [[ "$args" != *"'"* && "$args" != *[[:cntrl:]]* ]] || return 1
+    [[ "$(strict_android_process)" = inactive ]] || return 1
+    launch=$(strict_adb shell am start -W --user 0 -n "$component" \
+      --es conestDebugArgs "'$args'") || return 1
+    launch=$'\n'${launch//$'\r'/}$'\n'
+    [[ "$launch" = *$'\nStatus: ok\n'* && "$launch" = *$'\n'"Activity: $component"$'\n'* &&
+       "$launch" != *Warning:* ]] || return 1
+    android_pid=$(strict_android_process) || return 1
+    [[ "$android_pid" != inactive ]] || return 1
+  else
+    "${adb[@]}" shell am start -n "$PACKAGE/dev.conest.conest.MainActivity" \
+      --es conestDebugArgs "'$args'" >/dev/null
+  fi
   wait_for "the $name invite" "${adb[*]} shell run-as $PACKAGE test -s $android_report.invite" 300
   phone_invite=$("${adb[@]}" exec-out run-as "$PACKAGE" cat "$android_report.invite")
   echo "$name is up."
   # BACKGROUND=home: the run goes on with the lab app behind the home
   # screen (the screen stays on); does a backgrounded app keep its network?
   if [ "$BACKGROUND" = home ]; then
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+      "$instrument_helper" background "$out" </dev/null >/dev/null 2>&1
+      return $?
+    fi
     # The home screen by intent: some phones (Xiaomi) refuse injected keys.
     "${adb[@]}" shell am start -a android.intent.action.MAIN \
       -c android.intent.category.HOME >/dev/null
@@ -416,32 +743,27 @@ start_phone() { # serial ("" = adb's default), name, group title or "", invitesâ
 
 start_linux() { # group title or "", invitesâ€¦
   local group=$1; shift
-  local args=()
+  local args=() log="$out/linux.log" probe
+  # Only structured, redacted reports are evidence in a protected run.
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then log=/dev/null; fi
   if [ -n "$group" ]; then args+=("--debug-group=$group"); else args+=("--debug-expect-group=lab-all"); fi
   for invite in "$@"; do args+=("--debug-accept-invite=$invite"); done
   stage_accounts lab-linux || return 1
   env -u SSHPASS -u MATRIX_PASSWORD "$LINUX_BUNDLE/conest" --debug-run="$RUN" --debug-name=lab-linux \
     "${args[@]}" --debug-power="$POWER" --debug-approve --debug-no-reserve --debug-linger="$LINGER" --debug-idle="$IDLE" --debug-serve=540 --debug-expect-contacts="$contacts_each" \
     --debug-wait="$WAIT" --debug-deadline="$DEADLINE" "${relay_arg[@]}" $(carrier_args lab-linux) --debug-report="$linux_report" \
-    --debug-exit >"$out/linux.log" 2>&1 &
+    --debug-exit >"$log" 2>&1 &
   linux_pid=$!
-  wait_for "the Linux invite" "test -s '$linux_report.invite'" 300
+  printf -v probe 'test -s %q' "$linux_report.invite"
+  wait_for "the Linux invite" "$probe" 300
   invite_linux=$(cat "$linux_report.invite")
   echo "Linux is up."
 }
 
-start_windows() { # group title or "", invitesâ€¦
-  local group=$1; shift
-  # Started by a scheduled task, so it runs on the user's desktop, not in
-  # the ssh session.
-  win "if exist \"$win_report\" del \"$win_report\"" || true
-  win "if exist \"$win_report.invite\" del \"$win_report.invite\"" || true
-  local extra=""
-  if [ -n "$group" ]; then extra="--debug-group=$group"; else extra="--debug-expect-group=lab-all"; fi
-  for invite in "$@"; do extra="$extra \"--debug-accept-invite=$(cmd_escape "$invite")\""; done
+start_legacy_windows() {
   cat >"$out/start-windows.cmd" <<EOF
 @echo off
-"$WINDOWS_DIR\\conest.exe" --debug-run=$RUN --debug-name=lab-windows --debug-power=$POWER $extra --debug-approve --debug-no-reserve --debug-linger=$LINGER --debug-deadline=$DEADLINE --debug-idle=$IDLE --debug-serve=540 --debug-expect-contacts=$contacts_each --debug-wait=$WAIT ${relay_arg[*]:-} $(carrier_args lab-windows) --debug-report="$win_report" --debug-exit
+"$WINDOWS_DIR\\conest.exe" $1
 EOF
   sshpass -e scp -q "$out/start-windows.cmd" "$WINDOWS:conest-lab/start-lab.cmd"
   # LAN tests need inbound connections to the lab exe (only it, and only
@@ -460,12 +782,68 @@ PS1
   sshpass -e scp -q "$out/lab-task.ps1" "$WINDOWS:conest-lab/lab-task.ps1"
   stage_accounts lab-windows || return 1
   win "powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\\conest-lab\\lab-task.ps1" >/dev/null
+}
+
+# No firewall changes or global tasks in an existing-account trial. The
+# task runs the app directly, so stopping it requires no process search.
+start_strict_windows() {
+  local actual
+  printf '%s\n' "$WINDOWS_DIR\\conest.exe" "$1" >"$out/launch.args" || return $?
+  cp "$(dirname "$0")/windows_strict.ps1" "$out/lab-task.ps1" || return 1
+  actual=$(sha256sum <"$out/lab-task.ps1") || return 1
+  [[ "${actual%% *}" = "$script_sha" ]] || return 1
+  actual=$(sha256sum <"$out/launch.args") || return 1
+  launch_sha=${actual%% *}
+  strict_remote scp -q "$out/launch.args" "$out/lab-task.ps1" "$WINDOWS:conest-lab/$windows_task/" || return $?
+  strict_task_command -Preflight || return $?
+  stage_accounts lab-windows || return 1
+  windows_task_started=1
+  strict_task_command ""
+}
+
+start_windows() { # group title or "", invitesâ€¦
+  local group=$1 extra="" invite launch id
+  shift
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    id="ConestLab-$BASHPID-$RANDOM-$RANDOM"
+    win "mkdir \"%USERPROFILE%\\conest-lab\\$id\"" || return 1
+    windows_task=$id
+    win_report="$WINDOWS_DIR\\$id.json"
+    win "if exist \"$win_report\" exit 1" || return 1
+    win "if exist \"$win_report.invite\" exit 1" || return 1
+  else
+    win "if exist \"$win_report\" del \"$win_report\"" || true
+    win "if exist \"$win_report.invite\" del \"$win_report.invite\"" || true
+  fi
+  if [ -n "$group" ]; then extra="--debug-group=$group"; else extra="--debug-expect-group=lab-all"; fi
+  for invite in "$@"; do
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 0 ]; then invite=$(cmd_escape "$invite"); fi
+    extra="$extra \"--debug-accept-invite=$invite\""
+  done
+  launch="--debug-run=$RUN --debug-name=lab-windows --debug-power=$POWER $extra --debug-approve --debug-no-reserve --debug-linger=$LINGER --debug-deadline=$DEADLINE --debug-idle=$IDLE --debug-serve=540 --debug-expect-contacts=$contacts_each --debug-wait=$WAIT ${relay_arg[*]:-} $(carrier_args lab-windows) --debug-report=\"$win_report\" --debug-exit"
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    start_strict_windows "$launch" || return $?
+  else
+    start_legacy_windows "$launch"
+  fi
   wait_for "the Windows invite" "win \"if exist \\\"$win_report.invite\\\" (exit 0) else (exit 1)\"" 300
   invite_windows=$(win "type \"$win_report.invite\"" | tr -d '\r\n')
   echo "Windows started."
 }
 
-[ "$ENERGY" = 1 ] && "$(dirname "$0")/energy.sh" start "$out"
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  strict_now
+  strict_until=$((strict_time + strict_seconds))
+fi
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  if [ -n "$instrument_helper" ]; then
+    instrument_armed=1
+    "$instrument_helper" start "$out" </dev/null >/dev/null 2>&1
+  fi
+else
+  energy_armed=1
+  [ "$ENERGY" = 1 ] && "$(dirname "$0")/energy.sh" start "$out"
+fi
 if [ "$ORDER" = reverse ] && [ "$WIN_ON" = 0 ]; then
   start_linux ""
   invites=("$invite_linux")
@@ -515,23 +893,111 @@ fi
 if [ -n "$linux_pid" ]; then
   max_run=${MAX_RUN:-$((LINGER + IDLE + 2400))}
   waited=0
-  while kill -0 "$linux_pid" 2>/dev/null && [ "$waited" -lt "$max_run" ]; do
-    sleep 5
-    waited=$((waited + 5))
+  while kill -0 "$linux_pid" 2>/dev/null; do
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+      strict_now
+      remaining=$((strict_until - strict_time))
+      (( remaining > 0 )) || break
+      sleep "$((remaining < 5 ? remaining : 5))"
+    else
+      [ "$waited" -lt "$max_run" ] || break
+      sleep 5
+      waited=$((waited + 5))
+    fi
   done
   if kill -0 "$linux_pid" 2>/dev/null; then
+    if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+      echo 'Linux trial timed out.' >&2
+      exit 1
+    fi
     echo "Linux run still going after ${max_run} s: stopped."
     kill "$linux_pid" 2>/dev/null || true
     sleep 10
     kill -9 "$linux_pid" 2>/dev/null || true
   fi
-  wait "$linux_pid" || echo "Linux run ended with an error (see linux.log)."
+  if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+    wait "$linux_pid" || { linux_pid=""; echo 'Linux trial failed.' >&2; exit 1; }
+    linux_pid=""
+  else
+    wait "$linux_pid" || echo "Linux run ended with an error (see linux.log)."
+  fi
 fi
-# A missing report must not cost the others (or the clean-up below).
-if [ "$WIN_ON" = 1 ] && wait_for "the Windows report" "win \"if exist \\\"$win_report\\\" (exit 0) else (exit 1)\"" 300; then
+strict_probe() {
+  local remaining
+  strict_now || return 1
+  remaining=$((strict_until - strict_time))
+  (( remaining > 0 )) || return 1
+  timeout -k 2 "$((remaining < 30 ? remaining : 30))" bash -c '"$@"' probe "$@"
+}
+
+# Round-robin so one missing report does not prevent collecting the other.
+# Probe and read share the same deadline, including after a long Linux wait.
+strict_collect() {
+  local windows=0 android=0 remaining failed=0
+  while (( !windows || !android )); do
+    if (( !windows )) && strict_probe win "if exist \"$win_report\" (exit 0) else (exit 1)" >/dev/null; then
+      strict_probe win "type \"$win_report\"" | head -c 33554433 >"$out/windows.json" || failed=1
+      windows=1
+    fi
+    if (( !android )) && strict_probe strict_adb shell run-as "$PACKAGE" test -s "$android_report" >/dev/null; then
+      strict_probe strict_adb exec-out run-as "$PACKAGE" cat "$android_report" | head -c 33554433 >"$out/android.json" || failed=1
+      android=1
+    fi
+    strict_now
+    remaining=$((strict_until - strict_time))
+    if (( remaining <= 0 )); then
+      echo 'Strict trial timed out while collecting reports.' >&2
+      return 1
+    fi
+    (( windows && android )) || sleep "$((remaining < 2 ? remaining : 2))"
+  done
+  if (( failed )); then
+    echo 'Strict trial report read failed.' >&2
+    return 1
+  fi
+}
+
+# The app may exit zero after a caught startup error. Validate the actual
+# reports before returning success. Budget comparisons remain in gate.py.
+strict_reports() {
+  python3 -I -B - "$(dirname "$0")" "$out" "${ONLY:-all}-$ORDER-$RUN" "$DEADLINE" "$IDLE" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import nightly_evidence as evidence
+
+folder, label, deadline, idle = sys.argv[2:]
+gate = evidence.gate
+try:
+    devices = gate.DEVICES
+    reports = {d: evidence._load(Path(folder) / (d + ".json")) for d in devices}
+    build = gate._validate_reports(label, reports, os.environ.get("CONEST_GATE_BUILD"))
+    evidence._require(re.fullmatch(r"debug-[1-9][0-9]{0,13}-([a-f0-9]{40})@\1", build))
+    _, order, kind = label.split("-")
+    evidence._require(order in ("normal", "reverse"))
+    for index, name in enumerate(devices if order == "normal" else devices[::-1]):
+        report = reports[name]
+        evidence._participant(name, report, index, None, int(deadline))
+        evidence._require(report.get("idle", {}).get("seconds", 0) == int(idle))
+        evidence._require(all(isinstance(report[k], list) for k in ("calls", "timings", "chats")))
+        evidence._require(isinstance(report.get("performance"), dict))
+    if kind == "calls":
+        evidence._require(not gate.call_evidence.problems(reports))
+except evidence.DATA_ERRORS:
+    sys.exit("Missing, invalid or incomplete strict trial reports.")
+PY
+}
+
+if [ "$EXISTING_ACCOUNTS_ONLY" = 1 ]; then
+  strict_collect
+  strict_reports
+elif [ "$WIN_ON" = 1 ] && wait_for "the Windows report" "win \"if exist \\\"$win_report\\\" (exit 0) else (exit 1)\"" 300; then
   win "type \"$win_report\"" >"$out/windows.json"
 fi
-if [ "$ANDROID" = 1 ]; then
+if [[ "$EXISTING_ACCOUNTS_ONLY" = 0 && "$ANDROID" = 1 ]]; then
   if wait_for "the Android report" "adb shell run-as $PACKAGE test -s $android_report" 300; then
     adb exec-out run-as "$PACKAGE" cat "$android_report" >"$out/android.json"
   fi
@@ -564,10 +1030,14 @@ if [ "$EXISTING_ACCOUNTS_ONLY" = 0 ]; then
     keep_email lab-android2 "$out/.android2.email"
   fi
 fi
-# The lab build only (by its folder): the user's own Conest keeps running.
-win "powershell -NoProfile -Command \"Get-Process conest -ErrorAction SilentlyContinue | Where-Object Path -Like '*\\conest-lab\\*' | Stop-Process -Force\"" >/dev/null 2>&1 || true
-win "schtasks /Delete /F /TN ConestLab" >/dev/null || true
-win "netsh advfirewall firewall delete rule name=ConestLab" >/dev/null || true
-[ "$ENERGY" = 1 ] && "$(dirname "$0")/energy.sh" stop "$out"
+if [ "$EXISTING_ACCOUNTS_ONLY" = 0 ]; then
+  # Only legacy runs share a task and temporary firewall rule.
+  win "powershell -NoProfile -Command \"Get-Process conest -ErrorAction SilentlyContinue | Where-Object Path -Like '*\\conest-lab\\*' | Stop-Process -Force\"" >/dev/null 2>&1 || true
+  win "schtasks /Delete /F /TN ConestLab" >/dev/null || true
+  win "netsh advfirewall firewall delete rule name=ConestLab" >/dev/null || true
+fi
+if [[ "$EXISTING_ACCOUNTS_ONLY" = 0 && "$ENERGY" = 1 ]]; then
+  "$(dirname "$0")/energy.sh" stop "$out"
+fi
 echo "Reports in $out"
 python3 "$(dirname "$0")/summarize.py" "$out" || true

@@ -68,20 +68,36 @@ class GroupHistoryCoordinator {
 
   /// Persist original authorship before advertising a file. The signed event ID
   /// is the transfer identity; provider identities never replace its author.
+  /// [current] binds preparation to the sender and destination that the
+  /// controller checked before hashing. It can expire while the journal runs.
   Future<GroupHistoryEvent> publishFile(
     GroupRecord snapshot,
     GroupFileManifest manifest, {
     String? scheduledOperationId,
+    bool Function()? current,
   }) async {
     if (scheduledOperationId != null &&
         (scheduledOperationId.isEmpty || scheduledOperationId.length > 160)) {
       throw ArgumentError('Invalid scheduled file operation id.');
     }
-    await prepareMembership(snapshot);
+    final check = current == null
+        ? null
+        : () {
+            if (_closed || !current()) {
+              throw StateError('The group file destination changed.');
+            }
+          };
+    check?.call();
+    final proof = await _prepareMembership(
+      snapshot,
+      validatePublication: check,
+    );
+    check?.call();
     return _write(snapshot.groupId, () async {
-      final current = group(snapshot.groupId);
-      if (current.localRemovedAt != null ||
-          !current.hasActiveMember(identity().deviceId)) {
+      check?.call();
+      final live = group(snapshot.groupId);
+      if (live.localRemovedAt != null ||
+          !live.hasActiveMember(identity().deviceId)) {
         throw StateError('You are no longer a member of this group.');
       }
       final replica = await _replica(snapshot.groupId);
@@ -89,6 +105,19 @@ class GroupHistoryCoordinator {
       if (membership == null) {
         throw StateError('Waiting for signed membership history.');
       }
+      // Another serialized write can advance the signed head before the
+      // controller projects it. Keep this send on the prepared membership.
+      final validate = check == null
+          ? null
+          : () {
+              check();
+              if (replica.behind ||
+                  proof?.eventId != membership.id ||
+                  !replica.hasCurrentHead(membership.id)) {
+                throw StateError('The group membership changed.');
+              }
+            };
+      validate?.call();
       if (scheduledOperationId != null) {
         String? before;
         while (true) {
@@ -96,6 +125,7 @@ class GroupHistoryCoordinator {
             beforeEventId: before,
             limit: 128,
           );
+          validate?.call();
           final existing = page.where(
             (event) =>
                 event.kind == GroupEventKind.attachment &&
@@ -122,12 +152,18 @@ class GroupHistoryCoordinator {
         groupId: snapshot.groupId,
         membershipId: membership.id,
         kind: GroupEventKind.attachment,
+        beforeSign: validate,
         payload: {
           ...manifest.toPayload(),
           'scheduledOperationId': ?scheduledOperationId,
         },
       );
-      await replica.importEvent(event, carrierDeviceId: identity().deviceId);
+      validate?.call();
+      await replica.importEvent(
+        event,
+        carrierDeviceId: identity().deviceId,
+        validatePublication: validate,
+      );
       return event;
     });
   }
@@ -355,11 +391,24 @@ class GroupHistoryCoordinator {
     GroupRecord given, {
     GroupHistoryVisibility? visibility,
     void Function(String head)? validateDecision,
+  }) => _prepareMembership(
+    given,
+    visibility: visibility,
+    validateDecision: validateDecision,
+  );
+
+  Future<GroupHistoryEvent?> _prepareMembership(
+    GroupRecord given, {
+    GroupHistoryVisibility? visibility,
+    void Function(String head)? validateDecision,
+    void Function()? validatePublication,
   }) => _write(given.groupId, () async {
+    validatePublication?.call();
     // What is signed is the record as members hold it, never this device's
     // resolved view with its effective siblings.
     final base = given.signedView;
     final replica = await _replica(base.groupId);
+    validatePublication?.call();
     if (replica.behind) {
       throw StateError('Waiting for the device lists of this group.');
     }
@@ -478,6 +527,9 @@ class GroupHistoryCoordinator {
         );
       }
     }
+    final validateWrite = validateDecision == null
+        ? validatePublication
+        : checkDecision;
     final proof = await _sign(
       replica.journal,
       groupId: snapshot.groupId,
@@ -488,7 +540,7 @@ class GroupHistoryCoordinator {
             )
           : parents.first,
       kind: GroupEventKind.membership,
-      beforeSign: validateDecision == null ? null : checkDecision,
+      beforeSign: validateWrite,
       payload: GroupMembershipRecord.payload(
         group: snapshot,
         parents: parents,
@@ -509,7 +561,7 @@ class GroupHistoryCoordinator {
     );
     final result = await replica.importMembership(
       proof,
-      validateDecision: validateDecision == null ? null : checkDecision,
+      validateDecision: validateWrite,
     );
     if (validateDecision != null && result != GroupMembershipImport.accepted) {
       throw StateError('This device decision could not be recorded.');

@@ -56,6 +56,37 @@ class _BlockHandle extends Fake implements RandomAccessFile {
 }
 
 void main() {
+  test('scheduled recovery accepts only an intact managed file', () async {
+    final parent = await Directory.systemTemp.createTemp('conest-managed-');
+    addTearDown(() => parent.delete(recursive: true));
+    final root = await Directory('${parent.path}/attachments').create();
+    final bytes = [1, 2, 3, 4];
+    final hash = base64Encode(crypto.sha256.convert(bytes).bytes);
+    Future<bool> check(String relative) => verifyAttachmentCopy(
+      root,
+      relative,
+      sizeBytes: bytes.length,
+      sha256Base64: hash,
+    );
+    final outside = await File('${parent.path}/other').writeAsBytes(bytes);
+    expect(await check(outside.path), isFalse);
+    expect(await check('../other'), isFalse);
+    expect(await check('copy'), isFalse);
+    final file = await File('${root.path}/copy').writeAsBytes(bytes);
+    expect(await check('copy'), isTrue);
+    expect(await check('../attachments/copy'), isFalse);
+    if (!Platform.isWindows) {
+      await Link('${root.path}/link').create(outside.path);
+      await Link('${root.path}/alias').create(parent.path);
+      expect(await check('link'), isFalse);
+      expect(await check('alias/other'), isFalse);
+    }
+    await file.writeAsBytes([1, 2, 3]);
+    expect(await check('copy'), isFalse);
+    await file.writeAsBytes(bytes.reversed.toList());
+    expect(await check('copy'), isFalse);
+  });
+
   test(
     'ordered reads reuse the file buffer and position, retries seek',
     () async {

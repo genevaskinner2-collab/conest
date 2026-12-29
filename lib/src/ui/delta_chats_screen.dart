@@ -1,6 +1,7 @@
 import '../app_locales.dart';
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -12,6 +13,30 @@ import '../messenger_controller.dart';
 import 'link_cleaning.dart';
 import 'courier_chat.dart';
 import 'linked_text.dart';
+import 'route_visibility.dart';
+
+// DeltaChat is replaced on every message. The account and the last deletion
+// of this chat survive those updates but change when a key is reused.
+final _afterDeletion = Expando<Expando<Object>>();
+
+Object? deltaChatSession(MessengerController controller, String key) {
+  final owner = controller.deltaChatOwner;
+  if (owner == null || !controller.conestActive) return null;
+  final chats = controller.deltaChats;
+  if (!chats.chats.containsKey(key)) return null;
+  final deleted = chats.deleted[key];
+  if (deleted == null) return owner;
+  final sessions = _afterDeletion[owner] ??= Expando<Object>();
+  return sessions[deleted] ??= Object();
+}
+
+bool _visible(BuildContext context) {
+  final lifecycle = WidgetsBinding.instance.lifecycleState;
+  return context.mounted &&
+      (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+      TickerMode.valuesOf(context).enabled &&
+      allContainingRoutesCurrent(context);
+}
 
 /// Delta Chat in Settings → Connectivity: on or off, this account's
 /// invite, and the chats.
@@ -169,7 +194,8 @@ class DeltaChatsScreen extends StatelessWidget {
 
   final MessengerController controller;
 
-  Future<void> _join(BuildContext context) async {
+  Future<void> _join(BuildContext context, bool Function() current) async {
+    if (!current()) return;
     final field = TextEditingController();
     final invite = await showDialog<String>(
       context: context,
@@ -198,12 +224,17 @@ class DeltaChatsScreen extends StatelessWidget {
       ),
     );
     field.dispose();
-    if (invite == null || invite.trim().isEmpty || !context.mounted) return;
+    if (invite == null ||
+        invite.trim().isEmpty ||
+        !context.mounted ||
+        !current()) {
+      return;
+    }
     try {
       final key = await controller.joinDeltaChat(invite);
-      if (context.mounted) openDeltaChat(context, controller, key);
+      if (context.mounted && current()) openDeltaChat(context, controller, key);
     } catch (error) {
-      if (context.mounted) {
+      if (context.mounted && current()) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
@@ -211,7 +242,8 @@ class DeltaChatsScreen extends StatelessWidget {
     }
   }
 
-  Future<void> _newGroup(BuildContext context) async {
+  Future<void> _newGroup(BuildContext context, bool Function() current) async {
+    if (!current()) return;
     final peers = [
       for (final peer in controller.deltaChats.peers.values)
         if (peer.key != null) peer,
@@ -220,12 +252,12 @@ class DeltaChatsScreen extends StatelessWidget {
       context: context,
       builder: (context) => _NewGroupDialog(peers: peers),
     );
-    if (result == null || !context.mounted) return;
+    if (result == null || !context.mounted || !current()) return;
     try {
       final key = await controller.createDeltaGroup(result.$1, result.$2);
-      if (context.mounted) openDeltaChat(context, controller, key);
+      if (context.mounted && current()) openDeltaChat(context, controller, key);
     } catch (error) {
-      if (context.mounted) {
+      if (context.mounted && current()) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
@@ -238,6 +270,27 @@ class DeltaChatsScreen extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
+        final owner = controller.deltaChatOwner;
+        if (owner == null || !controller.conestActive) {
+          return Scaffold(
+            appBar: AppBar(),
+            body: Center(child: Text(l10nOf(context).uiUnavailable2C9C1F)),
+          );
+        }
+        bool current() =>
+            _visible(context) &&
+            identical(owner, controller.deltaChatOwner) &&
+            controller.conestActive;
+        VoidCallback open(String key) {
+          final session = deltaChatSession(controller, key);
+          return () {
+            if (current() &&
+                identical(session, deltaChatSession(controller, key))) {
+              openDeltaChat(context, controller, key);
+            }
+          };
+        }
+
         final chats = controller.deltaChats.chats.values.toList()
           ..sort(
             (a, b) => (b.messages.lastOrNull?.at ?? DateTime(0)).compareTo(
@@ -251,13 +304,13 @@ class DeltaChatsScreen extends StatelessWidget {
               IconButton(
                 tooltip: l10nOf(context).uiNewGroupF9850C,
                 icon: const Icon(Icons.group_add_outlined),
-                onPressed: () => _newGroup(context),
+                onPressed: () => _newGroup(context, current),
               ),
             ],
           ),
           floatingActionButton: FloatingActionButton(
             tooltip: l10nOf(context).uiJoinWithAnInviteC76024,
-            onPressed: () => _join(context),
+            onPressed: () => _join(context, current),
             child: const Icon(Icons.qr_code_scanner),
           ),
           body: chats.isEmpty
@@ -289,8 +342,7 @@ class DeltaChatsScreen extends StatelessWidget {
                         trailing: chat.unread == 0
                             ? null
                             : Badge(label: Text("${(chat.unread)}")),
-                        onTap: () =>
-                            openDeltaChat(context, controller, chat.key),
+                        onTap: open(chat.key),
                       ),
                   ],
                 ),
@@ -375,30 +427,74 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
 void openDeltaChat(
   BuildContext context,
   MessengerController controller,
-  String key,
-) {
+  String key, {
+  bool Function()? ownerCurrent,
+}) {
+  final session = deltaChatSession(controller, key);
+  if (session == null || !_visible(context) || ownerCurrent?.call() == false) {
+    return;
+  }
   Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => _DeltaChatScreen(controller: controller, chatKey: key),
+      builder: (_) => _DeltaChatScreen(
+        controller: controller,
+        chatKey: key,
+        session: session,
+        ownerCurrent: ownerCurrent,
+      ),
     ),
   );
 }
 
 class _DeltaChatScreen extends StatefulWidget {
-  const _DeltaChatScreen({required this.controller, required this.chatKey});
+  const _DeltaChatScreen({
+    required this.controller,
+    required this.chatKey,
+    required this.session,
+    this.ownerCurrent,
+  });
 
   final MessengerController controller;
   final String chatKey;
+  final Object session;
+  final bool Function()? ownerCurrent;
 
   @override
   State<_DeltaChatScreen> createState() => _DeltaChatScreenState();
 }
 
-class _DeltaChatScreenState extends State<_DeltaChatScreen> {
+class _DeltaChatScreenState extends State<_DeltaChatScreen>
+    with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  final _scroll = ScrollController(keepScrollOffset: false);
   String? _error;
   bool _sending = false;
+  bool _picking = false;
+  bool _retired = false;
+  bool _reading = false;
+  bool _readScheduled = false;
+  bool _readWanted = false;
+  DeltaChat? _rendered;
   Timer? _expiryTimer;
+
+  bool get _current =>
+      mounted &&
+      !_retired &&
+      identical(
+        widget.session,
+        deltaChatSession(widget.controller, widget.chatKey),
+      ) &&
+      widget.ownerCurrent?.call() != false;
+
+  bool get _canAct => _current && !_picking && _visible(context);
+
+  void _changed() {
+    if (_retired || _current) return;
+    _retired = true;
+    _expiryTimer?.cancel();
+    _rendered = null;
+    _composer.clear();
+  }
 
   @override
   void initState() {
@@ -406,8 +502,10 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
     _expiryTimer = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted) setState(() {});
     });
-    widget.controller.addListener(_markRead);
-    _markRead();
+    widget.controller.addListener(_changed);
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_scheduleRead);
+    _changed();
   }
 
   @override
@@ -419,46 +517,133 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
         widget.chatKey,
       ).catchError((_) {}),
     );
-    widget.controller.removeListener(_markRead);
+    widget.controller.removeListener(_changed);
+    WidgetsBinding.instance.removeObserver(this);
+    _scroll.dispose();
     _composer.dispose();
     super.dispose();
   }
 
-  void _markRead() {
-    final chat = widget.controller.deltaChats.chats[widget.chatKey];
-    if (chat == null ||
-        (chat.unread == 0 &&
-            !chat.messages.any((message) => message.wantsReceipt))) {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRead();
+  }
+
+  void _scheduleRead() {
+    if (!_readWanted || _reading || _readScheduled || _picking || !_current) {
       return;
     }
-    unawaited(
-      widget.controller.markDeltaChatRead(widget.chatKey).catchError((_) {}),
-    );
+    _readScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScheduled = false;
+      if (_canAct) unawaited(_markRead());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _markRead() async {
+    final chat = _rendered;
+    if (chat == null ||
+        !_readWanted ||
+        !identical(chat, widget.controller.deltaChats.chats[widget.chatKey]) ||
+        !_scroll.hasClients ||
+        _scroll.position.extentBefore > 0 ||
+        _scroll.position.viewportDimension <= 0) {
+      return;
+    }
+    _reading = true;
+    try {
+      await widget.controller.markDeltaChatRead(widget.chatKey);
+    } catch (_) {
+      // Retry on a subsequent view or chat change, never poll.
+    } finally {
+      _reading = false;
+      if (!identical(_rendered, chat)) _scheduleRead();
+    }
   }
 
   Future<void> _send() async {
+    if (!_canAct ||
+        _sending ||
+        widget.controller.deltaChats.chats[widget.chatKey]?.left != false) {
+      return;
+    }
     finishComposerLinks(_composer);
-    final text = _composer.text;
-    if (text.trim().isEmpty || _sending) return;
+    final draft = _composer.value;
+    if (draft.text.trim().isEmpty) return;
     setState(() {
       _sending = true;
       _error = null;
     });
     try {
-      await widget.controller.sendDeltaMessage(widget.chatKey, text);
-      _composer.clear();
+      await widget.controller.sendDeltaMessage(widget.chatKey, draft.text);
+      if (_current && identical(draft, _composer.value)) _composer.clear();
     } catch (error) {
-      if (mounted) setState(() => _error = '$error');
+      if (_canAct) setState(() => _error = '$error');
     } finally {
       if (mounted) setState(() => _sending = false);
     }
   }
 
-  Future<void> _act(Future<void> Function() action) async {
+  Future<void> _attach(bool photos) async {
+    if (!_canAct || _sending) return;
+    final controller = widget.controller;
+    final key = widget.chatKey;
+    final chat = controller.deltaChats.chats[key];
+    if (chat == null || chat.left) return;
+    final caption = _composer.text;
+    bool current() {
+      if (!_current || _composer.text != caption) return false;
+      final now = controller.deltaChats.chats[key];
+      return now != null &&
+          !now.left &&
+          now.groupId == chat.groupId &&
+          listEquals(now.members, chat.members) &&
+          mapEquals(now.memberAdded, chat.memberAdded) &&
+          mapEquals(now.memberRemoved, chat.memberRemoved);
+    }
+
+    setState(() => _sending = true);
+    try {
+      await pickDeltaFiles(
+        context,
+        controller,
+        key,
+        photos: photos,
+        caption: caption,
+        stillCurrent: current,
+        picking: (value) {
+          _picking = value;
+          if (!value) _scheduleRead();
+        },
+      );
+    } catch (error) {
+      if (mounted && _canAct && current()) {
+        final labels = l10nOf(context);
+        final message = error is ArgumentError && error.message is String
+            ? error.message as String
+            : labels.uiUnavailable2C9C1F;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(labels.uiCouldNotSendAttachmentValueEFF771(message)),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _act(
+    Future<void> Function() action, {
+    BuildContext? dialog,
+  }) async {
+    bool current() => _current && !_picking && _visible(dialog ?? context);
+    if (!current()) return;
     try {
       await action();
     } catch (error) {
-      if (mounted) {
+      if (mounted && current()) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("${(error)}")));
@@ -467,13 +652,19 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
   }
 
   Future<void> _members(DeltaChat chat) async {
+    if (!_canAct) return;
     final controller = widget.controller;
     await showDialog<void>(
       context: context,
       builder: (context) => ListenableBuilder(
         listenable: controller,
         builder: (context, _) {
-          final current = controller.deltaChats.chats[chat.key] ?? chat;
+          final current = controller.deltaChats.chats[chat.key];
+          if (!_current || current == null) {
+            return AlertDialog(
+              content: Text(l10nOf(context).uiChatDeleted73DC61),
+            );
+          }
           final others = [
             for (final peer in controller.deltaChats.peers.values)
               if (peer.key != null &&
@@ -510,6 +701,7 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                                   chat.key,
                                   member,
                                 ),
+                                dialog: context,
                               ),
                             ),
                     ),
@@ -527,6 +719,7 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                             chat.key,
                             peer.fingerprint,
                           ),
+                          dialog: context,
                         ),
                       ),
                 ],
@@ -551,11 +744,26 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
       listenable: widget.controller,
       builder: (context, _) {
         final controller = widget.controller;
-        final chat = controller.deltaChats.chats[widget.chatKey];
+        final chat = _current
+            ? controller.deltaChats.chats[widget.chatKey]
+            : null;
         if (chat == null) {
           return Scaffold(
+            appBar: AppBar(),
             body: Center(child: Text(l10nOf(context).uiChatDeleted73DC61)),
           );
+        }
+        if (!identical(_rendered, chat)) {
+          _rendered = chat;
+          _readWanted =
+              chat.unread > 0 ||
+              chat.messages.any((message) => message.wantsReceipt);
+        }
+        if (allContainingRoutesCurrent(context)) {
+          _scheduleRead();
+        } else {
+          // A nested inbox may only regain focus when a root dialog closes.
+          FocusScope.of(context);
         }
         final peer = chat.isGroup
             ? null
@@ -594,7 +802,9 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                     final link = await controller.deltaGroupInviteLink(
                       chat.key,
                     );
-                    if (context.mounted) {
+                    if (context.mounted &&
+                        _canAct &&
+                        controller.deltaChats.chats[chat.key]?.left == false) {
                       showDeltaInviteQr(
                         context,
                         'Invite to ${deltaChatTitle(controller, chat)}',
@@ -610,8 +820,14 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                     case 'leave':
                       await controller.leaveDeltaGroup(chat.key);
                     case 'delete':
+                      final owner = controller.deltaChatOwner;
                       await controller.deleteDeltaChat(chat.key);
-                      if (context.mounted) Navigator.of(context).pop();
+                      if (context.mounted &&
+                          _visible(context) &&
+                          identical(owner, controller.deltaChatOwner) &&
+                          !controller.deltaChats.chats.containsKey(chat.key)) {
+                        Navigator.of(context).pop();
+                      }
                   }
                 }),
                 itemBuilder: (context) => [
@@ -642,6 +858,7 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
               ),
               Expanded(
                 child: ListView.builder(
+                  controller: _scroll,
                   reverse: true,
                   padding: courierHistoryInsets,
                   itemCount: chat.messages.length,
@@ -766,20 +983,7 @@ class _DeltaChatScreenState extends State<_DeltaChatScreen> {
                         child: Text('Photo or video'),
                       ),
                     ],
-                    onSelected: (photos) => _act(() async {
-                      setState(() => _sending = true);
-                      try {
-                        await pickDeltaFiles(
-                          context,
-                          controller,
-                          chat.key,
-                          photos: photos,
-                          caption: _composer.text,
-                        );
-                      } finally {
-                        if (mounted) setState(() => _sending = false);
-                      }
-                    }),
+                    onSelected: _attach,
                   ),
                 ],
                 trailing: [

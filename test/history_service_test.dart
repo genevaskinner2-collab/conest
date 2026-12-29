@@ -12,6 +12,22 @@ void main() {
     final mode = Platform.environment['CONEST_SERVICE_NATIVE'];
     if (mode != null) expect(HistoryService.isNative, mode == '1');
   });
+  test('vault serialization cannot change a captured page debit', () {
+    final meter = HistoryService('owner', null);
+    expect(meter.offer('a', start, 1, 1)!.take(), isTrue);
+    final captured = meter.snapshot;
+    final vault = VaultSnapshot.empty().copyWith(historyService: captured);
+    final record = vault.toJson()['historyServiceV1'] as List;
+    final rows = record[2] as Map;
+    expect(() => (rows['a'] as List).clear(), throwsUnsupportedError);
+    expect(() => rows.clear(), throwsUnsupportedError);
+    expect(() => record[1] = 'other', throwsUnsupportedError);
+    expect(meter.snapshot, same(captured));
+    final saved = VaultSnapshot.fromJson(jsonDecode(jsonEncode(vault.toJson())));
+    final reopened = HistoryService('owner', saved.historyService);
+    expect(reopened.offer('a', start, 1, 1)!.take(), isFalse);
+  });
+
   test('a page offered inside a write waits for its own revision', () async {
     final meter = HistoryService('owner', null);
     final offer = meter.offer('a', start, 300, 3)!;
@@ -149,6 +165,7 @@ void main() {
       expect(meter.offer('a', start, 300, 33), isNull);
       for (final damaged in [
         false,
+        [1.0, 'o', {}],
         [1, 'other', {}],
         [
           1,

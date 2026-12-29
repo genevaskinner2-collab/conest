@@ -75,6 +75,7 @@ final class HistoryService {
     if (record == null) return;
     if (record is! List ||
         record.length != 3 ||
+        record[0] is! int ||
         record[0] != 1 ||
         record[1] != owner ||
         record[2] is! Map ||
@@ -132,14 +133,16 @@ final class HistoryService {
 
   List<Object>? get snapshot {
     if (_closed || _version == 0) return null;
-    return _record ??= [
+    // VaultSnapshot shares the exact revision with queued writes.
+    return _record ??= List<Object>.unmodifiable([
       1,
       owner,
-      {
+      Map<String, List<int>>.unmodifiable({
         for (final entry in _rows.entries)
-          if (entry.value.isNotEmpty) entry.key: List<int>.of(entry.value),
-      },
-    ];
+          if (entry.value.isNotEmpty)
+            entry.key: List<int>.unmodifiable(entry.value),
+      }),
+    ]);
   }
 
   void saved(int revision) {

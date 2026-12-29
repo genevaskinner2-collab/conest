@@ -896,6 +896,169 @@ void main() {
     });
   }
 
+  for (final review in [false, true]) {
+    test(
+      'a staged Saved writer blocks replay until a verified reload review=$review',
+      () async {
+        final stale = open();
+        final image = await stale.load();
+        stale.stageSavedDeletion(me, ['forgotten']);
+        await removeRow();
+        await removeRow('retained');
+        final current = await vault.readAsBytes();
+        final proof = await receipt.readAsBytes();
+        final write = review
+            ? stale.saveContactDecision(image, () => true)
+            : stale.save(image);
+        await expectLater(write, blocked);
+        expect(stale.suppressSaved(me, 'retained'), isTrue);
+        expect(stale.suppressSaved(me, 'unrelated'), isTrue);
+        expect(() => stale.stageSavedDeletion(me, ['next']), blocked);
+        await expectLater(stale.save(image), blocked);
+        expect(await vault.readAsBytes(), orderedEquals(current));
+        expect(await receipt.readAsBytes(), orderedEquals(proof));
+        final verified = await stale.load();
+        expect(verified.conversations.single.messages, isEmpty);
+        expect(stale.suppressSaved(me, 'unrelated'), isFalse);
+        expect(stale.suppressSaved(me, 'retained'), isTrue);
+        await stale.save(verified);
+      },
+    );
+  }
+
+  for (final staged in [false, true]) {
+    test(
+      'a rejected Saved write remembers newer disk evidence staged=$staged',
+      () async {
+        final stale = open();
+        final image = await stale.load();
+        final files = [primary, mirror, floor, receipt, vault];
+        final earlier = {
+          for (final file in files) file: await file.readAsBytes(),
+        };
+        if (staged) stale.stageSavedDeletion(me, ['forgotten']);
+        await removeRow();
+        await removeRow('retained');
+        final latest = {
+          for (final file in files) file: await file.readAsBytes(),
+        };
+        await expectLater(stale.save(image), blocked);
+        // A retry must respect even a generation first seen during a failed save.
+        for (final entry in earlier.entries) {
+          await put(entry.key, entry.value);
+        }
+        await expectLater(stale.load(), blocked);
+        await expectLater(stale.save(image), blocked);
+        for (final entry in earlier.entries) {
+          expect(await entry.key.readAsBytes(), orderedEquals(entry.value));
+        }
+        for (final entry in latest.entries) {
+          await put(entry.key, entry.value);
+        }
+        final verified = await stale.load();
+        expect(verified.conversations.single.messages, isEmpty);
+        expect(stale.suppressSaved(me, 'unrelated'), isFalse);
+        await stale.save(verified);
+      },
+    );
+  }
+
+  for (final evidence in ['receipt', 'floor', 'vault']) {
+    for (final write in [false, true]) {
+      if (evidence == 'vault' && write) continue;
+      test(
+        'Saved keeps a newer authenticated $evidence after interruption write=$write',
+        () async {
+          final stale = open();
+          final image = await stale.load();
+          final files = [primary, mirror, floor, receipt, vault];
+          final earlier = {
+            for (final file in files) file: await file.readAsBytes(),
+          };
+          await removeRow();
+          final latest = {
+            for (final file in files) file: await file.readAsBytes(),
+          };
+          final witness = switch (evidence) {
+            'receipt' => receipt,
+            'floor' => floor,
+            _ => vault,
+          };
+          for (final entry in earlier.entries) {
+            if (entry.key != witness) await put(entry.key, entry.value);
+          }
+          if (write) {
+            await expectLater(stale.save(image), blocked);
+          } else {
+            await expectLater(stale.load(), blocked);
+          }
+          // Losing the only surviving marker cannot make the older set current.
+          await put(witness, earlier[witness]!);
+          await expectLater(stale.load(), blocked);
+          expect(stale.suppressSaved(me, 'forgotten'), isTrue);
+          await expectLater(stale.save(image), blocked);
+          for (final entry in earlier.entries) {
+            expect(await entry.key.readAsBytes(), orderedEquals(entry.value));
+          }
+          for (final entry in latest.entries) {
+            await put(entry.key, entry.value);
+          }
+          final verified = await stale.load();
+          expect(verified.conversations.single.messages.single.id, 'retained');
+          expect(stale.suppressSaved(me, 'retained'), isFalse);
+          await stale.save(verified);
+        },
+      );
+    }
+  }
+
+  for (final covers in [false, true]) {
+    test(
+      'a signed upgrade must cover the observed founder marker covers=$covers',
+      () async {
+        final observer = open();
+        await observer.load();
+        final files = [primary, mirror, floor, receipt, vault];
+        final earlier = {
+          for (final file in files) file: await file.readAsBytes(),
+        };
+        await removeRow();
+        final latest = {
+          for (final file in files) file: await file.readAsBytes(),
+        };
+        for (final entry in earlier.entries) {
+          if (entry.key != receipt) await put(entry.key, entry.value);
+        }
+        await expectLater(observer.load(), blocked);
+        for (final entry in (covers ? latest : earlier).entries) {
+          await put(entry.key, entry.value);
+        }
+        final upgrading = open();
+        final image = await upgrading.load();
+        if (!covers) {
+          // Same owner, lineage and generation, different deletion.
+          upgrading.stageSavedDeletion(me, ['retained']);
+          await upgrading.save(image);
+        }
+        final signed = upgradedFounder();
+        await upgrading.save(
+          (await upgrading.load()).copyWith(identity: signed),
+        );
+        final expected = await vault.readAsBytes();
+        if (covers) {
+          final verified = await observer.load();
+          expect(verified.conversations.single.messages.single.id, 'retained');
+          expect(observer.suppressSaved(signed, 'forgotten'), isTrue);
+          expect(observer.suppressSaved(signed, 'retained'), isFalse);
+        } else {
+          await expectLater(observer.load(), blocked);
+          expect(observer.suppressSaved(signed, 'anything'), isTrue);
+        }
+        expect(await vault.readAsBytes(), orderedEquals(expected));
+      },
+    );
+  }
+
   test('a stale second writer cannot discard a newer generation', () async {
     final older = open();
     final image = await older.load();
@@ -1142,6 +1305,12 @@ void main() {
       await put(mirror, oldSet);
       await expectLater(locked.load(), blocked);
       await expectLater(locked.save(original), blocked);
+      // A retry with an earlier copy of the retained file cannot erase
+      // the newer, independently authenticated receipt already observed.
+      final current = await retained.readAsBytes();
+      await put(retained, earlierReceipt);
+      await expectLater(locked.load(), blocked);
+      await put(retained, current);
       expect(await receipt.readAsBytes(), earlierReceipt);
       expect(await primary.readAsBytes(), oldSet);
       await put(primary, latest);

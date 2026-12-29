@@ -345,8 +345,12 @@ class PassphraseVaultKeyProvider implements VaultKeyProvider {
 
 class VaultStore {
   static const rowChecksEnabled = _BackupRows.enabled;
-  static const appendRowsEnabled =
-      bool.fromEnvironment('CONEST_VAULT_APPEND_ROWS') && !_parallelBackup;
+  // An older native library or an explicit rollback uses the ordinary
+  // encoder and rotation budget. No persisted format or marker changes.
+  static final appendRowsEnabled =
+      !_parallelBackup &&
+      const bool.fromEnvironment('CONEST_VAULT_APPEND_ROWS', defaultValue: true) &&
+      _AppendRows.native != null;
 
   VaultStore({
     this.enableSavedDeletionTrial = false,
@@ -376,6 +380,7 @@ class VaultStore {
   _SavedIndex? _savedIndex;
   _SavedIndex? _storedSavedIndex;
   _SavedIndex? _joiningSavedFrom;
+  Set<String>? _unmatchedSavedMarkers;
   bool _savedLocked = false;
   int? _savedProfile;
   String? _checkedVaultPath;
@@ -840,10 +845,13 @@ class VaultStore {
 
   static const _mib = 1024 * 1024;
   static const _parallelBackup = bool.fromEnvironment('CONEST_VAULT_PARALLEL');
-  static const _largerRotation = bool.fromEnvironment('CONEST_VAULT_ROTATE_2M');
+  static final _largerRotation =
+      const bool.hasEnvironment('CONEST_VAULT_ROTATE_2M')
+          ? const bool.fromEnvironment('CONEST_VAULT_ROTATE_2M')
+          : appendRowsEnabled;
 
-  // Only the serial trial retains larger encrypted inputs, and only
-  // until the backup has been written. Never expand the parallel window.
+  // The serial writer retains larger encrypted inputs only until the
+  // backup has been written. Never expand the parallel window.
   @visibleForTesting
   static bool buffersBackup(int length) =>
       length >= 0 &&
@@ -1016,6 +1024,7 @@ class VaultStore {
     await _deleteTree(Directory('${file.path}.saved-bound'));
     await _keyProvider.clear();
     _savedIndex = _storedSavedIndex = _joiningSavedFrom = null;
+    _unmatchedSavedMarkers = null;
     _savedLocked = false;
     _savedProfile = null;
     _checkedVaultPath = null;
