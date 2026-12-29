@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Metered quota through 07bdb353 and c83a158e locale edits
+run-name: Metered recovery and Saved deletion parity on c83a158e
 on:
   push:
     branches: [checks/cloud-focused]
@@ -15,16 +15,15 @@ jobs:
   focused:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CONEST_BUILD_ID: c83a158e130d2fe9bb6341039c4981ee8ea3085c
     steps:
       - uses: actions/checkout@v4
         with:
-          path: candidate
           ref: c83a158e130d2fe9bb6341039c4981ee8ea3085c
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          path: canary
-          ref: 07bdb3536a3db7399124101b6cf9e7bdbfdd53a8
+          fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
@@ -36,121 +35,214 @@ jobs:
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-      - name: Verify both original app graphs
+      - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git -C candidate rev-parse HEAD)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
-          test "$(git -C canary rev-parse HEAD)" = "07bdb3536a3db7399124101b6cf9e7bdbfdd53a8"
-          cmp candidate/pubspec.lock canary/pubspec.lock
-          for app in candidate canary; do
-            (cd "$app"; flutter pub get --enforce-lockfile; git diff --exit-code HEAD)
-          done
-      - name: Compare encrypted snapshots across two real locale rewrites
+          test "$(git rev-parse HEAD)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
+          git diff --check HEAD^ HEAD
+          flutter pub get --enforce-lockfile
+          git diff --exit-code HEAD
+      - name: Prepare temporary recovery probe
         run: |
-          set -euo pipefail
-          root=$(mktemp -d)
-          trap 'rm -rf -- "$root"' EXIT
-          cat > candidate/test/quota_boundary_check_test.dart <<'DART'
+          set -eu
+          test ! -e test/quota_reopen_check_test.dart
+          cat > test/quota_reopen_check_test.dart <<'DART'
           import 'dart:io';
           import 'package:conest/src/storage.dart';
           import 'package:conest/src/models.dart';
           import 'package:conest/src/sync/quota.dart';
+          import 'package:conest/src/vault_envelope.dart';
           import 'package:flutter_test/flutter_test.dart';
-
+          
           void main() {
-            test('measure metered credit after vault reopen', () async {
-              final root = Platform.environment['FIXTURE_ROOT']!;
-              final phase = Platform.environment['PHASE']!;
-              final now = DateTime.utc(2026, 12, 29, 12);
-              const cap = 8 * 1024 * 1024;
-              for (final name in ['candidate', 'canary']) {
-                final path = '$root/$name';
-                VaultStore open(String suffix) {
+            const mib = 1 << 20;
+            const rate = QuotaRate.metered;
+            const flow = QuotaFlow.receivedHistory;
+            final now = DateTime.utc(2026, 12, 29, 12);
+            for (final scenario in ['intact','missing','truncated','rotated']) {
+              test('daily history recovery $scenario', () async {
+                final native = Platform.environment['CONEST_QUOTA_NATIVE'] == '1';
+                expect(SyncQuota.isNative, native);
+                expect(VaultEnvelope.isNative, native);
+                final dir = await Directory.systemTemp.createTemp('metered-');
+                addTearDown(() => dir.delete(recursive:true));
+                final file = File('${dir.path}/vault');
+                VaultStore open() {
                   final store = VaultStore(
-                    vaultFileProvider: () async => File('$path$suffix'),
-                    keyProvider: FileVaultKeyProvider(fileProvider: () async => File('$path.key')),
+                    vaultFileProvider: () async => file,
+                    keyProvider: FileVaultKeyProvider(fileProvider: () async => File('${dir.path}/key')),
                   );
                   addTearDown(store.closeGroupHistory);
                   return store;
                 }
-                bool canSpend(VaultSnapshot snapshot) {
-                  final loaded = SyncQuota('fixture', snapshot.syncQuota);
-                  expect(loaded.locked, isFalse);
-                  final ticket = loaded.reserve('a' * 64, QuotaFlow.receivedHistory, QuotaRate.metered, cap, now, batch: false);
-                  ticket?.refund();
-                  loaded.close();
-                  return ticket != null;
+                final quota = SyncQuota('fixture', null);
+                final writer = open();
+                var locale = 'en';
+                Future<void> persist() async {
+                  final record = quota.snapshot;
+                  await writer.save(VaultSnapshot.empty().copyWith(localeCode:locale, syncQuota:record));
+                  quota.saved(record);
                 }
-                if (phase == 'seed') {
-                  final quota = SyncQuota('fixture', null);
-                  quota.reserve('a' * 64, QuotaFlow.receivedHistory, QuotaRate.metered, cap, now, batch: false)!.commit();
-                  expect(quota.reserve('a' * 64, QuotaFlow.receivedHistory, QuotaRate.metered, 1, now), isNull);
-                  await open('').save(VaultSnapshot.empty().copyWith(localeCode: 'en', seenEnvelopeIds: const ['sentinel'], syncQuota: quota.snapshot));
-                  expect(canSpend(await open('').load()), isFalse);
-                  quota.close();
-                  continue;
+                for (final amount in [mib,7*mib]) {
+                  final ticket = quota.reserve('a'*64, flow,rate,amount,now,batch:false)!;
+                  expect(await ticket.ensure(persist),isTrue);
+                  expect(ticket.permits(rate,now),isTrue);
+                  ticket.commit();
+                  locale = 'ru';
                 }
-                final first = phase == 'first';
-                final current = await open('').load();
-                final backup = await open('.bak').load();
-                expect(current.localeCode, first ? 'ru' : 'de');
-                expect(backup.localeCode, first ? 'en' : 'ru');
-                for (final row in [current, backup]) {
-                  expect(row.seenEnvelopeIds, ['sentinel']);
+                expect(quota.reserve('a'*64,flow,rate,1,now),isNull);
+                quota.close();
+                if (scenario == 'rotated') await writer.save((await writer.load()).copyWith(localeCode:'de'));
+                expect(await File('${file.path}.bak').exists(),isTrue);
+                if (scenario == 'missing') {
+                  await file.delete();
+                } else if (scenario != 'intact') {
+                  await file.writeAsBytes([123],flush:true);
                 }
-                final extra = canSpend(current);
-                final previous = canSpend(backup);
-                stdout.writeln('QUOTA $phase $name extra=$extra backupExtra=$previous missing=${current.syncQuota == null}');
-                if (name == 'candidate' || first) expect(previous, isFalse);
-                if (name == 'candidate') expect(extra, isFalse);
-                expect(extra, current.syncQuota == null);
-                expect(previous, backup.syncQuota == null);
-              }
-            });
+                for (var pass=1;pass<=2;pass++) {
+                  final snapshot = await open().load();
+                  final fresh = SyncQuota('fixture',snapshot.syncQuota);
+                  expect(fresh.locked,isFalse);
+                  expect(snapshot.syncQuota,isNotNull);
+                  final accepted = fresh.reserve('a'*64,flow,rate,7*mib,now,batch:false);
+                  expect(fresh.reserve('b'*64,flow,rate,1,now),isNull);
+                  final result = accepted != null ? 'readmitted' : 'held';
+                  stdout.writeln('RECOVERY $scenario pass=$pass native=$native locale=${snapshot.localeCode} sevenMiB=$result');
+                  if(scenario=='rotated'||scenario=='intact') {
+                    expect(snapshot.localeCode,'ru');
+                    expect(accepted,isNull);
+                  }
+                  accepted?.refund();
+                  fresh.close();
+                }
+              });
+            }
           }
           DART
-          cat > candidate/test/locale_rewrite_check_test.dart <<'DART'
-          import 'dart:io';
-          import 'package:conest/src/storage.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          void main() {
-            test('ordinary locale edit', () async {
-              final root = Platform.environment['FIXTURE_ROOT']!;
-              final name = Platform.environment['WRITER']!;
-              final path = '$root/$name';
-              final first = Platform.environment['PHASE'] == 'first';
-              final store = VaultStore(
-                vaultFileProvider: () async => File(path),
-                keyProvider: FileVaultKeyProvider(fileProvider: () async => File('$path.key')),
-              );
-              addTearDown(store.closeGroupHistory);
-              final current = await store.load();
-              expect(current.localeCode, first ? 'en' : 'ru');
-              expect(current.seenEnvelopeIds, ['sentinel']);
-              await store.save(current.copyWith(localeCode: first ? 'ru' : 'de'));
-            });
-          }
-          DART
-          (cd candidate; dart format test/locale_rewrite_check_test.dart test/quota_boundary_check_test.dart)
-          cp candidate/test/locale_rewrite_check_test.dart canary/test/
-          run_fixture() (
-            cd "$1"
-            sudo unshare --net /bin/bash -ec '
-              ip link set lo up
-              exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true FIXTURE_ROOT="$2" WRITER="$3" PHASE="$4" "$5" --no-version-check test --no-pub --reporter expanded "$6"
-            ' offline "$(id -un)" "$root" "$1" "$2" "$(command -v flutter)" "test/${3}_check_test.dart"
-          )
-          run_fixture candidate seed quota_boundary
-          for phase in first second; do
-            run_fixture candidate "$phase" locale_rewrite
-            run_fixture canary "$phase" locale_rewrite
-            run_fixture candidate "$phase" quota_boundary
-          done
-      - name: Static checks and unchanged tracked files
-        if: ${{ !cancelled() }}
+          dart format test/quota_reopen_check_test.dart
+      - name: Linux build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: offline-attachment-debug
+      - name: Build original native crate and verify loaded identity
+        id: native
         run: |
           set -euo pipefail
-          (cd candidate; flutter analyze --no-pub test/locale_rewrite_check_test.dart test/quota_boundary_check_test.dart)
-          (cd canary; flutter analyze --no-pub test/locale_rewrite_check_test.dart)
-          for app in candidate canary; do git -C "$app" diff --exit-code HEAD; done
+          test "$CONEST_BUILD_ID" = "$(git rev-parse HEAD)"
+          cargo build --locked -p conest_native --lib
+          sha256sum target/debug/libconest_native.so
+          python3 - <<'PY'
+          import ctypes, os
+          lib=ctypes.CDLL(os.path.abspath("target/debug/libconest_native.so"))
+          get=lib.conest_build_identity_v1
+          get.argtypes=[ctypes.c_uint32]
+          get.restype=ctypes.c_uint8
+          rev=os.environ['CONEST_BUILD_ID'].encode()
+          assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
+          print("Loaded native and core identity",rev.decode())
+          PY
+      - name: Dart recovery
+        run: |
+          set -euo pipefail
+          suites=(test/sync_quota_test.dart test/saved_deletion_store_test.dart test/quota_reopen_check_test.dart)
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_QUOTA_NATIVE=0 CONEST_SAVED_RECOVERY_NATIVE=0 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "${@:3}"
+          ' offline "$(id -un)" "$(command -v flutter)" "${suites[@]}" > "$RUNNER_TEMP/results" || status=$?
+          python3 - "$RUNNER_TEMP/results" "${suites[@]}" <<'PY'
+          import sys, json, collections, pathlib
+          suites,tests,done = {},{},{}
+          success = False
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'):
+                  if 'RECOVERY ' in line: print(line.strip())
+                  continue
+              e=json.loads(line)
+              kind=e.get('type')
+              if kind=='suite':
+                  s=e['suite']
+                  suites[s['id']]=pathlib.Path(s['path']).name
+              elif kind=='testStart':
+                  t=e['test']
+                  tests[t['id']]=(suites[t['suiteID']], t['name'])
+              elif kind=='testDone' and not e['hidden']:
+                  done[e['testID']]='skipped' if e['skipped'] else e['result']
+              elif kind=='print' and 'RECOVERY ' in e.get('message',''): print(e['message'])
+              elif kind=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
+              elif kind=='done':
+                  success=e.get('success')
+          for k,result in done.items(): print(*tests[k],result)
+          counts=collections.Counter(tests[k][0] for k in done)
+          print("DISCOVERY",counts,collections.Counter(done.values()))
+          assert set(counts)=={pathlib.Path(p).name for p in sys.argv[2:]}
+          assert counts['quota_reopen_check_test.dart']==4
+          assert success and set(done.values())=={'success'}
+          PY
+          exit "$status"
+      - name: Native recovery
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          suites=(test/sync_quota_test.dart test/saved_deletion_store_test.dart test/quota_reopen_check_test.dart)
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_QUOTA_NATIVE=1 CONEST_SAVED_RECOVERY_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --reporter json "${@:3}"
+          ' offline "$(id -un)" "$(command -v flutter)" "${suites[@]}" > "$RUNNER_TEMP/results" || status=$?
+          python3 - "$RUNNER_TEMP/results" "${suites[@]}" <<'PY'
+          import sys, json, collections, pathlib
+          suites,tests,done = {},{},{}
+          success = False
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'):
+                  if 'RECOVERY ' in line: print(line.strip())
+                  continue
+              e=json.loads(line)
+              kind=e.get('type')
+              if kind=='suite':
+                  s=e['suite']
+                  suites[s['id']]=pathlib.Path(s['path']).name
+              elif kind=='testStart':
+                  t=e['test']
+                  tests[t['id']]=(suites[t['suiteID']], t['name'])
+              elif kind=='testDone' and not e['hidden']:
+                  done[e['testID']]='skipped' if e['skipped'] else e['result']
+              elif kind=='print' and 'RECOVERY ' in e.get('message',''): print(e['message'])
+              elif kind=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
+              elif kind=='done':
+                  success=e.get('success')
+          for k,result in done.items(): print(*tests[k],result)
+          counts=collections.Counter(tests[k][0] for k in done)
+          print("DISCOVERY",counts,collections.Counter(done.values()))
+          assert set(counts)=={pathlib.Path(p).name for p in sys.argv[2:]}
+          assert counts['quota_reopen_check_test.dart']==4
+          assert success and set(done.values())=={'success'}
+          PY
+          exit "$status"
+      - name: Rust quota and Saved recovery
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          runner=$(mktemp)
+          trap 'rm -f "$runner"' EXIT
+          cat >"$runner" <<'SH'
+          #!/bin/bash
+          exec sudo unshare --net /bin/bash -ec 'ip link set lo up; exec sudo -H -u "$1" -- "${@:2}"' offline "$(id -un)" "$@"
+          SH
+          chmod 700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --locked -p conest_native --lib -- quota:: saved_recovery:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'rollover_and_handoff_validate_day_and_amount ... ok' "$RUNNER_TEMP/rust"
+          grep -F 'bounded_evidence_and_repair_order ... ok' "$RUNNER_TEMP/rust"
+      - name: Analyze selected tests
+        if: ${{ !cancelled() }}
+        run: flutter analyze --no-pub test/sync_quota_test.dart test/saved_deletion_store_test.dart test/quota_reopen_check_test.dart
+      - name: Confirm unchanged tracked files
+        if: ${{ always() }}
+        run: git diff --exit-code HEAD
