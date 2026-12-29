@@ -1,8 +1,64 @@
 part of 'messenger_controller.dart';
 
+/// One sender recovery owns its reservation and at most two in-flight GETs.
+/// A separate signal per read keeps completed requests out of the wait list.
+final class _RelayRecovery {
+  _RelayRecovery(this.session);
+
+  final TransferSession session;
+  String get peer => session.peerDeviceIds.single;
+  final _reads = <Completer<void>>{};
+  int verifiedBytes = 0;
+  bool stopped = false;
+
+  void stop() {
+    if (stopped) return;
+    stopped = true;
+    for (final signal in _reads) {
+      signal.complete();
+    }
+  }
+
+  Future<Uint8List> read(
+    Future<Uint8List> Function(Future<void> cancelled) start,
+  ) async {
+    if (stopped) throw StateError('Relay recovery cancelled.');
+    final signal = Completer<void>();
+    _reads.add(signal);
+    try {
+      // The session cancels its own stream. Also retire the staging writer
+      // promptly if a client is still waiting for a connection or a permit.
+      final bytes = await Future.any<Uint8List?>([
+        start(signal.future),
+        signal.future.then<Uint8List?>((_) => null),
+      ]);
+      if (stopped || bytes == null) {
+        throw StateError('Relay recovery cancelled.');
+      }
+      return bytes;
+    } finally {
+      _reads.remove(signal);
+    }
+  }
+}
+
 /// The vault still owns the pending transfer even if the private spool went
 /// missing. A recipient can finish from the relay while this sender is idle.
 extension _RelaySpoolRecovery on MessengerController {
+  void _stopRelayRecovery(String id, {String? fromDeviceId}) {
+    final recovery = _recoveringRelaySpools[id];
+    if (recovery != null &&
+        (fromDeviceId == null || recovery.peer == fromDeviceId)) {
+      recovery.stop();
+    }
+  }
+
+  void _stopRelayRecoveries() {
+    for (final recovery in _recoveringRelaySpools.values) {
+      recovery.stop();
+    }
+  }
+
   /// A crash between moving our private spool to cache and committing the
   /// recipient's receipt leaves a pending session. Reuse its exact bytes,
   /// never the cache name as proof of delivery.
@@ -112,6 +168,7 @@ extension _RelaySpoolRecovery on MessengerController {
   }
 
   String? _registeredSpoolPin(PeerEndpoint relay) {
+    if (!_relayCanCarryBlob(relay)) return null;
     final pin = _pinnedIdentityKeyForRoute(relay);
     return pin == null || _snapshot.relayTokens[pin] == null ? null : pin;
   }
@@ -168,13 +225,16 @@ extension _RelaySpoolRecovery on MessengerController {
     final owner = _contactApprovalOwner;
     final network = _blockNetwork;
     if (owner == null || _recoveringRelaySpools.containsKey(id)) return;
-    final peer = session.peerDeviceIds.single;
+    final recovery = _RelayRecovery(session);
+    final peer = recovery.peer;
     final offer = session.relayBlobOffer!;
     final descriptor = session.attachment;
     final pins = offer['pins'];
     final key = offer['peerSigningKey'];
     bool current() =>
         !_disposed &&
+        !recovery.stopped &&
+        identical(_recoveringRelaySpools[id], recovery) &&
         identical(_contactApprovalOwner, owner) &&
         identical(_transferSessionById(id), session) &&
         !_outboundAttachments.containsKey(id);
@@ -197,7 +257,7 @@ extension _RelaySpoolRecovery on MessengerController {
       return contact;
     }
 
-    _recoveringRelaySpools[id] = descriptor.sizeBytes;
+    _recoveringRelaySpools[id] = recovery;
     notifyListeners();
     File? staged;
     try {
@@ -239,7 +299,10 @@ extension _RelaySpoolRecovery on MessengerController {
       final capacity = await _storageCapacityProvider(root.path);
       if (!_canAllocateStorage(
         capacity,
-        _recoveringRelaySpools.values.fold<int>(0, (n, b) => n + b),
+        _recoveringRelaySpools.values.fold<int>(
+          0,
+          (n, job) => n + job.session.attachment.sizeBytes,
+        ),
       )) {
         throw StateError('Storage reserve unavailable.');
       }
@@ -287,14 +350,23 @@ extension _RelaySpoolRecovery on MessengerController {
             final lease = ordering.begin(relay, size + 16);
             var received = false;
             try {
-              final bytes = await _relayClient.getBlob(
-                host: relay.host,
-                port: relay.port,
-                protocol: relay.protocol,
-                hash: announcement.blobHashes[index],
-                size: size + 16,
-                secret: announcement.readSecret,
-                expectedIdentityPublicKeyBase64: pins[relay.routeKey] as String,
+              _registerHiddenRoute(relay);
+              final bytes = await recovery.read(
+                (cancelled) => _relayClient.getBlob(
+                  cancelled: cancelled,
+                  stillAllowed: () {
+                    check();
+                    return authorized(relay);
+                  },
+                  host: relay.host,
+                  port: relay.port,
+                  protocol: relay.protocol,
+                  hash: announcement.blobHashes[index],
+                  size: size + 16,
+                  secret: announcement.readSecret,
+                  expectedIdentityPublicKeyBase64:
+                      pins[relay.routeKey] as String,
+                ),
               );
               received = true;
               check();
@@ -348,6 +420,10 @@ extension _RelaySpoolRecovery on MessengerController {
             check();
             if (!used.every(authorized)) throw StateError('Relay changed.');
             await output.writeFrom(plain);
+            if (current()) {
+              recovery.verifiedBytes += plain.length;
+              if (_appInForeground) _scheduleTransferVisualUpdate();
+            }
           },
         );
         await output.flush();
@@ -444,9 +520,11 @@ extension _RelaySpoolRecovery on MessengerController {
           // Unreferenced .tmp files are cleared at next startup.
         }
       }
-      if (identical(owner, _contactApprovalOwner)) {
+      if (identical(_recoveringRelaySpools[id], recovery)) {
         _recoveringRelaySpools.remove(id);
-        if (!_disposed) notifyListeners();
+        if (!_disposed && identical(owner, _contactApprovalOwner)) {
+          notifyListeners();
+        }
       }
     }
   }

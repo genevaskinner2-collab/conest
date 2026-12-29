@@ -190,7 +190,7 @@ extension DeltaAttachmentsController on MessengerController {
       String? cleaned;
       try {
         if (!keepMetadata) {
-          cleaned = await _withoutFileMetadata(prepared.path, source.fileName);
+          cleaned = await withoutFileMetadata(prepared.path, source.fileName);
         }
         final path = cleaned ?? prepared.path;
         final bytes = BytesBuilder(copy: false);
@@ -231,7 +231,7 @@ extension DeltaAttachmentsController on MessengerController {
           [
             DeltaFile(
               name: sanitizeAttachmentFileName(
-                _outgoingFileName(source.fileName),
+                outgoingFileName(source.fileName),
               ),
               bytes: content,
               mimeType: mime,

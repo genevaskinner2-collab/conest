@@ -23,6 +23,7 @@ enum DiscordSignInError {
   offline,
   storage,
   timeout,
+  readTimeout,
 }
 
 bool validDiscordApplicationId(String value) =>
@@ -40,12 +41,6 @@ final class DiscordAuthorization {
 
   static final callback = Uri.parse('http://127.0.0.1:53217/conest/discord');
   final bool includeConnections;
-  Set<String> get _scopes => {
-    'identify',
-    'guilds',
-    'guilds.members.read',
-    if (includeConnections) 'connections',
-  };
   final String applicationId;
   final _state = _nonce();
   final _verifier = _nonce();
@@ -58,17 +53,16 @@ final class DiscordAuthorization {
         .replaceAll('=', '');
   }
 
-  Uri get url => Uri.https('discord.com', '/oauth2/authorize', {
-    'client_id': applicationId,
-    'response_type': 'code',
-    'prompt': 'consent',
-    'scope': _scopes.join(' '),
+  late final Uri url = Uri.https('discord.com', '/oauth2/authorize', {
+    ...DiscordBrowserPolicy.parameters(
+      application: applicationId,
+      state: _state,
+      challenge: base64Url
+          .encode(sha256.convert(ascii.encode(_verifier)).bytes)
+          .replaceAll('=', ''),
+      connections: includeConnections,
+    ),
     'redirect_uri': callback.toString(),
-    'state': _state,
-    'code_challenge': base64Url
-        .encode(sha256.convert(ascii.encode(_verifier)).bytes)
-        .replaceAll('=', ''),
-    'code_challenge_method': 'S256',
   });
 
   // Invalid requests must neither complete nor cancel an unrelated sign-in.
@@ -84,19 +78,27 @@ final class DiscordAuthorization {
       return null;
     }
     final params = uri.queryParametersAll;
-    if (params.values.any((values) => values.length != 1) ||
-        params['state']?.single != _state ||
-        params['iss']?.single != 'https://discord.com') {
-      return null;
-    }
-    final code = params['code']?.single;
-    if (params.containsKey('error')) {
-      if (code != null) return null;
-      _completed = true;
-      throw DiscordSignInError.denied;
-    }
-    if (code == null || code.isEmpty || code.length > 2048) return null;
+    final code = params['code']?.firstOrNull;
+    final admission = DiscordBrowserPolicy.admit(
+      issued: _state,
+      state: params['state']?.firstOrNull ?? '',
+      issuer: params['iss']?.firstOrNull ?? '',
+      codeLength: code != null && code.contains(RegExp(r'[^!-~]'))
+          ? 0
+          : code?.length,
+      error: params.containsKey('error'),
+      duplicate: params.values.any((values) => values.length != 1),
+      implicit: const [
+        'access_token',
+        'refresh_token',
+        'id_token',
+        'token_type',
+        'expires_in',
+      ].any(params.containsKey),
+    );
+    if (admission == DiscordAdmission.ignore) return null;
     _completed = true;
+    if (admission == DiscordAdmission.denied) throw DiscordSignInError.denied;
     return code;
   }
 }
@@ -104,7 +106,7 @@ final class DiscordAuthorization {
 /// Operations for the signed-in person. No arbitrary routes, Gateway,
 /// message APIs or credentials from the legacy Discord store.
 abstract interface class DiscordConnection {
-  factory DiscordConnection() = _OAuthConnection;
+  factory DiscordConnection({bool Function()? allowed}) = _OAuthConnection;
   Future<DiscordDirectory> authorize(
     String applicationId,
     DiscordBrowser open, {
@@ -116,10 +118,19 @@ abstract interface class DiscordConnection {
   void close();
 }
 
-final class _OAuthConnection implements DiscordPersistentConnection {
-  final _client = HttpClient()
+abstract interface class DiscordAccessReader {
+  Future<DiscordAccess> readAccess(String userId);
+}
+
+final class _OAuthConnection
+    implements DiscordPersistentConnection, DiscordAccessReader {
+  _OAuthConnection({bool Function()? allowed}) : _allowed = allowed;
+
+  final bool Function()? _allowed;
+  HttpClient? _client;
+  HttpClient _transport() => _client ??= (HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
-    ..userAgent = 'Conest (https://github.com/glitch-228/conest, OAuth2)';
+    ..userAgent = 'Conest (https://github.com/glitch-228/conest, OAuth2)');
   bool _closed = false;
   HttpServer? _listener;
   Completer<String>? _waiting;
@@ -135,6 +146,12 @@ final class _OAuthConnection implements DiscordPersistentConnection {
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;
+    // The controller can already have changed mode or gone offline while
+    // it is still committing the change and before stop() is called.
+    if (_allowed?.call() == false) {
+      close();
+      throw DiscordSignInError.offline;
+    }
   }
 
   @override
@@ -151,7 +168,8 @@ final class _OAuthConnection implements DiscordPersistentConnection {
     if (waiting != null && !waiting.isCompleted) {
       waiting.completeError(DiscordSignInError.cancelled);
     }
-    _client.close(force: true);
+    _client?.close(force: true);
+    _client = null;
     final server = _listener;
     _listener = null;
     if (server != null) unawaited(server.close(force: true));
@@ -429,6 +447,20 @@ final class _OAuthConnection implements DiscordPersistentConnection {
   }
 
   @override
+  Future<DiscordAccess> readAccess(String userId) async {
+    if (!DiscordDirectory.features.authorization) {
+      throw DiscordSignInError.unavailable;
+    }
+    final result = await _read(DiscordRead.authorization, userId);
+    return DiscordAccess.fromResponse(
+      result.data,
+      application: _application!,
+      expected: userId,
+      connections: _requestedConnections,
+    );
+  }
+
+  @override
   Future<List<DiscordLinkedAccount>> connections(String userId) async {
     final rows = await _read(DiscordRead.connections, userId);
     return DiscordLinkedAccount.fromResponse(rows.data, expected: userId);
@@ -450,10 +482,19 @@ final class _OAuthConnection implements DiscordPersistentConnection {
     Map<String, String>? query,
   }) async {
     _check();
+    final transport = _transport();
+    void current() {
+      if (!identical(transport, _client)) throw DiscordSignInError.cancelled;
+      _check();
+    }
+
     Future<Object?> send() async {
       final uri = Uri.https('discord.com', path, query);
-      final request = await _client.openUrl(form == null ? 'GET' : 'POST', uri);
-      _check();
+      final request = await transport.openUrl(
+        form == null ? 'GET' : 'POST',
+        uri,
+      );
+      current();
       request.followRedirects = false;
       if (form != null) {
         request.headers.set(
@@ -467,15 +508,16 @@ final class _OAuthConnection implements DiscordPersistentConnection {
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
       }
       final response = await request.close();
-      _check();
+      current();
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response) {
+        current();
         if (bytes.length + chunk.length > 1024 * 1024) {
           throw DiscordSignInError.invalid;
         }
         bytes.add(chunk);
       }
-      _check();
+      current();
       if (response.statusCode != HttpStatus.ok) {
         double? retry;
         if (response.statusCode == HttpStatus.tooManyRequests) {
@@ -507,6 +549,14 @@ final class _OAuthConnection implements DiscordPersistentConnection {
     try {
       return await send().timeout(const Duration(seconds: 25));
     } on TimeoutException {
+      current();
+      if (form == null && _directory != null) {
+        // A read timeout retires only this HTTP client. A late response
+        // cannot set the new transport's cooldown. There is no auto-retry.
+        _client = null;
+        transport.close(force: true);
+        throw DiscordSignInError.readTimeout;
+      }
       close();
       throw DiscordSignInError.timeout;
     }

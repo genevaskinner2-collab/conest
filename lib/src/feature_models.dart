@@ -1,5 +1,10 @@
 import 'dart:convert';
 
+import 'conversation_preferences.dart' show folderMembers;
+
+export 'conversation_preferences.dart'
+    show ConversationSettings, FolderAction, FolderEvent, conversationMuted, folderAction;
+
 /// Application protocol support advertised independently from transport
 /// routes. Unknown/absent values are treated as unsupported by new features.
 enum ApplicationCapability {
@@ -92,6 +97,9 @@ enum ApplicationCapability {
 
   /// Echo a per-request token on every history page and deferral.
   ownHistoryRequestV1,
+
+  /// Honor a shorter requested date window on a tagged history page.
+  ownHistoryWindowV1,
 }
 
 /// Upper bound on an advertised capability list. Newer builds may advertise
@@ -122,7 +130,7 @@ class ChatFolder {
     required Iterable<String> conversationIds,
     required this.createdAt,
     required this.updatedAt,
-  }) : conversationIds = _uniqueIds(conversationIds);
+  }) : conversationIds = folderMembers(conversationIds);
 
   final String id;
   final String name;
@@ -163,14 +171,6 @@ class ChatFolder {
         DateTime.tryParse(json['updatedAt'] as String? ?? '')?.toUtc() ??
         DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
   );
-}
-
-List<String> _uniqueIds(Iterable<String> values) {
-  final seen = <String>{};
-  return [
-    for (final value in values)
-      if (value.trim().isNotEmpty && seen.add(value.trim())) value.trim(),
-  ];
 }
 
 enum ScheduledMessageState { waiting, sending, sent, canceled, blocked }

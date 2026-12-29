@@ -25,6 +25,7 @@ final class MatrixRoomDraft {
   String? _memberEvent;
   String? _saved;
   String? _transaction;
+  Map<String, Object?>? _unconfirmed;
   String _text = '';
   bool _dirty = false;
   bool _closed = false;
@@ -41,7 +42,7 @@ final class MatrixRoomDraft {
     _onProblem(problem);
   }
 
-  Future<String?> _open() async {
+  Future<String?> _open({bool recover = false}) async {
     if (!_current) return null;
     try {
       final result = await _client._api.request('draft_read', {
@@ -54,6 +55,9 @@ final class MatrixRoomDraft {
       if (event.isEmpty || (revision == null) != (text == null)) {
         throw const FormatException();
       }
+      // After an interrupted first read there may be an unseen draft.
+      // Recover into an empty slot only, never silently replace that text.
+      if (recover && revision != null) return null;
       _memberEvent = event;
       _saved = revision;
       if (_dirty || _closed) return null;
@@ -78,25 +82,73 @@ final class MatrixRoomDraft {
     _timer = Timer(const Duration(milliseconds: 450), flush);
   }
 
+  Future<bool> _reconcile(Map<String, Object?> attempt) async {
+    try {
+      final result = await _client._api.request('draft_read', {
+        'roomId': _roomId,
+        'reconcile': attempt,
+      });
+      if (!_current) return false;
+      final revision = attempt['revision'] as String?;
+      final body = attempt['body'] as String;
+      Object? resolution = result['resolution'];
+      if (resolution == null) {
+        // Earlier draft readers ignore the optional reconciliation request
+        // and return the normal membership-bound record.
+        if (result['membership'] != _memberEvent) return false;
+        if (result['revision'] == revision) {
+          if ((result['body'] ?? '') != body) return false;
+          resolution = 'confirmed';
+        } else if (result['revision'] == _saved) {
+          resolution = 'retry';
+        }
+      }
+      if (resolution == 'confirmed') {
+        _saved = revision;
+        if (_transaction == revision && _text == body) {
+          _dirty = false;
+          _report(false);
+        }
+      } else if (resolution != 'retry') {
+        return false;
+      }
+      _unconfirmed = null;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> flush() {
     _timer?.cancel();
     _timer = null;
     if (!_dirty || !_current) return Future.value();
     return _client._draftTurn(() async {
-      if (!_current || !_dirty || _memberEvent == null) return;
+      if (!_current || !_dirty) return;
+      if (_memberEvent == null) {
+        await _open(recover: true);
+        if (!_current || _memberEvent == null) return;
+      }
+      final prior = _unconfirmed;
+      if (prior != null && !await _reconcile(prior)) return;
+      if (!_current || !_dirty) return;
       final revision = _transaction;
+      final attempt = <String, Object?>{
+        'membership': _memberEvent,
+        'expected': ?_saved,
+        'revision': ?revision,
+        'body': _text,
+      };
       _dirty = false;
       try {
         await _client._api.request('draft_write', {
           'roomId': _roomId,
-          'membership': _memberEvent,
-          'expected': ?_saved,
-          'revision': ?revision,
-          'body': _text,
+          ...attempt,
         });
         _saved = revision;
         _report(false);
       } catch (_) {
+        _unconfirmed = attempt;
         _dirty = true;
         _report(true);
       }

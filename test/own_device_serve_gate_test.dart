@@ -110,6 +110,77 @@ void main() {
       expect(gate.admit('phone', block, allowed), const Duration(seconds: 2));
     });
 
+    test('cancelling the queued suffix leaves the spent block intact', () {
+      var now = DateTime.utc(2026);
+      final gate = OwnDeviceServeGate(now: () => now);
+      gate.admit('phone', block, allowed);
+      final spent = gate.busyUntil('phone');
+      final pending = [
+        for (var i = 0; i < 8; i++) gate.reserve('phone', block, allowed)!,
+      ];
+      now = now.add(const Duration(milliseconds: 125));
+      for (final turn in pending.reversed) {
+        gate.refund('phone', block, allowed, reservation: turn);
+      }
+      expect(gate.busyUntil('phone'), same(spent));
+      expect(
+        gate.admit('phone', block, allowed),
+        const Duration(milliseconds: 875),
+      );
+    });
+
+    test('a stale cancellation cannot replay after a later turn unwinds', () {
+      final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
+      final first = gate.reserve('phone', block, allowed)!;
+      final second = gate.reserve('phone', block, allowed)!;
+      gate.refund('phone', block, allowed, reservation: first);
+      gate.refund('phone', block, allowed, reservation: second);
+      gate.refund('phone', block, allowed, reservation: first);
+      expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
+    });
+
+    test('a stale refund at a clock correction cannot reset a sibling', () {
+      var now = DateTime.utc(2026);
+      final gate = OwnDeviceServeGate(now: () => now);
+      final retired = gate.reserve('phone', block, allowed)!;
+      gate.forget('phone');
+      gate.admit('tablet', block, allowed);
+      final until = gate.busyUntil('tablet');
+      now = now.subtract(const Duration(hours: 1));
+      gate.refund('phone', block, allowed, reservation: retired);
+      expect(gate.busyUntil('tablet'), same(until));
+    });
+
+    test('a previous runtime cannot refund the same block after restart', () {
+      final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
+      final old = gate.reserve('phone', block, allowed)!;
+      gate.clear();
+      gate.admit('phone', block, allowed);
+      final current = gate.busyUntil('phone');
+      gate.refund('phone', block, allowed, reservation: old);
+      expect(gate.busyUntil('phone'), same(current));
+    });
+
+    test('a reentrant refund never consumes a replacement generation', () {
+      final now = DateTime.utc(2026);
+      void Function()? interrupt;
+      final gate = OwnDeviceServeGate(
+        now: () {
+          final callback = interrupt;
+          interrupt = null;
+          callback?.call();
+          return now;
+        },
+      );
+      final first = gate.reserve('phone', block, allowed)!;
+      interrupt = () {
+        gate.forget('phone');
+        gate.admit('phone', block, allowed);
+      };
+      gate.refund('phone', block, allowed, reservation: first);
+      expect(gate.admit('phone', block, allowed), const Duration(seconds: 1));
+    });
+
     test('a forgotten device cannot refund a new turn at the same time', () {
       final gate = OwnDeviceServeGate(now: () => DateTime.utc(2026));
       gate.admit('phone', block, allowed);
@@ -122,7 +193,10 @@ void main() {
 
     test('no reservation can run past the last timestamp', () {
       const end = 8640000000000000000;
-      final now = DateTime.fromMicrosecondsSinceEpoch(end - 1000000, isUtc: true);
+      final now = DateTime.fromMicrosecondsSinceEpoch(
+        end - 1000000,
+        isUtc: true,
+      );
       final gate = OwnDeviceServeGate(now: () => now);
       expect(gate.admit('one', block, allowed), Duration.zero);
       final first = gate.busyUntil('one');

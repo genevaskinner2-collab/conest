@@ -64,6 +64,24 @@ pub extern "C" fn conest_mesh_owner_v1(flags: i64, choice: i64) -> i64 {
     }
 }
 
+/// One carrier bit and five equality or ownership facts. The caller retains
+/// the session, credentials and any SDK incarnation token.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_session_v1(carrier: i64, facts: i64) -> i64 {
+    let (Ok(carrier), 0..=31) = (u8::try_from(carrier), facts) else {
+        return -2;
+    };
+    conest_core::mesh::SessionBinding {
+        principal_matches: facts & 1 != 0,
+        device_matches: facts & 2 != 0,
+        login_matches: facts & 4 != 0,
+        server_matches: facts & 8 != 0,
+        sdk_owned: facts & 16 != 0,
+    }
+    .current(carrier)
+    .map_or(-2, i64::from)
+}
+
 /// Three-bit change masks only. Never accept account or session material.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_mesh_retire_v1(
@@ -125,6 +143,18 @@ pub extern "C" fn conest_mesh_turn_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_uses_only_one_live_carrier_and_known_facts() {
+        use super::conest_mesh_session_v1 as active;
+        assert_eq!(active(1, 7), 1);
+        assert_eq!(active(4, 7), 0);
+        assert_eq!(active(2, 11), 0);
+        assert_eq!(active(2, 27), 1);
+        for (carrier, facts) in [(0, 15), (3, 15), (4, 31), (257, 15), (1, -1), (2, 32)] {
+            assert_eq!(active(carrier, facts), -2);
+        }
+    }
 
     #[test]
     fn quota_pacing_and_bounded_turns() {

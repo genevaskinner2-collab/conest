@@ -268,3 +268,113 @@ mod tests {
         assert!(!offline.quiet_foreground && !offline.quiet_background && !offline.periodic);
     }
 }
+
+/// Independent of network quality and availability. A hard refusal at either
+/// layer always wins, and a preferred path never authorizes an ask-only one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum RoutePolicy {
+    Automatic,
+    Preferred,
+    Disabled,
+    Ask,
+}
+
+impl RoutePolicy {
+    pub fn combine(self, contact: Self) -> Self {
+        use RoutePolicy::*;
+        match (self, contact) {
+            (Disabled, _) | (_, Disabled) => Disabled,
+            (Ask, _) | (_, Ask) => Ask,
+            (Preferred, _) | (_, Preferred) => Preferred,
+            _ => Automatic,
+        }
+    }
+
+    fn from_pair(bits: u64) -> Self {
+        use RoutePolicy::*;
+        [Automatic, Preferred, Disabled, Ask][bits as usize & 3]
+    }
+}
+
+/// Packed two-bit choices in host transport order. A policy may be queried
+/// before registration, but it never expands the content admission mask.
+#[derive(Clone, Copy)]
+pub struct TransportPlan {
+    pub count: u32,
+    pub eligible: u32,
+    pub online: u32,
+    pub lan: u32,
+    pub device: u64,
+    pub contact: u64,
+}
+
+impl TransportPlan {
+    pub fn resolve(self, lan_enabled: bool, online_enabled: bool) -> Option<u64> {
+        if !(1..=31).contains(&self.count)
+            || (self.eligible | self.online | self.lan) >> self.count != 0
+            || self.online & self.lan != 0
+            || (self.device | self.contact) >> (2 * self.count) != 0
+        {
+            return None;
+        }
+        let mut allowed = self.eligible;
+        if !lan_enabled {
+            allowed &= !self.lan;
+        }
+        if !online_enabled {
+            allowed &= !self.online;
+        }
+        let mut result = 0;
+        for i in 0..self.count {
+            let at = i * 2;
+            let resolved = if allowed & (1 << i) == 0 {
+                RoutePolicy::Disabled
+            } else {
+                RoutePolicy::from_pair(self.device >> at)
+                    .combine(RoutePolicy::from_pair(self.contact >> at))
+            };
+            result |= (resolved as u64) << at;
+        }
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn disabled_and_manual_only_cannot_be_raised_to_automatic() {
+        let routes = TransportPlan {
+            count: 16,
+            eligible: 65535,
+            online: 2,
+            lan: 1,
+            device: 0xffaa5500,
+            contact: 0xe4e4e4e4,
+        };
+        assert_eq!(routes.resolve(true, true), Some(0xefaa_e5e4));
+        assert_eq!(routes.resolve(false, false), Some(0xefaa_e5ea));
+        let blocked = TransportPlan {
+            eligible: 0,
+            ..routes
+        };
+        assert_eq!(blocked.resolve(true, true), Some(0xaaaa_aaaa));
+        assert_eq!(
+            TransportPlan {
+                online: 3,
+                ..routes
+            }
+            .resolve(true, true),
+            None
+        );
+        assert_eq!(
+            TransportPlan {
+                count: 32,
+                ..routes
+            }
+            .resolve(true, true),
+            None
+        );
+    }
+}

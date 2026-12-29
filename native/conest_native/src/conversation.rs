@@ -254,3 +254,84 @@ pub extern "C" fn conest_plain_matrix_v1(stage: u8, state: u8, flags: u8) -> i32
         None => -1,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_quiet_hours_v1(
+    days: u8,
+    weekday: u8,
+    minute: u16,
+    start: u16,
+    end: u16,
+) -> i32 {
+    conest_core::conversation::quiet_hours(days, weekday, minute, start, end).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_notification_v1(flags: u8, preview: u8) -> i32 {
+    use conest_core::conversation::{Notification::*, notification};
+    match notification(flags, preview) {
+        Some(Skip) => 0,
+        Some(Generic) => 1,
+        Some(Sender) => 2,
+        Some(Full) => 3,
+        None => -1,
+    }
+}
+
+/// 1 accepted the batch, 0 requests full timeline ordering, -1 rejects.
+///
+/// # Safety
+/// Caller provides 3 * count initialized words and a separate, exclusive
+/// initialized NOTICE_STATE-word buffer for this synchronous invocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_notification_tail_v1(
+    rows: *const i64,
+    count: usize,
+    state: *mut i64,
+) -> i32 {
+    use conest_core::conversation::{NOTICE_BATCH, NOTICE_STATE, notification_tail};
+    if rows.is_null()
+        || state.is_null()
+        || !rows.is_aligned()
+        || !state.is_aligned()
+        || !(1..=NOTICE_BATCH).contains(&count)
+    {
+        return -1;
+    }
+    // SAFETY: count and alignment checked above, caller supplies initialized words.
+    let rows = unsafe { std::slice::from_raw_parts(rows.cast::<[i64; 3]>(), count) };
+    // SAFETY: exclusive fixed-size state buffer guaranteed by caller.
+    let summary = unsafe { &mut *state.cast::<[i64; NOTICE_STATE]>() };
+    notification_tail(rows, summary).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_group_projection_v1(
+    version: i64,
+    current_version: i64,
+    verified_lamport: i64,
+    claim: i64,
+    flags: u8,
+) -> i32 {
+    use conest_core::conversation::{GroupCopy, GroupProjection::*};
+    if flags & !15 != 0 || claim < -1 {
+        return -1;
+    }
+    let copy = GroupCopy {
+        version,
+        current_version,
+        verified_lamport,
+        claim: (claim >= 0).then_some(claim),
+        known: flags & 1 != 0,
+        has_order: flags & 2 != 0,
+        conflict: flags & 4 != 0,
+        deleted: flags & 8 != 0,
+    };
+    match copy.projection() {
+        Reject => 0,
+        Acknowledge => 1,
+        AttachOrder => 2,
+        Append => 3,
+        AppendOrdered => 4,
+    }
+}

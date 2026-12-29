@@ -24,6 +24,7 @@ mod cable;
 mod contacts;
 mod conversation;
 mod conversation_json;
+mod conversation_preferences;
 mod departure;
 mod discord;
 mod forwarding;

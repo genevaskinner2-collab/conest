@@ -58,23 +58,39 @@ pub extern "C" fn conest_block_route_v1(
     second_rate: f64,
     second_load: i64,
 ) -> i64 {
+    if flags & !15 != 0 {
+        return -1;
+    }
+    conest_block_route_v2(flags, first_rate, first_load, second_rate, second_load)
+}
+
+/// Extends v1 with the first and second routes' late bits at 4 and 5.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_route_v2(
+    flags: i64,
+    first_rate: f64,
+    first_load: i64,
+    second_rate: f64,
+    second_load: i64,
+) -> i64 {
     let (Ok(first_load), Ok(second_load)) = (u8::try_from(first_load), u8::try_from(second_load))
     else {
         return -1;
     };
-    if flags & !15 != 0 {
+    if flags & !63 != 0 {
         return -1;
     }
-    let source = |bits: i64, rate, load| Source {
+    let source = |bits: i64, rate, load, late| Source {
         rate,
         load,
         measured: bits & 1 != 0,
         resting: bits & 2 != 0,
+        late,
         ..Source::default()
     };
     conest_core::block_schedule::second_route_first(
-        source(flags, first_rate, first_load),
-        source(flags >> 2, second_rate, second_load),
+        source(flags, first_rate, first_load, flags & 16 != 0),
+        source(flags >> 2, second_rate, second_load, flags & 32 != 0),
     )
     .map_or(-1, i64::from)
 }
@@ -99,6 +115,24 @@ pub extern "C" fn conest_block_relay_v1(flags: i64, age_us: i64) -> i64 {
 mod route_tests {
     use super::conest_block_relay_v1 as relay;
     use super::conest_block_route_v1 as swap;
+    use super::conest_block_route_v2 as order;
+    #[test]
+    fn timely_route_wins_without_changing_the_v1_contract() {
+        for flags in 0..16 {
+            for load in [0, 1, 8, 255] {
+                assert_eq!(
+                    order(flags, 1.0, load, 3.0, 2),
+                    swap(flags, 1.0, load, 3.0, 2)
+                );
+            }
+        }
+        assert_eq!(order(16, 8.0, 0, 1.0, 0), 1);
+        assert_eq!(order(32, 1.0, 0, 8.0, 0), 0);
+        assert_eq!(order(16 | 8, 1.0, 0, 8.0, 0), 0);
+        assert_eq!(order(32 | 2, 8.0, 0, 1.0, 0), 1);
+        assert_eq!(order(64, 1.0, 0, 8.0, 0), -1);
+        assert_eq!(order(16, f64::NAN, 0, 8.0, 0), -1);
+    }
     #[test]
     fn relay_decisions_preserve_fallback_and_reject_invalid_facts() {
         assert_eq!(relay(1, -1), 1);

@@ -473,7 +473,7 @@ void main() {
       final syncs = <Map<String, dynamic>>[];
       final subscription = native.events.listen(syncs.add);
       addTearDown(subscription.cancel);
-      await native.request('start_sync');
+      final capabilities = await native.request('start_sync');
 
       final bobId =
           '@bob$suffix:${session['userId'].toString().split(':').last}';
@@ -656,6 +656,32 @@ void main() {
       // Starting a chat with the same person again reuses the DM.
       final again = await native.request('create_dm', {'userId': bobId});
       expect(again['roomId'], roomId);
+
+      if (capabilities['directHandoffs'] == 1) {
+        final prepared = await native.request('prepare_direct', {'userId': bobId});
+        expect(prepared['roomId'], roomId);
+        final recipient = {'roomId': roomId, 'userId': bobId};
+        final direct = await native.request('send_direct', {
+          ...recipient,
+          'body': 'just for bob',
+        });
+        expect(direct['eventId'], startsWith(r'$'));
+
+        // Inviting a third person changes the audience before they join.
+        // Do not wait for Alice's cached sync to catch up with Bob's invite.
+        await register('third');
+        final thirdId = '@third$suffix:${bobId.split(':').last}';
+        await http(
+          'POST',
+          '/_matrix/client/v3/rooms/${Uri.encodeComponent(roomId)}/invite',
+          body: {'user_id': thirdId},
+          token: bobToken,
+        );
+        await expectLater(
+          native.request('send_direct', {...recipient, 'body': 'must refuse'}),
+          throwsA(isA<MatrixClientException>()),
+        );
+      }
 
       await native.request('restore', {...storeParameters, 'session': session});
       final restoredRooms = (await native.request('rooms'))['rooms'] as List;

@@ -1,6 +1,69 @@
-//! Three bits per row, low-order row first. The remaining arguments are
-//! bit masks. At most one bounded leaf call for a 20-row page.
+//! Contact decisions use fixed-width inputs. Page admission takes up to
+//! 20 classifications, three bits per row, low-order row first.
 use conest_core::contacts::{Action, Local, plan_page};
+
+/// Flags describe the local record and the authority behind the row.
+/// Only the relative order of authenticated source IDs crosses the ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_source_v1(local: i64, evidence: i64, order: i64) -> i64 {
+    use conest_core::contacts::Draft;
+    if !(0..=255).contains(&local) || !(0..=127).contains(&evidence) || !(-1..=1).contains(&order) {
+        return -1;
+    }
+    let draft = Draft {
+        present: local & 1 != 0,
+        pending: local & 2 != 0,
+        archived: local & 4 != 0,
+        conflicting_keys: local & 8 != 0,
+        hidden: local & 16 != 0,
+        trusted_key: local & 32 != 0,
+        replacement: local & 64 != 0,
+        verified: local & 128 != 0,
+        account_device: evidence & 1 != 0,
+        removed: evidence & 2 != 0,
+        withdrawn: evidence & 4 != 0,
+        invited: evidence & 8 != 0,
+        same_identity: evidence & 16 != 0,
+        unedited: evidence & 32 != 0,
+        authorized: evidence & 64 != 0,
+    };
+    match draft.classify(order.cmp(&0)) {
+        Local::Protected => 0,
+        Local::Vacant => 1,
+        Local::SameSource => 2,
+        Local::IncomingPreferred => 3,
+        Local::CurrentPreferred => 4,
+    }
+}
+
+#[test]
+fn source_requires_a_current_author() {
+    let source = conest_contact_source_v1;
+    assert_eq!(source(0, 0, 0), 1);
+    for order in -1..=1 {
+        assert_eq!(
+            source(3, 112, order),
+            if order == 0 {
+                2
+            } else if order < 0 {
+                3
+            } else {
+                4
+            }
+        );
+        for changed in [1, 7, 11, 19, 35, 67, 131] {
+            assert_eq!(source(changed, 112, order), 0);
+        }
+        for stale in [48, 80, 96, 113, 114, 116, 120] {
+            assert_eq!(source(3, stale, order), 0);
+        }
+    }
+    for bad in [-2, 256, i64::MAX] {
+        assert_eq!(source(bad, 112, 0), -1);
+        assert_eq!(source(3, bad, 0), -1);
+        assert_eq!(source(3, 112, bad), -1);
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_contact_page_v1(count: i64, states: i64, removed: i64, room: i64) -> i64 {
@@ -155,6 +218,36 @@ pub extern "C" fn conest_sibling_protocols_v1(prior: i64, offered: i64, order: i
     i64::from(update.accepted)
         | (i64::from(update.retire_repair) << 3)
         | (i64::from(update.retire_history) << 4)
+}
+
+/// The fourth accepted bit permits a bounded window on tagged requests.
+/// Repair and history cancellation flags move to bits 4 and 5 in v2.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sibling_protocols_v2(prior: i64, offered: i64, order: i64) -> i64 {
+    let (Ok(prior), Ok(offered), -1..=1) = (u8::try_from(prior), u8::try_from(offered), order)
+    else {
+        return -1;
+    };
+    let Some(update) = conest_core::contacts::protocols_with_window(prior, offered, order.cmp(&0))
+    else {
+        return -1;
+    };
+    i64::from(update.accepted)
+        | (i64::from(update.retire_repair) << 4)
+        | (i64::from(update.retire_history) << 5)
+}
+
+#[test]
+fn windows_require_the_extended_profile_abi() {
+    let decide = conest_sibling_protocols_v2;
+    assert_eq!(conest_sibling_protocols_v1(0, 12, 1), -1);
+    assert_eq!(decide(0, 12, 1), 12);
+    assert_eq!(decide(0, 8, 1), 0);
+    assert_eq!(decide(12, 4, 0), 36);
+    assert_eq!(decide(15, 0, 1), 48);
+    assert_eq!(decide(0, 16, 1), -1);
+    assert_eq!(decide(256, 0, 1), -1);
+    assert_eq!(decide(0, 0, 2), -1);
 }
 
 #[cfg(test)]

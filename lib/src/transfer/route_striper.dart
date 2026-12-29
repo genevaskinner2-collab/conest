@@ -79,10 +79,22 @@ class RouteStriper<R> {
   int inFlightOn(R route) => _routes[route]?.inFlight ?? 0;
 
   /// [available] routes, best first for the next block: resting routes
-  /// last, then by speed shared with the blocks already in flight on it.
+  /// last, timely before late, then by speed shared with blocks in flight.
   List<R> order(Iterable<R> available) {
+    // The usual case is a short LAN/Iroh list. Do not allocate a hash
+    // table for each range or mutate the caller's candidate order.
+    final List<R> routes;
+    if (available is List<R> && available.length <= 2) {
+      if (available.length < 2) return List.of(available);
+      final a = available.first;
+      final b = available.last;
+      if (a == b) return [a];
+      routes = [a, b];
+    } else {
+      routes = available.toSet().toList();
+      if (routes.length < 2) return routes;
+    }
     final now = _now();
-    final routes = available.toSet().toList();
     // Outbound binary blocks race at most LAN and Iroh. Keep both
     // eligible for fallback, even when a route is cooling down.
     if (routes.length == 2 && BlockSchedule.hasNativeRoute) {
@@ -91,10 +103,12 @@ class RouteStriper<R> {
       final reverse = BlockSchedule.secondRouteFirst(
         firstMeasured: a.samples > 0,
         firstResting: a.restingUntil?.isAfter(now) == true,
+        firstLate: a.lateUntil?.isAfter(now) == true,
         firstRate: a.bytesPerSecond,
         firstLoad: a.inFlight,
         secondMeasured: b.samples > 0,
         secondResting: b.restingUntil?.isAfter(now) == true,
+        secondLate: b.lateUntil?.isAfter(now) == true,
         secondRate: b.bytesPerSecond,
         secondLoad: b.inFlight,
       );
@@ -113,6 +127,8 @@ class RouteStriper<R> {
     }
 
     bool resting(R route) => _state(route).restingUntil?.isAfter(now) == true;
+    bool delayed(R route) =>
+        !resting(route) && _state(route).lateUntil?.isAfter(now) == true;
     // A route known to work, and not resting.
     final working = routes
         .where((r) => _state(r).samples > 0 && !resting(r))
@@ -130,6 +146,8 @@ class RouteStriper<R> {
     routes.sort((a, b) {
       final rest = (resting(a) ? 1 : 0).compareTo(resting(b) ? 1 : 0);
       if (rest != 0) return rest;
+      final delay = (delayed(a) ? 1 : 0).compareTo(delayed(b) ? 1 : 0);
+      if (delay != 0) return delay;
       final first = (probe(a) ? 0 : 1).compareTo(probe(b) ? 0 : 1);
       if (first != 0) return first;
       // Whatever its guessed speed, a route not measured never goes ahead

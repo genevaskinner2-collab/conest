@@ -18,6 +18,10 @@ void main() {
     if (backend != null) expect(BlockSchedule.isNative, backend == '1');
     final live = Platform.environment['CONEST_BLOCK_CHOICE_NATIVE'];
     final route = Platform.environment['CONEST_BLOCK_ROUTE_NATIVE'];
+    final timing = Platform.environment['CONEST_BLOCK_ROUTE_V2_NATIVE'];
+    if (timing != null) {
+      expect(BlockSchedule.hasNativeTimedRoute, timing == '1');
+    }
     final relay = Platform.environment['CONEST_BLOCK_RELAY_NATIVE'];
     if (relay != null) expect(BlockSchedule.hasNativeRelay, relay == '1');
     if (route != null) expect(BlockSchedule.hasNativeRoute, route == '1');

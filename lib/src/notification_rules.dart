@@ -1,3 +1,12 @@
+import 'conversation_notifications.dart' show inQuietHours;
+
+export 'conversation_notifications.dart'
+    show
+        NotificationContent,
+        NotificationTail,
+        notificationContent,
+        notificationTail;
+
 /// Quiet hours: notifications still appear, without sound or vibration,
 /// between [startMinute] and [endMinute] (local time, minutes after
 /// midnight; across midnight when the end is earlier) on the chosen days.
@@ -24,19 +33,7 @@ class QuietHours {
   /// Whether [local] (this device's local time) falls in quiet hours.
   bool quietAt(DateTime local) {
     if (!enabled || startMinute == endMinute) return false;
-    final minute = local.hour * 60 + local.minute;
-    if (startMinute < endMinute) {
-      return days.contains(local.weekday) &&
-          minute >= startMinute &&
-          minute < endMinute;
-    }
-    // Across midnight: the evening part counts for today, the morning
-    // part for the day before.
-    if (minute >= startMinute) return days.contains(local.weekday);
-    if (minute < endMinute) {
-      return days.contains(local.subtract(const Duration(days: 1)).weekday);
-    }
-    return false;
+    return inQuietHours(days, local, startMinute, endMinute);
   }
 
   QuietHours copyWith({

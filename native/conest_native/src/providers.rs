@@ -1,5 +1,74 @@
 use conest_core::providers::{Submission, plan};
 
+fn pack_pair(pair: Option<(u32, Option<u32>)>) -> i64 {
+    pair.map_or(0, |(first, second)| {
+        i64::from(first + 1) | (second.map_or(0, |i| i64::from(i + 1)) << 32)
+    })
+}
+
+/// One-based indices of the primary (low word) and the fallback (high
+/// word). Zero means absent. The preferred input is zero-based or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_pair_v1(count: i64, preferred: i64, failures: i64) -> i64 {
+    if !(1..=i64::from(i32::MAX)).contains(&count)
+        || !(-1..count).contains(&preferred)
+        || failures < 0
+    {
+        return 0;
+    }
+    pack_pair(conest_core::providers::relay_pair(
+        count as u32,
+        u32::try_from(preferred).ok(),
+        failures as u64,
+    ))
+}
+
+/// The same result encoding as v1. Bit i denotes a shared local route.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_pair_v2(count: i64, shared: i64, failures: i64) -> i64 {
+    if !(1..=63).contains(&count) || shared < 0 || failures < 0 {
+        return 0;
+    }
+    pack_pair(conest_core::providers::shared_pair(
+        count as u32,
+        shared as u64,
+        failures as u64,
+    ))
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::conest_provider_pair_v1 as pair;
+
+    #[test]
+    fn shared_route_masks_do_not_create_candidates() {
+        use super::conest_provider_pair_v2 as select;
+        assert_eq!(select(3, 6, 0), 3 << 32 | 2);
+        assert_eq!(select(3, 6, 2), 2 << 32 | 1);
+        assert_eq!(select(63, 1 << 62, 0), 1 << 32 | 63);
+        for (n, mask, k) in [(0, 0, 0), (3, 8, 0), (64, 1, 0), (2, -1, 0), (1, 1, -1)] {
+            assert_eq!(select(n, mask, k), 0);
+        }
+    }
+
+    #[test]
+    fn targets_are_bounded_by_the_supplied_registry() {
+        assert_eq!(pair(1, -1, 0), 1);
+        assert_eq!(pair(3, 2, 0), 1 << 32 | 3);
+        assert_eq!(pair(3, 2, 1), 3 << 32 | 1);
+        assert_eq!(pair(3, 2, 2), 3 << 32 | 2);
+        for (n, p, k) in [
+            (0, -1, 0),
+            (1, 1, 0),
+            (2, -2, 0),
+            (2, 0, -1),
+            (i64::MAX, 0, 0),
+        ] {
+            assert_eq!(pair(n, p, k), 0);
+        }
+    }
+}
+
 /// A positive delay is in milliseconds. Nonpositive results are commands.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_provider_dispatch_v1(

@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:conest/src/conest_theme.dart';
+import 'package:conest/src/external_attachment.dart';
+import 'package:conest/src/file_metadata_consent.dart';
 import 'package:conest/src/matrix_media.dart';
 import 'package:conest/src/matrix_service.dart';
+import 'package:conest/src/ui/courier_chat.dart';
 import 'package:conest/src/ui/matrix_room_screen.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -54,11 +57,13 @@ void main() {
   late _MediaApi api;
   late MatrixClientService client;
   late MatrixRoomMedia media;
+  ExternalAttachmentPolicy? uploads;
   Future<void> start() async {
     root = await Directory.systemTemp.createTemp('conest-matrix-media-');
     api = _MediaApi();
     client = MatrixClientService(
       api: api,
+      uploadPolicy: uploads,
       store: () async => (path: root.path, passphrase: 'fake'),
       onSession: (_) async {},
     );
@@ -86,6 +91,7 @@ void main() {
   }
 
   tearDown(() async {
+    uploads = null;
     client.dispose();
     await root.delete(recursive: true);
   });
@@ -212,6 +218,61 @@ void main() {
       expect(await root.list().where((e) => e is File).isEmpty, isTrue);
     },
   );
+
+  for (final consent in ['accept', 'decline', 'sign out', 'switch rooms']) {
+    testWidgets('Matrix upload metadata prompt handles $consent', (
+      tester,
+    ) async {
+      uploads = ExternalAttachmentPolicy(
+        clean: (_, name, {acceptPartial = false}) async =>
+            throw FileMetadataException(name),
+        rename: (_) => 'alias.txt',
+      );
+      await tester.runAsync(start);
+      Widget app(String id) => MaterialApp(
+        home: MatrixRoomScreen(
+          client: client,
+          roomId: id,
+          palette: ConestPalette(),
+          pickAttachment: () async => FilePickerResult([
+            PlatformFile(
+              name: 'private.txt',
+              size: 1,
+              path: '/fake/private.txt',
+            ),
+          ]),
+        ),
+      );
+      await tester.pumpWidget(app(room));
+      await tester.tap(find.byIcon(Icons.attach_file));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('private.txt'), findsOneWidget);
+      final composer = tester.widget<CourierComposer>(
+        find.byType(CourierComposer),
+      );
+      expect(composer.onSend, isNull);
+      expect(composer.busy, isFalse);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      if (consent == 'sign out') {
+        await tester.runAsync(() => client.signOut());
+      } else if (consent == 'switch rooms') {
+        await tester.pumpWidget(app('!b:x'));
+      } else {
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: consent == 'accept'
+                ? find.byType(FilledButton)
+                : find.byType(TextButton),
+          ),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.textContaining('private.txt'), findsNothing);
+      expect(api.sent, consent == 'accept' ? [room] : isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   for (final change in ['same room', 'other room', 'signed out']) {
     testWidgets('a late Matrix file picker returns to $change', (tester) async {

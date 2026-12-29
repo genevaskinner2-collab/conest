@@ -28,6 +28,8 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
   MatrixRoomPriority? _choice;
   bool _busy = false;
   bool _failed = false;
+  bool _reviewFailed = false;
+  MatrixLeaveReview? _leaving;
   late final _original = _room?.priority;
 
   MatrixRoom? get _room =>
@@ -47,6 +49,75 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
       TickerMode.valuesOf(context).enabled &&
       (WidgetsBinding.instance.lifecycleState == null ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+
+  Future<void> _reviewLeave() async {
+    if (!_visible || _room?.invited != false || _leaving != null) return;
+    setState(() {
+      _busy = true;
+      _reviewFailed = false;
+    });
+    try {
+      final result = await widget.client.reviewLeave(
+        widget.roomId,
+        widget.membership,
+      );
+      if (mounted && _room != null && allContainingRoutesCurrent(context)) {
+        _leaving = result;
+      }
+    } catch (_) {
+      if (mounted) _reviewFailed = true;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _leaveReview(MatrixRoom room, MatrixLeaveReview plan) => AlertDialog(
+    title: const Text('Leave this Matrix room?'),
+    scrollable: true,
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(room.name, style: Theme.of(context).textTheme.titleMedium),
+        SelectableText(plan.roomId, textDirection: TextDirection.ltr),
+        const SizedBox(height: 12),
+        Text('Leaving as ${plan.owner}', textDirection: TextDirection.ltr),
+        if (plan.lastMember)
+          const Text(
+            'You appear to be the last member. You may lose access permanently.',
+          )
+        else if (!plan.public)
+          const Text('You may need another invitation to rejoin.'),
+        const SizedBox(height: 12),
+        const Text(
+          'Your draft will no longer be available. Existing messages remain with other members.',
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        key: const ValueKey('matrix-leave-cancel'),
+        onPressed: () {
+          if (_visible && identical(_leaving, plan)) {
+            setState(() => _leaving = null);
+          }
+        },
+        child: Text(l10nOf(context).actionCancel),
+      ),
+      FilledButton(
+        key: const ValueKey('matrix-leave-confirm'),
+        style: FilledButton.styleFrom(
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+        onPressed: () {
+          if (!_visible || !identical(_leaving, plan)) return;
+          _leaving = null;
+          Navigator.of(context).pop(plan);
+        },
+        child: const Text('Leave room'),
+      ),
+    ],
+  );
 
   Future<void> _save(
     MatrixRoomPriority expected,
@@ -87,6 +158,7 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
       final room = _room;
       final labels = l10nOf(context);
       if (room == null) return const SizedBox.shrink();
+      if (_leaving case final plan?) return _leaveReview(room, plan);
       final expected = _original;
       final changed = room.priority != expected;
       final choice = _choice ?? expected;
@@ -146,6 +218,20 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
                   'Could not save room priority. Check your connection.',
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
+            ],
+            if (widget.client.canLeaveRoom && !room.invited) ...[
+              const Divider(height: 28),
+              TextButton.icon(
+                key: const ValueKey('matrix-leave-review'),
+                onPressed: _busy ? null : _reviewLeave,
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(context).colorScheme.error,
+                ),
+                icon: const Icon(Icons.logout),
+                label: const Text('Leave room…'),
+              ),
+              if (_reviewFailed)
+                const Text('Could not confirm your room membership.'),
             ],
           ],
         ),

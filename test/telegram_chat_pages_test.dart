@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/build_info.dart';
 import 'package:conest/src/telegram/td_engine.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_eviction.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/ui/telegram_chats_screen.dart';
 import 'package:flutter/material.dart';
@@ -152,6 +154,65 @@ void main() {
         ),
       )
       .position;
+
+  test('M30 chat cache evicts idle history before a local draft', () async {
+    final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (mode != null) expect(TelegramEviction.native, mode == '1');
+    await start();
+    final draft = client.saveDraft(client.bridgeLogin!, 20, 'Do not lose this');
+    expect(draft, isNotNull);
+    final remaining = maxTelegramChats - client.chats.length;
+    for (var i = 0; i < remaining; i++) {
+      client.chats[100 + i] = TgChat(
+        id: 100 + i,
+        title: 'Busy',
+        kind: TgChatKind.private,
+        orders: const {'main': 1000},
+      );
+    }
+    engine.receive(8000, 'Next');
+    await Future<void>.delayed(Duration.zero);
+    expect(client.chats, hasLength(maxTelegramChats));
+    expect(client.chats.containsKey(8000), isTrue);
+    expect(client.chats.containsKey(10), isFalse);
+    expect(client.draftOf(20), same(draft));
+    expect(client.exportChat(20), isNot(contains('Do not lose this')));
+    final busy = {
+      for (var id in [20, 100, 101]) id: client.chats[id]!,
+    };
+    expect(
+      TelegramEviction.choose(busy, drafts: {20: draft!}, active: {100}),
+      101,
+    );
+    expect(TelegramEviction.choose(busy, drafts: {20: draft}, active: {}), 100);
+  });
+
+  testWidgets(
+    'M30 marks local drafts without exposing content or a list refresh per keystroke',
+    (tester) async {
+      await show(tester);
+      final login = client.bridgeLogin!;
+      final before = client.snapshots;
+      final requests = engine.requests.length;
+      for (final word in ['local', 'local only', 'local only text']) {
+        client.saveDraft(login, 10, word);
+      }
+      await tester.pumpAndSettle();
+      expect(client.snapshots, before);
+      expect(engine.requests, hasLength(requests));
+      client.refresh();
+      await tester.pumpAndSettle();
+      final marker = find.byKey(const ValueKey('telegram-draft-10'));
+      expect(marker, findsOneWidget);
+      expect(find.textContaining('local only'), findsNothing);
+      expect(find.text('3'), findsOneWidget);
+      client.saveDraft(login, 10, '');
+      client.refresh();
+      await tester.pumpAndSettle();
+      expect(marker, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   for (final channel in [UpdateChannel.canary, UpdateChannel.nightly]) {
     testWidgets('M30 local chat search on ${channel.label}', (tester) async {

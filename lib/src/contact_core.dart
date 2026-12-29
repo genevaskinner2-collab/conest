@@ -29,6 +29,26 @@ enum InboxSpace { append, replaceSender, replacePending, defer }
 
 enum ContactRosterAction { ignore, update, revokeOnly }
 
+_ThreeInts? _loadSource() {
+  const name = 'conest_contact_source_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (select(0, 0, 0) != 1 ||
+      select(3, 112, 0) != 2 ||
+      select(3, 112, -1) != 3 ||
+      select(3, 112, 1) != 4 ||
+      select(3, 48, -1) != 0 ||
+      select(3, 127, 0) != 0 ||
+      select(3, 128, 0) != -1) {
+    throw StateError('Contact draft source ABI mismatch');
+  }
+  return select;
+}
+
 _ThreeInts? _loadReceipt() {
   const name = 'conest_contact_receipt_v1';
   final library = _contacts;
@@ -143,6 +163,24 @@ DynamicLibrary? _loadContacts() {
 }
 
 final _contacts = _loadContacts();
+
+_ThreeInts? _loadWindowProtocols() {
+  const name = 'conest_sibling_protocols_v2';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (select(0, 12, 1) != 12 ||
+      select(0, 8, 1) != 0 ||
+      select(12, 4, 0) != 36 ||
+      select(15, 0, 1) != 48 ||
+      select(0, 16, 1) != -1) {
+    throw StateError('History window protocol ABI mismatch');
+  }
+  return select;
+}
 
 _ThreeInts? _loadProtocols() {
   const name = 'conest_sibling_protocols_v1';
@@ -334,6 +372,63 @@ class ContactCore {
     };
   }
 
+  static final _source = _loadSource();
+  static bool get nativeSource => _source != null;
+
+  static ProposalState source({
+    required bool present,
+    required bool pending,
+    required bool archived,
+    required bool conflictingKeys,
+    required bool hidden,
+    required bool trustedKey,
+    required bool replacement,
+    required bool verified,
+    required bool accountDevice,
+    required bool removed,
+    required bool withdrawn,
+    required bool invited,
+    required bool sameIdentity,
+    required bool unedited,
+    required bool authorized,
+    required int sourceOrder,
+  }) {
+    final local = (present ? 1 : 0) |
+        (pending ? 2 : 0) |
+        (archived ? 4 : 0) |
+        (conflictingKeys ? 8 : 0) |
+        (hidden ? 16 : 0) |
+        (trustedKey ? 32 : 0) |
+        (replacement ? 64 : 0) |
+        (verified ? 128 : 0);
+    final evidence = (accountDevice ? 1 : 0) |
+        (removed ? 2 : 0) |
+        (withdrawn ? 4 : 0) |
+        (invited ? 8 : 0) |
+        (sameIdentity ? 16 : 0) |
+        (unedited ? 32 : 0) |
+        (authorized ? 64 : 0);
+    final select = _source;
+    if (select != null) {
+      final result = select(local, evidence, sourceOrder.sign);
+      if (result < 0 || result >= ProposalState.values.length) {
+        throw StateError('Invalid draft source decision');
+      }
+      return ProposalState.values[result];
+    }
+    if (accountDevice || removed || withdrawn || invited) {
+      return ProposalState.protected;
+    }
+    if (local == 0) return ProposalState.vacant;
+    if (local != 3 || !sameIdentity || !unedited || !authorized) {
+      return ProposalState.protected;
+    }
+    if (sourceOrder == 0) return ProposalState.sameSource;
+    return sourceOrder < 0
+        ? ProposalState.incomingPreferred
+        : ProposalState.currentPreferred;
+  }
+
   static final _Link? _link = _loadLink();
   static bool get nativeLink => _link != null;
 
@@ -373,6 +468,37 @@ class ContactCore {
   static const repair = 1;
   static const mutations = 2;
   static const history = 4;
+  static const window = 8;
+  static final _windowProtocols = _loadWindowProtocols();
+  static bool get nativeWindowProtocols => _windowProtocols != null;
+
+  static SiblingProtocols protocolsWithWindow(int prior, int offered, int order) {
+    if ((prior | offered) & ~15 != 0 || order < -1 || order > 1) {
+      throw ArgumentError('Invalid sibling protocols');
+    }
+    final select = _windowProtocols;
+    if (select != null) {
+      final result = select(prior, offered, order);
+      if (result < 0 || result > 63) {
+        throw StateError('Invalid window protocol result');
+      }
+      return (
+        accepted: result & 15,
+        retireRepair: result & 16 != 0,
+        retireHistory: result & 32 != 0,
+      );
+    }
+    // A v1 library still owns negotiation of its three original bits.
+    final legacy = protocols(prior & 7, offered & 7, order);
+    final active = order < 0 ? prior : order > 0 ? offered : prior & offered;
+    final mask = legacy.accepted & history != 0 ? active & window : 0;
+    return (
+      accepted: legacy.accepted | mask,
+      retireRepair: legacy.retireRepair,
+      retireHistory: legacy.retireHistory || prior & ~mask & window != 0,
+    );
+  }
+
   static SiblingProtocols protocols(int prior, int offered, int order) {
     if ((prior | offered) & ~7 != 0 || order < -1 || order > 1) {
       throw ArgumentError('Invalid sibling protocols');

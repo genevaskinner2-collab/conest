@@ -27,7 +27,7 @@ class FakeMatrixNative implements MatrixNativeApi {
   /// Users a verification was started with.
   final List<String> verificationsStarted = [];
 
-  /// Room messages sent through `send_raw`.
+  /// Room messages sent through `send_raw` or `send_direct`.
   final List<({String roomId, Map<String, Object?> content})> sentMessages = [];
   Map<String, dynamic>? _session;
 
@@ -58,6 +58,37 @@ class FakeMatrixNative implements MatrixNativeApi {
         return _signIn(Map<String, dynamic>.from(parameters['session'] as Map));
       case 'rooms':
         return {'rooms': rooms};
+      case 'start_sync':
+        return {'directHandoffs': 1};
+      case 'prepare_direct':
+        final target = parameters['userId'] as String;
+        final id = '!dm-$target';
+        if (!rooms.any((room) => room['roomId'] == id)) {
+          rooms = [
+            ...rooms,
+            {
+              'roomId': id,
+              'direct': true,
+              'directTargets': [target],
+              'encrypted': true,
+              'members': 2,
+            },
+          ];
+        }
+        return {'roomId': id};
+      case 'send_direct':
+        final id = parameters['roomId'] as String;
+        final room = MatrixRoom.fromJson(
+          rooms.singleWhere((room) => room['roomId'] == id),
+        );
+        if (!room.encrypted || room.directPartner != parameters['userId']) {
+          throw StateError('The Matrix direct chat changed.');
+        }
+        sentMessages.add((
+          roomId: id,
+          content: {'msgtype': 'm.text', 'body': parameters['body']},
+        ));
+        return {'eventId': '\$sent${sentMessages.length}'};
       case 'create_dm':
         return {'roomId': '!dm-${parameters['userId']}'};
       case 'send_raw':

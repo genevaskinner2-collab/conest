@@ -3,12 +3,20 @@ import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/services.dart';
 
+import 'linux_network.dart';
 import 'platform_bridge.dart';
 
 /// Android also signals changes in cost on the same transport. Listen before
 /// connectivity_plus filters duplicate transport names, then filter by cost
 /// and transport together. No queries between network events.
 class NetworkMonitor {
+  factory NetworkMonitor.linux(void Function(String) prime) => NetworkMonitor(
+    events: linuxNetworkEvents(),
+    prime: prime,
+    // Both cost and interface come from the same atomic property read.
+    cost: null,
+  );
+
   factory NetworkMonitor.android(
     PlatformBridge bridge,
     void Function(String) prime,
@@ -30,7 +38,7 @@ class NetworkMonitor {
 
   NetworkMonitor({
     required Stream<List<String>> events,
-    required Future<List<String>> Function() snapshot,
+    Future<List<String>> Function()? snapshot,
     required this.cost,
     required this.prime,
   }) {
@@ -39,10 +47,10 @@ class NetworkMonitor {
       _update,
       onError: (Object _) => _update(const []),
     );
-    unawaited(_snapshot(snapshot));
+    if (snapshot != null) unawaited(_snapshot(snapshot));
   }
 
-  final Future<({bool metered, bool roaming})> Function() cost;
+  final Future<({bool metered, bool roaming})> Function()? cost;
   final void Function(String) prime;
   late final StreamSubscription<List<String>> _subscription;
   void Function(String)? _changed;
@@ -65,12 +73,12 @@ class NetworkMonitor {
     var label = links.join(',');
     if (links.isEmpty) {
       label = 'metered';
-    } else if (!links.contains('none')) {
+    } else if (cost != null && !links.contains('none')) {
       // Revoke an unlimited allowance while the new network is unknown.
       _latest = null;
       prime('metered');
       try {
-        final value = await cost().timeout(const Duration(seconds: 2));
+        final value = await cost!().timeout(const Duration(seconds: 2));
         if (value.roaming) {
           label += ',roaming';
         } else if (value.metered && !links.contains('mobile')) {

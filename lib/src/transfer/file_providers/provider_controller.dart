@@ -512,6 +512,11 @@ extension RetainedProviderController on MessengerController {
     TransportKind? detached,
     bool matrixRefreshed = false,
   }) {
+    // Relay blobs are deployed independently of retained-object trials.
+    // Only device, contact and peer policy updates affect both paths.
+    if (detached == null && !matrixRefreshed) {
+      _reviewRelayPermissions(peerId: peerId);
+    }
     if (!_vaultStore.enableProviderReservationTrial) return;
     final target = peerId == null ? null : _contactByDeviceId(peerId);
     bool withdrawn(String id, TransportKind kind, int size) {

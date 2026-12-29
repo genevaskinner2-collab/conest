@@ -113,6 +113,12 @@ class BlockSourceSet {
   bool contains(BlockSource source) => _sources.contains(source);
   bool wasDropped(BlockSource source) => _dropped.contains(source);
 
+  /// An authorized provider is a file route in its own right. An offer
+  /// outside the shared window or a dropped source cannot resume a file.
+  bool get hasProviderRoute =>
+      _sources.any((source) => source.route != SourceRoute.peer) &&
+      _providerWindow != null;
+
   /// Blocks [source] delivered for this file.
   int deliveredBy(BlockSource source) => _delivered[source] ?? 0;
 
@@ -664,6 +670,7 @@ final class ProviderLease {
   final int _timeoutMs;
   final _stop = Completer<void>();
   bool get current => !_stop.isCompleted;
+  Future<void> get cancelled => _stop.future;
 
   void _retire() {
     if (current) _stop.complete();

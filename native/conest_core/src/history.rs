@@ -772,3 +772,85 @@ mod journal_tests {
         );
     }
 }
+
+/// Outbound history retains the deployed UTF-16 limit. The independent
+/// byte reservation covers an escaped JSON array and its current cursor.
+pub const PAGE_CHARS: u64 = 48 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowAction {
+    Stop,
+    Skip,
+    Include(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PageBudget {
+    pub chars: u64,
+    pub payload: u64,
+    pub reserved: Option<u64>,
+}
+
+impl PageBudget {
+    /// A legacy oversized row can advance the cursor without a payload.
+    /// If this is a delayed rebuild, never skip a row that was sendable
+    /// on the original pass. A changed cursor must still fit its grant.
+    pub fn consider(self, chars: u64, quoted: u64, header: u64, skipped: bool) -> RowAction {
+        use RowAction::{Include, Skip, Stop};
+        if chars == 0 || self.chars > PAGE_CHARS {
+            return Stop;
+        }
+        let charge = if chars > PAGE_CHARS {
+            if self.reserved.is_some() && !skipped {
+                return Stop;
+            }
+            0
+        } else {
+            if chars > PAGE_CHARS - self.chars || quoted < 2 {
+                return Stop;
+            }
+            let Some(bytes) = quoted.checked_add(u64::from(self.payload != 0)) else {
+                return Stop;
+            };
+            bytes
+        };
+        let Some(next) = self.payload.checked_add(charge) else {
+            return Stop;
+        };
+        if let Some(limit) = self.reserved
+            && (header == 0 || header > limit || next > limit - header)
+        {
+            return Stop;
+        }
+        if charge == 0 { Skip } else { Include(charge) }
+    }
+}
+
+#[test]
+fn outbound_rows_obey_both_caps_including_separator_and_cursor() {
+    use RowAction::{Include, Skip, Stop};
+    let frame = PageBudget {
+        chars: PAGE_CHARS - 3,
+        payload: 60_000,
+        reserved: Some(60_108),
+    };
+    assert_eq!(frame.consider(3, 7, 100, false), Include(8));
+    assert_eq!(frame.consider(4, 7, 100, false), Stop);
+    assert_eq!(frame.consider(3, 8, 100, false), Stop);
+    assert_eq!(frame.consider(3, 7, 101, false), Stop);
+    assert_eq!(frame.consider(PAGE_CHARS + 1, 0, 100, false), Stop);
+    assert_eq!(frame.consider(PAGE_CHARS + 1, 0, 108, true), Skip);
+    assert_eq!(frame.consider(PAGE_CHARS + 1, 0, 109, true), Stop);
+    assert_eq!(frame.consider(3, 7, 100, true), Include(8));
+    assert_eq!(frame.consider(3, u64::MAX, 100, true), Stop);
+    let first = PageBudget {
+        chars: 0,
+        payload: 0,
+        reserved: None,
+    };
+    assert_eq!(
+        first.consider(PAGE_CHARS, 70_000, 0, false),
+        Include(70_000)
+    );
+    assert_eq!(first.consider(PAGE_CHARS + 1, 0, 0, false), Skip);
+}

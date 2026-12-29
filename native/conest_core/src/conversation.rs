@@ -836,3 +836,263 @@ fn plain_matrix_requires_an_exact_live_claim_and_cannot_recreate_a_message() {
     assert_eq!(plain_matrix(3, PENDING, 24), Some(Refuse));
     assert_eq!(plain_matrix(4, PENDING, 25), None);
 }
+
+/// A recurring period belongs to the local calendar day it starts on.
+/// Subtracting a duration from a wall clock can choose the wrong weekday
+/// around a daylight-saving transition.
+pub fn quiet_hours(days: u8, weekday: u8, minute: u16, start: u16, end: u16) -> Option<bool> {
+    if days > 127 || !(1..=7).contains(&weekday) || minute >= 1440 || start >= 1440 || end >= 1440 {
+        return None;
+    }
+    let today = days & (1 << (weekday - 1)) != 0;
+    let previous = days & (1 << ((weekday + 5) % 7)) != 0;
+    Some(if start <= end {
+        today && minute >= start && minute < end
+    } else {
+        (today && minute >= start) || (previous && minute < end)
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Notification {
+    Skip,
+    Generic,
+    Sender,
+    Full,
+}
+
+/// The UI renders localized labels only after deciding whether sender
+/// and content may be shown. Mentions-only applies to group chats.
+pub fn notification(flags: u8, preview: u8) -> Option<Notification> {
+    if flags >= 64 || preview > 2 {
+        return None;
+    }
+    let enabled = flags & 1 != 0;
+    let muted = flags & 2 != 0;
+    let focused = flags & 4 != 0;
+    let group = flags & 8 != 0;
+    let mentions = flags & 16 != 0;
+    let mentioned = flags & 32 != 0;
+    Some(
+        if !enabled || muted || focused || (group && mentions && !mentioned) {
+            Notification::Skip
+        } else {
+            match preview {
+                0 => Notification::Full,
+                1 => Notification::Sender,
+                _ => Notification::Generic,
+            }
+        },
+    )
+}
+
+/// First five words retain count, newest inbound ordinal and timestamp,
+/// order family and tail length. The remaining five key/ordinal pairs are
+/// the visible inbound tail. Ordinals are one based, zero means absent.
+pub const NOTICE_STATE: usize = 15;
+pub const NOTICE_BATCH: usize = 512;
+
+pub fn notification_tail(rows: &[[i64; 3]], summary: &mut [i64; NOTICE_STATE]) -> Option<bool> {
+    let (meta, tail) = summary.split_at_mut(5);
+    if rows.len() > NOTICE_BATCH
+        || !(0..=i32::MAX as i64 - rows.len() as i64).contains(&meta[0])
+        || !(0..=meta[0]).contains(&meta[1])
+        || !(0..=2).contains(&meta[3])
+        || !(0..=5).contains(&meta[4])
+    {
+        return None;
+    }
+    for &[stamp, key, flags] in rows {
+        if !(0..=7).contains(&flags) {
+            return None;
+        }
+        meta[0] += 1;
+        let incoming = flags & 1 == 0;
+        if incoming && (meta[1] == 0 || stamp > meta[2]) {
+            meta[1] = meta[0];
+            meta[2] = stamp;
+        }
+        if flags & 2 == 0 {
+            continue;
+        }
+        let order = if flags & 4 != 0 { 2 } else { 1 };
+        if meta[3] != 0 && meta[3] != order {
+            return Some(false);
+        }
+        meta[3] = order;
+        if !incoming {
+            continue;
+        }
+        let mut count = meta[4] as usize;
+        if count == 5 && key < tail[0] {
+            continue;
+        }
+        if (0..count).any(|i| tail[2 * i] == key) {
+            // The deployed group comparator has further UTF-16 tie breaks.
+            return Some(false);
+        }
+        if count == 5 {
+            tail.copy_within(2.., 0);
+            count -= 1;
+        }
+        let at = (0..count).find(|i| tail[i * 2] > key).unwrap_or(count);
+        tail.copy_within(at * 2..count * 2, at * 2 + 2);
+        tail[2 * at] = key;
+        tail[2 * at + 1] = meta[0];
+        meta[4] = (count + 1) as i64;
+    }
+    Some(true)
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    #[test]
+    fn overnight_periods_belong_to_the_starting_day() {
+        assert_eq!(quiet_hours(64, 1, 359, 1320, 360), Some(true));
+        assert_eq!(quiet_hours(64, 1, 360, 1320, 360), Some(false));
+        assert_eq!(quiet_hours(1, 1, 359, 1320, 360), Some(false));
+        assert_eq!(quiet_hours(1, 1, 1320, 1320, 360), Some(true));
+        assert_eq!(quiet_hours(1, 1, 1320, 1320, 1320), Some(false));
+        assert_eq!(quiet_hours(255, 1, 0, 0, 0), None);
+    }
+    #[test]
+    fn full_preview_never_overrides_focus_mute_or_mentions() {
+        use Notification::*;
+        for flags in [0, 3, 5, 25] {
+            assert_eq!(notification(flags, 0), Some(Skip));
+        }
+        assert_eq!(notification(57, 0), Some(Full));
+        assert_eq!(notification(17, 1), Some(Sender));
+        assert_eq!(notification(1, 2), Some(Generic));
+        assert_eq!(notification(1, 3), None);
+    }
+    #[test]
+    fn latest_by_clock_is_independent_of_visible_journal_tail() {
+        let mut state = [0; NOTICE_STATE];
+        assert_eq!(
+            notification_tail(&[[1, 8, 6], [9, 1, 6], [2, 2, 6], [3, 4, 6]], &mut state),
+            Some(true)
+        );
+        assert_eq!(
+            notification_tail(&[[4, 6, 6], [5, 7, 6], [10, 9, 7], [6, 5, 6]], &mut state),
+            Some(true)
+        );
+        assert_eq!(state, [8, 2, 9, 2, 5, 4, 4, 5, 8, 6, 5, 7, 6, 8, 1]);
+        assert_eq!(notification_tail(&[[1, 7, 6]], &mut state), Some(false));
+        assert_eq!(notification_tail(&[[1, 20, 2]], &mut state), Some(false));
+    }
+}
+
+/// Choose how a decrypted, authorized live copy participates in group
+/// history. Signed rows always win over a claim from a live envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupProjection {
+    Reject,
+    Acknowledge,
+    AttachOrder,
+    Append,
+    AppendOrdered,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GroupCopy {
+    pub version: i64,
+    pub current_version: i64,
+    pub verified_lamport: i64,
+    pub claim: Option<i64>,
+    pub known: bool,
+    pub has_order: bool,
+    pub conflict: bool,
+    pub deleted: bool,
+}
+
+impl GroupCopy {
+    pub fn projection(self) -> GroupProjection {
+        use GroupProjection::*;
+        if self.version < 0
+            || self.version > self.current_version
+            || self.verified_lamport < 0
+            || self.conflict
+            || self.deleted
+            || (!self.known && self.has_order)
+        {
+            return Reject;
+        }
+        // Each live claim is compared to the last verified position.
+        // Stacking unverified claims must not advance the bound.
+        let ordered = self
+            .claim
+            .is_some_and(|mark| (0..=self.verified_lamport.saturating_add(1024)).contains(&mark));
+        match (self.known, ordered && !self.has_order) {
+            (true, false) => Acknowledge,
+            (true, true) => AttachOrder,
+            (false, false) => Append,
+            (false, true) => AppendOrdered,
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_copy_tests {
+    use super::{GroupCopy, GroupProjection::*};
+
+    fn live() -> GroupCopy {
+        GroupCopy {
+            version: 1,
+            current_version: 2,
+            verified_lamport: 42,
+            claim: Some(1066),
+            known: false,
+            has_order: false,
+            conflict: false,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn old_membership_and_bounded_claims_preserve_signed_order() {
+        let mut row = live();
+        assert_eq!(row.projection(), AppendOrdered);
+        row.claim = Some(1067);
+        assert_eq!(row.projection(), Append);
+        row.known = true;
+        assert_eq!(row.projection(), Acknowledge);
+        row.claim = Some(3);
+        assert_eq!(row.projection(), AttachOrder);
+        row.has_order = true;
+        assert_eq!(row.projection(), Acknowledge);
+        row.has_order = false;
+        row.verified_lamport = i64::MAX - 3;
+        row.claim = Some(i64::MAX);
+        assert_eq!(row.projection(), AttachOrder);
+    }
+
+    #[test]
+    fn conflicts_tombstones_and_future_membership_never_publish() {
+        for row in [
+            GroupCopy {
+                deleted: true,
+                ..live()
+            },
+            GroupCopy {
+                conflict: true,
+                ..live()
+            },
+            GroupCopy {
+                version: 3,
+                ..live()
+            },
+            GroupCopy {
+                version: -1,
+                ..live()
+            },
+            GroupCopy {
+                has_order: true,
+                ..live()
+            },
+        ] {
+            assert_eq!(row.projection(), Reject);
+        }
+    }
+}

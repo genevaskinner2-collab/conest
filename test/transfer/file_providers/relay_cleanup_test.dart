@@ -337,6 +337,9 @@ void main() {
       final retry = plan(1);
       expect(retry.primaries, {a, b});
       expect(retry.fallback, {a: hidden});
+      final rotated = plan(2);
+      expect(rotated.primaries, {c, tcp});
+      expect(rotated.fallback, {tcp: hidden});
       final aliases = RelayUploadPlan(
         [a, tcp, hidden],
         (_) => 'relay',
@@ -345,6 +348,15 @@ void main() {
       );
       expect(aliases.primaries, {a});
       expect(aliases.fallback, {a: tcp});
+      final mutual = RelayUploadPlan(
+        [a, b, tcp, hidden, c],
+        (route) => route.host,
+        peerHints: [foreign, tcp, hidden, c],
+        priorFailures: 0,
+      );
+      expect(mutual.primaries, {tcp, c});
+      expect(mutual.fallback, {tcp: hidden});
+      expect(mutual.pins, {tcp: 'a', hidden: 'a', c: 'c'});
     },
   );
 

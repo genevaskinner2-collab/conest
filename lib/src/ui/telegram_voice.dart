@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../feature_models.dart';
 import '../voice_message_service.dart';
+import '../telegram/telegram_voice_playback.dart';
 
 /// The recorder is shared with other networks. Only a recording created by
 /// this dialog may be played, sent, stopped, or discarded here.
@@ -238,10 +238,14 @@ class TelegramVoicePlayButton extends StatefulWidget {
   const TelegramVoicePlayButton({
     super.key,
     required this.path,
+    required this.root,
+    required this.opened,
     required this.service,
     required this.current,
   });
   final String path;
+  final String root;
+  final Future<void> Function() opened;
   final VoiceMessageService Function() service;
   final bool Function() current;
 
@@ -252,10 +256,9 @@ class TelegramVoicePlayButton extends StatefulWidget {
 
 class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
     with WidgetsBindingObserver {
-  static int _serial = 0;
-  final _key = 'telegram-play-${++_serial}';
-  VoiceMessageService? _player;
-  bool _busy = false;
+  late final _playback = TelegramVoicePlayback(() {
+    if (mounted) setState(() {});
+  });
 
   @override
   void initState() {
@@ -263,47 +266,45 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
     WidgetsBinding.instance.addObserver(this);
   }
 
-  void _stop() {
-    final player = _player;
-    if (player != null && player.playingItemId == _key) {
-      unawaited(player.stopPlayback().catchError((Object _) {}));
+  @override
+  void didUpdateWidget(TelegramVoicePlayButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path || oldWidget.root != widget.root) {
+      _playback.stop();
     }
   }
 
   @override
-  void didUpdateWidget(TelegramVoicePlayButton oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path) _stop();
-  }
-
-  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _stop();
+    if (state != AppLifecycleState.resumed) {
+      _playback.stop();
+      if (mounted) setState(() {});
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _stop();
+    _playback.stop();
     super.dispose();
   }
 
   Future<void> _toggle() async {
-    if (_busy || !widget.current()) return;
-    final path = widget.path;
-    bool current() => mounted && path == widget.path && widget.current();
-    setState(() => _busy = true);
+    final request = widget;
+    bool current() =>
+        mounted &&
+        request.path == widget.path &&
+        request.root == widget.root &&
+        request.current() &&
+        widget.current();
     try {
-      if (!File(path).isAbsolute ||
-          await FileSystemEntity.type(path, followLinks: false) !=
-              FileSystemEntityType.file) {
-        throw StateError('Attachment unavailable.');
-      }
-      if (!current()) return;
-      final service = _player = widget.service();
-      if (service.isRecording) return;
-      await service.togglePlayback(path, itemId: _key);
-      if (!current()) _stop();
+      await _playback.toggle(
+        root: request.root,
+        path: request.path,
+        service: request.service,
+        current: current,
+        opened: request.opened,
+      );
     } catch (_) {
       if (mounted && current()) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -312,31 +313,24 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
           ),
         );
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final labels = l10nOf(context);
-    return StreamBuilder<Duration>(
-      stream: _player?.playbackPositionStream,
-      builder: (context, _) {
-        final playing =
-            _player?.playingItemId == _key && _player?.isPlaying == true;
-        return IconButton(
-          tooltip: playing
-              ? labels.uiPauseVoiceMessageECD12D
-              : labels.uiPlayVoiceMessageB16684,
-          visualDensity: VisualDensity.compact,
-          icon: Icon(
-            playing ? Icons.pause_circle_outline : Icons.play_circle_outline,
-            size: 20,
-          ),
-          onPressed: _busy ? null : _toggle,
-        );
-      },
+    return IconButton(
+      tooltip: _playback.playing
+          ? labels.uiPauseVoiceMessageECD12D
+          : labels.uiPlayVoiceMessageB16684,
+      visualDensity: VisualDensity.compact,
+      icon: Icon(
+        _playback.playing
+            ? Icons.pause_circle_outline
+            : Icons.play_circle_outline,
+        size: 20,
+      ),
+      onPressed: _playback.busy ? null : _toggle,
     );
   }
 }

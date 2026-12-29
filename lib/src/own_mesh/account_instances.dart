@@ -184,14 +184,27 @@ extension _PrivateCarrierInstances on MessengerController {
         !identical(generation, _retainedCarrierGeneration[channel])) {
       return false;
     }
+    return _carrierSessionCurrent(channel);
+  }
+
+  /// A pending save can change the login or server before the adapter is
+  /// replaced. Use the same live binding for callbacks and queued sends.
+  bool _carrierSessionCurrent(Object channel, {String? mailbox}) {
     if (channel is XmppCarrierChannel) {
       const kind = TransportKind.xmpp;
       final config = _snapshot.carrierAccounts[kind.name];
+      final session = channel.config;
       return identical(channel, _xmppChannel) &&
           identical(channel, _carrierTransports[kind]?.channel) &&
-          channel.config.jid == _snapshot._carrierOwner(kind) &&
-          channel.config.resource == config?['resource'] &&
-          channel.config.password == config?['password'];
+          MeshOwner.sessionCurrent(
+            SessionCarrier.xmpp,
+            samePrincipal: session.jid == _snapshot._carrierOwner(kind),
+            sameDevice: session.resource == config?['resource'],
+            sameLogin: session.password == config?['password'],
+            // The account's domain is part of the JID. Discovered endpoints
+            // are reconnect hints, independent of the authenticated session.
+            sameServer: true,
+          );
     }
     if (channel is EmailCarrierChannel) {
       const kind = TransportKind.deltaChat;
@@ -199,14 +212,21 @@ extension _PrivateCarrierInstances on MessengerController {
       final session = channel.config;
       return identical(channel, _emailChannel) &&
           identical(channel, _carrierTransports[kind]?.channel) &&
-          session.mail == config?['mail'] &&
-          session.password == config?['password'] &&
-          session.imapHost == config?['imapHost'] &&
-          session.imapPort == config?['imapPort'] &&
-          session.smtpHost == config?['smtpHost'] &&
-          session.smtpPort == config?['smtpPort'] &&
-          session.chatmail == (config?['chatmail'] == true) &&
-          base64Url.encode(session.mailboxKey) == config?['mailboxKey'];
+          MeshOwner.sessionCurrent(
+            SessionCarrier.email,
+            samePrincipal: session.mail == config?['mail'],
+            sameDevice:
+                (mailbox ?? base64Url.encode(session.mailboxKey)) ==
+                config?['mailboxKey'],
+            sameLogin:
+                session.password == config?['password'] &&
+                session.chatmail == (config?['chatmail'] == true),
+            sameServer:
+                session.imapHost == config?['imapHost'] &&
+                session.imapPort == config?['imapPort'] &&
+                session.smtpHost == config?['smtpHost'] &&
+                session.smtpPort == config?['smtpPort'],
+          );
     }
     return false;
   }
@@ -346,7 +366,14 @@ extension _PrivateCarrierInstances on MessengerController {
   ) {
     final registry = _transportRegistry;
     final key = _snapshot.carrierInstance(kind);
-    if (registry == null || key == null) return null;
+    final profile = _contactApprovalOwner;
+    final generation = appModeOwner;
+    if (registry == null ||
+        key == null ||
+        profile == null ||
+        generation == null) {
+      return null;
+    }
     final adapter = registry.adapterForInstance(key);
     final session = switch (kind) {
       TransportKind.xmpp => _xmppChannel,
@@ -366,34 +393,31 @@ extension _PrivateCarrierInstances on MessengerController {
         ? base64Url.encode(session.config.mailboxKey)
         : null;
     bool active() {
-      if (!identical(_transportRegistry, registry) ||
+      if (!identical(profile, _contactApprovalOwner) ||
+          !identical(generation, appModeOwner) ||
+          !identical(generation, _openedVaultGeneration) ||
+          !identical(_transportRegistry, registry) ||
           !_carrierAllowed(kind) ||
           !identical(_limiters.peek(_snapshot, kind), budget)) {
         return false;
       }
-      return switch (session) {
-        XmppCarrierChannel channel =>
-          identical(channel, _xmppChannel) &&
-              identical(adapter, _carrierTransports[kind]) &&
-              identical(channel, _carrierTransports[kind]?.channel) &&
-              channel.config.jid == _snapshot._carrierOwner(kind) &&
-              channel.config.resource ==
-                  _snapshot.carrierAccounts[kind.name]?['resource'],
-        EmailCarrierChannel channel =>
-          identical(channel, _emailChannel) &&
-              identical(adapter, _carrierTransports[kind]) &&
-              identical(channel, _carrierTransports[kind]?.channel) &&
-              channel.config.mail == _snapshot._carrierOwner(kind) &&
-              _snapshot.carrierAccounts[kind.name]?['mailboxKey'] == mailbox,
-        MatrixSession matrix =>
-          identical(adapter, _matrixTransport) &&
-              identical(_matrixTransport?.session, matrix) &&
-              matrix.userId == _snapshot._carrierOwner(kind) &&
-              matrix.deviceId == _snapshot.matrixSession?['deviceId'] &&
-              matrix.homeserver.toString() ==
-                  _snapshot.matrixSession?['homeserver'],
-        _ => false,
-      };
+      if (session is MatrixSession) {
+        final config = _snapshot.matrixSession;
+        return identical(adapter, _matrixTransport) &&
+            identical(_matrixTransport?.session, session) &&
+            MeshOwner.sessionCurrent(
+              SessionCarrier.matrix,
+              samePrincipal: session.userId == _snapshot._carrierOwner(kind),
+              sameDevice: session.deviceId == config?['deviceId'],
+              sameLogin: session.accessToken == config?['accessToken'],
+              sameServer:
+                  session.homeserver.toString() == config?['homeserver'],
+              // HolderTurn independently pins the exact SDK incarnation.
+              sdkOwned: _matrixClient != null,
+            );
+      }
+      return identical(adapter, _carrierTransports[kind]) &&
+          _carrierSessionCurrent(session, mailbox: mailbox);
     }
 
     return registry.holderTurn(key, authorized: () => active() && permitted());
@@ -423,6 +447,12 @@ final class PrivateHolderReview {
 }
 
 extension PrivateHolderChoices on MessengerController {
+  @visibleForTesting
+  bool Function()? prepareForwardReturnForTesting(
+    ContactRecord sender,
+    String endpoint,
+  ) => _prepareForwardReturn(sender, sender.accountId, endpoint);
+
   String? _privateLinkBinding(ContactRecord peer) {
     final me = identity;
     final id = peer.deviceId;
@@ -630,57 +660,73 @@ extension PrivateHolderChoices on MessengerController {
   }) async {
     final id = peer.deviceId;
     final broker = _forwards;
+    final profile = _contactApprovalOwner;
+    if (profile == null) return false;
     final nonce = Object();
     broker.holderWrites[id] = nonce;
     bool owns() =>
+        !_disposed &&
+        identical(profile, _contactApprovalOwner) &&
         identical(_forwards, broker) &&
         identical(broker.holderWrites[id], nonce);
 
-    void install(PrivateHolderSettings settings) {
-      _snapshot = _snapshot.copyWith(
-        contacts: [
-          for (final live in _snapshot.contacts)
-            if (live.deviceId == id && live.ownDevice)
-              live.copyWith(
-                routing: live.routing.copyWith(privateHolder: settings),
-              )
-            else
-              live,
-        ],
-      );
-      if (withdrawing || settings.denied) {
+    bool sameLink(ContactRecord live) =>
+        live.deviceId == id &&
+        live.ownDevice &&
+        live.accountId == peer.accountId &&
+        live.pairingRequestId == peer.pairingRequestId &&
+        live.revivedAt == peer.revivedAt &&
+        MessengerController._sameKeys(peer, live);
+
+    bool unchanged() {
+      if (!owns()) return false;
+      final live = _contactByDeviceId(id);
+      return live != null &&
+          sameLink(live) &&
+          identical(peer.routing.privateHolder, live.routing.privateHolder);
+    }
+
+    VaultSnapshot apply(VaultSnapshot source) => source.copyWith(
+      contacts: [
+        for (final live in source.contacts)
+          if (sameLink(live))
+            live.copyWith(routing: live.routing.copyWith(privateHolder: next))
+          else
+            live,
+      ],
+    );
+
+    try {
+      if (!unchanged()) return false;
+      if (withdrawing || next.denied) {
+        // Restrict immediately, including while an older approval is
+        // blocked writing its candidate. It no longer owns this link.
+        _snapshot = apply(_snapshot);
         _withdrawForwards((device) => device == id);
-        // Return paths carry only an endpoint, with no durable device
-        // proof. Never use one to get around a withdrawn sibling.
         _forwardReturnPaths.removeWhere(
           (_, path) => path.$1 == peer.irohEndpointId,
         );
-      }
-    }
-
-    try {
-      install(next);
-      try {
         await _saveSnapshotSilently(notify: false);
-      } catch (_) {
-        if (owns() && !withdrawing) {
-          install(peer.routing.privateHolder);
+      } else {
+        // Keep the previous restriction in memory and in unrelated saves
+        // until the reviewed carrier is still live at atomic publication.
+        try {
+          await _publishVaultDecision(
+            current: unchanged,
+            withinWindow: current,
+            apply: apply,
+          );
+        } on StateError {
+          if (!unchanged() || !current()) return false;
+          rethrow;
         }
-        rethrow;
       }
       if (!owns()) return false;
       final live = _contactByDeviceId(id);
-      if (live == null || !live.ownDevice) return false;
+      if (live == null || !sameLink(live)) return false;
       final persisted = live.routing.privateHolder;
       if (!identical(next, persisted) &&
           jsonEncode(persisted.toJson()) != jsonEncode(next.toJson())) {
-        return false;
-      }
-      if (!withdrawing && !current()) {
-        // The session retired during the write. Keep an older denial or
-        // pending restriction, never an unconfirmed replacement grant.
-        install(peer.routing.privateHolder);
-        await _saveSnapshotSilently(notify: false);
         return false;
       }
       broker.holderWrites.remove(id);

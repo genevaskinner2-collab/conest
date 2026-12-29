@@ -1333,8 +1333,15 @@ void main() {
                 (r) => r['@type'] == 'sendMessage',
               )['input_message_content']
               as Map;
-      expect(content['@type'], 'inputMessageDocument');
-      expect((content['document'] as Map)['path'], '/tmp/x/report.pdf');
+      expect(content, {
+        '@type': 'inputMessageDocument',
+        'document': {
+          '@type': 'inputDocument',
+          'document': {'@type': 'inputFileLocal', 'path': '/tmp/x/report.pdf'},
+          'disable_content_type_detection': true,
+        },
+        'caption': {'@type': 'formattedText', 'text': 'see'},
+      });
     });
 
     test('only your own messages can be edited', () async {
@@ -2235,7 +2242,44 @@ void main() {
   });
 
   group('sponsored messages', () {
-    test('channels show them, other chats never ask', () async {
+    test('bot placements need complete text and a distinct chat ID', () async {
+      final (client, engine) = await signedIn();
+      await client.openChat(10);
+      final user = client.chats[10]!.userId;
+      client.botUsers.add(user);
+      final text = {
+        '@type': 'sponsoredMessage',
+        'message_id': 9,
+        'title': 'Brand',
+        'is_recommended': true,
+        'content': {
+          '@type': 'messageText',
+          'text': {'text': 'Complete'},
+        },
+        'sponsor': {'url': 'https://example.test/a', 'info': 'Disclosure'},
+        'additional_info': 'Additional',
+      };
+      engine.sponsored.addAll([
+        {...text, 'message_id': 100},
+        {
+          ...text,
+          'message_id': 4,
+          'content': {
+            '@type': 'messagePhoto',
+            'caption': {'text': 'Partial'},
+          },
+        },
+        text,
+      ]);
+      final ad = (await client.sponsoredFor(10)).single;
+      expect(ad.id, 9);
+      expect(ad.recommended, isTrue);
+      expect(ad.disclosure, 'Disclosure\nAdditional');
+      client.botUsers.remove(user);
+      expect(client.currentSponsored(10, ad), isFalse);
+    });
+
+    test('channels show them, ordinary private chats never ask', () async {
       final (client, engine) = await signedIn(
         seed: (engine) {
           engine.sponsored.add({
@@ -2273,10 +2317,31 @@ void main() {
       // A link that is not http(s) is not offered.
       expect(ads.last.url, isEmpty);
       await client.sponsoredShown(11, ads.first);
-      expect(
-        engine.requests.last,
-        containsPair('@type', 'viewSponsoredMessage'),
-      );
+      expect(engine.requests.last, {
+        '@type': 'viewMessages',
+        'chat_id': 11,
+        'message_ids': [9],
+        'source': {'@type': 'messageSourceChatHistory'},
+        'force_read': false,
+      });
+      final before = engine.requests.length;
+      await client.sponsoredShown(11, ads.first);
+      await client.sponsoredShown(10, ads.last);
+      await client.sponsoredOpened(10, ads.first);
+      await client.sponsoredOpened(11, ads.last);
+      expect(engine.requests, hasLength(before));
+      await client.sponsoredOpened(11, ads.first);
+      expect(engine.requests.last, {
+        '@type': 'clickChatSponsoredMessage',
+        'chat_id': 11,
+        'message_id': 9,
+        'is_media_click': false,
+        'from_fullscreen': false,
+      });
+      client.retireSession();
+      await client.sponsoredShown(11, ads.last);
+      await client.sponsoredOpened(11, ads.first);
+      expect(engine.requests, hasLength(before + 1));
     });
   });
 

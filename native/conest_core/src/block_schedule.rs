@@ -104,6 +104,12 @@ pub fn second_route_first(first: Source, second: Source) -> Option<bool> {
     if first.resting != second.resting {
         return Some(first.resting);
     }
+    // A slow handoff already earned a hedge. Give the next block to
+    // the timely route even if the old throughput estimate was higher.
+    // An actual failure still rests behind a merely late route.
+    if !first.resting && first.late != second.late {
+        return Some(first.late);
+    }
     let probe = !first.resting
         && (!first.measured || first.load > 0)
         && (!second.measured || second.load > 0);
@@ -155,6 +161,25 @@ mod route_tests {
             rate: 80.0,
             ..proven
         };
+        let late = Source { late: true, ..busy };
+        assert_eq!(swap(late, proven), Some(true));
+        assert_eq!(swap(proven, late), Some(false));
+        assert_eq!(
+            swap(
+                late,
+                Source {
+                    late: true,
+                    ..proven
+                }
+            ),
+            Some(false)
+        );
+        let cooling = Source {
+            resting: true,
+            ..proven
+        };
+        assert_eq!(swap(late, cooling), Some(false));
+        assert_eq!(swap(cooling, late), Some(true));
         assert_eq!(swap(busy, probe), Some(true));
         assert_eq!(
             swap(

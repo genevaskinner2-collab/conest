@@ -374,3 +374,226 @@ mod read_prefix_tests {
         );
     }
 }
+
+/// The host proves the first matching ID against the exact immutable list
+/// (or a full scan for mutable rows) before asking for a write. Replacements
+/// remove every duplicate ID and append the new row. Only a genuine append
+/// may transfer a cached prefix to the new snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mutation {
+    Idle,
+    CopyAppend,
+    ShareAppend,
+    Replace,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Arrival {
+    Supplied,
+    Existing,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryChange {
+    pub mutation: Mutation,
+    pub arrival: Arrival,
+    pub mirror: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryWrite {
+    pub group: bool,
+    pub immutable: bool,
+    pub outbound: bool,
+    pub supplied_arrival: bool,
+    pub previous_arrival: bool,
+    pub body_changed: bool,
+    pub deletion_changed: bool,
+    pub edit_changed: bool,
+    pub reactions_changed: bool,
+}
+
+impl HistoryWrite {
+    pub fn plan(self, length: i64, found: i64, remove: bool) -> Option<HistoryChange> {
+        use Arrival::*;
+        use Mutation::*;
+        if length < 0 || !(-1..length).contains(&found) || (found < 0 && self.previous_arrival) {
+            return None;
+        }
+        let existing = found >= 0;
+        let mutation = match (remove, existing) {
+            (true, false) => Idle,
+            (true, true) => Remove,
+            (false, true) => Replace,
+            (false, false) if self.immutable && length >= 64 => ShareAppend,
+            (false, false) => CopyAppend,
+        };
+        let arrival = if remove || self.outbound || self.supplied_arrival {
+            Supplied
+        } else if self.previous_arrival {
+            Existing
+        } else if existing {
+            // Legacy rows without an arrival used their original creation
+            // time. Replacing a caption or receipt must not make it unread.
+            Supplied
+        } else {
+            Local
+        };
+        Some(HistoryChange {
+            mutation,
+            arrival,
+            mirror: !remove
+                && self.group
+                && (!existing
+                    || self.body_changed
+                    || self.deletion_changed
+                    || self.edit_changed
+                    || self.reactions_changed),
+        })
+    }
+}
+
+#[test]
+fn mutations_distinguish_new_arrivals_receipt_only_updates_and_replacements() {
+    use Arrival::*;
+    use Mutation::*;
+    let input = HistoryWrite {
+        group: true,
+        immutable: true,
+        outbound: false,
+        supplied_arrival: false,
+        previous_arrival: false,
+        body_changed: false,
+        deletion_changed: false,
+        edit_changed: false,
+        reactions_changed: false,
+    };
+    assert_eq!(
+        input.plan(64, -1, false),
+        Some(HistoryChange {
+            mutation: ShareAppend,
+            arrival: Local,
+            mirror: true
+        })
+    );
+    assert_eq!(input.plan(63, -1, false).unwrap().mutation, CopyAppend);
+    assert_eq!(
+        HistoryWrite {
+            immutable: false,
+            ..input
+        }
+        .plan(128, -1, false)
+        .unwrap()
+        .mutation,
+        CopyAppend
+    );
+    assert_eq!(
+        input.plan(64, 0, false),
+        Some(HistoryChange {
+            mutation: Replace,
+            arrival: Supplied,
+            mirror: false
+        })
+    );
+    let updated = HistoryWrite {
+        previous_arrival: true,
+        edit_changed: true,
+        ..input
+    };
+    assert_eq!(
+        updated.plan(64, 0, false),
+        Some(HistoryChange {
+            mutation: Replace,
+            arrival: Existing,
+            mirror: true
+        })
+    );
+    assert_eq!(updated.plan(64, -1, false), None);
+    assert_eq!(updated.plan(64, 64, false), None);
+    assert_eq!(input.plan(64, -1, true).unwrap().mutation, Idle);
+    assert_eq!(input.plan(64, 4, true).unwrap().mutation, Remove);
+}
+
+/// A decrypted deletion may precede the original. A peer can affect only its
+/// own direct row. Retiring a profile may hide its exact old row in memory,
+/// but must never persist changes or withdraw another owner's sync jobs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectDeletion {
+    Ignore,
+    Remember,
+    Remove,
+    Withdraw,
+    Retire,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeletionControl {
+    pub active: bool,
+    pub retiring: bool,
+    pub sender_bound: bool,
+    pub present: bool,
+    pub matching: bool,
+    pub same_record: bool,
+    pub linked: bool,
+}
+
+impl DeletionControl {
+    pub fn plan(self) -> DirectDeletion {
+        use DirectDeletion::*;
+        if !self.sender_bound || self.active == self.retiring {
+            return Ignore;
+        }
+        if !self.present {
+            return if self.active { Remember } else { Ignore };
+        }
+        if !self.matching {
+            return Ignore;
+        }
+        match (self.retiring, self.same_record, self.linked) {
+            (true, true, _) => Retire,
+            (true, false, _) => Ignore,
+            (false, true, false) => Withdraw,
+            _ => Remove,
+        }
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::{DeletionControl, DirectDeletion::*};
+
+    #[test]
+    fn only_a_current_bound_sender_can_leave_evidence() {
+        let mut row = DeletionControl {
+            active: true,
+            retiring: false,
+            sender_bound: true,
+            present: false,
+            matching: false,
+            same_record: true,
+            linked: false,
+        };
+        assert_eq!(row.plan(), Remember);
+        row.present = true;
+        assert_eq!(row.plan(), Ignore);
+        row.matching = true;
+        assert_eq!(row.plan(), Withdraw);
+        row.linked = true;
+        assert_eq!(row.plan(), Remove);
+        row.linked = false;
+        row.same_record = false;
+        assert_eq!(row.plan(), Remove);
+        row.active = false;
+        assert_eq!(row.plan(), Ignore);
+        row.retiring = true;
+        assert_eq!(row.plan(), Ignore);
+        row.same_record = true;
+        assert_eq!(row.plan(), Retire);
+        row.sender_bound = false;
+        assert_eq!(row.plan(), Ignore);
+        row.present = false;
+        assert_eq!(row.plan(), Ignore);
+    }
+}

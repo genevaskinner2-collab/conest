@@ -11,6 +11,8 @@ typedef _TurnNative =
     Int64 Function(Int64, Int64, Double, Int64, Int64, Int64, Int64, Int64);
 typedef _Turn = int Function(int, int, double, int, int, int, int, int);
 
+enum SessionCarrier { xmpp, matrix, email }
+
 /// Per-network account slots are opaque LRU ordinals. No address, login,
 /// credential or device identifier crosses the native boundary.
 abstract final class MeshOwner {
@@ -27,7 +29,15 @@ abstract final class MeshOwner {
 
   static bool get isTurnNative => _native?.turn != null;
 
-  static ({_Budget budget, _Owner owner, _Budget? retire, _Turn? turn})?
+  static bool get isSessionNative => _native?.session != null;
+
+  static ({
+    _Budget budget,
+    _Owner owner,
+    _Budget? retire,
+    _Turn? turn,
+    _Owner? session,
+  })?
   _load() {
     const budgetName = 'conest_mesh_budget_v1';
     const ownerName = 'conest_mesh_owner_v1';
@@ -84,9 +94,61 @@ abstract final class MeshOwner {
               turn(100, 25, 0, 0, 0, 10, -1, 0) != -1)) {
         throw StateError('Carrier turn ABI mismatch');
       }
-      return (budget: budget, owner: owner, retire: retire, turn: turn);
+      const sessionName = 'conest_mesh_session_v1';
+      final session = library.providesSymbol(sessionName)
+          ? library.lookupFunction<_NativeOwner, _Owner>(
+              sessionName,
+              isLeaf: true,
+            )
+          : null;
+      if (session != null &&
+          (session(1, 7) != 1 ||
+              session(4, 7) != 0 ||
+              session(2, 11) != 0 ||
+              session(2, 27) != 1 ||
+              session(4, 31) != -2)) {
+        throw StateError('Carrier session ABI mismatch');
+      }
+      return (
+        budget: budget,
+        owner: owner,
+        retire: retire,
+        turn: turn,
+        session: session,
+      );
     }
     return null;
+  }
+
+  /// The registered SDK owner is the only login allowed to rotate a token
+  /// without a new grant. The turn still pins the exact session incarnation.
+  static bool sessionCurrent(
+    SessionCarrier carrier, {
+    required bool samePrincipal,
+    required bool sameDevice,
+    required bool sameLogin,
+    required bool sameServer,
+    bool sdkOwned = false,
+  }) {
+    final session = _native?.session;
+    if (session == null) {
+      return samePrincipal &&
+          sameDevice &&
+          (sameServer || carrier == SessionCarrier.xmpp) &&
+          (sdkOwned ? carrier == SessionCarrier.matrix : sameLogin);
+    }
+    final bit = switch (carrier) {
+      SessionCarrier.xmpp => 1,
+      SessionCarrier.matrix => 2,
+      SessionCarrier.email => 4,
+    };
+    final facts =
+        (samePrincipal ? 1 : 0) |
+        (sameDevice ? 2 : 0) |
+        (sameLogin ? 4 : 0) |
+        (sameServer ? 8 : 0) |
+        (sdkOwned ? 16 : 0);
+    return session(bit, facts) == 1;
   }
 
   static const maxDelay = 0x7fffffffffffffff;

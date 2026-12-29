@@ -98,9 +98,9 @@ extension _ConversationActions on MessengerController {
         _upsertMessage(id, message.copyWith(route: MessageRoute.plainMatrix));
         notifyListeners();
         checkHandoff();
-        final roomId = await client.createDirectMessage(userId);
+        final handoff = await client.prepareDirectHandoff(userId);
         checkHandoff();
-        await client.sendText(roomId, message.body);
+        await handoff.send(message.body);
       } catch (_) {
         final row = claimed();
         if (row != null &&
@@ -187,9 +187,13 @@ extension _ConversationActions on MessengerController {
       if (!active()) return;
       bool stillTarget() {
         final chat = _snapshot.conversations
-            .where((c) => c.peerDeviceId == target.peerDeviceId)
+            .where(
+              (c) =>
+                  c.kind == target.kind &&
+                  c.peerDeviceId == target.peerDeviceId,
+            )
             .firstOrNull;
-        if (chat == null || chat.kind != target.kind) return false;
+        if (chat == null) return false;
         final index = _historyIds.indexOf(
           chat.messages,
           target.messageId,
@@ -205,7 +209,11 @@ extension _ConversationActions on MessengerController {
 
       if (!stillTarget()) continue;
       if (target.kind != ConversationKind.direct) {
-        _deleteMessage(target.peerDeviceId, target.messageId);
+        _deleteMessage(
+          target.peerDeviceId,
+          target.messageId,
+          kind: target.kind,
+        );
         continue;
       }
       if (owner != null && target.peerDeviceId == owner.deviceId) {

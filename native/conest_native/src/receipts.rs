@@ -174,3 +174,91 @@ fn read_boundary_rejects_bad_counts_and_preserves_crossed_reads() {
         assert_eq!(conest_read_through_v1(ptr, 2, 4, 9, 0), 1);
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_text_retry_v1(
+    state: u8,
+    attempts: i64,
+    elapsed_us: i64,
+    flags: u8,
+) -> i32 {
+    use conest_core::receipts::{TextRetry, text_retry};
+    if flags & !3 != 0 {
+        return -1;
+    }
+    match text_retry(state, attempts, elapsed_us, flags & 1 != 0, flags & 2 != 0) {
+        Some(TextRetry::Hold) => 0,
+        Some(TextRetry::Send) => 1,
+        Some(TextRetry::Assist) => 2,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_duplicate_receipt_v1(elapsed_us: i64, timers: i64, flags: u8) -> i32 {
+    use conest_core::receipts::{DuplicateArrival, DuplicateReceipt};
+    if flags & !31 != 0 || !(0..=256).contains(&timers) {
+        return -1;
+    }
+    let arrival = DuplicateArrival {
+        last_us: (flags & 1 != 0).then_some(elapsed_us),
+        unreported: flags & 2 != 0,
+        new_copy: flags & 4 != 0,
+        pending: flags & 8 != 0,
+        saver: flags & 16 != 0,
+        timers: timers as u16,
+    };
+    match arrival.plan() {
+        Some(DuplicateReceipt::Hold) => 0,
+        Some(DuplicateReceipt::Send) => 1,
+        Some(DuplicateReceipt::Pending) => 2,
+        Some(DuplicateReceipt::Defer) => 3,
+        Some(DuplicateReceipt::Saver) => 4,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_membership_retry_v1(
+    queued: i64,
+    live: i64,
+    attempts: i64,
+    elapsed_us: i64,
+    flags: u8,
+) -> i32 {
+    use conest_core::receipts::{MembershipAction, MembershipTicket};
+    if live < -1 || flags & !31 != 0 {
+        return -1;
+    }
+    let entry = MembershipTicket {
+        queued_version: queued,
+        live_version: (live >= 0).then_some(live),
+        attempts,
+        elapsed_us,
+        active: flags & 1 != 0,
+        departing: flags & 2 != 0,
+        pinned: flags & 4 != 0,
+        blocked: flags & 8 != 0,
+        force: flags & 16 != 0,
+    };
+    match entry.plan() {
+        Some(MembershipAction::Hold) => 0,
+        Some(MembershipAction::Retire) => 1,
+        Some(MembershipAction::Current) => 2,
+        Some(MembershipAction::SignedDeparture) => 3,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_membership_change_v1(previous: i64, incoming: i64, flags: u8) -> i32 {
+    if previous < -1 || flags & !3 != 0 {
+        return -1;
+    }
+    i32::from(conest_core::receipts::membership_change(
+        (previous >= 0).then_some(previous),
+        incoming,
+        flags & 1 != 0,
+        flags & 2 != 0,
+    ))
+}

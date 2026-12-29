@@ -3,18 +3,27 @@ part of 'telegram_client.dart';
 /// A contact or an exact public username result. The directory validates
 /// object identity again on selection. A row is never a transferable login.
 final class TelegramPeer {
-  const TelegramPeer._(this.name, this.userId, [this._chat]);
+  const TelegramPeer._(this.name, this.userId, [this._chat, this.role]);
 
   final String name;
   final int userId;
   final TgChat? _chat;
+  final TelegramRole? role;
   TgChatKind get kind => _chat?.kind ?? TgChatKind.private;
 }
 
 /// One short-lived picker for one verified TDLib login. Opening an entry
 /// only creates or retrieves a dialog. Joining and messaging are separate.
 final class TelegramDirectory {
-  TelegramDirectory(this._client) : _login = _client._requireLogin();
+  TelegramDirectory(this._client)
+    : group = null,
+      _login = _client._requireLogin();
+  TelegramDirectory._members(this._client, this.group)
+    : _login = _client._requireLogin();
+
+  final TgChat? group;
+  bool _guardInvites = false;
+  Map<int, TelegramRole> _roles = const {};
 
   final TelegramClient _client;
   final TelegramBridgeLogin _login;
@@ -26,7 +35,12 @@ final class TelegramDirectory {
   bool _more = false;
   final _peers = <TelegramPeer>[];
 
-  bool get current => !_closed && identical(_client.bridgeLogin, _login);
+  bool get current =>
+      !_closed &&
+      identical(_client.bridgeLogin, _login) &&
+      (group == null ||
+          identical(_client._memberDirectory, this) &&
+              identical(_client.chats[group!.id], group));
   List<TelegramPeer> get peers =>
       current ? List<TelegramPeer>.unmodifiable(_peers) : const [];
   bool get hasMore => current && _more;
@@ -34,6 +48,7 @@ final class TelegramDirectory {
   void reset() {
     _revision++;
     _peers.clear();
+    _roles = const {};
     _users = const [];
     _offset = 0;
     _more = false;
@@ -41,11 +56,118 @@ final class TelegramDirectory {
   }
 
   void close() {
+    if (identical(_client._memberDirectory, this)) {
+      _client._memberDirectory = null;
+    }
     _closed = true;
     reset();
   }
 
-  /// A bare name searches Telegram contacts only. Never publish a partial
+  bool _observeMembership(Map<String, dynamic> update) {
+    final chat = group;
+    if (chat == null || _closed) return false;
+    switch (update['@type']) {
+      case 'updateChatPermissions':
+        if (!_guardInvites || tdDecimalInt(update['chat_id']) != chat.id) {
+          return false;
+        }
+      case 'updateChatMember':
+        if (tdDecimalInt(update['chat_id']) != chat.id) return false;
+      case 'updateBasicGroup':
+        final data = update['basic_group'];
+        if (chat.basicGroupId <= 0 ||
+            data is! Map ||
+            tdDecimalInt(data['id']) != chat.basicGroupId) {
+          return false;
+        }
+        if (!_guardInvites &&
+            data['is_active'] != false &&
+            TelegramRole.parse(data['status']) != TelegramRole.absent) {
+          return false;
+        }
+      case 'updateSupergroup':
+        final data = update['supergroup'];
+        if (chat.supergroupId <= 0 ||
+            data is! Map ||
+            tdDecimalInt(data['id']) != chat.supergroupId) {
+          return false;
+        }
+        final status = TelegramRole.parse(data['status']);
+        final channel = chat.kind == TgChatKind.channel;
+        if (!_guardInvites &&
+            data['is_direct_messages_group'] != true &&
+            data['is_channel'] == channel &&
+            TelegramMembers.select(_login._actor, status, channel, const []) !=
+                null) {
+          return false;
+        }
+      default:
+        return false;
+    }
+    close();
+    return true;
+  }
+
+  Future<TelegramRole> _role(int id) async {
+    try {
+      final result = await _client.engine.send({
+        '@type': 'getChatMember',
+        'chat_id': group!.id,
+        'member_id': {'@type': 'messageSenderUser', 'user_id': id},
+      });
+      final member = TelegramMembers.parse(result);
+      if (member != null && member.id == id) return member.role;
+    } on TdError {
+      // A revoked role may surface as an inaccessible member.
+    }
+    return TelegramRole.absent;
+  }
+
+  Future<TelegramRole?> _authority(bool Function() active) async {
+    final viewer = await _role(_login._actor);
+    if (!active()) return null;
+    if (TelegramMembers.select(
+          _login._actor,
+          viewer,
+          group!.kind == TgChatKind.channel,
+          const [],
+        ) ==
+        null) {
+      reset();
+      return null;
+    }
+    return viewer;
+  }
+
+  Future<bool> _members(String query, bool Function() active) async {
+    final viewer = await _authority(active);
+    if (viewer == null || !active()) return false;
+    final result = await _client.engine.send({
+      '@type': 'searchChatMembers',
+      'chat_id': group!.id,
+      'query': query,
+      'limit': TelegramMembers.limit,
+    });
+    if (!active()) return false;
+    final members = result['members'];
+    if (result['@type'] != 'chatMembers' ||
+        members is! List ||
+        members.length > TelegramMembers.limit) {
+      return false;
+    }
+    final admitted = TelegramMembers.select(
+      _login._actor,
+      viewer,
+      group!.kind == TgChatKind.channel,
+      [for (final member in members) ?TelegramMembers.parse(member)],
+    );
+    if (admitted == null) return false;
+    _roles = {for (final row in admitted) row.id: row.role};
+    _users = [for (final row in admitted) row.id];
+    return _page(active);
+  }
+
+  /// Outside a group, a bare name searches Telegram contacts only. Never publish a partial
   /// name as a public search while someone is typing in the picker.
   Future<bool> search(
     String input, {
@@ -61,6 +183,7 @@ final class TelegramDirectory {
     }
     _busy = true;
     try {
+      if (group != null) return await _members(query, active);
       if (query.startsWith('@')) {
         final handle = query.substring(1);
         if (!RegExp(r'^[A-Za-z0-9_]{1,32}$').hasMatch(handle)) return false;
@@ -130,7 +253,9 @@ final class TelegramDirectory {
 
   Future<TelegramPeer?> _contact(int id) async {
     final name = _client.nameOf(id);
-    if (name.trim().isNotEmpty) return TelegramPeer._(name, id);
+    if (name.trim().isNotEmpty) {
+      return TelegramPeer._(name, id, null, _roles[id]);
+    }
     final user = await _client.engine.send({'@type': 'getUser', 'user_id': id});
     if (user['@type'] != 'user' || tdDecimalInt(user['id']) != id) return null;
     final type = user['type'];
@@ -139,7 +264,7 @@ final class TelegramDirectory {
       tdText(user['first_name'], 100),
       tdText(user['last_name'], 100),
     ].join(' ').trim();
-    return title.isEmpty ? null : TelegramPeer._(title, id);
+    return title.isEmpty ? null : TelegramPeer._(title, id, null, _roles[id]);
   }
 
   TgChat? _parseChat(Map<String, dynamic> response) {
@@ -176,6 +301,20 @@ final class TelegramDirectory {
     bool active() => current && revision == _revision && stillCurrent();
     _busy = true;
     try {
+      if (group != null) {
+        if (peer == null ||
+            peer.role == null ||
+            await _authority(active) == null ||
+            !active()) {
+          return null;
+        }
+        final role = await _role(peer.userId);
+        if (!active()) return null;
+        if (role != peer.role || role == TelegramRole.absent) {
+          reset();
+          return null;
+        }
+      }
       var proposed = peer?._chat;
       if (proposed == null) {
         final user = peer?.userId ?? _login._actor;

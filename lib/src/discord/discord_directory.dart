@@ -9,6 +9,24 @@ part 'discord_compat.dart';
 
 enum DiscordRole { owner, administrator, manager, member }
 
+/// Display-only administrative permissions from a server summary.
+enum DiscordPrivilege {
+  manageServer,
+  manageChannels,
+  manageRoles,
+  manageEvents,
+  manageExpressions,
+  manageWebhooks,
+  viewAuditLog,
+  manageMessages,
+  manageThreads,
+  manageNicknames,
+  muteMembers,
+  timeoutMembers,
+  kickMembers,
+  banMembers,
+}
+
 enum DiscordBadge {
   staff,
   partner,
@@ -33,6 +51,12 @@ final class DiscordGuild {
       name = row['name'] as String,
       created = _created(row['created']),
       role = DiscordRole.values.byName(row['role'] as String),
+      privileges = Set.unmodifiable(
+        (row['privileges'] as List? ?? const [])
+            .cast<String>()
+            .map((name) => _privileges[name])
+            .whereType<DiscordPrivilege>(),
+      ),
       members = row['members'] as int?,
       online = row['online'] as int?,
       verified = row['verified'] as bool,
@@ -42,6 +66,8 @@ final class DiscordGuild {
   final String name;
   final DateTime? created;
   final DiscordRole role;
+  static final _privileges = DiscordPrivilege.values.asNameMap();
+  final Set<DiscordPrivilege> privileges;
   final int? members;
   final int? online;
   final bool verified;
@@ -106,7 +132,171 @@ final class DiscordDirectory {
   );
 }
 
-enum DiscordRead { authorize, resume, refresh, member, connections }
+/// A saved name and ID are never accepted as a live DiscordGuild.
+final class DiscordOfflineDirectory {
+  DiscordOfflineDirectory._(this._data);
+  final Map<String, dynamic> _data;
+  late final savedAt = DateTime.fromMillisecondsSinceEpoch(
+    _data['savedAt'] as int,
+    isUtc: true,
+  );
+  late final servers = List<({String id, String name})>.unmodifiable([
+    for (final row in (_data['servers'] as List).cast<Map>())
+      (id: row['id'] as String, name: row['name'] as String),
+  ]);
+
+  factory DiscordOfflineDirectory.read(String expected, Object? data) {
+    if (data is! Map || data['owner'] is! String || data['savedAt'] is! int) {
+      throw const FormatException();
+    }
+    final rows = data['servers'];
+    if (rows is! List || rows.length > 200) throw const FormatException();
+    final servers = <Map<String, String>>[];
+    for (final row in rows) {
+      if (row is! Map || row['id'] is! String || row['name'] is! String) {
+        throw const FormatException();
+      }
+      servers.add({'id': row['id'] as String, 'name': row['name'] as String});
+    }
+    return DiscordOfflineDirectory._(
+      _projection({
+        'kind': 'offline',
+        'owner': data['owner'],
+        'expected': expected,
+        'savedAt': data['savedAt'],
+        'servers': servers,
+      }),
+    );
+  }
+
+  static Map<String, dynamic> capture(DiscordDirectory directory) =>
+      _projection({
+        'kind': 'offline',
+        'owner': directory.userId,
+        'expected': directory.userId,
+        'savedAt': DateTime.now().millisecondsSinceEpoch,
+        'servers': [
+          for (final server in directory.guilds)
+            {'id': server.id, 'name': server.name},
+        ],
+      });
+}
+
+enum DiscordAdmission { ignore, denied, exchange }
+
+/// Only public authorization fields and response shape are passed to
+/// native code. The adapter retains the PKCE verifier and authorization code.
+abstract final class DiscordBrowserPolicy {
+  static Map<String, String> parameters({
+    required String application,
+    required String state,
+    required String challenge,
+    required bool connections,
+  }) {
+    if (!DiscordDirectory.features.browser) {
+      return {
+        'client_id': application,
+        'response_type': 'code',
+        'prompt': 'consent',
+        'scope': _legacyScopes(connections).join(' '),
+        'state': state,
+        'code_challenge': challenge,
+        'code_challenge_method': 'S256',
+      };
+    }
+    return _projection({
+      'kind': 'browser',
+      'application': application,
+      'state': state,
+      'challenge': challenge,
+      'connections': connections,
+    }, capacity: 512).cast<String, String>();
+  }
+
+  static DiscordAdmission admit({
+    required String issued,
+    required String state,
+    required String issuer,
+    required int? codeLength,
+    required bool error,
+    required bool duplicate,
+    required bool implicit,
+  }) {
+    if (!DiscordDirectory.features.browser) {
+      if (state != issued ||
+          issuer != 'https://discord.com' ||
+          duplicate ||
+          implicit) {
+        return DiscordAdmission.ignore;
+      }
+      if (error && codeLength == null) return DiscordAdmission.denied;
+      if (!error &&
+          codeLength != null &&
+          codeLength > 0 &&
+          codeLength <= 2048) {
+        return DiscordAdmission.exchange;
+      }
+      return DiscordAdmission.ignore;
+    }
+    final result = _projection({
+      'kind': 'redirect',
+      'issued': issued,
+      'state': state,
+      'issuer': issuer,
+      'codeLength': codeLength,
+      'error': error,
+      'duplicate': duplicate,
+      'implicit': implicit,
+    }, capacity: 64);
+    return DiscordAdmission.values.byName(result['admission'] as String);
+  }
+}
+
+enum DiscordRead {
+  authorize,
+  resume,
+  refresh,
+  member,
+  connections,
+  authorization,
+}
+
+final class DiscordAccess {
+  DiscordAccess._(
+    this.applicationId,
+    this.name,
+    this.expires,
+    this.connections,
+  );
+
+  final String applicationId;
+  final String name;
+  final DateTime expires;
+  final bool connections;
+
+  factory DiscordAccess.fromResponse(
+    Object? response, {
+    required String application,
+    required String expected,
+    required bool connections,
+  }) {
+    final result = _projection({
+      'kind': 'authorization',
+      'application': application,
+      'expected': expected,
+      'connections': connections,
+      'response': response,
+    }, capacity: 2048);
+    final expires = DateTime.parse(result['expires'] as String);
+    if (!expires.isUtc) throw const FormatException();
+    return DiscordAccess._(
+      result['application'] as String,
+      result['name'] as String,
+      expires,
+      result['connections'] as bool,
+    );
+  }
+}
 
 /// Sequencing, cooldowns and whether to renew and verify the owner again
 /// are native decisions. The adapter supplies a monotonic time snapshot.
@@ -272,12 +462,14 @@ final class DiscordMembership {
       nickname = result['nickname'] as String?,
       roleCount = result['roleCount'] as int,
       pending = result['pending'] as bool,
+      timeoutUntil = DateTime.tryParse(result['timeoutUntil'] as String? ?? ''),
       joined = DateTime.tryParse(result['joined'] as String? ?? ''),
       boosting = DateTime.tryParse(result['boosting'] as String? ?? '');
 
   final String guildId;
   final String? nickname;
   final int roleCount;
+  final DateTime? timeoutUntil;
   final bool pending;
   final DateTime? joined;
   final DateTime? boosting;

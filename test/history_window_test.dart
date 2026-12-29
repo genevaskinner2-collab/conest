@@ -17,6 +17,57 @@ HistorySlot slot(
 );
 
 void main() {
+  test('outbound history tracks escaped bytes separately from text', () {
+    final expected = Platform.environment['CONEST_HISTORY_ROW_NATIVE'];
+    if (expected != null) expect(HistoryPageBudget.isNative, expected == '1');
+    const cap = HistoryPageBudget.maxCharacters;
+    final initial = HistoryPageBudget();
+    expect(
+      initial.consider(characters: cap + 1, quotedBytes: 0),
+      HistoryRowAction.skip,
+    );
+    expect(
+      initial.consider(characters: 3, quotedBytes: 8),
+      HistoryRowAction.include,
+    );
+    expect(
+      initial.consider(characters: cap - 2, quotedBytes: 0),
+      HistoryRowAction.stop,
+    );
+    expect(initial.payloadBytes, 8);
+    expect(initial.remainingCharacters, cap - 3);
+    expect(
+      initial.consider(characters: cap - 3, quotedBytes: 60000),
+      HistoryRowAction.include,
+    );
+    expect(initial.payloadBytes, 60009);
+    expect(initial.remainingCharacters, 0);
+  });
+
+  test('a delayed cursor cannot consume new bytes or skip a grown row', () {
+    const big = HistoryPageBudget.maxCharacters + 1;
+    final retry = HistoryPageBudget(reservedBytes: 120);
+    HistoryRowAction add(
+      int chars,
+      int quoted,
+      int header, {
+      bool skipped = false,
+    }) => retry.consider(
+      characters: chars,
+      quotedBytes: quoted,
+      headerBytes: header,
+      previouslySkipped: skipped,
+    );
+    expect(add(big, 0, 100), HistoryRowAction.stop);
+    expect(add(big, 0, 100, skipped: true), HistoryRowAction.skip);
+    expect(add(5, 10, 100), HistoryRowAction.include);
+    expect(add(big, 0, 111, skipped: true), HistoryRowAction.stop);
+    expect(add(5, 9, 101), HistoryRowAction.stop);
+    expect(add(5, 10, 100), HistoryRowAction.stop);
+    expect(add(5, 9, 100, skipped: true), HistoryRowAction.include);
+    expect(retry.payloadBytes, 20);
+  });
+
   test(
     'journal refuses unsent ids and invalid budgets before adopting a generation',
     () {

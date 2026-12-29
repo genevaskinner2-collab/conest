@@ -108,7 +108,58 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<void> _tail = Future.value();
   GroupMembershipHistory get membership => _membership.fork();
 
+  /// Returned records contain only immutable signed fields. Reading one
+  /// does not require cloning the entire verified membership graph.
+  GroupMembershipRecord? get currentRecord => _membership.current;
+
+  /// A repeated send can reuse the verified proof at the same version.
+  /// Admission boundaries and upgrade proofs come from the signed record.
+  GroupHistoryEvent? matchingProof(GroupRecord base) {
+    final current = currentRecord;
+    if (current == null) return null;
+    final signed = _membership.groupOf(current);
+    if (signed.membershipVersion != base.membershipVersion) return null;
+    if ((base.memberAccounts.isNotEmpty || signed.memberAccounts.isNotEmpty) &&
+        !GroupMembershipHistory.sameMembership(signed, base)) {
+      throw StateError('The group changed meanwhile; try again.');
+    }
+    return current.proof;
+  }
+
+  /// An exact historical retry also needs one complete effective head.
+  GroupMembershipRecord? publishableHead({String? proofId}) =>
+      behind ? null : _membership.currentProof(proofId: proofId);
+
   bool hasCurrentHead(String id) => _membership.current?.id == id;
+
+  bool get hasMembershipConflict => _membership.hasConflict;
+
+  String? get rootId => _membership.rootId;
+
+  String? invitationRoot(String owner, String proof) {
+    if (behind || owner == _membership.trustedOwner.deviceId) return null;
+    final head = _membership.current;
+    if (head == null ||
+        _membership.groupOf(head).ownerDeviceId != owner ||
+        head.proof.encode() != proof) {
+      return null;
+    }
+    return rootId;
+  }
+
+  GroupMembershipRecord? invitationHead(
+    String invitation,
+    GroupMemberProfile recipient,
+    String? accountKey, {
+    String? issuer,
+  }) => behind
+      ? null
+      : _membership.invitationHead(
+          invitation,
+          recipient,
+          accountKey,
+          issuer: issuer,
+        );
 
   bool hasDeputyHeads(List<String> heads) =>
       !behind && _membership.hasExactHeads(heads);
@@ -236,10 +287,50 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<GroupMembershipImport> importMembership(
     GroupHistoryEvent proof, {
     void Function()? validateDecision,
+  }) => _importMembership(proof, validateDecision: validateDecision);
+
+  Future<GroupMembershipImport> _importMembership(
+    GroupHistoryEvent proof, {
+    void Function()? validateDecision,
+    String? invitationRoot,
   }) => _serialize(() async {
     validateDecision?.call();
-    final candidate = _membership.fork();
     final record = GroupMembershipRecord.fromEvent(proof);
+    final GroupMembershipHistory candidate;
+    if (invitationRoot != null &&
+        _membership.rootId == null &&
+        record.parents.isEmpty) {
+      // Only a new history may use the root of an authenticated handoff
+      // invitation. The digest covers the old owner's complete signed
+      // record. Import below still checks that original owner's signature.
+      if (record.id != invitationRoot) {
+        throw const FormatException('Group invitation root mismatch.');
+      }
+      final initial = record.group;
+      final owner = initial.memberProfileFor(initial.ownerDeviceId);
+      if (owner == null || owner.signingPublicKeyBase64 == null) {
+        throw const FormatException('Missing original group owner.');
+      }
+      candidate = GroupMembershipHistory(
+        groupId: _membership.groupId,
+        trustedOwner: owner,
+        lists: lists,
+        view: _membership.view,
+        chainAdmits: _membership.chainAdmits,
+      );
+    } else {
+      if (invitationRoot != null &&
+          _membership.rootId != null &&
+          _membership.rootId != invitationRoot) {
+        throw const FormatException('Group invitation root mismatch.');
+      }
+      // Peers can replay an entire verified prefix. Avoid copying all
+      // membership indexes once per known proof during catch-up.
+      if (_membership.hasAcceptedProof(record)) {
+        return GroupMembershipImport.duplicate;
+      }
+      candidate = _membership.fork();
+    }
     final result = await candidate.import(record);
     if (result == GroupMembershipImport.accepted) {
       // The vault is rewritten whole: only a record that pins a list the
@@ -338,7 +429,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   /// Fetches the lists [proof]'s record pins that are not held, from [peer].
   /// The digest is recomputed from the content, so a peer cannot slip in a
   /// different list under a wanted digest.
-  Future<void> _fetchLists(GroupHistoryExchange peer, GroupHistoryEvent proof) async {
+  Future<void> _fetchLists(
+    GroupHistoryExchange peer,
+    GroupHistoryEvent proof, {
+    void Function()? current,
+  }) async {
     if (peer is! DeviceListExchange) return;
     final wanted = _membership
         .missingListDigests(GroupMembershipRecord.fromEvent(proof))
@@ -348,6 +443,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       localDeviceId,
       wanted.toList(),
     );
+    current?.call();
     if (received.length > 16) {
       throw const FormatException('Oversized device list response.');
     }
@@ -572,18 +668,20 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     GroupHistoryExchange peer, {
     required String carrierDeviceId,
     int maxPages = 256,
+    ({String? root, void Function() check})? invitation,
   }) async {
+    invitation?.check();
     if (maxPages < 1 || maxPages > 4096) {
       throw ArgumentError('Invalid sync work budget.');
     }
     var pages = behind ? await _recoverRetained(peer, maxPages) : 0;
     final progress = await journal.syncProgress(carrierDeviceId);
     final sameHead = progress['head'] == _membership.current?.id;
-    var membershipComplete = sameHead && progress['phase'] == 'inventory';
-    String? membershipCursor =
-        sameHead && progress['membershipAfter'] is String
-            ? progress['membershipAfter'] as String
-            : null;
+    var membershipComplete =
+        invitation == null && sameHead && progress['phase'] == 'inventory';
+    String? membershipCursor = sameHead && progress['membershipAfter'] is String
+        ? progress['membershipAfter'] as String
+        : null;
     GroupSyncCursor? cursor;
     if (sameHead &&
         progress['author'] is String &&
@@ -608,10 +706,12 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
       }
+      invitation?.check();
       final page = await peer.membershipPage(
         localDeviceId,
         afterEventId: membershipCursor,
       );
+      invitation?.check();
       if (page.length > groupSyncPageSize) {
         throw const FormatException('Oversized membership page.');
       }
@@ -620,10 +720,16 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         break;
       }
       for (final proof in page) {
-        var result = await importMembership(proof);
+        Future<GroupMembershipImport> accept() => _importMembership(
+          proof,
+          validateDecision: invitation?.check,
+          invitationRoot: invitation?.root,
+        );
+        var result = await accept();
         if (result == GroupMembershipImport.missingDeviceLists) {
-          await _fetchLists(peer, proof);
-          result = await importMembership(proof);
+          invitation?.check();
+          await _fetchLists(peer, proof, current: invitation?.check);
+          result = await accept();
         }
         if (result == GroupMembershipImport.missingParents ||
             result == GroupMembershipImport.missingDeviceLists) {
@@ -640,6 +746,12 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     membershipCursor = null;
     if (beforeHead != _membership.current?.id) cursor = null;
     await saveProgress();
+    if (invitation != null) {
+      // The controller verifies the exact invitation and the live grant
+      // before requesting any ordinary history, including attachments.
+      invitation.check();
+      return 0;
+    }
     _requirePeer(carrierDeviceId);
     var imported = await _backfillChains(
       peer,

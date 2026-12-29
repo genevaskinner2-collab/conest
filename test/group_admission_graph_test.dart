@@ -70,6 +70,39 @@ void main() {
     }
   });
 
+  test('M29 wide head filters retain shared ancestry across batches', () {
+    final native = Platform.environment['CONEST_GROUP_EFFECTIVE_ROWS_NATIVE'];
+    if (native != null) {
+      expect(GroupAdmissionGraph.filtersWideNatively, native == '1');
+    }
+    for (final n in [17, 20, 32, 33, 64, 65, 128, 129, 513]) {
+      final graph = <String, _Node>{
+        'root': (id: 'root', parents: []),
+        'common': (id: 'common', parents: ['root']),
+        'diverged': (id: 'diverged', parents: ['common']),
+      };
+      final heads = List.generate(n, (i) => 'head-$i');
+      for (final (i, id) in heads.indexed) {
+        graph[id] = (id: id, parents: [i == 0 ? 'common' : 'diverged']);
+      }
+      final first = heads.first;
+      heads.shuffle(Random(n));
+      List<String>? kept(Set<String> revoked) =>
+          GroupAdmissionGraph.effectiveHeads(
+            graph,
+            heads,
+            (node) => node.parents,
+            (node) => revoked.contains(node.id),
+          );
+      expect(_resolve(graph, heads), isNull);
+      expect(kept({'common', 'diverged'}), [first]);
+      expect(kept({'common', 'diverged', first}), heads);
+      expect(kept({'common', heads[2]}), heads.where((id) => id != heads[2]));
+      graph[first] = (id: first, parents: ['unknown']);
+      expect(kept({'common'}), isNull);
+    }
+  });
+
   test('M29 malformed and incomplete ordinal histories fail closed', () {
     final graph = <String, _Node>{
       'root': (id: 'root', parents: []),

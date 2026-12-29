@@ -65,6 +65,19 @@ class _Owner extends Fake implements MessengerController {
   final _Service telegram;
   @override
   IdentityRecord? get identity => null;
+  bool needsConsent = false;
+  @override
+  Future<String?> withoutFileMetadata(
+    String path,
+    String name, {
+    bool acceptPartial = false,
+  }) async {
+    if (needsConsent) throw FileMetadataException(name);
+    return null;
+  }
+
+  @override
+  String outgoingFileName(String name) => name;
 }
 
 void main() {
@@ -75,6 +88,7 @@ void main() {
   final field = find.byKey(const ValueKey('telegram-composer'));
   final attach = find.byIcon(Icons.attach_file);
   late _Engine engine;
+  late _Owner owner;
   late TelegramClient client;
   late AppLocalizations labels;
   late Completer<Object?> result;
@@ -100,7 +114,8 @@ void main() {
     });
     await client.start();
     await tester.pump();
-    final screen = TelegramChatScreen(controller: _Owner(client), chatId: 10);
+    owner = _Owner(client);
+    final screen = TelegramChatScreen(controller: owner, chatId: 10);
     await tester.pumpWidget(
       MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -156,6 +171,32 @@ void main() {
       }
       await tester.pumpWidget(const SizedBox.shrink());
     });
+  }
+
+  for (final allow in [true, false]) {
+    testWidgets(
+      'Telegram picker asks before sending the original allow=$allow',
+      (tester) async {
+        await start(tester);
+        owner.needsConsent = true;
+        result.complete(selected);
+        await tester.pumpAndSettle();
+        expect(find.text(labels.uiSendWithItsDetailsF287FB), findsOneWidget);
+        expect(engine.sends, 0);
+        await tester.tap(
+          find.text(allow ? labels.uiSendAnyway911263 : labels.actionCancel),
+        );
+        await tester.pumpAndSettle();
+        expect(engine.sends, allow ? 1 : 0);
+        if (allow) {
+          engine.upload.complete();
+          await tester.pumpAndSettle();
+        } else {
+          expect(client.draftOf(10)?.text, 'My caption');
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
   }
 
   testWidgets('Telegram picker blocks a second chooser during export', (

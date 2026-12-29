@@ -8,6 +8,16 @@ enum QuotaRate { held, metered, steady, fast, file }
 
 enum QuotaFlow { receivedHistory, sentHistory, receivedFile, sentFile }
 
+typedef SyncQuotaUsage = ({
+  int day,
+  int receivedHistory,
+  int sentHistory,
+  int receivedFile,
+  int sentFile,
+  int? historyLimit,
+  int fileLimit,
+});
+
 typedef _Native = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Admit = int Function(int, int, int, int, int);
 
@@ -282,6 +292,33 @@ class SyncQuota {
   bool _dirty = false;
   bool get dirty => _dirty;
   bool get locked => _closed;
+
+  /// Read-only status, using the same clock fence as admission. Pending
+  /// work counts against the cap. Unspent prepayment can still be reclaimed.
+  /// After a restart a sealed high-water mark counts in full until rollover.
+  SyncQuotaUsage? usage(DateTime now, QuotaRate history) {
+    final stamp = now.millisecondsSinceEpoch;
+    if (_closed || stamp < 0 || history == QuotaRate.file) return null;
+    final today = stamp ~/ Duration.millisecondsPerDay;
+    if (!_acceptsDay(today)) return null;
+    final spent = [0, 0, 0, 0];
+    if (today <= _day) {
+      for (final cells in _rows.values) {
+        for (var i = 0; i < spent.length; i++) {
+          spent[i] += cells[i].spent;
+        }
+      }
+    }
+    return (
+      day: max(today, _day),
+      receivedHistory: spent[QuotaFlow.receivedHistory.index],
+      sentHistory: spent[QuotaFlow.sentHistory.index],
+      receivedFile: spent[QuotaFlow.receivedFile.index],
+      sentFile: spent[QuotaFlow.sentFile.index],
+      historyLimit: history == QuotaRate.held ? null : _limits[history.index],
+      fileLimit: _limits[QuotaRate.file.index],
+    );
+  }
 
   void close() => _closed = true;
 

@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 
 import '../models.dart' show AttachmentDescriptor, PeerEndpoint;
+import 'file_providers/provider_coordinator.dart';
 import 'file_providers/provider_digest.dart';
 
 /// What a sender tells the receiver after leaving a file's encrypted blocks
@@ -252,30 +253,31 @@ final class RelayUploadPlan {
     for (final relay in configured) {
       final pin = registeredPin(relay);
       if (pin == null || pin.isEmpty || !selected.add(relay.routeKey)) continue;
-      if (byPin.length >= BlobAnnouncement.maxRelays &&
-          !byPin.containsKey(pin)) {
-        continue;
-      }
-      final routes = byPin[pin] ??= [];
-      // Prefer a route the peer also knows, always from our own pinned
-      // configuration. The peer never supplies a destination or key.
-      if (shared.contains(relay.routeKey) &&
-          routes.isNotEmpty &&
-          !shared.contains(routes.first.routeKey)) {
-        if (routes.length == 2) routes.removeLast();
-        routes.insert(0, relay);
-      } else if (routes.length < 2) {
-        routes.add(relay);
-      }
+      (byPin[pin] ??= []).add(relay);
     }
-    for (final entry in byPin.entries) {
+    if (byPin.isEmpty) return;
+    final servers = byPin.entries.toList(growable: false);
+    bool known(PeerEndpoint route) => shared.contains(route.routeKey);
+    // Give each chosen server a retry on another protocol before
+    // rotating a third server into the bounded upload window.
+    final (firstServer, secondServer) = ProviderCoordinator.sharedRelayPair(
+      servers,
+      (server) => server.value.any(known),
+      priorFailures > 1 ? priorFailures : 0,
+    );
+    for (final index in [firstServer, ?secondServer]) {
+      final entry = servers[index];
       final routes = entry.value;
-      final first = routes.length == 2 && priorFailures.isOdd ? 1 : 0;
+      final (first, alternate) = ProviderCoordinator.sharedRelayPair(
+        routes,
+        known,
+        priorFailures,
+      );
       final primary = routes[first];
       pins[primary] = entry.key;
       primaries.add(primary);
-      if (routes.length == 2) {
-        final spare = routes[1 - first];
+      if (alternate != null) {
+        final spare = routes[alternate];
         pins[spare] = entry.key;
         fallback[primary] = spare;
       }
@@ -298,6 +300,11 @@ class LeftBlobs {
   /// Relay route key -> (endpoint, pinned identity key).
   final Map<String, ({PeerEndpoint endpoint, String key})> relays;
   final Map<String, Set<String>> uploads = {};
+
+  /// Metadata of a completed handoff, retained only while this sender
+  /// owns the parked copy. A lost control envelope can be sent again
+  /// without rereading the file or uploading any ciphertext.
+  BlobAnnouncement? announcement;
 
   /// A receipt can arrive in the middle of a PUT. The uploader owns
   /// cleanup until its last in-flight operation has settled.

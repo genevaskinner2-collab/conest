@@ -150,6 +150,27 @@ pub unsafe extern "C" fn conest_group_effective_heads_v1(input: *const u32, len:
         .map_or(-1, |mask| mask as i32)
 }
 
+/// Replace the input prefix with the surviving zero-based head ordinals.
+/// Returns the number of survivors, or -1 without mutation for invalid input.
+///
+/// # Safety
+/// The caller lends exclusive access to exactly `len` initialized, aligned
+/// u32 values until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_effective_rows_v1(input: *mut u32, len: usize) -> i32 {
+    use conest_core::authority::{RESOLUTION_WORDS, effective_rows};
+    if input.is_null() || !input.is_aligned() || !(5..=RESOLUTION_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller supplies the initialized mutable slice described above.
+    let words = unsafe { std::slice::from_raw_parts_mut(input, len) };
+    let Some(rows) = effective_rows(words) else {
+        return -1;
+    };
+    words[..rows.len()].copy_from_slice(&rows);
+    rows.len() as i32
+}
+
 /// All active roles of both signed groups fit in 32 positions. A single
 /// bounded command covers all additions, removals and retained roles.
 #[unsafe(no_mangle)]
@@ -193,6 +214,26 @@ pub extern "C" fn conest_group_admin_v1(
 mod tests {
     use super::conest_group_admin_v1 as edit;
     use super::conest_group_device_admission_v1 as admit;
+
+    #[test]
+    fn effective_rows_only_replace_the_prefix_after_validation() {
+        let mut words = [4, 2, 97, 1, 33, 1, 1, 0, 0];
+        let before = words;
+        // SAFETY: both lengths fit the initialized local array.
+        unsafe {
+            assert_eq!(
+                super::conest_group_effective_rows_v1(words.as_mut_ptr(), 8),
+                -1
+            );
+            assert_eq!(words, before);
+            assert_eq!(
+                super::conest_group_effective_rows_v1(words.as_mut_ptr(), 9),
+                1
+            );
+            assert_eq!(words[0], 2);
+            assert_eq!(words[1..], before[1..]);
+        }
+    }
 
     #[test]
     fn device_admission_keeps_all_sixteen_positions_and_rejects_bad_flags() {

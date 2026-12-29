@@ -156,15 +156,19 @@ class ChatListIndex {
   ChatMessage? lastDirectMessage(String id) {
     final chat = _direct[id];
     if (chat == null || chat.messages.isEmpty) return null;
-    return _preview(chat, countUnread: false).last;
+    return _summary(_previews, chat, countUnread: false).last;
   }
 
   // Key by the whole conversation so even a read-mark-only change
   // invalidates the count. Mutable caller-supplied histories always rescan.
-  _ChatPreview _preview(ConversationRecord chat, {bool countUnread = true}) {
+  static _ChatPreview _summary(
+    Expando<_ChatPreview> previews,
+    ConversationRecord chat, {
+    bool countUnread = true,
+  }) {
     final cacheable = _hasImmutableHistory(chat);
     if (cacheable) {
-      final cached = _previews[chat];
+      final cached = previews[chat];
       if (cached != null) return cached;
     }
     final group = chat.kind == ConversationKind.group;
@@ -179,11 +183,11 @@ class ChatListIndex {
         (group
             ? _groupPreview(chat)
             : _directPreview(chat, countUnread: includeUnread));
-    if (cacheable) _previews[chat] = preview;
+    if (cacheable) previews[chat] = preview;
     return preview;
   }
 
-  _ChatPreview? _project(ConversationRecord chat, bool group) {
+  static _ChatPreview? _project(ConversationRecord chat, bool group) {
     final rows = chat.messages;
     final result = projectConversation(
       rows,
@@ -228,7 +232,7 @@ class ChatListIndex {
 
   // Direct timelines sort by timestamp alone. For a unique maximum there
   // is no need to allocate and sort the retained history just for a preview.
-  _ChatPreview _directPreview(
+  static _ChatPreview _directPreview(
     ConversationRecord chat, {
     required bool countUnread,
   }) {
@@ -271,7 +275,7 @@ class ChatListIndex {
   // Group lists need only the last visible message and unread count. The
   // comparator is transitive within all-journal or all-legacy histories;
   // mixed histories retain the exact existing sort, as do equal keys.
-  _ChatPreview _groupPreview(ConversationRecord chat) {
+  static _ChatPreview _groupPreview(ConversationRecord chat) {
     ChatMessage? last;
     bool? orderedHistory;
     var needsSort = false;
@@ -337,7 +341,7 @@ class ChatListIndex {
     var unread = 0;
     if (chat != null && chat.messages.isNotEmpty) {
       if (query.isEmpty) {
-        final preview = _preview(chat);
+        final preview = _summary(_previews, chat);
         last = preview.last;
         unread = preview.unread;
       } else {

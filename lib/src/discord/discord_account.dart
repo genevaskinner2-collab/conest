@@ -130,7 +130,8 @@ final class DiscordAccount {
     required this.changed,
     DiscordConnection Function()? connection,
     DiscordSessionStore? store,
-  }) : _connection = connection ?? DiscordConnection.new,
+  }) : _connection =
+           connection ?? (() => DiscordConnection(allowed: canConnect)),
        _store = store;
 
   static const applicationId = String.fromEnvironment(
@@ -148,6 +149,7 @@ final class DiscordAccount {
 
   bool get committing => _committing;
   bool get remembered => _saved != null;
+  DiscordSavedLogin? get savedLogin => _directory == null ? null : _saved;
 
   Object _selection = Object();
   DiscordConnection? _active;
@@ -211,7 +213,40 @@ final class DiscordAccount {
     await _forget(entry);
   }
 
-  Future<void> _forget(DiscordSavedLogin? entry) async {
+  Future<void> saveServers(
+    Object owner,
+    DiscordSavedLogin entry, {
+    DiscordDirectory? directory,
+  }) async {
+    final store = _store;
+    if (_disposed ||
+        _busy ||
+        !DiscordDirectory.features.offline ||
+        store == null ||
+        !identical(owner, _selection) ||
+        !store.saved.contains(entry) ||
+        (_directory != null && !identical(entry, _saved)) ||
+        (directory != null &&
+            (!identical(directory, _directory) || !canConnect()))) {
+      return;
+    }
+    await _editSaved((current) async {
+      await store.setServers(entry, directory, current);
+      if (current() && identical(entry, _saved)) {
+        _saved = store.saved.singleWhere(
+          (record) => record.userId == entry.userId,
+        );
+      }
+    });
+  }
+
+  Future<void> _forget(DiscordSavedLogin? entry) => _editSaved(
+    (current) => entry == null
+        ? _store!.clear(current)
+        : _store!.replace(entry, null, current),
+  );
+
+  Future<void> _editSaved(Future<void> Function(bool Function()) change) async {
     final owner = _selection;
     bool current() => !_disposed && identical(owner, _selection);
     _error = null;
@@ -220,11 +255,7 @@ final class DiscordAccount {
     try {
       changed();
       if (!current()) return;
-      if (entry == null) {
-        await _store!.clear(current);
-      } else {
-        await _store!.replace(entry, null, current);
-      }
+      await change(current);
     } catch (_) {
       if (current()) _error = DiscordSignInError.storage;
     } finally {
@@ -299,6 +330,19 @@ final class DiscordAccount {
   Future<void> refresh(DiscordDirectory current) async {
     if (!identical(_directory, current)) return;
     await _run((client) => client.refresh(current.userId));
+  }
+
+  bool get canReviewAccess =>
+      _directory != null &&
+      _active is DiscordAccessReader &&
+      DiscordDirectory.features.authorization;
+
+  Future<DiscordAccess?> reviewAccess(DiscordDirectory current) async {
+    if (!canReviewAccess || !identical(current, _directory)) return null;
+    final result = await _run(
+      (client) => (client as DiscordAccessReader).readAccess(current.userId),
+    );
+    return identical(current, _directory) ? result : null;
   }
 
   Future<List<DiscordLinkedAccount>?> connections(
@@ -390,6 +434,7 @@ final class DiscordAccount {
         _ => DiscordSignInError.unavailable,
       };
       if (_directory == null ||
+          reason == DiscordSignInError.offline ||
           reason == DiscordSignInError.expired ||
           reason == DiscordSignInError.invalid ||
           reason == DiscordSignInError.timeout) {

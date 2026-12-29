@@ -52,7 +52,7 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
   @override
   void dispose() {
     widget.client.removeListener(_changed);
-    _creator.directory.close();
+    _creator.close();
     _title.dispose();
     _search.dispose();
     super.dispose();
@@ -66,7 +66,7 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
       _result = null;
       _title.clear();
       _search.clear();
-      _creator.directory.close();
+      _creator.close();
     });
   }
 
@@ -151,7 +151,10 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
   @override
   Widget build(BuildContext context) {
     final labels = l10nOf(context);
-    final heading = widget.channel
+    final target = _creator.target;
+    final heading = target != null
+        ? labels.uiAddMember170AD0
+        : widget.channel
         ? labels.uiChannelValue76ED1D('').trim()
         : labels.uiNewGroupF9850C;
     if (!_current) {
@@ -173,19 +176,26 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
           children: [
             if (_busy) const LinearProgressIndicator(),
             if (_failed) Text(labels.uiUnavailable2C9C1F),
-            if (shown == null) ...[
-              TextField(
-                key: const ValueKey('telegram-create-title'),
-                controller: _title,
-                maxLength: 128,
-                autocorrect: false,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(
-                  labelText: widget.channel
-                      ? heading
-                      : labels.uiGroupNameEBB7E1,
-                ),
+            if (target != null)
+              ListTile(
+                title: Text(target.title),
+                subtitle: Text('#${target.id}'),
+                trailing: Text('${chosen.length} / ${_creator.limit}'),
               ),
+            if (shown == null) ...[
+              if (target == null)
+                TextField(
+                  key: const ValueKey('telegram-create-title'),
+                  controller: _title,
+                  maxLength: 128,
+                  autocorrect: false,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(
+                    labelText: widget.channel
+                        ? heading
+                        : labels.uiGroupNameEBB7E1,
+                  ),
+                ),
               if (chosen.isNotEmpty)
                 Wrap(
                   spacing: 6,
@@ -199,7 +209,9 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
                 ),
               FilledButton(
                 key: const ValueKey('telegram-create-review'),
-                onPressed: _busy ? null : _prepare,
+                onPressed: _busy || target != null && chosen.isEmpty
+                    ? null
+                    : _prepare,
                 child: Text(labels.actionContinue),
               ),
               if (!widget.channel) ...[
@@ -225,7 +237,10 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
                     title: Text(user.name),
                     subtitle: Text('#${user.userId}'),
                     value: chosen.containsKey(user.userId),
-                    onChanged: _busy
+                    onChanged:
+                        _busy ||
+                            chosen.length >= _creator.limit &&
+                                !chosen.containsKey(user.userId)
                         ? null
                         : (include) => _toggle(
                             chosen[user.userId] ?? user,
@@ -241,10 +256,11 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
                   ),
               ],
             ] else ...[
-              Text(
-                shown.title,
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
+              if (target == null)
+                Text(
+                  shown.title,
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
               if (result != null) ...[
                 if (result.failed == null || result.chat == null)
                   Text(labels.uiUnavailable2C9C1F),
@@ -276,7 +292,11 @@ class _TelegramCreationScreenState extends State<TelegramCreationScreen> {
                   key: const ValueKey('telegram-create-confirm'),
                   onPressed: _busy ? null : () => _create(shown),
                   child: Text(
-                    widget.channel ? labels.actionCreate : labels.groupCreate,
+                    target != null
+                        ? labels.uiAddMember170AD0
+                        : widget.channel
+                        ? labels.actionCreate
+                        : labels.groupCreate,
                   ),
                 ),
                 TextButton(

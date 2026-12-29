@@ -345,14 +345,20 @@ class RelayV2Session {
     switch (frame.type) {
       case RelayV2FrameType.response:
         final limit = _limits.remove(frame.stream);
-        final body = _json(frame.payload);
         final pending = _pending.remove(frame.stream);
+        final subscription = _subscriptions.remove(frame.stream);
+        // A retired GET can still have a response in transit. Discard its
+        // payload without decoding a full block on the application isolate.
+        if (pending == null && subscription == null) return;
+        if (pending != null && limit != null && frame.payload.length > limit) {
+          pending.completeError(
+            StateError('Relay response exceeded the allowed size.'),
+          );
+          return;
+        }
+        final body = _json(frame.payload);
         if (pending != null && !pending.isCompleted) {
-          if (limit != null && frame.payload.length > limit) {
-            pending.completeError(
-              StateError('Relay response exceeded the allowed size.'),
-            );
-          } else if (body == null) {
+          if (body == null) {
             pending.completeError(
               StateError('Relay returned a malformed (non-JSON) response.'),
             );
@@ -360,7 +366,6 @@ class RelayV2Session {
             pending.complete(body);
           }
         }
-        final subscription = _subscriptions.remove(frame.stream);
         if (subscription != null) {
           if (body == null || body['ok'] != true) {
             subscription.addError(
@@ -372,9 +377,10 @@ class RelayV2Session {
           unawaited(subscription.close());
         }
       case RelayV2FrameType.event:
-        final body = _json(frame.payload);
         final subscription = _subscriptions[frame.stream];
-        if (subscription != null && body != null) {
+        if (subscription == null) return;
+        final body = _json(frame.payload);
+        if (body != null) {
           subscription.add(body);
           // The session always keeps reading (answers, pongs, other
           // subscriptions must not wait on one slow consumer). A consumer
@@ -417,12 +423,20 @@ class RelayV2Session {
     throw const RelayV2Unavailable('No free session stream.');
   }
 
-  Future<void> _send(int type, int stream, List<int> payload) {
+  Future<void> _send(
+    int type,
+    int stream,
+    List<int> payload, {
+    bool Function()? beforeWrite,
+  }) {
     if (_closed) {
       return Future<void>.error(const SocketException('Relay session closed.'));
     }
     final next = _writing.then((_) async {
       if (_closed) throw const SocketException('Relay session closed.');
+      // Withdraw a queued request before encoding any record. Once a
+      // record begins, finish it in order and cancel the stream afterward.
+      if (beforeWrite?.call() == false) return;
       final plain = encodeRelayV2Frame(type, stream, payload);
       final out = BytesBuilder(copy: false);
       for (
@@ -456,6 +470,8 @@ class RelayV2Session {
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 8),
     int maxResponseBytes = maxFramePayload,
+    bool Function()? stillAllowed,
+    Future<void>? cancelled,
   }) async {
     if (_closed) throw const SocketException('Relay session closed.');
     if (_pending.length + _subscriptions.length >= maxStreams) {
@@ -465,15 +481,9 @@ class RelayV2Session {
     final completer = Completer<Map<String, dynamic>>();
     _pending[id] = completer;
     _limits[id] = maxResponseBytes;
-    try {
-      await _send(
-        RelayV2FrameType.request,
-        id,
-        utf8.encode(jsonEncode(body)),
-      ).timeout(timeout);
-      return await completer.future.timeout(timeout);
-    } on TimeoutException {
-      if (_pending.remove(id) != null && !_closed) {
+    var started = false;
+    void cancelStream() {
+      if (started && !_closed) {
         unawaited(
           _send(
             RelayV2FrameType.cancel,
@@ -482,6 +492,59 @@ class RelayV2Session {
           ).catchError((Object _) {}),
         );
       }
+    }
+
+    void withdraw([Object? error, StackTrace? stack]) {
+      if (!identical(_pending[id], completer)) return;
+      _pending.remove(id);
+      _limits.remove(id);
+      completer.completeError(
+        error ?? StateError('Relay transfer cancelled.'),
+        stack,
+      );
+      cancelStream();
+    }
+
+    bool ready() {
+      if (!identical(_pending[id], completer)) return false;
+      try {
+        if (stillAllowed?.call() != false) {
+          started = true;
+          return true;
+        }
+        withdraw();
+      } catch (error, stack) {
+        withdraw(error, stack);
+      }
+      return false;
+    }
+
+    try {
+      final payload = utf8.encode(jsonEncode(body));
+      if (cancelled != null) {
+        unawaited(cancelled.then<void>((_) => withdraw(), onError: withdraw));
+      }
+      final writing = _send(
+        RelayV2FrameType.request,
+        id,
+        payload,
+        beforeWrite: ready,
+      );
+      if (cancelled == null) {
+        // A socket failure can also complete the pending response while
+        // the writer is awaiting flush. Observe its error immediately.
+        completer.future.ignore();
+        await writing.timeout(timeout);
+      } else {
+        final early = await Future.any<Map<String, dynamic>?>([
+          completer.future,
+          writing.then<Map<String, dynamic>?>((_) => null),
+        ]).timeout(timeout);
+        if (early != null) return early;
+      }
+      return await completer.future.timeout(timeout);
+    } on TimeoutException {
+      if (_pending.remove(id) != null) cancelStream();
       rethrow;
     } finally {
       _pending.remove(id);

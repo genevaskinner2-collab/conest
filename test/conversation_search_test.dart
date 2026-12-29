@@ -5,6 +5,26 @@ import 'package:conest/src/conversation_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('group text and filename stay separate across search pages', () {
+    final rows = [
+      ('early', 'январь 2', null),
+      ('split', 'ЯНВАРЬ', '2.pdf'),
+      ('file', 'other', '2-Январь.pdf'),
+      ('matching', 'январь 2', '2 январь'),
+      for (var i = 0; i < 62; i++) ('filler', 'unrelated', null),
+    ];
+    Iterable<String> ids(int limit) => searchTimeline(
+      rows,
+      '  ЯНВАРЬ  2 ',
+      limit: limit,
+      body: (row) => row.$2,
+      fileName: (row) => row.$3,
+    ).map((row) => row.$1);
+    expect(ids(64), ['matching', 'file', 'early']);
+    expect(ids(2), ['matching', 'file']);
+    expect(ids(0), isEmpty);
+  });
+
   test(
     'the native search mask preserves all row positions and forced hits',
     () {

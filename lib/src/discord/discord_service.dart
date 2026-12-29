@@ -46,7 +46,9 @@ class DiscordService extends ChangeNotifier {
       (supported ||
           (canConnect != null &&
               DiscordDirectory.available &&
-              (accounts.signedIn || readAccount() == null)));
+              (accounts.signedIn ||
+                  accounts.saved.isNotEmpty ||
+                  readAccount() == null)));
   Object? get standaloneIncarnation =>
       client ?? (accounts.signedIn ? oauth.selection : null);
   final Map<String, Object?>? Function() readAccount;

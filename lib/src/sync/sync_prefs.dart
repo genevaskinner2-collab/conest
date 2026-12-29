@@ -120,6 +120,73 @@ class OwnDeviceSyncPrefs {
     );
   }
 
+  /// Plan only a category edit. The implicit legacy choice survives a
+  /// no-op, including when a draft was changed and then changed back.
+  ({OwnDeviceSyncPrefs next, Set<SyncCategory> expanded, bool allowed})?
+  planCategories(
+    Map<SyncCategory, SyncAmount> choices, {
+    required bool shareSettings,
+    bool confirmed = false,
+  }) {
+    final next = OwnDeviceSyncPrefs(
+      mode: OwnDeviceSyncMode.custom,
+      categories: {...categories, ...choices},
+      windowDays: windowDays,
+      mobileData: mobileData,
+    );
+    final bits = SyncPolicyCore.categoryEdit(
+      _limits,
+      next._limits,
+      windowDays,
+      shareSettings: shareSettings,
+      confirmed: confirmed,
+    );
+    if (bits < 0 || bits > 8191) return null;
+    return (
+      next: bits & 63 == 0 ? this : next,
+      expanded: {
+        for (final category in SyncCategory.values)
+          if (bits & (64 << category.index) != 0) category,
+      },
+      allowed: bits & 4096 != 0,
+    );
+  }
+
+  /// Both dates must fit the selected window. Saturate before subtracting
+  /// to avoid overflow at the two extremes of the persisted date range.
+  bool allowsFile({
+    required bool saved,
+    required bool media,
+    required bool history,
+    required bool manual,
+    required DateTime descriptor,
+    required DateTime? message,
+    required DateTime Function() clock,
+  }) {
+    final category = media ? SyncCategory.media : SyncCategory.files;
+    final now = !manual && amount(category) == SyncAmount.recent
+        ? clock().microsecondsSinceEpoch
+        : null;
+    int age(DateTime? stamp) {
+      if (now == null || stamp == null) return 0;
+      final at = stamp.microsecondsSinceEpoch;
+      if (at >= now) return 0;
+      const oldest = 90 * Duration.microsecondsPerDay;
+      return at <= now - oldest ? oldest : now - at;
+    }
+
+    return SyncPolicyCore.fileAllowed(
+      _limits,
+      saved: saved,
+      media: media,
+      legacy: legacyDefaults,
+      history: history,
+      manual: manual,
+      descriptorUs: age(descriptor),
+      messageUs: age(message),
+    );
+  }
+
   SyncAmount amount(SyncCategory category) =>
       categories[category] ?? SyncAmount.off;
 

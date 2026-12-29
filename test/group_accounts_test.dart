@@ -250,6 +250,8 @@ void main() {
       // head that counts, the honest takeover is the group's head.
       expect(history.hasConflict, isFalse);
       expect(history.current!.id, o1.id);
+      expect(history.currentProof(proofId: thief.id), isNull);
+      expect(history.currentProof(proofId: r2.id)?.id, r2.id);
       // The thief resolves the fork and gives the group to carol.
       final resolution = await fx.record(
         owner: carol,

@@ -1,7 +1,76 @@
+import 'dart:io';
+import 'dart:math';
+
 import 'package:conest/src/notification_rules.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'notifications respect sender visibility even when mentions are enabled',
+    () {
+      NotificationContent content(
+        int preview, {
+        bool muted = false,
+        bool focused = false,
+        bool mention = true,
+      }) => notificationContent(
+        enabled: true,
+        muted: muted,
+        focused: focused,
+        group: true,
+        mentionsOnly: true,
+        mentioned: mention,
+        preview: preview,
+      );
+      expect(content(0), NotificationContent.full);
+      expect(content(1), NotificationContent.sender);
+      expect(content(2), NotificationContent.generic);
+      expect(content(3), NotificationContent.skip);
+      expect(content(0, muted: true), NotificationContent.skip);
+      expect(content(0, focused: true), NotificationContent.skip);
+      expect(content(0, mention: false), NotificationContent.skip);
+      const sunday = QuietHours(enabled: true, days: {7});
+      expect(sunday.quietAt(DateTime.utc(2026, 10, 26, 6, 59)), isTrue);
+      expect(sunday.quietAt(DateTime.utc(2026, 10, 26, 7)), isFalse);
+    },
+  );
+
+  test('five visible inbound lines retain timeline order across batches', () {
+    final random = Random(783);
+    final rows = List.generate(1300, (i) => i)..shuffle(random);
+    final result = notificationTail<int>(
+      rows,
+      (i) =>
+          (created: -i, lamport: i, outbound: i % 7 == 1, visible: i % 5 != 2),
+    );
+    final expected = Platform.environment['CONEST_NOTIFICATION_NATIVE'];
+    if (expected != null) expect(result != null, expected == '1');
+    if (result == null) return;
+    final visible = rows.where((i) => i % 7 != 1 && i % 5 != 2).toList()
+      ..sort();
+    expect(result.through, 0);
+    expect(result.rows, visible.sublist(visible.length - 5));
+    expect(
+      notificationTail([
+        1,
+        1,
+      ], (i) => (created: i, lamport: null, outbound: false, visible: true)),
+      isNull,
+    );
+    expect(
+      notificationTail(
+        [1, 2],
+        (i) => (
+          created: i,
+          lamport: i == 1 ? 1 : null,
+          outbound: false,
+          visible: true,
+        ),
+      ),
+      isNull,
+    );
+  });
+
   test('quiet hours across midnight count from the day they start', () {
     // Weeknights only: Monday (1) to Friday (5), 22:00 to 07:00.
     const quiet = QuietHours(enabled: true, days: {1, 2, 3, 4, 5});

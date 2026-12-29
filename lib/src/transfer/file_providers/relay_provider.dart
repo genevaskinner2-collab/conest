@@ -2,6 +2,13 @@ part of '../../messenger_controller.dart';
 
 /// Sender-side upload progress is distinct from receiver-verified bytes.
 extension RelayCopyProgress on MessengerController {
+  /// Bytes authenticated and written back to the sender's private spool.
+  int? relayRecoveryVerifiedBytes(String id) {
+    final recovery = _recoveringRelaySpools[id];
+    if (_disposed || recovery == null || recovery.stopped) return null;
+    return recovery.verifiedBytes;
+  }
+
   int? relayCopyUploadedBytes(String id) {
     final left = _leftBlobs[id];
     if (left == null || !left.uploading) return null;
@@ -22,6 +29,139 @@ extension RelayCopyProgress on MessengerController {
 extension _RelayProvider on MessengerController {
   static final _expiries = Expando<RelayExpiryQueue>();
   static final _suspended = Expando<bool>();
+  static final _relayPermissions = Expando<Object>();
+
+  /// Registration belongs to the initiating profile and exact pinned
+  /// route. A token must reach durable storage before stores or file
+  /// uploads can use it, even when another vault write is in progress.
+  Future<void> _registerFileRelay(
+    PeerEndpoint relay, {
+    String? invite,
+    String? password,
+  }) async {
+    final owner = appModeOwner;
+    final me = _requireIdentity();
+    bool configured() =>
+        identity?.configuredRelays.any(
+          (r) => r.routeKey == relay.routeKey && r.path == relay.path,
+        ) ==
+        true;
+    final wasConfigured = configured();
+    bool live() =>
+        _fileRoutesActive &&
+        owner != null &&
+        identical(owner, appModeOwner) &&
+        me.deviceId == identity?.deviceId &&
+        me.accountId == identity?.accountId &&
+        me.signingPublicKeyBase64 == identity?.signingPublicKeyBase64 &&
+        (!wasConfigured || configured());
+    if (!live()) throw StateError('Relay registration cancelled.');
+    final hidden = isHiddenRouteProtocol(relay.protocol);
+    if (hidden) {
+      if (!wasConfigured || relay.path?.isNotEmpty != true) {
+        throw StateError('Hidden relay address is not configured.');
+      }
+      _registerHiddenRoute(relay);
+    }
+    final key = await _requireOperationalRelayPin(
+      relay,
+      refreshRegistration: false,
+    );
+    if (key == null) throw StateError('Relay identity is not known yet.');
+    final previous = _snapshot.relayTokens[key];
+    bool current() =>
+        live() &&
+        _pinnedIdentityKeyForRoute(relay) == key &&
+        _snapshot.relayTokens[key] == previous;
+    if (!current()) throw StateError('Relay registration cancelled.');
+    final token = await _relayClient.register(
+      host: relay.host,
+      port: relay.port,
+      protocol: hidden ? relay.protocol : PeerRouteProtocol.tcp,
+      expectedIdentityPublicKeyBase64: key,
+      accountSecret: base64Decode(
+        me.signingPrivateKeyBase64 ??
+            (throw StateError('This installation has no signing key.')),
+      ),
+      invite: invite,
+      password: password,
+      stillAllowed: current,
+    );
+    if (!current()) throw StateError('Relay registration cancelled.');
+    await _publishVaultDecision(
+      current: current,
+      apply: (source) =>
+          source.copyWith(relayTokens: {...source.relayTokens, key: token}),
+    );
+    if (!live() ||
+        _pinnedIdentityKeyForRoute(relay) != key ||
+        _snapshot.relayTokens[key] != token) {
+      throw StateError('Relay registration cancelled.');
+    }
+    RelayClient.setRelayTokens(_snapshot.relayTokens);
+    _wakeBlobWaiters();
+    notifyListeners();
+  }
+
+  /// A permission that was withdrawn and then granted again cannot revive
+  /// work from before the withdrawal. A fresh request rechecks the grant.
+  void _reviewRelayPermissions({String? peerId}) {
+    if (!_fileRoutesActive) return;
+    bool matches(String id) => peerId == null || id == peerId;
+    for (final id in _leavingBlobs) {
+      final state = _outboundAttachments[id];
+      if (state != null &&
+          matches(state.peerDeviceId) &&
+          !_mayLeaveBlobs(state.recipient, state.descriptor.sizeBytes)) {
+        _relayPermissions[state] = Object();
+      }
+    }
+    for (final recovery in _recoveringRelaySpools.values) {
+      if (!matches(recovery.peer)) continue;
+      final session = recovery.session;
+      final current = _relayContact(recovery.peer);
+      if (!_blobUploadAllowed ||
+          !identical(_transferSessionById(session.id), session) ||
+          current == null ||
+          !_transferRecipientMatches(session, current) ||
+          current.signingPublicKeyBase64 !=
+              session.relayBlobOffer?['peerSigningKey'] ||
+          !_relayPolicyAllows(current, session.attachment.sizeBytes)) {
+        recovery.stop();
+      }
+    }
+    for (final state in _inboundAttachments.values) {
+      if (state.blobRelays.isEmpty || !matches(state.peerDeviceId)) continue;
+      final before = state.sources.sources;
+      _refreshRelayProviders(state);
+      if (listEquals(before, state.sources.sources)) continue;
+      // Refill only after this settings turn has also applied automatic
+      // download limits and retired any unrelated carrier permissions.
+      scheduleMicrotask(() {
+        if (!_fileRoutesActive ||
+            !identical(_inboundAttachments[state.descriptor.id], state) ||
+            state.paused ||
+            state.finalizing ||
+            !state.accepted ||
+            state.awaitingAcceptance ||
+            state.recoverCheckpoint ||
+            state.partialPath == null) {
+          return;
+        }
+        final peer = _relayContact(state.peerDeviceId);
+        if (peer != null) _startInboundRequestWindow(state, peer);
+      });
+    }
+    if (peerId == null) {
+      _wakeBlobWaiters();
+    } else {
+      for (final id in _blobWaiters.keys.toList(growable: false)) {
+        if (_outboundAttachments[id]?.peerDeviceId == peerId) {
+          _blobWaiters.remove(id)?.call();
+        }
+      }
+    }
+  }
 
   bool get _fileRoutesActive =>
       !_disposed && conestActive && _suspended[this] != true;
@@ -120,10 +260,12 @@ extension _RelayProvider on MessengerController {
     _blobLeaveTimers.clear();
     _blobWaiters.clear();
     _blobAttempts.clear();
+    _relayTokenRefreshes.clear();
     _clearRelayExpiry();
     _barriers[this]?.retireAll();
     _leavingBlobs.clear();
     _leftBlobs.clear();
+    _stopRelayRecoveries();
     _recoveringRelaySpools.clear();
     for (final state in _outboundAttachments.values) {
       state.backgroundBlobCheck = null;
@@ -249,6 +391,11 @@ extension _RelayProvider on MessengerController {
     }, wait: delay);
   }
 
+  bool _relayCanCarryBlob(PeerEndpoint relay) =>
+      relay.kind == PeerRouteKind.relay &&
+      RelayClient.supportsSessionProtocol(relay.protocol) &&
+      (!isHiddenRouteProtocol(relay.protocol) || relay.path?.isNotEmpty == true);
+
   bool _relayReadAllowed(
     _InboundAttachmentState state,
     String route,
@@ -260,6 +407,7 @@ extension _RelayProvider on MessengerController {
         !state.fromOwnDevice &&
         state.blobs?.expired(route, _now().millisecondsSinceEpoch) == false &&
         bound != null &&
+        _relayCanCarryBlob(bound.endpoint) &&
         bound.pin.isNotEmpty &&
         bound.endpoint.routeKey == route &&
         _pinnedIdentityKeyForRoute(bound.endpoint) == bound.pin &&
@@ -288,6 +436,57 @@ extension _RelayProvider on MessengerController {
       );
       if (released.isNotEmpty) state.requestedInFlight.removeAll(released);
     }
+  }
+
+  /// A carrier-only registry does not imply a file path. For example, an
+  /// automatic Tor policy cannot send blocks through a Matrix adapter.
+  bool _hasAllowedFileRoute(ContactRecord contact, int sizeBytes) {
+    final policies = _contentPolicies(
+      contact,
+      contentClassOfEnvelope(
+        'attachment_chunk_request',
+        fileSizeBytes: sizeBytes,
+      ),
+    );
+    final registry = _transportRegistry;
+    if (registry != null) {
+      for (final adapter in registry.adapters) {
+        final policy = policies[adapter.kind];
+        if (adapter.kind.carriesBulk &&
+            (policy == TransportPolicy.automatic ||
+                policy == TransportPolicy.preferred)) {
+          return true;
+        }
+      }
+    }
+    final effective = _effectiveTransports(contact);
+    return _candidateRoutesForContact(contact).any(
+      (route) => _legacyRouteAllowed(route, effective, policies),
+    );
+  }
+
+  /// The ordinary peer may have no route capable of carrying blocks.
+  /// Once the current policy and descriptor have admitted a provider,
+  /// restart the watchdog cancelled when that peer route disappeared.
+  bool _resumeInboundSourceWindow(
+    _InboundAttachmentState state,
+    ContactRecord sender,
+  ) {
+    if (!_fileRoutesActive || state.finalizing || state.retryFinalCheckpoint) {
+      return false;
+    }
+    if (!state.sources.hasProviderRoute &&
+        !_hasAllowedFileRoute(
+          _relayContact(state.peerDeviceId) ?? sender,
+          state.descriptor.sizeBytes,
+        )) {
+      return false;
+    }
+    state.noFileRoute = false;
+    final id = state.descriptor.id;
+    _setTransferSessionState(id, TransferState.reconnecting);
+    _scheduleAttachmentRetry(id);
+    return true;
   }
 
   Future<void> _fetchBlobBlock(
@@ -355,9 +554,12 @@ extension _RelayProvider on MessengerController {
           ) +
           16;
       awaitingRelay = true;
+      _registerHiddenRoute(relay);
       final bytes = await lease.wait(
         Future<Uint8List>.sync(
           () => _relayClient.getBlob(
+            stillAllowed: current,
+            cancelled: lease.cancelled,
             host: relay.host,
             port: relay.port,
             protocol: relay.protocol,
@@ -456,6 +658,7 @@ extension _RelayProvider on MessengerController {
       final pauseTurn = state.pauseTurn;
       final peerPauseTurn = state.peerPauseTurn;
       final network = _blockNetwork;
+      final permission = _relayPermissions[state];
       try {
         await _uploadRelayCopy(contact, state, midTransfer: midTransfer);
       } on TransportSendCancelled {
@@ -473,7 +676,9 @@ extension _RelayProvider on MessengerController {
       // resume by the full backoff interval.
       if (state.paused ||
           !identical(network, _blockNetwork) ||
+          !identical(permission, _relayPermissions[state]) ||
           !_blobUploadAllowed ||
+          !_mayLeaveBlobs(contact, descriptor.sizeBytes) ||
           state.pauseTurn != pauseTurn ||
           state.peerPauseTurn != peerPauseTurn) {
         check();
@@ -493,12 +698,7 @@ extension _RelayProvider on MessengerController {
       state.backgroundBlobCheck = null;
       _blobLeaveTimers.remove(id)?.cancel();
       _blobWaiters.remove(id);
-      if (_hasRelayCopy(id) ||
-          _leavingBlobs.contains(id) ||
-          identity?.configuredRelays.any(
-                (r) => _registeredSpoolPin(r) != null,
-              ) !=
-              true) {
+      if (_hasRelayCopy(id) || _leavingBlobs.contains(id)) {
         return;
       }
       final last = state.lastChunkAt ?? state.activatedAt;
@@ -506,7 +706,14 @@ extension _RelayProvider on MessengerController {
       final plan = ProviderCoordinator.relayDispatch(
         total: descriptor.effectiveChunkCount,
         served: state.servedBlocks.length,
-        blocked: state.paused || !_blobUploadAllowed,
+        blocked:
+            state.paused ||
+            !_blobUploadAllowed ||
+            !_mayLeaveBlobs(contact, descriptor.sizeBytes) ||
+            identity?.configuredRelays.any(
+                  (r) => _registeredSpoolPin(r) != null,
+                ) !=
+                true,
         idle: last == null ? stall : DateTime.now().toUtc().difference(last),
         stall: stall,
       );
@@ -534,6 +741,127 @@ extension _RelayProvider on MessengerController {
     );
   }
 
+  bool _registeredRelayRoute(LeftBlobs left, String route) {
+    final relay = left.relays[route];
+    return relay != null &&
+        relay.endpoint.routeKey == route &&
+        !left.expired(route, _now().millisecondsSinceEpoch) &&
+        _registeredSpoolPin(relay.endpoint) == relay.key &&
+        identity?.configuredRelays.any(
+              (r) => r.routeKey == route && r.path == relay.endpoint.path,
+            ) ==
+            true;
+  }
+
+  Future<void> _sendRelayAnnouncement(
+    ContactRecord contact,
+    BlobAnnouncement announcement,
+    bool Function() permitted,
+  ) async {
+    void check() {
+      if (!permitted()) {
+        throw const TransportSendCancelled('Relay copy authorization changed.');
+      }
+    }
+
+    check();
+    final me = _requireIdentity();
+    final envelope = await _crypto.encryptPayloadEnvelope(
+      kind: 'attachment_blobs',
+      messageId: _randomId('ablob'),
+      conversationId: _crypto.conversationIdFor(contact.deviceId),
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: contact.deviceId,
+      contact: contact,
+      plaintext: jsonEncode(announcement.toJson()),
+    );
+    check();
+    await _deliverToContact(
+      contact: contact,
+      recipientDeviceId: contact.deviceId,
+      envelope: envelope,
+      beforeHandoff: check,
+    );
+  }
+
+  /// An ordinary offer contains no relay read secret. Retry both control
+  /// messages together while the original encrypted blocks still exist.
+  Future<void> _repeatRelayAnnouncement(
+    ContactRecord contact,
+    _OutboundAttachmentState state,
+  ) async {
+    final id = state.descriptor.id;
+    final left = _leftBlobs[id];
+    final prior = left?.announcement;
+    if (left == null ||
+        prior == null ||
+        prior.attachmentId != id ||
+        left.uploading ||
+        left.peerDeviceId != contact.deviceId ||
+        !_leavingBlobs.add(id)) {
+      return;
+    }
+    final owner = _contactApprovalGeneration;
+    final network = _blockNetwork;
+    final permission = _relayPermissions[state];
+    final pauseTurn = state.pauseTurn;
+    final peerPauseTurn = state.peerPauseTurn;
+    try {
+      bool available(String route) =>
+          left.uploads.containsKey(route) && _registeredRelayRoute(left, route);
+      final routes = prior.relays.where(available).toList(growable: false);
+      if (routes.isEmpty) return;
+      bool permitted() {
+        if (!_fileRoutesActive ||
+            !identical(owner, _contactApprovalGeneration) ||
+            !identical(network, _blockNetwork) ||
+            !identical(permission, _relayPermissions[state]) ||
+            !identical(_outboundAttachments[id], state) ||
+            !identical(_leftBlobs[id], left) ||
+            !_isActiveOutbound(contact.deviceId, id) ||
+            !state.relayCopyAnnounced ||
+            state.paused ||
+            state.pauseTurn != pauseTurn ||
+            state.peerPauseTurn != peerPauseTurn ||
+            _networkCostClass == NetworkCostClass.offline ||
+            !routes.every(available)) {
+          return false;
+        }
+        final current = _acceptedFileRecipient(state.recipient);
+        return current != null &&
+            current.sameRecipientAs(contact) &&
+            current.featureCapabilities.contains(
+              ApplicationCapability.relayBlobAttachmentsV1,
+            ) &&
+            _relayPolicyAllows(current, state.descriptor.sizeBytes);
+      }
+
+      await _sendRelayAnnouncement(
+        contact,
+        BlobAnnouncement(
+          attachmentId: id,
+          relays: routes,
+          relayExpiryMs: left.expiryFor(routes),
+          blobHashes: prior.blobHashes,
+          plainHashes: prior.plainHashes,
+          readSecret: prior.readSecret,
+        ),
+        permitted,
+      );
+    } on TransportSendCancelled {
+      // The control retry owns no file blocks or additional timer.
+    } catch (error) {
+      if (identical(owner, _contactApprovalGeneration) && !_disposed) {
+        appendDebugLog('Relay copy reminder failed: ${error.runtimeType}');
+      }
+    } finally {
+      if (identical(owner, _contactApprovalGeneration)) {
+        _leavingBlobs.remove(id);
+      }
+    }
+  }
+
   Future<void> _uploadRelayCopy(
     ContactRecord contact,
     _OutboundAttachmentState state, {
@@ -543,6 +871,7 @@ extension _RelayProvider on MessengerController {
     final id = descriptor.id;
     final owner = _contactApprovalGeneration;
     final network = _blockNetwork;
+    final permission = _relayPermissions[state];
     final pauseTurn = state.pauseTurn;
     final peerPauseTurn = state.peerPauseTurn;
     bool attached() =>
@@ -552,6 +881,7 @@ extension _RelayProvider on MessengerController {
     bool authorized() {
       if (!attached() ||
           !identical(network, _blockNetwork) ||
+          !identical(permission, _relayPermissions[state]) ||
           state.paused ||
           state.pauseTurn != pauseTurn ||
           state.peerPauseTurn != peerPauseTurn ||
@@ -577,6 +907,7 @@ extension _RelayProvider on MessengerController {
     }
     LeftBlobs? left;
     LeftBlobs? previous;
+    Future<bool>? outstanding;
     final startedAt = DateTime.now().toUtc();
     var announced = false;
     try {
@@ -614,23 +945,27 @@ extension _RelayProvider on MessengerController {
       bool receiverBack() => midTransfer
           ? (state.lastChunkAt?.isAfter(startedAt) ?? false)
           : state.servedBlocks.isNotEmpty;
+      var overlapFailed = false;
       bool permitted() =>
-          identical(_leftBlobs[id], leftNow) && !receiverBack() && authorized();
-      bool registered(PeerEndpoint relay) {
-        final pin = relays[relay];
-        return pin != null &&
-            !leftNow.expired(relay.routeKey, _now().millisecondsSinceEpoch) &&
-            _snapshot.relayTokens[pin] != null &&
-            _pinnedIdentityKeyForRoute(relay) == pin &&
-            (identity?.configuredRelays.any(
-                  (r) => r.routeKey == relay.routeKey && r.path == relay.path,
-                ) ??
-                false);
-      }
+          !overlapFailed &&
+          identical(_leftBlobs[id], leftNow) &&
+          !receiverBack() &&
+          authorized();
+      bool registered(PeerEndpoint relay) =>
+          _registeredRelayRoute(leftNow, relay.routeKey);
 
       final blobHashes = <String>[];
       final plainHashes = <Uint8List>[];
       final working = plan.primaries.toSet();
+      void advanced(int count) {
+        leftNow.uploadedBytes = min(
+          count * descriptor.chunkSize,
+          descriptor.sizeBytes,
+        );
+        _noteTransferMoved();
+        if (_appInForeground) _scheduleTransferVisualUpdate();
+      }
+
       for (var index = 0; index < descriptor.effectiveChunkCount; index++) {
         // Stops when the receiver started after all, or the network or
         // energy state no longer allows it.
@@ -641,13 +976,16 @@ extension _RelayProvider on MessengerController {
         final name = blobHashOf(block.ciphertext);
         blobHashes.add(name);
         plainHashes.add(block.hash);
-        Future<bool> put(PeerEndpoint relay) async {
+        Future<bool> put(PeerEndpoint relay, {bool overlapping = false}) async {
+          var accepted = false;
           try {
             // Reading and encrypting the chunk can outlive a permission
             // change. Recheck after those awaits and before each upload.
             if (!permitted() || !registered(relay)) return false;
+            _registerHiddenRoute(relay);
             leftNow.note(relay.routeKey, name);
-            return await _relayClient.putBlob(
+            accepted = await _relayClient.putBlob(
+              stillAllowed: () => permitted() && registered(relay),
               host: relay.host,
               port: relay.port,
               protocol: relay.protocol,
@@ -662,11 +1000,16 @@ extension _RelayProvider on MessengerController {
               },
               expectedIdentityPublicKeyBase64: relays[relay],
             );
+            return accepted;
           } catch (error) {
             appendDebugLog(
               'Blob upload to ${relay.label} failed: ${error.runtimeType}',
             );
             return false;
+          } finally {
+            // A refused piece can settle while the next block is being
+            // prepared. Do not start another PUT for that failed copy.
+            if (overlapping && !accepted) overlapFailed = true;
           }
         }
 
@@ -678,14 +1021,35 @@ extension _RelayProvider on MessengerController {
           return spare != null && await put(spare) ? spare : null;
         }
 
-        // At most two pinned destinations share this immutable block. Keep
-        // just one block live and drain all started PUTs before cleanup.
+        // The first piece probes each destination, including alias
+        // fallback. Once a single destination has accepted it, the two
+        // slots can carry adjacent blocks on the same encrypted session.
+        // File reads stay ordered and only an accepted prefix is visible.
         final window = ProviderCoordinator.plan(
-          sealedBytes: block.ciphertext.length,
+          sealedBytes: descriptor.chunkSize + 16,
           remainingMs: 60000,
-          slots: _currentEnergyBudget.hedgedBlocks ? working.length : 1,
+          slots: _currentEnergyBudget.hedgedBlocks ? 2 : 1,
         );
         if (window == null) return;
+        if (index > 0 && working.length == 1) {
+          final prior = outstanding;
+          if (window.pieces > 1) {
+            outstanding = put(working.first, overlapping: true);
+            if (prior != null) {
+              if (!await prior || !permitted()) return;
+              advanced(index);
+            }
+            continue;
+          }
+          if (prior != null) {
+            outstanding = null;
+            if (!await prior || !permitted()) return;
+            advanced(index);
+          }
+          if (!await put(working.first) || !permitted()) return;
+          advanced(index + 1);
+          continue;
+        }
         final targets = working.toList();
         for (var start = 0; start < targets.length; start += window.pieces) {
           if (!permitted()) return;
@@ -702,12 +1066,13 @@ extension _RelayProvider on MessengerController {
           }
         }
         if (working.isEmpty || !permitted()) return;
-        leftNow.uploadedBytes = min(
-          (index + 1) * descriptor.chunkSize,
-          descriptor.sizeBytes,
-        );
-        _noteTransferMoved();
-        if (_appInForeground) _scheduleTransferVisualUpdate();
+        advanced(index + 1);
+      }
+      if (outstanding != null) {
+        final last = outstanding;
+        outstanding = null;
+        if (!await last || !permitted()) return;
+        advanced(descriptor.effectiveChunkCount);
       }
       working.retainWhere(registered);
       if (!permitted() || working.isEmpty) return;
@@ -719,32 +1084,11 @@ extension _RelayProvider on MessengerController {
         plainHashes: plainHashes,
         readSecret: readSecret,
       );
-      final envelope = await _crypto.encryptPayloadEnvelope(
-        kind: 'attachment_blobs',
-        messageId: _randomId('ablob'),
-        conversationId: _crypto.conversationIdFor(contact.deviceId),
-        senderAccountId: me.accountId,
-        senderDeviceId: me.deviceId,
-        recipientDeviceId: contact.deviceId,
-        contact: contact,
-        plaintext: jsonEncode(announcement.toJson()),
-      );
       bool mayAnnounce() => permitted() && working.every(registered);
-      if (!mayAnnounce()) return;
-      await _deliverToContact(
-        contact: contact,
-        recipientDeviceId: contact.deviceId,
-        envelope: envelope,
-        beforeHandoff: () {
-          if (!mayAnnounce()) {
-            throw const TransportSendCancelled(
-              'Relay copy authorization changed.',
-            );
-          }
-        },
-      );
+      await _sendRelayAnnouncement(contact, announcement, mayAnnounce);
       if (attached() && identical(_leftBlobs[id], leftNow)) {
         announced = true;
+        leftNow.announcement = announcement;
         final partial = leftNow.takePartial(announcement.relays.toSet());
         partial.preserve(previous);
         if (partial.uploads.isNotEmpty) {
@@ -757,6 +1101,9 @@ extension _RelayProvider on MessengerController {
       // The next relay opportunity can start a fresh upload.
       return;
     } finally {
+      // A cancelled reader or failed older PUT may leave one request on
+      // the wire. No corresponding DELETE is safe until that request ends.
+      if (outstanding != null) await outstanding;
       if (identical(owner, _contactApprovalGeneration)) {
         _leavingBlobs.remove(id);
       }
@@ -818,21 +1165,14 @@ extension _RelayProvider on MessengerController {
     for (final (routeKey, hashes) in todo) {
       final relay = left.relays[routeKey];
       if (relay == null || relay.endpoint.routeKey != routeKey) continue;
+      bool permitted() => current() && _registeredRelayRoute(left, routeKey);
       for (var start = 0; start < hashes.length; start += 64) {
-        if (!current()) return skipped;
-        if (left.expired(routeKey, _now().millisecondsSinceEpoch) ||
-            _snapshot.relayTokens[relay.key] == null ||
-            _pinnedIdentityKeyForRoute(relay.endpoint) != relay.key ||
-            identity?.configuredRelays.any(
-                  (r) =>
-                      r.routeKey == routeKey && r.path == relay.endpoint.path,
-                ) !=
-                true) {
-          break;
-        }
+        if (!permitted()) break;
         try {
           final batch = hashes.sublist(start, min(start + 64, hashes.length));
+          _registerHiddenRoute(relay.endpoint);
           final busy = await _relayClient.deleteBlobs(
+            stillAllowed: permitted,
             host: relay.endpoint.host,
             port: relay.endpoint.port,
             protocol: relay.endpoint.protocol,

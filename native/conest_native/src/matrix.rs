@@ -6,6 +6,9 @@
 //! queueing the command. The SDK store keeps sessions, sync position and
 //! encryption keys; Dart owns only the access token copy in its vault.
 
+mod departure;
+mod direct;
+mod direct_pair;
 mod draft;
 mod event_queue;
 mod outbound;
@@ -14,6 +17,7 @@ mod room_address;
 mod room_order;
 mod sync_task;
 mod typing;
+mod upload;
 
 use self::event_queue::{EventQueue, SessionNotice, watch_session};
 use self::sync_task::SyncTask;
@@ -47,7 +51,7 @@ use matrix_sdk::{
     ruma::{
         OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, TransactionId, UInt,
         api::client::{
-            receipt::create_receipt::v3::ReceiptType,
+            membership::leave_room, receipt::create_receipt::v3::ReceiptType,
             to_device::send_event_to_device::v3::Request as ToDeviceRequest, uiaa,
         },
         events::{
@@ -469,14 +473,7 @@ fn install(
             if own == Some(&*event.sender) || own != Some(&*content.to) {
                 return;
             }
-            let sender = event.sender.to_string();
-            let direct_with_sender = room.is_direct().await.unwrap_or(false)
-                && room.joined_members_count() <= 2
-                && room
-                    .direct_targets()
-                    .iter()
-                    .any(|target| target.to_string() == sender);
-            if !direct_with_sender {
+            if !scope.current() || !direct::pair(&room, &event.sender).await.unwrap_or(false) {
                 return;
             }
             let open = client
@@ -644,12 +641,71 @@ async fn change_room_priority(scope: ClientScope, request: &Value) -> Result<Val
     Ok(json!({}))
 }
 
+async fn leave_selected(scope: ClientScope, op: &str, request: &Value) -> Result<Value> {
+    let client = scope.client()?;
+    let room = room(&client, request)?;
+    let declining = op == "leave";
+    let action = if declining {
+        // A pending decline must not remove a membership accepted elsewhere.
+        if room.state() != RoomState::Invited {
+            return Err(anyhow!("Matrix invitation changed"));
+        }
+        leave_room::v3::Request::new(room.room_id().to_owned())
+    } else {
+        let own = room
+            .get_member_no_sync(room.own_user_id())
+            .await?
+            .context("Matrix membership not loaded")?;
+        if room.state() != RoomState::Joined || own.membership() != &MembershipState::Join {
+            return Err(anyhow!("Matrix room is no longer joined"));
+        }
+        let membership = own
+            .event()
+            .event_id()
+            .context("missing Matrix membership event")?;
+        let current = departure::review(
+            room.room_id(),
+            room.own_user_id(),
+            membership,
+            room.is_public(),
+            room.joined_members_count(),
+        );
+        if op == "review_leave" {
+            return Ok(current);
+        }
+        departure::confirmed(room.room_id(), &current, &request["review"])
+            .context("Matrix room changed since confirmation")?
+    };
+
+    // Room::leave in the pinned SDK follows predecessor links recursively.
+    // Send to exactly one room and let our existing sync apply the result.
+    let mut changes = room.subscribe_info();
+    scope.require()?;
+    client.send(action).await?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !matches!(room.state(), RoomState::Left | RoomState::Banned) {
+            scope.require()?;
+            changes.next().await.context("Matrix room closed")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("Matrix leave submitted, waiting for sync")??;
+    scope.require()?;
+    if declining && room.state() == RoomState::Left {
+        // Preserve the SDK's existing invite-decline cleanup. A previously
+        // joined room, in contrast, is never forgotten on leave.
+        let _ = room.forget().await;
+    }
+    Ok(json!({}))
+}
+
 async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
     let counts = room.unread_notification_counts();
     json!({
         "roomId": room.room_id().to_string(),
         "name": room.display_name().await.map(|name| name.to_string()).unwrap_or_default(),
-        "direct": room.is_direct().await.unwrap_or(false),
+        "direct": if invited { room.is_direct().await.unwrap_or(false) } else { direct::candidate(room) },
         "encrypted": room.encryption_state().is_encrypted(),
         "invited": invited,
         "priority": room_order::Priority::from_tags(room.is_favourite(), room.is_low_priority()).label(),
@@ -770,7 +826,9 @@ async fn run(
             let _owner = scope.guard()?;
             let client = client()?;
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
-            Ok(json!({"messageCommands":1, "privateRooms":1, "localDrafts":1}))
+            Ok(
+                json!({"messageCommands":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
+            )
         }
         "stop_sync" => {
             let _owner = scope.guard()?;
@@ -856,9 +914,23 @@ async fn run(
             }))
         }
         "send_file" => {
-            let room = room(&scope.client()?, request)?;
-            let data = tokio::fs::read(text(request, "path")?).await?;
+            let client = scope.client()?;
+            let room = room(&client, request)?;
+            if room.state() != RoomState::Joined {
+                return Err(anyhow!("Matrix room is no longer joined"));
+            }
+            // The SDK also checks this cached limit at upload, after it has
+            // encrypted the whole file. Refuse oversize inputs before reading.
+            let limit = client.load_or_fetch_max_upload_size().await?;
             scope.require()?;
+            let path = text(request, "path")?.to_owned();
+            let data =
+                tokio::task::spawn_blocking(move || upload::read(Path::new(&path), limit.into()))
+                    .await??;
+            scope.require()?;
+            if room.state() != RoomState::Joined {
+                return Err(anyhow!("Matrix room is no longer joined"));
+            }
             let mime: mime::Mime = request["mimeType"]
                 .as_str()
                 .unwrap_or("application/octet-stream")
@@ -1008,8 +1080,7 @@ async fn run(
             Ok(json!({"flowId": flow_id}))
         }
         "verify_user" => {
-            // Verify another user (in a direct chat with them, created if
-            // needed), as Element X does.
+            // The verification request must stay in the selected private chat.
             let client = scope.client()?;
             let user_id: OwnedUserId = text(request, "userId")?.parse()?;
             let identity = match client.encryption().get_user_identity(&user_id).await? {
@@ -1018,7 +1089,11 @@ async fn run(
                 None => client.encryption().request_user_identity(&user_id).await?,
             }
             .context("this user has not set up cross-signing yet")?;
+            let selected = direct::verification_room(scope, &user_id, request).await?;
             let request = identity.request_verification().await?;
+            if request.room_id() != Some(selected.room_id()) {
+                return Err(anyhow!("Matrix verification room changed"));
+            }
             let flow_id = request.flow_id().to_owned();
             scope.watch(watch_request(scope, request));
             Ok(json!({"flowId": flow_id}))
@@ -1037,12 +1112,14 @@ async fn run(
         }
         "verification_accept" => {
             let request = verification_request(scope, request).await?;
+            direct::check_verification(scope, request.other_user_id(), request.room_id()).await?;
             request.accept().await?;
             scope.watch(watch_request(scope, request));
             Ok(json!({}))
         }
         "verification_start_sas" => {
             let request = verification_request(scope, request).await?;
+            direct::check_verification(scope, request.other_user_id(), request.room_id()).await?;
             // The request's watcher follows the comparison from here.
             request
                 .start_sas()
@@ -1063,6 +1140,7 @@ async fn run(
                 return Err(anyhow!("not an emoji verification"));
             };
             if op == "verification_confirm" {
+                direct::check_verification(scope, sas.other_user_id(), sas.room_id()).await?;
                 sas.confirm().await?;
             } else {
                 sas.mismatch().await?;
@@ -1098,38 +1176,10 @@ async fn run(
             room(&scope.client()?, request)?.join().await?;
             Ok(json!({}))
         }
-        "leave" => {
-            room(&scope.client()?, request)?.leave().await?;
-            Ok(json!({}))
-        }
-        "create_dm" => {
-            // Reuses the direct chat with this user when there is one, as
-            // other Matrix apps do, instead of opening another room.
-            let user_id: OwnedUserId = text(request, "userId")?.parse()?;
-            let client = scope.client()?;
-            let mut existing = None;
-            if let Some(room) = client.get_dm_room(&user_id) {
-                // Only a chat both sides are still in: a message to a DM the
-                // other person left would never reach them.
-                let theirs = room.get_member_no_sync(&user_id).await?;
-                let they_are_in = theirs.is_some_and(|member| {
-                    matches!(
-                        member.membership(),
-                        MembershipState::Join | MembershipState::Invite
-                    )
-                });
-                if room.state() == RoomState::Joined && they_are_in {
-                    existing = Some(room);
-                }
-            }
-            scope.require()?;
-            let room = match existing {
-                Some(room) => room,
-                None => client.create_dm(&user_id).await?,
-            };
-            scope.require()?;
-            Ok(json!({"roomId": room.room_id().to_string()}))
-        }
+        "leave" | "review_leave" | "leave_joined" => leave_selected(scope, op, request).await,
+        "create_dm" => direct::open(scope, request, false).await,
+        "prepare_direct" => direct::open(scope, request, true).await,
+        "send_direct" => direct::send(scope, request).await,
         "logout" => {
             // The local session goes only once the server has revoked it;
             // otherwise the caller still holds a token it can retry with.
@@ -1501,6 +1551,10 @@ mod tests {
             "draft_read",
             "draft_write",
             "create_dm",
+            "review_leave",
+            "leave_joined",
+            "prepare_direct",
+            "send_direct",
         ] {
             assert!(
                 empty

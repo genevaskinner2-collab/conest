@@ -152,3 +152,30 @@ mod tests {
         }
     }
 }
+
+/// Two bits per route. Gate bits are device LAN, contact LAN, device
+/// online and contact online. The upper two result bits stay clear.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_transport_plan_v1(
+    count: u32,
+    eligible: u32,
+    online: u32,
+    lan: u32,
+    device: u64,
+    contact: u64,
+    gates: u32,
+) -> i64 {
+    if gates > 15 {
+        return -1;
+    }
+    conest_core::adaptation::TransportPlan {
+        count,
+        eligible,
+        online,
+        lan,
+        device,
+        contact,
+    }
+    .resolve(gates & 3 == 3, gates & 12 == 12)
+    .map_or(-1, |bits| bits as i64)
+}

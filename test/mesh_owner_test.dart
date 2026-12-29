@@ -62,6 +62,35 @@ void main() {
     }
   });
 
+  test('M45 only a live SDK device can refresh a private carrier login', () {
+    final native = Platform.environment['CONEST_MESH_SESSION_NATIVE'];
+    if (native != null) expect(MeshOwner.isSessionNative, native == '1');
+    for (final carrier in SessionCarrier.values) {
+      for (var flags = 0; flags < 32; flags++) {
+        final sdk = flags & 16 != 0;
+        final local = flags & 4 != 0 && !sdk;
+        final server = flags & 8 != 0;
+        final allowed = switch (carrier) {
+          SessionCarrier.xmpp => local,
+          SessionCarrier.matrix => server && (sdk || local),
+          SessionCarrier.email => server && local,
+        };
+        expect(
+          MeshOwner.sessionCurrent(
+            carrier,
+            samePrincipal: flags & 1 != 0,
+            sameDevice: flags & 2 != 0,
+            sameLogin: flags & 4 != 0,
+            sameServer: server,
+            sdkOwned: sdk,
+          ),
+          flags & 3 == 3 && allowed,
+          reason: '$carrier flags=$flags',
+        );
+      }
+    }
+  });
+
   test('M45 retirement distinguishes login changes from sync progress', () {
     final expected = Platform.environment['CONEST_MESH_RETIRE_NATIVE'];
     if (expected != null) expect(MeshOwner.isRetireNative, expected == '1');

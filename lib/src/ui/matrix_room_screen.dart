@@ -1,5 +1,6 @@
 import '../app_locales.dart';
 import 'forwarding.dart';
+import 'file_metadata_consent.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -9,12 +10,14 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../conest_theme.dart';
+import '../matrix_history_search.dart';
 import '../matrix_media.dart';
 import '../matrix_service.dart';
 import '../matrix_timeline.dart';
 import '../network_errors.dart';
 import '../chat/matrix_message_actions.dart';
 import '../chat/message_action.dart';
+import 'matrix_history_screen.dart';
 import 'matrix_room_details.dart';
 import 'matrix_typing_status.dart';
 import 'matrix_verification_dialog.dart';
@@ -26,6 +29,13 @@ import 'route_visibility.dart';
 
 String _mediaFailure(BuildContext context, Object error) {
   final labels = l10nOf(context);
+  final limit = RegExp(
+    r'M_CONEST_UPLOAD_LIMIT ([0-9]{1,16})\b',
+  ).firstMatch('$error')?.group(1);
+  if (limit != null) {
+    final mb = int.parse(limit) / 1000000;
+    return labels.uiFileIsLargerThanTheAF488F(mb.toString());
+  }
   return isTransientNetworkError(error)
       ? labels.uiServerNotReached62FED2
       : labels.uiUnavailable2C9C1F;
@@ -374,7 +384,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
   MatrixRoomDraft? _draft;
   bool _draftProblem = false;
   String? _beforeEdit;
-  DialogRoute<bool>? _details;
+  Route<Object>? _roomDialog;
+  bool _leaving = false;
   String? _lastRead;
   late MatrixClientService _boundClient;
   Object? _boundSession;
@@ -395,6 +406,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
   bool _canAct(Object generation) =>
       mounted &&
+      !_leaving &&
       identical(generation, _viewGeneration) &&
       _currentView &&
       allContainingRoutesCurrent(context) &&
@@ -402,7 +414,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
   void _clearOldScope() {
     _viewGeneration = Object();
-    _closeDetails();
+    _leaving = false;
+    _closeRoomDialog();
     _draft?.close();
     _draft = null;
     _draftProblem = false;
@@ -433,11 +446,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
 
   /// The other person of a direct chat, and whether they are verified.
   String? get _partner {
-    final room = _client.room(widget.roomId);
-    if (room == null || !room.direct || room.directTargets.length != 1) {
-      return null;
-    }
-    return room.directTargets.single;
+    final partner = _client.room(widget.roomId)?.directPartner;
+    return partner == _client.userId ? null : partner;
   }
 
   ({bool verified, bool crossSigning})? _partnerState;
@@ -480,7 +490,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         identical(room, client.roomIncarnation(widget.roomId)) &&
         _partner == partner;
     try {
-      final flowId = await client.verifyUser(partner);
+      final flowId = await client.verifyUser(partner, roomId: widget.roomId);
       if (!mounted || !samePartner()) return;
       await showDialog<void>(
         context: context,
@@ -579,7 +589,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     WidgetsBinding.instance.removeObserver(this);
     _scroll.removeListener(_scheduleRead);
     _boundClient.removeListener(_changed);
-    _closeDetails();
+    _closeRoomDialog();
     _draft?.close();
     _composer.dispose();
     _scroll.dispose();
@@ -756,16 +766,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         await client.join(roomId);
       } else {
         await client.leave(roomId);
-        // A successful leave retires this view before the future completes.
-        if (mounted &&
-            _retired &&
-            identical(_client, client) &&
-            widget.roomId == roomId &&
-            identical(client.sessionIncarnation, session) &&
-            client.room(roomId) == null &&
-            allContainingRoutesCurrent(context)) {
-          Navigator.of(context).pop();
-        }
+        _popAfterLeave(client, roomId, session);
       }
     } catch (error) {
       if (mounted && identical(generation, _viewGeneration)) {
@@ -866,12 +867,44 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         canForwardToConest: forwardTextToConest != null,
       );
 
+  Future<bool> _confirmMetadata(
+    Object generation,
+    String name,
+    bool partial,
+  ) async {
+    if (!_canAct(generation) || _roomDialog != null) return false;
+    final dialog = DialogRoute<bool>(
+      context: context,
+      builder: (_) =>
+          FileMetadataConsentDialog(fileName: name, partial: partial),
+    );
+    // Keep sends locked, but do not animate an upload behind a prompt
+    // that may remain open indefinitely.
+    setState(() => _roomDialog = dialog);
+    try {
+      final consent = await Navigator.of(
+        context,
+        rootNavigator: true,
+      ).push(dialog);
+      return consent == true && _canAct(generation);
+    } finally {
+      if (mounted && identical(_roomDialog, dialog)) {
+        setState(() => _roomDialog = null);
+      }
+    }
+  }
+
   Future<void> _attach(Object generation) async {
     if (_sending || !_canAct(generation)) return;
     final client = _client;
     final roomId = widget.roomId;
-    bool current() =>
-        _canAct(generation) && client.room(roomId)?.invited == false;
+    bool current() {
+      final state = WidgetsBinding.instance.lifecycleState;
+      return (state == null || state == AppLifecycleState.resumed) &&
+          _canAct(generation) &&
+          client.room(roomId)?.invited == false;
+    }
+
     if (client.room(roomId)?.invited != false) return;
     final labels = l10nOf(context);
     setState(() {
@@ -899,6 +932,8 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         path: path,
         name: file.name,
         mimeType: _mimeFor(file.name),
+        visible: current,
+        confirm: (partial) => _confirmMetadata(generation, file.name, partial),
       );
     } catch (error) {
       if (mounted && current()) {
@@ -1089,16 +1124,7 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     try {
       switch (choice) {
         case 'reply':
-          setState(() {
-            _retry = null;
-            _replyTo = item;
-            if (_editing != null) _composer.text = _beforeEdit ?? '';
-            _beforeEdit = null;
-            _editing = null;
-            _editingRevision = null;
-            _replyRevision = item.contentRevision;
-            _targetRoom = _client.roomIncarnation(widget.roomId);
-          });
+          _startReply(item);
         case 'edit':
           setState(() {
             _retry = null;
@@ -1130,21 +1156,114 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
     }
   }
 
-  void _closeDetails() {
-    final dialog = _details;
+  void _startReply(MatrixTimelineItem item) {
+    setState(() {
+      _retry = null;
+      _replyTo = item;
+      if (_editing != null) _composer.text = _beforeEdit ?? '';
+      _beforeEdit = null;
+      _editing = null;
+      _editingRevision = null;
+      _replyRevision = item.contentRevision;
+      _targetRoom = _client.roomIncarnation(widget.roomId);
+    });
+  }
+
+  Future<void> _searchHistory(Object generation) async {
+    if (!_canAct(generation) ||
+        _roomDialog != null ||
+        _sending ||
+        _client.room(widget.roomId)?.invited != false) {
+      return;
+    }
+    final client = _client;
+    final roomId = widget.roomId;
+    final route = _roomDialog = MaterialPageRoute<MatrixHistoryMatch>(
+      builder: (_) => MatrixHistoryScreen(
+        client: client,
+        roomId: roomId,
+        current: () =>
+            mounted && identical(generation, _viewGeneration) && _currentView,
+      ),
+    );
+    try {
+      final match = await Navigator.of(context).push(route);
+      if (match == null) return;
+      await route.completed;
+      if (!_canAct(generation)) return;
+      final timeline = client.loadedTimeline(roomId);
+      if (timeline != null &&
+          match.current(timeline) &&
+          _actionsFor(match.item).contains(MessageAction.reply)) {
+        _startReply(match.item);
+      }
+    } finally {
+      if (identical(_roomDialog, route)) _roomDialog = null;
+    }
+  }
+
+  void _closeRoomDialog() {
+    final dialog = _roomDialog;
     if (dialog == null) return;
-    _details = null;
+    _roomDialog = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
     });
   }
 
+  // A successful leave retires this view before the future completes.
+  // Never pop a replacement room, profile, or unrelated route.
+  void _popAfterLeave(
+    MatrixClientService client,
+    String roomId,
+    Object? session,
+  ) {
+    if (mounted &&
+        _retired &&
+        identical(_client, client) &&
+        widget.roomId == roomId &&
+        identical(client.sessionIncarnation, session) &&
+        client.room(roomId) == null &&
+        allContainingRoutesCurrent(context) &&
+        Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _leaveRoom(Object generation, MatrixLeaveReview plan) async {
+    if (!_canAct(generation) || _sending || plan.roomId != widget.roomId) {
+      return;
+    }
+    final client = _client;
+    final session = _boundSession;
+    setState(() => _leaving = true);
+    try {
+      await client.leaveJoinedRoom(plan);
+      _popAfterLeave(client, plan.roomId, session);
+    } catch (_) {
+      if (mounted &&
+          identical(generation, _viewGeneration) &&
+          _currentView &&
+          allContainingRoutesCurrent(context)) {
+        _show(
+          'Leave could not be confirmed. Check your rooms before retrying.',
+        );
+      }
+    } finally {
+      if (mounted && identical(generation, _viewGeneration)) {
+        setState(() => _leaving = false);
+      }
+    }
+  }
+
   Future<void> _showDetails(Object generation) async {
     final membership = _boundRoom;
-    if (membership == null || _details != null || !_canAct(generation)) return;
+    if (membership == null || _roomDialog != null || !_canAct(generation)) {
+      return;
+    }
     final client = _client;
     final roomId = widget.roomId;
-    final dialog = _details = DialogRoute<bool>(
+    final dialog = _roomDialog = DialogRoute<Object>(
       context: context,
       builder: (_) => MatrixRoomDetails(
         client: client,
@@ -1159,11 +1278,13 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
         context,
         rootNavigator: true,
       ).push(dialog);
-      if (saved == true && _canAct(generation)) {
+      if (saved is MatrixLeaveReview) {
+        await _leaveRoom(generation, saved);
+      } else if (saved == true && _canAct(generation)) {
         _show('Room priority sent to Matrix.');
       }
     } finally {
-      if (identical(_details, dialog)) _details = null;
+      if (identical(_roomDialog, dialog)) _roomDialog = null;
     }
   }
 
@@ -1222,11 +1343,22 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
               )
             : null,
         actions: [
+          if (room?.invited == false)
+            IconButton(
+              key: const ValueKey('matrix-room-search'),
+              tooltip: l10nOf(context).actionSearch,
+              icon: const Icon(Icons.search),
+              onPressed: _sending || _leaving
+                  ? null
+                  : () => _searchHistory(generation),
+            ),
           IconButton(
             key: const ValueKey('matrix-room-details'),
             tooltip: 'Room details',
             icon: const Icon(Icons.info_outline),
-            onPressed: () => _showDetails(generation),
+            onPressed: _sending || _leaving
+                ? null
+                : () => _showDetails(generation),
           ),
           if (partner != null)
             _partnerState?.verified == true
@@ -1440,16 +1572,19 @@ class _MatrixRoomScreenState extends State<MatrixRoomScreen>
           if (room?.invited != true)
             CourierComposer(
               controller: _composer,
-              onSend: () => _send(generation),
+              enabled: !_leaving,
+              onSend: _sending || _leaving ? null : () => _send(generation),
               palette: palette,
               leading: [
                 IconButton(
                   tooltip: l10nOf(context).uiAttachAFileAE85E4,
-                  onPressed: _sending ? null : () => _attach(generation),
+                  onPressed: _sending || _leaving
+                      ? null
+                      : () => _attach(generation),
                   icon: const Icon(Icons.attach_file),
                 ),
               ],
-              busy: _sending,
+              busy: _sending && _roomDialog == null,
               textInputAction: TextInputAction.send,
             ),
         ],

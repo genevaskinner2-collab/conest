@@ -19,6 +19,118 @@ pub enum Action {
     Remember,
 }
 
+/// Local state and authenticated evidence for one incoming contact. A
+/// protected identity stays local, even on a withdrawal from its author.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Draft {
+    pub present: bool,
+    pub pending: bool,
+    pub archived: bool,
+    pub conflicting_keys: bool,
+    pub hidden: bool,
+    pub trusted_key: bool,
+    pub replacement: bool,
+    pub verified: bool,
+    pub account_device: bool,
+    pub removed: bool,
+    pub withdrawn: bool,
+    pub invited: bool,
+    pub same_identity: bool,
+    pub unedited: bool,
+    pub authorized: bool,
+}
+
+impl Draft {
+    pub fn classify(self, source_order: std::cmp::Ordering) -> Local {
+        if self.account_device || self.removed || self.withdrawn || self.invited {
+            return Local::Protected;
+        }
+        if self.archived
+            || self.conflicting_keys
+            || self.hidden
+            || self.trusted_key
+            || self.replacement
+            || self.verified
+        {
+            return Local::Protected;
+        }
+        if !self.present && !self.pending {
+            return Local::Vacant;
+        }
+        if !self.present
+            || !self.pending
+            || !self.same_identity
+            || !self.unedited
+            || !self.authorized
+        {
+            return Local::Protected;
+        }
+        match source_order {
+            std::cmp::Ordering::Equal => Local::SameSource,
+            std::cmp::Ordering::Less => Local::IncomingPreferred,
+            std::cmp::Ordering::Greater => Local::CurrentPreferred,
+        }
+    }
+}
+
+#[test]
+fn competing_siblings_need_the_original_authorized_draft() {
+    use std::cmp::Ordering::*;
+    let vacant = Draft::default();
+    let draft = Draft {
+        present: true,
+        pending: true,
+        same_identity: true,
+        unedited: true,
+        authorized: true,
+        ..vacant
+    };
+    for (order, expected) in [
+        (Less, Local::IncomingPreferred),
+        (Equal, Local::SameSource),
+        (Greater, Local::CurrentPreferred),
+    ] {
+        assert_eq!(vacant.classify(order), Local::Vacant);
+        assert_eq!(draft.classify(order), expected);
+        for changed in [
+            Draft {
+                authorized: false,
+                ..draft
+            },
+            Draft {
+                same_identity: false,
+                ..draft
+            },
+            Draft {
+                unedited: false,
+                ..draft
+            },
+            Draft {
+                verified: true,
+                ..draft
+            },
+            Draft {
+                invited: true,
+                ..vacant
+            },
+            Draft {
+                account_device: true,
+                ..vacant
+            },
+            Draft {
+                removed: true,
+                ..vacant
+            },
+            Draft {
+                withdrawn: true,
+                ..vacant
+            },
+        ] {
+            assert_eq!(changed.classify(order), Local::Protected);
+        }
+    }
+}
+
 // Withdrawals are scoped to one (account, device, key pair) fingerprint.
 // They win over simultaneous proposals, never over a local decision.
 // Among sibling proposals with identical keys the lower stable source id
@@ -272,6 +384,52 @@ pub fn protocols(prior: u8, offered: u8, order: std::cmp::Ordering) -> Option<Pr
         retire_repair: lost & (REPAIR | MUTATIONS) != 0,
         retire_history: lost & TAGGED_HISTORY != 0,
     })
+}
+
+/// Window support was introduced after request identifiers. Both grants
+/// must survive the same authenticated profile update. Dropping the window
+/// grant retires active requests even when their identifiers remain usable.
+pub fn protocols_with_window(
+    prior: u8,
+    offered: u8,
+    order: std::cmp::Ordering,
+) -> Option<ProtocolUpdate> {
+    const WINDOW: u8 = 8;
+    if (prior | offered) & !(ALL_PROTOCOLS | WINDOW) != 0 {
+        return None;
+    }
+    let mut update = protocols(prior & ALL_PROTOCOLS, offered & ALL_PROTOCOLS, order)?;
+    let source = match order {
+        std::cmp::Ordering::Less => prior,
+        std::cmp::Ordering::Equal => prior & offered,
+        std::cmp::Ordering::Greater => offered,
+    };
+    if update.accepted & TAGGED_HISTORY != 0 {
+        update.accepted |= source & WINDOW;
+    }
+    update.retire_history |= prior & !update.accepted & WINDOW != 0;
+    Some(update)
+}
+
+#[test]
+fn windows_cannot_be_granted_or_restored_independently() {
+    use std::cmp::Ordering::*;
+    for a in 0..16 {
+        for b in 0..16 {
+            for order in [Less, Equal, Greater] {
+                let active = protocols_with_window(a, b, order).unwrap();
+                let legacy = protocols(a & 7, b & 7, order).unwrap();
+                assert_eq!(active.accepted & 7, legacy.accepted);
+                assert_eq!(active.retire_repair, legacy.retire_repair);
+                assert!(active.accepted & 8 == 0 || active.accepted & 4 != 0);
+                assert_eq!(active.retire_history, a & !active.accepted & 12 != 0);
+            }
+        }
+    }
+    assert_eq!(protocols_with_window(0, 8, Greater).unwrap().accepted, 0);
+    assert_eq!(protocols_with_window(4, 12, Equal).unwrap().accepted, 4);
+    assert_eq!(protocols_with_window(12, 4, Less).unwrap().accepted, 12);
+    assert!(protocols_with_window(0, 16, Greater).is_none());
 }
 
 #[cfg(test)]

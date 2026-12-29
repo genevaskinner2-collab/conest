@@ -11,7 +11,11 @@ final class DiscordFeatures {
   bool get connections => _features.contains('connections');
   bool get sessions => _features.contains('sessions');
   bool get sharing => _features.contains('sharing');
+  bool get offline => _features.contains('offline');
+  bool get browser => _features.contains('browser');
+  bool get authorization => _features.contains('authorization');
   bool get appearance => _features.contains('appearance');
+  bool get privileges => _features.contains('privileges');
   bool get badges => _features.contains('badges');
   bool get requests => _features.contains('request');
   bool get grant => _features.contains('grant');
@@ -112,6 +116,7 @@ Map<String, dynamic> _legacyRead({
   if (retryIn != null && retryIn > Duration.zero) {
     return {'error': 'rateLimited'};
   }
+  if (read == DiscordRead.authorization) return {'error': 'unavailable'};
   final login = read == DiscordRead.authorize;
   final resume = read == DiscordRead.resume;
   final linked = read == DiscordRead.connections;
@@ -151,18 +156,20 @@ Map<String, dynamic> _legacyRead({
   };
 }
 
+Set<String> _legacyScopes(bool links) => {
+  'identify',
+  'guilds',
+  'guilds.members.read',
+  if (links) 'connections',
+};
+
 Map<String, dynamic> _legacyGrant(
   String type,
   String scope,
   int seconds,
   bool links,
 ) {
-  final required = {
-    'identify',
-    'guilds',
-    'guilds.members.read',
-    if (links) 'connections',
-  };
+  final required = _legacyScopes(links);
   if (type.toLowerCase() != 'bearer' ||
       seconds < 1 ||
       seconds > 31536000 ||

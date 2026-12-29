@@ -184,6 +184,39 @@ void main() {
     }
   });
 
+  test('M53 relay order stays within the authenticated route list', () {
+    final mode = Platform.environment['CONEST_PROVIDER_PAIR_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativePair, mode == '1');
+    final choose = ProviderCoordinator.relayPair;
+    expect(choose(1, -1, 0), (0, null));
+    expect(choose(3, 2, 0), (2, 0));
+    expect(choose(3, 2, 1), (0, 2));
+    expect(choose(3, 2, 2), (1, 2));
+    expect(choose(3, 2, 3), (2, 0));
+    expect(() => choose(0, -1, 0), throwsRangeError);
+    expect(() => choose(2, 2, 0), throwsRangeError);
+    expect(() => choose(2, 0, -1), throwsRangeError);
+  });
+
+  test('M53 rotates all shared destinations before local-only addresses', () {
+    final mode = Platform.environment['CONEST_PROVIDER_SHARED_PAIR_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeSharedPair, mode == '1');
+    final choose = ProviderCoordinator.sharedRelayPair<int>;
+    for (final n in [3, 4, 17, 63, 64, 71]) {
+      final entries = List.generate(n, (i) => i);
+      bool shared(int i) => i == 1 || i == n - 1;
+      final order = [1, n - 1, ...entries.where((i) => !shared(i))];
+      for (var retry = 0; retry <= n; retry++) {
+        final primary = order[retry % n];
+        final alternate = primary == 1 ? n - 1 : 1;
+        expect(choose(entries, shared, retry), (primary, alternate));
+      }
+    }
+    expect(choose([0], (_) => true, 3), (0, null));
+    expect(() => choose([], (_) => true, 0), throwsRangeError);
+    expect(() => choose([0], (_) => false, -1), throwsRangeError);
+  });
+
   test('M53 loads the requested provider backend and bounds sealed pieces', () {
     final mode = Platform.environment['CONEST_PROVIDER_NATIVE'];
     if (mode != null) expect(ProviderCoordinator.isNative, mode == '1');

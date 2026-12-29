@@ -25,7 +25,7 @@ extension TelegramRetry on TelegramClient {
         stillCurrent() &&
         identical(bridgeLogin, login) &&
         identical(chats[id], chat) &&
-        chat.canPost &&
+        chat.permits(message.content.kind) &&
         hasCurrentTarget(message) &&
         visibleMessage(id, message.id)?.sendState == TgSendState.failed;
     if (!active() || !_retrying.add(key)) return false;

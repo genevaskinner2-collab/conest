@@ -38,6 +38,35 @@ void main() {
     return (store, persist);
   }
 
+  test('directional usage shows pending spends without consuming credit', () {
+    final active = quota.reserve(a, incoming, QuotaRate.steady, 41, now)!;
+    quota.reserve(b, incoming, QuotaRate.steady, 59, now)!.commit();
+    quota.reserve(a, outgoing, QuotaRate.steady, 8 * mib, now)!.commit();
+    quota.reserve(a, files, QuotaRate.file, 512, now)!.commit();
+    quota.reserve(b, QuotaFlow.receivedFile, QuotaRate.file, 7, now)!.commit();
+    final sealed = quota.snapshot;
+    final sample = quota.usage(now, QuotaRate.metered)!;
+    expect(sample.receivedHistory, 100);
+    expect(sample.sentHistory, sample.historyLimit);
+    expect(sample.fileLimit, 1024 * mib);
+    expect(sample.sentFile, 512);
+    expect(sample.receivedFile, 7);
+    expect(quota.usage(now, QuotaRate.held)!.historyLimit, isNull);
+    expect(quota.usage(now, QuotaRate.fast)!.historyLimit, 256 * mib);
+    final tomorrow = now.add(const Duration(minutes: 1));
+    expect(quota.usage(tomorrow, QuotaRate.steady)!.sentHistory, 0);
+    expect(quota.snapshot, same(sealed));
+    expect(active.current, isTrue);
+    active.refund();
+    expect(quota.usage(now, QuotaRate.steady)!.receivedHistory, 59);
+    final restored = SyncQuota('owner', sealed);
+    expect(restored.usage(now, QuotaRate.steady)!.receivedHistory, greaterThan(100));
+    expect(restored.usage(now.subtract(const Duration(days: 1)), QuotaRate.steady), isNull);
+    expect(SyncQuota('other', sealed).usage(now, QuotaRate.steady), isNull);
+    quota.close();
+    expect(quota.usage(now, QuotaRate.steady), isNull);
+  });
+
   test('native and compatibility quota boundaries', () {
     final mode = Platform.environment['CONEST_QUOTA_NATIVE'];
     if (mode != null) {

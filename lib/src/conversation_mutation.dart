@@ -1,0 +1,191 @@
+import 'dart:collection';
+import 'dart:ffi';
+
+import 'native_library.dart' show conestNativeLibraryCandidates;
+
+enum HistoryMutation { idle, copyAppend, shareAppend, replace, remove }
+
+enum HistoryArrival { supplied, existing, local }
+
+typedef _Native = Int32 Function(Int64, Int64, Uint16);
+typedef _Call = int Function(int, int, int);
+final _native = _load();
+
+_Call? _load() {
+  const name = 'conest_history_write_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final call = library.lookupFunction<_Native, _Call>(name, isLeaf: true);
+    if (call(0, -1, 0) != 17 ||
+        call(64, -1, 3) != 50 ||
+        call(64, 0, 17) != 11 ||
+        call(64, 0, 81) != 43 ||
+        call(64, 64, 0) != -1) {
+      throw StateError('History mutation ABI mismatch.');
+    }
+    return call;
+  }
+  return null;
+}
+
+final class HistoryChange {
+  const HistoryChange._(this.action, this.arrival, this.mirror);
+
+  final HistoryMutation action;
+  final HistoryArrival arrival;
+  final bool mirror;
+  bool get appends =>
+      action == HistoryMutation.shareAppend ||
+      action == HistoryMutation.copyAppend;
+
+  static HistoryChange plan(
+    int length,
+    int found, {
+    bool immutable = false,
+    bool outbound = false,
+    bool suppliedArrival = false,
+    bool previousArrival = false,
+    bool group = false,
+    bool bodyChanged = false,
+    bool deletionChanged = false,
+    bool editChanged = false,
+    bool reactionsChanged = false,
+    bool remove = false,
+  }) {
+    final native = _native;
+    if (native != null) {
+      final flags =
+          (group ? 1 : 0) |
+          (immutable ? 2 : 0) |
+          (outbound ? 4 : 0) |
+          (suppliedArrival ? 8 : 0) |
+          (previousArrival ? 16 : 0) |
+          (bodyChanged ? 32 : 0) |
+          (deletionChanged ? 64 : 0) |
+          (editChanged ? 128 : 0) |
+          (reactionsChanged ? 256 : 0) |
+          (remove ? 512 : 0);
+      final result = native(length, found, flags);
+      if (result < 0 || result > 63) {
+        throw StateError('Invalid history position.');
+      }
+      return HistoryChange._(
+        HistoryMutation.values[result & 7],
+        HistoryArrival.values[(result >> 3) & 3],
+        result & 32 != 0,
+      );
+    }
+    if (length < 0 ||
+        found < -1 ||
+        found >= length ||
+        (previousArrival && found < 0)) {
+      throw StateError('Invalid history position.');
+    }
+    final exists = found >= 0;
+    final action = remove
+        ? (exists ? HistoryMutation.remove : HistoryMutation.idle)
+        : exists
+        ? HistoryMutation.replace
+        : immutable && length >= 64
+        ? HistoryMutation.shareAppend
+        : HistoryMutation.copyAppend;
+    final arrival = remove || outbound || suppliedArrival
+        ? HistoryArrival.supplied
+        : previousArrival
+        ? HistoryArrival.existing
+        : exists
+        ? HistoryArrival.supplied
+        : HistoryArrival.local;
+    return HistoryChange._(
+      action,
+      arrival,
+      !remove &&
+          group &&
+          (!exists ||
+              bodyChanged ||
+              deletionChanged ||
+              editChanged ||
+              reactionsChanged),
+    );
+  }
+
+  /// Materialize one complete immutable snapshot without changing its
+  /// source. A trusted append may share a prefix. Rewrites drop all
+  /// duplicate IDs, including those after the first indexed hit.
+  List<T> apply<T extends Object>(
+    List<T> rows,
+    bool Function(T) matches, {
+    T? insert,
+  }) {
+    switch (action) {
+      case HistoryMutation.idle:
+        return rows;
+      case HistoryMutation.copyAppend:
+        return [...rows, insert!];
+      case HistoryMutation.shareAppend:
+        return _Pages<T>.append(rows, insert!);
+      case HistoryMutation.replace:
+      case HistoryMutation.remove:
+        return [
+          for (final row in rows)
+            if (!matches(row)) row,
+          if (action == HistoryMutation.replace) insert!,
+        ];
+    }
+  }
+}
+
+/// Persistent pages avoid retaining any later message in earlier
+/// snapshots. A pure append copies at most one short tail. A page
+/// boundary copies the page references once without copying the rows.
+final class _Pages<T> extends ListBase<T> {
+  _Pages._(this._prefix, this._pages, this._tail, this._length);
+  static const _shift = 7;
+  static const _size = 1 << _shift;
+  final List<T> _prefix;
+  final List<List<T>> _pages;
+  final List<T> _tail;
+  final int _length;
+
+  factory _Pages.append(List<T> before, T item) {
+    if (before is! _Pages<T>) {
+      return _Pages._(before, <List<T>>[], [item], before.length + 1);
+    }
+    if (before._tail.length == _size) {
+      return _Pages._(
+        before._prefix,
+        [...before._pages, before._tail],
+        [item],
+        before.length + 1,
+      );
+    }
+    final tail = List<T>.filled(before._tail.length + 1, item, growable: false);
+    tail.setRange(0, before._tail.length, before._tail);
+    return _Pages._(before._prefix, before._pages, tail, before.length + 1);
+  }
+
+  @override
+  int get length => _length;
+
+  @override
+  T operator [](int index) {
+    RangeError.checkValidIndex(index, this);
+    final offset = index - _prefix.length;
+    if (offset < 0) return _prefix[index];
+    final page = offset >> _shift;
+    return (page == _pages.length ? _tail : _pages[page])[offset & (_size - 1)];
+  }
+
+  @override
+  set length(int value) => throw UnsupportedError('Immutable history.');
+
+  @override
+  void operator []=(int index, T value) =>
+      throw UnsupportedError('Immutable history.');
+}

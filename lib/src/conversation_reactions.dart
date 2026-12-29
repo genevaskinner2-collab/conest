@@ -173,7 +173,10 @@ extension _ConversationReactions on MessengerController {
     final row = _messageById(chat, id);
     final action = _remoteReaction(row, change);
     if (action == ReactionAction.hold) {
-      if (_locallyDeletedMessageIds.contains(id)) return true;
+      if (_locallyDeletedMessageIds.contains(id) ||
+          _directDeleted(chat, sender.deviceId, id)) {
+        return true;
+      }
       _deferredDirectReactions.remember(
         chat,
         id,

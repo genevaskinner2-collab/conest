@@ -12,6 +12,7 @@ import 'app_mode_selector.dart';
 import 'matrix_home_screen.dart';
 import 'discord_chats_screen.dart';
 import 'discord_client_panel.dart';
+import 'discord_directory_screen.dart';
 import 'telegram_chats_screen.dart';
 import 'telegram_client_panel.dart';
 import 'xmpp_chats_screen.dart';
@@ -354,6 +355,10 @@ class DiscordHomeScreen extends StatelessWidget {
             AppModeSelector(controller: controller),
           ],
         );
+        if (!ready) {
+          final home = discordDirectoryHome(controller, settings: settings);
+          if (home != null) return home;
+        }
         return Scaffold(
           backgroundColor: palette.panel,
           appBar: AppBar(

@@ -1,26 +1,57 @@
+import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/discord/discord_account.dart';
 import 'package:conest/src/discord/discord_client.dart';
 import 'package:conest/src/discord/discord_directory.dart';
 import 'package:conest/src/discord/discord_oauth.dart';
 import 'package:conest/src/discord/discord_service.dart';
 import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/models.dart';
+import 'package:conest/src/ui/discord_directory_screen.dart';
 import 'package:conest/src/ui/network_chat_sources.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _Connection extends Fake implements DiscordConnection {
+class _Connection extends Fake
+    implements DiscordConnection, DiscordAccessReader {
+  @override
+  Future<DiscordAccess> readAccess(String userId) async =>
+      DiscordAccess.fromResponse(
+        {
+          'user': {'id': userId},
+          'application': {'id': '100000000000000001', 'name': 'Viewer'},
+          'scopes': ['identify', 'guilds', 'guilds.members.read'],
+          'expires': '2027-01-03T00:00:00Z',
+        },
+        expected: userId,
+        application: '100000000000000001',
+        connections: false,
+      );
   @override
   Future<DiscordDirectory> authorize(
     String applicationId,
     DiscordBrowser open, {
     required bool includeConnections,
   }) async => DiscordDirectory.fromResponses(
-    {'id': '42', 'username': 'person'},
+    applicationId.endsWith('2')
+        ? {'id': '43', 'username': 'other'}
+        : {'id': '42', 'username': 'person'},
     [
-      {'id': '53', 'name': 'Acacia', 'owner': false, 'permissions': '0'},
+      {'id': '53', 'name': 'Acacia', 'owner': false, 'permissions': '16'},
       {'id': '54', 'name': 'Maple', 'owner': false, 'permissions': '0'},
     ],
   );
+  @override
+  Future<DiscordMembership> membership(String userId, String guildId) async =>
+      DiscordMembership.fromResponse(
+        {
+          'user': {'id': userId},
+          'roles': [],
+          'communication_disabled_until': '2099-01-01T10:00:00Z',
+        },
+        expected: userId,
+        guildId: guildId,
+      );
+
   @override
   Future<List<DiscordLinkedAccount>> connections(String userId) async =>
       DiscordLinkedAccount.fromResponse([
@@ -50,13 +81,15 @@ class _Connection extends Fake implements DiscordConnection {
 
 class _Directory extends Fake implements DiscordService {
   _Directory(void Function() changed)
-    : oauth = DiscordAccount(
+    : accounts = DiscordAccounts(
         canConnect: () => true,
         changed: changed,
         connection: _Connection.new,
       );
   @override
-  final DiscordAccount oauth;
+  final DiscordAccounts accounts;
+  @override
+  DiscordAccount get oauth => accounts.current;
   @override
   DiscordClient? get client => null;
 }
@@ -65,6 +98,10 @@ class _Controller extends Fake implements MessengerController {
   @override
   late final _Directory discord = _Directory(changes.notify);
   bool hidden = false;
+  @override
+  Object appModeOwner = Object();
+  @override
+  AppMode get appMode => AppMode.discordOnly;
   final changes = _Notifications();
   @override
   bool showsChatNetwork(String network) => !hidden && network == 'discord';
@@ -80,6 +117,68 @@ class _Notifications extends ChangeNotifier {
 }
 
 void main() {
+  testWidgets(
+    'standalone Discord opens the directory and resets search on a quick account switch',
+    (tester) async {
+      final controller = _Controller();
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      Future<void> connect(String id) => accounts.current.connect(
+        clientId: id,
+        owner: accounts.current.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: ListenableBuilder(
+            listenable: controller,
+            builder: (context, _) =>
+                discordDirectoryHome(
+                  controller,
+                  settings: () => const Text('Profile settings'),
+                ) ??
+                const Text('Sign in'),
+          ),
+        ),
+      );
+      expect(find.text('Sign in'), findsOneWidget);
+      await connect('100000000000000001');
+      await tester.pumpAndSettle();
+      expect(find.text('Acacia'), findsOneWidget);
+      accounts.add(accounts.current.selection);
+      await connect('100000000000000002');
+      await tester.pumpAndSettle();
+      expect(find.text('@other'), findsOneWidget);
+      final field = find.byKey(const ValueKey('discord-oauth-search'));
+      await tester.enterText(field, 'maple');
+      await tester.pumpAndSettle();
+      expect(find.text('Acacia'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('discord-home-switch')));
+      await tester.pumpAndSettle();
+      final first = find.byKey(const ValueKey('discord-home-account-42'));
+      final stale = tester.widget<ActionChip>(first).onPressed!;
+      await tester.tap(first);
+      await tester.pumpAndSettle();
+      expect(find.text('@person'), findsOneWidget);
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(find.text('Acacia'), findsOneWidget);
+      stale();
+      await tester.tap(find.byKey(const ValueKey('discord-home-settings')));
+      await tester.pumpAndSettle();
+      expect(find.text('Profile settings'), findsOneWidget);
+      controller.appModeOwner = Object();
+      controller.changes.notify();
+      await tester.pumpAndSettle();
+      expect(find.text('Profile settings'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
   testWidgets(
     'linked account filters stay separate from the shared directory search',
     (tester) async {
@@ -154,6 +253,55 @@ void main() {
   );
 
   testWidgets(
+    'Discord server permissions filter and details stay in the directory',
+    (tester) async {
+      final controller = _Controller();
+      final account = controller.discord.oauth;
+      addTearDown(account.dispose);
+      addTearDown(controller.changes.dispose);
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final row = DiscordChatSource(controller).chats().single;
+      row.open(tester.element(find.text('Landing')));
+      await tester.pumpAndSettle();
+      final control = find.byKey(const ValueKey('discord-oauth-server-filter'));
+      expect(find.text('Maple'), findsOneWidget);
+      if (DiscordDirectory.features.privileges) {
+        await tester.tap(control);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Manage channels'));
+        await tester.pumpAndSettle();
+        expect(find.text('Maple'), findsNothing);
+      } else {
+        expect(control, findsNothing);
+      }
+      await tester.tap(find.text('Acacia'));
+      await tester.pumpAndSettle();
+      expect(find.text('My membership'), findsOneWidget);
+      if (DiscordDirectory.features.privileges) {
+        expect(
+          find.textContaining('Communication timeout until'),
+          findsOneWidget,
+        );
+        expect(find.text('Manage channels'), findsOneWidget);
+        expect(find.text('Ban members'), findsNothing);
+      } else {
+        expect(find.text('My server permissions'), findsNothing);
+      }
+      expect(row.matches('manage channels'), isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
     'a Discord directory entry can search only its active account and retires on view change',
     (tester) async {
       final controller = _Controller();
@@ -192,6 +340,26 @@ void main() {
       row.open(context);
       await tester.pumpAndSettle();
       expect(find.text('Acacia'), findsOneWidget);
+      await tester.tap(find.text('person'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('User ID · 42'), findsOneWidget);
+      final review = find.byKey(const ValueKey('discord-oauth-access'));
+      if (DiscordDirectory.features.authorization) {
+        await tester.ensureVisible(review);
+        await tester.pumpAndSettle();
+        expect(review.hitTestable(), findsOneWidget);
+        await tester.tap(review);
+        await tester.pumpAndSettle();
+        expect(find.text('Viewer'), findsOneWidget);
+        expect(find.text('Authorized by @person'), findsOneWidget);
+        await tester.tap(find.byType(BackButton));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('User ID · 42'), findsOneWidget);
+      } else {
+        expect(review, findsNothing);
+      }
       view.value = Object();
       await tester.pumpAndSettle();
       expect(find.text('Acacia'), findsNothing);

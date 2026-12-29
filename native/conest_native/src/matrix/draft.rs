@@ -46,6 +46,34 @@ fn load(data: Option<ComposerDraft>, membership: &str) -> Result<Value> {
     Ok(json!({"membership":membership, "revision":revision, "body":body}))
 }
 
+/// An interrupted reply leaves two safe continuations. The exact attempted
+/// revision and body already landed, or our previous base is still current.
+/// A different editor, payload or membership must never become our base.
+fn reconcile(previous: &Value, attempt: &Value) -> &'static str {
+    if previous["membership"] != attempt["membership"] {
+        return "conflict";
+    }
+    let Some(text) = attempt["body"].as_str() else {
+        return "conflict";
+    };
+    let revision = &attempt["revision"];
+    if (text.is_empty() && !revision.is_null()) || (!text.is_empty() && token(revision).is_err()) {
+        return "conflict";
+    }
+    if revision == &previous["revision"] {
+        return if previous["body"].as_str().unwrap_or("") == text {
+            "confirmed"
+        } else {
+            "conflict"
+        };
+    }
+    if previous["revision"] == attempt["expected"] {
+        "retry"
+    } else {
+        "conflict"
+    }
+}
+
 fn replacement(previous: &Value, request: &Value) -> Result<Option<ComposerDraft>> {
     if request["membership"] != previous["membership"]
         || request["expected"] != previous["revision"]
@@ -93,6 +121,9 @@ pub(super) async fn access(scope: ClientScope, write: bool, request: &Value) -> 
     let previous = load(room.load_composer_draft(None).await?, event.as_str())?;
     scope.require()?;
     if !write {
+        if let Some(attempt) = request.get("reconcile") {
+            return Ok(json!({"resolution":reconcile(&previous,attempt)}));
+        }
         return Ok(previous);
     }
     match replacement(&previous, request)? {
@@ -132,6 +163,28 @@ mod tests {
         assert!(replacement(&newest, &clear).is_err());
         clear["expected"] = json!(B);
         assert!(replacement(&newest, &clear).unwrap().is_none());
+    }
+
+    #[test]
+    fn interruption_distinguishes_committed_retryable_and_conflicting_updates() {
+        let base = json!({"membership":"$join","body":"old","revision":A});
+        let update = json!({"membership":"$join","expected":A,"body":"new","revision":B});
+        let stored = load(replacement(&base, &update).unwrap(), "$join").unwrap();
+        assert_eq!(reconcile(&base, &update), "retry");
+        assert_eq!(reconcile(&stored, &update), "confirmed");
+        let mut other = stored.clone();
+        other["body"] = json!("foreign");
+        assert_eq!(reconcile(&other, &update), "conflict");
+        let empty = load(None, "$join").unwrap();
+        assert_eq!(reconcile(&empty, &update), "conflict");
+        let clear = json!({"membership":"$join","expected":B,"body":""});
+        assert_eq!(reconcile(&stored, &clear), "retry");
+        assert_eq!(reconcile(&empty, &clear), "confirmed");
+        assert_eq!(reconcile(&base, &clear), "conflict");
+        assert_eq!(
+            reconcile(&load(None, "$rejoin").unwrap(), &clear),
+            "conflict"
+        );
     }
 
     #[test]

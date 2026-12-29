@@ -14,10 +14,20 @@ abstract final class GroupAdmissionGraph {
   static const _batchLimit = 65536;
   static final _resolve = _load('conest_group_resolution_v1');
   static final _filter = _load('conest_group_effective_heads_v1', filter: true);
+  static final _rows = _load(
+    'conest_group_effective_rows_v1',
+    filter: true,
+    rows: true,
+  );
+  static bool get filtersWideNatively => _rows != null;
   static bool get isNative => _resolve != null;
   static bool get filtersNatively => _filter != null;
 
-  static _Resolve? _load(String symbol, {bool filter = false}) {
+  static _Resolve? _load(
+    String symbol, {
+    bool filter = false,
+    bool rows = false,
+  }) {
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -40,7 +50,9 @@ abstract final class GroupAdmissionGraph {
           0,
           0,
         ]);
-        if (call(probe, 9) != 2 || call(probe, 8) != -1) {
+        if (call(probe, 8) != -1 ||
+            call(probe, 9) != (rows ? 1 : 2) ||
+            (rows && probe.value != 2)) {
           throw StateError('Group graph ABI mismatch for $symbol');
         }
       } finally {
@@ -78,8 +90,9 @@ abstract final class GroupAdmissionGraph {
   ) {
     final count = records.length;
     final selected = heads.toSet();
+    final wide = heads.length > 16;
     if (heads.length < 2 ||
-        heads.length > 16 ||
+        (wide && revoked == null) ||
         selected.length != heads.length ||
         !heads.every(records.containsKey)) {
       return null;
@@ -90,6 +103,8 @@ abstract final class GroupAdmissionGraph {
         ? null
         : revoked == null
         ? _resolve
+        : wide
+        ? _rows
         : _filter;
     var length = 2 + count;
     for (var i = 0; i < count; i++) {
@@ -109,8 +124,19 @@ abstract final class GroupAdmissionGraph {
       length += previous.length;
     }
 
-    final all = (1 << heads.length) - 1;
-    final order = revoked == null
+    if (call == null && wide) {
+      final rows = _compatibilityRows(
+        records,
+        ids,
+        positions,
+        heads,
+        parents,
+        revoked!,
+      );
+      return (authority: null, effective: rows);
+    }
+    final all = wide ? 0 : (1 << heads.length) - 1;
+    final order = revoked == null || wide
         ? heads
         : (heads.toList()
             ..sort((a, b) => positions[b]!.compareTo(positions[a]!)));
@@ -175,6 +201,22 @@ abstract final class GroupAdmissionGraph {
       }
       final ordinal = call(buffer, length);
       if (ordinal <= 0) return null;
+      if (wide) {
+        if (ordinal > heads.length) return null;
+        final kept = <String>{};
+        for (var i = 0; i < ordinal; i++) {
+          final index = words[i];
+          if (index >= count ||
+              !selected.contains(ids[index]) ||
+              !kept.add(ids[index])) {
+            return null;
+          }
+        }
+        return (
+          authority: null,
+          effective: heads.where(kept.contains).toList(),
+        );
+      }
       if (revoked != null) {
         if (ordinal > all) return null;
         return (authority: null, effective: surviving(ordinal));
@@ -184,5 +226,58 @@ abstract final class GroupAdmissionGraph {
     } finally {
       calloc.free(buffer);
     }
+  }
+
+  /// Legacy libraries and histories beyond the native bound use a fixed
+  /// number of reach bits per record, even across many concurrent branches.
+  static List<String> _compatibilityRows<T extends Object>(
+    Map<String, T> records,
+    List<String> ids,
+    Map<String, int> positions,
+    List<String> heads,
+    List<String> Function(T record) parents,
+    bool Function(T record) revoked,
+  ) {
+    final common = [
+      for (var i = 1; i < ids.length; i++)
+        if (revoked(records[ids[i]]!)) i,
+    ];
+    if (common.isEmpty) return heads.toList();
+    final masks = Uint32List(ids.length);
+    final excluded = Uint8List(ids.length);
+    for (
+      var start = 0;
+      start < heads.length && common.isNotEmpty;
+      start += 32
+    ) {
+      final size = (heads.length - start).clamp(0, 32);
+      final all = (1 << size) - 1;
+      masks.fillRange(0, masks.length, 0);
+      for (var i = 0; i < size; i++) {
+        masks[positions[heads[start + i]]!] = 1 << i;
+      }
+      for (var i = ids.length - 1; i >= common.first; i--) {
+        final mask = masks[i];
+        if (mask == 0) continue;
+        for (final parent in parents(records[ids[i]]!)) {
+          masks[positions[parent]!] |= mask;
+        }
+      }
+      common.removeWhere((i) {
+        if (masks[i] == all) return false;
+        excluded[i] = 1;
+        return true;
+      });
+    }
+    for (var i = 1; i < ids.length; i++) {
+      for (final parent in parents(records[ids[i]]!)) {
+        if (excluded[positions[parent]!] != 0) {
+          excluded[i] = 1;
+          break;
+        }
+      }
+    }
+    final kept = heads.where((id) => excluded[positions[id]!] == 0).toList();
+    return kept.isEmpty ? heads.toList() : kept;
   }
 }

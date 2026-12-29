@@ -62,13 +62,15 @@ abstract final class TelegramWaveform {
   }
 }
 
-/// One consented preview per login. File generation reads only the captured
+/// One generated transfer at a time for this login. Read only the chosen
 /// handle. No paths supplied by TDLib are used for file I/O.
-final class TelegramVoiceUploads {
-  TelegramVoiceUploads(this.engine);
+final class TelegramGeneratedUploads {
+  TelegramGeneratedUploads(this.engine);
   final TdEngine engine;
-  _VoiceUpload? _active;
-  static const _prefix = 'conest-voice-';
+  _Upload? _active;
+  int? get activeChat => _active?.chatId;
+  static const _voice = 'conest-voice-';
+  static const _file = 'conest-file-';
   static const _timeout = Duration(seconds: 45);
 
   Future<TelegramDelivery> send({
@@ -87,63 +89,124 @@ final class TelegramVoiceUploads {
         size > 16 * 1024 * 1024) {
       throw ArgumentError('Invalid voice recording.');
     }
+    return _generate(
+      path: recording.path,
+      chatId: chatId,
+      name: '',
+      voiceSize: size,
+      current: current,
+      submit: (source) async {
+        final result = await engine.send({
+          '@type': 'sendMessage',
+          'chat_id': chatId,
+          if (replyTo != null)
+            'reply_to': {
+              '@type': 'inputMessageReplyToMessage',
+              'message_id': replyTo,
+            },
+          'options': {'@type': 'messageSendOptions'},
+          'input_message_content': {
+            '@type': 'inputMessageVoiceNote',
+            'voice_note': {
+              '@type': 'inputVoiceNote',
+              'voice_note': source,
+              'duration': (meta.durationMs + 500) ~/ 1000,
+              'waveform': TelegramWaveform.encode(meta.waveform),
+            },
+            'caption': {'@type': 'formattedText', 'text': ''},
+          },
+        }, timeout: _timeout);
+        final disposition = TelegramDelivery.check(chatId, result);
+        if (disposition == TelegramDelivery.failed ||
+            disposition == TelegramDelivery.invalid) {
+          throw StateError('Telegram voice send failed.');
+        }
+        return disposition;
+      },
+    );
+  }
+
+  /// Return after generation, including any outstanding local read. The
+  /// caller may then dispose of a private metadata-free copy, even on error.
+  Future<void> attachment({
+    required int chatId,
+    required String path,
+    required String name,
+    required bool Function() current,
+    required Future<void> Function(Map<String, Object?> source) submit,
+  }) {
+    if (name.trim().isEmpty ||
+        name == '.' ||
+        name == '..' ||
+        name.length > 255 ||
+        RegExp(r'[\\/:\x00-\x1f\x7f]').hasMatch(name)) {
+      throw ArgumentError('Invalid Telegram filename.');
+    }
+    return _generate(
+      chatId: chatId,
+      path: path,
+      name: name,
+      current: current,
+      submit: submit,
+    );
+  }
+
+  Future<T> _generate<T>({
+    required int chatId,
+    required String path,
+    required String name,
+    int? voiceSize,
+    required bool Function() current,
+    required Future<T> Function(Map<String, Object?> source) submit,
+  }) async {
     if (!current() || _active != null) {
-      throw StateError('Voice upload unavailable.');
+      throw StateError('Telegram upload unavailable.');
     }
     final random = Random.secure();
     final nonce = base64UrlEncode(
       List.generate(18, (_) => random.nextInt(256)),
     );
-    final job = _VoiceUpload('$_prefix$nonce', current);
+    final job = _Upload(
+      (voiceSize == null ? _file : _voice) + nonce,
+      current,
+      chatId,
+    );
     _active = job;
     try {
-      final file = File(recording.path);
+      final file = File(path);
       if (await FileSystemEntity.type(file.path, followLinks: false) !=
               FileSystemEntityType.file ||
           !_valid(job)) {
-        throw StateError('Recording unavailable.');
+        throw StateError('Attachment unavailable.');
       }
       final handle = await file.open();
       job.handle = handle;
-      if (await handle.length() != size ||
-          ascii.decode(await handle.read(4), allowInvalid: true) != 'OggS') {
-        throw StateError('Recording changed.');
+      final size = await handle.length();
+      if (size <= 0 || size > 0x1fffffffffffff || !_valid(job)) {
+        throw StateError('Invalid attachment.');
       }
-      await handle.setPosition(0);
-      if (!_valid(job)) throw StateError('Voice upload retired.');
+      if (voiceSize != null) {
+        if (voiceSize != size ||
+            ascii.decode(await handle.read(4), allowInvalid: true) != 'OggS') {
+          throw StateError('Recording changed.');
+        }
+        await handle.setPosition(0);
+      }
+      if (!_valid(job)) throw StateError('Telegram upload retired.');
       job.size = size;
-      final result = await engine.send({
-        '@type': 'sendMessage',
-        'chat_id': chatId,
-        if (replyTo != null)
-          'reply_to': {
-            '@type': 'inputMessageReplyToMessage',
-            'message_id': replyTo,
-          },
-        'options': {'@type': 'messageSendOptions'},
-        'input_message_content': {
-          '@type': 'inputMessageVoiceNote',
-          'voice_note': {
-            '@type': 'inputVoiceNote',
-            'voice_note': {
-              '@type': 'inputFileGenerated',
-              'original_path': '',
-              'conversion': job.conversion,
-              'expected_size': size,
-            },
-            'duration': (meta.durationMs + 500) ~/ 1000,
-            'waveform': TelegramWaveform.encode(meta.waveform),
-          },
-          'caption': {'@type': 'formattedText', 'text': ''},
-        },
-      }, timeout: _timeout);
-      final disposition = TelegramDelivery.check(chatId, result);
-      if (disposition == TelegramDelivery.failed ||
-          disposition == TelegramDelivery.invalid ||
-          !await job.done.future.timeout(_timeout, onTimeout: () => false)) {
-        throw StateError('Telegram voice send failed.');
+      final result = await submit({
+        '@type': 'inputFileGenerated',
+        'original_path': name,
+        'conversion': job.conversion,
+        'expected_size': size,
+      });
+      // Bound the wait for TDLib to request the file. After that, each
+      // write has its own deadline so larger documents can make progress.
+      if (!await job.started.future.timeout(_timeout, onTimeout: () => false) ||
+          !await job.done.future) {
+        throw StateError('Telegram file generation failed.');
       }
-      return disposition;
+      return result;
     } finally {
       if (identical(_active, job)) {
         _active = null;
@@ -162,8 +225,24 @@ final class TelegramVoiceUploads {
     }
   }
 
-  bool _valid(_VoiceUpload job) =>
+  bool _valid(_Upload job) =>
       identical(_active, job) && !job.done.isCompleted && job.current();
+
+  /// Revoke immediately. A later grant must not resume a canceled send,
+  /// including one waiting on a TDLib write acknowledgement.
+  void checkCurrent() {
+    final job = _active;
+    if (job == null ||
+        job.stopped ||
+        job.finishing ||
+        job.done.isCompleted ||
+        job.current()) {
+      return;
+    }
+    job.stopped = true;
+    job.cancel();
+    if (job.id != null) unawaited(_finish(job.id!, false));
+  }
 
   void retire() {
     _active?.stopped = true;
@@ -183,7 +262,10 @@ final class TelegramVoiceUploads {
       return;
     }
     final token = update['conversion'];
-    if (token is! String || !token.startsWith(_prefix)) return;
+    if (token is! String ||
+        (!token.startsWith(_voice) && !token.startsWith(_file))) {
+      return;
+    }
     if (job?.id == id) return;
     if (job == null ||
         job.conversion != token ||
@@ -195,10 +277,11 @@ final class TelegramVoiceUploads {
       return;
     }
     job.id = id;
+    job.started.complete(true);
     unawaited(_copy(job, id));
   }
 
-  Future<void> _copy(_VoiceUpload job, int id) async {
+  Future<void> _copy(_Upload job, int id) async {
     var offset = 0;
     var copied = false;
     try {
@@ -220,7 +303,7 @@ final class TelegramVoiceUploads {
       }
       copied = offset == job.size && _valid(job);
     } catch (_) {
-      // An interrupted read or write must never produce a partial voice note.
+      // An interrupted read or write must never produce a partial upload.
     } finally {
       job.reading = null;
     }
@@ -239,7 +322,7 @@ final class TelegramVoiceUploads {
           'error': {
             '@type': 'error',
             'code': 400,
-            'message': 'Voice recording unavailable',
+            'message': 'Attachment unavailable',
           },
       }, timeout: _timeout);
       return result['@type'] == 'ok';
@@ -249,10 +332,12 @@ final class TelegramVoiceUploads {
   }
 }
 
-final class _VoiceUpload {
-  _VoiceUpload(this.conversion, this.current);
+final class _Upload {
+  _Upload(this.conversion, this.current, this.chatId);
+  final int chatId;
   final String conversion;
   final bool Function() current;
+  final started = Completer<bool>();
   final done = Completer<bool>();
   int? id;
   RandomAccessFile? handle;
@@ -261,6 +346,7 @@ final class _VoiceUpload {
   bool stopped = false;
   bool finishing = false;
   void cancel() {
+    if (!started.isCompleted) started.complete(false);
     if (!done.isCompleted) done.complete(false);
   }
 }

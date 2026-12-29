@@ -115,6 +115,76 @@ pub extern "C" fn conest_telegram_delivery_v1(
     ) as i32
 }
 
+/// Return the victim row or -1 for an invalid cache snapshot.
+///
+/// # Safety
+/// Caller provides a readable, aligned input of three i64 values per row
+/// for this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_eviction_v1(input: *const i64, rows: usize) -> i32 {
+    use conest_core::telegram::{MAX_CHATS, eviction};
+    if input.is_null() || !input.is_aligned() || !(1..=MAX_CHATS).contains(&rows) {
+        return -1;
+    }
+    // SAFETY: checked count, alignment and caller-guaranteed extent.
+    let rows = unsafe { std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows) };
+    eviction(rows).map_or(-1, |i| i as i32)
+}
+
+/// Order scheduled messages and project time editing eligibility.
+///
+/// # Safety
+/// Caller provides a readable, aligned input of three i64 values per row and
+/// a disjoint, aligned, initialized output of one u32 per row exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_schedule_v1(
+    input: *const i64,
+    rows: usize,
+    now: i64,
+    out: *mut u32,
+) -> i32 {
+    use conest_core::telegram::{MAX_SCHEDULED, schedule};
+    if !valid(input, rows, out, MAX_SCHEDULED) {
+        return -1;
+    }
+    // SAFETY: checked counts and caller-guaranteed ranges.
+    unsafe {
+        schedule(
+            std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows),
+            now,
+            std::slice::from_raw_parts_mut(out, rows),
+        )
+        .map_or(-1, |n| n as i32)
+    }
+}
+
+/// Effective TDLib composer and reaction permissions.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_posting_v1(
+    defaults: u8,
+    role: u8,
+    personal: u8,
+    channel: u8,
+    publisher: u8,
+) -> u8 {
+    if channel > 1 || publisher > 1 {
+        return 0;
+    }
+    conest_core::telegram::posting(defaults, role, personal, channel == 1, publisher == 1)
+}
+
+/// The upper bits carry the updated marker. Low bits are 0 hidden, 1 sent, 2 read.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_outbox_v1(
+    prior: i64,
+    marker: i64,
+    message: i64,
+    flags: u8,
+) -> i64 {
+    let (next, status) = conest_core::telegram::outbox(prior, marker, message, flags);
+    (next << 2) | i64::from(status)
+}
+
 /// Return the number of bytes occupied by a packed Telegram voice waveform.
 ///
 /// # Safety
@@ -296,6 +366,80 @@ pub unsafe extern "C" fn conest_telegram_bridge_v1(
     }
 }
 
+/// Effective group invitation capacity. Unknown inputs cannot grant rights.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_invite_limit_v1(
+    supergroup: u8,
+    role: u8,
+    defaults: u8,
+    individual: u8,
+) -> u8 {
+    if supergroup > 1 || defaults > 1 || individual > 1 {
+        return 0;
+    }
+    conest_core::telegram::invite_limit(supergroup == 1, role, defaults == 1, individual == 1)
+}
+
+/// Validate search authority and select member rows. Passing zero rows
+/// checks just the requesting user's role and permits null buffers.
+///
+/// # Safety
+/// Caller provides a separate readable array of (user ID, role) pairs
+/// and an exclusive initialized u32 output array, both of length rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_members_v1(
+    actor: i64,
+    viewer: u8,
+    channel: u8,
+    input: *const i64,
+    rows: usize,
+    out: *mut u32,
+) -> i32 {
+    use conest_core::telegram::{MAX_MEMBERS, members};
+    if channel > 1 {
+        return -1;
+    }
+    if rows == 0 {
+        return members(actor, viewer, channel == 1, &[], &mut []).map_or(-1, |_| 0);
+    }
+    if !valid(input, rows, out, MAX_MEMBERS) {
+        return -1;
+    }
+    // SAFETY: checked counts and alignment, caller-guaranteed ranges.
+    unsafe {
+        members(
+            actor,
+            viewer,
+            channel == 1,
+            std::slice::from_raw_parts(input.cast::<[i64; 2]>(), rows),
+            std::slice::from_raw_parts_mut(out, rows),
+        )
+        .map_or(-1, |count| count as i32)
+    }
+}
+
+/// Return one hit bit per record, or -1 for an invalid search block.
+///
+/// # Safety
+/// Caller provides an aligned array of units initialized UTF-16 values,
+/// beginning with the query followed by the length-delimited records.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_search_v1(
+    input: *const u16,
+    units: usize,
+    query: usize,
+    count: usize,
+    filter: u8,
+) -> i64 {
+    use conest_core::telegram::{MAX_SEARCH_UNITS, search};
+    if input.is_null() || !input.is_aligned() || units > MAX_SEARCH_UNITS {
+        return -1;
+    }
+    // SAFETY: bounded length in the caller's initialized range.
+    let block = unsafe { std::slice::from_raw_parts(input, units) };
+    search(block, query, count, filter).map_or(-1, i64::from)
+}
+
 /// Bounded per-login notification index. Operation 0 observes a group
 /// batch and returns a one-based added index (zero means no offer) plus
 /// bit 16 when the prior notification must be retired. Operations 1 and
@@ -351,6 +495,25 @@ pub unsafe extern "C" fn conest_telegram_notices_v1(
         2 => i32::from(replay.allowed(key, value)),
         _ => -1,
     }
+}
+
+/// Pack seconds in the high 32 bits and displayed width and height in
+/// the remaining 16 bits each. Zero means unsupported or invalid.
+///
+/// # Safety
+/// Caller provides an initialized contiguous MP4 moov payload of length
+/// `length` bytes for the duration of this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_video_v1(input: *const u8, length: usize) -> i64 {
+    use conest_core::telegram::{MAX_MOVIE_BYTES, video};
+    if input.is_null() || !(1..=MAX_MOVIE_BYTES).contains(&length) {
+        return 0;
+    }
+    // SAFETY: checked byte count and caller-provided extent.
+    let bytes = unsafe { std::slice::from_raw_parts(input, length) };
+    video(bytes).map_or(0, |[seconds, width, height]| {
+        (i64::from(seconds) << 32) | (i64::from(width) << 16) | i64::from(height)
+    })
 }
 
 /// Return the selected TDLib photo row or -1 if none is eligible.

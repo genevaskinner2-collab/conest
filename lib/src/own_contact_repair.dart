@@ -10,6 +10,14 @@ const _contactTrial = bool.fromEnvironment(
 const _contactPull = 'contact_pull_v1';
 const _contactPage = 'contact_page_v1';
 
+// Match the plaintext outbox boundary. An older batch has no independent
+// wire count for each page, so charge one standard envelope per page.
+const _linkedPageFraming = '{"events":[]}'.length;
+int _linkedPageBytes(Map<String, dynamic> event, String? framed) =>
+    framed == null
+        ? utf8.encode(jsonEncode(event)).length + _linkedPageFraming
+        : utf8.encode(framed).length;
+
 /// The displayed identity and its authority are one decision. A dialog that
 /// outlives a reload, a roster change or a revised draft cannot authorize it.
 final class ContactIdentityReview {
@@ -335,41 +343,40 @@ extension OwnContactRepair on MessengerController {
     String? binding,
     String id,
     String fingerprint,
-    ContactRecord? local,
-  ) {
-    final me = identity!;
+    ContactRecord? local, {
+    required bool invited,
+    required bool ownAccount,
+    required Map<String, String> sources,
+  }) {
     final evidence = _snapshot.contactProposals[id];
-    if (id == me.deviceId ||
-        accountDevices?.deviceFor(id) != null ||
-        _snapshot.contactRemovalTombstones.containsKey(id) ||
-        evidence?.startsWith('-') == true) {
-      return ProposalState.protected;
-    }
-    if (local == null) return ProposalState.vacant;
-    if (binding == null ||
-        !local.pendingVerification ||
-        local.isArchived ||
-        local.accountKeysDiffer ||
-        local.isHiddenDevice ||
-        local.publicKeyBase64.isNotEmpty ||
-        local.replacesDeviceId != null ||
-        local.transportIdentityVerifiedAt != null ||
-        _fingerprint(local) != fingerprint ||
-        evidence == null ||
-        evidence.length != 154) {
-      return ProposalState.protected;
-    }
-    final source = evidence.substring(0, 24);
-    final original = source == peer ? binding : _mutationBinding(source);
-    if (original == null ||
-        _evidence(source, original, local) != evidence ||
-        (source != peer && !_repairAllowed(source))) {
-      return ProposalState.protected;
-    }
-    if (source == peer) return ProposalState.sameSource;
-    return peer.compareTo(source) < 0
-        ? ProposalState.incomingPreferred
-        : ProposalState.currentPreferred;
+    final source = evidence?.length == 154 ? evidence!.substring(0, 24) : null;
+    final original = source == null || binding == null
+        ? null
+        : source == peer ? binding : _mutationBinding(source);
+    final same = original != null && local != null && _fingerprint(local) == fingerprint;
+    final unedited = same && _evidence(source!, original, local) == evidence;
+    final authorized = unedited && (source == peer || _repairAllowed(source));
+    if (authorized && source != peer) sources[source] = original;
+    return ContactCore.source(
+      present: local != null,
+      pending: local?.pendingVerification == true,
+      archived: local?.isArchived == true,
+      conflictingKeys: local?.accountKeysDiffer == true,
+      hidden: local?.isHiddenDevice == true,
+      trustedKey: local?.publicKeyBase64.isNotEmpty == true,
+      replacement: local?.replacesDeviceId != null,
+      verified: local?.transportIdentityVerifiedAt != null,
+      accountDevice: ownAccount ||
+          id == identity?.deviceId ||
+          accountDevices?.deviceFor(id) != null,
+      removed: _snapshot.contactRemovalTombstones.containsKey(id),
+      withdrawn: evidence?.startsWith('-') == true,
+      invited: invited,
+      sameIdentity: same,
+      unedited: unedited,
+      authorized: authorized,
+      sourceOrder: source == null ? 0 : peer.compareTo(source),
+    );
   }
 
   // The wire stamp already covers the terminal bit. An unchanged reply
@@ -412,10 +419,12 @@ extension OwnContactRepair on MessengerController {
           (caps.contains(ApplicationCapability.ownContactMutationV1)
               ? ContactCore.mutations : 0) |
           (caps.contains(ApplicationCapability.ownHistoryRequestV1)
-              ? ContactCore.history : 0);
+              ? ContactCore.history : 0) |
+          (caps.contains(ApplicationCapability.ownHistoryWindowV1)
+              ? ContactCore.window : 0);
     }
     final prior = current.matrixAddressAt;
-    return ContactCore.protocols(
+    return ContactCore.protocolsWithWindow(
       flags(current),
       flags(incoming),
       prior == null ? 1 : at.compareTo(prior),
@@ -428,6 +437,7 @@ extension OwnContactRepair on MessengerController {
       ApplicationCapability.ownContactRepairV1: ContactCore.repair,
       ApplicationCapability.ownContactMutationV1: ContactCore.mutations,
       ApplicationCapability.ownHistoryRequestV1: ContactCore.history,
+      ApplicationCapability.ownHistoryWindowV1: ContactCore.window,
     };
     if (private.entries.every((e) => caps.contains(e.key) == (e.value & mask != 0))) {
       return incoming;
@@ -563,7 +573,7 @@ extension OwnContactRepair on MessengerController {
   }) async {
     final owner = _contactApprovalOwner;
     final scope = _historyScope(peer);
-    if (owner == null || scope == null || scope != next['scope']) return false;
+    if (!conestActive || owner == null || scope == null || scope != next['scope']) return false;
     final live = _repairState(peer, scope);
     if (!_sameRepairTurn(live, prior, serving: serving)) return false;
     final states = _repairStates(_snapshot, peer, next);
@@ -581,13 +591,14 @@ extension OwnContactRepair on MessengerController {
       rethrow;
     }
     return _repairAllowed(peer) &&
+        conestActive &&
         identical(owner, _contactApprovalOwner) &&
         next['scope'] == _historyScope(peer) &&
         _sameRepairTurn(_snapshot.contactRepair[peer], next, serving: serving);
   }
 
   Future<void> _pullContacts(String peer) async {
-    if (!_repairAllowed(peer)) return;
+    if (!conestActive || !_repairAllowed(peer)) return;
     final scope = _historyScope(peer);
     if (scope == null) return;
     final owner = _contactApprovalOwner;
@@ -715,7 +726,11 @@ extension OwnContactRepair on MessengerController {
     if (scope == null || scope != event['scope']) return false;
     final owner = _contactApprovalOwner;
     final now = _now().millisecondsSinceEpoch;
-    if (!identical(owner, _contactApprovalOwner) || scope != _historyScope(peer)) return false;
+    if (!conestActive ||
+        !identical(owner, _contactApprovalOwner) ||
+        scope != _historyScope(peer)) {
+      return false;
+    }
     final state = _repairState(peer, scope);
     final pull = event['type'] == _contactPull;
     final binding = event['binding'];
@@ -758,9 +773,10 @@ extension OwnContactRepair on MessengerController {
   Future<void> _receiveContactRepair(
     String peer,
     Map<String, dynamic> event,
-    bool Function() current,
-  ) async {
-    if (!_repairAllowed(peer) || event['to'] != identity?.deviceId) return;
+    bool Function() current, {
+    String? framed,
+  }) async {
+    if (!conestActive || !_repairAllowed(peer) || event['to'] != identity?.deviceId) return;
     final offset = event['offset'];
     final ticket = event['ticket'];
     final tag = event['binding'];
@@ -779,7 +795,7 @@ extension OwnContactRepair on MessengerController {
     }
     final now = _now().toUtc();
     final ms = now.millisecondsSinceEpoch;
-    if (!current()) return;
+    if (!conestActive || !current()) return;
     final state = _repairState(peer, scope);
     if (event['type'] == _contactPull) {
       if (ContactCore.cursor(
@@ -863,6 +879,7 @@ extension OwnContactRepair on MessengerController {
         : {for (final request in requests) request.senderDeviceId};
     var retryPage = false;
     final classifications = <ProposalState>[];
+    final sources = <String, String>{};
     final prior = <ContactRecord?>[];
     var withdrawn = 0;
     var recorded = 0;
@@ -894,7 +911,16 @@ extension OwnContactRepair on MessengerController {
         }
         withdrawn |= 1 << classifications.length;
         classifications.add(
-          invited ? ProposalState.protected : _classify(peer, binding, id, mark, local),
+          _classify(
+            peer,
+            binding,
+            id,
+            mark,
+            local,
+            invited: invited,
+            ownAccount: false,
+            sources: sources,
+          ),
         );
         continue;
       }
@@ -910,15 +936,16 @@ extension OwnContactRepair on MessengerController {
         return;
       }
       classifications.add(
-        invited || account == me.accountId
-            ? ProposalState.protected
-            : _classify(
-                peer,
-                binding,
-                id,
-                _historyStamp([id, account, key, signing]),
-                local,
-              ),
+        _classify(
+          peer,
+          binding,
+          id,
+          _historyStamp([id, account, key, signing]),
+          local,
+          invited: invited,
+          ownAccount: account == me.accountId,
+          sources: sources,
+        ),
       );
     }
     // Validate every row before re-encoding the page for a receipt.
@@ -927,7 +954,11 @@ extension OwnContactRepair on MessengerController {
         stamp != _historyStamp([binding, offset, end, rows])) {
       return;
     }
-    if (!_recordReceivedPage(_contactByDeviceId(peer)!, utf8.encode(jsonEncode(event)).length)) return;
+    if (!current() || !conestActive || !identical(owner, _contactApprovalOwner)) return;
+    final sender = _contactByDeviceId(peer);
+    if (sender == null || !_recordReceivedPage(sender, _linkedPageBytes(event, framed))) {
+      return;
+    }
     final decisions = ContactCore.decide(
       classifications,
       withdrawn,
@@ -1056,14 +1087,26 @@ extension OwnContactRepair on MessengerController {
     // vault commit. No interim contact is exposed to a review or a save.
     await _publishVaultDecision(
       current: authorized,
-      withinWindow: () => ContactCore.cursor(
-        ContactTurn.accept,
-        _now().millisecondsSinceEpoch,
-        requestAt,
-        state['receivedAt'],
-        offset,
-        binding != null,
-      ) != null,
+      withinWindow: () {
+        // Deriving a safety number or staging a vault can outlive the
+        // sibling whose draft an incoming edit would replace or withdraw.
+        if (ContactCore.cursor(
+          ContactTurn.accept,
+          _now().millisecondsSinceEpoch,
+          requestAt,
+          state['receivedAt'],
+          offset,
+          binding != null,
+        ) == null) {
+          return false;
+        }
+        for (final entry in sources.entries) {
+          if (!_repairAllowed(entry.key) || _mutationBinding(entry.key) != entry.value) {
+            return false;
+          }
+        }
+        return conestActive && identical(owner, _contactApprovalOwner);
+      },
       apply: (source) {
         // Preserve a sibling response reserved during the local commit.
         final next = {...source.contactRepair[peer]!, ...updates}..remove('ticket');

@@ -1,18 +1,22 @@
 part of 'messenger_controller.dart';
 
-/// The current date limits, bound to the profile and device list that opened
-/// the editor. No mode or disabled category can be enabled here.
+/// Date limits and category choices bound to the profile and signed device
+/// list that opened the editor. Date-only edits cannot enable categories.
 final class LinkedHistoryEditor {
   LinkedHistoryEditor._(this._controller, IdentityRecord me)
     : _profile = _controller._contactApprovalOwner,
       _owner = _controller._directInboxOwner,
       _devices = me.accountDeviceList,
+      _connection = me.connectivity,
+      _network = _controller._fastNetworkTurn,
       _before = me.connectivity.ownDeviceSync;
 
   final MessengerController _controller;
   final Object? _profile;
   final Object _owner;
   final Object? _devices;
+  final GlobalConnectivityPreferences _connection;
+  final Object _network;
   final OwnDeviceSyncPrefs _before;
 
   int get days => _before.windowDays;
@@ -29,6 +33,62 @@ final class LinkedHistoryEditor {
       _sameView &&
       _controller._pendingHistoryLimits == null &&
       identical(_before, _controller.identity?.connectivity.ownDeviceSync);
+
+  Map<SyncCategory, SyncAmount> get categories => _before.categories;
+  bool get sharesSettings => _connection.shareSettings;
+
+  bool get categoriesCurrent =>
+      current &&
+      _controller.conestActive &&
+      identical(_network, _controller._fastNetworkTurn) &&
+      identical(_connection, _controller.identity?.connectivity);
+
+  Set<SyncCategory>? expansions(Map<SyncCategory, SyncAmount> choices) =>
+      _before.planCategories(choices, shareSettings: sharesSettings)?.expanded;
+
+  /// Publish only the categories reviewed on this device. Existing manual
+  /// download grants and the independent settings-sharing choice stay local.
+  Future<bool> saveCategories(
+    Map<SyncCategory, SyncAmount> choices, {
+    bool confirmed = false,
+    bool Function()? visible,
+  }) async {
+    if (!categoriesCurrent) return false;
+    final plan = _before.planCategories(
+      choices,
+      shareSettings: sharesSettings,
+      confirmed: confirmed,
+    );
+    if (plan == null || !plan.allowed) return false;
+    if (identical(plan.next, _before)) return true;
+    final c = _controller;
+    var next = _connection.copyWith(ownDeviceSync: plan.next);
+    final tell = c._sharedSettingsChanged(_connection, next);
+    if (tell) next = c._stampSharedSettings(_connection, next);
+    if (!categoriesCurrent) return false;
+    await c._publishVaultDecision(
+      current: () => categoriesCurrent,
+      withinWindow: visible,
+      apply: (vault) => vault.copyWith(
+        identity: vault.identity!.copyWith(connectivity: next),
+      ),
+    );
+    if (!_sameView || !identical(c.identity?.connectivity, next)) return false;
+    if (_connection.sharesOwnDeviceSettings && !next.sharesOwnDeviceSettings) {
+      c._withdrawQueuedSettings();
+    }
+    final contactsChanged = c._refreshLinkedPreferences(_connection, next);
+    if (tell && _sameView && identical(c.identity?.connectivity, next)) {
+      c._tellSharedSettings(next);
+    }
+    if (_contactTrial && contactsChanged && _sameView) {
+      for (final peer in c.ownDevices) {
+        c._advertiseOwnCapabilities(peer);
+      }
+    }
+    if (!c._disposed) c.notifyListeners();
+    return _sameView;
+  }
 
   bool expands(int period, bool unlimitedSaved) =>
       _before.planHistory(period, unlimitedSaved)?.expands ?? false;
@@ -88,18 +148,20 @@ final class _PendingHistoryLimits {
 
 extension LinkedHistoryPreferences on MessengerController {
   LinkedHistoryEditor? get linkedHistoryEditor {
+    final editor = linkedSyncEditor;
+    if (editor == null ||
+        editor._before.planHistory(editor.days, editor.savedAll) == null) {
+      return null;
+    }
+    return editor;
+  }
+
+  LinkedHistoryEditor? get linkedSyncEditor {
     final me = identity;
     if (me == null ||
         _disposed ||
         _contactApprovalOwner == null ||
         _pendingHistoryLimits != null) {
-      return null;
-    }
-    final prefs = me.connectivity.ownDeviceSync;
-    if (prefs.planHistory(
-      prefs.windowDays,
-      prefs.amount(SyncCategory.saved) == SyncAmount.all,
-    ) == null) {
       return null;
     }
     final list = accountDevices;
@@ -114,6 +176,35 @@ extension LinkedHistoryPreferences on MessengerController {
       return null;
     }
     return LinkedHistoryEditor._(this, me);
+  }
+
+  // Shared by full connectivity updates and the category-only vault write.
+  // Retire pending transfers without resetting already-spent pacing.
+  bool _refreshLinkedPreferences(
+    GlobalConnectivityPreferences before,
+    GlobalConnectivityPreferences prefs,
+  ) {
+    _cancelHistoryWaits(disallowedOnly: true);
+    final contactsChanged =
+        before.ownDeviceSync.allows(SyncCategory.contacts) !=
+        _syncContactsAllowed;
+    if (contactsChanged) _withdrawContactReports();
+    final scopeChanged = before.ownDeviceSync != prefs.ownDeviceSync;
+    if (scopeChanged) {
+      _lastOwnInboundAllowed = null;
+      _clearOwnServing(keepPacing: true);
+      _digestCache = null;
+    }
+    if (scopeChanged ||
+        before.autoDownloadPreset != prefs.autoDownloadPreset ||
+        before.automaticDownloads != prefs.automaticDownloads) {
+      _refreshAutomaticDownloads();
+    }
+    _refreshOwnInboundPolicy();
+    if (scopeChanged) {
+      _resumeFileCheckpoints();
+    }
+    return contactsChanged;
   }
 
   void _setHistoryLimits(OwnDeviceSyncPrefs prefs) {

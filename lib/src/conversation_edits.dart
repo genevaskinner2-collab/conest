@@ -260,6 +260,7 @@ extension ConversationEdits on MessengerController {
     final chat = _chatIdFor(contact);
     final row = _messageById(chat, target);
     if (row == null) {
+      if (_directDeleted(chat, contact.deviceId, target)) return true;
       _earlyMessageEdits.remember(target, edit);
       return false;
     }

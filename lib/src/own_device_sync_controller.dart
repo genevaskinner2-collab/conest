@@ -292,11 +292,15 @@ extension OwnDeviceSyncController on MessengerController {
     }
     final policy = ownDeviceSyncPolicy;
     final conditions = _syncConditions;
+    final history = policy.permitFor(SyncTraffic.bulk, conditions);
+    final rate = _quotaRate(false);
+    final sample = _now();
     return OwnSyncStatus(
-      policy.permitFor(SyncTraffic.bulk, conditions),
+      history,
       policy.permitFor(SyncTraffic.files, conditions),
       peers,
       progress: progress,
+      quota: _quotaForCurrentProfile()?.usage(sample, rate),
     );
   }
 
@@ -417,6 +421,7 @@ extension OwnDeviceSyncController on MessengerController {
     int atDispatch,
   ) {
     final peer = sender.deviceId;
+    if (!_historyTurnAvailable(peer)) return;
     final chats = event['chats'];
     final seconds = event['seconds'];
     final asked = _historyAsked[peer];
@@ -447,7 +452,7 @@ extension OwnDeviceSyncController on MessengerController {
       // decryption or by an earlier page in this very envelope.
       if (current == null ||
           !_historyCore.canReply(current.replyGeneration, atDispatch) ||
-          !_matchesHistoryId(peer, current.requestId, item) ||
+          !_matchesHistoryId(peer, current.requestId, item, current.windowDays) ||
           !_sameHistoryCursor(current.cursor, item['cursor'])) {
         continue;
       }
@@ -478,13 +483,15 @@ extension OwnDeviceSyncController on MessengerController {
       requests[chat] = {
         'chat': chat,
         'rid': ?current.requestId,
+        'windowDays': ?current.windowDays,
         if (cursor is Map)
           'cursor': {'at': cursor['at'], if (cursor['id'] != null) 'id': cursor['id']},
       };
     }
     if (delay == null) return;
     final owner = _historyOwner(peer);
-    if (owner == null || owner.encryption != sender.publicKeyBase64 ||
+    if (!_historyTurnAvailable(peer) || owner == null ||
+        owner.encryption != sender.publicKeyBase64 ||
         owner.signing != sender.signingPublicKeyBase64) {
       return;
     }
@@ -514,7 +521,7 @@ extension OwnDeviceSyncController on MessengerController {
             final now = _now();
             if (live == null || live.dirty != null || live.binding == null ||
                 _historyOwner(peer) != owner ||
-                !_matchesHistoryId(peer, live.requestId, entry.value) ||
+                !_matchesHistoryId(peer, live.requestId, entry.value, live.windowDays) ||
                 !_sameHistoryCursor(live.cursor, entry.value['cursor']) ||
                 !identical(profile, _contactApprovalOwner) ||
                 !identical(asked, _historyAsked[peer]) ||
@@ -532,7 +539,7 @@ extension OwnDeviceSyncController on MessengerController {
           }
           due.add(entry.value);
         }
-        if (due.isEmpty || _historyOwner(peer) != owner) return;
+        if (due.isEmpty || _historyOwner(peer) != owner || !_historyTurnAvailable(peer)) return;
         _DeferredReply? reply;
         if (single != null && profile != null && (single == 'saved' || contact != null) &&
             _historyCore.lateReply(asked.length, _historyQueue[peer]?.length ?? 1,
@@ -540,13 +547,14 @@ extension OwnDeviceSyncController on MessengerController {
                 !_liveSyncHeld && _historySyncPermission.allowed)) {
           final start = _now();
           if (identical(_historyAsked[peer], asked) &&
-              identical(profile, _contactApprovalOwner) && !_historyInactive) {
+              identical(profile, _contactApprovalOwner) && _historyTurnAvailable(peer)) {
             // Once the original slot timed out, authorize only a fresh
             // deferred request. A late terminal for the old id cannot win.
             final rid = due.single['rid'] == null ? null : _randomId('req');
             if (rid != null) due.single['rid'] = rid;
             reply = _DeferredReply(
-              single, owner, profile, contact, asked, start, rid, excluded,
+              single, owner, profile, contact, asked, start, rid,
+              due.single['windowDays'] as int?, excluded,
             );
             _deferredReplies[peer] = reply;
           }
@@ -556,7 +564,8 @@ extension OwnDeviceSyncController on MessengerController {
             deferred: reply);
       },
     );
-    if (!identical(profile, _contactApprovalOwner) ||
+    if (!_historyTurnAvailable(peer) ||
+        !identical(profile, _contactApprovalOwner) ||
         !identical(at, _historyAskedAt[peer]) ||
         turns.entries.any((e) => !identical(at[e.key], e.value))) {
       timer.cancel();
@@ -658,15 +667,19 @@ extension OwnDeviceSyncController on MessengerController {
   }
 
   _HistoryOwner? _historyOwner(String peer, {String? account}) {
-    if (_disposed) return null;
+    if (_historyInactive) return null;
+    final snapshot = _snapshot;
     final me = identity;
     final cert = accountDevices?.deviceFor(peer);
     final contact = _contactByDeviceId(peer);
     if (me == null || cert == null || contact == null || !contact.ownDevice ||
-        (account != null && (cert.accountId != account || contact.accountId != account)) ||
-        !contact.canSendOutbound || isOwnDeviceUnconfirmed(contact) ||
+        (account != null && me.accountId != account) ||
+        cert.accountId != me.accountId || contact.accountId != me.accountId ||
+        !contact.canSendOutbound ||
         contact.publicKeyBase64 != cert.encryptionKeyBase64 ||
-        contact.signingPublicKeyBase64 != cert.signingKeyBase64) {
+        contact.signingPublicKeyBase64 != cert.signingKeyBase64 ||
+        isOwnDeviceUnconfirmed(contact) ||
+        _historyInactive || !identical(snapshot, _snapshot)) {
       return null;
     }
     return (
@@ -677,6 +690,80 @@ extension OwnDeviceSyncController on MessengerController {
       encryption: cert.encryptionKeyBase64,
       signing: cert.signingKeyBase64,
     );
+  }
+
+  // Unsent pages stay in the regular encrypted outbox. One timer wakes
+  // only rows held by the pacer, never a global forced retry. Each row
+  // must still pass membership, scope and durable quota at dispatch.
+  bool _paceQueuedPage(PendingAckDelivery entry, Object? type) {
+    if (type != 'history_page' && type != _contactPage) return true;
+    final permission = _historySyncPermission;
+    final payload = entry.payload;
+    if (_historyInactive ||
+        !conestActive ||
+        !permission.allowed ||
+        payload == null ||
+        _sendingSync.contains(entry)) {
+      return false;
+    }
+    final delay = _syncPacer.tryNow(
+      utf8.encode(payload.plaintext).length,
+      permission.bytesPerSecond,
+    );
+    if (delay == null) return false;
+    if (delay == Duration.zero) {
+      _forgetPacedPage(entry);
+      return true;
+    }
+    if (!_pacedPageRetries.contains(entry) &&
+        _historyCore.waitCapacity(
+          _pacedPageRetries.length,
+          _pacedPageRetries.where(
+            (row) => row.targetDeviceId == entry.targetDeviceId,
+          ).length,
+        ) > 0) {
+      _pacedPageRetries.add(entry);
+    }
+    if (_pacedPageWake != null || _pacedPageRetries.isEmpty) return false;
+    final owner = _contactApprovalOwner;
+    late final Timer timer;
+    timer = Timer(
+      Duration(milliseconds: (delay.inMicroseconds + 999) ~/ 1000),
+      () {
+        if (!identical(_pacedPageWake, timer)) return;
+        _pacedPageWake = null;
+        final due = Set<PendingAckDelivery>.identity()..addAll(_pacedPageRetries);
+        _pacedPageRetries.clear();
+        if (_historyInactive ||
+            !conestActive ||
+            owner == null ||
+            !identical(owner, _contactApprovalOwner) ||
+            due.isEmpty) {
+          return;
+        }
+        unawaited(_retryPendingAckDeliveries(force: true, paced: due)
+            .catchError((Object error) {
+          appendDebugLog('Page retry deferred: ${error.runtimeType}');
+        }));
+      },
+    );
+    _pacedPageWake = timer;
+    return false;
+  }
+
+  void _forgetPacedPage(PendingAckDelivery entry) {
+    if (!_pacedPageRetries.remove(entry) || _pacedPageRetries.isNotEmpty) return;
+    _pacedPageWake?.cancel();
+    _pacedPageWake = null;
+  }
+
+  void _cancelPacedPages({String? peer}) {
+    _pacedPageRetries.removeWhere(
+      (row) => peer == null || row.targetDeviceId == peer,
+    );
+    if (_pacedPageRetries.isNotEmpty) return;
+    _pacedPageWake?.cancel();
+    _pacedPageWake = null;
   }
 
   void _cancelHistoryPages({String? deviceId}) {
@@ -978,7 +1065,7 @@ extension OwnDeviceSyncController on MessengerController {
 
   // A metadata envelope is indivisible. Direct and Saved controls wait
   // when both categories are off. Group summaries additionally require
-  // current authority. Group and legacy requests keep their prior behavior.
+  // current authority. Group requests and waits use _currentHistoryIds.
   // This is a refusal check only: ID shape never grants access.
   static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
   static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
@@ -1044,7 +1131,8 @@ extension OwnDeviceSyncController on MessengerController {
         if (!seen.add(request['chat'] as String)) return null;
         final tagged = request.containsKey('rid');
         if (tagged && !_validHistoryTag(request['rid'])) return null;
-        final fields = tagged ? 2 : 1;
+        if (!_validHistoryWindow(peer, request)) return _denyHistory;
+        final fields = (tagged ? 2 : 1) + (request.containsKey('windowDays') ? 1 : 0);
         if (request.length == fields) continue;
         final cursor = request['cursor'];
         if (request.length != fields + 1 || cursor is! Map) return null;
@@ -1122,9 +1210,9 @@ extension OwnDeviceSyncController on MessengerController {
     var conversations = WeakReference(_snapshot.conversations);
     return () {
       final current = source.target;
-      var window = _historyServingWindow(chat);
+      var window = _historyPairWindow(chat, event['windowDays']);
       final sampled = first != null && window != null ? _now() : null;
-      if (sampled != null) window = _historyServingWindow(chat);
+      if (sampled != null) window = _historyPairWindow(chat, event['windowDays']);
       if (current == null ||
           current.length != length ||
           identity?.deviceId != owner ||
@@ -1154,7 +1242,7 @@ extension OwnDeviceSyncController on MessengerController {
   ({Map<String, Object?> event, _PageReservation reservation})?
   _currentHistoryPage(
     Map<String, Object?> request,
-    ConversationRecord record,
+    ConversationRecord? record,
     DateTime now, {
     _PageReservation? reserved,
   }) {
@@ -1162,7 +1250,7 @@ extension OwnDeviceSyncController on MessengerController {
     final cursor = request['cursor'];
     final before = cursor is Map ? DateTime.parse(cursor['at'] as String) : null;
     final beforeId = cursor is Map ? cursor['id'] as String? ?? '' : '';
-    final window = _historyServingWindow(chat);
+    final window = _historyPairWindow(chat, request['windowDays']);
     final oldest = window == null ? null : now.subtract(window);
     final limit = MessengerController.historyPageMessages;
     Iterable<ChatMessage> scan() {
@@ -1172,7 +1260,7 @@ extension OwnDeviceSyncController on MessengerController {
       );
       final candidates = <ChatMessage>[];
       messages:
-      for (final message in record.messages) {
+      for (final message in record!.messages) {
         if (message.groupFile != null ||
             message.poll != null ||
             message.deleted ||
@@ -1226,77 +1314,84 @@ extension OwnDeviceSyncController on MessengerController {
       return candidates.isEmpty ? firstPage : candidates.reversed;
     }
 
-    final candidates =
-        _historyTimes.select(
-          record.messages,
-          immutable: _hasImmutableHistory(record),
-          limit: limit + 1,
-          distinct: true,
-          oldest: oldest?.microsecondsSinceEpoch,
-          before: before?.microsecondsSinceEpoch,
-          beforeId: beforeId,
-        ) ??
-        scan();
+    final candidates = record == null
+        ? const <ChatMessage>[]
+        : _historyTimes.select(
+                record.messages,
+                immutable: _hasImmutableHistory(record),
+                limit: limit + 1,
+                distinct: true,
+                oldest: oldest?.microsecondsSinceEpoch,
+                before: before?.microsecondsSinceEpoch,
+                beforeId: beforeId,
+              ) ??
+              scan();
 
     final page = <String>[];
-    final skipped = <(DateTime, String)>{};
-    var chars = 0;
-    var payloadBytes = 0;
+    final skipped = <(int, String)>{};
+    final budget = HistoryPageBudget(reservedBytes: reserved?.bytes);
     var considered = 0;
     ChatMessage? last;
-    Map<String, Object?> eventFor(ChatMessage? tail, bool more) => {
+    Map<String, Object?> eventFor(String? at, String id, bool more) => {
       'type': 'history_page',
       'rid': ?request['rid'],
+      'windowDays': ?request['windowDays'],
       'chat': chat,
       'messages': const <String>[],
       'more': more,
-      if (tail != null)
-        'cursor': {
-          'at': tail.createdAt.toUtc().toIso8601String(),
-          'id': tail.id,
-        },
+      if (at != null) 'cursor': {'at': at, 'id': id},
     };
+
+    // During a delayed rebuild, encode the fixed fields just once. UTC
+    // timestamps are ASCII. The id still needs JSON escaping, so exclude
+    // its two quotes here. A final full header check guards the handoff.
+    late final fixed = utf8.encode(jsonEncode(eventFor('', '', true))).length - 2;
+    int headerBytes(ChatMessage message, bool more) =>
+        fixed +
+        message.createdAt.toUtc().toIso8601String().length +
+        utf8.encode(jsonEncode(message.id)).length +
+        (more ? 0 : 1);
 
     for (final message in candidates.take(limit)) {
       final encoded = ConversationJson.sync(message);
       final json = encoded.json;
-      // Preserve the legacy oversized-row exception, but never skip a
-      // previously sendable row that grew while it was waiting.
-      final tooLarge = json.length > MessengerController._historyPageChars;
-      final key = (message.createdAt, message.id);
-      if (tooLarge) {
-        if (reserved != null && !reserved.skipped.contains(key)) break;
-        skipped.add(key);
-      } else if (chars + json.length > MessengerController._historyPageChars) {
-        break;
-      }
-      // Count escaped strings and separators exactly once. The empty
-      // array in the header already accounts for the two brackets.
-      final added = tooLarge
+      // The portable policy needs no escaped copy of an over-limit row.
+      final quoted = json.length > budget.remainingCharacters
           ? 0
-          : (encoded.quotedBytes ?? utf8.encode(jsonEncode(json)).length) +
-                (page.isEmpty ? 0 : 1);
-      if (reserved != null) {
-        final header = eventFor(message, considered + 1 < candidates.length);
-        if (utf8.encode(jsonEncode(header)).length + payloadBytes + added >
-            reserved.bytes) {
-          break;
-        }
-      }
-      if (!tooLarge) {
+          : encoded.quotedBytes ?? utf8.encode(jsonEncode(json)).length;
+      late final key = (message.createdAt.microsecondsSinceEpoch, message.id);
+      final action = budget.consider(
+        characters: json.length,
+        quotedBytes: quoted,
+        headerBytes: reserved == null
+            ? 0
+            : headerBytes(message, considered + 1 < candidates.length),
+        previouslySkipped: reserved != null &&
+            reserved.skipped.isNotEmpty &&
+            reserved.skipped.contains(key),
+      );
+      if (action == HistoryRowAction.stop) break;
+      if (action == HistoryRowAction.skip) {
+        skipped.add(key);
+      } else {
         page.add(json);
-        chars += json.length;
-        payloadBytes += added;
       }
       last = message;
       considered++;
     }
     if (reserved != null && last == null && candidates.isNotEmpty) return null;
-    final event = eventFor(last, considered < candidates.length);
-    final bytes = utf8.encode(jsonEncode(event)).length + payloadBytes;
+    final event = eventFor(
+      last?.createdAt.toUtc().toIso8601String(),
+      last?.id ?? '',
+      considered < candidates.length,
+    );
+    final bytes = utf8.encode(jsonEncode(event)).length + budget.payloadBytes;
     if (reserved != null && bytes > reserved.bytes) return null;
     event['messages'] = page;
-    return (event: event, reservation: (bytes: bytes, skipped: skipped));
+    return (
+      event: event,
+      reservation: (bytes: bytes, skipped: skipped, absent: record == null),
+    );
   }
 
   void _sendHistoryPageLater(
@@ -1331,7 +1426,7 @@ extension OwnDeviceSyncController on MessengerController {
         return;
       }
       final record = _historyRecord(chat);
-      if (record == null) return;
+      if (record == null && !reservation.absent) return;
       // The slot and pacer turn were charged at admission. Queue without
       // awaiting, re-reserving or advancing the cursor on refusal.
       final page = _historySyncPermission.allowed
@@ -1436,7 +1531,9 @@ extension OwnDeviceSyncController on MessengerController {
   // Leaving Conest retires outstanding work. Switching modes cannot
   // refund blocks already handed to a transport or reset today's quota.
   void _suspendOwnServing() {
+    _cancelPacedPages();
     _cancelHistoryPages();
+    _suspendHistoryRecovery();
     _clearOwnServing(keepPacing: true);
   }
 
@@ -1447,15 +1544,22 @@ extension OwnDeviceSyncController on MessengerController {
     List<Future<void>>? retiring,
     bool keepPacing = false,
   }) {
+    // Remove all matching timers before calling out to a clock or a
+    // quota refund. Undo the latest reservations first so an untouched
+    // earlier turn can still recognize its exact pacing boundary.
+    final cancelled = <({Timer timer, _OwnServeTurn turn})>[];
     _ownServeTimers.removeWhere((_, entry) {
       final turn = entry.turn;
       if (deviceId != null && turn.deviceId != deviceId) return false;
       if (attachmentId != null && turn._file.id != attachmentId) return false;
-      entry.timer.cancel();
-      turn.deferred = false;
-      turn.finish();
+      cancelled.add(entry);
       return true;
     });
+    for (final entry in cancelled.reversed) {
+      entry.timer.cancel();
+      entry.turn.deferred = false;
+      entry.turn.finish();
+    }
     _ownServing.removeWhere((key, state) {
       if (deviceId != null && state.peerDeviceId != deviceId) return false;
       if (attachmentId != null && state.descriptor.id != attachmentId) return false;
@@ -1728,7 +1832,7 @@ class _OwnServeTurn {
   final String deviceId;
   SyncPermission? _permission;
   int _bytes = 0;
-  DateTime? _reservedUntil;
+  OwnServeReservation? _pacing;
   bool deferred = false;
   bool handedOff = false;
   QuotaTicket? quota;
@@ -1749,16 +1853,16 @@ class _OwnServeTurn {
     int bytes,
     SyncPermission permission,
   ) {
-    final delay = gate.admit(deviceId, bytes, permission);
-    if (delay != null) {
+    final reservation = gate.reserve(deviceId, bytes, permission);
+    if (reservation != null) {
       _file = state.descriptor;
       _chat = state.chatId;
       _message = state.messageId;
       _bytes = bytes;
-      _reservedUntil = gate.busyUntil(deviceId);
+      _pacing = reservation;
       _permission = permission;
     }
-    return delay;
+    return reservation?.delay;
   }
 
   void finish() {
@@ -1769,7 +1873,7 @@ class _OwnServeTurn {
       quota?.commit();
     } else {
       quota?.refund();
-      gate.refund(deviceId, _bytes, permission, reservedUntil: _reservedUntil);
+      gate.refund(deviceId, _bytes, permission, reservation: _pacing);
     }
   }
 }
@@ -1846,12 +1950,14 @@ class OwnSyncStatus {
     this.history,
     this.files,
     this.peers, {
+    this.quota,
     List<OwnSyncHistoryProgress>? progress,
   }) : _progress = progress;
 
   final SyncPermission history;
   final SyncPermission files;
   final List<OwnSyncPeerStatus> peers;
+  final SyncQuotaUsage? quota;
   final List<OwnSyncHistoryProgress>? _progress;
 
   OwnSyncHistoryProgress historyFor(int index) =>
@@ -1865,7 +1971,7 @@ typedef _PausedSavedIntent = ({
   WeakReference<ChatMessage> row,
 });
 
-typedef _PageReservation = ({int bytes, Set<(DateTime, String)> skipped});
+typedef _PageReservation = ({int bytes, Set<(int, String)> skipped, bool absent});
 
 // Consumed synchronously during one history page parse. Saved needs no
 // contact lookup and ordinary inbound messages need no sibling lookup.
@@ -1904,9 +2010,10 @@ class _DirectHistoryParticipants {
 
 class _DeferredReply {
   _DeferredReply(this.chat, this.owner, this.profile, this.contact, this.asks,
-      this.start, this.requestId, this.excluded);
+      this.start, this.requestId, this.windowDays, this.excluded);
   final Set<String>? excluded;
   final String? requestId;
+  final int? windowDays;
   final String chat;
   final _HistoryOwner owner;
   final Object profile;

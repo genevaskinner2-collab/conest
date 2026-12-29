@@ -14,6 +14,30 @@ class _ForwardVault extends _MemoryVaultStore {
   }
 }
 
+class _HolderDecisionVault extends _MemoryVaultStore {
+  final staged = Completer<void>();
+  final release = Completer<void>();
+  bool hold = false;
+  int commits = 0;
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    if (hold && !staged.isCompleted) {
+      staged.complete();
+      await release.future;
+    }
+    await super.saveContactDecision(snapshot, current);
+    if (hold) commits++;
+  }
+
+  void unblock() {
+    if (!release.isCompleted) release.complete();
+  }
+}
+
 class _ReplyVault extends _MemoryVaultStore {
   final queued = <String>{};
 
@@ -323,6 +347,54 @@ void registerForwardBrokerCases() {
       },
     );
 
+    for (final revoke in [true, false]) {
+      test(
+        'a delayed return path cannot outlive its own-device grant, revoke=$revoke',
+        () async {
+          final f = _ForwardFixture();
+          await f.start(sibling: true);
+          final holder = f.holder;
+          final sender = await _createController(
+            relayClient: f.relay,
+            displayName: 'External',
+            transportRegistryFactory: f.network.registry,
+          );
+          addTearDown(sender.dispose);
+          await _pairControllers(holder, sender);
+          final peer = holder.contacts.singleWhere(
+            (contact) => contact.deviceId == sender.identity!.deviceId,
+          );
+          final sibling = holder.ownDevices.single;
+          final endpoint = sibling.irohEndpointId!;
+          final delayed = holder.prepareForwardReturnForTesting(
+            peer,
+            endpoint,
+          )!;
+          expect(
+            holder.prepareForwardReturnForTesting(peer, endpoint)!(),
+            isTrue,
+          );
+          if (revoke) {
+            await holder.revokeAccountDevice(sibling.deviceId);
+          } else {
+            expect(
+              await holder.withdrawPrivateHolder(sibling.deviceId),
+              isTrue,
+            );
+          }
+          expect(delayed(), isFalse);
+          final live = holder.contacts.singleWhere(
+            (contact) => contact.deviceId == peer.deviceId,
+          );
+          // An unrelated external forwarder remains eligible for replies.
+          expect(
+            holder.prepareForwardReturnForTesting(live, f.endpoint)!(),
+            isTrue,
+          );
+        },
+      );
+    }
+
     test(
       'withdrawal cancels a held sibling and survives a generic edit and restart',
       () async {
@@ -395,6 +467,79 @@ void registerForwardBrokerCases() {
         await Future<void>.delayed(Duration.zero);
         expect(f.attempts, [_ForwardFixture.first, _ForwardFixture.first]);
         expect(f.holder.pendingForwardsForTesting.single.attempts, 2);
+      },
+    );
+
+    for (final withdraw in [false, true]) {
+      test(
+        'pending holder consent stays private until publication, withdraw=$withdraw',
+        () async {
+          final vault = _HolderDecisionVault();
+          addTearDown(vault.unblock);
+          final f = _ForwardFixture();
+          await f.startXmppSiblings(vault);
+          final holder = f.holder;
+          final id = f.client.identity!.deviceId;
+          expect(await holder.withdrawPrivateHolder(id), isTrue);
+          final pending = f.review(PrivateHolderMode.relay)!;
+          vault.hold = true;
+          final commit = holder.confirmPrivateHolder(pending, consent: true);
+          await vault.staged.future.timeout(const Duration(seconds: 5));
+          expect(holder.ownDevices.single.routing.privateHolder.denied, isTrue);
+          expect(f.review(PrivateHolderMode.merge), isNull);
+          final withdrawal = withdraw ? holder.withdrawPrivateHolder(id) : null;
+          if (!withdraw) f.now = f.now.add(const Duration(minutes: 2));
+          vault.unblock();
+          expect(await commit, isFalse);
+          if (withdrawal != null) expect(await withdrawal, isTrue);
+          expect(vault.commits, 0);
+          await holder.flushPendingChanges();
+          final stored = vault._snapshot.contacts.singleWhere(
+            (contact) => contact.deviceId == id,
+          );
+          expect(stored.routing.privateHolder.denied, isTrue);
+          expect(holder.ownDevices.single.routing.privateHolder.denied, isTrue);
+          final fresh = f.review(PrivateHolderMode.merge)!;
+          expect(
+            await holder.confirmPrivateHolder(fresh, consent: true),
+            isTrue,
+          );
+          expect(vault.commits, 1);
+        },
+      );
+    }
+
+    test(
+      'a changed login invalidates a holder review before adapter disposal',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        final holder = f.holder;
+        await holder.flushPendingChanges();
+        final pending = f.review(PrivateHolderMode.relay)!;
+        final active = holder.xmppChannel;
+        final saved = vault._snapshot.carrierAccounts['xmpp']!;
+        // Model the interval between a vault login update and disposal.
+        // Leave the adapter, JID, resource, and limiter unchanged.
+        final login = saved['password'];
+        try {
+          saved['password'] = 'updated';
+          expect(holder.xmppCarrierConfig!.password, 'updated');
+          expect(holder.xmppChannel, same(active));
+          expect(
+            await holder.confirmPrivateHolder(pending, consent: true),
+            isFalse,
+          );
+          expect(f.review(PrivateHolderMode.relay), isNull);
+          expect(
+            holder.ownDevices.single.routing.privateHolder.isLegacy,
+            isTrue,
+          );
+        } finally {
+          saved['password'] = login;
+        }
+        expect(f.review(PrivateHolderMode.merge), isNotNull);
       },
     );
 

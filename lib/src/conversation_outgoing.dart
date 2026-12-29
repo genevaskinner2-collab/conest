@@ -3,7 +3,10 @@ part of 'messenger_controller.dart';
 extension _ConversationOutgoing on MessengerController {
   /// One drain takes an ordered snapshot. The queue is replaced on mutation,
   /// including successful sends that finish while this pass is waiting.
-  Future<void> _retryPendingAckDeliveries({bool force = false}) async {
+  Future<void> _retryPendingAckDeliveries({
+    bool force = false,
+    Set<PendingAckDelivery>? paced,
+  }) async {
     final initial = _snapshot.pendingAckDeliveries;
     final me = _snapshot.identity;
     if (initial.isEmpty ||
@@ -20,7 +23,11 @@ extension _ConversationOutgoing on MessengerController {
 
     final now = _now();
     final settingsEpoch = _settingsShareEpoch;
-    final pending = List<PendingAckDelivery>.of(initial, growable: false);
+    final pending = List<PendingAckDelivery>.of(
+      paced == null ? initial : initial.where(paced.contains),
+      growable: false,
+    );
+    if (pending.isEmpty) return;
     final unreachableOwnDevices = <String>{};
     late final historyIndex = _HistoryRetryIndex(pending);
 
@@ -206,6 +213,9 @@ extension _ConversationOutgoing on MessengerController {
                       !isOwnDeviceUnconfirmed(live)));
         }
 
+        // A busy page must not delay receipts, re-encrypt its payload,
+        // advance retry counters or prepay another quota grant.
+        if (sync && !_paceQueuedPage(entry, syncEvent?['type'])) continue;
         final RelayEnvelope envelope;
         if (payload != null) {
           try {
@@ -250,6 +260,7 @@ extension _ConversationOutgoing on MessengerController {
               envelope,
               settingsEpoch,
               historyCurrent: historyCurrent,
+              retry: true,
             );
           } else {
             void check() {

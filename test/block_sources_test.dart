@@ -79,6 +79,33 @@ Map<BlockSource, int> _fetch(
 
 void main() {
   group('BlockSourceSet', () {
+    test('only admitted providers wake a file without peer routes', () {
+      const store = BlockSource.relayBlob('server');
+      const retained = BlockSource.retained('copy');
+      final set = BlockSourceSet(primary: _sender, blockBytes: _block)
+        ..add(_phone);
+      expect(set.hasProviderRoute, isFalse);
+      set.updateRelayAvailability(store.id, allowed: true);
+      expect(set.hasProviderRoute, isTrue);
+      set.updateRelayAvailability(store.id, allowed: false);
+      expect(set.hasProviderRoute, isFalse);
+      set
+        ..add(store)
+        ..drop(store)
+        ..updateRelayAvailability(store.id, allowed: true);
+      expect(set.hasProviderRoute, isFalse);
+      set.add(retained, preferred: true);
+      expect(set.hasProviderRoute, isTrue);
+      set.remove(retained);
+      expect(set.hasProviderRoute, isFalse);
+      final full = BlockSourceSet(
+        primary: _sender,
+        blockBytes: _block,
+        maxSources: 1,
+      )..add(store);
+      expect(full.hasProviderRoute, isFalse);
+    });
+
     test('two sources at different speeds share the blocks by speed', () {
       final counts = _fetch(
         (now) =>

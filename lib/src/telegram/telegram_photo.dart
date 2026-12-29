@@ -1,9 +1,8 @@
 import 'dart:ffi';
-import 'dart:io';
 
 import 'package:ffi/ffi.dart';
-import 'package:path/path.dart' as p;
 
+import 'telegram_download.dart';
 import 'telegram_native.dart';
 
 typedef _Native = Int32 Function(Pointer<Int64>, Size);
@@ -74,32 +73,6 @@ abstract final class TelegramPhoto {
     return best;
   }
 
-  /// Accept only a regular TDLib download inside this login's files root.
-  /// A sender's filename is never the source of a local path.
-  static Future<String?> localPath(String root, String path) async {
-    if (!p.isAbsolute(root) ||
-        !p.isAbsolute(path) ||
-        !p.isWithin(p.normalize(root), p.normalize(path))) {
-      return null;
-    }
-    try {
-      if (await FileSystemEntity.type(path, followLinks: false) !=
-          FileSystemEntityType.file) {
-        return null;
-      }
-      final directory = await Directory(root).resolveSymbolicLinks();
-      final resolved = await File(path).resolveSymbolicLinks();
-      if (!p.isWithin(directory, resolved)) return null;
-      final info = await File(resolved).stat();
-      return info.type == FileSystemEntityType.file &&
-              info.size > 0 &&
-              info.size <= bytes
-          ? resolved
-          : null;
-    } on FileSystemException {
-      return null;
-    } on ArgumentError {
-      return null;
-    }
-  }
+  static Future<String?> localPath(String root, String path) =>
+      TelegramDownload.localPath(root, path, maxBytes: bytes);
 }

@@ -2,11 +2,18 @@ part of 'messenger_controller_test.dart';
 
 const _historyIdsEnabledForTest = bool.fromEnvironment(
   'CONEST_M33_HISTORY_IDS',
-  defaultValue: String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
+const _historyWindowEnabledForTest = bool.fromEnvironment(
+  'CONEST_M33_HISTORY_WINDOW',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
 );
 const _contactRepairEnabledForTest = bool.fromEnvironment(
   'CONEST_M33_CONTACT_TRIAL',
-  defaultValue: String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
 );
 
 // Set only by the isolated historical-reader harness.
@@ -6827,6 +6834,7 @@ void registerMessengerControllerShard10() {
           final record = snapshot.syncQuota as List;
           final row = (record[3] as List).single as List;
           expect(row[1], greaterThan(0));
+          expect(alice.ownSyncStatus().quota!.receivedHistory, row[1]);
           expect(row[0], isNot(peer));
           expect(
             alice.messagesFor(me.deviceId).any((m) => m.id == 'day-one'),
@@ -6844,6 +6852,9 @@ void registerMessengerControllerShard10() {
           await disk.save(snapshot.copyWith(syncQuota: exhausted));
           await alice.initialize();
           await deliver('blocked');
+          final usage = alice.ownSyncStatus().quota!;
+          expect(usage.receivedHistory, 32 << 20);
+          expect(usage.historyLimit, usage.receivedHistory);
           expect(
             alice.messagesFor(me.deviceId).any((m) => m.id == 'blocked'),
             isFalse,
@@ -6852,6 +6863,7 @@ void registerMessengerControllerShard10() {
           final locked = await disk.load();
           expect(locked.syncQuota, exhausted);
           advance(const Duration(days: 1));
+          expect(alice.ownSyncStatus().quota!.receivedHistory, 0);
           await deliver('day-two');
           expect(
             alice.messagesFor(me.deviceId).any((m) => m.id == 'day-two'),
@@ -6876,6 +6888,11 @@ void registerMessengerControllerShard10() {
           'legacy',
           'negotiated',
           'malformed range',
+          if (_historyWindowEnabledForTest) ...[
+            'window with older sibling',
+            'window after restart',
+            'window withdrawn',
+          ],
           'wait replacement',
           'wait cursor',
           'wait delete',
@@ -6907,6 +6924,18 @@ void registerMessengerControllerShard10() {
             ]);
             relay.shouldFailStore = (_, _, _, target, _) =>
                 target == to || target == from;
+            final windowCase = scenario.startsWith('window ');
+            final window = windowCase && scenario != 'window with older sibling';
+            if (windowCase) {
+              await alice.updateGlobalConnectivity(me.connectivity.copyWith(
+                ownDeviceSync: OwnDeviceSyncPrefs.legacy.withWindowDays(7)
+                    .withCategory(SyncCategory.saved, SyncAmount.recent),
+              ));
+              advance(const Duration(days: -8));
+              await phone.sendMessage(contact: phone.savedMessagesContact!, body: 'before the requested window');
+              advance(const Duration(days: 8));
+              await phone.sendMessage(contact: phone.savedMessagesContact!, body: 'inside the requested window');
+            }
             Future<void> configure(
               _HistoryDisk store,
               MessengerController app,
@@ -6923,6 +6952,7 @@ void registerMessengerControllerShard10() {
                           featureCapabilityVersion: 1,
                           featureCapabilities: [
                             if (enabled) ApplicationCapability.ownHistoryRequestV1,
+                            if (enabled && window) ApplicationCapability.ownHistoryWindowV1,
                           ],
                         )
                       else
@@ -6963,6 +6993,20 @@ void registerMessengerControllerShard10() {
               expect(id, matches(RegExp(r'^req-[0-9a-f]{20}$')));
             } else {
               expect((first['chats'] as List).single, {'chat': 'saved'});
+            }
+            if (windowCase) {
+              final request = (first['chats'] as List).single as Map;
+              expect(request['windowDays'], window ? 7 : null);
+              final charged = phone.historyPagesServedForTesting(to);
+              await phone.processEnvelopesForTesting([
+                await historyEnvelope(alice, from, 'ask-bad-window', {
+                  'type': 'history_req',
+                  'chats': [
+                    {...request, 'windowDays': window ? 8 : 7},
+                  ],
+                }),
+              ], failOnProcessingError: true);
+              expect(phone.historyPagesServedForTesting(to), charged);
             }
             if (scenario == 'malformed range') {
               final charged = phone.historyPagesServedForTesting(to);
@@ -7033,7 +7077,21 @@ void registerMessengerControllerShard10() {
               expect(active(), 1);
               return;
             }
-            if (scenario == 'restart' || scenario == 'withdrawn') {
+            if (windowCase) {
+              expect(original['windowDays'], window ? 7 : null);
+              expect(jsonEncode(original), contains('inside the requested window'));
+              expect(jsonEncode(original).contains('before the requested window'), !window);
+              await receive({...original, 'windowDays': 30});
+              expect(active(), 2);
+              if (!window) {
+                await receive(original);
+                expect(active(), 1);
+                expect(alice.messagesFor(to).any((m) => m.body == 'before the requested window'), isFalse);
+                return;
+              }
+            }
+            final withdrawn = scenario == 'withdrawn' || scenario == 'window withdrawn';
+            if (scenario == 'restart' || withdrawn || window) {
               await alice.flushPendingChanges();
               final copy = await Directory('${root.path}/restore').create();
               for (final name in ['key', 'vault']) {
@@ -7044,12 +7102,15 @@ void registerMessengerControllerShard10() {
               final request = (image.historyRecovery.single['active'] as List)
                   .singleWhere((r) => r['chat'] == 'saved');
               expect(request['rid'], id);
-              if (scenario == 'withdrawn') {
+              expect(request['windowDays'], window ? 7 : null);
+              if (withdrawn) {
                 await store.save(
                   image.copyWith(
                     contacts: [
                       for (final c in image.contacts)
-                        c.ownDevice ? c.copyWith(featureCapabilities: const []) : c,
+                        c.ownDevice ? c.copyWith(featureCapabilities: [
+                          if (window) ApplicationCapability.ownHistoryRequestV1,
+                        ]) : c,
                     ],
                   ),
                 );
@@ -7065,13 +7126,17 @@ void registerMessengerControllerShard10() {
                 app.dispose();
                 await app.flushPendingChanges();
               });
-              if (scenario == 'withdrawn') {
+              if (withdrawn) {
                 expect(active(), 0);
                 await receive(original);
                 expect(active(), 0);
                 return;
               }
               expect(active(), 2);
+              if (window) {
+                await receive({...original}..remove('windowDays'));
+                expect(active(), 2);
+              }
               await receive({...original}..remove('rid'));
               expect(active(), 2);
               await receive(original);
@@ -7313,8 +7378,23 @@ void registerMessengerControllerShard10() {
               if (change == 'removed') 'saved': ChatDigest.of(['note']).toJson(),
             },
           };
+          final request = {
+            'type': 'history_req',
+            'chats': [
+              {'chat': 'saved'},
+              {
+                'chat': name,
+                'cursor': {'at': '2026-01-01T00:00:00.000Z', 'id': 'group-cursor'},
+              },
+            ],
+          };
           alice.queueOwnSyncForTesting(device, event);
+          alice.queueOwnSyncForTesting(device, request);
           expect(alice.queuedSyncEventsForTesting('digest', device), [event]);
+          expect(
+            alice.queuedSyncEventsForTesting('history_req', device),
+            contains(equals(request)),
+          );
           if (change == 'disabled') {
             await outboundPrefs(
               alice,
@@ -7351,13 +7431,20 @@ void registerMessengerControllerShard10() {
             await again.flushPendingChanges();
           });
           expect(again.queuedSyncEventsForTesting('digest', device), [event]);
+          expect(
+            again.queuedSyncEventsForTesting('history_req', device),
+            contains(equals(request)),
+          );
           final attempts = <String>[];
           again.onOwnSyncRetrySendForTesting = (sent) {
-            if (sent?['type'] == 'digest') attempts.add(jsonEncode(sent));
+            if (sent?['type'] == 'digest' || sent?['type'] == 'history_req') {
+              attempts.add(jsonEncode(sent));
+            }
           };
           await again.setOwnDeviceSyncSpeed(SyncSpeed.steady);
           await again.retryPendingAckDeliveriesForTesting();
           expect(attempts.contains(jsonEncode(event)), change == 'eligible');
+          expect(attempts.contains(jsonEncode(request)), change == 'eligible');
           // A fresh run must apply the same per-peer delegation rules even
           // when a legacy sibling has no negotiated request identifiers.
           final before = again.historyAsksForTesting;
@@ -9631,6 +9718,57 @@ void registerMessengerControllerShard10() {
         await expectLater(saving, throwsStateError);
         expect(alice.identity!.connectivity.ownDeviceSync, narrower);
         expect(alice.linkedHistoryEditor, isNull);
+      });
+
+      testWidgets('linked categories require canary consent on the displayed profile', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final vault = (await tester.runAsync(() async => _MemoryVaultStore()))!;
+        final (alice, _, phone, _, _, _) = (await tester.runAsync(() => linkedPair(aliceVault: vault)))!;
+        Future<void> panel(MessengerController c, bool canary) => tester.pumpWidget(
+          MaterialApp(home: Scaffold(body: SingleChildScrollView(
+            child: ListenableBuilder(listenable: c,
+              builder: (_, _) => DevicesPanel(controller: c, canaryFeatures: canary))))));
+        Finder keyed(String id) => find.byKey(ValueKey('linked-categories$id'));
+        Future<void> tap(Finder item) async {
+          await tester.ensureVisible(item);
+          await tester.pumpAndSettle();
+          await tester.tap(item);
+          await tester.pumpAndSettle();
+        }
+        Future<void> offer() async {
+          await tap(keyed(''));
+          expect(tester.widget<FilledButton>(keyed('-save')).onPressed, isNull);
+          final files = find.byKey(const ValueKey('linked-category-files'));
+          tester.widget<DropdownButton<SyncAmount>>(files).onChanged!(SyncAmount.recent);
+          await tester.pump();
+          await tap(keyed('-save'));
+          expect(keyed('-allow'), findsOneWidget);
+        }
+        await panel(alice, false);
+        expect(keyed(''), findsNothing);
+        await panel(alice, true);
+        final before = alice.identity!.connectivity.ownDeviceSync;
+        await offer();
+        await tap(find.text('Cancel'));
+        expect(alice.identity!.connectivity.ownDeviceSync, same(before));
+        await offer();
+        await panel(phone, true);
+        await tap(keyed('-allow'));
+        expect(alice.identity!.connectivity.ownDeviceSync, same(before));
+        await panel(alice, true);
+        await offer();
+        vault.failSaves = true;
+        await tap(keyed('-allow'));
+        vault.failSaves = false;
+        expect(alice.identity!.connectivity.ownDeviceSync, same(before));
+        await offer();
+        await tap(keyed('-allow'));
+        final prefs = alice.identity!.connectivity.ownDeviceSync;
+        expect(prefs.amount(SyncCategory.files), SyncAmount.recent);
+        expect(prefs.amount(SyncCategory.media), SyncAmount.off);
+        expect(vault._snapshot.identity!.connectivity.ownDeviceSync, prefs);
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pumpWidget(const SizedBox.shrink());
       });
 
       testWidgets('history controls require current canary consent and show save failure', (tester) async {
@@ -15207,8 +15345,78 @@ void registerMessengerControllerShard10() {
       expect(s.relay.blobs, isEmpty);
     });
 
+    test('a refused relay block stops the next prepared PUT', () async {
+      final s = await backgroundOffer();
+      var puts = 0;
+      s.relay.afterBlobPut = () async {
+        if (++puts == 2) throw StateError('PUT refused');
+      };
+      s.sender.setAppForegroundState(false);
+      await _waitForIroh(() => s.relay.blobDeletes.isNotEmpty);
+      expect(puts, 2);
+      expect(s.relay.blobs, isEmpty);
+      expect(s.relay.blobDeletes, hasLength(2));
+    });
+
+    for (final outcome in ['finish', 'cancel', 'failure']) {
+      test('relay upload overlaps two blocks and drains on $outcome', () async {
+        final s = await backgroundOffer();
+        final id = s.sender
+            .messagesFor(s.receiver.identity!.deviceId)
+            .singleWhere((m) => m.hasAttachment)
+            .attachment!
+            .id;
+        final older = Completer<void>();
+        final newer = Completer<void>();
+        addTearDown(() {
+          if (!older.isCompleted) older.complete();
+          if (!newer.isCompleted) newer.complete();
+        });
+        var puts = 0;
+        s.relay.afterBlobPut = () async {
+          final index = ++puts;
+          if (index == 2) {
+            await older.future;
+            if (outcome == 'failure') throw StateError('failed PUT');
+          }
+          if (index == 3) await newer.future;
+        };
+        s.sender.setAppForegroundState(false);
+        await _waitForIroh(
+          () => puts == 3,
+          reason: 'the second block prevented a third block from starting',
+        );
+        expect(s.sender.relayCopyUploadedBytes(id), 128 * 1024);
+        if (outcome == 'cancel') await s.sender.cancelAttachmentById(id);
+        if (outcome == 'failure') {
+          older.complete();
+        } else {
+          newer.complete();
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(puts, 3);
+        expect(s.relay.blobDeletes, isEmpty);
+        expect(s.sender.relayCopyAnnounced(id), isFalse);
+        if (outcome == 'finish') {
+          expect(s.sender.relayCopyUploadedBytes(id), 128 * 1024);
+        }
+        if (!newer.isCompleted) newer.complete();
+        if (!older.isCompleted) older.complete();
+        if (outcome == 'finish') {
+          await _waitForIroh(() => s.sender.relayCopyAnnounced(id));
+          expect(puts, 4);
+          expect(s.relay.blobs, hasLength(4));
+        } else {
+          await _waitForIroh(() => s.relay.blobs.isEmpty);
+          expect(puts, 3);
+          expect(s.relay.blobDeletes, hasLength(3));
+          expect(s.sender.relayCopyAnnounced(id), isFalse);
+        }
+      });
+    }
+
     test('retrying a parked relay offer does not resend bytes', () async {
-      final s = await backgroundOffer(hidden: true);
+      final s = await backgroundOffer(hidden: true, holdOffers: true);
       final id = s.sender
           .messagesFor(s.receiver.identity!.deviceId)
           .singleWhere((m) => m.hasAttachment)
@@ -15235,6 +15443,36 @@ void registerMessengerControllerShard10() {
       expect(
         s.sender.transferSnapshotFor(id)?.phase,
         isNot(TransferPhase.completed),
+      );
+      final offers = s.relay.storedEnvelopes.where(
+        (e) => e.kind == 'attachment_offer',
+      );
+      final notices = s.relay.storedEnvelopes.where(
+        (e) => e.kind == 'attachment_blobs',
+      );
+      expect(notices, hasLength(2));
+      expect(notices.last.messageId, isNot(notices.first.messageId));
+      // Only the second pair arrived. Disable peer delivery to prove the
+      // renewed announcement alone can unlock the original sealed blocks.
+      s.relay.shouldFailStore = (_, _, _, _, e) =>
+          e.kind == 'attachment_chunk_request' || e.kind == 'attachment_chunk';
+      await s.receiver.updateGlobalConnectivity(
+        s.receiver.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      await s.receiver.processEnvelopesForTesting([offers.last, notices.last]);
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isTrue);
+      await s.receiver.acceptIncomingAttachment(id);
+      await _waitForIroh(
+        () => s.receiver.attachmentAvailableLocally(id),
+        reason: 'the replacement announcement did not recover the file',
+      );
+      expect(s.relay.blobGets, greaterThanOrEqualTo(4));
+      expect(extraBlocks, 0);
+      expect(
+        await File((await s.receiver.attachmentCachePathFor(id))!).readAsBytes(),
+        Uint8List(400 * 1024),
       );
     });
 
@@ -15272,6 +15510,41 @@ void registerMessengerControllerShard10() {
       expect(s.relay.blobs, hasLength(4));
       expect(s.sender.transferSnapshotFor(id)?.phase, isNot(TransferPhase.completed));
     });
+
+    for (final quick in [false, true]) {
+      test('relay policy resumes a fresh upload after withdrawal (quick $quick)',
+          () async {
+        final s = await backgroundOffer();
+        final id = s.sender.messagesFor(s.receiver.identity!.deviceId)
+            .singleWhere((m) => m.hasAttachment).attachment!.id;
+        final prefs = s.sender.identity!.connectivity;
+        var puts = 0;
+        s.relay.afterBlobPut = () async {
+          if (++puts != 1) return;
+          await s.sender.updateGlobalConnectivity(prefs.copyWith(
+            contentRefusals: ContentRoutingPreset.messagesOnly.refusals,
+          ));
+          if (quick) await s.sender.updateGlobalConnectivity(prefs);
+        };
+        s.sender.setAppForegroundState(false);
+        await _waitForIroh(
+          () => s.relay.blobDeletes.isNotEmpty,
+          reason: 'the revoked upload was allowed to continue',
+        );
+        if (!quick) {
+          expect(puts, 1);
+          expect(s.sender.blobTimersArmedForTesting, 0);
+          expect(s.sender.relayCopyAnnounced(id), isFalse);
+          await s.sender.updateGlobalConnectivity(prefs);
+        }
+        await _waitForIroh(
+          () => s.sender.relayCopyAnnounced(id),
+          reason: 'policy restoration did not wake the upload',
+        );
+        expect(puts, 5);
+        expect(s.relay.blobs, hasLength(4));
+      });
+    }
 
     for (final change in ['messages only', 'relay off', 'offline']) {
       test('background upload stops after switching to $change', () async {
@@ -15507,12 +15780,15 @@ void registerMessengerControllerShard10() {
       });
     }
 
-    for (final action in ['cancel', 'delete', 'replace', 'disable']) {
+    for (final action in ['cancel', 'delete', 'replace', 'disable', 'network']) {
       test(
         'missing spool recovery aborts on $action during a request',
         () async {
           final s = await missingSpool();
           final gate = Completer<void>();
+          addTearDown(() {
+            if (!gate.isCompleted) gate.complete();
+          });
           s.relay.blobReadGate = gate.future;
           s.sender.retryAttachment(s.id);
           await _waitForIroh(
@@ -15520,6 +15796,7 @@ void registerMessengerControllerShard10() {
             reason: 'recovery never started',
           );
           final session = (await s.vault.load()).transferSessions.single;
+          expect(s.sender.relayRecoveryVerifiedBytes(s.id), 0);
           switch (action) {
             case 'cancel':
               await s.sender.cancelTransfer(s.id);
@@ -15530,17 +15807,44 @@ void registerMessengerControllerShard10() {
               );
             case 'replace':
               await s.spool.writeAsBytes([1, 2, 3]);
+              // An external writer emits no controller event. The path is
+              // checked again before the sender may promote its own copy.
+              gate.complete();
             case 'disable':
               await s.sender.updateGlobalConnectivity(
                 s.sender.identity!.connectivity.copyWith(onlineEnabled: false),
               );
+            case 'network':
+              s.sender.onConnectivityChanged(interfaceLabel: 'none');
           }
-          gate.complete();
           await _waitForIroh(
             () =>
+                s.sender.relayRecoveryVerifiedBytes(s.id) == null &&
+                s.sender.transferSnapshotFor(s.id)?.phase !=
+                    TransferPhase.preparing &&
                 !s.spool.parent.listSync().any((e) => e.path.endsWith('.tmp')),
             reason: 'staging file survived interruption',
           );
+          if (action == 'network') {
+            // A new recovery can own the same ID before the stale reply.
+            expect(await s.spool.exists(), isFalse);
+            s.relay.blobReadGate = null;
+            s.sender.onConnectivityChanged(interfaceLabel: 'wifi');
+            s.sender.retryAttachment(s.id);
+            await _waitForIroh(
+              () => s.sender.attachmentAvailableLocally(s.id),
+              reason: 'old network retained the recovery slot',
+            );
+            gate.complete();
+            await Future<void>.delayed(Duration.zero);
+            expect(await s.spool.readAsBytes(), Uint8List(400 * 1024));
+            expect(s.sender.attachmentAvailableLocally(s.id), isTrue);
+            return;
+          }
+          // A stalled transport must not keep the reservation or temporary
+          // file alive, and its late reply cannot revive the transfer.
+          if (!gate.isCompleted) gate.complete();
+          await Future<void>.delayed(Duration.zero);
           expect(s.sender.attachmentAvailableLocally(s.id), isFalse);
           if (action == 'replace') {
             expect(await s.spool.readAsBytes(), [1, 2, 3]);
@@ -16692,10 +16996,12 @@ void registerMessengerControllerShard10() {
         MessengerController.blobLeaveDelay = Duration.zero;
         addTearDown(() => MessengerController.blobLeaveDelay = savedDelay);
         final relay = _FakeRelayClient();
+        final bobVault = _FailingVaultStore();
         Future<MessengerController> make(String name) async {
           final controller = await _createController(
             relayClient: relay,
             displayName: name,
+            vaultStore: name == 'Bob' ? bobVault : null,
             energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
           );
           addTearDown(controller.dispose);
@@ -16732,6 +17038,25 @@ void registerMessengerControllerShard10() {
           await Future<void>.delayed(const Duration(milliseconds: 100));
         }
         expect(relay.blobs, isEmpty);
+        expect(bob.blobTimersArmedForTesting, 0);
+        // The outstanding offer should wake on the registration event.
+        // No connectivity change, manual retry or poll is necessary.
+        final route = bob.identity!.configuredRelays.first;
+        await bob.flushPendingChanges();
+        bobVault.failNextSave = true;
+        await expectLater(
+          bob.registerWithRelay(route),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(bob.relayRegisteredUntil(route), isNull);
+        expect((await bobVault.load()).relayTokens, isEmpty);
+        expect(relay.blobs, isEmpty);
+        expect(bob.blobTimersArmedForTesting, 0);
+        await bob.registerWithRelay(route);
+        await _waitForIroh(
+          () => relay.blobs.length == 3 && !bob.hasActiveTransfer,
+          reason: 'registration did not wake the parked upload',
+        );
         expect(bob.blobTimersArmedForTesting, 0);
       },
     );

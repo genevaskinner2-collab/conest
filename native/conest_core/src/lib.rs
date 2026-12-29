@@ -12,6 +12,7 @@ pub mod cable;
 pub mod contacts;
 pub mod conversation;
 pub mod conversation_json;
+pub mod conversation_preferences;
 pub mod departure;
 pub mod discord;
 pub mod forwarding;

@@ -6,6 +6,105 @@ const MAX_SEALED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
+/// Choose at most two locally authorized destinations. Put a mutually
+/// known destination first, preserving configured order for the others.
+/// A fresh attempt rotates the primary and keeps the original as fallback.
+/// All addresses and identity pins stay with the transfer owner.
+pub fn relay_pair(count: u32, shared: Option<u32>, failures: u64) -> Option<(u32, Option<u32>)> {
+    let preferred = shared.unwrap_or(0);
+    if preferred >= count {
+        return None;
+    }
+    if count == 1 {
+        return Some((0, None));
+    }
+    let rank = (failures % u64::from(count)) as u32;
+    let other = |n: u32| if n <= preferred { n - 1 } else { n };
+    Some(if rank == 0 {
+        (preferred, Some(other(1)))
+    } else {
+        (other(rank), Some(preferred))
+    })
+}
+
+/// Prefer *all* mutually known servers or addresses before an address
+/// known only to us. Within either group retain the user's ordering. The
+/// bit mask is limited to positive signed words for the native interface.
+pub fn shared_pair(count: u32, shared: u64, failures: u64) -> Option<(u32, Option<u32>)> {
+    if !(1..=63).contains(&count) || shared >> count != 0 {
+        return None;
+    }
+    if shared.count_ones() <= 1 {
+        return relay_pair(
+            count,
+            (shared != 0).then_some(shared.trailing_zeros()),
+            failures,
+        );
+    }
+    let mut ranked = (0..count)
+        .filter(|&i| shared & (1 << i) != 0)
+        .chain((0..count).filter(|&i| shared & (1 << i) == 0));
+    let first = ranked.next()?;
+    let rotation = (failures % u64::from(count)) as usize;
+    let other = ranked.nth(rotation.saturating_sub(1))?;
+    Some(if rotation == 0 {
+        (first, Some(other))
+    } else {
+        (other, Some(first))
+    })
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::{relay_pair, shared_pair};
+
+    #[test]
+    fn shared_routes_are_tried_before_unshared_routes() {
+        for count in 1..=10 {
+            for shared in 0..1_u64 << count {
+                let mut order: Vec<_> = (0..count).collect();
+                order.sort_by_key(|&i| shared & (1 << i) == 0);
+                for retry in 0..=count {
+                    let mut expected = order.clone();
+                    let at = (retry % count) as usize;
+                    let first = expected.remove(at);
+                    assert_eq!(
+                        shared_pair(count, shared, u64::from(retry)),
+                        Some((first, expected.first().copied()))
+                    );
+                }
+            }
+        }
+        assert_eq!(shared_pair(0, 0, 0), None);
+        assert_eq!(shared_pair(3, 8, 0), None);
+        assert_eq!(shared_pair(64, 0, 0), None);
+        assert_eq!(shared_pair(63, 1 << 62 | 2, 0), Some((1, Some(62))));
+    }
+
+    #[test]
+    fn no_address_is_invented_and_all_aliases_can_be_tried() {
+        assert_eq!(relay_pair(0, None, 1), None);
+        assert_eq!(relay_pair(3, Some(3), 0), None);
+        assert_eq!(relay_pair(1, None, u64::MAX), Some((0, None)));
+        for count in 2..12 {
+            for shared in 0..count {
+                let mut seen = 0;
+                for retry in 0..count {
+                    let (first, Some(second)) =
+                        relay_pair(count, Some(shared), u64::from(retry)).unwrap()
+                    else {
+                        panic!("missing alternative");
+                    };
+                    assert!(first < count && second < count && first != second);
+                    assert_eq!(if retry == 0 { first } else { second }, shared);
+                    seen |= 1u32 << first;
+                }
+                assert_eq!(seen, (1 << count) - 1);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelayDispatch {
     Stop,

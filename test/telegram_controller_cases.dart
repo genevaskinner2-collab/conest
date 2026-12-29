@@ -55,6 +55,21 @@ class _HeldChatEngine extends FakeTdEngine {
   final released = Completer<void>();
   int count(String type) => requests.where((r) => r['@type'] == type).length;
 
+  // Both operations are viewMessages in the pinned TDLib API. A sponsored
+  // report must use the exact placement and must never force a chat read.
+  bool _sponsoredView(Map<String, Object?> request) => switch (request) {
+    {
+      '@type': 'viewMessages',
+      'chat_id': 10,
+      'message_ids': [9],
+      'force_read': false,
+      'source': {'@type': 'messageSourceChatHistory'},
+    } => true,
+    _ => false,
+  };
+  int get sponsorViews => requests.where(_sponsoredView).length;
+  int get historyReads => count('viewMessages') - sponsorViews;
+
   @override
   Future<Map<String, dynamic>> send(
     Map<String, Object?> request, {
@@ -76,6 +91,7 @@ class _HeldChatEngine extends FakeTdEngine {
     }
     final answer = await super.send(request, timeout: timeout);
     if (request['@type'] == hold &&
+        !_sponsoredView(request) &&
         (holdHistoryAfter == null ||
             request['from_message_id'] == holdHistoryAfter) &&
         !entered.isCompleted) {
@@ -88,7 +104,7 @@ class _HeldChatEngine extends FakeTdEngine {
     if (refuseStop && request['@type'] == 'cancelDownloadFile') {
       throw StateError('download stop refused');
     }
-    if (refuseReads && request['@type'] == 'viewMessages') {
+    if (refuseReads && request['@type'] == 'viewMessages' && !_sponsoredView(request)) {
       throw StateError('read refused');
     }
     if (malformedHistory && request['@type'] == 'getChatHistory') {
@@ -1092,6 +1108,7 @@ void _telegramControllerTests() {
       WidgetTester tester, {
       String? hold,
       int? holdHistoryAfter,
+      String sponsorText = 'Sponsored text',
       bool writable = false,
       bool groupChat = false,
       bool canary = false,
@@ -1140,7 +1157,7 @@ void _telegramControllerTests() {
         'title': 'Brand',
         'content': {
           '@type': 'messageText',
-          'text': {'text': 'Sponsored text'},
+          'text': {'text': sponsorText},
         },
       });
       final controller = (await tester.runAsync(() async {
@@ -1603,7 +1620,7 @@ void _telegramControllerTests() {
         await tester.pumpAndSettle();
         final composer = find.byKey(const ValueKey('telegram-composer'));
         await tester.enterText(composer, 'draft in progress');
-        final reads = engine.count('viewMessages');
+        final reads = engine.historyReads;
         final earlier = find.byKey(const ValueKey('telegram-earlier-open'));
         expect(earlier, findsOneWidget);
         engine.hold = 'getChatHistory';
@@ -1658,7 +1675,7 @@ void _telegramControllerTests() {
         await tester.pump(const Duration(milliseconds: 500));
         engine.released.complete();
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), reads);
+        expect(engine.historyReads, reads);
         expect(engine.count('openChat'), 1);
         expect(engine.count('closeChat'), 0);
         if (scenario == 'inactive') {
@@ -1705,14 +1722,14 @@ void _telegramControllerTests() {
             tester.widget<TextField>(composer).controller!.text,
             'draft in progress',
           );
-          expect(engine.count('viewMessages'), reads);
+          expect(engine.historyReads, reads);
         } else {
           if (scenario == 'overlay') {
             Navigator.of(context, rootNavigator: true).pop();
             await tester.pumpAndSettle();
           }
           expect(find.text('m100'), findsNothing);
-          expect(engine.count('viewMessages'), reads);
+          expect(engine.historyReads, reads);
         }
         await tester.pumpWidget(const SizedBox.shrink());
       });
@@ -1761,7 +1778,7 @@ void _telegramControllerTests() {
           await tester.ensureVisible(earlier);
           await tester.pumpAndSettle();
           expect(scroll.offset, greaterThan(0));
-          final before = engine.count('viewMessages');
+          final before = engine.historyReads;
           await tester.tap(earlier);
           await tester.pumpAndSettle();
           engine.emit({
@@ -1773,7 +1790,7 @@ void _telegramControllerTests() {
             ),
           });
           await tester.pumpAndSettle();
-          expect(engine.count('viewMessages'), before);
+          expect(engine.historyReads, before);
           final latest = find.byKey(const ValueKey('telegram-earlier-latest'));
           final stale = tester.widget<IconButton>(latest).onPressed!;
           final context = tester.element(latest);
@@ -1791,7 +1808,7 @@ void _telegramControllerTests() {
           await tester.pumpAndSettle();
           expect(latest, findsOneWidget);
           expect(scroll.offset, greaterThan(0));
-          expect(engine.count('viewMessages'), before);
+          expect(engine.historyReads, before);
           await tester.tap(latest);
           await tester.pumpAndSettle();
           expect(scroll.offset, 0);
@@ -1800,16 +1817,16 @@ void _telegramControllerTests() {
             tester.widget<TextField>(composer).controller!.text,
             'my draft',
           );
-          expect(engine.count('viewMessages'), before);
+          expect(engine.historyReads, before);
           await tester.drag(list, const Offset(0, 350));
           await tester.pumpAndSettle();
-          expect(engine.count('viewMessages'), before);
+          expect(engine.historyReads, before);
           await tester.drag(list, const Offset(0, -1000));
           await tester.pumpAndSettle();
-          expect(engine.count('viewMessages'), before + 1);
+          expect(engine.historyReads, before + 1);
           expect(
             engine.requests.lastWhere(
-              (r) => r['@type'] == 'viewMessages',
+              (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
             )['message_ids'],
             [501],
           );
@@ -2144,12 +2161,12 @@ void _telegramControllerTests() {
         final (_, engine) = await openFixture(tester, hold: held);
         expect(engine.entered.isCompleted, isTrue);
         await tester.pumpWidget(const SizedBox.shrink());
-        final reads = engine.count('viewMessages');
+        final reads = engine.historyReads;
         engine.released.complete();
         await tester.pump();
         expect(engine.count('closeChat'), 1);
-        expect(engine.count('viewSponsoredMessage'), 0);
-        expect(engine.count('viewMessages'), reads);
+        expect(engine.sponsorViews, 0);
+        expect(engine.historyReads, reads);
         if (held == 'getChatHistory') {
           expect(engine.count('getChatSponsoredMessages'), 0);
         }
@@ -2171,7 +2188,7 @@ void _telegramControllerTests() {
       expect(find.byKey(const ValueKey('telegram-message-152')), findsNothing);
       owner.telegram.client!.refresh();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 0);
+      expect(engine.historyReads, 0);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2188,7 +2205,17 @@ void _telegramControllerTests() {
       engine.released.complete();
       await tester.pumpAndSettle();
       expect(owner.telegram.client!.messagesOf(10).single.id, 701);
-      expect(engine.count('viewMessages'), 0);
+      expect(engine.historyReads, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('Telegram never reports clipped sponsored text as fully read', (
+      tester,
+    ) async {
+      final (_, engine) = await openFixture(tester, sponsorText: 'Body ' * 500);
+      expect(find.byKey(const ValueKey('telegram-sponsored-9')), findsOneWidget);
+      expect(engine.historyReads, 1);
+      expect(engine.sponsorViews, 0);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2197,23 +2224,23 @@ void _telegramControllerTests() {
     ) async {
       final (owner, engine) = await openFixture(tester);
       final client = owner.telegram.client!;
-      expect(engine.count('viewMessages'), 1);
-      expect(engine.count('viewSponsoredMessage'), 1);
+      expect(engine.historyReads, 1);
+      expect(engine.sponsorViews, 1);
       for (var i = 0; i < 6; i++) {
         client.refresh();
         await tester.pump();
       }
-      expect(engine.count('viewMessages'), 1);
+      expect(engine.historyReads, 1);
       engine.emit({
         '@type': 'updateNewMessage',
         'message': FakeTdEngine.message(id: 101, chatId: 10, text: 'next'),
       });
       await tester.pumpAndSettle();
       expect(find.text('next'), findsOneWidget);
-      expect(engine.count('viewMessages'), 2);
+      expect(engine.historyReads, 2);
       expect(
         engine.requests.lastWhere(
-          (r) => r['@type'] == 'viewMessages',
+          (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
         )['message_ids'],
         [101],
       );
@@ -2277,7 +2304,7 @@ void _telegramControllerTests() {
       );
       expect(
         engine.requests
-            .where((r) => r['@type'] == 'viewMessages')
+            .where((r) => r['@type'] == 'viewMessages' && r['force_read'] == true)
             .map((r) => r['chat_id']),
         [11],
       );
@@ -2303,12 +2330,12 @@ void _telegramControllerTests() {
       await tester.pumpAndSettle();
       engine.released.complete();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 0);
-      expect(engine.count('viewSponsoredMessage'), 0);
+      expect(engine.historyReads, 0);
+      expect(engine.sponsorViews, 0);
       Navigator.of(context, rootNavigator: true).pop();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 1);
-      expect(engine.count('viewSponsoredMessage'), 1);
+      expect(engine.historyReads, 1);
+      expect(engine.sponsorViews, 1);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2316,7 +2343,7 @@ void _telegramControllerTests() {
       tester,
     ) async {
       final (_, engine) = await openFixture(tester, nested: true, canary: true);
-      expect(engine.count('viewMessages'), 1);
+      expect(engine.historyReads, 1);
       final context = tester.element(find.byType(TelegramChatScreen));
       unawaited(
         showDialog<void>(
@@ -2331,12 +2358,12 @@ void _telegramControllerTests() {
           'message': FakeTdEngine.message(id: id, chatId: 10),
         });
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
       }
       Navigator.of(context, rootNavigator: true).pop();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 2);
-      final last = engine.requests.lastWhere((r) => r['@type'] == 'viewMessages');
+      expect(engine.historyReads, 2);
+      final last = engine.requests.lastWhere((r) => r['@type'] == 'viewMessages' && r['force_read'] == true);
       expect(last['message_ids'], [102]);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -2354,18 +2381,18 @@ void _telegramControllerTests() {
       await tester.pumpAndSettle();
       engine.released.complete();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 0);
-      expect(engine.count('viewSponsoredMessage'), 0);
+      expect(engine.historyReads, 0);
+      expect(engine.sponsorViews, 0);
       navigator.pop();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 1);
-      expect(engine.count('viewSponsoredMessage'), 1);
+      expect(engine.historyReads, 1);
+      expect(engine.sponsorViews, 1);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
     testWidgets('Telegram marker-only updates do not repeat a visible read', (tester) async {
       final (_, engine) = await openFixture(tester);
-      final before = engine.count('viewMessages');
+      final before = engine.historyReads;
       for (final marker in [100, 101]) {
         engine.emit({
           '@type': 'updateChatReadInbox',
@@ -2375,7 +2402,7 @@ void _telegramControllerTests() {
         });
         await tester.pumpAndSettle();
       }
-      expect(engine.count('viewMessages'), before);
+      expect(engine.historyReads, before);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2393,7 +2420,7 @@ void _telegramControllerTests() {
           inboxMarker: 100,
           rows: rows,
         );
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         engine.released.complete();
         await tester.pumpAndSettle();
         expect(
@@ -2410,7 +2437,7 @@ void _telegramControllerTests() {
           find.byKey(const ValueKey('telegram-message-130')),
           findsNothing,
         );
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         engine.emit({
           '@type': 'updateNewMessage',
           'message': FakeTdEngine.message(
@@ -2420,8 +2447,8 @@ void _telegramControllerTests() {
           ),
         });
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), 0);
-        for (var i = 0; i < 5 && engine.count('viewMessages') == 0; i++) {
+        expect(engine.historyReads, 0);
+        for (var i = 0; i < 5 && engine.historyReads == 0; i++) {
           await tester.drag(
             find.byType(CustomScrollView).last,
             const Offset(0, -900),
@@ -2432,10 +2459,10 @@ void _telegramControllerTests() {
           find.byKey(const ValueKey('telegram-message-131')),
           findsOneWidget,
         );
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
         expect(
           engine.requests.lastWhere(
-            (r) => r['@type'] == 'viewMessages',
+            (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
           )['message_ids'],
           [131],
         );
@@ -2463,7 +2490,7 @@ void _telegramControllerTests() {
         final unread = find.byKey(const ValueKey('telegram-message-101'));
         expect(newest, findsOneWidget);
         expect(unread, findsNothing);
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
 
         engine.released.complete();
         await tester.pumpAndSettle();
@@ -2474,7 +2501,7 @@ void _telegramControllerTests() {
           tester.getRect(unread).bottom,
           lessThanOrEqualTo(viewport.bottom),
         );
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         expect(engine.count('getChatHistory'), 2);
         await tester.pumpWidget(const SizedBox.shrink());
       },
@@ -2519,7 +2546,7 @@ void _telegramControllerTests() {
             findsNothing,
           );
           expect(position.pixels, before);
-          expect(engine.count('viewMessages'), 0);
+          expect(engine.historyReads, 0);
 
           if (!withinLookback) {
             await tester.drag(history, const Offset(0, 460));
@@ -2528,10 +2555,10 @@ void _telegramControllerTests() {
           await tester.drag(history, const Offset(0, -900));
           await tester.pumpAndSettle();
           expect(newest, findsOneWidget);
-          expect(engine.count('viewMessages'), 1);
+          expect(engine.historyReads, 1);
           expect(
             engine.requests.lastWhere(
-              (r) => r['@type'] == 'viewMessages',
+              (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
             )['message_ids'],
             [latest],
           );
@@ -2581,7 +2608,7 @@ void _telegramControllerTests() {
 
           engine.released.complete();
           await tester.pumpAndSettle();
-          expect(engine.count('viewMessages'), 0);
+          expect(engine.historyReads, 0);
 
           if (covered) {
             navigator.pop();
@@ -2596,7 +2623,7 @@ void _telegramControllerTests() {
             find.byKey(const ValueKey('telegram-unread-center')),
             findsNothing,
           );
-          expect(engine.count('viewMessages'), 0);
+          expect(engine.historyReads, 0);
           await tester.pumpWidget(const SizedBox.shrink());
         },
       );
@@ -2628,7 +2655,7 @@ void _telegramControllerTests() {
             await tester.drag(scroll, const Offset(0, -180));
             await tester.pumpAndSettle();
           }
-          expect(engine.count('viewMessages'), 0);
+          expect(engine.historyReads, 0);
           engine.emit({
             '@type': 'updateDeleteMessages',
             'chat_id': 10,
@@ -2647,7 +2674,7 @@ void _telegramControllerTests() {
               .position;
           position.jumpTo(position.minScrollExtent);
           await tester.pumpAndSettle();
-          expect(engine.count('viewMessages'), 0);
+          expect(engine.historyReads, 0);
           await tester.pumpWidget(const SizedBox.shrink());
         },
       );
@@ -2678,7 +2705,7 @@ void _telegramControllerTests() {
           findsNothing,
         );
         expect(engine.count('getChatHistory'), 1);
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
@@ -2702,7 +2729,7 @@ void _telegramControllerTests() {
           find.byKey(const ValueKey('telegram-unread-center')),
           findsNothing,
         );
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
@@ -2724,7 +2751,7 @@ void _telegramControllerTests() {
           find.byKey(const ValueKey('telegram-message-101')),
           findsOneWidget,
         );
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         engine.emit({
           '@type': 'updateDeleteMessages',
           'chat_id': 10,
@@ -2733,7 +2760,7 @@ void _telegramControllerTests() {
           'from_cache': false,
         });
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
@@ -2754,10 +2781,10 @@ void _telegramControllerTests() {
           find.byKey(const ValueKey('telegram-message-101')),
           findsOneWidget,
         );
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
         expect(
           engine.requests.lastWhere(
-            (r) => r['@type'] == 'viewMessages',
+            (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
           )['message_ids'],
           [101],
         );
@@ -2794,14 +2821,14 @@ void _telegramControllerTests() {
         ),
       );
       await tester.pumpAndSettle();
-      final before = engine.count('viewMessages');
+      final before = engine.historyReads;
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('telegram-message-101')),
         findsOneWidget,
       );
-      expect(engine.count('viewMessages'), before);
+      expect(engine.historyReads, before);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2816,17 +2843,17 @@ void _telegramControllerTests() {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       engine.released.complete();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 0);
-      expect(engine.count('viewSponsoredMessage'), 0);
+      expect(engine.historyReads, 0);
+      expect(engine.sponsorViews, 0);
       engine.refuseReads = true;
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 2));
-      expect(engine.count('viewMessages'), 1);
+      expect(engine.historyReads, 1);
       engine.refuseReads = false;
       owner.telegram.client!.refresh();
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), 2);
+      expect(engine.historyReads, 2);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2840,10 +2867,10 @@ void _telegramControllerTests() {
           'message': FakeTdEngine.message(id: 101, chatId: 10, text: 'next'),
         });
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
         engine.released.complete();
         await tester.pumpAndSettle();
-        expect(engine.count('viewMessages'), 2);
+        expect(engine.historyReads, 2);
         owner.telegram.mods.hiddenWords = ['hide'];
         engine.emit({
           '@type': 'updateNewMessage',
@@ -2851,7 +2878,7 @@ void _telegramControllerTests() {
         });
         await tester.pumpAndSettle();
         expect(find.text('hide'), findsNothing);
-        expect(engine.count('viewMessages'), 2);
+        expect(engine.historyReads, 2);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
@@ -2869,7 +2896,7 @@ void _telegramControllerTests() {
         engine.released.complete();
         await tester.pumpAndSettle();
         expect(engine.count('getChatHistory'), 0);
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         expect(find.text('Channel'), findsNothing);
         await tester.pumpWidget(const SizedBox.shrink());
         expect(engine.count('closeChat'), 0);
@@ -2892,19 +2919,19 @@ void _telegramControllerTests() {
       scroll.jumpTo(scroll.position.maxScrollExtent);
       await tester.pumpAndSettle();
       expect(scroll.offset, greaterThan(0));
-      final before = engine.count('viewMessages');
+      final before = engine.historyReads;
       engine.emit({
         '@type': 'updateNewMessage',
         'message': FakeTdEngine.message(id: 126, chatId: 10, text: 'latest'),
       });
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), before);
+      expect(engine.historyReads, before);
       scroll.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(engine.count('viewMessages'), before + 1);
+      expect(engine.historyReads, before + 1);
       expect(
         engine.requests.lastWhere(
-          (r) => r['@type'] == 'viewMessages',
+          (r) => r['@type'] == 'viewMessages' && r['force_read'] == true,
         )['message_ids'],
         [126],
       );
@@ -2927,7 +2954,7 @@ void _telegramControllerTests() {
       client.selfUserId = actor + 1;
       await tester.pumpAndSettle();
       expect(engine.count('openChat'), 1);
-      expect(engine.count('viewMessages'), 1);
+      expect(engine.historyReads, 1);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -3514,7 +3541,7 @@ void _telegramControllerTests() {
       }
 
       await tester.pumpAndSettle();
-      final before = engine.count('viewMessages');
+      final before = engine.historyReads;
       read(100, 3);
       read(99, 7);
       await tester.pumpAndSettle();
@@ -3523,7 +3550,7 @@ void _telegramControllerTests() {
       read(100, 0);
       await tester.pumpAndSettle();
       expect(find.text('3'), findsNothing);
-      expect(engine.count('viewMessages'), before);
+      expect(engine.historyReads, before);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -3643,7 +3670,7 @@ void _telegramControllerTests() {
         await tester.pumpAndSettle();
         expect(find.text('live'), findsOneWidget);
         expect(engine.count(failed), 1);
-        expect(engine.count('viewMessages'), 0);
+        expect(engine.historyReads, 0);
         engine.refuseOpen = null;
         final resume = tester.widget<TextButton>(retry).onPressed!;
         resume();
@@ -3655,7 +3682,7 @@ void _telegramControllerTests() {
         expect(retry, findsNothing);
         expect(engine.count('openChat'), failed == 'openChat' ? 2 : 1);
         expect(engine.count('getChatHistory'), failed == 'openChat' ? 1 : 2);
-        expect(engine.count('viewMessages'), 1);
+        expect(engine.historyReads, 1);
         owner.telegram.client!.selfUserId++;
         owner.telegram.client!.refresh();
         resume();

@@ -4,6 +4,8 @@ import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 
+import 'attachment_safety.dart';
+import 'external_attachment.dart';
 import 'matrix_oauth.dart';
 import 'matrix_timeline.dart';
 import 'posix_permissions.dart';
@@ -93,6 +95,65 @@ final class MatrixRoomPlan {
   bool _submitted = false;
 }
 
+/// A single, explicit Conest handoff. No generic room-send fallback may
+/// consume this text if the target or membership can no longer be verified.
+final class MatrixDirectHandoff {
+  MatrixDirectHandoff._(
+    this._client,
+    this._session,
+    this._membership,
+    this._roomId,
+    this._target,
+  );
+
+  final MatrixClientService _client;
+  final Object _session;
+  final Object _membership;
+  final String _roomId;
+  final String _target;
+  bool _submitted = false;
+
+  bool get _current {
+    final room = _client.room(_roomId);
+    return identical(_session, _client.sessionIncarnation) &&
+        identical(_membership, _client.roomIncarnation(_roomId)) &&
+        room != null &&
+        room.encrypted &&
+        room.directPartner == _target;
+  }
+
+  Future<void> send(String body) async {
+    if (_submitted || !_current || body.trim().isEmpty) {
+      throw StateError('The Matrix direct chat changed.');
+    }
+    _submitted = true;
+    final result = await _client._api.request('send_direct', {
+      'roomId': _roomId,
+      'userId': _target,
+      'body': body,
+    });
+    if (result['eventId'] is! String || (result['eventId'] as String).isEmpty) {
+      throw StateError('The Matrix message was not confirmed.');
+    }
+  }
+}
+
+/// One reviewed departure. The SDK also checks the server membership
+/// event, including when a leave and rejoin fit within a single sync.
+final class MatrixLeaveReview {
+  MatrixLeaveReview._(this._session, this._membership, this._review);
+
+  final Object _session;
+  final Object _membership;
+  final Map<String, dynamic> _review;
+  bool _submitted = false;
+
+  String get roomId => _review['roomId'] as String;
+  String get owner => _review['owner'] as String;
+  bool get public => _review['public'] == true;
+  bool get lastMember => _review['lastMember'] == true;
+}
+
 enum MatrixRoomPriority { favorite, normal, low }
 
 class MatrixRoom {
@@ -157,6 +218,15 @@ class MatrixRoom {
 
   /// Who a direct chat is with (Matrix user ids).
   final List<String> directTargets;
+
+  String? get directPartner =>
+      direct &&
+          !invited &&
+          public != true &&
+          members <= 2 &&
+          directTargets.length == 1
+      ? directTargets.single
+      : null;
 }
 
 enum MatrixClientState { signedOut, signingIn, ready, error }
@@ -176,6 +246,7 @@ class MatrixClientService extends ChangeNotifier {
     required MatrixNativeApi api,
     required Future<({String path, String passphrase})> Function() store,
     required Future<void> Function(Map<String, dynamic>? session) onSession,
+    this.uploadPolicy,
     void Function(Map<String, dynamic> event)? onToDevice,
   }) : _api = api is MatrixProfileApi ? api.forProfile() : api,
        _store = store,
@@ -185,6 +256,7 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   MatrixNativeApi _api;
+  final ExternalAttachmentPolicy? uploadPolicy;
   final Future<({String path, String passphrase})> Function() _store;
   final Future<void> Function(Map<String, dynamic>? session) _onSession;
   final void Function(Map<String, dynamic> event)? _onToDevice;
@@ -198,6 +270,9 @@ class MatrixClientService extends ChangeNotifier {
   Object? _revocationTurn;
   int _roomRequestSequence = 0;
   bool _messageCommands = false;
+  bool _directHandoffs = false;
+  bool _reviewedLeave = false;
+  bool get canLeaveRoom => _reviewedLeave && sessionIncarnation != null;
   bool _privateRooms = false;
   bool _localDrafts = false;
   Future<void> _draftTail = Future.value();
@@ -499,6 +574,8 @@ class MatrixClientService extends ChangeNotifier {
       final started = await _api.request('start_sync');
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
       _messageCommands = started['messageCommands'] == 1;
+      _directHandoffs = started['directHandoffs'] == 1;
+      _reviewedLeave = started['reviewedLeave'] == 1;
       _privateRooms = started['privateRooms'] == 1;
       _localDrafts = started['localDrafts'] == 1;
     } catch (_) {
@@ -575,6 +652,8 @@ class MatrixClientService extends ChangeNotifier {
     _pages.clear();
     _session = null;
     _messageCommands = false;
+    _directHandoffs = false;
+    _reviewedLeave = false;
     _privateRooms = false;
     _localDrafts = false;
     _draftTail = Future.value();
@@ -917,19 +996,51 @@ class MatrixClientService extends ChangeNotifier {
         'reason': ?reason,
       });
 
-  Future<String> sendFile(
+  /// Returns null if consent was declined or the original view was retired
+  /// during preparation. The SDK reads only the approved file and name.
+  Future<String?> sendFile(
     String roomId, {
     required String path,
     required String name,
     String? mimeType,
+    required bool Function() visible,
+    required Future<bool> Function(bool partial) confirm,
   }) async {
-    final sent = await _api.request('send_file', {
-      'roomId': roomId,
-      'path': path,
-      'name': name,
-      'mimeType': ?mimeType,
-    }, const Duration(minutes: 10));
-    return sent['eventId'] as String;
+    final session = sessionIncarnation;
+    final membership = roomIncarnation(roomId);
+    bool current() =>
+        session != null &&
+        membership != null &&
+        identical(session, sessionIncarnation) &&
+        identical(membership, roomIncarnation(roomId)) &&
+        room(roomId)?.invited == false &&
+        visible();
+
+    String? eventId;
+    Future<void> upload(String source, String outgoing) async {
+      if (!current()) return;
+      final sent = await _api.request('send_file', {
+        'roomId': roomId,
+        'path': source,
+        'name': sanitizeAttachmentFileName(outgoing),
+        'mimeType': ?mimeType,
+      }, const Duration(minutes: 10));
+      eventId = sent['eventId'] as String;
+    }
+
+    final policy = uploadPolicy;
+    if (policy == null) {
+      await upload(path, name);
+    } else {
+      await policy.send(
+        path: path,
+        name: name,
+        current: current,
+        confirm: confirm,
+        upload: upload,
+      );
+    }
+    return eventId;
   }
 
   /// Downloads (and decrypts) media to [path]; with a size, a thumbnail.
@@ -978,8 +1089,49 @@ class MatrixClientService extends ChangeNotifier {
     await _changeRoom('join', {'roomId': roomId});
   }
 
+  /// Existing invitation declines have their own operation. A joined room
+  /// requires a separate review even when the room ID has not changed.
   Future<void> leave(String roomId) async {
+    if (room(roomId)?.invited != true) {
+      throw StateError('The Matrix invitation changed.');
+    }
     await _changeRoom('leave', {'roomId': roomId});
+  }
+
+  Future<MatrixLeaveReview> reviewLeave(String id, Object membership) async {
+    final session = sessionIncarnation;
+    bool current() =>
+        canLeaveRoom &&
+        identical(session, sessionIncarnation) &&
+        identical(membership, roomIncarnation(id)) &&
+        room(id)?.invited == false;
+    if (session == null || !current()) throw StateError('Matrix room changed.');
+    final review = await _api.request('review_leave', {'roomId': id});
+    if (!current() ||
+        review['roomId'] != id ||
+        review['owner'] != userId ||
+        userId == null ||
+        review['membership'] is! String ||
+        review['lastMember'] is! bool) {
+      throw StateError('Matrix room changed.');
+    }
+    return MatrixLeaveReview._(session, membership, Map.unmodifiable(review));
+  }
+
+  Future<void> leaveJoinedRoom(MatrixLeaveReview plan) async {
+    if (!canLeaveRoom ||
+        plan._submitted ||
+        !identical(plan._session, sessionIncarnation) ||
+        !identical(plan._membership, roomIncarnation(plan.roomId)) ||
+        room(plan.roomId)?.invited != false ||
+        plan.owner != userId) {
+      throw StateError('Matrix room changed.');
+    }
+    plan._submitted = true;
+    await _changeRoom('leave_joined', {
+      'roomId': plan.roomId,
+      'review': plan._review,
+    });
   }
 
   Future<MatrixRoomPlan> reviewPrivateRoom(String name, String invitees) async {
@@ -1027,6 +1179,29 @@ class MatrixClientService extends ChangeNotifier {
       throw StateError('The encrypted Matrix room is not ready.');
     }
     return id;
+  }
+
+  Future<MatrixDirectHandoff> prepareDirectHandoff(String target) async {
+    final session = sessionIncarnation;
+    if (session == null || target.isEmpty || target == userId) {
+      throw StateError('The Matrix account or recipient changed.');
+    }
+    if (!_directHandoffs) {
+      throw StateError(
+        'Update Conest and its native Matrix client before forwarding messages.',
+      );
+    }
+    final result = await _changeRoom('prepare_direct', {'userId': target});
+    final id = result['roomId'] as String;
+    final membership = roomIncarnation(id);
+    if (membership == null) {
+      throw StateError('The Matrix direct chat is unavailable.');
+    }
+    final handoff = MatrixDirectHandoff._(this, session, membership, id, target);
+    if (!handoff._current) {
+      throw StateError('The Matrix direct chat changed.');
+    }
+    return handoff;
   }
 
   Future<String> createDirectMessage(String userId) async {
@@ -1125,8 +1300,16 @@ class MatrixClientService extends ChangeNotifier {
   /// Starts verifying another user [userId] (in a direct chat with them,
   /// as Element does); returns the flow id to follow on
   /// [verificationEvents].
-  Future<String> verifyUser(String userId) async {
-    final reply = await _api.request('verify_user', {'userId': userId});
+  Future<String> verifyUser(String userId, {required String roomId}) async {
+    if (sessionIncarnation == null ||
+        userId == this.userId ||
+        room(roomId)?.directPartner != userId) {
+      throw StateError('The Matrix direct chat changed.');
+    }
+    final reply = await _api.request('verify_user', {
+      'userId': userId,
+      'roomId': roomId,
+    });
     return reply['flowId'] as String;
   }
 

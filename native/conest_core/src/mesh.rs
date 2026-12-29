@@ -97,6 +97,36 @@ impl BindingDelta {
     }
 }
 
+/// An attached carrier is checked on every authorized handoff, including
+/// the interval between a vault edit and the old adapter being detached.
+/// The Matrix client can rotate its own login while the SDK device stays
+/// live. Its caller must independently own the same SDK session incarnation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SessionBinding {
+    pub principal_matches: bool,
+    pub device_matches: bool,
+    pub login_matches: bool,
+    pub server_matches: bool,
+    pub sdk_owned: bool,
+}
+
+impl SessionBinding {
+    pub fn current(self, carrier: u8) -> Option<bool> {
+        if !matches!(carrier, 1 | 2 | 4) || (self.sdk_owned && carrier != 2) {
+            return None;
+        }
+        let changed = |same| if same { 0 } else { carrier };
+        let delta = BindingDelta {
+            principal: changed(self.principal_matches),
+            device: changed(self.device_matches),
+            login: changed(self.login_matches || self.sdk_owned),
+            server: changed(self.server_matches),
+            ..Default::default()
+        };
+        Some(delta.retire()? == 0)
+    }
+}
+
 /// All time values are relative microseconds. The caller owns the queue,
 /// its clock and the rolling quota ledger. Projection never spends a turn.
 #[derive(Clone, Copy, Debug, Default)]
@@ -147,6 +177,48 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_live_matrix_sdk_owner_can_refresh_a_login_in_place() {
+        let local = SessionBinding {
+            principal_matches: true,
+            device_matches: true,
+            login_matches: false,
+            server_matches: true,
+            sdk_owned: false,
+        };
+        let sdk = SessionBinding {
+            sdk_owned: true,
+            ..local
+        };
+        for carrier in [1, 2, 4] {
+            assert_eq!(local.current(carrier), Some(false));
+            assert_eq!(sdk.current(carrier), (carrier == 2).then_some(true));
+            let changed = SessionBinding {
+                login_matches: true,
+                server_matches: false,
+                ..local
+            };
+            assert_eq!(changed.current(carrier), Some(carrier == 1));
+        }
+        for changed in [
+            SessionBinding {
+                principal_matches: false,
+                ..sdk
+            },
+            SessionBinding {
+                device_matches: false,
+                ..sdk
+            },
+            SessionBinding {
+                server_matches: false,
+                ..sdk
+            },
+        ] {
+            assert_eq!(changed.current(2), Some(false));
+        }
+        assert_eq!(local.current(3), None);
+    }
 
     #[test]
     fn named_wait_stops_refills_and_uses_the_later_quota_deadline() {

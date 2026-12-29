@@ -5,6 +5,45 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('usage distinguishes directional limits and exact final bytes', (
+    tester,
+  ) async {
+    const allowed = SyncPermission(allowed: true);
+    const status = OwnSyncStatus(
+      allowed,
+      allowed,
+      [],
+      quota: (
+        day: 1,
+        receivedHistory: 8 << 20,
+        sentHistory: (8 << 20) - 1,
+        receivedFile: 1024,
+        sentFile: 0,
+        historyLimit: 8 << 20,
+        fileLimit: 1024 << 20,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showOwnSyncStatus(context, status),
+            child: const Text('Show'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Show'));
+    await tester.pumpAndSettle();
+    expect(find.text('1970-01-02 UTC'), findsOneWidget);
+    expect(find.text('8 MiB / 8 MiB'), findsOneWidget);
+    expect(find.text('8388607 B / 8 MiB'), findsOneWidget);
+    expect(find.text('1 KiB / 1024 MiB'), findsOneWidget);
+    expect(find.text('0 B / 1024 MiB'), findsOneWidget);
+    expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+    expect(find.byKey(const ValueKey('linked-usage-locked')), findsNothing);
+  });
+
   testWidgets('scheduled history retries remain visible with no active asks', (
     tester,
   ) async {
@@ -32,6 +71,8 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('retry scheduled: 0'), findsNothing);
+    expect(find.byKey(const ValueKey('linked-usage-locked')), findsOneWidget);
+    expect(find.byKey(const ValueKey('linked-usage')), findsNothing);
     expect(
       find.text('An empty queue does not confirm delivery.'),
       findsOneWidget,

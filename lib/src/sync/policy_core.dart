@@ -13,6 +13,8 @@ typedef _NativePlan = ({
   _Pace? pace,
   _Pace? consent,
   _Pace? preferences,
+  _Pace? fileScope,
+  _Pace? categories,
 });
 
 _NativePlan? _bind() {
@@ -77,12 +79,40 @@ _NativePlan? _bind() {
             preferences(5, 0, 30, 7) != 0)) {
       throw StateError('Sync preferences ABI mismatch');
     }
+    const file = 'conest_sync_file_scope_v1';
+    final fileScope = library.providesSymbol(file)
+        ? library.lookupFunction<_PaceNative, _Pace>(file, isLeaf: true)
+        : null;
+    if (fileScope != null &&
+        (fileScope(0xff0000000700, 3, 0, 0) != 1 ||
+            fileScope(0xff0000000700, 11, 0, 604800000000) != 0 ||
+            fileScope(0xff0000000700, 17, 0, 0) != 1 ||
+            fileScope(0xff0000000700, 16, 0, 0) != 0 ||
+            fileScope(0xffffff00001e, 4, 0, 0) != 1 ||
+            fileScope(0, 24, 0, 0) != -1)) {
+      throw StateError('Sync file scope ABI mismatch');
+    }
+    const edit = 'conest_sync_categories_v1';
+    final categories = library.providesSymbol(edit)
+        ? library.lookupFunction<_PaceNative, _Pace>(edit, isLeaf: true)
+        : null;
+    if (categories != null &&
+        (categories(7, 0, 7, 0) != 4097 ||
+            categories(7, 0x0700, 7, 0) != 131 ||
+            categories(7, 0x0700, 7, 2) != 4227 ||
+            categories(0, 255 << 32, 7, 2) != -1 ||
+            categories(0, 255 << 32, 7, 3) != 5136 ||
+            categories(0, 0, 7, 4) != -1)) {
+      throw StateError('Sync category ABI mismatch');
+    }
     return (
       resources: plan,
       scope: intersect,
       pace: pace,
       consent: consent,
       preferences: preferences,
+      fileScope: fileScope,
+      categories: categories,
     );
   }
   return null;
@@ -105,6 +135,79 @@ abstract final class SyncPolicyCore {
         wall < window &&
         elapsed >= 0 &&
         elapsed < window;
+  }
+
+  static bool get hasNativeCategories => _native?.categories != null;
+
+  static int categoryEdit(
+    int before,
+    int after,
+    int days, {
+    required bool shareSettings,
+    required bool confirmed,
+  }) {
+    final native = _native?.categories;
+    if (native != null) {
+      return native(
+        before,
+        after,
+        days,
+        (shareSettings ? 1 : 0) | (confirmed ? 2 : 0),
+      );
+    }
+    if (days != 7 && days != 30 && days != 90) return -1;
+    var changed = 0;
+    var expanded = 0;
+    for (var index = 0; index < 6; index++) {
+      final old = (before >> (index * 8)) & 255;
+      final value = (after >> (index * 8)) & 255;
+      if (value == old) continue;
+      if (value != 0) {
+        final valid = switch (index) {
+          0 => value == days,
+          1 || 2 || 5 => value == days || value == 255,
+          3 => value == 255,
+          _ => shareSettings && value == 255,
+        };
+        if (!valid) return -1;
+      }
+      changed |= 1 << index;
+      if (value > old) expanded |= 1 << index;
+    }
+    return changed | (expanded << 6) | (confirmed || expanded == 0 ? 4096 : 0);
+  }
+
+  static bool get hasNativeFileScope => _native?.fileScope != null;
+
+  static bool fileAllowed(
+    int limits, {
+    required bool saved,
+    required bool media,
+    required bool legacy,
+    required bool history,
+    required bool manual,
+    required int descriptorUs,
+    required int messageUs,
+  }) {
+    if ((history && manual) || descriptorUs < 0 || messageUs < 0) return false;
+    final native = _native?.fileScope;
+    if (native != null) {
+      final flags =
+          (saved ? 1 : 0) |
+          (media ? 2 : 0) |
+          (legacy ? 4 : 0) |
+          (history ? 8 : 0) |
+          (manual ? 16 : 0);
+      return native(limits, flags, descriptorUs, messageUs) == 1;
+    }
+    if (limits >> (saved ? 40 : 0) & 255 == 0) return false;
+    if (manual) return true;
+    if (legacy) return limits == 0xffffff00001e && !history;
+    final days = limits >> (media ? 8 : 16) & 255;
+    if (days == 255) return true;
+    if (days != 7 && days != 30 && days != 90) return false;
+    final cutoff = days * Duration.microsecondsPerDay;
+    return descriptorUs < cutoff && messageUs < cutoff;
   }
 
   static bool get hasNativePacing => _native?.pace != null;

@@ -63,7 +63,9 @@ extension _ConversationDelivery on MessengerController {
   }) {
     if (messageId.isEmpty) return;
     final index = _snapshot.conversations.indexWhere(
-      (chat) => chat.peerDeviceId == peerDeviceId,
+      (chat) =>
+          chat.kind == ConversationKind.direct &&
+          chat.peerDeviceId == peerDeviceId,
     );
     if (index < 0) return;
     final requested = _receiptState(state);
@@ -187,7 +189,9 @@ extension _ConversationDelivery on MessengerController {
   }) {
     if (messageId.isEmpty) return;
     final index = _snapshot.conversations.indexWhere(
-      (chat) => chat.peerDeviceId == peerDeviceId,
+      (chat) =>
+          chat.kind == ConversationKind.direct &&
+          chat.peerDeviceId == peerDeviceId,
     );
     if (index < 0) return;
     final chat = _snapshot.conversations[index];

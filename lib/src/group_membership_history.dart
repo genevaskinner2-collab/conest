@@ -254,7 +254,7 @@ class GroupMembershipHistory {
   /// by a device that is revoked (in the DAG, or in the local view) does not
   /// count: it is kept, never merged and never a reason to freeze the group,
   /// so a revoked device cannot fork the group by signing on old parents.
-  bool get hasConflict => _effectiveHeads.length > 1;
+  bool get hasConflict => _heads.length > 1 && _effectiveHeads.length > 1;
 
   /// The heads a record signed now has as parents: the effective ones, at
   /// most [maxMergeParents] (the newest first), sorted.
@@ -272,11 +272,25 @@ class GroupMembershipHistory {
   }
 
   GroupMembershipRecord? get current {
+    if (_heads.length == 1) return _records[_heads.first];
     final effective = _effectiveHeads;
     return effective.length == 1 ? _records[effective.single] : null;
   }
 
   GroupMembershipRecord? record(String id) => _records[id];
+
+  /// A retry can carry its exact signed roster only if a unique effective
+  /// head still follows it. Equal versions on another branch are unrelated.
+  GroupMembershipRecord? currentProof({String? proofId}) {
+    final head = current;
+    if (head == null || proofId == null || proofId == head.id) return head;
+    final proof = _records[proofId];
+    if (proof == null || !_isAncestor(proofId, head.id)) return null;
+    return proof;
+  }
+
+  /// Verified imports are parent-before-child and there is exactly one root.
+  String? get rootId => _records.keys.firstOrNull;
 
   /// Compare *all* effective heads, including any beyond the merge cap.
   /// A deputy cannot elect a subset and leave another authority behind.
@@ -439,37 +453,17 @@ class GroupMembershipHistory {
       return false;
     }
 
-    if (all.length <= maxMergeParents) {
-      final effective = GroupAdmissionGraph.effectiveHeads(
-        _records,
-        all,
-        (record) => record.parents,
-        revokedAuthor,
-      );
-      if (effective == null) {
-        throw const FormatException('Invalid signed membership graph.');
-      }
-      _effectiveKey = key;
-      return _effectiveCache = effective;
+    final effective = GroupAdmissionGraph.effectiveHeads(
+      _records,
+      all,
+      (record) => record.parents,
+      revokedAuthor,
+    );
+    if (effective == null) {
+      throw const FormatException('Invalid signed membership graph.');
     }
-
-    // More concurrent heads than one signed merge can cover. Find their
-    // common ancestry without retaining a full set per head, then propagate
-    // only disqualifying evidence in verified parent-before-child order.
-    var common = _ancestors(all.first, retain: false);
-    for (final id in all.skip(1)) {
-      common = common.intersection(_ancestors(id, retain: false));
-    }
-    final excluded = <String>{};
-    for (final record in _records.values) {
-      if (!common.contains(record.id) &&
-          (record.parents.any(excluded.contains) || revokedAuthor(record))) {
-        excluded.add(record.id);
-      }
-    }
-    final effective = all.where((id) => !excluded.contains(id)).toList();
     _effectiveKey = key;
-    return _effectiveCache = effective.isEmpty ? all : effective;
+    return _effectiveCache = effective;
   }
 
   /// The decoded group of a record, cached (a record never changes).
@@ -1041,6 +1035,80 @@ class GroupMembershipHistory {
     return false;
   }
 
+  /// An invitation must still name this exact device under the same signed
+  /// admission. History may advance while a new member fetches the chain.
+  /// A later re-admission must arrive through its own invitation.
+  GroupMembershipRecord? invitationHead(
+    String invitation,
+    GroupMemberProfile recipient,
+    String? accountKey, {
+    String? issuer,
+  }) {
+    final invited = _records[invitation];
+    final head = current;
+    if (invited == null ||
+        head == null ||
+        (invited.id != head.id && !_isAncestor(invited.id, head.id))) {
+      return null;
+    }
+    if (issuer != null) {
+      final original = groupOf(invited);
+      final issuingGrant = _admissionFor(invited, original, issuer);
+      if (!original.hasActiveMember(issuer) ||
+          (original.ownerDeviceId != issuer &&
+              original.roleFor(issuer) != GroupMemberRole.admin) ||
+          !_mayReceive(head, issuer) ||
+          issuingGrant == null ||
+          issuingGrant.id != _admissionFor(head, groupOf(head), issuer)?.id) {
+        return null;
+      }
+    }
+    final id = recipient.deviceId;
+    String? grant(GroupMembershipRecord record) {
+      final signed = groupOf(record);
+      if (signed.isDissolved || signed.removedDeviceIds.contains(id)) {
+        return null;
+      }
+      final projected = signed.hasActiveMember(id);
+      if (projected) {
+        final profile = signed.memberProfileFor(id);
+        if (profile == null ||
+            profile.accountId != recipient.accountId ||
+            profile.publicKeyBase64 != recipient.publicKeyBase64 ||
+            profile.signingPublicKeyBase64 !=
+                recipient.signingPublicKeyBase64) {
+          return null;
+        }
+      }
+      final entry = signed.memberAccounts
+          .where((account) => account.accountId == recipient.accountId)
+          .firstOrNull;
+      if (entry == null) return projected ? record.admissions[id] : null;
+      final list = lists.pinnedListFor(entry);
+      if (accountKey != entry.accountKeyBase64 || list == null) return null;
+      final index = list.devices.indexWhere((cert) => cert.deviceId == id);
+      if (index < 0) return null;
+      final cert = list.devices[index];
+      if (cert.accountId != recipient.accountId ||
+          cert.encryptionKeyBase64 != recipient.publicKeyBase64 ||
+          cert.signingKeyBase64 != recipient.signingPublicKeyBase64 ||
+          _pinnedAdmission(signed, entry, list, record.id) & (1 << index) ==
+              0 ||
+          (identical(record, head) &&
+              _suspended(signed, entry.accountId, id))) {
+        return null;
+      }
+      return record.accountAdmission(entry);
+    }
+
+    final admission = grant(head);
+    if (admission == null ||
+        (!identical(invited, head) && grant(invited) != admission)) {
+      return null;
+    }
+    return head;
+  }
+
   /// Whether [deviceId] takes part in the current membership: a member
   /// device of the head, or an effective sibling of a member account.
   bool isActiveOrSibling(String deviceId) {
@@ -1078,13 +1146,22 @@ class GroupMembershipHistory {
     return result;
   }
 
-  Future<GroupMembershipImport> _import(GroupMembershipRecord incoming) async {
+  /// The event digest covers the signed body, not the signature. Reuse
+  /// earlier verification only for the same signed proof in this group.
+  bool hasAcceptedProof(GroupMembershipRecord incoming) {
     if (incoming.proof.groupId != groupId) {
       throw const FormatException('Membership belongs to another group.');
     }
-    if (_records.containsKey(incoming.id)) {
-      return GroupMembershipImport.duplicate;
+    final prior = _records[incoming.id];
+    if (prior == null) return false;
+    if (prior.proof.signatureBase64 != incoming.proof.signatureBase64) {
+      throw const FormatException('Conflicting membership signature.');
     }
+    return true;
+  }
+
+  Future<GroupMembershipImport> _import(GroupMembershipRecord incoming) async {
+    if (hasAcceptedProof(incoming)) return GroupMembershipImport.duplicate;
     final group = incoming.group;
     if (incoming.parents.any((id) => !_records.containsKey(id))) {
       return GroupMembershipImport.missingParents;
@@ -1636,7 +1713,7 @@ class GroupMembershipHistory {
     return authority;
   }
 
-  Set<String> _ancestors(String id, {bool retain = true}) {
+  Set<String> _ancestors(String id) {
     final cached = _ancestorCache[id];
     if (cached != null) return cached;
     final result = <String>{};
@@ -1646,7 +1723,7 @@ class GroupMembershipHistory {
       if (result.add(next)) pending.addAll(_records[next]?.parents ?? const []);
     }
     // Unknown IDs may still arrive later with parents; only cache records.
-    if (!retain || !_records.containsKey(id)) return result;
+    if (!_records.containsKey(id)) return result;
     return _ancestorCache[id] = Set.unmodifiable(result);
   }
 
@@ -1673,6 +1750,49 @@ class GroupMembershipHistory {
     ),
   );
 
+  /// A signed list is its own identity pin. Apply the same device policy
+  /// to invitations and to the membership boundaries used by history.
+  /// A prospective local record has no accumulated facts until import.
+  int _pinnedAdmission(
+    GroupRecord group,
+    GroupAccountMember entry,
+    AccountDeviceList list,
+    String? recordId,
+  ) {
+    if (list.devices.length > maxGroupAccountDeviceIds) return 0;
+    final facts = recordId == null
+        ? AccountFacts.empty
+        : accountFacts(recordId, entry.accountKeyBase64);
+    var listed = 0;
+    var revoked = 0;
+    var excluded = 0;
+    var approved = 0;
+    for (final (i, cert) in list.devices.indexed) {
+      if (cert.accountId != entry.accountId) continue;
+      final bit = 1 << i;
+      final id = cert.deviceId;
+      listed |= bit;
+      if (facts.revoked.contains(id)) revoked |= bit;
+      if (group.removedDeviceIds.contains(id) ||
+          entry.excludedDeviceIds.contains(id)) {
+        excluded |= bit;
+      }
+      if (group.confirmNewDevices && entry.approvedDeviceIds.contains(id)) {
+        approved |= bit;
+      }
+    }
+    return GroupAuthorityCore.deviceAdmission(
+      listed: listed,
+      revoked: revoked,
+      excluded: excluded,
+      approved: approved,
+      known: listed,
+      matching: listed,
+      confirm: group.confirmNewDevices,
+      compromised: facts.compromised,
+    ).current;
+  }
+
   // The signed device list outlives projection changes made to fit old
   // clients. Never consult the mutable live view for a historical grant.
   Set<String> _pinnedMembers(GroupRecord group, {String? recordId}) {
@@ -1689,20 +1809,10 @@ class GroupMembershipHistory {
           pinned.version != entry.listVersion) {
         continue;
       }
-      final facts = recordId == null
-          ? AccountFacts.empty
-          : accountFacts(recordId, entry.accountKeyBase64);
-      if (facts.compromised) continue;
-      for (final cert in pinned.devices) {
-        final device = cert.deviceId;
-        if (group.removedDeviceIds.contains(device) ||
-            facts.revoked.contains(device) ||
-            entry.excludedDeviceIds.contains(device) ||
-            (group.confirmNewDevices &&
-                !entry.approvedDeviceIds.contains(device))) {
-          continue;
-        }
-        result.add(device);
+      final eligible = _pinnedAdmission(group, entry, pinned, recordId);
+      for (var mask = eligible; mask != 0; mask &= mask - 1) {
+        final index = (mask & -mask).bitLength - 1;
+        result.add(pinned.devices[index].deviceId);
       }
     }
     return result;

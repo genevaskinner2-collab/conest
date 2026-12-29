@@ -5,6 +5,44 @@ import 'package:conest/src/transport_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('network switches and content limits precede transport preference', () {
+    final mode = Platform.environment['CONEST_TRANSPORT_PLAN_NATIVE'];
+    if (mode != null) expect(TransportPlan.isNative, mode == '1');
+    const order = [
+      TransportPolicy.disabled,
+      TransportPolicy.askBeforeUse,
+      TransportPolicy.preferred,
+      TransportPolicy.automatic,
+    ];
+    for (final global in order) {
+      for (final peer in order) {
+        final expected = order.firstWhere((p) => p == global || p == peer);
+        expect(TransportPlan.combine(global, peer), expected);
+        for (var switches = 0; switches < 16; switches++) {
+          final routes = ContentRoutes.forContent(ContentClass.fileMedium);
+          final policies = routes.resolve(
+            device: {for (final k in TransportKind.values) k: global},
+            contact: {for (final k in TransportKind.values) k: peer},
+            deviceLan: switches & 1 != 0,
+            contactLan: switches & 2 != 0,
+            deviceOnline: switches & 4 != 0,
+            contactOnline: switches & 8 != 0,
+          );
+          for (final kind in TransportKind.values) {
+            final enabled =
+                kind.carriesBulk &&
+                (kind != TransportKind.lan || switches & 3 == 3) &&
+                (!kind.isOnline || switches & 12 == 12);
+            expect(
+              policies[kind],
+              enabled ? expected : TransportPolicy.disabled,
+            );
+          }
+        }
+      }
+    }
+  });
+
   test(
     'batch and single-route checks honor every layer without retaining profile state',
     () {

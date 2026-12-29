@@ -5,6 +5,44 @@ import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('contact conflicts require an untouched draft and a live author', () {
+    final expected = Platform.environment['CONEST_CONTACT_SOURCE_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeSource, expected == '1');
+    ProposalState select(int local, int proof, int order) => ContactCore.source(
+      present: local & 1 != 0,
+      pending: local & 2 != 0,
+      archived: local & 4 != 0,
+      conflictingKeys: local & 8 != 0,
+      hidden: local & 16 != 0,
+      trustedKey: local & 32 != 0,
+      replacement: local & 64 != 0,
+      verified: local & 128 != 0,
+      accountDevice: proof & 1 != 0,
+      removed: proof & 2 != 0,
+      withdrawn: proof & 4 != 0,
+      invited: proof & 8 != 0,
+      sameIdentity: proof & 16 != 0,
+      unedited: proof & 32 != 0,
+      authorized: proof & 64 != 0,
+      sourceOrder: order,
+    );
+    for (final (order, winner) in [
+      (-22, ProposalState.incomingPreferred),
+      (0, ProposalState.sameSource),
+      (42, ProposalState.currentPreferred),
+    ]) {
+      expect(select(0, 0, order), ProposalState.vacant);
+      expect(select(3, 112, order), winner);
+      for (var bit = 1; bit < 128; bit <<= 1) {
+        expect(select(3, 112 ^ bit, order), ProposalState.protected);
+        if (bit < 16) expect(select(0, bit, order), ProposalState.protected);
+      }
+      for (var bit = 1; bit < 256; bit <<= 1) {
+        expect(select(3 ^ bit, 112, order), ProposalState.protected);
+      }
+    }
+  });
+
   test('unchanged contact receipts preserve the page boundary', () {
     final expected = Platform.environment['CONEST_CONTACT_RECEIPT_NATIVE'];
     if (expected != null) expect(ContactCore.nativeReceipt, expected == '1');
@@ -242,6 +280,25 @@ void main() {
         }
       }
     }
+  });
+
+  test('only a current tagged profile can offer a shorter history window', () {
+    final mode = Platform.environment['CONEST_SIBLING_WINDOW_NATIVE'];
+    if (mode != null) expect(ContactCore.nativeWindowProtocols, mode == '1');
+    for (final (prior, offered, order, accepted, retire) in [
+      (0, 8, 1, 0, false),
+      (0, 12, 1, 12, false),
+      (12, 4, -1, 12, false),
+      (12, 4, 0, 4, true),
+      (4, 12, 0, 4, false),
+      (15, 11, 1, 3, true),
+    ]) {
+      final result = ContactCore.protocolsWithWindow(prior, offered, order);
+      expect(result.accepted, accepted);
+      expect(result.retireHistory, retire);
+      expect(result.retireRepair, isFalse);
+    }
+    expect(() => ContactCore.protocolsWithWindow(16, 0, 0), throwsArgumentError);
   });
 
   test('a sibling exchange resolves both protocols in one call', () {

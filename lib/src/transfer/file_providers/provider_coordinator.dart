@@ -31,13 +31,24 @@ abstract final class ProviderCoordinator {
   static bool get isNative => _native != null;
   static bool get nativeClaims => _native?.claim != null;
   static bool get nativeDispatch => _native?.dispatch != null;
+  static bool get nativePair => _native?.pair != null;
+  static bool get nativeSharedPair => _native?.sharedPair != null;
 
-  static ({_Step plan, _Step retry, _Step? claim, _Dispatch? dispatch})?
+  static ({
+    _Step plan,
+    _Step retry,
+    _Step? claim,
+    _Dispatch? dispatch,
+    _Step? pair,
+    _Step? sharedPair,
+  })?
   _load() {
     const planName = 'conest_provider_plan_v1';
     const retryName = 'conest_provider_retry_v1';
     const claimName = 'conest_provider_claim_v1';
     const dispatchName = 'conest_provider_dispatch_v1';
+    const pairName = 'conest_provider_pair_v1';
+    const sharedPairName = 'conest_provider_pair_v2';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -87,9 +98,95 @@ abstract final class ProviderCoordinator {
               dispatch(8, 1, 0, 2, 10) != 8)) {
         throw StateError('Provider dispatch ABI mismatch');
       }
-      return (plan: plan, retry: retry, claim: claim, dispatch: dispatch);
+      final pair = library.providesSymbol(pairName)
+          ? library.lookupFunction<_Native, _Step>(pairName, isLeaf: true)
+          : null;
+      if (pair != null &&
+          (pair(1, -1, 0) != 1 ||
+              pair(3, 2, 0) != (1 << 32 | 3) ||
+              pair(3, 2, 1) != (3 << 32 | 1) ||
+              pair(1, 1, 0) != 0)) {
+        throw StateError('Provider destination ABI mismatch');
+      }
+      final sharedPair = library.providesSymbol(sharedPairName)
+          ? library.lookupFunction<_Native, _Step>(sharedPairName, isLeaf: true)
+          : null;
+      if (sharedPair != null &&
+          (sharedPair(3, 6, 0) != (3 << 32 | 2) ||
+              sharedPair(3, 6, 2) != (2 << 32 | 1) ||
+              sharedPair(1, 2, 0) != 0)) {
+        throw StateError('Shared provider destination ABI mismatch');
+      }
+      return (
+        plan: plan,
+        retry: retry,
+        claim: claim,
+        dispatch: dispatch,
+        pair: pair,
+        sharedPair: sharedPair,
+      );
     }
     return null;
+  }
+
+  static (int, int?) _unpackPair(int count, int packed) {
+    final first = (packed & 0xffffffff) - 1;
+    final spare = (packed >> 32) - 1;
+    if (first < 0 ||
+        first >= count ||
+        spare >= count ||
+        spare == first ||
+        (count == 1 ? spare != -1 : spare < 0)) {
+      throw StateError('Invalid provider destination.');
+    }
+    return (first, spare < 0 ? null : spare);
+  }
+
+  /// Prefer mutually usable destinations in both slots. Remote hints can
+  /// rank the caller's authenticated local candidates but never add one.
+  static (int, int?) sharedRelayPair<T>(
+    List<T> candidates,
+    bool Function(T) known,
+    int failures,
+  ) {
+    final count = candidates.length;
+    if (count == 0 || failures < 0) {
+      throw RangeError('Invalid relay candidates.');
+    }
+    final choose = _native?.sharedPair;
+    if (choose != null && count <= 63) {
+      var mask = 0;
+      for (var i = 0; i < count; i++) {
+        if (known(candidates[i])) mask |= 1 << i;
+      }
+      return _unpackPair(count, choose(count, mask, failures));
+    }
+    final ordered = <int>[];
+    final other = <int>[];
+    for (var i = 0; i < count; i++) {
+      (known(candidates[i]) ? ordered : other).add(i);
+    }
+    ordered.addAll(other);
+    final (first, spare) = relayPair(count, -1, failures);
+    return (ordered[first], spare == null ? null : ordered[spare]);
+  }
+
+  /// Select only within the caller's ordered, authenticated destinations.
+  static (int, int?) relayPair(int count, int shared, int failures) {
+    if (count < 1 ||
+        count > 0x7fffffff ||
+        shared < -1 ||
+        shared >= count ||
+        failures < 0) {
+      throw RangeError('Invalid relay candidates.');
+    }
+    final packed = _native?.pair?.call(count, shared, failures);
+    if (packed != null) return _unpackPair(count, packed);
+    if (count == 1) return (0, null);
+    final preferred = shared < 0 ? 0 : shared;
+    final rank = failures % count;
+    if (rank == 0) return (preferred, preferred == 0 ? 1 : 0);
+    return (rank <= preferred ? rank - 1 : rank, preferred);
   }
 
   /// [served] counts distinct blocks shipped on any route. The sender

@@ -1,4 +1,11 @@
+import 'dart:ffi';
+
+import 'package:ffi/ffi.dart';
+
 import '../models.dart';
+import '../native_library.dart';
+
+part 'link_admission.dart';
 
 /// A contact seen on a cable or other link-local network: where it is and
 /// whether it proved itself there. Runtime only: never saved, never sent.
@@ -63,6 +70,8 @@ class LinkTable {
   final Duration unconfirmedTtl;
   static const int _perDeviceAndLink = 2;
   static const int _maxCandidateEntries = 3;
+
+  static bool get nativeAdmission => _admit != null;
 
   final List<LinkEntry> _entries = [];
 
@@ -194,6 +203,18 @@ class LinkTable {
   }) {
     _expire();
     final now = _now();
+    if (_useNative) {
+      return _admitLease(
+        now: now,
+        proved: false,
+        deviceId: deviceId,
+        ifIndex: ifIndex,
+        ifName: ifName,
+        address: address,
+        relayPort: relayPort,
+        dropped: dropped,
+      );
+    }
     final existing = _at(deviceId, address);
     if (existing != null) {
       if (existing.ifIndex != ifIndex || existing.ifName != ifName) return null;
@@ -286,7 +307,35 @@ class LinkTable {
     required int relayPort,
     List<LinkEntry>? dropped,
   }) {
+    if (_useNative) {
+      return _admitLease(
+        now: now,
+        proved: true,
+        deviceId: deviceId,
+        ifIndex: ifIndex,
+        ifName: ifName,
+        address: address,
+        relayPort: relayPort,
+        dropped: dropped,
+      )!;
+    }
     var entry = _at(deviceId, address);
+    if (entry != null && (entry.ifIndex != ifIndex || entry.ifName != ifName)) {
+      entry = null;
+    }
+    final confirmed = [
+      for (final other in _entries)
+        if (other.deviceId == deviceId &&
+            other.ifIndex == ifIndex &&
+            other.confirmed &&
+            !identical(other, entry))
+          other,
+    ]..sort((a, b) => a.seenAt.compareTo(b.seenAt));
+    while (confirmed.length >= _perDeviceAndLink) {
+      final old = confirmed.removeAt(0);
+      _entries.remove(old);
+      dropped?.add(old);
+    }
     if (entry == null) {
       // The answer is proof: another device's older claim on this address
       // (a stale lease) gives way.
@@ -308,19 +357,6 @@ class LinkTable {
     entry
       ..seenAt = now
       ..confirmedAt = now;
-    final confirmed = [
-      for (final other in _entries)
-        if (other.deviceId == deviceId &&
-            other.ifIndex == entry.ifIndex &&
-            other.confirmed &&
-            !identical(other, entry))
-          other,
-    ]..sort((a, b) => a.seenAt.compareTo(b.seenAt));
-    while (confirmed.length >= _perDeviceAndLink) {
-      final old = confirmed.removeAt(0);
-      _entries.remove(old);
-      dropped?.add(old);
-    }
     return entry;
   }
 

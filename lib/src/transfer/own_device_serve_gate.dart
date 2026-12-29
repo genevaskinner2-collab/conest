@@ -9,6 +9,15 @@ bool isFresh(DateTime at, DateTime now, Duration lifetime) {
   return !age.isNegative && age <= lifetime;
 }
 
+/// One paid reservation keeps only the two boundary identities. Returning
+/// adjacent deferred blocks can unwind a suffix without keeping a journal.
+final class OwnServeReservation {
+  OwnServeReservation._(this.delay, this._start, this._end);
+  final Duration delay;
+  final DateTime? _start;
+  DateTime? _end;
+}
+
 /// A shared pacing budget across all routes to each authorized own device.
 ///
 /// The caller checks authority and block bounds before admission and checks
@@ -50,21 +59,32 @@ class OwnDeviceServeGate {
   }
 
   /// Returns the delay before sending one block, or null to refuse it.
-  Duration? admit(String deviceId, int bytes, SyncPermission permission) {
+  Duration? admit(String deviceId, int bytes, SyncPermission permission) =>
+      reserve(deviceId, bytes, permission)?.delay;
+
+  OwnServeReservation? reserve(
+    String deviceId,
+    int bytes,
+    SyncPermission permission,
+  ) {
     if (!permission.allowed || bytes <= 0 || deviceId.isEmpty) return null;
     final rate = permission.bytesPerSecond;
-    if (rate == null) return Duration.zero;
+    if (rate == null) {
+      return OwnServeReservation._(Duration.zero, null, null);
+    }
     if (rate <= 0) return null;
     final now = _readClock();
     final prior = _freeAt[deviceId];
-    final busy = _busy(prior?.end, now);
+    final previous = prior?.end;
+    final busy = _busy(previous, now);
     final next = SyncPolicyCore.pacedMicros(
       busy,
       bytes,
       rate,
       maxWait.inMicroseconds,
     );
-    if (next == null || now.microsecondsSinceEpoch > 8640000000000000000 - next) {
+    if (next == null ||
+        now.microsecondsSinceEpoch > 8640000000000000000 - next) {
       return null;
     }
     final end = now.add(Duration(microseconds: next));
@@ -82,22 +102,39 @@ class OwnDeviceServeGate {
       }
       _freeAt[deviceId] = _ServeSlot(end, ++_admissions);
     }
-    return Duration(microseconds: busy);
+    return OwnServeReservation._(
+      Duration(microseconds: busy),
+      busy > 0 ? previous : null,
+      end,
+    );
   }
 
-  /// Return the exact [busyUntil] object captured on admission. Only the
-  /// last turn can be unwound without moving a later scheduled block.
+  /// Pass the original [reservation], or the exact [busyUntil] object as
+  /// [reservedUntil] for a single admission. Only the last turn can be
+  /// unwound without moving a later scheduled block.
   void refund(
     String deviceId,
     int bytes,
     SyncPermission permission, {
-    required DateTime? reservedUntil,
+    DateTime? reservedUntil,
+    OwnServeReservation? reservation,
   }) {
     final rate = permission.bytesPerSecond;
     if (!permission.allowed || bytes <= 0 || rate == null || rate <= 0) return;
-    final now = _readClock();
     final slot = _freeAt[deviceId];
-    if (slot == null || !identical(slot.end, reservedUntil)) return;
+    final end = reservation == null ? reservedUntil : reservation._end;
+    // Spend this cancellation even when too late to move the boundary.
+    // A later unwind must not revive an already cancelled reservation.
+    if (reservation != null) reservation._end = null;
+    if (slot == null || !identical(slot.end, end)) return;
+    // A stale or reentrant refund must never reset other devices' pacing.
+    // Only a new admission can restart a clock that moved backwards.
+    final now = _now();
+    if (!identical(slot, _freeAt[deviceId]) ||
+        !identical(slot.end, end) ||
+        (_lastNow != null && now.isBefore(_lastNow!))) {
+      return;
+    }
     final next = SyncPolicyCore.pacedMicros(
       _busy(slot.end, now),
       bytes,
@@ -106,7 +143,15 @@ class OwnDeviceServeGate {
       refund: true,
     );
     if (next != null) {
-      slot.end = now.add(Duration(microseconds: next));
+      _lastNow = now;
+      final previous = reservation?._start;
+      slot.end =
+          previous != null &&
+              next > 0 &&
+              previous.microsecondsSinceEpoch - now.microsecondsSinceEpoch ==
+                  next
+          ? previous
+          : now.add(Duration(microseconds: next));
     }
   }
 

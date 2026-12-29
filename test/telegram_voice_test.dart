@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:conest/src/feature_models.dart';
+import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/ui/telegram_attachment.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_delivery.dart';
@@ -32,8 +34,8 @@ class _Engine extends FakeTdEngine {
       case 'sendMessage':
         envelope = request;
         final content = request['input_message_content'] as Map;
-        final note = content['voice_note'] as Map;
-        final source = note['voice_note'] as Map;
+        final key = content.containsKey('document') ? 'document' : 'voice_note';
+        final source = (content[key] as Map)[key] as Map;
         emit({
           '@type': 'updateFileGenerationStart',
           'generation_id': '153',
@@ -57,6 +59,27 @@ class _Engine extends FakeTdEngine {
       default:
         return super.send(request, timeout: timeout);
     }
+  }
+}
+
+class _Policy extends Fake implements MessengerController {
+  String? cleaned;
+  bool? consent;
+  String? rename;
+  final attempts = <bool>[];
+  @override
+  String outgoingFileName(String name) => rename ?? name;
+  @override
+  Future<String?> withoutFileMetadata(
+    String path,
+    String name, {
+    bool acceptPartial = false,
+  }) async {
+    attempts.add(acceptPartial);
+    if (!acceptPartial && consent != null) {
+      throw FileMetadataException(name, partial: consent!);
+    }
+    return cleaned;
   }
 }
 
@@ -140,6 +163,148 @@ void main() {
         expect(client.draftOf(2), same(draft));
       },
     );
+
+    Future<void> attach(
+      _Policy policy, {
+      bool Function()? current,
+      Future<bool> Function(bool)? confirm,
+    }) => sendTelegramAttachment(
+      controller: policy,
+      path: file.path,
+      name: 'preview.ogg',
+      current: current ?? () => true,
+      confirm: confirm ?? (_) => fail('Unexpected consent'),
+      send: (source, name) => client.sendFile(
+        2,
+        source,
+        generatedName: name,
+        stillCurrent: current,
+        caption: 'Reviewed',
+      ),
+    );
+
+    test(
+      'holds only the cleaned copy through the last acknowledged write',
+      () async {
+        final clean = await File('${file.path}.tmp').writeAsBytes([1, 2, 3]);
+        final policy = _Policy()
+          ..cleaned = clean.path
+          ..rename = 'alias.ogg'
+          ..consent = true;
+        engine.release = Completer();
+        final pending = attach(policy, confirm: (partial) async => partial);
+        await engine.entered.future;
+        expect(policy.attempts, [false, true]);
+        expect(await clean.exists(), isTrue);
+        final envelope = engine.envelope;
+        final content = envelope['input_message_content'] as Map;
+        final source = (content['document'] as Map)['document'] as Map;
+        expect(source['@type'], 'inputFileGenerated');
+        expect(source['original_path'], 'alias.ogg');
+        expect(source['expected_size'], 3);
+        expect(envelope.toString(), isNot(contains('preview.ogg')));
+        expect(engine.parts, [1, 2, 3]);
+        expect(engine.finishes, isEmpty);
+        engine.release!.complete();
+        await pending;
+        expect(engine.finishes.single['error'], isNull);
+        expect(await clean.exists(), isFalse);
+        expect(await file.readAsBytes(), bytes);
+      },
+    );
+
+    test('renaming an original never deletes it or exposes its path', () async {
+      final policy = _Policy()
+        ..rename = 'alias.ogg'
+        ..consent = false;
+      await attach(policy, confirm: (partial) async => !partial);
+      expect(policy.attempts, [false]);
+      expect(engine.envelope.toString(), isNot(contains('preview.ogg')));
+      expect(engine.parts, bytes);
+      expect(await file.readAsBytes(), bytes);
+    });
+
+    test(
+      'declined, expired and incomplete consent do not send the original',
+      () async {
+        final policy = _Policy()..consent = true;
+        await attach(policy, confirm: (_) async => false);
+        expect(policy.attempts, [false]);
+        var active = true;
+        await attach(
+          policy,
+          current: () => active,
+          confirm: (_) async {
+            active = false;
+            return true;
+          },
+        );
+        expect(policy.attempts, [false, false]);
+        await expectLater(
+          attach(policy, confirm: (_) async => true),
+          throwsStateError,
+        );
+        expect(policy.attempts, [false, false, false, true]);
+        policy
+          ..consent = null
+          ..cleaned = file.path;
+        await expectLater(attach(policy), throwsStateError);
+        expect(await file.readAsBytes(), bytes);
+        expect(engine.entered.isCompleted, isFalse);
+      },
+    );
+
+    for (final reason in [
+      'logout',
+      'failed part',
+      'media revoked',
+      'stale draft',
+      'unsafe name',
+    ]) {
+      test(
+        'generated document cleanup after $reason preserves selected source',
+        () async {
+          final clean = await File('${file.path}.tmp').writeAsBytes([1, 2, 3]);
+          final policy = _Policy()..cleaned = clean.path;
+          if (reason == 'logout' || reason == 'media revoked') {
+            engine.release = Completer();
+          }
+          if (reason == 'failed part') engine.rejectPart = true;
+          if (reason == 'unsafe name') policy.rename = '../alias.ogg';
+          var calls = 0;
+          final pending = expectLater(
+            attach(
+              policy,
+              current: () => reason != 'stale draft' || ++calls < 3,
+            ),
+            reason == 'unsafe name' ? throwsArgumentError : throwsStateError,
+          );
+          if (reason == 'logout') {
+            await engine.entered.future;
+            client.retireSession();
+          } else if (reason == 'media revoked') {
+            await engine.entered.future;
+            engine.emit({
+              '@type': 'updateChatPermissions',
+              'chat_id': 2,
+              'permissions': {'can_send_documents': false},
+            });
+          }
+          await pending;
+          engine.release?.complete();
+          if (reason == 'media revoked') {
+            await Future<void>.delayed(Duration.zero);
+            expect(engine.finishes.single['error'], isNotNull);
+            expect(client.chats[2]?.canPost, isTrue);
+          }
+          expect(await clean.exists(), isFalse);
+          expect(await file.readAsBytes(), bytes);
+          if (reason == 'stale draft' || reason == 'unsafe name') {
+            expect(engine.entered.isCompleted, isFalse);
+          }
+        },
+      );
+    }
 
     test('rejects stale conversion and partial file generation', () async {
       engine.emit({

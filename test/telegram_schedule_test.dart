@@ -1,0 +1,258 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_schedule.dart';
+import 'package:conest/src/ui/telegram_schedule.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_td_engine.dart';
+
+final _now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+Map<String, dynamic> _row(
+  int id, {
+  int? seconds,
+  String text = 'Reminder',
+  int repeat = 0,
+}) => {
+  ...FakeTdEngine.message(
+    id: id,
+    chatId: 2,
+    text: text,
+    sender: 1,
+    outgoing: true,
+  ),
+  'sender_business_bot_user_id': 0,
+  'via_bot_user_id': 0,
+  'media_album_id': '0',
+  'paid_message_star_count': 0,
+  'scheduling_state': {
+    '@type': 'messageSchedulingStateSendAtDate',
+    'send_date': seconds ?? _now + 3600,
+    'repeat_period': repeat,
+  },
+};
+
+class _Engine extends FakeTdEngine {
+  _Engine() : super(loggedIn: true) {
+    addChat(2, 'Peer', messages: [FakeTdEngine.message(id: 3, chatId: 2)]);
+  }
+  List<Map<String, dynamic>> scheduled = [_row(7)];
+  bool allowed = true;
+  Completer<void>? wait;
+  final edits = <Map<String, Object?>>[];
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    switch (request['@type']) {
+      case 'getChatScheduledMessages':
+        return {
+          '@type': 'messages',
+          'messages': scheduled,
+          'total_count': scheduled.length,
+        };
+      case 'getMessageProperties':
+        await wait?.future;
+        return {
+          '@type': 'messageProperties',
+          'can_edit_scheduling_state': allowed,
+        };
+      case 'editMessageSchedulingState':
+        edits.add(request);
+        return {'@type': 'ok'};
+      default:
+        return super.send(request, timeout: timeout);
+    }
+  }
+}
+
+void main() {
+  late _Engine engine;
+  late TelegramClient client;
+  late TelegramSchedule schedule;
+  final later = DateTime.fromMillisecondsSinceEpoch((_now + 7200) * 1000);
+  bool current() => true;
+  Future<void> start() async {
+    final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+    if (mode != null) expect(TelegramSchedule.native, mode == '1');
+    engine = _Engine();
+    client = TelegramClient(
+      engine: engine,
+      keys: const TelegramApiKeys(1, 'fake'),
+      databaseKey: 'fake',
+      databaseDirectory: 'unused',
+      filesDirectory: 'unused',
+    );
+    addTearDown(client.dispose);
+    await client.start();
+  }
+
+  group('M30 scheduled messages', () {
+    setUp(() async {
+      await start();
+      await Future<void>.delayed(Duration.zero);
+      await client.loadOlder(2);
+      schedule = TelegramSchedule(client, client.chats[2]!);
+    });
+
+    test(
+      'only standalone future texts are eligible, independent of chat history',
+      () async {
+        engine.scheduled = [
+          {
+            ..._row(1),
+            'scheduling_state': {
+              '@type': 'messageSchedulingStateSendWhenOnline',
+            },
+          },
+          _row(2),
+          _row(3, seconds: _now + 100),
+          _row(4, repeat: 86400),
+          {..._row(5), 'media_album_id': '22'},
+          {..._row(6), 'forward_info': {}},
+          {..._row(7), 'paid_message_star_count': 5},
+          _row(8, seconds: _now - 10),
+          {
+            ..._row(9),
+            'sender_id': {'@type': 'messageSenderUser', 'user_id': 3},
+          },
+        ];
+        final rows = await schedule.load();
+        expect(rows.map((r) => r.message.id), [8, 3, 2, 4, 5, 6, 7, 9, 1]);
+        expect(rows.where((r) => r.editable).map((r) => r.message.id), [3, 2]);
+        engine.emit({'@type': 'updateNewMessage', 'message': _row(20)});
+        await Future<void>.delayed(Duration.zero);
+        expect(client.messagesOf(2).single.id, 3);
+        expect(client.chats[2]!.lastMessage?.id, 3);
+        for (final row in rows.where((r) => !r.editable)) {
+          expect(
+            await schedule.reschedule(row, later, stillCurrent: current),
+            isFalse,
+          );
+        }
+        expect(engine.edits, isEmpty);
+      },
+    );
+
+    test(
+      'exact recheck authorizes one reschedule and never republishes',
+      () async {
+        final row = (await schedule.load()).single;
+        expect(
+          await schedule.reschedule(row, later, stillCurrent: current),
+          isTrue,
+        );
+        expect(
+          await schedule.reschedule(row, later, stillCurrent: current),
+          isFalse,
+        );
+        expect(engine.edits.single, {
+          '@type': 'editMessageSchedulingState',
+          'chat_id': 2,
+          'message_id': 7,
+          'scheduling_state': {
+            '@type': 'messageSchedulingStateSendAtDate',
+            'send_date': _now + 7200,
+            'repeat_period': 0,
+          },
+        });
+        expect(
+          engine.requests.where(
+            (r) => [
+              'sendMessage',
+              'viewMessages',
+              'deleteMessages',
+            ].contains(r['@type']),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    for (final event in [
+      'role',
+      'content',
+      'time',
+      'account',
+      'covered',
+      'denied',
+    ]) {
+      test('reschedule abandoned on $event change', () async {
+        final row = (await schedule.load()).single;
+        engine.wait = Completer();
+        var visible = true;
+        final pending = schedule.reschedule(
+          row,
+          later,
+          stillCurrent: () => visible,
+        );
+        switch (event) {
+          case 'role':
+            client.chats[2]!.canPost = false;
+          case 'content':
+            engine.scheduled = [_row(7, text: 'Replacement')];
+          case 'time':
+            engine.scheduled = [_row(7, seconds: _now + 1800)];
+          case 'account':
+            client.retireSession();
+          case 'covered':
+            visible = false;
+          case 'denied':
+            engine.allowed = false;
+        }
+        engine.wait!.complete();
+        expect(await pending, isFalse);
+        expect(engine.edits, isEmpty);
+      });
+    }
+    test(
+      'rejects duplicate IDs, foreign chats and ambiguous schedule states',
+      () async {
+        for (final rows in [
+          [_row(2), _row(2)],
+          [
+            {..._row(2), 'chat_id': 3},
+          ],
+          [
+            {..._row(3), 'scheduling_state': null},
+          ],
+        ]) {
+          engine.scheduled = rows;
+          await expectLater(schedule.load(), throwsFormatException);
+        }
+      },
+    );
+  });
+
+  testWidgets('M30 scheduled messages retire with the login', (tester) async {
+    await start();
+    await tester.pump();
+    schedule = TelegramSchedule(client, client.chats[2]!);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: TelegramScheduleScreen(
+          schedule: schedule,
+          session: client,
+          current: current,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Reminder'), findsOneWidget);
+    expect(find.byIcon(Icons.edit_calendar_outlined), findsOneWidget);
+    engine.emit({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {'@type': 'authorizationStateClosed'},
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Reminder'), findsNothing);
+    expect(find.byIcon(Icons.edit_calendar_outlined), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}

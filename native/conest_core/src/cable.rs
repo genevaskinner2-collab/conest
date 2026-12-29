@@ -270,3 +270,176 @@ mod dial_tests {
         assert_eq!(result[4].to_string(), "192.0.2.1:90");
     }
 }
+
+/// Snapshot relative to the arriving beacon or authenticated probe. Only
+/// equality relationships cross the host boundary, never address or peer IDs.
+#[derive(Clone, Copy, Default)]
+pub struct Lease {
+    pub interface: i64,
+    pub age_us: i64,
+    pub same_device: bool,
+    pub same_address: bool,
+    pub same_adapter: bool,
+    pub proved: bool,
+}
+
+pub const MAX_LEASES: usize = 16 * 8;
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct Admission {
+    pub refresh: Option<usize>,
+    pub remove: u128,
+}
+
+/// Decide all evictions as one transaction. Refusing an observation cannot
+/// relinquish a proven endpoint. Refreshing one preserves its proof's port.
+pub fn admit(
+    leases: &[Lease],
+    interface: i64,
+    proved: bool,
+    links: usize,
+    capacity: usize,
+) -> Option<Admission> {
+    if leases.len() > MAX_LEASES || links == 0 || capacity == 0 {
+        return None;
+    }
+    let mut plan = Admission::default();
+    for (i, row) in leases.iter().enumerate().filter(|(_, l)| l.same_address) {
+        if row.same_device && row.interface == interface && row.same_adapter {
+            plan.refresh = Some(i);
+        } else if proved || (!row.same_device && row.age_us > FRESH_US) {
+            plan.remove |= 1 << i;
+        } else {
+            return None;
+        }
+    }
+    if !proved && plan.refresh.is_some() {
+        return Some(plan);
+    }
+    // A confirmed third address replaces a confirmed address of this peer
+    // first. Never evict an unrelated peer just to satisfy the per-peer cap.
+    let mut newest: Option<usize> = None;
+    for (i, row) in leases.iter().enumerate() {
+        if row.interface != interface
+            || !row.same_device
+            || row.proved != proved
+            || Some(i) == plan.refresh
+            || plan.remove & (1 << i) != 0
+        {
+            continue;
+        }
+        if let Some(old) = newest {
+            if leases[old].age_us < row.age_us {
+                plan.remove |= 1 << i;
+                continue;
+            }
+            plan.remove |= 1 << old;
+        }
+        newest = Some(i);
+    }
+    if plan.refresh.is_some() {
+        return Some(plan);
+    }
+    let retained = leases
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| plan.remove & (1 << i) == 0);
+    let local = retained.clone().filter(|(_, l)| l.interface == interface);
+    let count = local.clone().count();
+    if count == 0 {
+        let mut last_seen = Vec::<(i64, i64)>::new();
+        for (_, row) in retained {
+            if let Some((_, age)) = last_seen.iter_mut().find(|r| r.0 == row.interface) {
+                *age = (*age).min(row.age_us);
+            } else {
+                last_seen.push((row.interface, row.age_us));
+            }
+        }
+        if last_seen.len() >= links {
+            if !proved {
+                return None;
+            }
+            let (oldest, _) = last_seen.into_iter().max_by_key(|r| r.1)?;
+            for (i, row) in leases.iter().enumerate() {
+                if row.interface == oldest {
+                    plan.remove |= 1 << i;
+                }
+            }
+        }
+    } else if count >= capacity {
+        let (oldest, _) = local
+            .filter(|(_, l)| proved || !l.proved)
+            .max_by_key(|(i, l)| {
+                (
+                    !l.proved,
+                    l.age_us,
+                    if l.proved { *i } else { usize::MAX - i },
+                )
+            })?;
+        plan.remove |= 1 << oldest;
+    }
+    Some(plan)
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[test]
+    fn address_handoff_requires_expiry_or_proof() {
+        let mut rows = [Lease {
+            interface: 7,
+            proved: true,
+            same_address: true,
+            age_us: FRESH_US,
+            ..Lease::default()
+        }];
+        assert!(admit(&rows, 7, false, 1, 1).is_none());
+        assert_eq!(admit(&rows, 7, true, 1, 1).unwrap().remove, 1);
+        rows[0].age_us += 1;
+        assert_eq!(admit(&rows, 7, false, 1, 1).unwrap().remove, 1);
+        rows[0].same_device = true;
+        assert!(admit(&rows, 7, false, 1, 1).is_none());
+        rows[0].same_adapter = true;
+        assert_eq!(admit(&rows, 7, false, 1, 1).unwrap().refresh, Some(0));
+    }
+    #[test]
+    fn confirmed_promotion_preserves_unrelated_pins() {
+        let mut rows = [Lease {
+            interface: 2,
+            same_device: true,
+            proved: true,
+            ..Lease::default()
+        }; 4];
+        rows[0].age_us = 2;
+        rows[1].age_us = 1;
+        rows[2].same_device = false;
+        rows[2].age_us = 100;
+        rows[3].same_address = true;
+        rows[3].same_adapter = true;
+        rows[3].proved = false;
+        assert_eq!(
+            admit(&rows, 2, true, 1, 4),
+            Some(Admission {
+                refresh: Some(3),
+                remove: 1
+            })
+        );
+        assert_eq!(admit(&rows[..3], 2, true, 1, 3).unwrap().remove, 1);
+        assert!(admit(&rows[..3], 2, false, 1, 3).is_none());
+        assert!(admit(&rows, 6, false, 1, 4).is_none());
+    }
+    #[test]
+    fn last_slot_and_replacement_use_the_whole_snapshot() {
+        let mut rows = [Lease {
+            interface: 5,
+            proved: true,
+            ..Lease::default()
+        }; MAX_LEASES];
+        for (i, l) in rows.iter_mut().enumerate() {
+            l.interface = (i / 8) as i64;
+        }
+        rows[MAX_LEASES - 1].proved = false;
+        assert_eq!(admit(&rows, 15, false, 16, 8).unwrap().remove, 1 << 127);
+        assert_eq!(admit(&rows, 16, true, 16, 8).unwrap().remove, 255 << 120);
+    }
+}

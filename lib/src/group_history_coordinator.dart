@@ -138,7 +138,7 @@ class GroupHistoryCoordinator {
         throw StateError('You are no longer a member of this group.');
       }
       final replica = await _replica(snapshot.groupId);
-      final membership = replica.membership.current;
+      final membership = replica.currentRecord;
       if (membership == null) {
         throw StateError('Waiting for signed membership history.');
       }
@@ -325,12 +325,42 @@ class GroupHistoryCoordinator {
 
   void dropOwnerHint(String id) => _ownerHints.remove(id);
 
-  /// Pulls the signed membership records (and device lists) of a group this
-  /// device is joining from [peer], which the invitation came from.
-  Future<int> pullMembership(String id, String peer) async {
-    if (_closed || !_ownerHints.containsKey(id)) return 0;
+  /// Ordinary membership messages retain their original wire payload.
+  /// A handoff needs the authenticated original root ID so a fresh device
+  /// can verify history from the predecessor through the current owner.
+  Future<String?> invitationRoot(GroupRecord group, String? proof) async {
+    if (_closed || proof == null || group.memberAccounts.isEmpty) return null;
+    final known = _replicas[group.groupId];
+    if (known == null) return null;
+    final replica = await known;
+    if (_closed) return null;
+    return replica.invitationRoot(group.ownerDeviceId, proof);
+  }
+
+  /// Pull only membership proofs until the invitation itself is verified.
+  Future<int> pullMembership(
+    String id,
+    String peer, {
+    required String? root,
+    required bool Function() current,
+  }) async {
+    void check() {
+      if (_closed || !_ownerHints.containsKey(id) || !current()) {
+        throw StateError('The group invitation changed.');
+      }
+    }
+
+    check();
     final replica = await _replica(id);
-    return replica.pullFrom(_wire(id).remote(peer), carrierDeviceId: peer);
+    check();
+    if (root != null && replica.rootId != null && root != replica.rootId) {
+      throw const FormatException('Group invitation root mismatch.');
+    }
+    return replica.pullFrom(
+      _wire(id).remote(peer),
+      carrierDeviceId: peer,
+      invitation: (root: root, check: check),
+    );
   }
 
   Future<GroupHistoryReplica> _openReplica(String id) async {
@@ -408,10 +438,10 @@ class GroupHistoryCoordinator {
 
   /// Whether the owner's signed membership history for [id] is held.
   Future<bool> hasSignedMembership(String id) =>
-      _write(id, () async => (await _replica(id)).membership.current != null);
+      _write(id, () async => (await _replica(id)).currentRecord != null);
 
   Future<GroupHistoryVisibility> historyVisibility(String id) async =>
-      (await _replica(id)).membership.current?.historyVisibility ??
+      (await _replica(id)).currentRecord?.historyVisibility ??
       GroupHistoryVisibility.allRetained;
 
   /// Whether this device can sign a cutoff for an earlier removal that has
@@ -430,13 +460,17 @@ class GroupHistoryCoordinator {
     void Function(String head)? validateDecision,
     GroupDeputyClaim? deputy,
     GroupOwnerMerge? merge,
+    void Function()? validatePublication,
   }) => _prepareMembership(
     given,
     visibility: visibility,
     validateDecision: validateDecision,
     deputy: deputy,
     merge: merge,
-    validatePublication: merge?._check,
+    validatePublication: () {
+      validatePublication?.call();
+      merge?._check();
+    },
   );
 
   Future<GroupHistoryEvent?> _prepareMembership(
@@ -456,9 +490,7 @@ class GroupHistoryCoordinator {
     if (replica.behind) {
       throw StateError('Waiting for the device lists of this group.');
     }
-    final history = replica.membership;
-    final current = history.current;
-    final decision = deputy?.authority ?? current;
+    final decision = deputy?.authority ?? replica.currentRecord;
     void checkDecision() {
       if (_closed ||
           decision == null ||
@@ -483,7 +515,7 @@ class GroupHistoryCoordinator {
     }
     // A resolution must be signed by its resulting owner. A deputy can
     // only become that owner via a validated account handoff.
-    final fork = history.hasConflict;
+    final fork = replica.hasMembershipConflict;
     final me = identity();
     if (fork &&
         (base.ownerDeviceId != me.deviceId ||
@@ -501,27 +533,18 @@ class GroupHistoryCoordinator {
             !GroupMembershipHistory.sameMembership(merge.group, base))) {
       throw StateError('The group changed meanwhile; try again.');
     }
-    // An account that the previous record already holds is written with the
-    // boundary that record gave it and without the proof of its fold.
+    if (visibility != null && base.ownerDeviceId != me.deviceId) {
+      throw StateError('Only the group owner can change history visibility.');
+    }
+    final existing = replica.matchingProof(base);
+    if (existing != null) return existing;
+
+    // Only a new signed record needs the graph snapshot and its boundaries.
+    final unchanged = replica.membershipGuard();
+    final history = replica.membership;
     final snapshot = history.forNextRecord(base);
     if (fork && snapshot.membershipVersion != history.nextVersion) {
       throw StateError('The group changed meanwhile; try again.');
-    }
-    if (visibility != null && snapshot.ownerDeviceId != me.deviceId) {
-      throw StateError('Only the group owner can change history visibility.');
-    }
-    if (current != null &&
-        current.group.membershipVersion == snapshot.membershipVersion) {
-      // Someone else's record at this version is not the candidate's.
-      if ((snapshot.memberAccounts.isNotEmpty ||
-              current.group.memberAccounts.isNotEmpty) &&
-          !GroupMembershipHistory.sameMembership(
-            history.groupOf(current),
-            snapshot,
-          )) {
-        throw StateError('The group changed meanwhile; try again.');
-      }
-      return current.proof;
     }
     if (history.heads.isEmpty && snapshot.ownerDeviceId != me.deviceId) {
       return null;
@@ -596,9 +619,16 @@ class GroupHistoryCoordinator {
         );
       }
     }
-    final validateWrite = validateDecision == null
-        ? validatePublication
-        : checkDecision;
+    // Ordinary role and roster edits need the same live publication
+    // boundary as reviewed approvals, including during a pinned-list save.
+    void validateWrite() {
+      if (_closed || !unchanged()) {
+        throw StateError('The group changed meanwhile; try again.');
+      }
+      validatePublication?.call();
+      if (validateDecision != null) checkDecision();
+    }
+
     final proof = await _sign(
       replica.journal,
       groupId: snapshot.groupId,
@@ -632,16 +662,17 @@ class GroupHistoryCoordinator {
       proof,
       validateDecision: validateWrite,
     );
-    if ((validateDecision != null || merge != null) &&
-        result != GroupMembershipImport.accepted) {
-      throw StateError('This device decision could not be recorded.');
+    // A signature alone is not a commit. Missing lists or parents mean
+    // there is no corresponding journal record to project or distribute.
+    if (result != GroupMembershipImport.accepted) {
+      throw StateError('This group change could not be recorded.');
     }
     return proof;
   });
 
   /// Whether the signed membership of [id] has competing heads.
   Future<bool> hasConflict(String id) =>
-      _write(id, () async => (await _replica(id)).membership.hasConflict);
+      _write(id, () async => (await _replica(id)).hasMembershipConflict);
 
   /// Capture the signed fork and the owner's session before any signing.
   Future<GroupOwnerMerge?> ownerMerge(
@@ -707,9 +738,44 @@ class GroupHistoryCoordinator {
     return _closed ? null : replica.departureAuthority(deviceId, accountId);
   });
 
+  /// Publish only a current, fully reconstructed invitation. The visitor
+  /// uses the head synchronously under the same serialized writer.
+  Future<void> visitInvitation(
+    String id,
+    String invitation,
+    String? root,
+    String issuer,
+    GroupMemberProfile recipient,
+    String? accountKey,
+    void Function(GroupMembershipRecord head) visit,
+  ) => _write(id, () async {
+    final replica = await _replica(id);
+    if (_closed || (root != null && root != replica.rootId)) return;
+    final head = replica.invitationHead(
+      invitation,
+      recipient,
+      accountKey,
+      issuer: issuer,
+    );
+    if (head != null) visit(head);
+  });
+
   /// The current signed membership record of [id], if any.
   Future<GroupMembershipRecord?> currentMembership(String id) =>
-      _write(id, () async => (await _replica(id)).membership.current);
+      _write(id, () async => (await _replica(id)).currentRecord);
+
+  /// An imported proof may be valid yet belong to a superseded or revoked
+  /// branch. Keep a single verified head and its live device evidence pinned
+  /// across the asynchronous handoff to the controller. An explicit
+  /// [proofId] retrieves only that signed ancestor for a removal retry.
+  Future<({GroupMembershipRecord head, bool Function() current})?>
+  membershipPublication(String id, {String? proofId}) => _write(id, () async {
+    final replica = await _replica(id);
+    final head = replica.publishableHead(proofId: proofId);
+    if (_closed || head == null) return null;
+    final unchanged = replica.membershipGuard();
+    return (head: head, current: () => !_closed && unchanged());
+  });
 
   /// A pending device review must name the exact signed membership from
   /// which the displayed group was resolved.
@@ -733,7 +799,7 @@ class GroupHistoryCoordinator {
   ) => _write(id, () async {
     final replica = await _replica(id);
     if (_closed || replica.behind) return;
-    final head = replica.membership.current;
+    final head = replica.currentRecord;
     if (head != null) visit(head);
   });
 
@@ -756,6 +822,44 @@ class GroupHistoryCoordinator {
     return result;
   });
 
+  /// A queued write may cross a membership change after preparing the
+  /// signed roster, or a revocation while reading the journal. Keep the
+  /// exact proof and live device view until the append is dispatched.
+  void Function() _messagePublication(
+    GroupHistoryReplica replica,
+    GroupRecord snapshot,
+    String proof,
+  ) {
+    final id = snapshot.groupId;
+    final author = identity();
+    final view = viewFor?.call(id);
+    final current = replica.projectionAuthority(view);
+    if (current == null ||
+        !replica.hasCurrentHead(proof) ||
+        replica.localDeviceId != author.deviceId) {
+      throw StateError('The group membership changed.');
+    }
+    void check() {
+      if (_closed || !current() || !identical(view, viewFor?.call(id))) {
+        throw StateError('The group membership changed.');
+      }
+      final me = identity();
+      final live = group(id);
+      if (author.deviceId != me.deviceId ||
+          author.accountId != me.accountId ||
+          author.publicKeyBase64 != me.publicKeyBase64 ||
+          author.signingPublicKeyBase64 != me.signingPublicKeyBase64 ||
+          live.membershipVersion != snapshot.membershipVersion ||
+          live.localRemovedAt != null ||
+          !live.hasActiveMember(me.deviceId)) {
+        throw StateError('The group membership changed.');
+      }
+    }
+
+    check();
+    return check;
+  }
+
   /// [seenLamport]: the highest place this device has seen in the group
   /// from live messages not yet in its journal; the new event goes after
   /// it, so a reply orders after what it answers.
@@ -764,17 +868,18 @@ class GroupHistoryCoordinator {
     ChatMessage message, {
     int seenLamport = 0,
   }) async {
-    await prepareMembership(snapshot);
+    final membership = await prepareMembership(snapshot);
+    if (membership == null) {
+      throw StateError('Waiting for the owner’s signed membership history.');
+    }
     return _write(snapshot.groupId, () async {
       final replica = await _replica(snapshot.groupId);
-      final membership = replica.membership.current;
-      if (membership == null) {
-        throw StateError('Waiting for the owner’s signed membership history.');
-      }
+      final check = _messagePublication(replica, snapshot, membership.eventId);
       final existing = await replica.journal.sourceMessage(
         message.senderDeviceId,
         message.id,
       );
+      check();
       if (existing != null) {
         return existing;
       }
@@ -787,8 +892,9 @@ class GroupHistoryCoordinator {
       final event = await _sign(
         replica.journal,
         groupId: snapshot.groupId,
-        membershipId: membership.id,
+        membershipId: membership.eventId,
         kind: GroupEventKind.message,
+        beforeSign: check,
         seenLamport: seenLamport,
         payload: {
           'messageId': message.id,
@@ -806,7 +912,11 @@ class GroupHistoryCoordinator {
             'pollClosedCheckpoint': message.pollClosedCheckpoint,
         },
       );
-      await replica.importEvent(event, carrierDeviceId: identity().deviceId);
+      await replica.importEvent(
+        event,
+        carrierDeviceId: replica.localDeviceId,
+        validatePublication: check,
+      );
       return event;
     });
   }
@@ -935,6 +1045,72 @@ class GroupHistoryCoordinator {
     );
   }
 
+  /// Archive display, edits and reactions all see the same authorized
+  /// original and mutations, including changes by another account device.
+  Future<GroupMessageProjection?> _authorizedProjection(
+    GroupHistoryReplica replica,
+    GroupRecord snapshot,
+    GroupHistoryEvent original, {
+    bool requireMutation = false,
+  }) async {
+    final mutations = await _mutationsFor(replica, snapshot, original);
+    if (requireMutation && mutations.isEmpty) return null;
+    if (!await replica.canProject(original)) return null;
+    final permitted = <GroupHistoryEvent>[];
+    for (final mutation in mutations) {
+      if (await replica.canProject(mutation)) permitted.add(mutation);
+    }
+    return _reduce(replica, original, permitted);
+  }
+
+  Future<
+    ({
+      String membershipId,
+      GroupHistoryEvent original,
+      GroupMessageProjection projection,
+      void Function() check,
+    })
+  >
+  _prepareMutation(
+    GroupHistoryReplica replica,
+    GroupRecord snapshot,
+    ChatMessage message, {
+    required bool requireAuthor,
+  }) async {
+    final proof = replica.matchingProof(snapshot.signedView);
+    if (proof == null) throw StateError('Waiting for signed group history.');
+    final current = _messagePublication(replica, snapshot, proof.eventId);
+    void check() {
+      current();
+      if (requireAuthor &&
+          message.senderDeviceId != replica.localDeviceId &&
+          !_ownAccountSibling(
+            group(snapshot.groupId),
+            message.senderDeviceId,
+          )) {
+        throw StateError('The author is no longer on this account.');
+      }
+    }
+
+    check();
+    final original = await replica.journal.sourceMessage(
+      message.senderDeviceId,
+      message.id,
+    );
+    if (original == null) throw StateError('Waiting for signed group history.');
+    final projection = await _authorizedProjection(replica, snapshot, original);
+    check();
+    if (projection == null || projection.deleted) {
+      throw StateError('This message is no longer available.');
+    }
+    return (
+      membershipId: proof.eventId,
+      original: original,
+      projection: projection,
+      check: check,
+    );
+  }
+
   Future<void> mutateMessage(
     GroupRecord snapshot,
     ChatMessage message, {
@@ -961,40 +1137,30 @@ class GroupHistoryCoordinator {
       await recordOutgoing(snapshot, message);
     }
     await _write(snapshot.groupId, () async {
-      final current = group(snapshot.groupId);
-      if (current.localRemovedAt != null ||
-          !current.hasActiveMember(identity().deviceId)) {
-        throw StateError('You are no longer a member of this group.');
-      }
       final replica = await _replica(snapshot.groupId);
-      final original = await replica.journal.sourceMessage(
-        message.senderDeviceId,
-        message.id,
-      );
-      final membership = replica.membership.current;
-      if (original == null || membership == null) {
-        throw StateError('Waiting for signed group history.');
-      }
-      final projected = _reduce(
+      final change = await _prepareMutation(
         replica,
-        original,
-        await _mutationsFor(replica, current, original),
+        snapshot,
+        message,
+        requireAuthor: true,
       );
-      if (projected == null || projected.deleted) {
-        throw StateError('This message has already been deleted.');
-      }
       final mutation = await _sign(
         replica.journal,
         groupId: snapshot.groupId,
-        membershipId: membership.id,
+        membershipId: change.membershipId,
+        beforeSign: change.check,
         kind: delete ? GroupEventKind.deletion : GroupEventKind.edit,
         payload: {
-          'targetEventId': original.eventId,
+          'targetEventId': change.original.eventId,
           'changedAt': DateTime.now().toUtc().toIso8601String(),
           if (!delete) 'body': body!.trim(),
         },
       );
-      await replica.importEvent(mutation, carrierDeviceId: identity().deviceId);
+      await replica.importEvent(
+        mutation,
+        carrierDeviceId: replica.localDeviceId,
+        validatePublication: change.check,
+      );
     });
     await projectPage(snapshot.groupId);
   }
@@ -1017,45 +1183,38 @@ class GroupHistoryCoordinator {
     }
     await recordOutgoing(snapshot, message);
     await _write(snapshot.groupId, () async {
-      final current = group(snapshot.groupId);
-      if (current.localRemovedAt != null ||
-          !current.hasActiveMember(identity().deviceId)) {
-        throw StateError('You are no longer a member of this group.');
-      }
       final replica = await _replica(snapshot.groupId);
-      final original = await replica.journal.sourceMessage(
-        message.senderDeviceId,
-        message.id,
-      );
-      final membership = replica.membership.current;
-      if (original == null || membership == null) {
-        throw StateError('Waiting for signed group history.');
-      }
-      final projection = _reduce(
+      final change = await _prepareMutation(
         replica,
-        original,
-        await replica.journal.messageMutations(original),
+        snapshot,
+        message,
+        requireAuthor: false,
       );
       // One reaction per account: it is mine if any of my devices set it.
       final mine = {
-        identity().deviceId,
-        ..._siblingIds(current, identity().deviceId),
+        replica.localDeviceId,
+        ..._siblingIds(group(snapshot.groupId), replica.localDeviceId),
       };
       final active =
-          projection?.reactions[trimmed]?.any(mine.contains) ?? false;
+          change.projection.reactions[trimmed]?.any(mine.contains) ?? false;
       final reaction = await _sign(
         replica.journal,
         groupId: snapshot.groupId,
-        membershipId: membership.id,
+        membershipId: change.membershipId,
+        beforeSign: change.check,
         kind: GroupEventKind.reaction,
         payload: {
-          'targetEventId': original.eventId,
+          'targetEventId': change.original.eventId,
           'changedAt': DateTime.now().toUtc().toIso8601String(),
           'emoji': trimmed,
           'active': !active,
         },
       );
-      await replica.importEvent(reaction, carrierDeviceId: identity().deviceId);
+      await replica.importEvent(
+        reaction,
+        carrierDeviceId: replica.localDeviceId,
+        validatePublication: change.check,
+      );
     });
     await projectPage(snapshot.groupId);
   }
@@ -1145,7 +1304,11 @@ class GroupHistoryCoordinator {
         final replica = await _replica(id);
         // A missing retained list forbids signing. The authenticated pull
         // itself is how we recover that list after an interrupted save.
-        if (!replica.behind) await prepareMembership(snapshot);
+        // The peer may already have the owner's resolution. Do not try to
+        // sign the local projection while the effective heads disagree.
+        if (!replica.behind && !replica.hasMembershipConflict) {
+          await prepareMembership(snapshot);
+        }
         final count = await replica.pullFrom(
           _wire(id).remote(peer),
           carrierDeviceId: peer,
@@ -1244,15 +1407,12 @@ class GroupHistoryCoordinator {
     final view = viewFor?.call(id);
     final current = replica.projectionAuthority(view);
     if (current == null) return;
-    final mutations = await _mutationsFor(replica, group(id), original);
-    if (requireMutation && mutations.isEmpty) return;
-    if (!await replica.canProject(original)) return;
-    final permitted = <GroupHistoryEvent>[];
-    for (final mutation in mutations) {
-      if (await replica.canProject(mutation)) {
-        permitted.add(mutation);
-      }
-    }
+    final projection = await _authorizedProjection(
+      replica,
+      group(id),
+      original,
+      requireMutation: requireMutation,
+    );
     if (_closed ||
         !current() ||
         !identical(viewFor?.call(id), view) ||
@@ -1264,7 +1424,6 @@ class GroupHistoryCoordinator {
         !latest.hasActiveMember(replica.localDeviceId)) {
       return;
     }
-    final projection = _reduce(replica, original, permitted);
     if (projection != null) {
       onMessage(id, projection);
     }

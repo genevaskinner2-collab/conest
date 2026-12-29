@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../messenger_controller.dart';
+import '../sync/quota.dart' show SyncQuotaUsage;
 import '../transfer/own_device_sync_policy.dart';
 import 'route_visibility.dart';
 
@@ -158,6 +159,8 @@ Widget _snapshot(
         if (history.allowed) Text(strings.devicesSyncHistorySpeed(speed)),
         if (restriction != null) Text(restriction),
         if (metered) Text(strings.devicesSyncMetered),
+        const SizedBox(height: 12),
+        _DailyUsage(status.quota),
         for (var i = 0; i < status.peers.length; i++) ...[
           const SizedBox(height: 12),
           Text(
@@ -194,4 +197,90 @@ Widget _snapshot(
       close,
     ],
   );
+}
+
+class _DailyUsage extends StatelessWidget {
+  const _DailyUsage(this.sample);
+  final SyncQuotaUsage? sample;
+
+  // Keep the last byte visible near a limit. Rounding MiB can make a
+  // partially used budget look exhausted or an active one look unused.
+  String _size(int value) {
+    if (value == 0) return '0 B';
+    if (value % (1 << 20) == 0) return '${value >> 20} MiB';
+    if (value % 1024 == 0) return '${value >> 10} KiB';
+    return '$value B';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = l10nOf(context);
+    final data = sample;
+    final history =
+        '${strings.contentClassHistory} · ${strings.uiContactsB0DD61}';
+    if (data == null) {
+      return Row(
+        key: const ValueKey('linked-usage-locked'),
+        children: [
+          const Icon(Icons.lock_outline, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '$history · ${strings.autoMediaFiles} · ${strings.uiUnavailable2C9C1F}',
+            ),
+          ),
+        ],
+      );
+    }
+    final day = DateTime.fromMillisecondsSinceEpoch(
+      data.day * Duration.millisecondsPerDay,
+      isUtc: true,
+    ).toIso8601String().split('T').first;
+    final theme = Theme.of(context);
+    Widget usage(String label, int used, int? limit) {
+      final full = limit != null && used >= limit;
+      return Wrap(
+        spacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (full)
+            Icon(
+              Icons.pause_circle_outline,
+              size: 16,
+              color: theme.colorScheme.error,
+            ),
+          Text(label),
+          Text(
+            limit == null ? _size(used) : '${_size(used)} / ${_size(limit)}',
+            textDirection: TextDirection.ltr,
+            style: full ? TextStyle(color: theme.colorScheme.error) : null,
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      key: const ValueKey('linked-usage'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$day UTC',
+          textDirection: TextDirection.ltr,
+          style: theme.textTheme.labelSmall,
+        ),
+        Text(history, style: theme.textTheme.titleSmall),
+        usage(
+          strings.uiReceived38428A,
+          data.receivedHistory,
+          data.historyLimit,
+        ),
+        usage(strings.uiSent27E770, data.sentHistory, data.historyLimit),
+        const SizedBox(height: 4),
+        Text(strings.autoMediaFiles, style: theme.textTheme.titleSmall),
+        usage(strings.uiReceived38428A, data.receivedFile, data.fileLimit),
+        usage(strings.uiSent27E770, data.sentFile, data.fileLimit),
+      ],
+    );
+  }
 }

@@ -366,3 +366,302 @@ mod read_tests {
         assert_eq!(record_read(&mut rows, count + 1, [0, 0]), None);
     }
 }
+
+/// Retry intervals apply to one recipient, never the aggregate state of a
+/// group row. Only a recipient with positive delivery evidence can help.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextRetry {
+    Hold,
+    Send,
+    Assist,
+}
+
+pub fn text_retry(
+    state: u8,
+    attempts: i64,
+    elapsed_us: i64,
+    handed_off: bool,
+    force: bool,
+) -> Option<TextRetry> {
+    use TextRetry::*;
+    if attempts < 0 {
+        return None;
+    }
+    // Same state codes as the conversation delivery ABI.
+    let (base, cap) = match state {
+        0 => (5, 60),
+        1 | 2 if handed_off && attempts <= 1 => (8, 300),
+        1 | 2 => (15, 300),
+        3 | 4 => return Some(Assist),
+        5 | 6 => return Some(Hold),
+        _ => return None,
+    };
+    let seconds = (base << (attempts - 1).clamp(0, 6)).min(cap);
+    Some(if force || elapsed_us >= i64::from(seconds) * 1_000_000 {
+        Send
+    } else {
+        Hold
+    })
+}
+
+/// A repeated copy of the exact ciphertext may have arrived via a route
+/// the last receipt omitted. Pace known routes, collect new ones together
+/// and bound the number of timers even during a route change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DuplicateReceipt {
+    Hold,
+    Send,
+    Pending,
+    Defer,
+    Saver,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DuplicateArrival {
+    pub last_us: Option<i64>,
+    pub unreported: bool,
+    pub new_copy: bool,
+    pub pending: bool,
+    pub saver: bool,
+    pub timers: u16,
+}
+
+impl DuplicateArrival {
+    pub fn plan(self) -> Option<DuplicateReceipt> {
+        use DuplicateReceipt::*;
+        if self.timers > 256
+            || (self.pending && self.timers == 0)
+            || (self.new_copy && !self.unreported)
+        {
+            return None;
+        }
+        Some(
+            if !self.unreported && self.last_us.is_some_and(|us| us < 10_000_000) {
+                Hold
+            } else if self.pending {
+                Pending
+            } else if !self.new_copy || self.timers == 256 {
+                Send
+            } else if self.saver {
+                Saver
+            } else {
+                Defer
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn per_peer_backoff_caps_before_time_conversion() {
+        use TextRetry::*;
+        for (state, attempts, route, seconds) in [
+            (0, 0, true, 5),
+            (0, 2, true, 10),
+            (0, 5, true, 60),
+            (1, 0, false, 15),
+            (1, 1, true, 8),
+            (2, 1, true, 8),
+            (2, 2, true, 30),
+            (2, i64::MAX, true, 300),
+        ] {
+            let at = seconds * 1_000_000;
+            assert_eq!(
+                text_retry(state, attempts, at - 1, route, false),
+                Some(Hold)
+            );
+            assert_eq!(text_retry(state, attempts, at, route, false), Some(Send));
+            assert_eq!(text_retry(state, attempts, -1, route, true), Some(Send));
+        }
+    }
+
+    #[test]
+    fn force_never_resurrects_final_states_or_recruits_unproven_peers() {
+        for force in [true, false] {
+            for state in 3..=6 {
+                let expected = if state < 5 {
+                    TextRetry::Assist
+                } else {
+                    TextRetry::Hold
+                };
+                assert_eq!(text_retry(state, 1, i64::MAX, true, force), Some(expected));
+            }
+        }
+        assert_eq!(text_retry(7, 0, 0, false, true), None);
+        assert_eq!(text_retry(0, -1, 0, true, true), None);
+    }
+
+    #[test]
+    fn unreported_routes_coalesce_inside_the_duplicate_window() {
+        use DuplicateReceipt::*;
+        let mut row = DuplicateArrival {
+            last_us: Some(-1),
+            unreported: false,
+            new_copy: false,
+            pending: false,
+            saver: false,
+            timers: 0,
+        };
+        assert_eq!(row.plan(), Some(Hold));
+        row.last_us = Some(10_000_000);
+        assert_eq!(row.plan(), Some(Send));
+        row.last_us = Some(0);
+        row.unreported = true;
+        assert_eq!(row.plan(), Some(Send));
+        row.new_copy = true;
+        assert_eq!(row.plan(), Some(Defer));
+        row.saver = true;
+        assert_eq!(row.plan(), Some(Saver));
+        row.pending = true;
+        assert_eq!(row.plan(), None);
+        row.timers = 256;
+        assert_eq!(row.plan(), Some(Pending));
+        row.pending = false;
+        assert_eq!(row.plan(), Some(Send));
+        row.timers = 257;
+        assert_eq!(row.plan(), None);
+    }
+}
+
+/// A removed member may receive only the departure they were owed. A
+/// legacy ticket without a proof id cannot follow later roster changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MembershipAction {
+    Hold,
+    Retire,
+    Current,
+    SignedDeparture,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MembershipTicket {
+    pub queued_version: i64,
+    pub live_version: Option<i64>,
+    pub attempts: i64,
+    pub elapsed_us: i64,
+    pub active: bool,
+    pub departing: bool,
+    pub pinned: bool,
+    pub blocked: bool,
+    pub force: bool,
+}
+
+impl MembershipTicket {
+    pub fn plan(self) -> Option<MembershipAction> {
+        use MembershipAction::*;
+        if self.attempts < 0 || self.queued_version < 0 || (self.active && self.departing) {
+            return None;
+        }
+        let Some(live) = self.live_version else {
+            return Some(Retire);
+        };
+        if live < self.queued_version {
+            return Some(Hold);
+        }
+        if !self.active && (!self.departing || !self.pinned && live != self.queued_version) {
+            return Some(Retire);
+        }
+        let minimum_us = if self.attempts <= 1 {
+            5_000_000
+        } else {
+            15_000_000
+        };
+        Some(
+            if self.blocked || self.attempts >= 50 || (!self.force && self.elapsed_us < minimum_us)
+            {
+                Hold
+            } else if self.departing && self.pinned {
+                SignedDeparture
+            } else {
+                Current
+            },
+        )
+    }
+}
+
+/// A receipt must refer to the current send. Fresh updates of the same
+/// membership version may carry a profile refresh with a new message id.
+pub fn membership_change(previous: Option<i64>, incoming: i64, ack: bool, exact: bool) -> bool {
+    if incoming < 0 || previous.is_some_and(|version| version < 0) {
+        return false;
+    }
+    if ack {
+        exact && previous == Some(incoming)
+    } else {
+        previous.is_none_or(|version| incoming >= version)
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::{MembershipAction::*, MembershipTicket, membership_change};
+
+    fn ticket() -> MembershipTicket {
+        MembershipTicket {
+            queued_version: 2,
+            live_version: Some(2),
+            attempts: 1,
+            elapsed_us: 5_000_000,
+            active: true,
+            departing: false,
+            pinned: false,
+            blocked: false,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn only_a_current_member_can_receive_a_newer_roster() {
+        let mut row = ticket();
+        row.live_version = Some(3);
+        assert_eq!(row.plan(), Some(Current));
+        row.active = false;
+        row.departing = true;
+        assert_eq!(row.plan(), Some(Retire));
+        row.live_version = Some(2);
+        assert_eq!(row.plan(), Some(Current));
+        row.pinned = true;
+        assert_eq!(row.plan(), Some(SignedDeparture));
+        row.live_version = Some(3);
+        assert_eq!(row.plan(), Some(SignedDeparture));
+        row.live_version = Some(1);
+        assert_eq!(row.plan(), Some(Hold));
+        row.live_version = None;
+        assert_eq!(row.plan(), Some(Retire));
+    }
+
+    #[test]
+    fn force_never_resurrects_a_retired_or_blocked_grant() {
+        let mut row = ticket();
+        row.elapsed_us -= 1;
+        assert_eq!(row.plan(), Some(Hold));
+        row.attempts = 2;
+        row.elapsed_us = 14_999_999;
+        assert_eq!(row.plan(), Some(Hold));
+        row.elapsed_us += 1;
+        assert_eq!(row.plan(), Some(Current));
+        row.force = true;
+        row.elapsed_us = -1;
+        assert_eq!(row.plan(), Some(Current));
+        row.blocked = true;
+        assert_eq!(row.plan(), Some(Hold));
+        row.blocked = false;
+        row.attempts = 50;
+        assert_eq!(row.plan(), Some(Hold));
+        row.active = false;
+        assert_eq!(row.plan(), Some(Retire));
+    }
+
+    #[test]
+    fn stopped_send_cannot_remove_a_replacement() {
+        assert!(membership_change(None, 1, false, false));
+        assert!(membership_change(Some(2), 2, false, false));
+        assert!(!membership_change(Some(3), 2, false, false));
+        assert!(!membership_change(Some(2), 2, true, false));
+        assert!(!membership_change(Some(3), 2, true, true));
+        assert!(membership_change(Some(3), 3, true, true));
+    }
+}

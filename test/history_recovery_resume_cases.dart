@@ -17,6 +17,46 @@ void registerHistoryRecoveryResumeCases(
 ) {
   const day = Duration(days: 1);
   const tick = Duration(microseconds: 1);
+  for (final (scenario, delay, active, retries) in [
+    ('before timeout', MessengerController.historyAskTimeout - const Duration(seconds: 1), 2, 0),
+    ('at timeout', MessengerController.historyAskTimeout, 2, 2),
+    ('at expiry', day, 0, 0),
+  ]) {
+    test('M33 client-only history recovery $scenario', () async {
+      final vault = _MemoryVaultStore();
+      var now = DateTime.now().toUtc();
+      final (alice, _, phone, network, relay, _) = await linkedPair(
+        aliceVault: vault,
+        syncClock: () => now,
+      );
+      await idleHistory(alice, phone);
+      final a = alice.identity!;
+      final b = phone.identity!;
+      network.blockedPairs.addAll([
+        (a.irohEndpointId!, b.irohEndpointId!),
+        (b.irohEndpointId!, a.irohEndpointId!),
+      ]);
+      relay.shouldFailStore = (_, _, _, target, _) => target == b.deviceId;
+      alice.askHistoryForTesting(b.deviceId);
+      expect(alice.ownSyncStatus().peers.single.asked, 2);
+      final sent = alice.historyAsksForTesting;
+      await alice.setAppMode(AppMode.matrixOnly);
+      now = now.add(delay);
+      alice.expireHistoryAsksForTesting(b.deviceId);
+      expect(alice.historyAsksForTesting, sent);
+      expect(alice.ownSyncStatus().peers.single.asked, 2);
+      await alice.flushPendingChanges();
+      final record = (await vault.load()).historyRecovery.single;
+      expect(record['at'], now.subtract(delay).microsecondsSinceEpoch);
+      for (final request in (record['active'] as List).cast<Map>()) {
+        expect(request['attempt'], 1);
+      }
+      await alice.setAppMode(AppMode.conest);
+      expect(alice.ownSyncStatus().peers.single.asked, active);
+      expect(alice.historyAsksForTesting, sent + retries);
+    });
+  }
+
   for (final (scenario, delay, expected, issued) in [
     ('in flight', tick, 2, 0),
     ('before expiry', day - tick, 2, 2),

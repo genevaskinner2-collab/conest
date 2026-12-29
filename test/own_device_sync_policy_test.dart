@@ -125,6 +125,25 @@ void main() {
     expect(pacer.reserve(1 << 30, null), Duration.zero);
   });
 
+  test('busy retries leave the fresh page and each other uncharged', () {
+    var now = DateTime.utc(2026);
+    final pacer = SyncPacer(now: () => now);
+    const rate = 256 << 10;
+    expect(pacer.reserve(rate, rate), Duration.zero);
+    for (var i = 0; i < 32; i++) {
+      expect(pacer.tryNow(rate, rate), const Duration(seconds: 1));
+    }
+    now = now.add(const Duration(milliseconds: 750));
+    expect(pacer.tryNow(rate, rate), const Duration(milliseconds: 250));
+    expect(pacer.tryNow(rate, null), Duration.zero);
+    expect(pacer.tryNow(rate, 0), isNull);
+    now = now.add(const Duration(milliseconds: 250));
+    expect(pacer.tryNow(rate ~/ 2, rate), Duration.zero);
+    expect(pacer.reserve(rate, rate), const Duration(milliseconds: 500));
+    pacer.clear();
+    expect(pacer.tryNow(rate, rate), Duration.zero);
+  });
+
   test('clock correction leaves only unpaid time and a new profile starts idle', () {
     var now = DateTime.utc(2026, 9, 20, 15);
     final pacer = SyncPacer(now: () => now);

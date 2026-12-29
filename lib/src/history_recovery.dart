@@ -111,7 +111,10 @@ extension _HistoryRecovery on MessengerController {
             'chat': chat,
             'subject': ask.binding,
             if (ask.excluded case final ids?) 'excluded': ids.toList(growable: false),
-            if (next == null && !ask.resume) 'rid': ?ask.requestId,
+            if (next == null && !ask.resume) ...{
+              'rid': ?ask.requestId,
+              'windowDays': ?ask.windowDays,
+            },
             'generation': ask.generation,
             'attempt': next == null ? ask.tries : 1,
             'at': time,
@@ -152,7 +155,7 @@ extension _HistoryRecovery on MessengerController {
     }
     final profile = _contactApprovalOwner;
     final now = _now().toUtc();
-    final permitted = _historySyncPermission.allowed;
+    final permitted = conestActive && _historySyncPermission.allowed;
     if (profile == null ||
         !identical(profile, _contactApprovalOwner) ||
         _historyInactive) {
@@ -221,6 +224,9 @@ extension _HistoryRecovery on MessengerController {
         final raw = entry['cursor'];
         if (chat is! String ||
             !_canRequestHistory(chat, peer) ||
+            !_validHistoryWindow(peer, entry) ||
+            (entry.containsKey('windowDays') &&
+                entry['windowDays'] != _requestedHistoryDays(peer, chat)) ||
             duplicateChats.contains(chat) ||
             generation is! int ||
             tries is! int ||
@@ -268,6 +274,7 @@ extension _HistoryRecovery on MessengerController {
           _historyCore.nextGeneration(),
           binding,
           request as String?,
+          entry['windowDays'] as int?,
         )
           ..excluded = excluded
           ..resume = entry['issue'] == true;
@@ -295,9 +302,32 @@ extension _HistoryRecovery on MessengerController {
     _resumeHistoryRecovery(justChecked: permitted);
   }
 
+  // The same admission rules apply after a client-only interval and a
+  // process restart. Preserve each attempt's original age, even when the
+  // user switches between several client-only modes before returning.
+  void _suspendHistoryRecovery() {
+    _cancelHistoryWaits();
+    for (final timer in _historyTimers.values) {
+      timer.cancel();
+    }
+    _historyTimers.clear();
+    for (final entry in _historyAskedAt.entries) {
+      final slots = entry.value;
+      if (slots.isEmpty) continue;
+      _recoveringHistory.putIfAbsent(
+        entry.key,
+        () => slots.values.map((turn) => turn.sentAt.microsecondsSinceEpoch).reduce(max),
+      );
+    }
+  }
+
+  bool _historyTurnAvailable(String peer) =>
+      conestActive && !_historyInactive && !_recoveringHistory.containsKey(peer);
+
   void _resumeHistoryRecovery({bool justChecked = false}) {
     final profile = _contactApprovalOwner;
     if (_recoveringHistory.isEmpty ||
+        !conestActive ||
         _historyInactive ||
         profile == null ||
         !_historySyncPermission.allowed) {
@@ -311,7 +341,8 @@ extension _HistoryRecovery on MessengerController {
       final now = justChecked ? null : _now().microsecondsSinceEpoch;
       // The clock or touch check may have cancelled this restore and
       // installed a fresh run for the same peer.
-      if (_historyInactive ||
+      if (!conestActive ||
+          _historyInactive ||
           !identical(profile, _contactApprovalOwner) ||
           !identical(slots, _historyAskedAt[peer]) ||
           _recoveringHistory[peer] != issued) {

@@ -147,6 +147,103 @@ pub fn delivery(
     }
 }
 
+/// Choose one evictable chat without sorting or allocating another list.
+/// Rows are chat id, main order, flags (1 unsent draft, 2 active request).
+/// The first row wins exact ties. A draft cannot be reloaded from TDLib.
+pub fn eviction(rows: &[[i64; 3]]) -> Option<usize> {
+    if rows.len() > MAX_CHATS {
+        return None;
+    }
+    let mut victim = None;
+    for (index, &[_id, order, flags]) in rows.iter().enumerate() {
+        if !(0..=3).contains(&flags) {
+            return None;
+        }
+        let key = (flags & 1, flags & 2, order, index);
+        if victim.is_none_or(|old| key < old) {
+            victim = Some(key);
+        }
+    }
+    victim.map(|(_, _, _, i)| i)
+}
+
+pub const MAX_SCHEDULED: usize = 256;
+
+/// One TDLib scheduled-message snapshot. Rows are message id, date (zero
+/// for online delivery), and flags for this sender, text, fixed date,
+/// recurrence, grouped sends, paid/managed content and local send state.
+/// Output is chronological, with bit 16 allowing an explicit time change.
+pub fn schedule(rows: &[[i64; 3]], now: i64, out: &mut [u32]) -> Option<usize> {
+    if rows.len() > MAX_SCHEDULED || out.len() < rows.len() || !(1..=i32::MAX as i64).contains(&now)
+    {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    let order = &mut out[..rows.len()];
+    for (i, &[id, at, flags]) in rows.iter().enumerate() {
+        if !(1..=MAX_USER).contains(&id)
+            || !ids.insert(id)
+            || !(0..=i32::MAX as i64).contains(&at)
+            || !(0..=127).contains(&flags)
+            || (flags & 4 != 0 && at == 0)
+        {
+            return None;
+        }
+        let editable = flags == 7 && at > now;
+        order[i] = i as u32 | (u32::from(editable) << 16);
+    }
+    order.sort_unstable_by_key(|&slot| {
+        let [id, at, _] = rows[(slot & 0xffff) as usize];
+        (at == 0, at, id)
+    });
+    Some(order.len())
+}
+
+/// Fold chat defaults, the current actor's role and personal restrictions.
+/// Low bits are basic, photo, video, document, voice, audio, sticker. Bit 7
+/// permits reactions independently of posting. Role 5 is the non-admin
+/// default before a group role lookup and for direct chats.
+pub fn posting(defaults: u8, role: u8, personal: u8, channel: bool, publisher: bool) -> u8 {
+    let candidate = match role {
+        1 | 5 => defaults,
+        2 => defaults & personal,
+        3 | 4 => u8::MAX,
+        _ => return 0,
+    };
+    if channel && !(role == 4 || (role == 3 && publisher)) {
+        return candidate & defaults & 128;
+    }
+    if candidate & 1 == 0 {
+        candidate & 128
+    } else {
+        candidate
+    }
+}
+
+/// A direct chat's TDLib outbox watermark and eligible bubble indicator.
+/// Flags encode matching direct peer, outgoing, sent, scheduled,
+/// self-destructing and deleted, respectively. Unknown flags suppress UI.
+pub fn outbox(prior: i64, marker: i64, message: i64, flags: u8) -> (i64, u8) {
+    let old = if (0..=MAX_USER).contains(&prior) {
+        prior
+    } else {
+        0
+    };
+    let next = if (old..=MAX_USER).contains(&marker) {
+        marker
+    } else {
+        old
+    };
+    let status = if flags != 0b111 || !(1..=MAX_USER).contains(&message) {
+        0
+    } else if message <= next {
+        2
+    } else {
+        1
+    };
+    (next, status)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 pub enum InboxChange {
@@ -283,6 +380,65 @@ pub fn bridge(
     Some(order.len())
 }
 
+/// A single basic-group add can explicitly request no forwarded history.
+/// Supergroups support up to 20 users per operation. The caller must
+/// obtain both group defaults and the current viewer's fresh status.
+pub fn invite_limit(supergroup: bool, role: u8, defaults: bool, individual: bool) -> u8 {
+    match role {
+        1 if defaults => {}
+        2 if defaults && individual => {}
+        3 if individual => {}
+        4 => {}
+        _ => return 0,
+    }
+    if supergroup { 20 } else { 1 }
+}
+
+pub const MAX_MEMBERS: usize = 200;
+
+/// Project TDLib member search results without admitting departed members,
+/// anonymous chat senders or the viewer as private dialog destinations.
+/// Roles: 1 member, 2 restricted member, 3 administrator, 4 owner.
+/// Disagreeing rows for the same identity invalidate the result.
+pub fn members(
+    actor: i64,
+    viewer: u8,
+    channel: bool,
+    rows: &[[i64; 2]],
+    out: &mut [u32],
+) -> Option<usize> {
+    if !(1..=MAX_USER).contains(&actor)
+        || !(1..=4).contains(&viewer)
+        || (channel && viewer < 3)
+        || rows.len() > MAX_MEMBERS
+        || out.len() < rows.len()
+    {
+        return None;
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    let mut length = 0;
+    for (index, &[id, role]) in rows.iter().enumerate() {
+        if !(1..=MAX_USER).contains(&id) {
+            continue;
+        }
+        if id == actor && role != i64::from(viewer) {
+            return None;
+        }
+        if let Some(previous) = seen.insert(id, role) {
+            if previous != role {
+                return None;
+            }
+            continue;
+        }
+        if id == actor || !(1..=4).contains(&role) {
+            continue;
+        }
+        out[length] = index as u32;
+        length += 1;
+    }
+    Some(length)
+}
+
 pub const NOTICE_LIMIT: usize = 256;
 
 /// Two bounded queues for a single login. Newest entries come first. The
@@ -401,6 +557,140 @@ pub fn photo(rows: &[[i64; 4]]) -> Option<usize> {
         .map(|(_, _, i)| i)
 }
 
+pub const MAX_MOVIE_BYTES: usize = 4 * 1024 * 1024;
+
+fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn be64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+struct MovieBoxes(usize);
+
+impl MovieBoxes {
+    fn next<'a>(&mut self, data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        self.0 = self.0.checked_sub(1)?;
+        let (header, end) = match be32(data, 0)? {
+            0 => (8, data.len()),
+            1 => (16, usize::try_from(be64(data, 8)?).ok()?),
+            n => (8, n as usize),
+        };
+        let kind = data.get(4..8)?;
+        let body = data.get(header..end)?;
+        *data = data.get(end..)?;
+        Some((kind, body))
+    }
+
+    fn handler<'a>(&mut self, mut media: &'a [u8]) -> Option<&'a [u8]> {
+        let mut handler = None;
+        while !media.is_empty() {
+            let (kind, body) = self.next(&mut media)?;
+            if kind == b"hdlr" && handler.replace(body.get(8..12)?).is_some() {
+                return None;
+            }
+        }
+        handler
+    }
+
+    fn track<'a>(&mut self, mut track: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let mut header = None;
+        let mut handler = None;
+        while !track.is_empty() {
+            let (kind, body) = self.next(&mut track)?;
+            match kind {
+                b"tkhd" if header.replace(body).is_some() => return None,
+                b"mdia" if handler.replace(self.handler(body)?).is_some() => return None,
+                _ => {}
+            }
+        }
+        Some((header?, handler?))
+    }
+}
+
+fn movie_seconds(bytes: &[u8]) -> Option<u32> {
+    let (at, ticks) = match bytes.first()? {
+        0 if bytes.len() >= 100 => {
+            let ticks = be32(bytes, 16)?;
+            if ticks == u32::MAX {
+                return None;
+            }
+            (12, u64::from(ticks))
+        }
+        1 if bytes.len() >= 112 => (20, be64(bytes, 24)?),
+        _ => return None,
+    };
+    let scale = u64::from(be32(bytes, at)?);
+    if scale == 0 || ticks == 0 {
+        return None;
+    }
+    let seconds = ticks.div_ceil(scale);
+    (seconds <= i32::MAX as u64).then_some(seconds as u32)
+}
+
+fn movie_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    let at = match bytes.first()? {
+        0 => 40,
+        1 => 52,
+        _ => return None,
+    };
+    let width = be32(bytes, at + 36)?;
+    let height = be32(bytes, at + 40)?;
+    if (width | height) & 0xffff != 0 {
+        return None;
+    }
+    let (w, h) = (width >> 16, height >> 16);
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 40_000_000 {
+        return None;
+    }
+    // ISO tkhd transformations use 16.16 fixed-point scale and 2.30
+    // perspective. Accept orthogonal rotations only, ignoring translation.
+    if be32(bytes, at + 8)? != 0 || be32(bytes, at + 20)? != 0 || be32(bytes, at + 32)? != 1 << 30 {
+        return None;
+    }
+    let a = be32(bytes, at)? as i32;
+    let b = be32(bytes, at + 4)? as i32;
+    let c = be32(bytes, at + 12)? as i32;
+    let d = be32(bytes, at + 16)? as i32;
+    match (a, b, c, d) {
+        (65536, 0, 0, 65536) | (-65536, 0, 0, -65536) => Some([w, h]),
+        (0, 65536, -65536, 0) | (0, -65536, 65536, 0) => Some([h, w]),
+        _ => None,
+    }
+}
+
+/// Read a bounded, unfragmented MP4 moov payload. Return whole seconds
+/// rounded up and the single enabled video track's displayed dimensions.
+/// Samples, external references and codec configuration are never opened.
+pub fn video(mut movie: &[u8]) -> Option<[u32; 3]> {
+    if movie.len() > MAX_MOVIE_BYTES {
+        return None;
+    }
+    let mut boxes = MovieBoxes(2048);
+    let mut seconds = None;
+    let mut dimensions = None;
+    while !movie.is_empty() {
+        let (kind, body) = boxes.next(&mut movie)?;
+        match kind {
+            b"mvex" => return None,
+            b"mvhd" if seconds.replace(movie_seconds(body)?).is_some() => return None,
+            b"trak" => {
+                let (header, handler) = boxes.track(body)?;
+                if handler == b"vide"
+                    && header.get(3)? & 1 == 1
+                    && dimensions.replace(movie_dimensions(header)?).is_some()
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let [width, height] = dimensions?;
+    Some([seconds?, width, height])
+}
+
 pub const MAX_RULE_UNITS: usize = 65_536;
 const MAX_PATTERN: usize = 200;
 
@@ -422,33 +712,97 @@ fn take_literal<'a>(input: &mut &'a [u16], empty: bool) -> Option<&'a [u16]> {
     Some(word)
 }
 
-/// Non-overlapping literal occurrences, linear even for repeated prefixes.
-fn matches<'a>(text: &'a [u16], needle: &'a [u16]) -> impl Iterator<Item = usize> + 'a {
-    let mut prefix = [0; MAX_PATTERN];
-    let mut matched = 0;
-    for i in 1..needle.len() {
-        while matched > 0 && needle[i] != needle[matched] {
-            matched = prefix[matched - 1];
+pub const MAX_SEARCH_UNITS: usize = 131_072;
+const MAX_QUERY: usize = 512;
+
+/// Prefix table for a folded query, reused for all fields in a search page.
+struct Literal<'a> {
+    needle: &'a [u16],
+    prefix: [u16; MAX_QUERY],
+}
+
+impl<'a> Literal<'a> {
+    fn new(needle: &'a [u16]) -> Self {
+        debug_assert!(!needle.is_empty() && needle.len() <= MAX_QUERY);
+        let mut prefix = [0; MAX_QUERY];
+        let mut matched = 0;
+        for i in 1..needle.len() {
+            while matched > 0 && needle[i] != needle[matched] {
+                matched = prefix[matched - 1] as usize;
+            }
+            if needle[matched] == needle[i] {
+                matched += 1;
+            }
+            prefix[i] = matched as u16;
         }
-        if needle[matched] == needle[i] {
-            matched += 1;
-        }
-        prefix[i] = matched;
+        Self { needle, prefix }
     }
-    matched = 0;
-    text.iter().enumerate().filter_map(move |(i, &ch)| {
-        while matched > 0 && ch != needle[matched] {
-            matched = prefix[matched - 1];
-        }
-        if ch == needle[matched] {
-            matched += 1;
-        }
-        if matched != needle.len() {
+
+    /// Non-overlapping literal occurrences, linear even for repeated prefixes.
+    fn matches<'b>(&'b self, text: &'b [u16]) -> impl Iterator<Item = usize> + 'b {
+        let mut matched = 0;
+        text.iter().enumerate().filter_map(move |(i, &ch)| {
+            while matched > 0 && ch != self.needle[matched] {
+                matched = self.prefix[matched - 1] as usize;
+            }
+            if ch == self.needle[matched] {
+                matched += 1;
+            }
+            if matched != self.needle.len() {
+                return None;
+            }
+            matched = 0;
+            Some(i + 1 - self.needle.len())
+        })
+    }
+}
+
+/// Search at most 32 visible rows. Each record has media kind (2-6, or 0
+/// for other), outgoing bit 3, text and filename lengths, then both fields.
+/// A hit cannot cross a field or row boundary. The host owns case folding.
+pub fn search(input: &[u16], query: usize, count: usize, filter: u8) -> Option<u32> {
+    if input.len() > MAX_SEARCH_UNITS
+        || query > MAX_QUERY
+        || query > input.len()
+        || !(1..=32).contains(&count)
+        || filter > 6
+    {
+        return None;
+    }
+    let (needle, mut rest) = input.split_at(query);
+    let matcher = (!needle.is_empty()).then(|| Literal::new(needle));
+    let mut result = 0;
+    for index in 0..count {
+        let &[flags, body, name, ref tail @ ..] = rest else {
+            return None;
+        };
+        let kind = flags & 7;
+        if flags > 15 || kind == 1 || kind == 7 {
             return None;
         }
-        matched = 0;
-        Some(i + 1 - needle.len())
-    })
+        let size = body as usize + name as usize;
+        if size > tail.len() {
+            return None;
+        }
+        let (fields, next) = tail.split_at(size);
+        rest = next;
+        let included = match filter {
+            0 => true,
+            1 => flags & 8 != 0,
+            value => u16::from(value) == kind,
+        };
+        if !included {
+            continue;
+        }
+        let (text, file) = fields.split_at(body as usize);
+        if matcher
+            .as_ref()
+            .is_none_or(|m| m.matches(text).next().is_some() || m.matches(file).next().is_some())
+        {
+            result |= 1u32 << index;
+        }
+    }
+    rest.is_empty().then_some(result)
 }
 
 /// The host supplies UTF-16 lowercasing to preserve its exact Unicode
@@ -469,7 +823,7 @@ pub fn rules(folded: &[u16], original: Option<&[u16]>, program: &[u16]) -> Optio
     }
     for _ in 0..blocks {
         let word = take_literal(&mut rest, false)?;
-        if matches(folded, word).next().is_some() {
+        if Literal::new(word).matches(folded).next().is_some() {
             return Some(Blocked);
         }
     }
@@ -493,7 +847,7 @@ pub fn rules(folded: &[u16], original: Option<&[u16]>, program: &[u16]) -> Optio
         let mut start = 0;
         let mut output = Vec::new();
         let mut next_lower = Vec::new();
-        for at in matches(&lower, needle) {
+        for at in Literal::new(needle).matches(&lower) {
             if output.len() + (at - start) + insertion.len() > MAX_RULE_UNITS {
                 return Some(Blocked);
             }
@@ -618,6 +972,48 @@ pub fn waveform(input: &[u8], output: &mut [u8]) -> Option<usize> {
 mod dialog_tests {
     use super::*;
     #[test]
+    fn invite_limit_requires_effective_role_and_room_rights() {
+        assert_eq!(invite_limit(false, 4, false, false), 1);
+        assert_eq!(invite_limit(true, 3, false, true), 20);
+        assert_eq!(invite_limit(true, 3, true, false), 0);
+        assert_eq!(invite_limit(true, 2, true, false), 0);
+        assert_eq!(invite_limit(true, 2, false, true), 0);
+        assert_eq!(invite_limit(true, 2, true, true), 20);
+        assert_eq!(invite_limit(true, 1, true, false), 20);
+        assert_eq!(invite_limit(true, 0, true, true), 0);
+    }
+
+    #[test]
+    fn member_search_enforces_viewer_and_row_roles() {
+        let mut out = [0; 6];
+        let rows = [[1, 3], [7, 2], [9, 0], [7, 2], [8, 4], [-5, 3]];
+        assert_eq!(members(1, 3, true, &rows, &mut out), Some(2));
+        assert_eq!(&out[..2], &[1, 4]);
+        assert_eq!(members(1, 1, true, &[], &mut []), None);
+        assert_eq!(members(1, 1, false, &[], &mut []), Some(0));
+        assert_eq!(members(1, 4, false, &rows, &mut out), None);
+        assert_eq!(members(1, 1, false, &[[7, 1], [7, 0]], &mut out), None);
+        assert_eq!(members(1, 1, false, &rows, &mut []), None);
+    }
+
+    #[test]
+    fn search_is_field_scoped_and_preserves_input_order() {
+        let page = [
+            97, 98, 0, 1, 1, 97, 98, 12, 1, 2, 99, 97, 98, 2, 3, 0, 97, 98, 98,
+        ];
+        assert_eq!(search(&page, 2, 3, 0), Some(6));
+        assert_eq!(search(&page, 2, 3, 1), Some(2));
+        assert_eq!(search(&page, 2, 3, 2), Some(4));
+        assert_eq!(search(&page, 2, 3, 4), Some(2));
+        assert_eq!(search(&page, 2, 3, 6), Some(0));
+        assert_eq!(search(&page[2..], 0, 3, 0), Some(7));
+        assert_eq!(search(&page, 2, 2, 0), None);
+        assert_eq!(search(&page[..page.len() - 1], 2, 3, 0), None);
+        assert_eq!(search(&[0; 96], 0, 32, 0), Some(u32::MAX));
+        assert_eq!(search(&[0; 99], 0, 33, 0), None);
+    }
+
+    #[test]
     fn notice_index_consumes_changes_before_delayed_delivery() {
         let mut state = [[0; 2]; 2 * NOTICE_LIMIT];
         let mut replay = NoticeReplay::from_state(&mut state).unwrap();
@@ -649,6 +1045,95 @@ mod dialog_tests {
         }
         assert!(replay.allowed(-17, 42));
         assert!(!replay.allowed(-18, 1));
+    }
+
+    fn atom(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+        let len = (8 + bytes.len()) as u32;
+        [len.to_be_bytes().as_slice(), tag, bytes].concat()
+    }
+
+    fn track(handler: &[u8; 4], rotated: bool) -> Vec<u8> {
+        let mut header = vec![0u8; 84];
+        header[3] = 1;
+        if rotated {
+            header[44..48].copy_from_slice(&65536i32.to_be_bytes());
+            header[52..56].copy_from_slice(&(-65536i32).to_be_bytes());
+        } else {
+            header[40..44].copy_from_slice(&65536i32.to_be_bytes());
+            header[56..60].copy_from_slice(&65536i32.to_be_bytes());
+        }
+        header[72] = 64;
+        header[76..78].copy_from_slice(&1280u16.to_be_bytes());
+        header[80..82].copy_from_slice(&720u16.to_be_bytes());
+        let media = atom(b"hdlr", &[&[0; 8][..], handler].concat());
+        atom(
+            b"trak",
+            &[atom(b"tkhd", &header), atom(b"mdia", &media)].concat(),
+        )
+    }
+
+    #[test]
+    fn bounded_movie_header_resolves_rotation_and_subsecond_duration() {
+        let mut header = vec![0u8; 100];
+        header[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        header[16..20].copy_from_slice(&2001u32.to_be_bytes());
+        let picture = track(b"vide", true);
+        let mut data = [
+            atom(b"mvhd", &header),
+            track(b"soun", false),
+            picture.clone(),
+        ]
+        .concat();
+        assert_eq!(video(&data), Some([3, 720, 1280]));
+        for length in 0..data.len() {
+            assert_eq!(video(&data[..length]), None);
+        }
+        data.extend_from_slice(&picture);
+        assert_eq!(video(&data), None);
+        for bad in [
+            vec![0; 7],
+            atom(b"mvex", &[]),
+            atom(b"mvhd", &header),
+            atom(b"free", &[]).repeat(2048),
+        ] {
+            let data = [atom(b"mvhd", &header), picture.clone(), bad].concat();
+            assert_eq!(video(&data), None);
+        }
+        for (scale, ticks) in [(0u32, 1u32), (1000, 0), (1000, u32::MAX), (1, u32::MAX - 1)] {
+            header[12..16].copy_from_slice(&scale.to_be_bytes());
+            header[16..20].copy_from_slice(&ticks.to_be_bytes());
+            assert_eq!(
+                video(&[atom(b"mvhd", &header), picture.clone()].concat()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn extended_movie_header_rejects_bad_box_lengths_and_matrix() {
+        let mut bytes = vec![0; 112];
+        bytes[0] = 1;
+        bytes[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&500u64.to_be_bytes());
+        let mut data = [
+            1u32.to_be_bytes().as_slice(),
+            b"mvhd",
+            &128u64.to_be_bytes(),
+            &bytes,
+            &track(b"vide", false),
+        ]
+        .concat();
+        assert_eq!(video(&data), Some([1, 1280, 720]));
+        data[128 + 16 + 3] = 0;
+        assert_eq!(video(&data), None);
+        data[128 + 16 + 3] = 1;
+        data[128 + 16 + 40] = 1;
+        assert_eq!(video(&data), None);
+        data[128 + 16 + 40] = 0;
+        for size in [0u64, 15, 127, 129, u64::MAX] {
+            data[8..16].copy_from_slice(&size.to_be_bytes());
+            assert_eq!(video(&data), None);
+        }
     }
 
     #[test]
@@ -781,6 +1266,82 @@ mod dialog_tests {
         assert_eq!(&out[61..], &[128, 15]);
         assert!(waveform(&input, &mut out[..62]).is_none());
         assert!(waveform(&[0; 257], &mut out).is_none());
+    }
+
+    #[test]
+    fn prefer_recoverable_idle_chats_and_keep_insertion_order_on_ties() {
+        let rows = [[1, 0, 1], [2, 1, 2], [3, 8, 0], [4, 8, 0], [5, 11, 0]];
+        assert_eq!(eviction(&rows), Some(2));
+        assert_eq!(eviction(&rows[..2]), Some(1));
+        assert_eq!(eviction(&[[1, i64::MAX, 0], [2, i64::MIN, 0]]), Some(1));
+        assert_eq!(eviction(&[[1, 0, 4]]), None);
+        assert_eq!(eviction(&[]), None);
+        assert_eq!(eviction(&[[1, 0, 0]; MAX_CHATS + 1]), None);
+    }
+
+    #[test]
+    fn only_independent_future_text_can_be_rescheduled() {
+        let mut out = [0u32; 9];
+        let rows = [
+            [1, 0, 3],
+            [2, 100, 7],
+            [3, 80, 7],
+            [4, 100, 15],
+            [5, 100, 23],
+            [6, 100, 39],
+            [7, 100, 71],
+            [8, 100, 6],
+            [9, 100, 5],
+        ];
+        assert_eq!(schedule(&rows, 80, &mut out), Some(9));
+        assert_eq!(out, [2, 65537, 3, 4, 5, 6, 7, 8, 0]);
+        for invalid in [
+            [1, 1, 7],
+            [0, 1, 7],
+            [2, 0, 7],
+            [2, -1, 7],
+            [2, 1, -1],
+            [2, 1, 128],
+        ] {
+            assert_eq!(schedule(&[rows[0], invalid], 80, &mut out), None);
+        }
+        assert_eq!(schedule(&rows, 80, &mut out[..8]), None);
+    }
+
+    #[test]
+    fn only_a_current_publisher_can_override_room_defaults() {
+        for defaults in 0..=u8::MAX {
+            assert_eq!(posting(defaults, 0, 255, false, true), 0);
+            assert_eq!(posting(defaults, 4, 0, true, false), 255);
+            assert_eq!(posting(defaults, 3, 0, true, true), 255);
+            assert_eq!(posting(defaults, 3, 0, true, false), defaults & 128);
+            assert_eq!(posting(defaults, 1, 255, true, true), defaults & 128);
+            assert_eq!(
+                posting(defaults, 2, 0b00010001, false, true) & !0b00010001,
+                0
+            );
+            assert_eq!(
+                posting(defaults, 2, 0b00010001, false, false) & !defaults,
+                0
+            );
+            assert_eq!(posting(defaults, 2, 254, false, true), defaults & 128);
+        }
+        assert_eq!(posting(253, 2, 7, false, false), 5);
+        assert_eq!(posting(255, 255, 255, false, true), 0);
+    }
+
+    #[test]
+    fn direct_receipts_ignore_regressions_and_local_ids() {
+        assert_eq!(outbox(7, 8, 8, 7), (8, 2));
+        assert_eq!(outbox(7, -1, 8, 7), (7, 1));
+        assert_eq!(outbox(7, 6, 6, 7), (7, 2));
+        assert_eq!(outbox(7, MAX_USER + 1, 8, 7), (7, 1));
+        for flags in [0, 1, 2, 3, 4, 5, 6, 15, 23, 39, 255] {
+            assert_eq!(outbox(7, 8, 1, flags), (8, 0));
+        }
+        for id in [-1, 0, MAX_USER + 1] {
+            assert_eq!(outbox(7, 8, id, 7), (8, 0));
+        }
     }
 
     #[test]

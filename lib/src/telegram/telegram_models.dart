@@ -4,6 +4,8 @@
 library;
 
 import 'telegram_inbox.dart';
+import 'telegram_outbox.dart';
+import 'telegram_posting.dart';
 import 'telegram_photo.dart';
 
 const int maxTelegramChats = 3000;
@@ -117,6 +119,7 @@ class TgContent {
     this.file,
     this.typeName = '',
     this.captionAboveMedia = false,
+    this.listened,
   });
 
   final TgContentKind kind;
@@ -128,6 +131,9 @@ class TgContent {
   /// TDLib's content type when it is not one Conest shows.
   final String typeName;
   final bool captionAboveMedia;
+
+  /// Confirmed by TDLib for voice notes. Missing on older snapshots.
+  final bool? listened;
 
   bool get supportsCaption => switch (kind) {
     TgContentKind.photo ||
@@ -147,13 +153,14 @@ class TgContent {
   Object get revision =>
       file == null ? this : (_fileRevisions[this] ??= Object());
 
-  TgContent withFile(TgFile? next) {
+  TgContent withFile(TgFile? next, {bool? listened}) {
     final updated = TgContent(
       kind,
       text: text,
       file: next,
       typeName: typeName,
       captionAboveMedia: captionAboveMedia,
+      listened: listened ?? this.listened,
     );
     if (next != null && next.id == file?.id && next.name == file?.name) {
       _fileRevisions[updated] = revision;
@@ -210,7 +217,9 @@ class TgContent {
           TgContentKind.video,
           captionAboveMedia: json['show_caption_above_media'] == true,
           text: formatted(json['caption']),
-          file: video is Map
+          file:
+              video is Map &&
+                  (json['is_secret'] == null || json['is_secret'] == false)
               ? TgFile.parse(
                   video['video'],
                   name: tdText(video['file_name'], 255),
@@ -233,6 +242,9 @@ class TgContent {
         final voice = json['voice_note'];
         return TgContent(
           TgContentKind.voice,
+          listened: json['is_listened'] is bool
+              ? json['is_listened'] as bool
+              : null,
           text: formatted(json['caption']),
           file: voice is Map
               ? TgFile.parse(voice['voice'], name: 'voice.ogg')
@@ -315,8 +327,7 @@ class TgMessage {
     chatId: chatId,
     date: date,
     outgoing: outgoing,
-    content:
-        selfDestruct && content != null && content.kind == TgContentKind.photo
+    content: selfDestruct && content != null && content.file != null
         ? content.withFile(null)
         : content ?? this.content,
     senderId: senderId,
@@ -392,7 +403,7 @@ class TgMessage {
       date: timestamp,
       outgoing: json['is_outgoing'] == true,
       selfDestruct: selfDestruct,
-      content: selfDestruct && content.kind == TgContentKind.photo
+      content: selfDestruct && content.file != null
           ? content.withFile(null)
           : content,
       senderId: senderId,
@@ -417,13 +428,14 @@ class TgChat {
     required this.kind,
     this.userId = 0,
     this.supergroupId = 0,
+    this.basicGroupId = 0,
     this.unread = 0,
-    this.canPost = true,
+    bool canPost = true,
     this.lastMessage,
     this.orders = const {},
     this.pinned = false,
     this.muted = false,
-  });
+  }) : _permissions = canPost ? TelegramPosting.all : 0;
 
   final int id;
   String title;
@@ -432,14 +444,91 @@ class TgChat {
   /// The other person in a private chat.
   final int userId;
   final int supergroupId;
+  final int basicGroupId;
+  bool channelAdministrator = false;
   int unread;
+  int _lastOutboxMarker = 0;
+  bool applyOutbox(Map update) {
+    final marker = tdDecimalInt(update['last_read_outbox_message_id']);
+    if (marker == null || kind != TgChatKind.private || userId <= 0) {
+      return false;
+    }
+    final next = TelegramReceipt.advance(_lastOutboxMarker, marker);
+    if (next == _lastOutboxMarker) return false;
+    _lastOutboxMarker = next;
+    return true;
+  }
+
+  TelegramReceipt receipt(TgMessage row) => TelegramReceipt.forMessage(
+    _lastOutboxMarker,
+    row.id,
+    direct: kind == TgChatKind.private && userId > 0 && row.chatId == id,
+    outgoing: row.outgoing,
+    sent: row.sendState == TgSendState.sent,
+    scheduled: row.scheduled,
+    selfDestruct: row.selfDestruct,
+    deleted: row.content.kind == TgContentKind.deleted,
+  );
+
   int? _lastInboxMarker;
   bool _markerCurrent = false;
 
   /// A marker supplied with a valid current unread summary, not inferred
   /// from the cached message IDs or unread count.
   int? get currentInboxMarker => _markerCurrent ? _lastInboxMarker : null;
-  bool canPost;
+  int _defaults = TelegramPosting.all;
+  int _permissions;
+  bool get canPost => _permissions & TelegramPosting.basic != 0;
+  set canPost(bool enabled) {
+    _permissions = enabled
+        ? _defaults
+        : _permissions & TelegramPosting.reactions;
+  }
+
+  bool get canReact => _permissions & TelegramPosting.reactions != 0;
+  bool permits(TgContentKind kind) {
+    final flag = switch (kind) {
+      TgContentKind.text => TelegramPosting.basic,
+      TgContentKind.photo => TelegramPosting.photos,
+      TgContentKind.video => TelegramPosting.videos,
+      TgContentKind.document => TelegramPosting.documents,
+      TgContentKind.audio => TelegramPosting.audio,
+      TgContentKind.voice => TelegramPosting.voice,
+      TgContentKind.sticker || TgContentKind.other => TelegramPosting.other,
+      TgContentKind.deleted => 0,
+    };
+    return _permissions & flag != 0;
+  }
+
+  /// A default change can revoke an action immediately. Restoring it also
+  /// requires a fresh chat snapshot or a fresh role for the current actor.
+  bool restrictPermissions(Map data) {
+    final old = _permissions;
+    _defaults = TelegramPosting.mask(data);
+    _permissions &= TelegramPosting.decide(_defaults, channel: false);
+    return old != _permissions;
+  }
+
+  bool applyRole(int role, Object? personal, {required bool publisher}) {
+    final old = _permissions;
+    _permissions = TelegramPosting.decide(
+      _defaults,
+      channel: kind == TgChatKind.channel,
+      role: role,
+      personal: TelegramPosting.mask(personal, personal: true),
+      publisher: publisher,
+    );
+    return old != _permissions;
+  }
+
+  void retireRole() {
+    _permissions &= TelegramPosting.decide(
+      _defaults,
+      channel: kind == TgChatKind.channel,
+    );
+    channelAdministrator = false;
+  }
+
   TgMessage? lastMessage;
   bool muted;
   bool pinned;
@@ -507,23 +596,31 @@ class TgChat {
       title: tdText(json['title'], maxTelegramNameChars),
       kind: kind,
       userId: userId,
+      basicGroupId: type is Map && type['@type'] == 'chatTypeBasicGroup'
+          ? tdDecimalInt(type['basic_group_id']) ?? 0
+          : 0,
       supergroupId: type is Map && type['@type'] == 'chatTypeSupergroup'
           ? tdDecimalInt(type['supergroup_id']) ?? 0
           : 0,
-      canPost: kind == TgChatKind.channel
-          ? false
-          : (permissions is Map
-                ? permissions['can_send_basic_messages'] != false
-                : true),
       lastMessage: TgMessage.parse(json['last_message']),
       muted: _muted(json['notification_settings']),
     );
+    if (chat.lastMessage?.scheduled == true) chat.lastMessage = null;
+    chat._defaults = TelegramPosting.mask(permissions);
+    chat._permissions = TelegramPosting.decide(
+      chat._defaults,
+      channel: kind == TgChatKind.channel,
+    );
     if (previous != null && previous.id == id) {
+      if (previous.kind == chat.kind && previous.userId == chat.userId) {
+        chat._lastOutboxMarker = previous._lastOutboxMarker;
+      }
       chat.unread = previous.unread;
       chat._lastInboxMarker = previous._lastInboxMarker;
       chat._markerCurrent = previous._markerCurrent;
     }
     chat.applyInbox(json);
+    chat.applyOutbox(json);
     final positions = json['positions'];
     if (positions is List) {
       for (final position in positions.take(64)) {
@@ -607,6 +704,8 @@ class TgSponsored {
     required this.text,
     this.url = '',
     this.buttonText = '',
+    this.recommended = false,
+    this.disclosure = '',
   });
 
   final int id;
@@ -614,25 +713,49 @@ class TgSponsored {
   final String text;
   final String url;
   final String buttonText;
+  final bool recommended;
+  final String disclosure;
 
   static TgSponsored? parse(Object? json) {
-    if (json is! Map) return null;
-    final id = tdInt(json['message_id']) ?? tdInt(json['id']) ?? 0;
-    final content = TgContent.parse(json['content']);
+    if (json is! Map || json['@type'] != 'sponsoredMessage') return null;
+    final id = tdDecimalInt(json['message_id']);
+    if (id == null || id == 0 || id <= -(1 << 53) || id >= (1 << 53)) {
+      return null;
+    }
+    final raw = json['content'];
+    final body = raw is Map && raw['@type'] == 'messageText'
+        ? raw['text']
+        : null;
+    final text = body is Map ? body['text'] : null;
+    if (text is! String ||
+        text.length > maxTelegramTextChars ||
+        text.trim().isEmpty) {
+      return null;
+    }
     final sponsor = json['sponsor'];
     var url = '';
-    if (sponsor is Map && sponsor['url'] is String) {
-      url = tdText(sponsor['url'], 2048);
+    if (sponsor is Map &&
+        sponsor['url'] is String &&
+        sponsor['url'].length <= 2048) {
+      url = sponsor['url'];
     }
     final uri = Uri.tryParse(url);
-    if (uri == null || !(uri.scheme == 'https' || uri.scheme == 'http')) {
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        !(uri.scheme == 'https' || uri.scheme == 'http')) {
       url = '';
     }
     return TgSponsored(
       id: id,
       title: tdText(json['title'], 128),
-      text: content.text,
+      text: text,
       url: url,
+      recommended: json['is_recommended'] == true,
+      disclosure: [
+        if (sponsor is Map) tdText(sponsor['info'], 2048),
+        tdText(json['additional_info'], 2048),
+      ].where((s) => s.isNotEmpty).join('\n'),
       buttonText: tdText(json['button_text'], 64),
     );
   }

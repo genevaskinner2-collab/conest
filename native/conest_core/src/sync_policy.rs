@@ -109,6 +109,66 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileRequest {
+    Live,
+    History,
+    Manual,
+}
+
+impl Scope {
+    /// File metadata follows the chat. An explicit download can retrieve
+    /// bytes outside an automatic window, but never override a chat opt-out.
+    pub fn file_allowed(
+        self,
+        request: FileRequest,
+        saved: bool,
+        media: bool,
+        legacy: bool,
+        descriptor_age_us: u64,
+        message_age_us: u64,
+    ) -> bool {
+        if self.0[if saved { 5 } else { 0 }] == 0 {
+            return false;
+        }
+        if request == FileRequest::Manual {
+            return true;
+        }
+        if legacy {
+            // Only a missing preference field carries this exception.
+            return self.0 == [30, 0, 0, 255, 255, 255] && request == FileRequest::Live;
+        }
+        match self.0[if media { 1 } else { 2 }] {
+            255 => true,
+            days @ (7 | 30 | 90) => {
+                let cutoff = u64::from(days) * 86_400_000_000;
+                descriptor_age_us.max(message_age_us) < cutoff
+            }
+            _ => false,
+        }
+    }
+}
+
+#[test]
+fn files_require_the_chat_and_both_automatic_ages() {
+    use FileRequest::*;
+    let scope = Scope([0, 7, 0, 0, 0, 255]);
+    let limit = 7 * 86_400_000_000;
+    for request in [Live, History] {
+        assert!(scope.file_allowed(request, true, true, false, limit - 1, limit - 1));
+        assert!(!scope.file_allowed(request, true, true, false, 1, limit));
+        assert!(!scope.file_allowed(request, true, true, false, limit, 1));
+        assert!(!scope.file_allowed(request, true, false, false, 0, 0));
+        assert!(!scope.file_allowed(request, false, true, false, 0, 0));
+    }
+    assert!(scope.file_allowed(Manual, true, false, false, limit, limit));
+    assert!(!scope.file_allowed(Manual, false, true, false, 0, 0));
+    let legacy = Preferences::Legacy.normalize(30).unwrap().0;
+    assert!(legacy.file_allowed(Live, true, false, true, 0, 0));
+    assert!(!legacy.file_allowed(History, true, false, true, 0, 0));
+    assert!(!legacy.file_allowed(Live, true, false, false, 0, 0));
+}
+
 /// Microseconds of queued work before and after a capped sync operation.
 /// Time is relative to the observation. No wall clock crosses the boundary.
 /// A refund requires the caller to own the most recent reservation.
@@ -383,6 +443,87 @@ impl Preferences {
         }
         Some((Scope(limits), days))
     }
+}
+
+/// Category edits cannot change the local date window, lift the separate
+/// settings-sharing gate or enable unrestricted direct chat history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CategoryEdit {
+    pub changed: u8,
+    pub expanded: u8,
+    pub allowed: bool,
+}
+
+impl Scope {
+    pub fn edit_categories(
+        self,
+        next: Self,
+        days: u8,
+        share_settings: bool,
+        confirmed: bool,
+    ) -> Option<CategoryEdit> {
+        if !matches!(days, 7 | 30 | 90) {
+            return None;
+        }
+        let mut changed = 0;
+        let mut expanded = 0;
+        for (i, (old, value)) in self.0.into_iter().zip(next.0).enumerate() {
+            if old == value {
+                continue;
+            }
+            if value != 0 {
+                let allowed = match i {
+                    0 => value == days,
+                    1 | 2 | 5 => value == days || value == 255,
+                    3 => value == 255,
+                    4 => share_settings && value == 255,
+                    _ => false,
+                };
+                if !allowed {
+                    return None;
+                }
+            }
+            changed |= 1 << i;
+            if value > old {
+                expanded |= 1 << i;
+            }
+        }
+        Some(CategoryEdit {
+            changed,
+            expanded,
+            allowed: expanded == 0 || confirmed,
+        })
+    }
+}
+
+#[test]
+fn category_expansion_needs_confirmation_even_when_another_is_disabled() {
+    let before = Scope([30, 0, 0, 255, 0, 255]);
+    let after = Scope([0, 30, 0, 255, 0, 255]);
+    for confirmed in [false, true] {
+        let edit = before.edit_categories(after, 30, false, confirmed).unwrap();
+        assert_eq!(
+            (edit.changed, edit.expanded, edit.allowed),
+            (3, 2, confirmed)
+        );
+        for forbidden in [
+            Scope([255, 0, 0, 255, 0, 255]),
+            Scope([30, 90, 0, 255, 0, 255]),
+            Scope([30, 0, 0, 255, 255, 255]),
+        ] {
+            assert!(
+                before
+                    .edit_categories(forbidden, 30, false, confirmed)
+                    .is_none()
+            );
+        }
+    }
+    assert!(
+        before
+            .edit_categories(Scope([0; 6]), 30, false, false)
+            .unwrap()
+            .allowed
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

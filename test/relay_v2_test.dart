@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -14,6 +15,26 @@ import 'package:conest/src/relay_v2/subscription_backoff.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _ObservedRelayChannel extends SocketRelayChannel {
+  _ObservedRelayChannel(super.socket);
+  int writes = 0;
+  void Function()? afterWrite;
+  Completer<void>? hold;
+
+  @override
+  void add(List<int> bytes) {
+    super.add(bytes);
+    writes++;
+    afterWrite?.call();
+  }
+
+  @override
+  Future<void> flush() async {
+    await super.flush();
+    await hold?.future;
+  }
+}
 
 Map<String, dynamic> _fixture() =>
     jsonDecode(File('test/fixtures/relay_v2/session.json').readAsStringSync())
@@ -179,6 +200,147 @@ void main() {
   });
 
   group('sessions against the in-app relay', () {
+    test(
+      'retiring a provider GET frees a queued or active stream only',
+      () async {
+        final (_, port, _) = await _startRelay();
+        final channel = _ObservedRelayChannel(
+          await Socket.connect(InternetAddress.loopbackIPv4, port),
+        );
+        final key = RelayClient.sessionInfoFor('127.0.0.1', port)!.noiseKey!;
+        final session = await RelayV2Session.connect(
+          channel: channel,
+          relayNoiseKey: key,
+        );
+        addTearDown(session.close);
+        channel.writes = 0;
+        const read = {'action': 'blob_get'};
+        // Withdraw permission between enqueue and the first write.
+        var authorized = true;
+        final revoked = session.request(read, stillAllowed: () => authorized);
+        authorized = false;
+        await expectLater(revoked, throwsStateError);
+        expect(channel.writes, 0);
+
+        final entered = Completer<void>();
+        final release = channel.hold = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        channel.afterWrite = () {
+          channel.afterWrite = null;
+          entered.complete();
+        };
+        final first = session.request({'action': 'health'});
+        await entered.future;
+        final cancelQueued = Completer<void>();
+        final queued = session.request(read, cancelled: cancelQueued.future);
+        cancelQueued.complete();
+        await expectLater(
+          queued,
+          throwsStateError,
+        ).timeout(const Duration(seconds: 2));
+        expect(channel.writes, 1);
+        channel.hold = null;
+        release.complete();
+        expect((await first)['ok'], isTrue);
+
+        final cancelSent = Completer<void>();
+        channel.afterWrite = () {
+          channel.afterWrite = null;
+          cancelSent.complete();
+        };
+        final sent = session.request(read, cancelled: cancelSent.future);
+        await expectLater(sent, throwsStateError);
+        expect((await session.request({'action': 'health'}))['ok'], isTrue);
+        // Two health requests, one on-wire GET and its cancellation. The
+        // retired queued GET never consumed a write or a cancellation.
+        expect(channel.writes, 4);
+        expect(session.isClosed, isFalse);
+      },
+    );
+
+    test('a warmed TCP address cannot stand in for a hidden route', () async {
+      final (node, port, identity) = await _startRelay();
+      const client = RelayClient();
+      final clear = node.v1RequestsSeen;
+      final sessions = node.sessionsServed;
+      for (final protocol in [
+        PeerRouteProtocol.wss,
+        PeerRouteProtocol.borrowed,
+      ]) {
+        expect(
+          client.supportsSubscribe(
+            host: '127.0.0.1',
+            port: port,
+            protocol: protocol,
+            expectedIdentityPublicKeyBase64: identity,
+          ),
+          isFalse,
+        );
+        await expectLater(
+          client.inspectHealth(
+            host: '127.0.0.1',
+            port: port,
+            protocol: protocol,
+            expectedIdentityPublicKeyBase64: identity,
+          ),
+          throwsStateError,
+        );
+      }
+      expect(node.v1RequestsSeen, clear);
+      expect(node.sessionsServed, sessions);
+    });
+
+    test(
+      'cold blob requests share a signed probe and remain session-only',
+      () async {
+        final (node, port, identity) = await _startRelay();
+        await RelayClient.resetSessionsForTesting();
+        final before = node.v1RequestsSeen;
+        final sessions = node.sessionsServed;
+        Future<Set<String>> remove({
+          PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
+          bool Function()? allowed,
+        }) => const RelayClient().deleteBlobs(
+          host: '127.0.0.1',
+          port: port,
+          protocol: protocol,
+          hashes: ['0' * 64],
+          expectedIdentityPublicKeyBase64: identity,
+          stillAllowed: allowed,
+        );
+        for (final protocol in [
+          PeerRouteProtocol.udp,
+          PeerRouteProtocol.http,
+          PeerRouteProtocol.https,
+        ]) {
+          await expectLater(remove(protocol: protocol), throwsStateError);
+        }
+        expect(node.v1RequestsSeen, before);
+        expect(RelayClient.sessionInfoFor('127.0.0.1', port), isNull);
+        var allowed = true;
+        final withdrawn = remove(allowed: () => allowed);
+        final live = remove();
+        allowed = false;
+        Matcher failure(String message) => throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            message,
+          ),
+        );
+        // This in-app relay has sessions but no blob store. Its explicit
+        // refusal proves the live request reached the encrypted handler.
+        await Future.wait([
+          expectLater(withdrawn, failure('Relay transfer cancelled.')),
+          expectLater(live, failure('Unsupported action: blob_delete')),
+        ]);
+        expect(node.v1RequestsSeen, before + 1);
+        expect(node.sessionsServed, sessions + 1);
+      },
+    );
+
     test('a session stores, fetches, and subscribes', () async {
       final (node, port, identity) = await _startRelay();
       await const RelayClient().inspectHealth(
@@ -582,7 +744,8 @@ void main() {
       final seenPaths = <String>[];
       front.listen((request) async {
         seenPaths.add(request.uri.path);
-        if (request.uri.path != '/s3cret-path_1' ||
+        if ((request.uri.path != '/s3cret-path_1' &&
+                request.uri.path != '/s3cret-path_2') ||
             !WebSocketTransformer.isUpgradeRequest(request)) {
           request.response.statusCode = 404;
           await request.response.close();
@@ -719,6 +882,24 @@ void main() {
         ),
         isTrue,
       );
+      // Re-registering the same address keeps the open session. A changed
+      // path has to negotiate a fresh stream through that exact path.
+      for (final suffix in [1, 2, 1]) {
+        final path = '/s3cret-path_$suffix';
+        final prior = seenPaths.length;
+        final changed = seenPaths.last != path;
+        RelayClient.registerWssPath('127.0.0.1', front.port, path);
+        final info = await client.inspectHealth(
+          host: '127.0.0.1',
+          port: front.port,
+          protocol: PeerRouteProtocol.wss,
+          expectedIdentityPublicKeyBase64: identity,
+        );
+        expect(info.signatureVerified, isTrue);
+        expect(seenPaths.length, prior + (changed ? 1 : 0));
+        expect(seenPaths.last, path);
+      }
+      expect(node.sessionsServed, before + 3);
     });
   });
 

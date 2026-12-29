@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:conest/src/net/link_table.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -31,6 +33,37 @@ void main() {
         address: address,
         relayPort: 7667,
       );
+
+  test('the requested cable admission implementation is loaded', () {
+    final mode = Platform.environment['CONEST_CABLE_ADMIT_NATIVE'];
+    if (mode != null) expect(LinkTable.nativeAdmission, mode == '1');
+  });
+
+  test('a third authenticated address keeps other peers on a full link', () {
+    final pinned = confirm('unrelated', '169.254.1.1');
+    now = now.add(const Duration(seconds: 1));
+    confirm('peer', '169.254.1.2');
+    now = now.add(const Duration(seconds: 1));
+    confirm('peer', '169.254.1.3');
+    for (var i = 4; i <= 8; i++) {
+      confirm('other-$i', '169.254.1.$i');
+    }
+    confirm('peer', '169.254.1.9');
+    expect(table.all, hasLength(8));
+    expect(table.contains(pinned), isTrue);
+    expect(table.confirmedAddress('peer', '169.254.1.2'), isNull);
+  });
+
+  test('slot 128 can be evicted without dropping 127 authenticated peers', () {
+    for (var i = 0; i < 127; i++) {
+      confirm('other-$i', '169.254.1.$i', ifIndex: 1 + i ~/ 8);
+    }
+    final last = observe('pending', '169.254.1.127', ifIndex: 16)!;
+    final next = observe('pending2', '169.254.1.128', ifIndex: 16)!;
+    expect(table.contains(last), isFalse);
+    expect(table.contains(next), isTrue);
+    expect(table.all.where((e) => e.confirmed), hasLength(127));
+  });
 
   group('unconfirmed entries', () {
     test('a second interface cannot renew or move a pending proof', () {

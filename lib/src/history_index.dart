@@ -1,5 +1,9 @@
 import 'conversation_receipts.dart';
 
+export 'conversation_deletion_plan.dart' show DirectDeletion, planDirectDeletion;
+export 'conversation_group_projection.dart'
+    show LiveGroupAction, planLiveGroupCopy, VerifiedGroupOrder;
+export 'conversation_mutation.dart' show HistoryMutation, HistoryChange, HistoryArrival;
 export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
 export 'conversation_read.dart' show ReadSelection, selectRead;
 export 'conversation_reaction.dart'

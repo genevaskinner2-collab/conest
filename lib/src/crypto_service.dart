@@ -849,6 +849,7 @@ class CryptoService {
     }
     return DecodedGroupMessage(
       groupId: decoded['groupId'] as String,
+      historySupported: decoded['groupHistoryVersion'] == 1,
       membershipVersion: decoded['membershipVersion'] as int? ?? 1,
       body: decoded['body'] as String,
       senderDisplayName: decoded['senderDisplayName'] as String?,
@@ -960,6 +961,7 @@ class DecodedGroupMessage {
     required this.groupId,
     required this.membershipVersion,
     required this.body,
+    this.historySupported = false,
     this.historyOrder,
     this.senderDisplayName,
     this.replyToMessageId,
@@ -971,6 +973,8 @@ class DecodedGroupMessage {
 
   final String groupId;
   final int membershipVersion;
+
+  final bool historySupported;
 
   /// The author's claimed place in its signed history.
   final ({int lamport, int sequence, String eventId})? historyOrder;

@@ -139,7 +139,8 @@ class RelayClient {
   /// What each relay (by host and port) said about sessions, learned from
   /// its health answers.
   static final Map<String, RelayV2Info> _v2Known = {};
-  static final Set<String> _v2Learning = {};
+  static final _v2Learning =
+      <(String, PeerRouteProtocol, String, int?), Future<void>>{};
 
   /// How long a relay without sessions is not asked again.
   static const Duration _v2RecheckAfter = Duration(minutes: 30);
@@ -156,6 +157,11 @@ class RelayClient {
     'blob_has',
     'blob_delete',
   };
+
+  /// Only stream routes can negotiate an encrypted v2 session. A pinned
+  /// mailbox over UDP or HTTP is still usable for ordinary envelopes.
+  static bool supportsSessionProtocol(PeerRouteProtocol protocol) =>
+      protocol == PeerRouteProtocol.tcp || isHiddenRouteProtocol(protocol);
 
   /// The most a blob part carries (the relay's limit).
   static const int blobPartBytes = RelayBlobReply.partBytes;
@@ -424,13 +430,31 @@ class RelayClient {
   Future<String> register({
     required String host,
     required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     required String expectedIdentityPublicKeyBase64,
     required List<int> accountSecret,
     String? invite,
     String? password,
+    bool Function()? stillAllowed,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final endpoint = _validateEndpoint(host: host, port: port);
+    final address = '${endpoint.host}:${endpoint.port}';
+    final path = _wssPaths[address];
+    final site = _borrowedSites[address];
+    void check() {
+      if (!supportsSessionProtocol(protocol) ||
+          (protocol == PeerRouteProtocol.wss && path == null) ||
+          (protocol == PeerRouteProtocol.borrowed &&
+              (site == null || path != null)) ||
+          path != _wssPaths[address] ||
+          site != _borrowedSites[address] ||
+          stillAllowed?.call() == false) {
+        throw StateError('Relay registration cancelled.');
+      }
+    }
+
+    check();
     var known = _knownSessions(
       endpoint.host,
       endpoint.port,
@@ -440,9 +464,11 @@ class RelayClient {
       await inspectHealth(
         host: host,
         port: port,
+        protocol: protocol,
         timeout: timeout,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
+      check();
       known = _knownSessions(
         endpoint.host,
         endpoint.port,
@@ -458,6 +484,7 @@ class RelayClient {
       known,
       timeout,
     );
+    check();
     final seed = await Hmac.sha256().calculateMac(
       utf8.encode('conest-relay-account-v1|$expectedIdentityPublicKeyBase64'),
       secretKey: SecretKey(accountSecret),
@@ -469,18 +496,32 @@ class RelayClient {
       ...session.handshakeHash,
       ...accountPublic,
     ], keyPair: account);
-    final answer = await session.request({
-      'action': 'register',
-      'account_key': base64Encode(accountPublic),
-      'signature': base64Encode(signature.bytes),
-      if (invite != null && invite.trim().isNotEmpty) 'invite': invite.trim(),
-      if (password != null && password.isNotEmpty) 'password': password,
-    }, timeout: timeout);
+    check();
+    final answer = await session.request(
+      {
+        'action': 'register',
+        'account_key': base64Encode(accountPublic),
+        'signature': base64Encode(signature.bytes),
+        if (invite != null && invite.trim().isNotEmpty) 'invite': invite.trim(),
+        if (password != null && password.isNotEmpty) 'password': password,
+      },
+      timeout: timeout,
+      stillAllowed: () {
+        check();
+        return true;
+      },
+    );
+    check();
     final token = answer['token'];
-    if (answer['ok'] != true || token is! String || token.length > 256) {
+    if (answer['ok'] != true ||
+        token is! String ||
+        token.isEmpty ||
+        token.length > 256) {
       throw StateError(answer['error'] as String? ?? 'Registration failed.');
     }
-    _tokens[expectedIdentityPublicKeyBase64] = token;
+    // A profile-owned registration publishes its token only after the
+    // atomic vault decision succeeds. Standalone callers have no vault.
+    if (stillAllowed == null) _tokens[expectedIdentityPublicKeyBase64] = token;
     return token;
   }
 
@@ -604,6 +645,7 @@ class RelayClient {
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
   }) async {
     var offset = 0;
     while (offset < bytes.length) {
@@ -620,8 +662,9 @@ class RelayClient {
           'offset': offset,
           'ttl_secs': ttl.inSeconds,
           'secret': secret,
-          'data': base64Encode(bytes.sublist(offset, end)),
+          'data': base64Encode(Uint8List.sublistView(bytes, offset, end)),
         },
+        stillAllowed: stillAllowed,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
       if (result.body['complete'] == true) {
@@ -644,6 +687,7 @@ class RelayClient {
     required List<String> hashes,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
   }) async {
     final result = await _sendRequest(
       host: host,
@@ -651,6 +695,7 @@ class RelayClient {
       protocol: protocol,
       timeout: timeout,
       request: {'action': 'blob_delete', 'hashes': hashes},
+      stillAllowed: stillAllowed,
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
     return RelayBlobReply.matching(result.body['busy'], hashes);
@@ -666,6 +711,8 @@ class RelayClient {
     required String secret,
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
+    Future<void>? cancelled,
   }) async {
     if (size <= 0 || size > 4 * 1024 * 1024) {
       throw ArgumentError('A blob is at most 4 MiB.');
@@ -686,6 +733,8 @@ class RelayClient {
           'len': min(blobPartBytes, size - offset),
           'secret': secret,
         },
+        stillAllowed: stillAllowed,
+        cancelled: cancelled,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
       final part = RelayBlobReply.part(result.body, size: size, offset: offset);
@@ -957,25 +1006,31 @@ class RelayClient {
     required Duration timeout,
     required Map<String, dynamic> request,
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
+    Future<void>? cancelled,
     bool stageHealth = false,
   }) async {
     final endpoint = _validateEndpoint(host: host, port: port);
-    // Per-request nonce binds the signature to this exchange. 16 bytes is
-    // enough to make replay-with-different-body collisions infeasible.
-    final nonceBytes = _secureRandomBytes(16);
-    final nonceBase64 = base64Encode(nonceBytes);
     final action = (request['action'] as String?) ?? '';
+    if (isHiddenRouteProtocol(protocol)) {
+      final address = '${endpoint.host}:${endpoint.port}';
+      final revision = _channelRevision(address, protocol);
+      if (revision == null) throw StateError('Hidden relay not configured.');
+      final allowed = stillAllowed;
+      stillAllowed = () =>
+          _channelRevision(address, protocol) == revision &&
+          allowed?.call() != false;
+    }
+    final canUseSession =
+        supportsSessionProtocol(protocol) &&
+        _hasExpectedPin(expectedIdentityPublicKeyBase64);
+    if (_blobActions.contains(action) && !canUseSession) {
+      throw StateError('Blobs need an encrypted relay session.');
+    }
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay transfer cancelled.');
+    }
     final maxResponseBytes = _responseLimitFor(request);
-    final signedRequest = <String, dynamic>{
-      ...request,
-      'nonce': nonceBase64,
-      // v2 relays answer with the detached-signature wrapper — the body
-      // travels as the exact signed JSON string, so verification does not
-      // depend on this client's JSON encoder reproducing the relay's
-      // byte-for-byte. Older relays ignore the unknown field and keep
-      // sending inline-signed responses (legacy path below).
-      'sig_mode': 'detached',
-    };
     if (protocol == PeerRouteProtocol.udp &&
         action != 'health' &&
         _hasExpectedPin(expectedIdentityPublicKeyBase64)) {
@@ -983,27 +1038,23 @@ class RelayClient {
       // TCP, in the background (this datagram goes in the old form).
       final hostPort = '${endpoint.host}:${endpoint.port}';
       final known = _v2Known[hostPort];
-      if ((known == null ||
-              known.identityPublicKeyBase64 !=
-                  expectedIdentityPublicKeyBase64) &&
-          _v2Learning.add(hostPort)) {
+      if (known == null ||
+          known.identityPublicKeyBase64 != expectedIdentityPublicKeyBase64) {
         unawaited(
-          inspectHealth(
-                host: endpoint.host,
-                port: endpoint.port,
-                timeout: timeout,
-                expectedIdentityPublicKeyBase64:
-                    expectedIdentityPublicKeyBase64,
-              )
-              .then<void>((_) {}, onError: (Object _) {})
-              .whenComplete(() => _v2Learning.remove(hostPort)),
+          _learnSession(
+            host: endpoint.host,
+            port: endpoint.port,
+            protocol: PeerRouteProtocol.tcp,
+            timeout: timeout,
+            identity: expectedIdentityPublicKeyBase64!,
+          ),
         );
       }
     }
-    if ((protocol == PeerRouteProtocol.tcp ||
-            isHiddenRouteProtocol(protocol)) &&
-        _hasExpectedPin(expectedIdentityPublicKeyBase64)) {
+    if (canUseSession) {
       final viaSession = await _trySession(
+        stillAllowed: stillAllowed,
+        cancelled: cancelled,
         stageHealth: stageHealth,
         host: endpoint.host,
         port: endpoint.port,
@@ -1018,6 +1069,19 @@ class RelayClient {
     if (_blobActions.contains(action)) {
       throw StateError('Blobs need an encrypted relay session.');
     }
+    // Per-request nonce binds the signature to this exchange. 16 bytes is
+    // enough to make replay-with-different-body collisions infeasible.
+    final nonceBase64 = base64Encode(_secureRandomBytes(16));
+    final signedRequest = <String, dynamic>{
+      ...request,
+      'nonce': nonceBase64,
+      // v2 relays answer with the detached-signature wrapper — the body
+      // travels as the exact signed JSON string, so verification does not
+      // depend on this client's JSON encoder reproducing the relay's
+      // byte-for-byte. Older relays ignore the unknown field and keep
+      // sending inline-signed responses (legacy path below).
+      'sig_mode': 'detached',
+    };
     final mailbox = request['recipient_device_id'];
     if (_ownedActions.contains(action) &&
         mailbox is String &&
@@ -1073,6 +1137,7 @@ class RelayClient {
         maxResponseBytes: maxResponseBytes,
       ),
       PeerRouteProtocol.wss || PeerRouteProtocol.borrowed => _sendWssLine(
+        stillAllowed: stillAllowed!,
         host: endpoint.host,
         port: endpoint.port,
         timeout: timeout,
@@ -1099,8 +1164,7 @@ class RelayClient {
     PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     String? expectedIdentityPublicKeyBase64,
   }) {
-    if ((protocol != PeerRouteProtocol.tcp &&
-            !isHiddenRouteProtocol(protocol)) ||
+    if (!supportsSessionProtocol(protocol) ||
         !_hasExpectedPin(expectedIdentityPublicKeyBase64)) {
       return false;
     }
@@ -1108,6 +1172,11 @@ class RelayClient {
     try {
       endpoint = _validateEndpoint(host: host, port: port);
     } on ArgumentError {
+      return false;
+    }
+    if (isHiddenRouteProtocol(protocol) &&
+        _channelRevision('${endpoint.host}:${endpoint.port}', protocol) ==
+            null) {
       return false;
     }
     final known = _knownSessions(
@@ -1148,6 +1217,10 @@ class RelayClient {
           throw StateError('Relay does not take subscriptions.');
         }
         final endpoint = _validateEndpoint(host: host, port: port);
+        final address = '${endpoint.host}:${endpoint.port}';
+        final revision = _channelRevision(address, protocol);
+        bool active() =>
+            current() && _channelRevision(address, protocol) == revision;
         final known = _knownSessions(
           endpoint.host,
           endpoint.port,
@@ -1159,7 +1232,7 @@ class RelayClient {
           known,
           timeout,
         );
-        if (!current()) return null;
+        if (!active()) return null;
         if (known.mailboxAuth) {
           await _proveMailbox(
             session,
@@ -1167,24 +1240,101 @@ class RelayClient {
             expectedIdentityPublicKeyBase64,
             timeout,
           );
-          if (!current()) return null;
+          if (!active()) return null;
         }
-        return session.subscribe({
-          'action': 'subscribe',
-          'mailboxes': [recipientDeviceId],
-          'limit': limit.clamp(1, 128),
-          'lease_ms': leaseFor.inMilliseconds,
-        }).map((event) {
-          if (event['subscribed'] != null) {
-            return const RelayFetchBatch(envelopes: []);
-          }
-          return RelayFetchBatch(
-            envelopes: _decodeEnvelopes(event),
-            leaseId: event['lease_id'] as String?,
-          );
-        });
+        return session
+            .subscribe({
+              'action': 'subscribe',
+              'mailboxes': [recipientDeviceId],
+              'limit': limit.clamp(1, 128),
+              'lease_ms': leaseFor.inMilliseconds,
+            })
+            .takeWhile((_) => active())
+            .map((event) {
+              if (event['subscribed'] != null) {
+                return const RelayFetchBatch(envelopes: []);
+              }
+              return RelayFetchBatch(
+                envelopes: _decodeEnvelopes(event),
+                leaseId: event['lease_id'] as String?,
+              );
+            });
       },
     );
+  }
+
+  /// An in-flight signed health probe belongs to one route and pin.
+  /// Envelope calls can proceed over v1 while it runs, but a cold blob
+  /// transfer must wait for the signed session key. Neither a reset nor a
+  /// newer health result can be overwritten by this probe completing late.
+  Future<void> _learnSession({
+    required String host,
+    required int port,
+    required PeerRouteProtocol protocol,
+    required Duration timeout,
+    required String identity,
+    bool backOffOnFailure = false,
+  }) {
+    final hostPort = '$host:$port';
+    final revision = _channelRevision(hostPort, protocol);
+    final key = (hostPort, protocol, identity, revision);
+    final pending = _v2Learning[key];
+    if (pending != null) return pending;
+    final previous = _v2Known[hostPort];
+    final staged = <void Function()>[];
+    late final Future<void> probe;
+    bool current() =>
+        identical(_v2Learning[key], probe) &&
+        _channelRevision(hostPort, protocol) == revision &&
+        identical(_v2Known[hostPort], previous);
+    probe =
+        Future.sync(
+              () => inspectHealth(
+                host: host,
+                port: port,
+                protocol: protocol,
+                timeout: timeout,
+                expectedIdentityPublicKeyBase64: identity,
+                stageHealth: staged.add,
+              ),
+            )
+            .timeout(timeout)
+            .then<void>(
+              (result) {
+                if (!current() ||
+                    !result.ok ||
+                    !result.signatureVerified ||
+                    result.identityPublicKeyBase64 != identity) {
+                  return;
+                }
+                for (final publish in staged) {
+                  publish();
+                }
+              },
+              onError: (Object _) {
+                // Keep the existing one-minute delay for ordinary TCP probes.
+                // Never evict another pin's capabilities on a failed probe.
+                if (!backOffOnFailure ||
+                    !current() ||
+                    (previous != null &&
+                        previous.identityPublicKeyBase64 != identity) ||
+                    (previous == null && _v2Known.length >= 256)) {
+                  return;
+                }
+                _v2Known[hostPort] = RelayV2Info(
+                  identityPublicKeyBase64: identity,
+                  noiseKey: null,
+                  learnedAt: DateTime.now().subtract(
+                    _v2RecheckAfter - const Duration(minutes: 1),
+                  ),
+                );
+              },
+            )
+            .whenComplete(() {
+              if (identical(_v2Learning[key], probe)) _v2Learning.remove(key);
+            });
+    _v2Learning[key] = probe;
+    return probe;
   }
 
   RelayV2Info? _knownSessions(String host, int port, String identity) {
@@ -1195,13 +1345,24 @@ class RelayClient {
     return known.sessions ? known : null;
   }
 
-  String _sessionKey(String host, int port, RelayV2Info known) =>
-      '${_wssPaths.containsKey('$host:$port')
-          ? 'wss'
-          : _borrowedSites.containsKey('$host:$port')
-          ? 'borrowed'
-          : 'tcp'}:$host:$port:'
-      '${base64Encode(known.noiseKey!)}';
+  // Keep the address itself out of pool keys. Replacing a secret path
+  // or site, even A → B → A, cannot revive its earlier session.
+  static int _nextChannel = 0;
+  static int? _channelRevision(String address, PeerRouteProtocol protocol) {
+    final wss = _wssPaths[address];
+    if (protocol == PeerRouteProtocol.wss) return wss?.revision;
+    if (protocol == PeerRouteProtocol.borrowed) {
+      return wss == null ? _borrowedSites[address]?.revision : null;
+    }
+    return wss?.revision ?? _borrowedSites[address]?.revision ?? 0;
+  }
+
+  String _sessionKey(String host, int port, RelayV2Info known) {
+    final address = '$host:$port';
+    final hidden = _wssPaths[address] ?? _borrowedSites[address];
+    final channel = hidden == null ? 'tcp' : 'hidden-${hidden.revision}';
+    return '$channel:$address:${base64Encode(known.noiseKey!)}';
+  }
 
   /// The TLS certificate hashes relays' identities signed (learned inside
   /// sessions), by identity key: the only self-signed certificates a hidden
@@ -1223,30 +1384,30 @@ class RelayClient {
 
   /// Borrowed-handshake relay addresses: the site they play, by host and
   /// port (M38-D).
-  static final Map<String, String> _borrowedSites = {};
+  static final _borrowedSites = <String, ({String value, int revision})>{};
 
   /// Tells the client that [host]:[port] plays the handshake of [sni].
   static void registerBorrowedSite(String host, int port, String sni) {
     final key = '$host:$port';
-    if (_borrowedSites[key] == sni) return;
+    if (_borrowedSites[key]?.value == sni) return;
     if (_borrowedSites.length >= 64 && !_borrowedSites.containsKey(key)) {
       _borrowedSites.remove(_borrowedSites.keys.first);
     }
-    _borrowedSites[key] = sni;
+    _borrowedSites[key] = (value: sni, revision: ++_nextChannel);
   }
 
   /// Hidden (wss) relay addresses: their secret paths, by host and port.
-  static final Map<String, String> _wssPaths = {};
+  static final _wssPaths = <String, ({String value, int revision})>{};
 
   /// Tells the client the secret path of the wss relay at [host]:[port]
   /// (the controller does, from its configured routes).
   static void registerWssPath(String host, int port, String path) {
     final key = '$host:$port';
-    if (_wssPaths[key] == path) return;
+    if (_wssPaths[key]?.value == path) return;
     if (_wssPaths.length >= 64 && !_wssPaths.containsKey(key)) {
       _wssPaths.remove(_wssPaths.keys.first);
     }
-    _wssPaths[key] = path;
+    _wssPaths[key] = (value: path, revision: ++_nextChannel);
   }
 
   /// The byte channel to [host]:[port]: TLS and a WebSocket for a hidden
@@ -1260,8 +1421,8 @@ class RelayClient {
     required bool pinned,
     String? identity,
   }) async {
-    final path = _wssPaths['$host:$port'];
-    final site = _borrowedSites['$host:$port'];
+    final path = _wssPaths['$host:$port']?.value;
+    final site = _borrowedSites['$host:$port']?.value;
     if (path == null && site != null) {
       if (identity == null) {
         throw StateError(
@@ -1295,9 +1456,13 @@ class RelayClient {
     RelayV2Info known,
     Duration timeout,
   ) {
-    return v2Pool.session(
-      _sessionKey(host, port, known),
-      () async => RelayV2Session.connect(
+    final key = _sessionKey(host, port, known);
+    return v2Pool.session(key, () async {
+      // The pool may have waited for a prior connection to drain.
+      if (_sessionKey(host, port, known) != key) {
+        throw StateError('Relay address changed before connecting.');
+      }
+      return RelayV2Session.connect(
         // Sessions are only used with a pinned identity.
         channel: await _channelTo(
           host,
@@ -1308,13 +1473,14 @@ class RelayClient {
         ),
         relayNoiseKey: known.noiseKey!,
         timeout: timeout,
-      ),
-    );
+      );
+    });
   }
 
   /// A v1 request over a hidden address: one line in, one line out, as
   /// over TCP.
   Future<Map<String, dynamic>> _sendWssLine({
+    required bool Function() stillAllowed,
     required String host,
     required int port,
     required Duration timeout,
@@ -1323,8 +1489,7 @@ class RelayClient {
     required bool pinned,
     String? identity,
   }) async {
-    if (!_wssPaths.containsKey('$host:$port') &&
-        !_borrowedSites.containsKey('$host:$port')) {
+    if (!stillAllowed()) {
       throw StateError('The hidden relay address has no path.');
     }
     final channel = await _channelTo(
@@ -1335,12 +1500,14 @@ class RelayClient {
       identity: identity,
     );
     try {
+      if (!stillAllowed()) throw StateError('Hidden relay address changed.');
       channel.add(utf8.encode('${jsonEncode(request)}\n'));
       await channel.flush();
       final line = await _readLineBounded(
         channel.input,
         maxResponseBytes,
       ).timeout(timeout);
+      if (!stillAllowed()) throw StateError('Hidden relay address changed.');
       return _decodeResponse(line);
     } finally {
       channel.destroy();
@@ -1363,46 +1530,38 @@ class RelayClient {
     required String expectedIdentityPublicKeyBase64,
     required int maxResponseBytes,
     required bool stageHealth,
+    bool Function()? stillAllowed,
+    Future<void>? cancelled,
   }) async {
     final hostPort = '$host:$port';
-    final known = _v2Known[hostPort];
+    var known = _v2Known[hostPort];
     final stale =
         known == null ||
         known.identityPublicKeyBase64 != expectedIdentityPublicKeyBase64 ||
         (!known.sessions &&
             DateTime.now().difference(known.learnedAt) > _v2RecheckAfter);
     if (stale) {
-      // Learned in the background from a health answer; this request goes
-      // over v1.
-      if (request['action'] != 'health' && _v2Learning.add(hostPort)) {
-        unawaited(
-          inspectHealth(
-                host: host,
-                port: port,
-                protocol: protocol,
-                timeout: timeout,
-                expectedIdentityPublicKeyBase64:
-                    expectedIdentityPublicKeyBase64,
-              )
-              .then<void>(
-                (_) {},
-                onError: (Object _) {
-                  // A relay that cannot answer now is asked again later.
-                  _v2Known[hostPort] = RelayV2Info(
-                    identityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-                    noiseKey: null,
-                    learnedAt: DateTime.now().subtract(
-                      _v2RecheckAfter - const Duration(minutes: 1),
-                    ),
-                  );
-                },
-              )
-              .whenComplete(() => _v2Learning.remove(hostPort)),
-        );
+      if (request['action'] == 'health') return null;
+      final blob = _blobActions.contains(request['action']);
+      final learning = _learnSession(
+        host: host,
+        port: port,
+        protocol: protocol,
+        timeout: timeout,
+        identity: expectedIdentityPublicKeyBase64,
+        backOffOnFailure: !blob,
+      );
+      if (!blob) {
+        unawaited(learning);
+        return null;
       }
-      return null;
+      await learning.timeout(timeout);
+      if (stillAllowed?.call() == false) {
+        throw StateError('Relay transfer cancelled.');
+      }
+      known = _knownSessions(host, port, expectedIdentityPublicKeyBase64);
     }
-    if (!known.sessions) return null;
+    if (known == null || !known.sessions) return null;
     final mustStayPrivate =
         (_ownedActions.contains(request['action']) ||
             _blobActions.contains(request['action'])) &&
@@ -1424,6 +1583,9 @@ class RelayClient {
       session = await _sessionFor(host, port, known, timeout);
     } on Object {
       return fallback('connect failed');
+    }
+    if (isHiddenRouteProtocol(protocol) && stillAllowed?.call() == false) {
+      throw StateError('Hidden relay address changed.');
     }
     final owned = request['recipient_device_id'];
     if (known.mailboxAuth &&
@@ -1460,8 +1622,13 @@ class RelayClient {
         : request;
     final Map<String, dynamic> body;
     try {
+      if (stillAllowed?.call() == false) {
+        throw StateError('Relay transfer cancelled.');
+      }
       body = await session.request(
         outgoing,
+        stillAllowed: stillAllowed,
+        cancelled: cancelled,
         timeout: timeout,
         maxResponseBytes: maxResponseBytes,
       );
@@ -1477,6 +1644,9 @@ class RelayClient {
     }
     if (body['ok'] == false) {
       throw StateError(body['error'] as String? ?? 'Relay request failed.');
+    }
+    if (request['action'] == 'health' && stillAllowed?.call() == false) {
+      throw StateError('Hidden relay address changed.');
     }
     if (!stageHealth &&
         request['action'] == 'health' &&

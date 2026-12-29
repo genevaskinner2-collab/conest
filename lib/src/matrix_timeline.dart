@@ -124,6 +124,16 @@ class MatrixTimeline {
   final Map<String, MatrixTimelineItem> _byId = {};
   int _prepended = 0;
 
+  // Signed positions remain stable while sync appends or history prepends.
+  // Search can process a bounded window without copying the entire room.
+  int get oldestPosition => -_prepended;
+  int get newestPosition => _items.length - _prepended - 1;
+  MatrixTimelineItem atPosition(int position) => _items[position + _prepended];
+
+  /// Existing searchable fields changed, independently of newly added rows.
+  int get searchRevision => _searchRevision;
+  int _searchRevision = 0;
+
   // Null until any membership event exists. A join that becomes a bubble
   // changes the grouping inside otherwise stable history.
   Object? _membershipLayout;
@@ -424,6 +434,7 @@ class MatrixTimeline {
   }
 
   void _showVersion(MatrixTimelineItem item, _EditHistory history) {
+    _searchRevision++;
     final wasMembership = item.kind == MatrixItemKind.membership;
     history.original ??= item._content;
     item.edited = history.candidates.isNotEmpty;
@@ -468,6 +479,7 @@ class MatrixTimeline {
       if (item.kind == MatrixItemKind.membership) {
         _membershipLayout = Object();
       }
+      _searchRevision++;
       item._contentRevision++;
       item
         ..kind = MatrixItemKind.redacted

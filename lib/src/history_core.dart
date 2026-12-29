@@ -318,3 +318,95 @@ int _legacy(int op, int a, int b, int c, int d, int e, int f) {
       return -1;
   }
 }
+
+enum HistoryRowAction { stop, skip, include }
+
+/// One page, including any delayed rebuild with a fixed wire allowance.
+/// The first oversized row can move the cursor without adding a separator.
+final class HistoryPageBudget {
+  HistoryPageBudget({int? reservedBytes})
+    : _limit = reservedBytes == null
+          ? -1
+          : reservedBytes < 0
+          ? -2
+          : reservedBytes;
+
+  static const maxCharacters = 48 * 1024;
+  static final _Step? _row = _loadRow();
+  static bool get isNative => _row != null;
+
+  final int _limit;
+  int _chars = 0;
+  int _payload = 0;
+  int get payloadBytes => _payload;
+  int get remainingCharacters => maxCharacters - _chars;
+
+  HistoryRowAction consider({
+    required int characters,
+    required int quotedBytes,
+    int headerBytes = 0,
+    bool previouslySkipped = false,
+  }) {
+    final added = (_row ?? _legacyRow)(
+      _chars,
+      _payload,
+      _limit,
+      characters,
+      quotedBytes,
+      headerBytes,
+      previouslySkipped ? 1 : 0,
+    );
+    if (added <= 0) return HistoryRowAction.stop;
+    if (added == 1) return HistoryRowAction.skip;
+    _chars += characters;
+    _payload += added;
+    return HistoryRowAction.include;
+  }
+
+  static _Step? _loadRow() {
+    const name = 'conest_history_row_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(name)) return null;
+      final row = library.lookupFunction<_Native, _Step>(name, isLeaf: true);
+      if (row(0, 0, -1, maxCharacters, 60000, 0, 0) != 60000 ||
+          row(0, 0, -1, maxCharacters + 1, 0, 0, 0) != 1 ||
+          row(1, 3, 15, 3, 5, 6, 0) != 6 ||
+          row(1, 3, 15, 3, 5, 7, 0) != 0) {
+        throw StateError('History row ABI mismatch');
+      }
+      return row;
+    }
+    return null;
+  }
+
+  static int _legacyRow(
+    int used,
+    int payload,
+    int limit,
+    int chars,
+    int quoted,
+    int header,
+    int skipped,
+  ) {
+    if (limit < -1 || chars < 1 || quoted < 0 || header < 0) return 0;
+    var charge = 0;
+    if (chars > maxCharacters) {
+      if (limit != -1 && skipped == 0) return 0;
+    } else {
+      if (chars > maxCharacters - used || quoted < 2) return 0;
+      final separator = payload == 0 ? 0 : 1;
+      if (quoted > 0x7fffffffffffffff - payload - separator) return 0;
+      charge = quoted + separator;
+    }
+    if (limit != -1 && (header == 0 || payload + charge > limit - header)) {
+      return 0;
+    }
+    return charge == 0 ? 1 : charge;
+  }
+}

@@ -84,6 +84,134 @@ void main() {
   });
 
   test(
+    'M29 invitations require a current grant and exact recipient keys',
+    () async {
+      final history = fx.history(owner: owner);
+      final key = account.keys.publicKeyBase64;
+      final laptop = desk.profile();
+      for (final record in [root, joined]) {
+        expect(await history.import(record), GroupMembershipImport.accepted);
+      }
+      expect(
+        history.invitationHead(root.id, carrier.profile(), null)?.id,
+        joined.id,
+      );
+      expect(history.invitationHead(root.id, laptop, key), isNull);
+      expect(history.invitationHead(joined.id, laptop, key)?.id, joined.id);
+      expect(history.invitationHead(joined.id, laptop, 'another-key'), isNull);
+      final different = await TestDevice.create(desk.id, account.id);
+      expect(
+        history.invitationHead(joined.id, different.profile(), key),
+        isNull,
+      );
+      expect(
+        history.invitationHead(joined.id, phone.profile(), key)?.id,
+        joined.id,
+      );
+      expect(await history.import(left), GroupMembershipImport.accepted);
+      expect(history.invitationHead(joined.id, phone.profile(), key), isNull);
+      expect(history.invitationHead(joined.id, laptop, key)?.id, left.id);
+      final removed = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [left],
+        deviceOnly: [carrier],
+      );
+      final latest = fx.lists.get(left.group.memberAccounts.single.listDigest)!;
+      final rejoined = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [removed],
+        deviceOnly: [carrier],
+        accounts: [
+          AccountSpec(account, latest, [desk]),
+        ],
+      );
+      for (final record in [removed, rejoined]) {
+        expect(await history.import(record), GroupMembershipImport.accepted);
+      }
+      expect(history.invitationHead(joined.id, laptop, key), isNull);
+      expect(history.invitationHead(rejoined.id, laptop, key)?.id, rejoined.id);
+    },
+  );
+
+  test(
+    'M29 a list-only invitation requires the pinned sibling certificate',
+    () async {
+      final history = fx.history(owner: owner, view: view);
+      final key = account.keys.publicKeyBase64;
+      final grant = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [root],
+        deviceOnly: [carrier],
+        accounts: [
+          AccountSpec(account, view.current(account.id)!, [desk]),
+        ],
+      );
+      for (final record in [root, grant]) {
+        expect(await history.import(record), GroupMembershipImport.accepted);
+      }
+      expect(
+        history.invitationHead(grant.id, phone.profile(), key)?.id,
+        grant.id,
+      );
+      final different = await TestDevice.create(phone.id, account.id);
+      expect(
+        history.invitationHead(grant.id, different.profile(), key),
+        isNull,
+      );
+      GroupMembershipRecord? fromCarrier(String id) =>
+          history.invitationHead(id, phone.profile(), key, issuer: carrier.id);
+      expect(fromCarrier(grant.id), isNull);
+      final promoted = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [grant],
+        deviceOnly: [carrier],
+        admins: [carrier.id],
+        accounts: [
+          AccountSpec(account, view.current(account.id)!, [desk]),
+        ],
+      );
+      expect(await history.import(promoted), GroupMembershipImport.accepted);
+      expect(fromCarrier(promoted.id)?.id, promoted.id);
+      final departed = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [promoted],
+        accounts: [
+          AccountSpec(account, view.current(account.id)!, [desk]),
+        ],
+        removed: [carrier.id],
+      );
+      expect(await history.import(departed), GroupMembershipImport.accepted);
+      expect(fromCarrier(promoted.id), isNull);
+      final returned = await fx.record(
+        owner: owner,
+        author: owner,
+        parents: [departed],
+        deviceOnly: [carrier],
+        admins: [carrier.id],
+        accounts: [
+          AccountSpec(account, view.current(account.id)!, [desk]),
+        ],
+      );
+      expect(await history.import(returned), GroupMembershipImport.accepted);
+      expect(fromCarrier(promoted.id), isNull);
+      expect(fromCarrier(returned.id)?.id, returned.id);
+      expect(
+        history
+            .invitationHead(grant.id, phone.profile(), key, issuer: owner.id)
+            ?.id,
+        returned.id,
+      );
+      revoke();
+      expect(history.invitationHead(grant.id, phone.profile(), key), isNull);
+    },
+  );
+
+  test(
     'M29 deputy resolves agreeing offline heads and rejects stale claims',
     () async {
       final graph = GroupFixture(groupId: 'offline-handoff');
@@ -250,7 +378,7 @@ void main() {
         ),
       );
       final journal = await vault.openGroupHistory(id);
-      for (final record in [initial, admitted, first, second]) {
+      for (final record in [initial, admitted, first]) {
         await journal.append(record.proof);
       }
       final me = _identity(owner);
@@ -283,6 +411,42 @@ void main() {
 
       Future<GroupHistoryEvent?> write(GroupOwnerMerge merge) =>
           coordinator.prepareMembership(merge.group, merge: merge);
+      final original = (await coordinator.membershipPublication(id))!;
+      expect(original.head.id, first.id);
+      final previous = (await coordinator.membershipPublication(
+        id,
+        proofId: admitted.id,
+      ))!;
+      expect(previous.head.proof.encode(), admitted.proof.encode());
+      expect(previous.current(), isTrue);
+      expect(
+        await coordinator.membershipPublication(id, proofId: second.id),
+        isNull,
+      );
+      expect(
+        await coordinator.importMembership(id, first.proof.encode()),
+        GroupMembershipImport.duplicate,
+      );
+      final changedSignature = first.proof.encode().replaceFirst(
+        first.proof.signatureBase64,
+        second.proof.signatureBase64,
+      );
+      await expectLater(
+        coordinator.importMembership(id, changedSignature),
+        throwsFormatException,
+      );
+      expect(original.current(), isTrue);
+      expect(
+        await coordinator.importMembership(id, second.proof.encode()),
+        GroupMembershipImport.accepted,
+      );
+      expect(original.current(), isFalse);
+      expect(previous.current(), isFalse);
+      expect(await coordinator.membershipPublication(id), isNull);
+      expect(
+        await coordinator.membershipPublication(id, proofId: first.id),
+        isNull,
+      );
       final old = await proposal();
       expect(old.group.hasActiveMember(carrier.id), isTrue);
       expect(
@@ -316,6 +480,16 @@ void main() {
       expect(accepted.group.hasActiveMember(carrier.id), isFalse);
       expect(accepted.group.title, 'Third');
       stored = accepted.group;
+      final merged = (await coordinator.membershipPublication(id))!;
+      expect(merged.head.id, accepted.id);
+      expect(merged.current(), isTrue);
+      final retry = (await coordinator.membershipPublication(
+        id,
+        proofId: first.id,
+      ))!;
+      expect(retry.head.proof.encode(), first.proof.encode());
+      expect(retry.head.group.title, 'First');
+      expect(retry.current(), isTrue);
       expect(await coordinator.hasConflict(id), isFalse);
       await expectLater(write(fresh), throwsStateError);
       final replay = await GroupHistoryReplica.restore(
@@ -338,6 +512,91 @@ void main() {
     addTearDown(journal.close);
     return journal;
   }
+
+  test('M29 a handoff invitation binds the historical root before first import', () async {
+    final graph = GroupFixture(groupId: fx.groupId);
+    final list = view.current(account.id)!;
+    final initial = await graph.record(owner: owner, author: owner);
+    final admitted = await graph.record(
+      owner: owner,
+      author: owner,
+      parents: [initial],
+      accounts: [AccountSpec(account, list, [desk, phone])],
+    );
+    final held = AccountSpec(
+      account,
+      list,
+      [desk, phone],
+      role: GroupAccountRole.owner,
+    );
+    final handed = await graph.record(
+      owner: desk,
+      author: owner,
+      parents: [admitted],
+      deviceOnly: [owner],
+      accounts: [held],
+    );
+    final invitation = await graph.record(
+      owner: desk,
+      author: desk,
+      parents: [handed],
+      deviceOnly: [owner, carrier],
+      accounts: [held],
+    );
+    final source = await GroupHistoryReplica.restore(
+      journal: await open('handoff-origin'),
+      groupId: graph.groupId,
+      localDeviceId: desk.id,
+      trustedOwner: owner.profile(),
+      lists: graph.lists,
+      view: view,
+    );
+    for (final record in [initial, admitted, handed, invitation]) {
+      expect(await source.importMembership(record.proof), GroupMembershipImport.accepted);
+    }
+    final anchor = source.invitationRoot(desk.id, invitation.proof.encode());
+    expect(anchor, initial.id);
+    expect(source.invitationRoot(desk.id, handed.proof.encode()), isNull);
+    final journal = await open('handoff-join');
+    final target = await GroupHistoryReplica.restore(
+      journal: journal,
+      groupId: graph.groupId,
+      localDeviceId: carrier.id,
+      trustedOwner: desk.profile(),
+    );
+    Future<int> accept(String? root) => target.pullFrom(
+      source,
+      carrierDeviceId: desk.id,
+      invitation: (root: root, check: () {}),
+    );
+    await expectLater(accept(null), throwsFormatException);
+    await expectLater(accept(handed.id), throwsFormatException);
+    expect(target.rootId, isNull);
+    expect(await journal.readMembershipPage(), isEmpty);
+    await accept(anchor);
+    expect(target.rootId, initial.id);
+    expect(target.invitationHead(invitation.id, carrier.profile(), null)?.id, invitation.id);
+    final unchanged = target.membershipGuard();
+    expect(await accept(anchor), 0);
+    for (final record in [initial, admitted, handed, invitation]) {
+      expect(
+        await target.importMembership(record.proof),
+        GroupMembershipImport.duplicate,
+      );
+    }
+    await expectLater(accept(handed.id), throwsFormatException);
+    expect(unchanged(), isTrue);
+    expect((await journal.readMembershipPage()).length, 4);
+    expect(target.rootId, initial.id);
+    final replay = await GroupHistoryReplica.restore(
+      journal: journal,
+      groupId: graph.groupId,
+      localDeviceId: carrier.id,
+      trustedOwner: owner.profile(),
+      lists: target.lists,
+    );
+    expect(replay.membership.current?.id, invitation.id);
+  });
 
   Future<GroupHistoryReplica> restore(
     GroupHistoryJournal journal,
@@ -501,7 +760,11 @@ void main() {
       }
       final me = _identity(owner);
       var group = grant.group;
+      var active = true;
       final coordinator = GroupHistoryCoordinator(
+        persistLists: () async {
+          active = false;
+        },
         vault: vault,
         identity: () => me,
         group: (_) => group,
@@ -519,6 +782,28 @@ void main() {
           entry.copyWith(excludedDeviceIds: [phone.id]),
         ],
       );
+      // A local signature cannot be published without a durable admission
+      // record, even on an ordinary edit with no deputy or owner merge.
+      final missing = next.copyWith(
+        memberAccounts: [entry.copyWith(listDigest: '0' * 64)],
+      );
+      await expectLater(
+        coordinator.prepareMembership(missing),
+        throwsStateError,
+      );
+      expect(active, isTrue);
+      await expectLater(
+        coordinator.prepareMembership(
+          next,
+          validatePublication: () {
+            if (!active) throw StateError('The profile changed.');
+          },
+        ),
+        throwsStateError,
+      );
+      expect(active, isFalse);
+      expect((await coordinator.currentMembership(fx.groupId))!.id, grant.id);
+      expect((await journal.authorHead(owner.id))!.eventId, grant.id);
       final proof = await coordinator.prepareMembership(next);
       final removal = GroupMembershipRecord.fromEvent(proof!);
       expect(removal.checkpoints[phone.id]?.eventId, last.eventId);

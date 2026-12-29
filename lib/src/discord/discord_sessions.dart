@@ -8,8 +8,9 @@ final class DiscordSavedLogin {
     this.username,
     this.applicationId,
     this.connections,
-    this._refresh,
-  );
+    this._refresh, [
+    this._offline,
+  ]);
 
   factory DiscordSavedLogin._decode(Object? data) {
     if (data is! Map ||
@@ -27,6 +28,7 @@ final class DiscordSavedLogin {
       data['application'] as String,
       data['connections'] as bool,
       data['refresh'] as String,
+      data['offline'],
     );
   }
 
@@ -35,13 +37,34 @@ final class DiscordSavedLogin {
   final String applicationId;
   final bool connections;
   final String _refresh;
+  final Object? _offline;
+
+  bool get hasServers => _offline != null && DiscordDirectory.features.offline;
+  DiscordOfflineDirectory? openServers() {
+    if (!hasServers) return null;
+    try {
+      return DiscordOfflineDirectory.read(userId, _offline);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  DiscordSavedLogin _withServers(Object? data) => DiscordSavedLogin._(
+    userId,
+    username,
+    applicationId,
+    connections,
+    _refresh,
+    data,
+  );
 
   bool _matches(DiscordSavedLogin other) =>
       userId == other.userId &&
       applicationId == other.applicationId &&
       username == other.username &&
       connections == other.connections &&
-      _refresh == other._refresh;
+      _refresh == other._refresh &&
+      identical(_offline, other._offline);
 
   Map<String, Object> get _profile => {
     'id': userId,
@@ -119,16 +142,42 @@ final class DiscordSessionStore {
     }
   }
 
+  Future<void> setServers(
+    DiscordSavedLogin saved,
+    DiscordDirectory? directory,
+    bool Function() current,
+  ) async {
+    if (directory != null && saved.userId != directory.userId) {
+      throw DiscordSignInError.invalid;
+    }
+    await replace(
+      saved,
+      saved._withServers(
+        directory == null ? null : DiscordOfflineDirectory.capture(directory),
+      ),
+      current,
+      keepServers: false,
+    );
+  }
+
   Future<void> replace(
     DiscordSavedLogin? before,
     DiscordSavedLogin? next,
-    bool Function() current,
-  ) async {
+    bool Function() current, {
+    bool keepServers = true,
+  }) async {
     final entries = saved;
     if (_damaged ||
         (before != null && !entries.contains(before)) ||
         !current()) {
       throw DiscordSignInError.storage;
+    }
+    // Rotating a grant never updates the user's explicit offline copy.
+    if (keepServers && next != null) {
+      final owner = next.userId;
+      final prior =
+          before ?? entries.where((entry) => entry.userId == owner).firstOrNull;
+      if (prior != null) next = next._withServers(prior._offline);
     }
     if (before != null && next != null && before._matches(next)) return;
     final plan = DiscordGrant.sessionPlan(
@@ -151,7 +200,11 @@ final class DiscordSessionStore {
               'version': 1,
               'accounts': [
                 for (final entry in ordered)
-                  {...entry._profile, 'refresh': entry._refresh},
+                  {
+                    ...entry._profile,
+                    'refresh': entry._refresh,
+                    if (entry._offline != null) 'offline': entry._offline,
+                  },
               ],
             },
       current,

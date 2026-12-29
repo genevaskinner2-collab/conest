@@ -12,7 +12,7 @@ fn count(value: &Value) -> Option<u32> {
 }
 
 fn guild(data: &Value) -> Option<Guild<'_>> {
-    let permissions = data["permissions"].as_str()?.parse().ok()?;
+    let permissions = discord::permission_bits(data["permissions"].as_str()?)?;
     let features = data["features"].as_array();
     let has = |feature: &str| {
         features.is_some_and(|list| list.iter().any(|f| f.as_str() == Some(feature)))
@@ -45,6 +45,7 @@ fn request(data: &Value, expected: Option<&str>) -> Option<Value> {
         "resume" => Read::Resume,
         "refresh" => Read::Refresh,
         "connections" => Read::Connections,
+        "authorization" => Read::Authorization,
         "member" => Read::Member(data["guild"].as_str()?),
         _ => return None,
     };
@@ -83,6 +84,7 @@ fn request(data: &Value, expected: Option<&str>) -> Option<Value> {
             let path = match plan.target {
                 Listing::Guilds => format!("{ME}/guilds"),
                 Listing::Connections => format!("{ME}/connections"),
+                Listing::Authorization => "/api/v10/oauth2/@me".to_owned(),
                 Listing::Member(guild) => format!("{ME}/guilds/{guild}/member"),
             };
             let query = (plan.target == Listing::Guilds)
@@ -90,6 +92,12 @@ fn request(data: &Value, expected: Option<&str>) -> Option<Value> {
             json!({"exchange":exchange,"identify":plan.identify.then_some(ME),"path":path,"query":query})
         }
     })
+}
+
+fn automated(profile: &Value) -> bool {
+    ["bot", "system"]
+        .iter()
+        .any(|&key| profile.get(key).is_some_and(|v| v.as_bool() != Some(false)))
 }
 
 fn project(data: &Value) -> Option<Value> {
@@ -100,8 +108,44 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","authorization","browser","privileges"]
         })),
+        "browser" => {
+            let application = data["application"].as_str()?;
+            let challenge = data["challenge"].as_str()?;
+            let state = data["state"].as_str()?;
+            let scope = discord::sign_in(
+                application,
+                challenge,
+                state,
+                data["connections"].as_bool()?,
+            )?;
+            Some(json!({
+              "client_id":application,"response_type":"code","prompt":"consent",
+              "scope":scope,"state":state,"code_challenge":challenge,"code_challenge_method":"S256"
+            }))
+        }
+        "redirect" => {
+            let result = discord::admit(
+                data["issued"].as_str()?,
+                discord::Redirect {
+                    state: data["state"].as_str()?,
+                    issuer: data["issuer"].as_str()?,
+                    code_length: match data.get("codeLength")? {
+                        Value::Null => None,
+                        value => Some(value.as_u64()?),
+                    },
+                    error: data["error"].as_bool()?,
+                    duplicate: data["duplicate"].as_bool()?,
+                    implicit: data["implicit"].as_bool()?,
+                },
+            );
+            Some(json!({"admission":match result{
+                discord::Admission::Ignore=>"ignore",
+                discord::Admission::Denied=>"denied",
+                discord::Admission::Exchange=>"exchange",
+            }}))
+        }
         "request" => request(data, expected),
         "sessions" => {
             use discord::SessionEdit;
@@ -122,6 +166,39 @@ fn project(data: &Value) -> Option<Value> {
             };
             let plan = discord::session_plan(&saved, edit)?;
             Some(json!({"plan":plan}))
+        }
+        "authorization" => {
+            let owner = expected?;
+            let application = data["application"].as_str()?;
+            let info = &data["response"];
+            let app = &info["application"];
+            let user = &info["user"];
+            discord::snowflake(owner)?;
+            discord::snowflake(application)?;
+            if application.len() < 15
+                || app["id"].as_str()? != application
+                || user["id"].as_str()? != owner
+                || automated(user)
+            {
+                return None;
+            }
+            let connections = data["connections"].as_bool()?;
+            let scopes = info["scopes"].as_array()?;
+            if scopes.len() > 4 {
+                return None;
+            }
+            discord::consent(
+                connections,
+                scopes
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?,
+            )?;
+            let expires = discord::label(info["expires"].as_str()?)?;
+            let name = discord::label(app["name"].as_str()?)?;
+            Some(
+                json!({"application":application,"name":name,"expires":expires,"connections":connections}),
+            )
         }
         "grant" => {
             let grant = discord::grant(
@@ -149,21 +226,45 @@ fn project(data: &Value) -> Option<Value> {
                 Failure::Unavailable => json!({"error":"unavailable"}),
             })
         }
+        "offline" => {
+            let entries = data["servers"].as_array()?;
+            if entries.len() > discord::MAX_GUILDS {
+                return None;
+            }
+            let owner = data["owner"].as_str()?;
+            let saved_at = data["savedAt"].as_u64()?;
+            let saved = discord::saved_servers(
+                expected?,
+                owner,
+                saved_at,
+                entries
+                    .iter()
+                    .map(|row| {
+                        Some(discord::SavedServer {
+                            id: row["id"].as_str()?,
+                            name: row["name"].as_str()?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            )?;
+            let servers: Vec<_> = saved
+                .into_iter()
+                .map(|s| json!({"id":s.id,"name":s.name}))
+                .collect();
+            Some(json!({"owner":owner,"savedAt":saved_at,"servers":servers}))
+        }
         "directory" => {
             let profile = &data["user"];
             let guilds = data["guilds"].as_array()?;
             if guilds.len() > discord::MAX_GUILDS {
                 return None;
             }
-            let automated = ["bot", "system"]
-                .iter()
-                .any(|&key| profile.get(key).is_some_and(|v| v.as_bool() != Some(false)));
             let result = discord::directory(
                 expected,
                 profile["id"].as_str()?,
                 profile["username"].as_str()?,
                 profile["global_name"].as_str(),
-                automated,
+                automated(profile),
                 guilds.iter().map(guild).collect::<Option<_>>()?,
             )?;
             let primary = &profile["primary_guild"];
@@ -187,6 +288,7 @@ fn project(data: &Value) -> Option<Value> {
                         "id":g.id, "name":g.name, "role":role, "members":g.members,
                         "online":g.online, "verified":g.verified, "community":g.community,
                         "created":discord::created_at_ms(g.id),
+                        "privileges":g.privileges().collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -255,6 +357,7 @@ fn project(data: &Value) -> Option<Value> {
             Some(
                 json!({"guild":guild,"nickname":result.nickname,"roleCount":result.role_count,
                 "joined":member["joined_at"].as_str(),"boosting":member["premium_since"].as_str(),
+                "timeoutUntil":member["communication_disabled_until"].as_str().and_then(discord::label),
                 "pending":member["pending"].as_bool().unwrap_or(false)}),
             )
         }
@@ -303,6 +406,16 @@ pub unsafe extern "C" fn conest_discord_directory_v1(
 mod tests {
     use super::*;
     #[test]
+    fn offline_views_never_carry_permissions_or_counts() {
+        let data = json!({"kind":"offline","expected":"1","owner":"1","savedAt":123,
+        "servers":[{"id":"4","name":"Server","owner":true,"permissions":"8","online":10}]});
+        assert_eq!(
+            project(&data),
+            Some(json!({"owner":"1","savedAt":123,"servers":[{"id":"4","name":"Server"}]}))
+        );
+    }
+
+    #[test]
     fn announce_supported_v1_operations() {
         let data = project(&json!({"kind":"capabilities"})).unwrap();
         assert_eq!(data["version"], 1);
@@ -316,9 +429,34 @@ mod tests {
             "badges",
             "appearance",
             "sharing",
+            "offline",
+            "authorization",
+            "browser",
+            "privileges",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }
+    }
+
+    #[test]
+    fn authorization_binds_app_person_and_granted_scopes() {
+        let mut data = json!({"kind":"authorization","expected":"1","application":"100000000000000001","connections":false,
+          "response":{"user":{"id":"1","username":"u"},"application":{"id":"100000000000000001","name":"Viewer","description":"Private"},
+          "scopes":["guilds.members.read","identify","guilds"],"expires":"2027-01-03T00:00:00Z"}});
+        assert_eq!(
+            project(&data),
+            Some(
+                json!({"application":"100000000000000001","name":"Viewer","connections":false,"expires":"2027-01-03T00:00:00Z"})
+            )
+        );
+        data["response"]["user"]["id"] = json!("2");
+        assert!(project(&data).is_none());
+        data["response"]["user"]["id"] = json!("1");
+        data["response"]["scopes"][1] = json!("identify connections");
+        assert!(project(&data).is_none());
+        data["response"]["scopes"][1] = json!("identify");
+        data["application"] = json!("100000000000000002");
+        assert!(project(&data).is_none());
     }
 
     #[test]
@@ -396,6 +534,25 @@ mod tests {
         assert_eq!(out["tag"], json!({"id":"4","text":"TAG"}));
         data["user"]["primary_guild"]["identity_enabled"] = Value::Null;
         assert!(project(&data).unwrap()["tag"].is_null());
+    }
+
+    #[test]
+    fn project_guild_flags_and_only_the_active_users_timeout() {
+        let data = json!({"kind":"directory","user":{"id":"1","username":"u"},
+            "guilds":[{"id":"4","name":"Server","owner":false,"permissions":"1099511627778"}]});
+        let out = project(&data).unwrap();
+        assert_eq!(
+            out["guilds"][0]["privileges"],
+            json!(["timeoutMembers", "kickMembers"])
+        );
+        let mut member = json!({"kind":"membership","expected":"1","guild":"4","member":{
+          "user":{"id":"1"},"roles":[],"communication_disabled_until":"2030-01-01T10:00:00Z"}});
+        assert_eq!(
+            project(&member).unwrap()["timeoutUntil"],
+            "2030-01-01T10:00:00Z"
+        );
+        member["member"]["user"]["id"] = json!("2");
+        assert!(project(&member).is_none());
     }
 
     #[test]

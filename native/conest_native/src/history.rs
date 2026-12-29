@@ -382,3 +382,58 @@ fn journal_never_narrows_malformed_attempts_or_negative_times() {
     assert_eq!(restore(1, 1, 0, -1, 1, 1, 80), 6);
     assert_eq!(restore(1, 1, -1, 1, 1, 1, 80), 6);
 }
+
+/// 0 stops before this row, 1 advances only the cursor. Otherwise the
+/// result charges the exact escaped bytes, including any array separator.
+/// A reserve of -1 denotes initial assembly. All counts are full-width.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_row_v1(
+    used_chars: i64,
+    payload: i64,
+    reserved: i64,
+    chars: i64,
+    quoted: i64,
+    header: i64,
+    skipped: i64,
+) -> i64 {
+    use conest_core::history::{PageBudget, RowAction};
+    if reserved < -1 || !(0..=1).contains(&skipped) {
+        return 0;
+    }
+    let (Ok(used_chars), Ok(payload), Ok(chars), Ok(quoted), Ok(header)) = (
+        used_chars.try_into(),
+        payload.try_into(),
+        chars.try_into(),
+        quoted.try_into(),
+        header.try_into(),
+    ) else {
+        return 0;
+    };
+    let frame = PageBudget {
+        chars: used_chars,
+        payload,
+        reserved: reserved.try_into().ok(),
+    };
+    match frame.consider(chars, quoted, header, skipped != 0) {
+        RowAction::Stop => 0,
+        RowAction::Skip => 1,
+        RowAction::Include(bytes) if bytes <= i64::MAX as u64 - payload => bytes as i64,
+        RowAction::Include(_) => 0,
+    }
+}
+
+#[test]
+fn outbound_row_abi_counts_full_width_bytes_and_rejects_bad_limits() {
+    let row = conest_history_row_v1;
+    assert_eq!(row(0, 0, -1, 3, 5, 0, 0), 5);
+    assert_eq!(row(0, 0, -1, 50_000, 0, 0, 0), 1);
+    assert_eq!(row(1, 3, 15, 3, 5, 6, 0), 6);
+    assert_eq!(row(1, 3, 15, 3, 5, 7, 0), 0);
+    assert_eq!(row(1, 3, 15, 50_000, 0, 6, 0), 0);
+    assert_eq!(row(1, 3, 15, 50_000, 0, 6, 1), 1);
+    assert_eq!(row(0, 0, -2, 3, 5, 0, 0), 0);
+    assert_eq!(row(0, 0, -1, 3, -1, 0, 0), 0);
+    assert_eq!(row(0, 0, -1, 3, 5, 0, 2), 0);
+    assert_eq!(row(1 << 32, 0, -1, 3, 5, 0, 0), 0);
+    assert_eq!(row(1, i64::MAX, -1, 3, 5, 0, 0), 0);
+}

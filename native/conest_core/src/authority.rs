@@ -177,6 +177,97 @@ pub fn effective_heads(input: &[u32]) -> Option<u32> {
     walk(input, true)
 }
 
+fn read_row(id: usize, tail: &[u32], filter: bool) -> Option<(u32, &[u32], &[u32])> {
+    let (&header, rest) = tail.split_first()?;
+    let degree = (header & 31) as usize;
+    if header > (if filter { 127 } else { 63 })
+        || degree > 16
+        || (degree == 0) != (id == 0)
+        || rest.len() < degree
+    {
+        return None;
+    }
+    let (parents, next) = rest.split_at(degree);
+    for (index, &parent) in parents.iter().enumerate() {
+        if parent as usize >= id || parents[..index].contains(&parent) {
+            return None;
+        }
+    }
+    Some((header, parents, next))
+}
+
+/// More branches may arrive while disconnected than can be signed in one
+/// merge. Keep one word per record, propagating groups of up to 64 heads.
+/// A revoked signature is common only if every group reaches it. Once a
+/// signature fails this test, exclude it and all its descendants in a
+/// single forward pass. The result uses zero-based newest-first ordinals.
+pub fn effective_rows(input: &[u32]) -> Option<Vec<u32>> {
+    let (&count, tail) = input.split_first()?;
+    let (&heads, mut tail) = tail.split_first()?;
+    let count = count as usize;
+    if !(2..=RESOLUTION_LIMIT).contains(&count)
+        || !(2..=count).contains(&(heads as usize))
+        || tail.len() < count
+        || input.len() > RESOLUTION_WORDS
+    {
+        return None;
+    }
+    let mut selected = Vec::with_capacity(heads as usize);
+    let mut common = Vec::new();
+    let mut parents = vec![&[][..]; count];
+    for id in (0..count).rev() {
+        let (header, previous, next) = read_row(id, tail, true)?;
+        tail = next;
+        parents[id] = previous;
+        if header & 32 != 0 {
+            selected.push(id as u32);
+        }
+        // Every valid record descends from the only root.
+        if id != 0 && header & 64 != 0 {
+            common.push(id);
+        }
+    }
+    if !tail.is_empty() || selected.len() != heads as usize {
+        return None;
+    }
+    if common.is_empty() {
+        return Some(selected);
+    }
+    let mut excluded = vec![false; count];
+    let mut reached = vec![0_u64; count];
+    for batch in selected.chunks(64) {
+        let Some(&first) = common.last() else { break };
+        let last = batch[0] as usize;
+        let all = u64::MAX >> (64 - batch.len());
+        reached.fill(0);
+        for (index, &id) in batch.iter().enumerate() {
+            reached[id as usize] = 1 << index;
+        }
+        for id in (first..=last).rev() {
+            let mask = reached[id];
+            if mask == 0 {
+                continue;
+            }
+            for &parent in parents[id] {
+                reached[parent as usize] |= mask;
+            }
+        }
+        common.retain(|&id| {
+            excluded[id] = reached[id] != all;
+            !excluded[id]
+        });
+    }
+    for (id, previous) in parents.iter().enumerate() {
+        if previous.iter().any(|&parent| excluded[parent as usize]) {
+            excluded[id] = true;
+        }
+    }
+    if selected.iter().any(|&id| !excluded[id as usize]) {
+        selected.retain(|&id| !excluded[id as usize]);
+    }
+    Some(selected)
+}
+
 fn walk(input: &[u32], filter: bool) -> Option<u32> {
     let (&count, tail) = input.split_first()?;
     let (&heads, mut tail) = tail.split_first()?;
@@ -197,15 +288,8 @@ fn walk(input: &[u32], filter: bool) -> Option<u32> {
     let mut ambiguous = false;
     let mut excluded = 0;
     for id in (0..count).rev() {
-        let (&header, rest) = tail.split_first()?;
-        let degree = (header & 31) as usize;
-        if header > (if filter { 127 } else { 63 })
-            || degree > 16
-            || (degree == 0) != (id == 0)
-            || rest.len() < degree
-        {
-            return None;
-        }
+        let (header, parents, next) = read_row(id, tail, filter)?;
+        tail = next;
         let mut mask = reached[id];
         if header & 32 != 0 {
             if assigned >= heads {
@@ -225,12 +309,7 @@ fn walk(input: &[u32], filter: bool) -> Option<u32> {
             winner = id as u32 + 1;
             mask |= dominated;
         }
-        let (parents, next) = rest.split_at(degree);
-        tail = next;
-        for (index, &parent) in parents.iter().enumerate() {
-            if parent as usize >= id || parents[..index].contains(&parent) {
-                return None;
-            }
+        for &parent in parents {
             reached[parent as usize] |= mask;
         }
     }
@@ -377,6 +456,23 @@ mod tests {
         }
         words.push(0);
         assert_eq!(resolution(&words), Some(split + 1));
+    }
+
+    #[test]
+    fn wide_revocation_requires_all_batches_to_reach_the_signature() {
+        // The last head alone omits node 2. Everyone reaches node 1.
+        let mut input = vec![132, 129];
+        for _ in 0..128 {
+            input.extend([33, 2]);
+        }
+        input.extend([33, 1, 65, 1, 65, 0, 0]);
+        assert_eq!(effective_rows(&input), Some(vec![3]));
+        input[258] = 97;
+        assert_eq!(effective_rows(&input).unwrap().len(), 129);
+        input[259] = 3;
+        assert_eq!(effective_rows(&input), None);
+        assert_eq!(effective_rows(&[3, 2, 34, 1, 1, 33, 0, 0]), None);
+        assert_eq!(effective_rows(&[3, 2, 33, 0, 1, 0, 0]), None);
     }
 
     #[test]

@@ -14,7 +14,104 @@ typedef TelegramRoomResult = ({TgChat? chat, List<TelegramPeer>? failed});
 /// the caller can inspect its chat list without issuing a duplicate creation.
 final class TelegramCreation {
   TelegramCreation(TelegramClient client, {required this.channel})
-    : directory = TelegramDirectory(client);
+    : directory = TelegramDirectory(client),
+      _source = null,
+      _title = null;
+
+  TelegramCreation._adding(TelegramClient client, TelegramDirectory source)
+    : _source = source,
+      _title = source.group!.title,
+      directory = TelegramDirectory(client),
+      channel = false;
+
+  final TelegramDirectory? _source;
+  final String? _title;
+  int _limit = TelegramPolicy.contacts;
+  TgChat? get target => _source?.group;
+  int get limit => _limit;
+
+  /// Do not read contacts until Telegram confirms an active group and
+  /// sufficient rights for this login. The same proof is requested again
+  /// after the final review.
+  static Future<TelegramCreation?> additions(
+    TelegramClient client,
+    TgChat group, {
+    required bool Function() stillCurrent,
+  }) async {
+    if (group.kind != TgChatKind.group ||
+        group.id >= 0 ||
+        (group.basicGroupId > 0) == (group.supergroupId > 0) ||
+        group.title.trim().isEmpty ||
+        !stillCurrent()) {
+      return null;
+    }
+    final source = client.memberDirectory(group);
+    if (source == null) return null;
+    source._guardInvites = true;
+    final creator = TelegramCreation._adding(client, source);
+    var accepted = false;
+    try {
+      final limit = await creator._capacity(stillCurrent);
+      if (limit == 0 || !creator.current || !stillCurrent()) return null;
+      creator._limit = limit;
+      accepted = true;
+      return creator;
+    } finally {
+      if (!accepted) creator.close();
+    }
+  }
+
+  void close() {
+    _source?.close();
+    directory.close();
+    _chosen.clear();
+    _review = null;
+  }
+
+  Future<int> _capacity(bool Function() active) async {
+    final group = target!;
+    final client = directory._client;
+    final actor = directory._login._actor;
+    if (!current || !active()) return 0;
+    final raw = await client.engine.send({
+      '@type': 'getChat',
+      'chat_id': group.id,
+    });
+    if (!current || !active()) return 0;
+    final fresh = directory._parseChat(raw);
+    if (fresh == null ||
+        fresh.kind != TgChatKind.group ||
+        fresh.id != group.id ||
+        fresh.basicGroupId != group.basicGroupId ||
+        fresh.supergroupId != group.supergroupId ||
+        raw['title'] != _title) {
+      return 0;
+    }
+    final me = await client.engine.send({
+      '@type': 'getChatMember',
+      'chat_id': group.id,
+      'member_id': {'@type': 'messageSenderUser', 'user_id': actor},
+    });
+    if (!current || !active()) return 0;
+    final member = TelegramMembers.parse(me);
+    if (member == null || member.id != actor) return 0;
+    bool permits(Object? data, String type) =>
+        data is Map &&
+        data['@type'] == type &&
+        data['can_invite_users'] == true;
+    final status = me['status'];
+    final own =
+        status is Map &&
+        (member.role == TelegramRole.administrator
+            ? permits(status['rights'], 'chatAdministratorRights')
+            : permits(status['permissions'], 'chatPermissions'));
+    return TelegramInvites.limit(
+      group.supergroupId > 0,
+      member.role,
+      permits(raw['permissions'], 'chatPermissions'),
+      own,
+    );
+  }
 
   final TelegramDirectory directory;
   final bool channel;
@@ -22,7 +119,12 @@ final class TelegramCreation {
   TelegramRoomReview? _review;
   bool _sending = false;
   bool _submitted = false;
-  bool get current => directory.current;
+  bool get current =>
+      directory.current &&
+      (_source == null ||
+          ((_submitted || _source.current) &&
+              identical(directory._client.chats[target!.id], target) &&
+              target!.title == _title));
   bool get submitted => _submitted;
   List<TelegramPeer> get selected =>
       current ? List.unmodifiable(_chosen.values) : const [];
@@ -32,7 +134,7 @@ final class TelegramCreation {
     if (include) {
       if (peer._chat != null ||
           !directory._peers.contains(peer) ||
-          _chosen.length >= TelegramPolicy.contacts ||
+          _chosen.length >= _limit ||
           _chosen.containsKey(peer.userId)) {
         return false;
       }
@@ -46,10 +148,11 @@ final class TelegramCreation {
   }
 
   TelegramRoomReview? review(String input) {
-    final title = input.trim();
+    final title = _title ?? input.trim();
     if (_sending ||
         _submitted ||
         !current ||
+        (target != null && _chosen.isEmpty) ||
         title.isEmpty ||
         title.runes.length > 128 ||
         RegExp(r'[\x00-\x1f]').hasMatch(title)) {
@@ -98,6 +201,33 @@ final class TelegramCreation {
           review.members.skip(start).take(4).map(_contactCurrent),
         );
         if (!valid() || checked.any((active) => !active)) return null;
+      }
+      if (target case final group?) {
+        final capacity = await _capacity(valid);
+        if (!valid() || ids.isEmpty || ids.length > capacity) return null;
+        _submitted = true;
+        // The add itself can immediately cause membership updates. It must
+        // never enable another add under the previous confirmation.
+        _source!.close();
+        final answer = await client.engine.send({
+          '@type': ids.length == 1 ? 'addChatMember' : 'addChatMembers',
+          'chat_id': group.id,
+          if (ids.length == 1) ...{
+            'user_id': ids.single,
+            'forward_limit': 0,
+          } else
+            'user_ids': ids,
+        });
+        if (!valid()) return null;
+        return (
+          chat: group,
+          failed: _failed(
+            {'failed_to_add_members': answer},
+            actor,
+            ids,
+            review.members,
+          ),
+        );
       }
       final settings = await client.engine.send({
         '@type': 'getDefaultMessageAutoDeleteTime',

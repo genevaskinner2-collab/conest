@@ -302,13 +302,26 @@ class SyncPacer {
 
   /// Refusals leave prior reservations intact. When a supplied clock
   /// moves backwards, keep only the work outstanding at the last reading.
-  Duration? reserve(int bytes, int? bytesPerSecond) {
+  Duration? reserve(int bytes, int? bytesPerSecond) =>
+      _admit(bytes, bytesPerSecond, wait: true);
+
+  /// Retries retain their outbox entry while busy. A positive result is
+  /// only a wake delay. Only a zero result pays for an immediate handoff.
+  Duration? tryNow(int bytes, int? bytesPerSecond) =>
+      _admit(bytes, bytesPerSecond, wait: false);
+
+  Duration? _admit(int bytes, int? bytesPerSecond, {required bool wait}) {
     if (bytes <= 0) return null;
     if (bytesPerSecond == null) return Duration.zero;
     final now = _read();
     final last = _last;
     final elapsed = last == null || now < last ? 0 : now - last;
     final busy = elapsed < 0 || elapsed >= _remaining ? 0 : _remaining - elapsed;
+    if (!wait && busy > 0) {
+      _last = now;
+      _remaining = busy;
+      return bytesPerSecond > 0 ? Duration(microseconds: busy) : null;
+    }
     final next = SyncPolicyCore.pacedMicros(
       busy,
       bytes,

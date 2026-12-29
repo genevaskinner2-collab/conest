@@ -46,6 +46,7 @@ class _Native extends FakeMatrixNative {
   final joins = <String>[];
   bool messageCommands = false;
   bool privateRooms = false;
+  bool reviewedLeave = false;
   bool localDrafts = false;
   final draftWrites = <Map<String, Object?>>[];
   final transactions = <String>[];
@@ -74,12 +75,23 @@ class _Native extends FakeMatrixNative {
       return {};
     }
     if (op == 'start_sync' &&
-        (messageCommands || privateRooms || localDrafts)) {
+        (messageCommands || privateRooms || localDrafts || reviewedLeave)) {
       ops.add(op);
       return {
         if (messageCommands) 'messageCommands': 1,
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
+        if (reviewedLeave) 'reviewedLeave': 1,
+      };
+    }
+    if (op == 'review_leave') {
+      ops.add(op);
+      return {
+        'owner': '@alice:fake.test',
+        'roomId': parameters['roomId'],
+        'membership': r'$join',
+        'lastMember': true,
+        'public': false,
       };
     }
     if (op == 'review_group') {
@@ -234,6 +246,56 @@ void main() {
     expect(find.textContaining('Room priority sent'), findsNothing);
   });
 
+  for (final replaced in [false, true]) {
+    testWidgets(
+      'Matrix leave confirms the exact room once, replaced=$replaced',
+      (tester) async {
+        final native = _Native()..reviewedLeave = true;
+        final client = await _client(native);
+        await _show(tester, client);
+        Finder key(String value) => find.byKey(ValueKey(value));
+        await tester.tap(key('matrix-room-details'));
+        await tester.pumpAndSettle();
+        await tester.tap(key('matrix-leave-review'));
+        await tester.pumpAndSettle();
+        expect(find.text('Leaving as @alice:fake.test'), findsOneWidget);
+        expect(find.textContaining('last member'), findsOneWidget);
+        final cancelled = tester
+            .widget<FilledButton>(key('matrix-leave-confirm'))
+            .onPressed!;
+        await tester.tap(key('matrix-leave-cancel'));
+        await tester.pumpAndSettle();
+        cancelled();
+        expect(native.ops, isNot(contains('leave_joined')));
+        await tester.tap(key('matrix-leave-review'));
+        await tester.pumpAndSettle();
+        final confirm = tester
+            .widget<FilledButton>(key('matrix-leave-confirm'))
+            .onPressed!;
+        if (replaced) {
+          native.rooms = [_other];
+          await client.refreshRooms();
+          native.rooms = [_joined, _other];
+          await client.refreshRooms();
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+        } else {
+          native.rooms = [_other];
+        }
+        confirm();
+        confirm();
+        await tester.pumpAndSettle();
+        expect(
+          native.ops.where((op) => op == 'leave_joined'),
+          hasLength(replaced ? 0 : 1),
+        );
+        expect(native.ops, isNot(contains('leave')));
+        expect(client.room(_otherId), isNotNull);
+        expect(find.text('Unavailable'), findsOneWidget);
+      },
+    );
+  }
+
   testWidgets('Matrix room lifetime joins once and opens the new membership', (
     tester,
   ) async {
@@ -321,6 +383,88 @@ void main() {
       expect(find.text('other room'), findsOneWidget);
     },
   );
+
+  for (final outcome in ['reply', 'redaction', 'sign out']) {
+    testWidgets('Matrix local history search handles $outcome', (tester) async {
+      final native = _Native();
+      final client = await _client(native);
+      await _show(tester, client);
+      final initial = native.hold('messages');
+      client.resetTimelines();
+      await tester.pump();
+      initial.complete({
+        'events': [_message],
+        'end': 'older',
+      });
+      await tester.pumpAndSettle();
+      native.cursors.clear();
+      native.reads.clear();
+      Finder key(String value) => find.byKey(ValueKey(value));
+      await tester.tap(key('matrix-room-search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(key('matrix-history-query'), 'private');
+      await tester.pump(const Duration(milliseconds: 180));
+      await tester.pumpAndSettle();
+      expect(native.cursors, isEmpty);
+      expect(find.textContaining('No matches'), findsOneWidget);
+      final older = native.hold('messages');
+      await tester.tap(key('matrix-search-older'));
+      await tester.pump();
+      expect(native.cursors, ['older']);
+      older.complete({
+        'events': [
+          {
+            ..._message,
+            'event_id': 'past',
+            'content': {'msgtype': 'm.text', 'body': 'private note'},
+          },
+        ],
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('private note'));
+      await tester.pumpAndSettle();
+      expect(find.text('Message context'), findsOneWidget);
+      expect(native.reads, isEmpty);
+      final reply = tester
+          .widget<TextButton>(key('matrix-history-reply'))
+          .onPressed!;
+      if (outcome == 'reply') {
+        reply();
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Reply to'), findsOneWidget);
+        expect(native.sentMessages, isEmpty);
+      } else {
+        if (outcome == 'sign out') {
+          await client.signOut();
+        } else {
+          native.emit({
+            'type': 'timeline',
+            'roomId': _roomId,
+            'events': [
+              {
+                'event_id': 'remove',
+                'sender': '@bob:test',
+                'type': 'm.room.redaction',
+                'redacts': 'past',
+                'origin_server_ts': 2,
+                'content': <String, dynamic>{},
+              },
+            ],
+          });
+        }
+        await tester.pumpAndSettle();
+        reply();
+        await tester.pumpAndSettle();
+        expect(find.text('private note'), findsNothing);
+        expect(find.textContaining('Reply to'), findsNothing);
+        expect(find.text('Message context'), findsNothing);
+        expect(native.sentMessages, isEmpty);
+        if (outcome == 'sign out') {
+          expect(key('matrix-history-query'), findsNothing);
+        }
+      }
+    });
+  }
 
   testWidgets('empty Matrix history waits for an explicit next page', (
     tester,

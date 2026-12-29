@@ -138,6 +138,55 @@ void main() {
   }
 
   testWidgets(
+    'saved Discord server search stays offline and disappears on profile switch',
+    (tester) async {
+      final owner = _Controller(dormant: true, oauth: true);
+      owner.sessions = {
+        'version': 1,
+        'accounts': [
+          {
+            'id': '123',
+            'application': '100000000000000001',
+            'username': 'person',
+            'connections': false,
+            'refresh': 'synthetic-grant',
+            'offline': {
+              'owner': '123',
+              'savedAt': 1234567890000,
+              'servers': [
+                {'id': '456', 'name': 'Apple'},
+                {'id': '999', 'name': 'Palm'},
+              ],
+            },
+          },
+        ],
+      };
+      await _show(tester, owner);
+      final open = find.byKey(const ValueKey('discord-saved-servers-123'));
+      if (!DiscordDirectory.features.offline) {
+        expect(open, findsNothing);
+        expect(find.text('Resume @person'), findsOneWidget);
+        return;
+      }
+      await _tap(tester, open);
+      expect(find.text('Palm'), findsOneWidget);
+      expect(find.text('Apple'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('discord-offline-search')),
+        'pAl',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Palm'), findsOneWidget);
+      expect(find.text('Apple'), findsNothing);
+      owner.replaceProfile();
+      await tester.pumpAndSettle();
+      expect(find.text('Palm'), findsNothing);
+      expect(owner.hub.calls, isEmpty);
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  testWidgets(
     'resuming a saved login requires consent and forgetting leaves dormant data in place',
     (tester) async {
       final owner = _Controller(dormant: true, oauth: true);
@@ -155,6 +204,7 @@ void main() {
         ],
       };
       await _show(tester, owner);
+      expect(owner.discord.standaloneSupported, isTrue);
       final saved = find.byKey(const ValueKey('discord-oauth-saved-123'));
       final forget = find.byKey(const ValueKey('discord-oauth-forget-123'));
       final remember = find.byKey(const ValueKey('discord-oauth-remember'));
@@ -171,6 +221,7 @@ void main() {
       expect(saved, findsNothing);
       expect(owner.account, same(original));
       expect(owner.sessions, isNull);
+      expect(owner.discord.standaloneSupported, isFalse);
       expect(owner.hub.calls, isEmpty);
     },
     skip: !DiscordDirectory.available,

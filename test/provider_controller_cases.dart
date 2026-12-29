@@ -599,6 +599,44 @@ void registerProviderControllerCases() {
     );
 
     test(
+      'an admitted provider rearms a transfer waiting for a peer route',
+      () async {
+        final f = _TrialTransfer();
+        await f.start();
+        const refused = ContentRefusals({
+          TransportKind.lan: {ContentClass.fileSmall},
+          TransportKind.iroh: {ContentClass.fileSmall},
+          TransportKind.conestRelay: {ContentClass.fileSmall},
+        });
+        await f.receiver.updateGlobalConnectivity(
+          f.receiver.identity!.connectivity.copyWith(contentRefusals: refused),
+        );
+        await f.receiver.acceptIncomingAttachment(f.id);
+        await _waitForIroh(
+          () =>
+              f.receiver.transferSnapshotFor(f.id)?.error?.contains(
+                'cannot arrive over the routes',
+              ) ==
+              true,
+          reason: 'an unregistered bulk policy kept a carrier-only file awake',
+        );
+        Timer? rearmed;
+        f.receiver.inboundRetryTimerForTesting = (delay, wake) =>
+            rearmed = Timer(delay, wake);
+        expect(f.stage(), isNotNull);
+        expect(rearmed?.isActive, isTrue);
+        await _waitForIroh(
+          () => f.receiver.attachmentAvailableLocally(f.id),
+          reason: 'the retained source failed to finish the waiting file',
+        );
+        expect(rearmed?.isActive, isFalse);
+        expect(f.receiver.attachmentBytesFor(f.id), f.bytes);
+        expect(f.requests, 0);
+        expect(f.api.downloads, 1);
+      },
+    );
+
+    test(
       'one selected object completes through the real inbound journal',
       () async {
         final f = _TrialTransfer();

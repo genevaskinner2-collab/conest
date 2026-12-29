@@ -110,3 +110,61 @@ fn hints_stay_in_the_supplied_rows() {
         -1
     );
 }
+
+/// # Safety
+/// Caller owns a writable array of 3 * count consecutive i64s for the
+/// duration of the call. Each row is [interface, age_us, identity flags].
+/// Return -1 on invalid input, 0 to refuse, 1 to insert or 2 + refresh slot.
+/// On acceptance the first two words are the low and high eviction masks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_cable_admit_v1(
+    data: *mut i64,
+    count: u32,
+    interface: i64,
+    proved: u32,
+    links: u32,
+    capacity: u32,
+) -> i32 {
+    if data.is_null()
+        || !data.is_aligned()
+        || proved > 1
+        || links == 0
+        || capacity == 0
+        || links > 16
+        || capacity > 8
+        || count > links * capacity
+    {
+        return -1;
+    }
+    let count = count as usize;
+    let buf = unsafe { std::slice::from_raw_parts_mut(data, count * 3) };
+    let mut leases = [cable::Lease::default(); cable::MAX_LEASES];
+    for (row, slot) in buf.chunks_exact(3).zip(leases.iter_mut()) {
+        let flags = row[2];
+        if !(0..=15).contains(&flags) {
+            return -1;
+        }
+        *slot = cable::Lease {
+            interface: row[0],
+            age_us: row[1],
+            same_device: flags & 1 != 0,
+            same_address: flags & 2 != 0,
+            same_adapter: flags & 4 != 0,
+            proved: flags & 8 != 0,
+        };
+    }
+    let Some(plan) = cable::admit(
+        &leases[..count],
+        interface,
+        proved == 1,
+        links as usize,
+        capacity as usize,
+    ) else {
+        return 0;
+    };
+    if count > 0 {
+        buf[0] = plan.remove as i64;
+        buf[1] = (plan.remove >> 64) as i64;
+    }
+    plan.refresh.map_or(1, |index| 2 + index as i32)
+}

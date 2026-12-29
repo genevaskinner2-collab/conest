@@ -337,3 +337,136 @@ bool contentAllowed(
   if (a | b | c == 0) return transportCarries(kind, content);
   return ContentRoutes._decide(content, a, b, c).allows(kind);
 }
+
+typedef _PlanNative =
+    Int64 Function(Uint32, Uint32, Uint32, Uint32, Uint64, Uint64, Uint32);
+typedef _Plan = int Function(int, int, int, int, int, int, int);
+
+/// Resolve one envelope's content restrictions, network switches and all
+/// transport choices before the registry ranks the available adapters.
+extension TransportPlan on ContentRoutes {
+  static final _online = TransportKind.values.fold<int>(
+    0,
+    (mask, kind) => kind.isOnline ? mask | (1 << kind.index) : mask,
+  );
+  static final _lan = 1 << TransportKind.lan.index;
+  static final _nativePlan = _loadPlan();
+  static bool get isNative => _nativePlan != null;
+
+  static _Plan? _loadPlan() {
+    if (TransportKind.values.length > 31 ||
+        TransportPolicy.values.length != 4 ||
+        TransportPolicy.automatic.index != 0 ||
+        TransportPolicy.preferred.index != 1 ||
+        TransportPolicy.disabled.index != 2 ||
+        TransportPolicy.askBeforeUse.index != 3) {
+      return null;
+    }
+    const symbol = 'conest_transport_plan_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final plan = library.lookupFunction<_PlanNative, _Plan>(
+        symbol,
+        isLeaf: true,
+      );
+      if (plan(16, 65535, 2, 1, 0xffaa5500, 0xe4e4e4e4, 15) != 0xefaae5e4 ||
+          plan(16, 65535, 2, 1, 0xffaa5500, 0xe4e4e4e4, 0) != 0xefaae5ea ||
+          plan(1, 0, 0, 1, 0, 0, 15) != 2) {
+        throw StateError('Transport policy ABI mismatch');
+      }
+      return plan;
+    }
+    return null;
+  }
+
+  // The host reads individual settings often, including on each file block.
+  // Materialize the immutable four-by-four precedence table once.
+  static final _pairs = _nativePlan?.call(
+    16,
+    65535,
+    0,
+    0,
+    0xffaa5500,
+    0xe4e4e4e4,
+    15,
+  );
+
+  static TransportPolicy combine(
+    TransportPolicy device,
+    TransportPolicy contact,
+  ) {
+    final pairs = _pairs;
+    if (pairs != null) {
+      final at = 2 * (4 * device.index + contact.index);
+      return TransportPolicy.values[(pairs >> at) & 3];
+    }
+    if (device == TransportPolicy.disabled ||
+        contact == TransportPolicy.disabled) {
+      return TransportPolicy.disabled;
+    }
+    if (device == TransportPolicy.askBeforeUse ||
+        contact == TransportPolicy.askBeforeUse) {
+      return TransportPolicy.askBeforeUse;
+    }
+    if (device == TransportPolicy.preferred ||
+        contact == TransportPolicy.preferred) {
+      return TransportPolicy.preferred;
+    }
+    return TransportPolicy.automatic;
+  }
+
+  Map<TransportKind, TransportPolicy> resolve({
+    required Map<TransportKind, TransportPolicy> device,
+    required Map<TransportKind, TransportPolicy> contact,
+    required bool deviceLan,
+    required bool contactLan,
+    required bool deviceOnline,
+    required bool contactOnline,
+  }) {
+    const off = TransportPolicy.disabled;
+    final native = _nativePlan;
+    if (native == null) {
+      return {
+        for (final kind in TransportKind.values)
+          kind:
+              !allows(kind) ||
+                  (kind == TransportKind.lan && (!deviceLan || !contactLan)) ||
+                  (kind.isOnline && (!deviceOnline || !contactOnline))
+              ? off
+              : combine(device[kind] ?? off, contact[kind] ?? off),
+      };
+    }
+    var a = 0;
+    var b = 0;
+    for (final kind in TransportKind.values) {
+      final shift = kind.index * 2;
+      a |= (device[kind] ?? off).index << shift;
+      b |= (contact[kind] ?? off).index << shift;
+    }
+    final bits = native(
+      TransportKind.values.length,
+      _bits,
+      _online,
+      _lan,
+      a,
+      b,
+      (deviceLan ? 1 : 0) |
+          (contactLan ? 2 : 0) |
+          (deviceOnline ? 4 : 0) |
+          (contactOnline ? 8 : 0),
+    );
+    if (bits < 0 || bits >> (TransportKind.values.length * 2) != 0) {
+      throw StateError('Invalid transport policy result');
+    }
+    return {
+      for (final kind in TransportKind.values)
+        kind: TransportPolicy.values[(bits >> (2 * kind.index)) & 3],
+    };
+  }
+}

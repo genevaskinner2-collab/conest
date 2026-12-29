@@ -220,7 +220,8 @@ class FakeTdEngine implements TdEngine {
       case 'openChat':
       case 'closeChat':
       case 'viewMessages':
-      case 'viewSponsoredMessage':
+      case 'clickChatSponsoredMessage':
+      case 'openMessageContent':
       case 'cancelDownloadFile':
         return {'@type': 'ok'};
       case 'getChatHistory':
@@ -239,6 +240,16 @@ class FakeTdEngine implements TdEngine {
         final content = request['input_message_content'] as Map;
         final localId = _nextLocalId++ << 20;
         final isFile = content['@type'] == 'inputMessageDocument';
+        final path = switch (content['document']) {
+          {
+            '@type': 'inputDocument',
+            'document': {'@type': 'inputFileLocal', 'path': final String path},
+          } => path,
+          _ => null,
+        };
+        if (isFile && path == null) {
+          throw const TdError(400, 'Expected inputDocument');
+        }
         final text =
             ((content['text'] ?? content['caption']) as Map)['text'] as String;
         final reply = request['reply_to'] as Map?;
@@ -253,11 +264,11 @@ class FakeTdEngine implements TdEngine {
               ? {
                   '@type': 'messageDocument',
                   'document': {
-                    'file_name': (content['document'] as Map)['path'],
+                    'file_name': path,
                     'document': {
                       'id': 500,
                       'size': 10,
-                      'local': {'path': (content['document'] as Map)['path']},
+                      'local': {'path': path},
                     },
                   },
                   'caption': {'text': text},

@@ -10,28 +10,46 @@ extension _OwnFileScope on MessengerController {
     bool history = false,
     DateTime? messageTime,
   }) {
-    final me = identity;
-    if (me == null || !_ownSyncAllowsChat(chat)) return false;
-    final prefs = _effectiveHistoryLimits(me);
-    if (prefs.legacyDefaults) return !history;
-    final kind = AutomaticDownloads.categoryFor(
-      mimeType: file.mimeType,
-      voice: file.voiceMetadata != null,
-      asFile: file.presentation == AttachmentPresentation.file,
+    return _ownFileAllowed(
+      chat,
+      file,
+      history: history,
+      messageTime: messageTime,
     );
-    final category = kind == DownloadCategory.file
-        ? SyncCategory.files
-        : SyncCategory.media;
-    switch (prefs.amount(category)) {
-      case SyncAmount.off:
-        return false;
-      case SyncAmount.all:
-        return true;
-      case SyncAmount.recent:
-        final cutoff = _now().subtract(Duration(days: prefs.windowDays));
-        return file.createdAt.isAfter(cutoff) &&
-            (messageTime == null || messageTime.isAfter(cutoff));
-    }
+  }
+
+  bool _ownFileAllowed(
+    String chat,
+    AttachmentDescriptor file, {
+    bool history = false,
+    bool manual = false,
+    DateTime? messageTime,
+  }) {
+    final snapshot = _snapshot;
+    final me = identity;
+    if (me == null) return false;
+    final prefs = _effectiveHistoryLimits(me);
+    final media =
+        !manual &&
+        !prefs.legacyDefaults &&
+        AutomaticDownloads.categoryFor(
+              mimeType: file.mimeType,
+              voice: file.voiceMetadata != null,
+              asFile: file.presentation == AttachmentPresentation.file,
+            ) !=
+            DownloadCategory.file;
+    final allowed = prefs.allowsFile(
+      saved: chat == 'saved' || chat == me.deviceId,
+      media: media,
+      history: history,
+      manual: manual,
+      descriptor: file.createdAt,
+      message: messageTime,
+      clock: _now,
+    );
+    return allowed &&
+        identical(snapshot, _snapshot) &&
+        identical(prefs, _effectiveHistoryLimits(me));
   }
 
   bool _ownFileCurrent(String chat, String id, AttachmentDescriptor file) {
@@ -42,11 +60,40 @@ extension _OwnFileScope on MessengerController {
         _automaticOwnFile(chat, file, messageTime: message.createdAt);
   }
 
-  bool _ownTransferAllowed(_InboundAttachmentState state) =>
-      _fileSyncPermission.allowed &&
-      _ownSyncAllowsChat(state.chatId) &&
-      (!state.automaticAdmission ||
-          _automaticOwnFile(state.chatId, state.descriptor));
+  bool _ownTransferAllowed(_InboundAttachmentState state) {
+    if (!conestActive ||
+        _historyInactive ||
+        !_fileSyncPermission.allowed ||
+        !identical(_inboundAttachments[state.descriptor.id], state)) {
+      return false;
+    }
+    final snapshot = _snapshot;
+    final original = _messageById(state.chatId, state.messageId);
+    final file = original?.attachment;
+    // A resumed descriptor and its message may have been decoded separately.
+    // Keep a manual download bound to its live row just like an automatic one.
+    if (original == null ||
+        original.deleted ||
+        file == null ||
+        file.id != state.descriptor.id ||
+        file.fileHashBase64 != state.descriptor.fileHashBase64 ||
+        file.sizeBytes != state.descriptor.sizeBytes ||
+        !file.createdAt.isAtSameMomentAs(state.descriptor.createdAt) ||
+        file.mimeType != state.descriptor.mimeType ||
+        file.presentation != state.descriptor.presentation ||
+        (file.voiceMetadata == null) !=
+            (state.descriptor.voiceMetadata == null)) {
+      return false;
+    }
+    return _ownFileAllowed(
+          state.chatId,
+          state.descriptor,
+          manual: !state.automaticAdmission,
+          messageTime: original.createdAt,
+        ) &&
+        conestActive &&
+        identical(snapshot, _snapshot);
+  }
 
   bool _ownFileAdvertisementAllowed(String id) {
     if (!_locallyAvailableAttachments.contains(id)) return false;
@@ -64,14 +111,11 @@ extension _OwnFileScope on MessengerController {
     _InboundAttachmentState state,
   ) {
     if (!peer.ownDevice) return !state.fromOwnDevice;
-    final current = _contactByDeviceId(peer.deviceId);
-    return _ownTransferAllowed(state) &&
-        current != null &&
-        current.ownDevice &&
-        current.canSendOutbound &&
-        current.accountId == peer.accountId &&
-        MessengerController._sameKeys(current, peer) &&
-        !isOwnDeviceUnconfirmed(current) &&
-        accountDevices?.deviceFor(peer.deviceId) != null;
+    if (!_ownTransferAllowed(state)) return false;
+    final owner = _historyOwner(peer.deviceId, account: peer.accountId);
+    return conestActive &&
+        owner != null &&
+        owner.encryption == peer.publicKeyBase64 &&
+        owner.signing == peer.signingPublicKeyBase64;
   }
 }

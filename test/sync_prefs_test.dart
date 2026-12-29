@@ -5,6 +5,79 @@ import 'package:conest/src/sync/sync_prefs.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('category edits preserve defaults and isolate sharing consent', () {
+    final mode = Platform.environment['CONEST_SYNC_CATEGORIES_NATIVE'];
+    if (mode != null) expect(SyncPolicyCore.hasNativeCategories, mode == '1');
+    final before = OwnDeviceSyncPrefs.legacy;
+    final unchanged = before.planCategories(before.categories, shareSettings: false)!;
+    expect(unchanged.next, same(before));
+    expect(unchanged.expanded, isEmpty);
+    const mixed = {
+      SyncCategory.messages: SyncAmount.off,
+      SyncCategory.files: SyncAmount.recent,
+    };
+    final request = before.planCategories(mixed, shareSettings: false)!;
+    expect(request.allowed, isFalse);
+    expect(request.expanded, {SyncCategory.files});
+    final approved = before.planCategories(mixed, shareSettings: false, confirmed: true)!;
+    expect(approved.allowed, isTrue);
+    expect(approved.next.windowDays, before.windowDays);
+    expect(approved.next.mobileData, before.mobileData);
+    expect(approved.next.allows(SyncCategory.messages), isFalse);
+    expect(approved.next.amount(SyncCategory.files), SyncAmount.recent);
+    final off = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent);
+    for (final forbidden in [
+      {SyncCategory.settings: SyncAmount.all},
+      {SyncCategory.contacts: SyncAmount.recent},
+      {SyncCategory.messages: SyncAmount.all},
+    ]) {
+      expect(off.planCategories(forbidden, shareSettings: false, confirmed: true), isNull);
+    }
+    final narrowed = before.planCategories({SyncCategory.saved: SyncAmount.off}, shareSettings: false)!;
+    expect(narrowed.expanded, isEmpty);
+    expect(narrowed.allowed, isTrue);
+  });
+
+  test('file scope distinguishes an explicit download from automatic bytes', () {
+    final expected = Platform.environment['CONEST_SYNC_FILE_SCOPE_NATIVE'];
+    if (expected != null) expect(SyncPolicyCore.hasNativeFileScope, expected == '1');
+    final now = DateTime.utc(2026, 12, 1);
+    final edge = now.subtract(const Duration(days: 7));
+    final inside = edge.add(const Duration(microseconds: 1));
+    final legacy = OwnDeviceSyncPrefs.legacy;
+    final explicit = legacy.withWindowDays(30);
+    final saved = legacy.withWindowDays(7)
+        .withCategory(SyncCategory.messages, SyncAmount.off)
+        .withCategory(SyncCategory.media, SyncAmount.recent);
+    bool allow(
+      OwnDeviceSyncPrefs prefs, {
+      bool manual = false,
+      bool history = false,
+      bool media = false,
+      bool note = true,
+      DateTime? message,
+      DateTime? file,
+    }) => prefs.allowsFile(
+      saved: note,
+      media: media,
+      manual: manual,
+      history: history,
+      descriptor: file ?? now,
+      message: message,
+      clock: () => now,
+    );
+    expect(allow(legacy), isTrue);
+    expect(allow(legacy, history: true), isFalse);
+    expect(allow(explicit), isFalse);
+    expect(allow(saved, manual: true), isTrue);
+    expect(allow(saved, manual: true, note: false), isFalse);
+    expect(allow(saved, history: true, manual: true), isFalse);
+    expect(allow(saved, media: true, history: true, file: inside, message: inside), isTrue);
+    expect(allow(saved, media: true, message: edge), isFalse);
+    expect(allow(saved, media: true, file: edge), isFalse);
+    expect(allow(saved, media: true, note: false), isFalse);
+  });
+
   test('fast consent cannot survive expiry on either clock or a rollback', () {
     final mode = Platform.environment['CONEST_SYNC_CONSENT_NATIVE'];
     if (mode != null) expect(SyncPolicyCore.hasNativeConsent, mode == '1');

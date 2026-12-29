@@ -8,11 +8,15 @@ import 'td_engine.dart';
 import 'telegram_api_keys.dart';
 import 'telegram_delivery.dart';
 import 'telegram_dialogs.dart';
+import 'telegram_eviction.dart';
 import 'telegram_invites.dart';
+import 'telegram_members.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
 import 'telegram_policy.dart';
+import 'telegram_search.dart';
 import 'telegram_unread.dart';
+import 'telegram_video.dart';
 import 'telegram_voice.dart';
 
 part 'telegram_creation.dart';
@@ -88,7 +92,8 @@ final class TelegramDraft {
     bool outgoing,
     DateTime? edited,
     WeakReference<Object> revision,
-  })? _reply;
+  })?
+  _reply;
   int? _pendingId;
   int? _failedId;
   bool _submitting = false;
@@ -118,7 +123,7 @@ class TelegramClient extends ChangeNotifier {
        mods = mods ?? TelegramMods();
 
   final TdEngine engine;
-  late final _voiceUploads = TelegramVoiceUploads(engine);
+  late final _uploads = TelegramGeneratedUploads(engine);
   final TelegramApiKeys keys;
   final String databaseDirectory;
   final String filesDirectory;
@@ -173,6 +178,7 @@ class TelegramClient extends ChangeNotifier {
     if (value != _selfUserId) _drafts.clear();
     _selfUserId = value;
   }
+
   // TDLib may re-enter ready without reporting closed first. While getMe
   // is outstanding, an earlier login cannot supply visible chat data.
   int _cachedActor = 0;
@@ -195,7 +201,8 @@ class TelegramClient extends ChangeNotifier {
   }
 
   final Map<int, TgChat> chats = {};
-  final _channels = <int, TgChat>{};
+  final _supergroups = <int, TgChat>{};
+  final _basicGroups = <int, TgChat>{};
   final _roleRequests = Expando<Object>();
 
   static const maxDrafts = 64;
@@ -329,7 +336,11 @@ class TelegramClient extends ChangeNotifier {
 
   /// A preview can exist without a loaded history. Apply the same filters
   /// at display time, while the exact chat and message are still current.
-  bool showsPreview(TelegramBridgeLogin? login, TgChat chat, TgMessage? message) =>
+  bool showsPreview(
+    TelegramBridgeLogin? login,
+    TgChat chat,
+    TgMessage? message,
+  ) =>
       login != null &&
       identical(login, bridgeLogin) &&
       identical(chats[chat.id], chat) &&
@@ -354,6 +365,19 @@ class TelegramClient extends ChangeNotifier {
   /// Older rows would be immediately evicted, even when filters hide rows.
   bool historyWindowFull(int chatId) =>
       (_messages[chatId]?.length ?? 0) >= maxTelegramMessagesPerChat;
+
+  TelegramDirectory? _memberDirectory;
+
+  TelegramDirectory? memberDirectory(TgChat chat) {
+    if (bridgeLogin == null ||
+        !identical(chats[chat.id], chat) ||
+        (chat.kind != TgChatKind.group &&
+            !(chat.kind == TgChatKind.channel && chat.channelAdministrator))) {
+      return null;
+    }
+    _memberDirectory?.close();
+    return _memberDirectory = TelegramDirectory._members(this, chat);
+  }
 
   TelegramEarlierHistory? _earlier;
   // Closing a route cannot cancel an already-issued TDLib request.
@@ -636,6 +660,9 @@ class TelegramClient extends ChangeNotifier {
       return;
     }
     if (_loggingOut && update['@type'] != 'updateAuthorizationState') return;
+    if (_memberDirectory?._observeMembership(update) == true) {
+      notifyListeners();
+    }
     _earlier?._observe(update);
     switch (update['@type']) {
       case 'updateAuthorizationState':
@@ -644,7 +671,7 @@ class TelegramClient extends ChangeNotifier {
         _onConnection(update['state']);
       case 'updateFileGenerationStart':
       case 'updateFileGenerationStop':
-        _voiceUploads.observe(update);
+        _uploads.observe(update);
       case 'updateNewChat':
         _putChat(update['chat']);
       case 'updateChatTitle':
@@ -656,13 +683,13 @@ class TelegramClient extends ChangeNotifier {
       case 'updateChatLastMessage':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null) {
+          final preview = TgMessage.parse(update['last_message']);
+          if (preview?.scheduled == true) return;
           _historyTurns.remove(chat.id);
-          chat.lastMessage = TgMessage.parse(update['last_message']);
-          final preview = chat.lastMessage;
+          chat.lastMessage = preview;
           if (preview != null &&
               preview.chatId == chat.id &&
               preview.sendState == TgSendState.sent &&
-              !preview.scheduled &&
               preview.id > (_messages[chat.id]?.lastOrNull?.id ?? 0)) {
             _pendingPreview[chat.id] = preview.id;
             _unreadAnchors.remove(chat.id);
@@ -680,6 +707,11 @@ class TelegramClient extends ChangeNotifier {
           chat.applyPosition(update['position']);
           notifyListeners();
         }
+      case 'updateChatReadOutbox':
+        final chat = chats[tdDecimalInt(update['chat_id'])];
+        if (bridgeLogin != null && chat != null && chat.applyOutbox(update)) {
+          notifyListeners();
+        }
       case 'updateChatReadInbox':
         final chat = chats[tdInt(update['chat_id'])];
         if (chat != null && chat.applyInbox(update)) {
@@ -687,29 +719,27 @@ class TelegramClient extends ChangeNotifier {
           onNotificationState?.call(chat.id);
           notifyListeners();
         }
+      case 'updateBasicGroup':
       case 'updateSupergroup':
-        final data = update['supergroup'];
+        final basic = update['@type'] == 'updateBasicGroup';
+        final data = update[basic ? 'basic_group' : 'supergroup'];
         if (bridgeLogin != null && data is Map) {
-          final chat = _channels[tdDecimalInt(data['id'])];
-          if (chat != null && identical(chats[chat.id], chat)) {
-            _applyChannelRole(chat, data);
+          final group = (basic
+              ? _basicGroups
+              : _supergroups)[tdDecimalInt(data['id'])];
+          if (group != null && identical(chats[group.id], group)) {
+            _applyGroupRole(group, data);
           }
         }
       case 'updateChatPermissions':
-        final chat = chats[tdInt(update['chat_id'])];
+        final chat = chats[tdDecimalInt(update['chat_id'])];
         final permissions = update['permissions'];
-        if (chat != null && permissions is Map &&
-            permissions['can_send_basic_messages'] == false) {
+        if (chat != null && permissions is Map) {
           _roleRequests[chat] = null;
-        }
-        // A restriction can retire an open composer. Lifting a default
-        // restriction alone does not establish this account's right to post.
-        if (chat != null &&
-            chat.canPost &&
-            permissions is Map &&
-            permissions['can_send_basic_messages'] == false) {
-          chat.canPost = false;
-          notifyListeners();
+          if (chat.restrictPermissions(permissions)) {
+            _uploads.checkCurrent();
+            notifyListeners();
+          }
         }
       case 'updateChatNotificationSettings':
         final chat = chats[tdInt(update['chat_id'])];
@@ -737,6 +767,32 @@ class TelegramClient extends ChangeNotifier {
       case 'updateNewMessage':
         final message = TgMessage.parse(update['message']);
         if (message != null) _addMessage(message, live: true);
+      case 'updateMessageContentOpened':
+        final chat = tdDecimalInt(update['chat_id']);
+        final message = tdDecimalInt(update['message_id']);
+        if (bridgeLogin == null ||
+            chat == null ||
+            message == null ||
+            message <= 0) {
+          return;
+        }
+        bool unheard(TgMessage row) =>
+            row.content.kind == TgContentKind.voice &&
+            !row.selfDestruct &&
+            row.content.listened != true;
+        _changeMessage(
+          chat,
+          message,
+          (row) => unheard(row)
+              ? row.copyWith(
+                  content: row.content.withFile(
+                    row.content.file,
+                    listened: true,
+                  ),
+                )
+              : row,
+          previewIf: unheard,
+        );
       case 'updateMessageContent':
         final chat = tdDecimalInt(update['chat_id']);
         final message = tdDecimalInt(update['message_id']);
@@ -762,9 +818,7 @@ class TelegramClient extends ChangeNotifier {
         _changeMessage(
           tdInt(update['chat_id']),
           tdInt(update['message_id']),
-          (message) => message.copyWith(
-            editedAt: editedAt,
-          ),
+          (message) => message.copyWith(editedAt: editedAt),
         );
       case 'updateMessageInteractionInfo':
         final (counts, mine) = TgMessage.parseReactions(
@@ -810,7 +864,8 @@ class TelegramClient extends ChangeNotifier {
           if (chat != null) _relay(message);
         }
       case 'updateMessageSendFailed':
-        final chatId = tdInt(update['chat_id']) ??
+        final chatId =
+            tdInt(update['chat_id']) ??
             (update['message'] is Map
                 ? tdInt((update['message'] as Map)['chat_id'])
                 : null);
@@ -877,13 +932,14 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _onAuthState(Object? state) {
+    _memberDirectory?.close();
     _offlineLogin = null;
     _lastRecovery.stop();
-    for (final channel in _channels.values) {
-      channel.canPost = false;
-      _roleRequests[channel] = null;
+    for (final group in _supergroups.values.followedBy(_basicGroups.values)) {
+      group.retireRole();
+      _roleRequests[group] = null;
     }
-    _voiceUploads.retire();
+    _uploads.retire();
     // A superseded first getMe never established who owned early rows,
     // even those already joined by updateNewChat. Confirmed caches still
     // follow the usual actor check in _afterReady.
@@ -952,11 +1008,12 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _clear() {
-    _voiceUploads.retire();
+    _uploads.retire();
     _drafts.clear();
     _resetListPages();
     chats.clear();
-    _channels.clear();
+    _supergroups.clear();
+    _basicGroups.clear();
     _fileLocations.clear();
     _orphanChats.clear();
     _messages.clear();
@@ -997,16 +1054,18 @@ class TelegramClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _afterReady(int generation, TelegramBridgeLogin? previous) async {
+  Future<void> _afterReady(
+    int generation,
+    TelegramBridgeLogin? previous,
+  ) async {
     bool current() => _startupCurrent(generation);
     if (!current()) return;
     try {
       final me = await engine.send({'@type': 'getMe'});
       if (!current()) return;
       final actor = tdInt(me['id']) ?? 0;
-      final confirmed = me['@type'] == 'user' &&
-          actor > 0 &&
-          tdDecimalInt(me['id']) == actor;
+      final confirmed =
+          me['@type'] == 'user' && actor > 0 && tdDecimalInt(me['id']) == actor;
       if (_cachedActor != 0 && (!confirmed || _cachedActor != actor)) _clear();
       if (!confirmed) {
         _offerChatRetry(generation, () => _afterReady(generation, null));
@@ -1132,7 +1191,8 @@ class TelegramClient extends ChangeNotifier {
     ].where((part) => part.isNotEmpty).join(' ');
     if (id > 0 && id == selfUserId && (own || _ownName?.actor == id)) {
       selfName = name;
-      final valid = user['@type'] == 'user' &&
+      final valid =
+          user['@type'] == 'user' &&
           (user['id'] == id || user['id'] == id.toString());
       if (!valid) {
         _ownName = null;
@@ -1156,20 +1216,30 @@ class TelegramClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _forgetChannel(TgChat chat) {
-    if (identical(_channels[chat.supergroupId], chat)) {
-      _channels.remove(chat.supergroupId);
+  void _forgetGroup(TgChat chat) {
+    if (identical(_supergroups[chat.supergroupId], chat)) {
+      _supergroups.remove(chat.supergroupId);
+    }
+    if (identical(_basicGroups[chat.basicGroupId], chat)) {
+      _basicGroups.remove(chat.basicGroupId);
     }
     _roleRequests[chat] = null;
   }
 
-  /// Channel defaults never grant publication. Confirm this exact actor's
-  /// role; updates supersede any older in-flight lookup.
   Future<void> refreshChannelRole(TgChat chat) async {
+    if (chat.kind == TgChatKind.channel) await refreshGroupRole(chat);
+  }
+
+  /// TDLib chat defaults describe ordinary members only. A role update
+  /// supersedes a pending lookup even when the new permissions are identical.
+  Future<void> refreshGroupRole(TgChat chat) async {
     final login = bridgeLogin;
+    final basic = chat.basicGroupId > 0;
+    final group = basic
+        ? _basicGroups[chat.basicGroupId]
+        : _supergroups[chat.supergroupId];
     if (login == null ||
-        chat.kind != TgChatKind.channel ||
-        !identical(_channels[chat.supergroupId], chat) ||
+        !identical(group, chat) ||
         !identical(chats[chat.id], chat)) {
       return;
     }
@@ -1177,39 +1247,67 @@ class TelegramClient extends ChangeNotifier {
     _roleRequests[chat] = turn;
     Map? answer;
     try {
-      answer = await engine.send({
-        '@type': 'getSupergroup',
-        'supergroup_id': chat.supergroupId,
-      });
+      answer = await engine.send(
+        basic
+            ? {'@type': 'getBasicGroup', 'basic_group_id': chat.basicGroupId}
+            : {'@type': 'getSupergroup', 'supergroup_id': chat.supergroupId},
+      );
     } catch (_) {
-      // Missing authority keeps the channel read-only.
+      // No new authority. Drop any override of the room defaults.
     }
     if (identical(_roleRequests[chat], turn) &&
         identical(bridgeLogin, login) &&
         identical(chats[chat.id], chat)) {
-      _applyChannelRole(chat, answer);
+      _applyGroupRole(chat, answer);
     }
   }
 
-  void _applyChannelRole(TgChat chat, Map? data) {
+  void _applyGroupRole(TgChat chat, Map? data) {
     _roleRequests[chat] = null;
-    final mayPost = data?['@type'] == 'supergroup' &&
-        tdDecimalInt(data?['id']) == chat.supergroupId &&
-        data?['is_channel'] == true &&
-        data?['is_direct_messages_group'] != true &&
-        switch (data?['status']) {
-          {'@type': 'chatMemberStatusCreator', 'is_member': true} => true,
-          {
-            '@type': 'chatMemberStatusAdministrator',
-            'rights': {
-              '@type': 'chatAdministratorRights',
-              'can_post_messages': true,
-            },
-          } => true,
-          _ => false,
-        };
-    if (chat.canPost == mayPost) return;
-    chat.canPost = mayPost;
+    final channel = chat.kind == TgChatKind.channel;
+    final actual = data ?? const {};
+    final valid = chat.basicGroupId > 0
+        ? actual['@type'] == 'basicGroup' &&
+              tdDecimalInt(actual['id']) == chat.basicGroupId
+        : actual['@type'] == 'supergroup' &&
+              tdDecimalInt(actual['id']) == chat.supergroupId &&
+              actual['is_channel'] == channel &&
+              actual['is_direct_messages_group'] != true;
+    final inactive =
+        chat.basicGroupId > 0 &&
+        (actual['is_active'] == false ||
+            (tdDecimalInt(actual['upgraded_to_supergroup_id']) ?? 0) > 0);
+    final status = valid && !inactive ? actual['status'] : null;
+    final role = TelegramRole.parse(status);
+    final administrator = channel && role.administratorOrOwner;
+    if (channel && !administrator && identical(_memberDirectory?.group, chat)) {
+      _memberDirectory?.close();
+    }
+    if (!valid) {
+      chat.retireRole();
+      _uploads.checkCurrent();
+      notifyListeners();
+      return;
+    }
+    final publisher = switch (status) {
+      {
+        '@type': 'chatMemberStatusAdministrator',
+        'rights': {
+          '@type': 'chatAdministratorRights',
+          'can_post_messages': true,
+        },
+      } =>
+        true,
+      _ => false,
+    };
+    final changed = chat.applyRole(
+      role.code,
+      status is Map ? status['permissions'] : null,
+      publisher: publisher,
+    );
+    if (!changed && chat.channelAdministrator == administrator) return;
+    chat.channelAdministrator = administrator;
+    _uploads.checkCurrent();
     notifyListeners();
   }
 
@@ -1225,22 +1323,26 @@ class TelegramClient extends ChangeNotifier {
 
   void _storeChat(TgChat chat) {
     final previous = chats[chat.id];
-    if (previous != null) _forgetChannel(previous);
-    if (chat.kind == TgChatKind.channel && chat.supergroupId > 0) {
-      _channels[chat.supergroupId] = chat;
-    }
+    if (previous != null) _forgetGroup(previous);
+    if (chat.supergroupId > 0) _supergroups[chat.supergroupId] = chat;
+    if (chat.basicGroupId > 0) _basicGroups[chat.basicGroupId] = chat;
     if (previous?.kind != chat.kind || previous?.userId != chat.userId) {
       _drafts.remove(chat.id);
     }
     if (chats.length >= maxTelegramChats && !chats.containsKey(chat.id)) {
-      // Keep the most recently active chats.
-      final oldest = chats.values.toList()
-        ..sort(
-          (a, b) => (a.orders['main'] ?? 0).compareTo(b.orders['main'] ?? 0),
-        );
-      final removed = oldest.first.id;
+      final removed = TelegramEviction.choose(
+        chats,
+        drafts: _drafts,
+        active: {
+          ..._historyTurns.keys,
+          for (final request in _retrying) request.$2,
+          ?_memberDirectory?.group?.id,
+          ?_earlier?.chat.id,
+          ?_uploads.activeChat,
+        },
+      );
       final old = chats.remove(removed);
-      if (old != null) _forgetChannel(old);
+      if (old != null) _forgetGroup(old);
       _drafts.remove(removed);
       onNotificationState?.call(removed);
       _discardHistory(removed);
@@ -1259,7 +1361,9 @@ class TelegramClient extends ChangeNotifier {
       }
     }
     chats[chat.id] = chat;
+    _uploads.checkCurrent();
     onNotificationState?.call(chat.id);
+    if (_memberDirectory?.current == false) _memberDirectory?.close();
     if (_earlier?.current == false) _earlier?.close();
     notifyListeners();
   }
@@ -1310,6 +1414,9 @@ class TelegramClient extends ChangeNotifier {
   }
 
   void _addMessage(TgMessage message, {bool live = false}) {
+    // TDLib publishes scheduled updates ahead of delivery. They belong
+    // only in the schedule and cannot move read boundaries or previews.
+    if (message.scheduled) return;
     final known = chats.containsKey(message.chatId);
     if (!known &&
         _orphanChats.add(message.chatId) &&
@@ -1387,8 +1494,9 @@ class TelegramClient extends ChangeNotifier {
     if (previewContent && list[index].content.kind == TgContentKind.deleted) {
       return;
     }
-    if (chatId != null) _noteHistoryChange(chatId);
     final next = change(list[index]);
+    if (identical(next, list[index])) return;
+    if (chatId != null) _noteHistoryChange(chatId);
     _fileChanged(list[index], next);
     list[index] = next;
     final chat = chats[chatId];
@@ -1640,9 +1748,7 @@ class TelegramClient extends ChangeNotifier {
           page.length > limit) {
         return false;
       }
-      final rows = <TgMessage>[
-        for (final json in page) ?_historyRow(json, id),
-      ];
+      final rows = <TgMessage>[for (final json in page) ?_historyRow(json, id)];
       if (rows.isEmpty) return false;
       var plan = rows.length == page.length
           ? TelegramUnread.plan(marker, rows)
@@ -1741,6 +1847,7 @@ class TelegramClient extends ChangeNotifier {
 
   TgMessage? _historyRow(Object? json, int chatId) {
     if (json is! Map ||
+        json['scheduling_state'] != null ||
         json['@type'] != 'message' ||
         json['is_outgoing'] is! bool ||
         json['content'] is! Map ||
@@ -2053,7 +2160,10 @@ class TelegramClient extends ChangeNotifier {
     TelegramDraft? draft,
   }) async {
     _requireLogin();
-    final peer = chats[chatId]?.userId ?? 0;
+    if (chats[chatId]?.canPost != true) {
+      throw StateError('Telegram posting unavailable.');
+    }
+    final peer = chats[chatId]!.userId;
     final out = mods.outgoing(text, botChat: botUsers.contains(peer));
     if (out == null) return false;
     if (out.length > 4096) {
@@ -2082,6 +2192,7 @@ class TelegramClient extends ChangeNotifier {
       'scheduling_state': {
         '@type': 'messageSchedulingStateSendAtDate',
         'send_date': sendAt.toUtc().millisecondsSinceEpoch ~/ 1000,
+        'repeat_period': 0,
       },
   };
 
@@ -2094,14 +2205,14 @@ class TelegramClient extends ChangeNotifier {
     required bool Function() stillCurrent,
   }) {
     final login = _requireLogin();
-    return _voiceUploads.send(
+    return _uploads.send(
       chatId: chat.id,
       recording: recording,
       replyTo: reply?.id,
       current: () =>
           identical(login, bridgeLogin) &&
           identical(chat, chats[chat.id]) &&
-          chat.canPost &&
+          chat.permits(TgContentKind.voice) &&
           (reply == null ||
               (reply.chatId == chat.id && hasCurrentTarget(reply))) &&
           stillCurrent(),
@@ -2115,10 +2226,15 @@ class TelegramClient extends ChangeNotifier {
     int? replyTo,
     bool silent = false,
     TelegramDraft? draft,
+    String? generatedName,
+    bool Function()? stillCurrent,
     ({int width, int height})? photo,
+    TelegramVideo? video,
   }) async {
-    _requireLogin();
+    final login = _requireLogin();
+    final chat = chats[chatId];
     if (path.trim().isEmpty ||
+        (video != null && (!video.matches(path) || photo != null)) ||
         (photo != null &&
             (photo.width <= 0 ||
                 photo.height <= 0 ||
@@ -2126,36 +2242,79 @@ class TelegramClient extends ChangeNotifier {
                 photo.height > 10000))) {
       throw ArgumentError('Invalid Telegram attachment.');
     }
-    final local = {'@type': 'inputFileLocal', 'path': path};
-    final accepted = await _sendMessage(chatId, draft, {
-      '@type': 'sendMessage',
-      'chat_id': chatId,
-      if (replyTo != null)
-        'reply_to': {
-          '@type': 'inputMessageReplyToMessage',
-          'message_id': replyTo,
-        },
-      'options': _sendOptions(silent, null),
-      'input_message_content': {
-        if (photo == null) ...{
-          '@type': 'inputMessageDocument',
-          'document': local,
-        } else ...{
-          '@type': 'inputMessagePhoto',
-          'photo': {
-            '@type': 'inputPhoto',
-            'photo': local,
-            'width': photo.width,
-            'height': photo.height,
-            'added_sticker_file_ids': const <int>[],
+    final kind = video != null
+        ? TgContentKind.video
+        : photo != null
+        ? TgContentKind.photo
+        : TgContentKind.document;
+    bool permitted() =>
+        identical(login, bridgeLogin) &&
+        chat != null &&
+        identical(chat, chats[chatId]) &&
+        chat.permits(kind);
+    Future<void> submit(Map<String, Object?> local) async {
+      if (!permitted() || !(stillCurrent?.call() ?? true)) {
+        throw StateError('Telegram target changed.');
+      }
+      final accepted = await _sendMessage(chatId, draft, {
+        '@type': 'sendMessage',
+        'chat_id': chatId,
+        if (replyTo != null)
+          'reply_to': {
+            '@type': 'inputMessageReplyToMessage',
+            'message_id': replyTo,
           },
-          'show_caption_above_media': false,
-          'has_spoiler': false,
+        'options': _sendOptions(silent, null),
+        'input_message_content': {
+          if (video != null) ...{
+            '@type': 'inputMessageVideo',
+            'video': {
+              '@type': 'inputVideo',
+              'video': local,
+              'start_timestamp': 0,
+              'added_sticker_file_ids': const <int>[],
+              'duration': video.seconds,
+              'width': video.width,
+              'height': video.height,
+              'supports_streaming': video.streamable,
+            },
+            'show_caption_above_media': false,
+            'has_spoiler': false,
+          } else if (photo == null) ...{
+            '@type': 'inputMessageDocument',
+            'document': {
+              '@type': 'inputDocument',
+              'document': local,
+              'disable_content_type_detection': true,
+            },
+          } else ...{
+            '@type': 'inputMessagePhoto',
+            'photo': {
+              '@type': 'inputPhoto',
+              'photo': local,
+              'width': photo.width,
+              'height': photo.height,
+              'added_sticker_file_ids': const <int>[],
+            },
+            'show_caption_above_media': false,
+            'has_spoiler': false,
+          },
+          'caption': {'@type': 'formattedText', 'text': caption},
         },
-        'caption': {'@type': 'formattedText', 'text': caption},
-      },
-    });
-    if (!accepted) throw StateError('Telegram draft changed.');
+      });
+      if (!accepted) throw StateError('Telegram draft changed.');
+    }
+
+    if (generatedName == null) {
+      return submit({'@type': 'inputFileLocal', 'path': path});
+    }
+    return _uploads.attachment(
+      chatId: chatId,
+      path: path,
+      name: generatedName,
+      current: permitted,
+      submit: submit,
+    );
   }
 
   Future<void> edit(int chatId, int messageId, String text) async {
@@ -2210,6 +2369,9 @@ class TelegramClient extends ChangeNotifier {
         ?.where((m) => m.id == messageId)
         .firstOrNull;
     final mine = message?.myReactions.contains(emoji) ?? false;
+    if (!mine && chats[chatId]?.canReact != true) {
+      throw StateError('Telegram reactions unavailable.');
+    }
     await engine.send({
       '@type': mine ? 'removeMessageReaction' : 'addMessageReaction',
       'chat_id': chatId,
@@ -2223,8 +2385,20 @@ class TelegramClient extends ChangeNotifier {
   // Files.
 
   /// Acknowledge actual presentation, never a download or a hidden page.
-  Future<void> photoOpened(TgMessage target) async {
-    if (target.content.kind != TgContentKind.photo ||
+  Future<void> photoOpened(TgMessage target) =>
+      _opened(target, TgContentKind.photo);
+
+  Future<void> voiceListened(TgMessage target) async {
+    if (target.outgoing ||
+        target.content.listened != false ||
+        visibleMessage(target.chatId, target.id)?.content.listened != false) {
+      return;
+    }
+    await _opened(target, TgContentKind.voice);
+  }
+
+  Future<void> _opened(TgMessage target, TgContentKind kind) async {
+    if (target.content.kind != kind ||
         target.selfDestruct ||
         target.scheduled ||
         target.sendState != TgSendState.sent ||
@@ -2277,12 +2451,35 @@ class TelegramClient extends ChangeNotifier {
 
   // Sponsored messages (required in channels) and tools.
 
-  /// The sponsored messages Telegram serves for a channel; shown marked as
-  /// sponsored.
+  // A TDLib sponsor message ID is unique in its chat. Only the exact
+  // chat and login that produced this object may report it.
+  final _sponsorship = Expando<({TelegramBridgeLogin login, TgChat chat})>();
+  final _shownSponsors = Expando<bool>();
+
+  bool _sponsorChat(TgChat chat) =>
+      chat.kind == TgChatKind.channel ||
+      chat.kind == TgChatKind.private && botUsers.contains(chat.userId);
+
+  bool currentSponsored(int chatId, TgSponsored ad) {
+    final origin = _sponsorship[ad];
+    if (origin == null ||
+        !identical(origin.login, bridgeLogin) ||
+        !identical(origin.chat, chats[chatId]) ||
+        !_sponsorChat(origin.chat)) {
+      return false;
+    }
+    final rows = _messages[chatId];
+    if (rows == null) return true;
+    final i = _position(rows, ad.id);
+    return i == rows.length || rows[i].id != ad.id;
+  }
+
+  /// Accept only complete text placements until the sponsored media is
+  /// fully available. Do not announce a partial caption as a viewed ad.
   Future<List<TgSponsored>> sponsoredFor(int chatId) async {
     final login = bridgeLogin;
     final chat = chats[chatId];
-    if (login == null || chat == null || chat.kind != TgChatKind.channel) {
+    if (login == null || chat == null || !_sponsorChat(chat)) {
       return const [];
     }
     try {
@@ -2290,29 +2487,57 @@ class TelegramClient extends ChangeNotifier {
         '@type': 'getChatSponsoredMessages',
         'chat_id': chatId,
       });
-      if (!identical(login, bridgeLogin) || !identical(chat, chats[chatId])) {
+      if (!identical(login, bridgeLogin) ||
+          !identical(chat, chats[chatId]) ||
+          answer['@type'] != 'sponsoredMessages') {
         return const [];
       }
-      return [
-        for (final json in _list(answer['messages']).take(5))
-          ?TgSponsored.parse(json),
-      ];
+      final result = <TgSponsored>[];
+      final ids = <int>{};
+      for (final raw in _list(answer['messages']).take(5)) {
+        final ad = TgSponsored.parse(raw);
+        if (ad == null || !ids.add(ad.id)) continue;
+        _sponsorship[ad] = (login: login, chat: chat);
+        if (currentSponsored(chatId, ad)) result.add(ad);
+      }
+      return result;
     } on TdError {
       return const [];
     }
   }
 
-  /// Tells Telegram a sponsored message was shown (its terms require it).
+  /// Unlike a normal read receipt, a sponsored view cannot force a chat read.
   Future<void> sponsoredShown(int chatId, TgSponsored sponsored) async {
-    if (bridgeLogin == null) return;
+    if (!currentSponsored(chatId, sponsored) ||
+        _shownSponsors[sponsored] == true) {
+      return;
+    }
+    _shownSponsors[sponsored] = true;
     try {
       await engine.send({
-        '@type': 'viewSponsoredMessage',
+        '@type': 'viewMessages',
         'chat_id': chatId,
-        'sponsored_message_id': sponsored.id,
+        'message_ids': [sponsored.id],
+        'source': {'@type': 'messageSourceChatHistory'},
+        'force_read': false,
       });
     } on TdError {
-      // Counted when possible.
+      // Do not retry an uncertain impression.
+    }
+  }
+
+  Future<void> sponsoredOpened(int chatId, TgSponsored sponsored) async {
+    if (sponsored.url.isEmpty || !currentSponsored(chatId, sponsored)) return;
+    try {
+      await engine.send({
+        '@type': 'clickChatSponsoredMessage',
+        'chat_id': chatId,
+        'message_id': sponsored.id,
+        'is_media_click': false,
+        'from_fullscreen': false,
+      });
+    } on TdError {
+      // A failure to report cannot reopen the external link.
     }
   }
 
@@ -2359,7 +2584,8 @@ class TelegramClient extends ChangeNotifier {
 
   @override
   void dispose() {
-    _voiceUploads.retire();
+    _memberDirectory?.close();
+    _uploads.retire();
     _drafts.clear();
     unawaited(_draftChanges.close());
     _resetListPages();
@@ -2414,6 +2640,7 @@ class TelegramEarlierHistory {
   /// bounded chunks even if every message contains a long caption.
   Future<({List<TgMessage> rows, int total})?> search(
     String query, {
+    TelegramSearchFilter filter = TelegramSearchFilter.all,
     required bool Function() stillCurrent,
   }) async {
     if (!searching || !current || query.length > 256) return null;
@@ -2422,10 +2649,14 @@ class TelegramEarlierHistory {
     if (!valid()) return null;
     final needle = query.trim().toLowerCase();
     final rows = <TgMessage>[];
+    final pending = <TgMessage>[];
     var total = 0;
     var characters = 0;
     for (final (index, row) in page.indexed) {
-      if (characters >= 65536 || (index > 0 && index % 32 == 0)) {
+      if (characters >= 65536 ||
+          (index > 0 && index % TelegramSearch.chunk == 0)) {
+        TelegramSearch.append(rows, pending, needle, filter);
+        pending.clear();
         await Future<void>.delayed(Duration.zero);
         if (!valid()) return null;
         characters = 0;
@@ -2441,12 +2672,9 @@ class TelegramEarlierHistory {
         continue;
       }
       total++;
-      if (needle.isEmpty ||
-          content.text.toLowerCase().contains(needle) ||
-          (content.file?.name.toLowerCase().contains(needle) ?? false)) {
-        rows.add(row);
-      }
+      pending.add(row);
     }
+    TelegramSearch.append(rows, pending, needle, filter);
     return valid() ? (rows: rows, total: total) : null;
   }
 

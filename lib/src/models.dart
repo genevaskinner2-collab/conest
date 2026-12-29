@@ -1114,21 +1114,7 @@ class ContactRoutingPreferences {
     TransportKind kind,
     GlobalConnectivityPreferences global,
   ) {
-    final globalPolicy = global.policyFor(kind);
-    final contactPolicy = policyFor(kind);
-    if (globalPolicy == TransportPolicy.disabled ||
-        contactPolicy == TransportPolicy.disabled) {
-      return TransportPolicy.disabled;
-    }
-    if (globalPolicy == TransportPolicy.askBeforeUse ||
-        contactPolicy == TransportPolicy.askBeforeUse) {
-      return TransportPolicy.askBeforeUse;
-    }
-    if (globalPolicy == TransportPolicy.preferred ||
-        contactPolicy == TransportPolicy.preferred) {
-      return TransportPolicy.preferred;
-    }
-    return TransportPolicy.automatic;
+    return TransportPlan.combine(global.policyFor(kind), policyFor(kind));
   }
 
   ContactRoutingPreferences copyWith({
@@ -4285,8 +4271,7 @@ class ConversationRecord {
   final bool mentionsOnly;
 
   /// Whether notifications are off for this chat at [now].
-  bool mutedAt(DateTime now) =>
-      muted || (mutedUntil != null && mutedUntil!.isAfter(now));
+  bool mutedAt(DateTime now) => conversationMuted(muted, mutedUntil, now);
 
   ConversationRecord copyWith({
     List<ChatMessage>? messages,
@@ -5187,6 +5172,7 @@ class PendingGroupMembershipDelivery {
     required this.groupId,
     required this.targetDeviceId,
     required this.membershipVersion,
+    this.signedMembershipId,
     required this.originalMessageId,
     required this.reason,
     required this.lastAttemptedAt,
@@ -5206,6 +5192,10 @@ class PendingGroupMembershipDelivery {
   /// has been computed.
   final int membershipVersion;
 
+  /// Pins the signed roster for delivery of a departure. Older snapshots
+  /// without a pin cannot send a later group view to a former member.
+  final String? signedMembershipId;
+
   /// `messageId` of the original `group_membership` envelope. Used to
   /// correlate an inbound `group_membership_ack` with the queued entry.
   final String originalMessageId;
@@ -5224,6 +5214,7 @@ class PendingGroupMembershipDelivery {
 
   PendingGroupMembershipDelivery copyWith({
     int? membershipVersion,
+    String? signedMembershipId,
     String? originalMessageId,
     String? reason,
     DateTime? lastAttemptedAt,
@@ -5233,6 +5224,10 @@ class PendingGroupMembershipDelivery {
       groupId: groupId,
       targetDeviceId: targetDeviceId,
       membershipVersion: membershipVersion ?? this.membershipVersion,
+      signedMembershipId: signedMembershipId ??
+          (membershipVersion == null || membershipVersion == this.membershipVersion
+              ? this.signedMembershipId
+              : null),
       originalMessageId: originalMessageId ?? this.originalMessageId,
       reason: reason ?? this.reason,
       lastAttemptedAt: lastAttemptedAt ?? this.lastAttemptedAt,
@@ -5244,6 +5239,7 @@ class PendingGroupMembershipDelivery {
     'groupId': groupId,
     'targetDeviceId': targetDeviceId,
     'membershipVersion': membershipVersion,
+    'signedMembershipId': ?signedMembershipId,
     'originalMessageId': originalMessageId,
     'reason': reason,
     'lastAttemptedAt': lastAttemptedAt.toIso8601String(),
@@ -5255,6 +5251,7 @@ class PendingGroupMembershipDelivery {
       groupId: json['groupId'] as String,
       targetDeviceId: json['targetDeviceId'] as String,
       membershipVersion: (json['membershipVersion'] as num?)?.toInt() ?? 1,
+      signedMembershipId: json['signedMembershipId'] as String?,
       originalMessageId: json['originalMessageId'] as String? ?? '',
       reason: json['reason'] as String? ?? '',
       lastAttemptedAt:
@@ -5889,6 +5886,7 @@ class VaultSnapshot {
     this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
     this.seenMessageDigests = const <String, String>{},
+    this.directDeletionKeys = const <String>{},
     this.savedDeletionMarker,
     this.historyRecovery = const [],
     this.historyDigestOffsets = const {},
@@ -5989,6 +5987,11 @@ class VaultSnapshot {
   /// first, capped), so an identical copy arriving later over another route
   /// or after a restart is acknowledged without decrypting it again.
   final Map<String, String> seenMessageDigests;
+
+  /// Scoped digests of authenticated direct deletions, oldest first.
+  /// Ordinary envelope traffic cannot evict this independent window.
+  static const directDeletionLimit = 8192;
+  final Set<String> directDeletionKeys;
 
   /// Minimum authenticated Saved companion generation for an enrolled profile.
   final String? savedDeletionMarker;
@@ -6182,6 +6185,7 @@ class VaultSnapshot {
     Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
     Map<String, String>? seenMessageDigests,
+    Set<String>? directDeletionKeys,
     List<Map<String, dynamic>>? historyRecovery,
     Map<String, int>? historyDigestOffsets,
     Map<String, Map<String, dynamic>>? contactRepair,
@@ -6255,6 +6259,9 @@ class VaultSnapshot {
       groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
+      directDeletionKeys: newOwner
+          ? const <String>{}
+          : directDeletionKeys ?? this.directDeletionKeys,
       savedDeletionMarker: clearIdentity ? null : savedDeletionMarker,
       historyRecovery: historyRecovery ?? this.historyRecovery,
       historyDigestOffsets: newOwner
@@ -6382,6 +6389,8 @@ class VaultSnapshot {
             .toList(),
       if (seenMessageDigests.isNotEmpty)
         'seenMessageDigests': seenMessageDigests,
+      if (directDeletionKeys.isNotEmpty)
+        'directDeletionKeysV1': directDeletionKeys.toList(growable: false),
       if (savedDeletionMarker != null) 'savedDeletionV2': savedDeletionMarker,
       if (historyRecovery.isNotEmpty) 'historyRecoveryV1': historyRecovery,
       if (historyDigestOffsets.isNotEmpty) 'historyDigestOffsetsV1': historyDigestOffsets,
@@ -6647,6 +6656,13 @@ class VaultSnapshot {
           for (final MapEntry(:key, :value) in map.entries)
             if (value is String) key: value,
       },
+      directDeletionKeys: Set<String>.unmodifiable({
+        if (json['directDeletionKeysV1'] case final List records)
+          for (final key in records.skip(records.length > directDeletionLimit
+              ? records.length - directDeletionLimit
+              : 0))
+            if (key is String && key.length == 44) key,
+      }),
       defaultRelayRouteKeys: <String>{
         for (final value
             in (json['defaultRelayRouteKeys'] as List<dynamic>? ?? const []))

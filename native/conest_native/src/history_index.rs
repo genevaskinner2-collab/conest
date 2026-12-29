@@ -178,3 +178,73 @@ fn rejects_overlong_read_batches_and_undersized_state() {
     }
     assert_eq!(state, [1, 1, 1, 9, 1, 8, 9, 9, 1]);
 }
+
+/// Return mutation in bits 0..2, arrival policy in 3..4, and mirror in bit 5.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_write_v1(length: i64, found: i64, flags: u16) -> i32 {
+    use conest_core::history_index::{Arrival, HistoryWrite, Mutation};
+    if flags >= 1024 {
+        return -1;
+    }
+    let input = HistoryWrite {
+        group: flags & 1 != 0,
+        immutable: flags & 2 != 0,
+        outbound: flags & 4 != 0,
+        supplied_arrival: flags & 8 != 0,
+        previous_arrival: flags & 16 != 0,
+        body_changed: flags & 32 != 0,
+        deletion_changed: flags & 64 != 0,
+        edit_changed: flags & 128 != 0,
+        reactions_changed: flags & 256 != 0,
+    };
+    let Some(change) = input.plan(length, found, flags & 512 != 0) else {
+        return -1;
+    };
+    let action = match change.mutation {
+        Mutation::Idle => 0,
+        Mutation::CopyAppend => 1,
+        Mutation::ShareAppend => 2,
+        Mutation::Replace => 3,
+        Mutation::Remove => 4,
+    };
+    let arrival = match change.arrival {
+        Arrival::Supplied => 0,
+        Arrival::Existing => 8,
+        Arrival::Local => 16,
+    };
+    action | arrival | (i32::from(change.mirror) << 5)
+}
+
+#[test]
+fn rejects_stale_history_positions_before_a_write() {
+    assert_eq!(conest_history_write_v1(0, -1, 0), 17);
+    assert_eq!(conest_history_write_v1(64, -1, 3), 50);
+    assert_eq!(conest_history_write_v1(64, 0, 17), 11);
+    assert_eq!(conest_history_write_v1(64, 0, 81), 43);
+    assert_eq!(conest_history_write_v1(64, 64, 0), -1);
+    assert_eq!(conest_history_write_v1(64, 0, 1024), -1);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_direct_deletion_v1(flags: u8) -> i32 {
+    use conest_core::history_index::{DeletionControl, DirectDeletion::*};
+    if flags & !127 != 0 {
+        return -1;
+    }
+    let control = DeletionControl {
+        active: flags & 1 != 0,
+        retiring: flags & 2 != 0,
+        sender_bound: flags & 4 != 0,
+        present: flags & 8 != 0,
+        matching: flags & 16 != 0,
+        same_record: flags & 32 != 0,
+        linked: flags & 64 != 0,
+    };
+    match control.plan() {
+        Ignore => 0,
+        Remember => 1,
+        Remove => 2,
+        Withdraw => 3,
+        Retire => 4,
+    }
+}

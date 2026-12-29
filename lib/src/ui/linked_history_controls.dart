@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../messenger_controller.dart';
+import '../sync/sync_prefs.dart';
 import 'route_visibility.dart';
 
 class LinkedHistoryControls extends StatefulWidget {
@@ -172,16 +173,194 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
     }
   }
 
+  Future<void> _categories(
+    MessengerController controller,
+    LinkedHistoryEditor editor,
+  ) async {
+    if (_turn != null ||
+        !_visible ||
+        !identical(widget.controller, controller) ||
+        !editor.categoriesCurrent) {
+      return;
+    }
+    final turn = Object();
+    setState(() => _turn = turn);
+    bool active() =>
+        identical(turn, _turn) && _visible && editor.categoriesCurrent;
+    final l = l10nOf(context);
+    final choices = Map.of(editor.categories);
+    final labels = {
+      SyncCategory.messages: l.contentClassText,
+      SyncCategory.saved: l.uiSavedMessagesC0FA7E,
+      SyncCategory.contacts: l.uiContactsB0DD61,
+      if (editor.sharesSettings) SyncCategory.settings: l.tabSettings,
+      SyncCategory.media: l.uiMEDIAB85FA2,
+      SyncCategory.files: l.autoMediaFiles,
+    };
+    String amount(SyncAmount option) => switch (option) {
+      SyncAmount.off => l.autoMediaOff,
+      SyncAmount.recent => l.uiValueDaysEE919A(editor.days),
+      SyncAmount.all => l.circumventionAlways,
+    };
+    Set<SyncAmount> options(SyncCategory category) => {
+      SyncAmount.off,
+      if (category != SyncCategory.contacts &&
+          category != SyncCategory.settings)
+        SyncAmount.recent,
+      if (category != SyncCategory.messages) SyncAmount.all,
+      // Preserve a previously stored choice even on an earlier client.
+      editor.categories[category]!,
+    };
+    try {
+      final save = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => StatefulBuilder(
+          builder: (_, update) => AlertDialog(
+            title: Text(l.devicesSyncSpeed),
+            scrollable: true,
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final entry in labels.entries) ...[
+                    if (entry.key == SyncCategory.media)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 16),
+                        child: Text(
+                          l.autoMediaTitle,
+                          style: Theme.of(dialog).textTheme.titleSmall,
+                        ),
+                      ),
+                    Row(
+                      children: [
+                        Expanded(child: Text(entry.value)),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: DropdownButton<SyncAmount>(
+                            key: ValueKey('linked-category-${entry.key.name}'),
+                            isExpanded: true,
+                            value: choices[entry.key],
+                            items: [
+                              for (final option in options(entry.key))
+                                DropdownMenuItem(
+                                  value: option,
+                                  child: Text(amount(option)),
+                                ),
+                            ],
+                            onChanged: (value) {
+                              if (value != null) {
+                                update(() => choices[entry.key] = value);
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                  Text(
+                    l.devicesSyncMetered,
+                    style: Theme.of(dialog).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => _close(dialog),
+                child: Text(l.actionCancel),
+              ),
+              FilledButton(
+                key: const ValueKey('linked-categories-save'),
+                onPressed:
+                    labels.keys.any(
+                      (key) => editor.categories[key] != choices[key],
+                    )
+                    ? () => _close(dialog, true)
+                    : null,
+                child: Text(l.actionSave),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (save != true || !mounted || !active()) return;
+      final reviewed = Map<SyncCategory, SyncAmount>.unmodifiable(choices);
+      final expanded = editor.expansions(reviewed);
+      if (expanded == null) return;
+      if (expanded.isNotEmpty) {
+        final confirm = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: Text(l.devicesSyncSpeed),
+            scrollable: true,
+            content: Text(
+              [
+                for (final key in expanded)
+                  '${labels[key]} · ${amount(reviewed[key]!)}',
+              ].join('\n'),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => _close(dialog),
+                child: Text(l.actionCancel),
+              ),
+              FilledButton(
+                key: const ValueKey('linked-categories-allow'),
+                onPressed: () => _close(dialog, true),
+                child: Text(l.uiAllow3AD0E3),
+              ),
+            ],
+          ),
+        );
+        if (confirm != true || !active()) return;
+      }
+      try {
+        await editor.saveCategories(
+          reviewed,
+          confirmed: expanded.isNotEmpty,
+          visible: active,
+        );
+      } catch (_) {
+        if (mounted && active()) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(l.uiSaveFailedValue534182(l.devicesSyncSpeed)),
+            ),
+          );
+        }
+      }
+    } finally {
+      if (mounted && identical(turn, _turn)) setState(() => _turn = null);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
     final editor = controller.linkedHistoryEditor;
-    if (editor == null) return const SizedBox.shrink();
-    return TextButton.icon(
-      key: const ValueKey('linked-history'),
-      icon: const Icon(Icons.history),
-      label: Text(l10nOf(context).linkedHistory),
-      onPressed: _turn == null ? () => _edit(controller, editor) : null,
+    final categories = controller.linkedSyncEditor;
+    if (categories == null) return const SizedBox.shrink();
+    final l = l10nOf(context);
+    return Wrap(
+      children: [
+        if (editor != null)
+          TextButton.icon(
+            key: const ValueKey('linked-history'),
+            icon: const Icon(Icons.history),
+            label: Text(l.linkedHistory),
+            onPressed: _turn == null ? () => _edit(controller, editor) : null,
+          ),
+        TextButton.icon(
+          key: const ValueKey('linked-categories'),
+          icon: const Icon(Icons.tune),
+          label: Text('${l.devicesSyncSpeed} · ${l.contentRoutingCustom}'),
+          onPressed: _turn == null && categories.categoriesCurrent
+              ? () => _categories(controller, categories)
+              : null,
+        ),
+      ],
     );
   }
 }

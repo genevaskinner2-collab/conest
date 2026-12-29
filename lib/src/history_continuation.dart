@@ -5,6 +5,11 @@ const _historyIdTrial = bool.fromEnvironment(
   defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
       String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
 );
+const _historyWindowTrial = _historyIdTrial && bool.fromEnvironment(
+  'CONEST_M33_HISTORY_WINDOW',
+  defaultValue: bool.fromEnvironment('CONEST_RAW_CANARY') ||
+      String.fromEnvironment('CONEST_BUILD_CHANNEL') == 'canary',
+);
 final _historyTag = RegExp(r'^req-[0-9a-f]{20}$');
 bool _validHistoryTag(Object? id) =>
     id is String && id.length == 24 && _historyTag.hasMatch(id);
@@ -21,7 +26,93 @@ extension _HistoryCorrelation on MessengerController {
         _historyOwner(peer, account: identity?.accountId) != null;
   }
 
-  bool _matchesHistoryId(String peer, String? expected, Map event) {
+  // Called only for a separately authenticated, tagged sibling.
+  bool _historyWindowPeer(String peer) =>
+      _historyWindowTrial &&
+      _contactByDeviceId(peer)?.featureCapabilities.contains(
+        ApplicationCapability.ownHistoryWindowV1,
+      ) == true;
+
+  // Advertise a finite age only when it can reduce the peer's existing
+  // outbound cap. Older siblings see their original request verbatim.
+  int? _requestedHistoryDays(String peer, String chat) {
+    final me = identity;
+    if (me == null || chat.startsWith('group:') || !_historyWindowPeer(peer)) {
+      return null;
+    }
+    final prefs = _effectiveHistoryLimits(me);
+    final saved = chat == 'saved' || chat == me.deviceId;
+    if (prefs.amount(saved ? SyncCategory.saved : SyncCategory.messages) != SyncAmount.recent) {
+      return null;
+    }
+    return saved || prefs.windowDays < OwnDeviceSyncPrefs.defaultWindowDays
+        ? prefs.windowDays : null;
+  }
+
+  Duration? _historyPairWindow(String chat, Object? requested) {
+    final local = _historyServingWindow(chat);
+    if (requested is! int || chat.startsWith('group:')) return local;
+    final peer = Duration(days: requested);
+    return local == null || peer < local ? peer : local;
+  }
+
+  bool _validHistoryWindow(String peer, Map item) {
+    if (!item.containsKey('windowDays')) return true;
+    final chat = item['chat'];
+    final days = item['windowDays'];
+    return item['rid'] != null &&
+        chat is String &&
+        !chat.startsWith('group:') &&
+        days is int &&
+        OwnDeviceSyncPrefs.windowChoices.contains(days) &&
+        _historyWindowPeer(peer);
+  }
+
+  Map<String, Object?>? _boundedHistoryRequest(Object? raw, String peer) {
+    if (raw is! Map) return null;
+    final chat = raw['chat'];
+    if (chat is! String || chat.isEmpty || chat.length > 170 ||
+        !_ownSyncAllowsHistory(chat, peer: peer)) {
+      return null;
+    }
+    final rid = raw['rid'];
+    if (raw.containsKey('rid') &&
+        (!_validHistoryTag(rid) || !_taggedHistory(peer))) {
+      return null;
+    }
+    if (!_validHistoryWindow(peer, raw)) return null;
+    final days = raw['windowDays'];
+    final cursor = raw['cursor'];
+    // A negotiated request identifies one specific range. Treating a bad
+    // continuation as a first page could spend a grant on the wrong rows.
+    // Preserve the deployed parser for untagged peers.
+    if (rid != null && raw.containsKey('cursor')) {
+      if (cursor is! Map ||
+          (cursor.containsKey('id') && cursor['id'] is! String)) {
+        return null;
+      }
+      final checked = _olderHistoryCursor(cursor, null);
+      if (checked == null) return null;
+      return {'chat': chat, 'rid': rid, 'windowDays': ?days, 'cursor': checked};
+    }
+    final at = cursor is Map && cursor['at'] is String
+        ? cursor['at'] as String
+        : null;
+    final id = cursor is Map && cursor['id'] is String
+        ? cursor['id'] as String
+        : '';
+    if ((at != null && at.length > 64) || id.length > 160) return null;
+    return {
+      'chat': chat,
+      'rid': ?rid,
+      'windowDays': ?days,
+      if (at != null && DateTime.tryParse(at) != null)
+        'cursor': {'at': at, if (id.isNotEmpty) 'id': id},
+    };
+  }
+
+  bool _matchesHistoryId(String peer, String? expected, Map event, int? days) {
+    if (!_validHistoryWindow(peer, event) || days != event['windowDays']) return false;
     if (expected == null) return !event.containsKey('rid');
     return expected == event['rid'] &&
         _taggedHistory(peer) &&
@@ -33,6 +124,10 @@ extension _HistoryCorrelation on MessengerController {
   bool _currentHistoryIds(String? peer, Map<String, Object?> event) {
     final type = event['type'];
     if (type == 'history_page') {
+      if (event.containsKey('windowDays') &&
+          (peer == null || !_validHistoryWindow(peer, event))) {
+        return false;
+      }
       return !event.containsKey('rid') ||
           (peer != null &&
               _validHistoryTag(event['rid']) &&
@@ -42,14 +137,30 @@ extension _HistoryCorrelation on MessengerController {
     final rows = event['chats'];
     if (rows is! List || rows.length > 32) return false;
     for (final item in rows) {
-      if (item is! Map || !item.containsKey('rid')) continue;
+      if (item is! Map) continue;
+      if (item.containsKey('windowDays') &&
+          (peer == null || !_validHistoryWindow(peer, item))) {
+        return false;
+      }
+      // A retry can carry several group cursors. Check each group even
+      // when the original sibling predates request IDs or we are merely
+      // refusing a request. Preserve opaque legacy names outside the group
+      // namespace, but never let a missing grp- record restore authority.
+      final chat = item['chat'];
+      if (chat is String &&
+          chat.startsWith('group:') &&
+          (chat.startsWith('group:grp-') ||
+              _historyGroup(chat.substring(6)) != null) &&
+          (peer == null || !_ownSyncAllowsHistory(chat, peer: peer))) {
+        return false;
+      }
+      if (!item.containsKey('rid')) continue;
       if (peer == null ||
           !_validHistoryTag(item['rid']) ||
           !_taggedHistory(peer)) {
         return false;
       }
       if (type == 'history_wait') continue;
-      final chat = item['chat'];
       final slot = _historyAskedAt[peer]?[chat];
       if (chat is! String ||
           !_canRequestHistory(chat, peer) ||
@@ -58,6 +169,7 @@ extension _HistoryCorrelation on MessengerController {
       }
       if (slot != null) {
         if (slot.requestId != item['rid'] ||
+            slot.windowDays != item['windowDays'] ||
             slot.binding != _historyBinding(chat) ||
             !_sameHistoryCursor(slot.cursor, item['cursor'])) {
           return false;
@@ -67,6 +179,7 @@ extension _HistoryCorrelation on MessengerController {
         if (reply == null ||
             reply.chat != chat ||
             reply.requestId != item['rid'] ||
+            reply.windowDays != item['windowDays'] ||
             !_deferredCurrent(peer, reply)) {
           return false;
         }
@@ -86,6 +199,7 @@ class _HistoryAsk {
     this.generation,
     this.binding,
     this.requestId,
+    this.windowDays,
   );
   final DateTime sentAt;
   final Object? cursor;
@@ -93,6 +207,7 @@ class _HistoryAsk {
   final int generation;
   final String? binding;
   final String? requestId;
+  final int? windowDays;
   int? dirty;
 
   // Deletions made while this pull was outstanding travel with the
@@ -223,6 +338,7 @@ extension _HistoryContinuation on MessengerController {
     final active = _historyAskedAt[peer]?[chat];
     final valid =
         allowed &&
+        _historyTurnAvailable(peer) &&
         identical(snapshot, _snapshot) &&
         identical(page.profile, _contactApprovalOwner) &&
         identical(page.prefs, identity?.connectivity.ownDeviceSync) &&
@@ -253,7 +369,7 @@ extension _HistoryContinuation on MessengerController {
 
   /// Asks [deviceId] for the recent history of every chat shown here.
   void _requestHistoryFrom(String deviceId) {
-    if (_historyInactive) return;
+    if (_historyInactive || !conestActive) return;
     _cancelHistoryWaits(deviceId: deviceId);
     _historyTimers.remove(deviceId)?.cancel();
     _historyAskedAt.remove(deviceId);
@@ -272,7 +388,7 @@ extension _HistoryContinuation on MessengerController {
   void _pumpHistory(String deviceId) {
     final queue = _historyQueue[deviceId];
     final asked = _historyAsked[deviceId];
-    if (queue == null || asked == null) return;
+    if (!_historyTurnAvailable(deviceId) || queue == null || asked == null) return;
     while (_historyCore.ready(asked.length, queue.length) > 0) {
       final chat = queue.first;
       queue.remove(chat);
@@ -281,7 +397,7 @@ extension _HistoryContinuation on MessengerController {
       _cancelHistoryWait(deviceId, chat);
       asked.add(chat);
       _askHistory(deviceId, chat);
-      if (!identical(_historyAsked[deviceId], asked)) return;
+      if (!_historyTurnAvailable(deviceId) || !identical(_historyAsked[deviceId], asked)) return;
     }
     // A pump can immediately fill the vacated slot. Stop only when no
     // ordinary requests remain, keeping both the empty set and long waits.
@@ -292,7 +408,7 @@ extension _HistoryContinuation on MessengerController {
   }
 
   void _armHistoryTimer(String deviceId, [Duration? remaining]) {
-    if (_historyTimers.containsKey(deviceId)) return;
+    if (_historyTimers.containsKey(deviceId) || !_historyTurnAvailable(deviceId)) return;
     late final Timer timer;
     timer = Timer(remaining ?? MessengerController.historyAskTimeout, () {
       if (identical(_historyTimers[deviceId], timer)) {
@@ -310,7 +426,8 @@ extension _HistoryContinuation on MessengerController {
     SavedHistoryRequest? manual,
     DateTime? sampled,
   }) {
-    if (_historyInactive || !_canRequestHistory(chat, deviceId)) {
+    if (!_historyTurnAvailable(deviceId)) return;
+    if (!_canRequestHistory(chat, deviceId)) {
       _historyAsked[deviceId]?.remove(chat);
       _historyAskedAt[deviceId]?.remove(chat);
       return;
@@ -318,10 +435,24 @@ extension _HistoryContinuation on MessengerController {
     _deferredReplies.remove(deviceId);
     final asks = _historyAsked[deviceId];
     final now = sampled ?? _now();
-    if (_historyInactive ||
-        asks == null ||
+    final tagged = _taggedHistory(deviceId);
+    if (asks == null ||
         !asks.contains(chat) ||
         !identical(asks, _historyAsked[deviceId])) {
+      return;
+    }
+    if (!_historyTurnAvailable(deviceId)) {
+      // A callback switched modes between popping a queued name and
+      // issuing its first request. No attempt has been spent on it.
+      if (!conestActive && !_historyInactive && _historyAskedAt[deviceId]?[chat] == null) {
+        asks.remove(chat);
+        (_historyQueue[deviceId] ??= {}).add(chat);
+        _historyAskedAt[deviceId] ??= {};
+        _recoveringHistory.putIfAbsent(deviceId, () => now.microsecondsSinceEpoch);
+        final scope = _historyScope(deviceId);
+        if (scope != null) _historyScopes.putIfAbsent(deviceId, () => scope);
+        _historyModified = true;
+      }
       return;
     }
     if (!_canRequestHistory(chat, deviceId)) {
@@ -341,7 +472,8 @@ extension _HistoryContinuation on MessengerController {
       tries,
       _historyCore.nextGeneration(),
       binding,
-      _taggedHistory(deviceId) ? _randomId('req') : null,
+      tagged ? _randomId('req') : null,
+      tagged ? _requestedHistoryDays(deviceId, chat) : null,
     );
     if (tries > 1 && prior?.dirty != null && identical(prior!.cursor, cursor)) {
       turn.dirty = _historyCore.nextGeneration();
@@ -358,7 +490,12 @@ extension _HistoryContinuation on MessengerController {
       {
         'type': 'history_req',
         'chats': [
-          {'chat': chat, 'cursor': ?cursor, 'rid': ?turn.requestId},
+          {
+            'chat': chat,
+            'cursor': ?cursor,
+            'rid': ?turn.requestId,
+            'windowDays': ?turn.windowDays,
+          },
         ],
       },
       only: deviceId,
@@ -372,9 +509,9 @@ extension _HistoryContinuation on MessengerController {
     _historyTimers.remove(deviceId);
     final asked = _historyAsked[deviceId];
     final at = _historyAskedAt[deviceId];
-    if (_historyInactive || asked == null || at == null) return;
+    if (!_historyTurnAvailable(deviceId) || asked == null || at == null) return;
     bool current() =>
-        !_historyInactive &&
+        _historyTurnAvailable(deviceId) &&
         identical(asked, _historyAsked[deviceId]) &&
         identical(at, _historyAskedAt[deviceId]);
     final now = _now();
@@ -448,13 +585,20 @@ extension _HistoryContinuation on MessengerController {
     int? encodedBytes,
     void Function(_HistoryAdvance)? afterWrite,
   }) {
+    if (!_historyTurnAvailable(sender.deviceId)) return false;
     final me = identity;
     final chat = event['chat'];
     final raw = event['messages'];
     final original = _historyAskedAt[sender.deviceId]?[chat];
-    final expected = original == null
-        ? _deferredReplies[sender.deviceId]?.requestId : original.requestId;
-    if (!_matchesHistoryId(sender.deviceId, expected, event)) return false;
+    final late = original == null ? _deferredReplies[sender.deviceId] : null;
+    if (!_matchesHistoryId(
+      sender.deviceId,
+      original?.requestId ?? late?.requestId,
+      event,
+      original?.windowDays ?? late?.windowDays,
+    )) {
+      return false;
+    }
     if (atDispatch != null &&
         original != null &&
         !_historyCore.canReply(original.replyGeneration, atDispatch)) {
@@ -503,9 +647,7 @@ extension _HistoryContinuation on MessengerController {
     }
     final historyOwner = _contactApprovalOwner;
     final slot = _historyAskedAt[sender.deviceId]?[chat];
-    if (afterWrite != null &&
-        (slot == null && deferred == null ||
-            _recoveringHistory.containsKey(sender.deviceId))) {
+    if (afterWrite != null && slot == null && deferred == null) {
       return false;
     }
     if (slot != null &&
@@ -628,7 +770,7 @@ extension _HistoryContinuation on MessengerController {
       final admissionTime = imported.isEmpty ? now : _now().toUtc();
       final currentHeld = imported.isEmpty ? held : _historyMessages(chat);
       final current = identity;
-      if (_historyInactive ||
+      if (!_historyTurnAvailable(sender.deviceId) ||
           historyOwner == null ||
           !identical(historyOwner, _contactApprovalOwner) ||
           current == null ||

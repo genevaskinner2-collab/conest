@@ -101,6 +101,20 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('matrix-partner-verified')), findsNothing);
     expect(find.byKey(const ValueKey('matrix-verify-partner')), findsOneWidget);
+    for (final fields in [
+      {'members': 3},
+      {'public': true},
+      {'directTargets': ['@alice:fake.test']},
+    ]) {
+      native.rooms = [{
+        'roomId': '!dm:x', 'name': 'Group', 'direct': true,
+        'encrypted': true, 'directTargets': ['@bob:x'], ...fields,
+      }];
+      await tester.runAsync(client.refreshRooms);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('matrix-partner-verified')), findsNothing);
+      expect(find.byKey(const ValueKey('matrix-verify-partner')), findsNothing);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

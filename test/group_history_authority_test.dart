@@ -34,6 +34,19 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
       source.authorHead(author);
 
   @override
+  Future<GroupHistoryEvent?> sourceMessage(String author, String id) =>
+      source.sourceMessage(author, id);
+
+  @override
+  Future<List<GroupHistoryEvent>> messageMutations(
+    GroupHistoryEvent original,
+  ) => source.messageMutations(original);
+
+  @override
+  Future<List<GroupHistoryEvent>> targetMutations(String target) =>
+      source.targetMutations(target);
+
+  @override
   Future<List<GroupHistoryEvent>> readPage({
     String? beforeEventId,
     int limit = 50,
@@ -312,6 +325,138 @@ void main() {
         journal.afterPage = null;
         expect((await publish()).eventId, sent.eventId);
         expect(journal.attempts, [sent.eventId]);
+      },
+    );
+
+    ChatMessage outgoing() => ChatMessage(
+      id: 'queued-message',
+      conversationId: fx.groupId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: fx.groupId,
+      body: 'one signed copy',
+      outbound: true,
+      state: DeliveryState.pending,
+      createdAt: fixtureEpoch,
+    );
+
+    test('text publication cannot cross a queued membership change', () async {
+      final next = groupRecord.copyWith(
+        membershipVersion: groupRecord.membershipVersion + 1,
+        title: 'Updated',
+      );
+      final message = outgoing();
+      final stale = coordinator.recordOutgoing(groupRecord, message);
+      final checked = expectLater(stale, throwsStateError);
+      final head = await coordinator.prepareMembership(next);
+      await checked;
+      final journal = await coordinator.vault.openGroupHistory(fx.groupId);
+      expect(await journal.sourceMessage(me.deviceId, message.id), isNull);
+      groupRecord = next;
+      final retry = await coordinator.recordOutgoing(groupRecord, message);
+      expect(retry!.membershipId, head!.eventId);
+      final again = await coordinator.recordOutgoing(groupRecord, message);
+      expect(again!.eventId, retry.eventId);
+      expect((await journal.authorHead(me.deviceId))!.eventId, retry.eventId);
+    });
+
+    test(
+      'text publication checks the live device view before signing',
+      () async {
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        journal.afterPage = (limit) {
+          if (limit == 1) liveView = _View(groupId: fx.groupId);
+        };
+        final message = outgoing();
+        await expectLater(
+          guarded.recordOutgoing(groupRecord, message),
+          throwsStateError,
+        );
+        expect(liveView, isNot(same(view)));
+        expect(journal.attempts, isEmpty);
+        expect(await journal.sourceMessage(me.deviceId, message.id), isNull);
+      },
+    );
+
+    for (final change in ['edit', 'delete', 'reaction']) {
+      test('a queued $change expires if the member view changes', () async {
+        final message = outgoing();
+        final event = await coordinator.recordOutgoing(groupRecord, message);
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        );
+        final guarded = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) => fail('Unexpected projection'),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(guarded.close);
+        journal.afterPage = (limit) {
+          if (limit == 1) liveView = _View(groupId: fx.groupId);
+        };
+        final attempt = change == 'reaction'
+            ? guarded.toggleReaction(groupRecord, message, emoji: '👍')
+            : guarded.mutateMessage(
+                groupRecord,
+                message,
+                delete: change == 'delete',
+                body: 'updated',
+              );
+        await expectLater(attempt, throwsStateError);
+        expect(liveView, isNot(same(view)));
+        expect(journal.attempts, isEmpty);
+        expect(
+          (await journal.authorHead(me.deviceId))!.eventId,
+          event!.eventId,
+        );
+      });
+    }
+
+    test(
+      'a stale message cannot receive a reaction after signed deletion',
+      () async {
+        final message = outgoing();
+        await coordinator.recordOutgoing(groupRecord, message);
+        final writer = GroupHistoryCoordinator(
+          vault: coordinator.vault,
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, _) {},
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(writer.close);
+        await writer.mutateMessage(groupRecord, message, delete: true);
+        final journal = await writer.vault.openGroupHistory(fx.groupId);
+        final deletion = await journal.authorHead(me.deviceId);
+        expect(deletion!.kind, GroupEventKind.deletion);
+        await expectLater(
+          writer.toggleReaction(groupRecord, message, emoji: '👍'),
+          throwsStateError,
+        );
+        expect(
+          (await journal.authorHead(me.deviceId))!.eventId,
+          deletion.eventId,
+        );
       },
     );
 

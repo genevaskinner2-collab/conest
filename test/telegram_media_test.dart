@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_delivery.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_video.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_td_engine.dart';
@@ -53,6 +55,72 @@ class _Engine extends FakeTdEngine {
     }
     return super.send(request, timeout: timeout);
   }
+}
+
+List<int> _box(String tag, List<int> data, {bool extended = false}) {
+  final header = ByteData(extended ? 16 : 8);
+  header.setUint32(0, extended ? 1 : data.length + 8);
+  if (extended) header.setUint64(8, data.length + 16);
+  final bytes = header.buffer.asUint8List();
+  bytes.setRange(4, 8, tag.codeUnits);
+  return [...bytes, ...data];
+}
+
+final _ftyp = _box('ftyp', [...'mp42'.codeUnits, 0, 0, 0, 0]);
+final _mdat = _box('mdat', [0, 0, 0, 1]);
+
+List<int> _movie({
+  bool rotate = false,
+  bool extended = false,
+  bool audio = false,
+  bool duplicate = false,
+  int scale = 1000,
+  int ticks = 2050,
+  int width = 720,
+  bool enabled = true,
+}) {
+  final time = ByteData(extended ? 112 : 100);
+  if (extended) {
+    time.setUint8(0, 1);
+    time.setUint32(20, scale);
+    time.setUint64(24, ticks);
+  } else {
+    time.setUint32(12, scale);
+    time.setUint32(16, ticks);
+  }
+  final header = ByteData(extended ? 96 : 84);
+  final at = extended ? 52 : 40;
+  header.setUint8(0, extended ? 1 : 0);
+  header.setUint8(3, enabled ? 1 : 0);
+  if (rotate) {
+    header.setInt32(at + 4, 65536);
+    header.setInt32(at + 12, -65536);
+  } else {
+    header.setInt32(at, 65536);
+    header.setInt32(at + 16, 65536);
+  }
+  header.setUint32(at + 32, 1 << 30);
+  header.setUint16(at + 36, width);
+  header.setUint16(at + 40, 1280);
+  final handler = _box('hdlr', [
+    ...List.filled(8, 0),
+    ...(audio ? 'soun' : 'vide').codeUnits,
+  ]);
+  final track = _box('trak', [
+    ..._box('tkhd', header.buffer.asUint8List()),
+    ..._box('mdia', handler),
+  ]);
+  return _box('moov', [
+    ..._box('mvhd', time.buffer.asUint8List(), extended: extended),
+    ...track,
+    if (duplicate) ...track,
+  ], extended: extended);
+}
+
+Future<File> _video(List<int> data) async {
+  final dir = await Directory.systemTemp.createTemp('tg-video-');
+  addTearDown(() => dir.delete(recursive: true));
+  return File('${dir.path}/clip.mp4').writeAsBytes(data);
 }
 
 void main() {
@@ -136,6 +204,114 @@ void main() {
         await Future<void>.delayed(Duration.zero);
       },
     );
+
+    test(
+      'MP4 preserves display rotation, duration, caption and reply',
+      () async {
+        final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+        if (mode != null) expect(TelegramVideo.native, mode == '1');
+        final file = await _video([
+          ..._ftyp,
+          ..._movie(extended: true, rotate: true),
+          ..._mdat,
+        ]);
+        final video = await TelegramVideo.inspect(file.path);
+        await client.sendFile(
+          2,
+          file.path,
+          video: video,
+          caption: 'Clip',
+          replyTo: 8,
+        );
+        final send = engine.requests.singleWhere(
+          (r) => r['@type'] == 'sendMessage',
+        );
+        expect((send['reply_to'] as Map)['message_id'], 8);
+        final content = send['input_message_content'] as Map;
+        expect(content['@type'], 'inputMessageVideo');
+        expect(content['video'], {
+          '@type': 'inputVideo',
+          'video': {'@type': 'inputFileLocal', 'path': file.path},
+          'start_timestamp': 0,
+          'duration': 3,
+          'width': 1280,
+          'height': 720,
+          'supports_streaming': true,
+          'added_sticker_file_ids': [],
+        });
+        expect((content['caption'] as Map)['text'], 'Clip');
+        expect(content.containsKey('document'), isFalse);
+        await expectLater(
+          client.sendFile(2, 'other.mp4', video: video),
+          throwsArgumentError,
+        );
+        await expectLater(
+          client.sendFile(
+            2,
+            file.path,
+            video: video,
+            photo: (width: 8, height: 8),
+          ),
+          throwsArgumentError,
+        );
+        expect(
+          engine.requests.where((r) => r['@type'] == 'sendMessage'),
+          hasLength(1),
+        );
+      },
+    );
+
+    test(
+      'MP4 handles a trailing movie header and rejects invalid boxes',
+      () async {
+        final file = await _video([..._ftyp, ..._mdat, ..._movie()]);
+        final info = await TelegramVideo.inspect(file.path);
+        expect(
+          (info.width, info.height, info.seconds, info.streamable),
+          (720, 1280, 3, false),
+        );
+        final movie = _movie();
+        for (final content in [
+          _movie(scale: 0),
+          _movie(ticks: 0),
+          _movie(ticks: 0xffffffff),
+          _movie(audio: true),
+          _movie(duplicate: true),
+          _movie(enabled: false),
+          _movie(width: 30000),
+          movie.sublist(0, movie.length - 1),
+          [...movie, ...movie],
+          [...movie, ..._box('moof', [])],
+          _box('moov', [0, 0, 0, 1, 1, 2, 3, 4, ...List.filled(8, 255)]),
+          [...movie, ...List.filled(256, _box('free', [])).expand((x) => x)],
+        ]) {
+          await file.writeAsBytes([..._ftyp, ..._mdat, ...content]);
+          await expectLater(
+            TelegramVideo.inspect(file.path),
+            throwsFormatException,
+          );
+        }
+      },
+    );
+
+    test('secret and self-destructing videos expose no download', () {
+      final ordinary = {
+        '@type': 'messageVideo',
+        'video': {
+          'file_name': 'clip.mp4',
+          'video': {'id': 2, 'size': 200},
+        },
+      };
+      final content = TgContent.parse(ordinary);
+      expect(content.file?.id, 2);
+      expect(TgContent.parse({...ordinary, 'is_secret': true}).file, isNull);
+      final target = TgMessage.parse({
+        ...FakeTdEngine.message(id: 42, chatId: 10, content: ordinary),
+        'self_destruct_type': {'@type': 'messageSelfDestructTypeImmediately'},
+      })!;
+      expect(target.content.file, isNull);
+      expect(target.copyWith(content: content).content.file, isNull);
+    });
 
     test('photo open receipts require a current downloaded message', () async {
       Iterable<Map<String, Object?>> opened() =>

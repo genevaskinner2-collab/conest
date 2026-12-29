@@ -37,6 +37,34 @@ final class GroupDeviceReview {
   DeviceCert get certificate => _binding.certificate;
 }
 
+/// One invitation in one unlocked profile. Retain the public device proof
+/// and contact binding only, never the owner's private identity record.
+final class _GroupJoin {
+  _GroupJoin({
+    required this.group,
+    required this.sender,
+    required this.at,
+    required this.proofId,
+    required this.root,
+    required this.recipient,
+    required this.accountKey,
+    required this.session,
+    required this.history,
+  });
+
+  final GroupRecord group;
+  final ContactRecord sender;
+  final DateTime at;
+  final String proofId;
+  final String? root;
+  final GroupMemberProfile recipient;
+  final String? accountKey;
+  final Object session;
+  final GroupHistoryCoordinator history;
+  bool needsPull = false;
+  bool resumeRequested = false;
+}
+
 /// Groups by account (M29): the controller side. Device lists seen in a
 /// group, the resolved group (member accounts' effective devices), the
 /// owner's automatic membership records, and the announcements between
@@ -62,6 +90,7 @@ extension GroupAccountsController on MessengerController {
   // ---- State ----------------------------------------------------------
 
   void _loadGroupAccountState() {
+    _clearPendingJoins();
     _pinnedLists = PinnedListStore.fromJson(_snapshot.pinnedDeviceLists);
     _deviceListViews.clear();
     _siblingAnnounces.clear();
@@ -596,20 +625,35 @@ extension GroupAccountsController on MessengerController {
     List<AccountDeviceList> lists,
   ) async {
     final me = _snapshot.identity;
-    if (me == null) return false;
+    final pins = _pinnedLists;
+    final session = _contactApprovalOwner;
+    if (me == null || session == null) return false;
     for (final entry in record.memberAccounts) {
-      if (entry.accountId != me.accountId) continue;
+      if (entry.accountId != me.accountId ||
+          entry.accountKeyBase64 != me.accountKeyPublicBase64) {
+        continue;
+      }
       for (final list in lists) {
         if (list.accountId != entry.accountId ||
             deviceListDigest(list) != entry.listDigest) {
           continue;
         }
-        final digest = _pinnedLists.put(list);
-        if (!_pinnedLists.isVerified(digest, entry.accountKeyBase64)) {
-          if (!await list.verify(entry.accountKeyBase64)) continue;
-          _pinnedLists.markVerified(digest, entry.accountKeyBase64);
+        final digest = pins.put(list);
+        if (!pins.isVerified(digest, entry.accountKeyBase64)) {
+          final valid = await list.verify(entry.accountKeyBase64);
+          if (_disposed ||
+              !identical(session, _contactApprovalOwner) ||
+              !identical(me, identity) ||
+              !identical(pins, _pinnedLists)) {
+            return false;
+          }
+          if (!valid) continue;
+          pins.markVerified(digest, entry.accountKeyBase64);
         }
-        if (list.deviceFor(me.deviceId) != null &&
+        final cert = list.deviceFor(me.deviceId);
+        if (cert != null &&
+            !_deviceIdentityConflicts(me.deviceId, cert) &&
+            !list.revoked.containsKey(me.deviceId) &&
             !entry.excludedDeviceIds.contains(me.deviceId) &&
             (!record.confirmNewDevices ||
                 entry.approvedDeviceIds.contains(me.deviceId))) {
@@ -792,8 +836,12 @@ extension GroupAccountsController on MessengerController {
   /// The stored group, or the invitation of one still being joined (never
   /// stored, never shown: only used to reach the sender and pull its
   /// signed history).
-  GroupRecord? _groupOrPending(String groupId) =>
-      _groupById(groupId) ?? _pendingJoins[groupId]?.group;
+  GroupRecord? _groupOrPending(String groupId) {
+    final stored = _groupById(groupId);
+    if (stored != null) return stored;
+    final join = _pendingJoins[groupId];
+    return join != null && _joinCurrent(join) ? join.group : null;
+  }
 
   GroupRecord _requireGroupOrPending(String groupId) {
     final group = _groupOrPending(groupId);
@@ -810,113 +858,249 @@ extension GroupAccountsController on MessengerController {
     String proof,
     List<AccountDeviceList> lists,
     ContactRecord sender,
-    bool meListed,
-  ) async {
+    bool meListed, {
+    Object? root,
+  }) async {
+    if (root != null &&
+        (root is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(root))) {
+      return false;
+    }
     final me = _snapshot.identity;
+    final session = _contactApprovalOwner;
     final owner = incoming.memberProfileFor(incoming.ownerDeviceId);
-    if (me == null || owner?.signingPublicKeyBase64 == null) return false;
-    _groupHistory.hintOwner(incoming.groupId, owner!);
+    final senderProfile = incoming.memberProfileFor(sender.deviceId);
+    if (_disposed ||
+        me == null ||
+        session == null ||
+        owner?.signingPublicKeyBase64 == null ||
+        senderProfile == null ||
+        senderProfile.publicKeyBase64 != sender.publicKeyBase64 ||
+        senderProfile.signingPublicKeyBase64 != sender.signingPublicKeyBase64 ||
+        incoming.removedDeviceIds.contains(me.deviceId) ||
+        incoming.isDissolved) {
+      return false;
+    }
+    final id = incoming.groupId;
+    final history = _groupHistory;
+    final now = _now().toUtc();
+    final mine = _groupProfileForIdentity(me);
+    final join = _GroupJoin(
+      group: meListed && !incoming.memberDeviceIds.contains(me.deviceId)
+          ? incoming.copyWith(siblingProfiles: [mine])
+          : incoming,
+      sender: sender,
+      at: now,
+      proofId: GroupHistoryEvent.decode(proof).eventId,
+      root: root as String?,
+      recipient: mine,
+      accountKey: me.accountKeyPublicBase64,
+      session: session,
+      history: history,
+    );
+    if (!_joinAuthorized(join)) return false;
+    for (final stale in _pendingJoins.values.toList()) {
+      if (!_joinAuthorized(stale)) _dropJoin(stale);
+    }
+    if (_pendingJoins.length >= _maxPendingJoins &&
+        !_pendingJoins.containsKey(id)) {
+      _dropJoin(_pendingJoins.values.first);
+    }
+    _pendingJoins[id] = join;
+    history.hintOwner(id, owner!);
+    GroupMembershipImport? result;
     try {
-      final result = await _groupHistory.importMembership(
-        incoming.groupId,
-        proof,
-        deviceLists: lists,
-      );
-      if (result == GroupMembershipImport.accepted ||
-          result == GroupMembershipImport.duplicate) {
-        _groupHistory.dropOwnerHint(incoming.groupId);
-        return true;
-      }
+      result = await history.importMembership(id, proof, deviceLists: lists);
     } on StateError {
       // Missing earlier records: pulled below.
     } catch (error) {
       appendDebugLog('Group invitation not accepted: $error');
-      _groupHistory.dropOwnerHint(incoming.groupId);
+      _dropJoin(join);
       return false;
     }
-    final now = _now().toUtc();
-    _pendingJoins.removeWhere(
-      (_, join) => now.difference(join.at) > _pendingJoinLifetime,
-    );
-    if (_pendingJoins.length >= _maxPendingJoins &&
-        !_pendingJoins.containsKey(incoming.groupId)) {
-      _pendingJoins.remove(_pendingJoins.keys.first);
+    if (!_joinCurrent(join)) return false;
+    if (result == GroupMembershipImport.accepted ||
+        result == GroupMembershipImport.duplicate) {
+      return _finishPendingJoin(join, direct: true);
     }
-    final mine = _groupProfileForIdentity(me);
-    _pendingJoins[incoming.groupId] = (
-      group: meListed && !incoming.memberDeviceIds.contains(me.deviceId)
-          ? incoming.copyWith(siblingProfiles: [mine])
-          : incoming,
-      sender: sender.deviceId,
-      at: now,
-    );
-    unawaited(
-      _runPendingJoin(incoming.groupId).catchError((Object error) {
-        appendDebugLog('Joining a group waits: $error');
-      }),
-    );
+    join.needsPull = true;
+    _startJoin(join);
     return false;
   }
 
-  Future<void> _runPendingJoin(String groupId) async {
-    final pending = _pendingJoins[groupId];
-    if (_disposed || pending == null || !_joining.add(groupId)) return;
-    try {
-      await _groupHistory.pullMembership(groupId, pending.sender);
-      await _finishPendingJoin(groupId);
-    } finally {
-      _joining.remove(groupId);
+  bool _joinAuthorized(_GroupJoin join) {
+    final live = _contactByDeviceId(join.sender.deviceId);
+    final me = identity;
+    final age = _now().toUtc().difference(join.at);
+    return !_disposed &&
+        identical(join.session, _contactApprovalOwner) &&
+        identical(join.history, _groupHistoryService) &&
+        _groupById(join.group.groupId) == null &&
+        !age.isNegative &&
+        age <= _pendingJoinLifetime &&
+        me != null &&
+        me.deviceId == join.recipient.deviceId &&
+        me.accountId == join.recipient.accountId &&
+        me.publicKeyBase64 == join.recipient.publicKeyBase64 &&
+        me.signingPublicKeyBase64 == join.recipient.signingPublicKeyBase64 &&
+        me.accountKeyPublicBase64 == join.accountKey &&
+        accountDevices?.revoked.containsKey(me.deviceId) != true &&
+        live != null &&
+        live.canSendOutbound &&
+        !live.isArchived &&
+        live.accountId == join.sender.accountId &&
+        live.pairingRequestId == join.sender.pairingRequestId &&
+        MessengerController._sameKeys(live, join.sender);
+  }
+
+  bool _joinCurrent(_GroupJoin join) =>
+      identical(_pendingJoins[join.group.groupId], join) &&
+      _joinAuthorized(join);
+
+  void _clearPendingJoins() {
+    for (final invite in _pendingJoins.values) {
+      invite.history.dropOwnerHint(invite.group.groupId);
+    }
+    _pendingJoins.clear();
+    _joining.clear();
+  }
+
+  void _dropJoin(_GroupJoin join) {
+    final id = join.group.groupId;
+    if (!identical(_pendingJoins[id], join)) return;
+    _pendingJoins.remove(id);
+    join.history.dropOwnerHint(id);
+  }
+
+  /// A route change closes the old wire, even when the carrier had already
+  /// accepted a request. Resume each live invitation once after the old
+  /// pull unwinds, using the journal cursor and a fresh correlation ID.
+  void _resumePendingJoins() {
+    if (_disposed || !conestActive || _pendingJoins.isEmpty) return;
+    for (final join in _pendingJoins.values.toList()) {
+      if (!_joinCurrent(join)) {
+        _dropJoin(join);
+        continue;
+      }
+      if (!join.needsPull) continue;
+      final active = _joining[join.group.groupId];
+      if (active == null) {
+        _startJoin(join);
+      } else if (identical(join, active)) {
+        join.resumeRequested = true;
+      }
     }
   }
 
-  Future<void> _finishPendingJoin(String groupId) async {
-    final pending = _pendingJoins[groupId];
-    final me = _snapshot.identity;
-    if (_disposed || pending == null || me == null) return;
-    final head = await _groupHistory.currentMembership(groupId);
-    if (head == null) return;
-    final signed = head.group;
-    final lists = [
-      for (final entry in signed.memberAccounts)
-        ?_pinnedLists.get(entry.listDigest),
-    ];
-    final named =
-        signed.memberDeviceIds.contains(me.deviceId) ||
-        await _isEffectiveSibling(signed, lists);
-    if (!named || signed.removedDeviceIds.contains(me.deviceId)) {
-      // The verified history does not name this device: not a member.
-      _pendingJoins.remove(groupId);
-      _groupHistory.dropOwnerHint(groupId);
+  void _startJoin(_GroupJoin join) {
+    unawaited(
+      _runPendingJoin(join).catchError((Object error) {
+        appendDebugLog('Joining a group waits: $error');
+      }),
+    );
+  }
+
+  Future<void> _runPendingJoin(_GroupJoin join) async {
+    final id = join.group.groupId;
+    if (!_joinCurrent(join) ||
+        _joining.containsKey(id) ||
+        _networkCostClass == NetworkCostClass.offline) {
       return;
     }
-    _pendingJoins.remove(groupId);
-    _groupHistory.dropOwnerHint(groupId);
-    // Routes and addresses the invitation carried stay for members whose
-    // keys the signed record pins.
-    final wire = pending.group;
-    final profiles = [
-      for (final profile in signed.memberProfiles)
-        if (wire.memberProfileFor(profile.deviceId) case final known?
-            when known.accountId == profile.accountId &&
-                known.publicKeyBase64 == profile.publicKeyBase64 &&
-                known.signingPublicKeyBase64 == profile.signingPublicKeyBase64)
-          known
-        else
-          profile,
-    ];
-    final stored = GroupRecord.fromJson(
-      signed.copyWith(memberProfiles: profiles).toJson(),
-    );
-    for (final entry in stored.memberAccounts) {
-      if (_pinnedLists.get(entry.listDigest) != null) {
-        _pinnedLists.markVerified(entry.listDigest, entry.accountKeyBase64);
+    join.resumeRequested = false;
+    _joining[id] = join;
+    try {
+      await join.history.pullMembership(
+        id,
+        join.sender.deviceId,
+        root: join.root,
+        current: () => _joinCurrent(join),
+      );
+      if (_joinCurrent(join)) await _finishPendingJoin(join);
+    } on FormatException {
+      // Invalid proofs need a new authenticated invitation. A route event
+      // alone can never rehabilitate a conflicting original root.
+      _dropJoin(join);
+      rethrow;
+    } finally {
+      // The old pull cannot finish a replacement invitation or release a
+      // new profile's writer. Start its successor once this pull unwinds.
+      if (identical(_joining[id], join)) {
+        _joining.remove(id);
+        final next = _pendingJoins[id];
+        if (next != null &&
+            next.needsPull &&
+            (!identical(next, join) || next.resumeRequested)) {
+          _startJoin(next);
+        }
       }
     }
-    _upsertGroup(stored);
-    _ensureGroupConversation(_groupById(groupId)!);
-    _persistPinnedLists();
-    await _persist('Joined group ${stored.title}.');
-    _scheduleOwnerWriter(groupId);
+  }
+
+  Future<bool> _finishPendingJoin(
+    _GroupJoin join, {
+    bool direct = false,
+  }) async {
+    final id = join.group.groupId;
+    if (!_joinCurrent(join)) return false;
+    GroupRecord? stored;
+    var immediate = false;
+    await join.history.visitInvitation(
+      id,
+      join.proofId,
+      join.root,
+      join.sender.deviceId,
+      join.recipient,
+      join.accountKey,
+      (head) {
+        if (!_joinCurrent(join)) return;
+        if (direct && head.id == join.proofId) {
+          immediate = true;
+          return;
+        }
+        // Keep contact routes only when the signed device binding agrees.
+        final signed = head.group;
+        final profiles = [
+          for (final profile in signed.memberProfiles)
+            if (join.group.memberProfileFor(profile.deviceId) case final known?
+                when known.accountId == profile.accountId &&
+                    known.publicKeyBase64 == profile.publicKeyBase64 &&
+                    known.signingPublicKeyBase64 ==
+                        profile.signingPublicKeyBase64 &&
+                    known.irohEndpointId == profile.irohEndpointId)
+              known
+            else
+              profile,
+        ];
+        final accepted = GroupRecord.fromJson(
+          signed.copyWith(memberProfiles: profiles).toJson(),
+        );
+        for (final entry in accepted.memberAccounts) {
+          if (_pinnedLists.get(entry.listDigest) != null) {
+            _pinnedLists.markVerified(entry.listDigest, entry.accountKeyBase64);
+          }
+        }
+        _dropJoin(join);
+        _upsertGroup(accepted);
+        stored = _groupById(id)!;
+        _ensureGroupConversation(stored!);
+        _persistPinnedLists();
+      },
+    );
+    if (stored == null) {
+      final current = _joinCurrent(join);
+      _dropJoin(join);
+      return immediate && current;
+    }
+    if (!identical(join.session, _contactApprovalOwner) ||
+        !identical(stored, _groupById(id))) {
+      return false;
+    }
+    await _persist('Joined group ${stored!.title}.');
+    if (identical(join.session, _contactApprovalOwner)) {
+      _scheduleOwnerWriter(id);
+      _scheduleGroupHistorySync(id, join.sender.deviceId);
+    }
+    return false;
   }
 
   /// For a group with member accounts, the stored group follows the signed
@@ -926,16 +1110,30 @@ extension GroupAccountsController on MessengerController {
   /// verified history; groups without accounts are left to the old path.
   Future<void> _adoptMembershipHead(String groupId) async {
     final stored = _groupById(groupId);
-    if (_disposed || stored == null || stored.localRemovedAt != null) return;
-    final head = await _groupHistory.currentMembership(groupId);
-    if (head == null) {
+    final session = _contactApprovalOwner;
+    if (_disposed ||
+        session == null ||
+        stored == null ||
+        stored.localRemovedAt != null) {
+      return;
+    }
+    final history = _groupHistory;
+    bool current() =>
+        !_disposed &&
+        identical(session, _contactApprovalOwner) &&
+        identical(history, _groupHistoryService) &&
+        identical(stored, _groupById(groupId));
+    final publication = await history.membershipPublication(groupId);
+    if (!current()) return;
+    if (publication == null) {
       // A fork: the owner's app resolves it.
-      if (await _groupHistory.hasConflict(groupId)) {
+      if (await history.hasConflict(groupId) && current()) {
         _scheduleOwnerWriter(groupId);
       }
       return;
     }
-    final signed = head.group;
+    if (!publication.current()) return;
+    final signed = publication.head.group;
     if (signed.membershipVersion <= stored.membershipVersion ||
         (signed.memberAccounts.isEmpty && stored.memberAccounts.isEmpty)) {
       return;
@@ -974,7 +1172,7 @@ extension GroupAccountsController on MessengerController {
     _ensureGroupConversation(_groupById(groupId)!);
     _persistPinnedLists();
     await _persist('Updated group ${merged.title}.');
-    _scheduleOwnerWriter(groupId);
+    if (identical(session, _contactApprovalOwner)) _scheduleOwnerWriter(groupId);
   }
 
   /// Offers this device's account list to a group once per list version and
@@ -2334,25 +2532,28 @@ extension GroupAccountsController on MessengerController {
     if (accounts || merge != null || requireSigned) {
       final history = _groupHistory;
       final owner = _contactApprovalOwner;
+      void validatePublication() {
+        if (_disposed ||
+            owner == null ||
+            !identical(owner, _contactApprovalOwner) ||
+            !identical(history, _groupHistoryService) ||
+            before == null ||
+            !identical(before, _groupById(candidate.groupId))) {
+          throw StateError('The group changed meanwhile; try again.');
+        }
+      }
+
       final proof = await history.prepareMembership(
         candidate,
         validateDecision: validateDecision,
         deputy: deputy,
         merge: merge,
+        validatePublication: validatePublication,
       );
       if (proof == null) {
         throw StateError('This group change could not be signed.');
       }
-      final after = _groupById(candidate.groupId);
-      if (after == null ||
-          (merge != null && !identical(before, after)) ||
-          ((validateDecision != null || merge != null) &&
-              (!identical(owner, _contactApprovalOwner) ||
-                  !identical(history, _groupHistoryService))) ||
-          (before != null &&
-              after.membershipVersion != before.membershipVersion)) {
-        throw StateError('The group changed meanwhile; try again.');
-      }
+      validatePublication();
     }
     _upsertGroup(candidate);
     return _groupById(candidate.groupId)!;
@@ -2996,25 +3197,6 @@ extension GroupAccountsController on MessengerController {
     return capable(group.ownerDeviceId) && group.adminDeviceIds.every(capable);
   }
 
-  /// A group that was stored on the word of a wire copy, and whose signed
-  /// record then did not check out, is taken back out.
-  Future<void> _dropProvisionalGroup(String groupId) async {
-    _snapshot = _snapshot.copyWith(
-      groups: [
-        for (final group in _snapshot.groups)
-          if (group.groupId != groupId) group,
-      ],
-      conversations: [
-        for (final conversation in _snapshot.conversations)
-          if (!(conversation.kind == ConversationKind.group &&
-              conversation.id == groupId))
-            conversation,
-      ],
-    );
-    _deviceListViews.remove(groupId);
-    await _persist('Dropped a group whose membership did not check out.');
-  }
-
   void _clearGroupAccountState() {
     for (final timer in _groupWriterTimers.values) {
       timer.cancel();
@@ -3041,8 +3223,7 @@ extension GroupAccountsController on MessengerController {
     _lastMergeAt.clear();
     _announcing.clear();
     _announcedFor.clear();
-    _pendingJoins.clear();
-    _joining.clear();
+    _clearPendingJoins();
     _replayingSiblings.clear();
     _siblingAnnounceAt.clear();
     _deviceFirstSeenStore.clear();

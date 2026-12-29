@@ -91,6 +91,83 @@ fn fast_consent_requires_both_clocks_and_prior_progress() {
     assert_eq!(active(-1, 0, 0, 1), 0);
 }
 
+/// Low six bits identify changed categories. The next six identify
+/// expansions to display for consent. Bit 12 authorizes publication.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_categories_v1(old: i64, new: i64, days: i64, flags: i64) -> i64 {
+    let (Some(before), Some(next), Ok(days), 0..=3) =
+        (decode(old), decode(new), u8::try_from(days), flags)
+    else {
+        return -1;
+    };
+    let Some(edit) = before.edit_categories(next, days, flags & 1 != 0, flags & 2 != 0) else {
+        return -1;
+    };
+    i64::from(edit.changed) | i64::from(edit.expanded) << 6 | i64::from(edit.allowed) << 12
+}
+
+#[test]
+fn category_edits_reject_unknown_flags_and_noncanonical_days() {
+    let edit = conest_sync_categories_v1;
+    assert_eq!(edit(7, 0, 7, 0), 4097);
+    assert_eq!(edit(7, 0x0700, 7, 0), 131);
+    assert_eq!(edit(7, 0x0700, 7, 2), 4227);
+    assert_eq!(edit(0, 255 << 32, 7, 2), -1);
+    assert_eq!(edit(0, 255 << 32, 7, 3), 5136);
+    assert_eq!(edit(0, 1, 7, 2), -1);
+    assert_eq!(edit(7, 7, 7, 4), -1);
+    assert_eq!(edit(7, 7, 263, 0), -1);
+}
+
+/// Bits 0..2 identify Saved, media and implicit legacy preferences.
+/// Bits 3..4 choose live, history or manual admission. Ages are relative.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_file_scope_v1(
+    limits: i64,
+    flags: i64,
+    descriptor_us: i64,
+    message_us: i64,
+) -> i64 {
+    use conest_core::sync_policy::FileRequest;
+    let (Some(scope), Ok(file), Ok(message)) = (
+        decode(limits),
+        u64::try_from(descriptor_us),
+        u64::try_from(message_us),
+    ) else {
+        return -1;
+    };
+    let request = match flags >> 3 {
+        0 => FileRequest::Live,
+        1 => FileRequest::History,
+        2 => FileRequest::Manual,
+        _ => return -1,
+    };
+    i64::from(scope.file_allowed(
+        request,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        file,
+        message,
+    ))
+}
+
+#[test]
+fn file_scope_rejects_bad_flags_and_unrepresentable_ages() {
+    let select = conest_sync_file_scope_v1;
+    let limits = 0xff0000000700;
+    assert_eq!(select(limits, 3, 0, 0), 1);
+    assert_eq!(select(limits, 11, 0, 604_800_000_000), 0);
+    assert_eq!(select(limits, 17, i64::MAX, 0), 1);
+    assert_eq!(select(limits, 16, 0, 0), 0);
+    assert_eq!(select(1, 0, 0, 0), -1);
+    for invalid in [-1, 24, 256, i64::MAX] {
+        assert_eq!(select(limits, invalid, 0, 0), -1);
+    }
+    assert_eq!(select(limits, 3, -1, 0), -1);
+    assert_eq!(select(limits, 3, 0, -1), -1);
+}
+
 /// Relative queue in microseconds. A wait bound of -1 returns the most
 /// recent reservation. -1 as a result refuses work without changing state.
 #[unsafe(no_mangle)]

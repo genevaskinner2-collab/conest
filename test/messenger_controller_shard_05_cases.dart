@@ -4,6 +4,260 @@ void registerMessengerControllerShard05() {
   _registerContactScaling();
   _registerCourierFolders();
   _registerLargeHistoryBenchmark();
+  test(
+    'live group copies lost to removal never publish or replay a receipt',
+    () async {
+      final relay = _FakeRelayClient();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final group = await alice.createGroup(
+        title: 'Live',
+        members: alice.contacts,
+      );
+      await bob.pollNow();
+      final sender = bob.identity!;
+      final recipient = alice.identity!;
+      final crypto = CryptoService(identityProvider: () => sender);
+      Future<RelayEnvelope> copy(String id) => crypto.encryptGroupMessage(
+        group: group,
+        contact: bob.contacts.single,
+        message: ChatMessage(
+          id: id,
+          conversationId: group.groupId,
+          senderDeviceId: sender.deviceId,
+          recipientDeviceId: recipient.deviceId,
+          body: id,
+          outbound: true,
+          state: DeliveryState.pending,
+          createdAt: DateTime.now().toUtc(),
+        ),
+      );
+
+      final accepted = await copy('accepted-before-removal');
+      final refused = await copy('removed-before-publication');
+      await alice.processEnvelopesForTesting([
+        accepted,
+      ], failOnProcessingError: true);
+      expect(
+        alice.messagesForGroup(group.groupId).map((m) => m.id),
+        contains(accepted.messageId),
+      );
+      final receipts = alice.messageReceiptsSent;
+      var interrupted = false;
+      alice.beforeGroupPublicationForTesting = () async {
+        alice.beforeGroupPublicationForTesting = null;
+        await alice.removeGroupMember(
+          groupId: group.groupId,
+          memberDeviceId: sender.deviceId,
+        );
+        interrupted = true;
+      };
+      await alice.processEnvelopesForTesting([
+        refused,
+      ], failOnProcessingError: true);
+      expect(interrupted, isTrue);
+      await alice.processEnvelopesForTesting([
+        refused,
+      ], failOnProcessingError: true);
+      await alice.saveForUpdate();
+      expect(
+        alice.messagesForGroup(group.groupId).map((m) => m.id),
+        isNot(contains(refused.messageId)),
+      );
+      expect(alice.messageReceiptsSent, receipts);
+      expect(vault._snapshot.seenEnvelopeIds, contains(refused.messageId));
+      expect(vault._snapshot.seenMessageDigests, contains(accepted.messageId));
+      expect(
+        vault._snapshot.seenMessageDigests,
+        isNot(contains(refused.messageId)),
+      );
+    },
+  );
+
+  test('signed removal retries never disclose a later roster', () async {
+    final vault = _MemoryVaultStore();
+    final recipient = _MemoryVaultStore();
+    final sent = <RelayEnvelope>[];
+    final persisted = <bool>[];
+    String? former;
+    final relay = _FakeRelayClient(
+      shouldBlackholeStore: (_, _, _, device, envelope) {
+        if (envelope.kind != 'group_membership' || device != former) {
+          return false;
+        }
+        sent.add(envelope);
+        persisted.add(
+          vault._snapshot.pendingGroupMembershipDeliveries.any(
+            (entry) =>
+                entry.originalMessageId == envelope.messageId &&
+                entry.targetDeviceId == device,
+          ),
+        );
+        return true;
+      },
+    );
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      vaultStore: vault,
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      vaultStore: recipient,
+    );
+    final carol = await _createController(
+      relayClient: relay,
+      displayName: 'Carol',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    addTearDown(carol.dispose);
+    await _pairControllers(alice, bob);
+    await _pairControllers(alice, carol);
+    final target = bob.identity!.deviceId;
+    final later = carol.identity!.deviceId;
+    final group = await alice.createGroup(
+      title: 'Sealed departure',
+      members: [alice.contacts.firstWhere((peer) => peer.deviceId == target)],
+    );
+    await bob.pollNow();
+    await alice.pollNow();
+    expect(bob.groups.single.groupId, group.groupId);
+    former = target;
+    await alice.removeGroupMember(
+      groupId: group.groupId,
+      memberDeviceId: target,
+    );
+    PendingGroupMembershipDelivery removal() =>
+        vault._snapshot.pendingGroupMembershipDeliveries.singleWhere(
+          (entry) =>
+              entry.targetDeviceId == target && entry.groupId == group.groupId,
+        );
+    final old = PendingGroupMembershipDelivery.fromJson(removal().toJson());
+    expect(old.signedMembershipId, isNotNull);
+    expect(sent, isNotEmpty);
+    await alice.addGroupMembers(
+      groupId: group.groupId,
+      members: [alice.contacts.firstWhere((peer) => peer.deviceId == later)],
+    );
+    expect(
+      alice.groups.single.membershipVersion,
+      greaterThan(old.membershipVersion),
+    );
+    final prior = sent.length;
+    await alice.retryUnacknowledgedMessagesNow();
+    expect(sent.length, greaterThan(prior));
+    expect(persisted, everyElement(isTrue));
+    expect(removal().originalMessageId, sent.last.messageId);
+    expect(removal().signedMembershipId, old.signedMembershipId);
+    expect(removal().membershipVersion, old.membershipVersion);
+    await bob.processEnvelopesForTesting([
+      sent.last,
+    ], failOnProcessingError: true);
+    await bob.saveForUpdate();
+    final snapshot = recipient._snapshot.groups.singleWhere(
+      (g) => g.groupId == group.groupId,
+    );
+    expect(snapshot.membershipVersion, old.membershipVersion);
+    expect(snapshot.removedDeviceIds, contains(target));
+    expect(snapshot.memberProfileFor(later), isNull);
+    expect(snapshot.memberDeviceIds, isNot(contains(later)));
+  });
+
+  test(
+    'direct deletion wins a publication race without suppressing another peer after restart',
+    () async {
+      final relay = _FakeRelayClient();
+      final vault = _MemoryVaultStore();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      final bob = await _createController(
+        relayClient: relay,
+        displayName: 'Bob',
+      );
+      final carol = await _createController(
+        relayClient: relay,
+        displayName: 'Carol',
+      );
+      addTearDown(alice.dispose);
+      addTearDown(bob.dispose);
+      addTearDown(carol.dispose);
+      await _pairControllers(alice, bob);
+      await _pairControllers(alice, carol);
+      final target = alice.identity!.deviceId;
+      const shared = 'direct-reused-id';
+      Future<RelayEnvelope> send(
+        MessengerController from, {
+        bool deletion = false,
+      }) {
+        final owner = from.identity!;
+        final crypto = CryptoService(identityProvider: () => owner);
+        return crypto.encryptPayloadEnvelope(
+          kind: deletion ? 'message_delete' : 'direct_message',
+          messageId: deletion ? 'erase-reused-id' : shared,
+          conversationId: crypto.conversationIdFor(target),
+          senderDeviceId: owner.deviceId,
+          senderAccountId: owner.accountId,
+          recipientDeviceId: target,
+          contact: from.contacts.single,
+          plaintext: deletion
+              ? jsonEncode({'targetMessageId': shared})
+              : owner.displayName,
+        );
+      }
+
+      final original = await send(bob);
+      final deletion = await send(bob, deletion: true);
+      var interrupted = false;
+      alice.beforeDirectPublicationForTesting = () async {
+        alice.beforeDirectPublicationForTesting = null;
+        await alice.processEnvelopesForTesting([
+          deletion,
+        ], failOnProcessingError: true);
+        interrupted = true;
+      };
+      await alice.processEnvelopesForTesting([
+        original,
+      ], failOnProcessingError: true);
+      expect(interrupted, isTrue);
+      expect(alice.messagesFor(bob.identity!.deviceId), isEmpty);
+      await alice.saveForUpdate();
+      final encoded = vault._snapshot.toJson();
+      expect(encoded['directDeletionKeysV1'], hasLength(1));
+      expect(
+        jsonEncode(encoded['directDeletionKeysV1']),
+        isNot(contains(shared)),
+      );
+      final saved = VaultSnapshot.fromJson(
+        jsonDecode(jsonEncode(encoded)) as Map<String, dynamic>,
+      );
+      expect(saved.copyWith(clearIdentity: true).directDeletionKeys, isEmpty);
+      await vault.save(saved.copyWith(seenEnvelopeIds: const ['unrelated']));
+      await alice.initialize(requireUnlock: true);
+      await alice.processEnvelopesForTesting([
+        original,
+        await send(carol),
+      ], failOnProcessingError: true);
+      expect(alice.messagesFor(bob.identity!.deviceId), isEmpty);
+      expect(alice.messagesFor(carol.identity!.deviceId).single.body, 'Carol');
+    },
+  );
+
   group('Read marks', () {
     test(
       'a contact whose clock was ahead cannot hide new messages as read',

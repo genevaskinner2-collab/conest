@@ -16,6 +16,7 @@ typedef _Planner = ({
   _Plan? choice,
   _Hedge? hedge,
   _Route? route,
+  _Route? timedRoute,
   _Relay? relay,
 });
 
@@ -30,7 +31,9 @@ abstract final class BlockSchedule {
   static bool get isNative => _native != null;
   static bool get hasNativeChoice => _native?.choice != null;
   static bool get hasNativeHedge => _native?.hedge != null;
-  static bool get hasNativeRoute => _native?.route != null;
+  static bool get hasNativeRoute =>
+      hasNativeTimedRoute || _native?.route != null;
+  static bool get hasNativeTimedRoute => _native?.timedRoute != null;
   static bool get hasNativeRelay => _native?.relay != null;
 
   static _Planner? _load() {
@@ -38,6 +41,7 @@ abstract final class BlockSchedule {
     const choiceName = 'conest_block_choice_v1';
     const hedgeName = 'conest_block_hedge_v1';
     const routeName = 'conest_block_route_v1';
+    const timedRouteName = 'conest_block_route_v2';
     const relayName = 'conest_block_relay_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
@@ -92,6 +96,19 @@ abstract final class BlockSchedule {
               route(16, 1, 0, 1, 0) != -1)) {
         throw StateError('Attachment route order ABI mismatch.');
       }
+      final timedRoute = library.providesSymbol(timedRouteName)
+          ? library.lookupFunction<_RouteNative, _Route>(
+              timedRouteName,
+              isLeaf: true,
+            )
+          : null;
+      if (timedRoute != null &&
+          (timedRoute(16, 8, 0, 1, 0) != 1 ||
+              timedRoute(32, 1, 0, 8, 0) != 0 ||
+              timedRoute(24, 1, 0, 8, 0) != 0 ||
+              timedRoute(64, 1, 0, 8, 0) != -1)) {
+        throw StateError('Attachment route timing ABI mismatch.');
+      }
       final relay = library.providesSymbol(relayName)
           ? library.lookupFunction<_RelayNative, _Relay>(
               relayName,
@@ -110,6 +127,7 @@ abstract final class BlockSchedule {
         choice: choice,
         hedge: hedge,
         route: route,
+        timedRoute: timedRoute,
         relay: relay,
       );
     }
@@ -151,19 +169,24 @@ abstract final class BlockSchedule {
   static bool? secondRouteFirst({
     required bool firstMeasured,
     required bool firstResting,
+    required bool firstLate,
     required double firstRate,
     required int firstLoad,
     required bool secondMeasured,
     required bool secondResting,
+    required bool secondLate,
     required double secondRate,
     required int secondLoad,
   }) {
+    final timing = (firstLate ? 16 : 0) | (secondLate ? 32 : 0);
+    final route = _native?.timedRoute ?? (timing == 0 ? _native?.route : null);
     final flags =
         (firstMeasured ? 1 : 0) |
         (firstResting ? 2 : 0) |
         (secondMeasured ? 4 : 0) |
-        (secondResting ? 8 : 0);
-    final result = _native?.route?.call(
+        (secondResting ? 8 : 0) |
+        timing;
+    final result = route?.call(
       flags,
       firstRate,
       firstLoad,

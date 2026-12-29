@@ -97,6 +97,142 @@ void main() {
     });
   }
 
+  const pair = {
+    'roomId': '!dm:x',
+    'direct': true,
+    'directTargets': ['@b:x'],
+    'encrypted': true,
+    'members': 2,
+  };
+
+  Future<void> startPair({bool legacy = false}) async {
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('start_sync', legacy ? {} : {'directHandoffs': 1});
+    api.respond('rooms', {'rooms': [pair]});
+    api.respond('prepare_direct', {'roomId': '!dm:x'});
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+  }
+
+  test('Matrix handoff binds room and recipient with no generic fallback', () async {
+    await startPair();
+    api.respond('send_direct', {'eventId': r'$sent'});
+    final ready = await service.prepareDirectHandoff('@b:x');
+    expect(api.last('prepare_direct'), {'userId': '@b:x'});
+    await ready.send('hello');
+    expect(api.last('send_direct'), {
+      'roomId': '!dm:x', 'userId': '@b:x', 'body': 'hello',
+    });
+    await expectLater(ready.send('again'), throwsStateError);
+    final stale = await service.prepareDirectHandoff('@b:x');
+    api.failures['send_direct'] = [StateError('membership changed')];
+    await expectLater(stale.send('private'), throwsStateError);
+    await expectLater(stale.send('private'), throwsStateError);
+    expect(api.ops.where((op) => op == 'send_direct'), hasLength(2));
+    expect(api.ops, isNot(contains('send_raw')));
+    expect(api.ops, isNot(contains('send_message')));
+    expect(api.ops, isNot(contains('create_dm')));
+  });
+
+  test('Matrix handoff rejects legacy routing while room chat works', () async {
+    await startPair(legacy: true);
+    await expectLater(service.prepareDirectHandoff('@b:x'), throwsStateError);
+    expect(api.ops, isNot(contains('prepare_direct')));
+    expect(api.ops, isNot(contains('create_dm')));
+    api.respond('send_raw', {'eventId': r'$sent'});
+    expect(await service.sendText('!dm:x', 'ordinary'), r'$sent');
+  });
+
+  test('Matrix handoff checks the refreshed pair and membership before sending', () async {
+    await startPair();
+    await expectLater(service.prepareDirectHandoff('@a:x'), throwsStateError);
+    await expectLater(service.prepareDirectHandoff('@other:x'), throwsStateError);
+    final ready = await service.prepareDirectHandoff('@b:x');
+    for (final changed in [
+      {'encrypted': false},
+      {'direct': false},
+      {'public': true},
+      {'members': 3},
+      {'directTargets': ['@b:x', '@c:x']},
+      {'directTargets': ['@other:x']},
+      {'invited': true},
+    ]) {
+      api.responses['rooms'] = [
+        {'rooms': [{...pair, ...changed}]},
+      ];
+      await expectLater(service.prepareDirectHandoff('@b:x'), throwsStateError);
+    }
+    api.responses['rooms'] = [{'rooms': [pair]}];
+    await service.refreshRooms();
+    await expectLater(ready.send('after rejoin'), throwsStateError);
+    final previous = await service.prepareDirectHandoff('@b:x');
+    await service.signOut();
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    await expectLater(previous.send('after login'), throwsStateError);
+    expect(api.ops, isNot(contains('send_direct')));
+  });
+
+  test('Matrix handoff verification remains bound to one room', () async {
+    await startPair();
+    api.respond('verify_user', {'flowId': 'flow'});
+    expect(await service.verifyUser('@b:x', roomId: '!dm:x'), 'flow');
+    expect(api.last('verify_user'), {'userId': '@b:x', 'roomId': '!dm:x'});
+    await expectLater(service.verifyUser('@b:x', roomId: '!else:x'), throwsStateError);
+    await expectLater(service.verifyUser('@c:x', roomId: '!dm:x'), throwsStateError);
+    api.responses['rooms'] = [{'rooms': [{...pair, 'members': 3}]}];
+    await service.refreshRooms();
+    await expectLater(service.verifyUser('@b:x', roomId: '!dm:x'), throwsStateError);
+    expect(api.ops.where((op) => op == 'verify_user'), hasLength(1));
+  });
+
+  test('Matrix departure requires the same reviewed joined membership', () async {
+    const answer = {
+      'roomId': '!dm:x', 'owner': '@a:x', 'membership': r'$join',
+      'lastMember': true, 'public': false,
+    };
+    api.respond('login_password', {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'});
+    api.respond('start_sync', {'reviewedLeave': 1});
+    api.respond('rooms', {'rooms': [pair]});
+    api.respond('review_leave', answer);
+    await service.signInWithPassword(homeserver: 'https://x', user: 'a', password: 'p');
+    final first = service.roomIncarnation('!dm:x')!;
+    await expectLater(service.leave('!dm:x'), throwsStateError);
+    expect(api.ops, isNot(contains('leave')));
+    final stale = await service.reviewLeave('!dm:x', first);
+    api.responses['rooms'] = [{'rooms': []}, {'rooms': [pair]}];
+    await service.refreshRooms();
+    await service.refreshRooms();
+    await expectLater(service.leaveJoinedRoom(stale), throwsStateError);
+    await expectLater(service.reviewLeave('!dm:x', first), throwsStateError);
+    expect(api.ops, isNot(contains('leave_joined')));
+    final membership = service.roomIncarnation('!dm:x')!;
+    api.responses['review_leave'] = [{...answer, 'owner': '@b:x'}, answer];
+    await expectLater(service.reviewLeave('!dm:x', membership), throwsStateError);
+    final current = await service.reviewLeave('!dm:x', membership);
+    expect(current.lastMember, isTrue);
+    expect(current.public, isFalse);
+    api.responses['rooms'] = [{'rooms': []}];
+    await service.leaveJoinedRoom(current);
+    await expectLater(service.leaveJoinedRoom(current), throwsStateError);
+    expect(api.last('leave_joined'), {'roomId': '!dm:x', 'review': answer});
+    expect(api.ops.where((op) => op == 'leave_joined'), hasLength(1));
+    expect(service.room('!dm:x'), isNull);
+  });
+
+  test('Matrix departure keeps legacy decline separate from joined leave', () async {
+    await startPair(legacy: true);
+    expect(service.canLeaveRoom, isFalse);
+    await expectLater(service.reviewLeave('!dm:x', service.roomIncarnation('!dm:x')!), throwsStateError);
+    expect(api.ops, isNot(contains('review_leave')));
+    api.responses['rooms'] = [
+      {'rooms': [{...pair, 'invited': true}]},
+      {'rooms': []},
+    ];
+    await service.refreshRooms();
+    await service.leave('!dm:x');
+    expect(api.last('leave'), {'roomId': '!dm:x'});
+    expect(service.room('!dm:x'), isNull);
+  });
+
   for (final encrypted in [true, false]) {
     test('Matrix private room reviews are consumed once, encrypted=$encrypted', () async {
       final identity = {'userId': '@a:x', 'deviceId': 'd', 'accessToken': 't'};
@@ -842,6 +978,120 @@ void main() {
     expect(api.last('draft_write')['body'], 'newest');
     expect(api.ops.where((op) => op == 'draft_write'), hasLength(2));
     reopened.close();
+  });
+
+  test('Matrix draft lost acknowledgement reconciles before the next edit', () async {
+    await startDrafts();
+    api.respond('draft_read', {'membership': r'$join'});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    expect(await editor.initial, isNull);
+    api.failures['draft_write'] = [StateError('acknowledgement lost')];
+    editor.replace('already written');
+    await editor.flush();
+    final pending = api.last('draft_write');
+    api.responses['draft_read'] = [{
+      'membership': r'$join', 'body': pending['body'], 'revision': pending['revision'],
+    }];
+    editor.replace('next edit');
+    await editor.flush();
+    expect(api.last('draft_write')['expected'], pending['revision']);
+    expect(api.last('draft_write')['body'], 'next edit');
+    expect(issues, [true, false]);
+    editor.close();
+  });
+
+  test('Matrix draft repeat of an acknowledged write or clear does not rewrite it', () async {
+    await startDrafts();
+    api.respond('draft_read', {'membership': r'$join'});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    await editor.initial;
+    for (final body in ['written', '']) {
+      api.failures['draft_write'] = [StateError('acknowledgement lost')];
+      editor.replace(body);
+      await editor.flush();
+      final pending = api.last('draft_write');
+      api.responses['draft_read'] = [{
+        'membership': r'$join',
+        if (body.isNotEmpty) ...{'body': body, 'revision': pending['revision']},
+      }];
+      await editor.flush();
+    }
+    expect(api.ops.where((op) => op == 'draft_write'), hasLength(2));
+    expect(issues, [true, false, true, false]);
+    editor.close();
+  });
+
+  test('Matrix draft cannot adopt a different editor or membership after uncertain storage', () async {
+    await startDrafts();
+    api.respond('draft_read', {'membership': r'$join'});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    await editor.initial;
+    api.failures['draft_write'] = [StateError('interrupted')];
+    editor.replace('private text');
+    await editor.flush();
+    final revision = api.last('draft_write')['revision'];
+    editor.replace('next edit');
+    for (final durable in [
+      {'membership': r'$rejoin', 'revision': revision, 'body': 'private text'},
+      {'membership': r'$join', 'revision': revision, 'body': 'other text'},
+      {'membership': r'$join', 'revision': '11234567890123456789012345678901', 'body': 'private text'},
+    ]) {
+      api.responses['draft_read'] = [durable];
+      await editor.flush();
+    }
+    expect(api.ops.where((op) => op == 'draft_write'), hasLength(1));
+    expect(issues, [true]);
+    editor.close();
+  });
+
+  test('Matrix draft native recovery checks the exact attempted write before reopening', () async {
+    await startDrafts();
+    api.respond('draft_read', {'membership': r'$join'});
+    final issues = <bool>[];
+    final editor = service.openDraft('!r:x', issues.add)!;
+    await editor.initial;
+    api.failures['draft_write'] = [StateError('write interrupted')];
+    editor.replace('already written');
+    await editor.flush();
+    final pending = api.last('draft_write');
+    api.responses['draft_read'] = [{'resolution': 'confirmed'}];
+    final read = api.gates['draft_read'] = Completer<void>();
+    final retry = editor.flush();
+    await Future<void>.delayed(Duration.zero);
+    final check = api.last('draft_read')['reconcile'];
+    expect(check, {
+      'membership': r'$join', 'revision': pending['revision'], 'body': 'already written',
+    });
+    editor.replace('while checking');
+    read.complete();
+    await retry;
+    expect(api.last('draft_write')['expected'], pending['revision']);
+    expect(api.last('draft_write')['body'], 'while checking');
+    expect(issues, [true, false]);
+    editor.close();
+  });
+
+  test('Matrix draft failed initial read can recover only into an empty slot', () async {
+    await startDrafts();
+    for (final occupied in [true, false]) {
+      api.failures['draft_read'] = [StateError('busy')];
+      api.responses['draft_read'] = [{
+        'membership': r'$join',
+        if (occupied) ...{'body': 'unseen text', 'revision': '11234567890123456789012345678901'},
+      }];
+      final issues = <bool>[];
+      final editor = service.openDraft('!r:x', issues.add)!;
+      expect(await editor.initial, isNull);
+      editor.replace('typed offline');
+      await editor.flush();
+      expect(issues, occupied ? [true] : [true, false]);
+      expect(api.ops.where((op) => op == 'draft_write'), hasLength(occupied ? 0 : 1));
+      editor.close();
+      await Future<void>.delayed(Duration.zero);
+    }
   });
 
   test('Matrix draft storage failures keep local edits available for retry', () async {

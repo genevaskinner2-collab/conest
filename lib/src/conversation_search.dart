@@ -122,3 +122,52 @@ final class ConversationSearch {
     _ends = nullptr;
   }
 }
+
+/// Match complete body or filename fields in descending timeline order.
+/// Two matching fields on one row still contribute a single result, even if
+/// the row straddles native batches. No allocation proportional to history.
+List<T> searchTimeline<T>(
+  List<T> timeline,
+  String query, {
+  required int limit,
+  required String Function(T) body,
+  required String? Function(T) fileName,
+}) {
+  final normalized = query.trim().toLowerCase();
+  if (timeline.isEmpty || limit <= 0 || normalized.isEmpty) return <T>[];
+  final search = ConversationSearch(normalized.split(RegExp(r'\s+')));
+  try {
+    final results = <T>[];
+    final rows = <int>[];
+    var lastMatch = -1;
+    void flush() {
+      var mask = search.take();
+      for (var i = 0; mask != 0 && results.length < limit; i++, mask >>= 1) {
+        if (mask.isOdd && rows[i] != lastMatch) {
+          lastMatch = rows[i];
+          results.add(timeline[lastMatch]);
+        }
+      }
+      rows.clear();
+    }
+
+    void add(String value, int i) {
+      if (value.isEmpty) return;
+      rows.add(i);
+      search.add(value);
+      if (search.full) flush();
+    }
+
+    for (var i = timeline.length - 1; i >= 0 && results.length < limit; i--) {
+      final row = timeline[i];
+      add(body(row), i);
+      if (lastMatch == i || results.length == limit) continue;
+      final file = fileName(row);
+      if (file != null) add(file, i);
+    }
+    if (rows.isNotEmpty) flush();
+    return results;
+  } finally {
+    search.dispose();
+  }
+}

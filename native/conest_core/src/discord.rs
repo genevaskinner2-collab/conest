@@ -87,6 +87,7 @@ pub enum Read<'a> {
     Refresh,
     Member(&'a str),
     Connections,
+    Authorization,
 }
 
 pub struct Access<'a> {
@@ -123,6 +124,7 @@ pub struct Request<'a> {
 pub enum Listing<'a> {
     Guilds,
     Connections,
+    Authorization,
     Member(&'a str),
 }
 
@@ -159,6 +161,7 @@ pub fn request<'a>(
         Read::Member(_) => return Err(Block::Invalid),
         Read::Connections if access.connections => Listing::Connections,
         Read::Connections => return Err(Block::Denied),
+        Read::Authorization => Listing::Authorization,
         _ => Listing::Guilds,
     };
     let exchange = if action == Read::Authorize {
@@ -176,6 +179,64 @@ pub fn request<'a>(
         identify: exchange.is_some() || target == Listing::Guilds,
         target,
     })
+}
+
+fn requested_scopes(links: bool) -> &'static [&'static str] {
+    const SCOPES: [&str; 4] = ["identify", "guilds", "guilds.members.read", "connections"];
+    &SCOPES[..if links { 4 } else { 3 }]
+}
+
+fn nonce(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub fn sign_in(application: &str, challenge: &str, state: &str, links: bool) -> Option<String> {
+    if application.len() < 15
+        || snowflake(application).is_none()
+        || !nonce(challenge)
+        || !nonce(state)
+        || state == challenge
+    {
+        return None;
+    }
+    Some(requested_scopes(links).join(" "))
+}
+
+pub struct Redirect<'a> {
+    pub state: &'a str,
+    pub issuer: &'a str,
+    pub code_length: Option<u64>,
+    pub error: bool,
+    pub duplicate: bool,
+    pub implicit: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Ignore,
+    Denied,
+    Exchange,
+}
+
+/// Only consume an unambiguous response from Discord for this exact login.
+/// The verifier and received code stay in the local browser adapter.
+pub fn admit(issued: &str, reply: Redirect<'_>) -> Admission {
+    if !nonce(issued)
+        || reply.state != issued
+        || reply.issuer != "https://discord.com"
+        || reply.duplicate
+        || reply.implicit
+    {
+        return Admission::Ignore;
+    }
+    match (reply.error, reply.code_length) {
+        (true, None) => Admission::Denied,
+        (false, Some(1..=2048)) => Admission::Exchange,
+        _ => Admission::Ignore,
+    }
 }
 
 pub struct Grant {
@@ -198,27 +259,27 @@ pub fn grant(
     {
         return None;
     }
-    let mut remaining = 0b0111;
-    if include_connections {
-        remaining |= 0b1000;
-    }
-    for value in scope.split_ascii_whitespace() {
-        let bit = match value {
-            "identify" => 1,
-            "guilds" => 2,
-            "guilds.members.read" => 4,
-            "connections" => 8,
-            _ => return None,
-        };
+    consent(include_connections, scope.split_ascii_whitespace())?;
+    Some(Grant {
+        renew_after_seconds: lifetime_seconds.saturating_sub(30.min(lifetime_seconds / 2)),
+        connections: include_connections,
+    })
+}
+
+pub fn consent<'a>(
+    include_connections: bool,
+    scopes: impl IntoIterator<Item = &'a str>,
+) -> Option<()> {
+    let required = requested_scopes(include_connections);
+    let mut remaining = (1u8 << required.len()) - 1;
+    for value in scopes {
+        let bit = 1u8 << required.iter().position(|&scope| scope == value)?;
         if remaining & bit == 0 {
             return None;
         }
         remaining &= !bit;
     }
-    (remaining == 0).then_some(Grant {
-        renew_after_seconds: lifetime_seconds.saturating_sub(30.min(lifetime_seconds / 2)),
-        connections: include_connections,
-    })
+    (remaining == 0).then_some(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +349,36 @@ pub enum Role {
     Owner,
 }
 
+/// Permissions arrive as decimal strings. Ignore unknown upper bits but
+/// keep recognized flags when Discord introduces wider bit fields.
+pub fn permission_bits(value: &str) -> Option<u64> {
+    if value.is_empty() || value.len() > 80 {
+        return None;
+    }
+    value.bytes().try_fold(0_u64, |bits, byte| {
+        byte.is_ascii_digit()
+            .then(|| bits.wrapping_mul(10).wrapping_add(u64::from(byte - b'0')))
+    })
+}
+
+// Only the guild-level summary is available, without channel overwrites.
+const PRIVILEGES: &[(u32, &str)] = &[
+    (5, "manageServer"),
+    (4, "manageChannels"),
+    (28, "manageRoles"),
+    (33, "manageEvents"),
+    (30, "manageExpressions"),
+    (29, "manageWebhooks"),
+    (7, "viewAuditLog"),
+    (13, "manageMessages"),
+    (34, "manageThreads"),
+    (27, "manageNicknames"),
+    (22, "muteMembers"),
+    (40, "timeoutMembers"),
+    (1, "kickMembers"),
+    (2, "banMembers"),
+];
+
 pub struct Guild<'a> {
     pub id: &'a str,
     pub name: &'a str,
@@ -300,6 +391,13 @@ pub struct Guild<'a> {
 }
 
 impl Guild<'_> {
+    pub fn privileges(&self) -> impl Iterator<Item = &'static str> {
+        let all = matches!(self.role(), Role::Administrator | Role::Owner);
+        PRIVILEGES.iter().filter_map(move |&(bit, name)| {
+            (all || self.permissions & (1u64 << bit) != 0).then_some(name)
+        })
+    }
+
     /// Roles are presentation hints. No permissions are granted by this view.
     pub fn role(&self) -> Role {
         if self.owner {
@@ -312,6 +410,37 @@ impl Guild<'_> {
             Role::Member
         }
     }
+}
+
+/// Offline lists carry no membership, permissions or presence data. They
+/// cannot be used to authorize an API request.
+pub struct SavedServer<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
+pub fn saved_servers<'a>(
+    expected: &str,
+    owner: &str,
+    saved_at_ms: u64,
+    mut rows: Vec<SavedServer<'a>>,
+) -> Option<Vec<SavedServer<'a>>> {
+    if expected != owner
+        || snowflake(owner).is_none()
+        || rows.len() > MAX_GUILDS
+        || !(1..=253_402_300_799_999).contains(&saved_at_ms)
+    {
+        return None;
+    }
+    let mut ids = HashSet::with_capacity(rows.len());
+    for row in &mut rows {
+        if !ids.insert(snowflake(row.id)?) {
+            return None;
+        }
+        row.name = label(row.name)?;
+    }
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id));
+    Some(rows)
 }
 
 pub struct Directory<'a> {
@@ -554,6 +683,14 @@ mod tests {
                 target: Listing::Guilds
             })
         );
+        assert_eq!(
+            request(&state, Some("1"), Read::Authorization),
+            Ok(Request {
+                exchange: None,
+                identify: false,
+                target: Listing::Authorization
+            })
+        );
         state.retry_in_us = 1;
         assert_eq!(
             request(&state, Some("1"), Read::Refresh),
@@ -642,6 +779,64 @@ mod tests {
     }
 
     #[test]
+    fn authorize_and_admit_one_bound_response_without_the_code() {
+        let state = "a".repeat(43);
+        let challenge = "b".repeat(43);
+        let app = "100000000000000001";
+        assert!(sign_in(app, &state, &state, false).is_none());
+        assert!(sign_in("1", &challenge, &state, false).is_none());
+        for links in [false, true] {
+            let scope = sign_in(app, &challenge, &state, links).unwrap();
+            assert!(grant(links, "Bearer", &scope, 60).is_some());
+        }
+        let valid = || Redirect {
+            state: &state,
+            issuer: "https://discord.com",
+            code_length: Some(32),
+            error: false,
+            duplicate: false,
+            implicit: false,
+        };
+        assert_eq!(admit(&state, valid()), Admission::Exchange);
+        assert_eq!(admit(&challenge, valid()), Admission::Ignore);
+        assert_eq!(
+            admit(
+                &state,
+                Redirect {
+                    error: true,
+                    code_length: None,
+                    ..valid()
+                }
+            ),
+            Admission::Denied
+        );
+        for reply in [
+            Redirect {
+                error: true,
+                ..valid()
+            },
+            Redirect {
+                duplicate: true,
+                ..valid()
+            },
+            Redirect {
+                implicit: true,
+                ..valid()
+            },
+            Redirect {
+                issuer: "https://example.test",
+                ..valid()
+            },
+            Redirect {
+                code_length: Some(2049),
+                ..valid()
+            },
+        ] {
+            assert_eq!(admit(&state, reply), Admission::Ignore);
+        }
+    }
+
+    #[test]
     fn admission_requires_the_exact_consent_and_a_positive_lifetime() {
         let scopes = "guilds.members.read identify guilds";
         let extra = format!("{scopes} connections");
@@ -698,6 +893,32 @@ mod tests {
     }
 
     #[test]
+    fn offline_lists_bind_to_one_person_and_exclude_duplicate_servers() {
+        let row = || SavedServer {
+            id: "1",
+            name: " Mezzanine ",
+        };
+        let list = saved_servers(
+            "2",
+            "2",
+            100,
+            vec![
+                row(),
+                SavedServer {
+                    id: "3",
+                    name: "alpha",
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(list[0].name, "alpha");
+        assert_eq!(list[1].name, "Mezzanine");
+        assert!(saved_servers("2", "3", 100, vec![row()]).is_none());
+        assert!(saved_servers("2", "2", 0, vec![row()]).is_none());
+        assert!(saved_servers("2", "2", 100, vec![row(), row()]).is_none());
+    }
+
+    #[test]
     fn one_user_per_directory_and_one_entry_per_guild() {
         let project =
             |expected, bot, guilds| directory(expected, "1", "handle", Some("  "), bot, guilds);
@@ -742,6 +963,29 @@ mod tests {
         assert!(links[1].friend_sync.is_none() && links[1].activity.is_none());
         assert!(connections("1", &[row, row]).is_none());
         assert!(connections("1", &[row; MAX_CONNECTIONS + 1]).is_none());
+    }
+
+    #[test]
+    fn only_listed_server_privileges_are_projected() {
+        let mut row = guild("3", "server");
+        assert_eq!(row.privileges().count(), 0);
+        row.permissions =
+            permission_bits(&((1u128 << 99) + (1u128 << 40) + 2).to_string()).unwrap();
+        assert_eq!(row.role(), Role::Member);
+        assert_eq!(
+            row.privileges().collect::<Vec<_>>(),
+            ["timeoutMembers", "kickMembers"]
+        );
+        row.permissions = 32;
+        assert_eq!(row.privileges().collect::<Vec<_>>(), ["manageServer"]);
+        row.permissions = 8;
+        assert_eq!(row.privileges().count(), PRIVILEGES.len());
+        row.permissions = 0;
+        row.owner = true;
+        assert_eq!(row.privileges().count(), PRIVILEGES.len());
+        for malformed in ["", "+8", "-1", "1.5", " 4", "0x4", &"8".repeat(81)] {
+            assert!(permission_bits(malformed).is_none());
+        }
     }
 
     #[test]

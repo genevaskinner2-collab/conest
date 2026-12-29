@@ -671,13 +671,19 @@ class _FakeRelayClient extends RelayClient {
   Future<String> register({
     required String host,
     required int port,
+    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
     required String expectedIdentityPublicKeyBase64,
     required List<int> accountSecret,
     String? invite,
     String? password,
+    bool Function()? stillAllowed,
     Duration timeout = const Duration(seconds: 8),
-  }) async =>
-      'v1.fake.7.1000000.${DateTime.now().millisecondsSinceEpoch + 3600000}.mac';
+  }) async {
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay registration cancelled.');
+    }
+    return 'v1.fake.7.1000000.${DateTime.now().millisecondsSinceEpoch + 3600000}.mac';
+  }
 
   @override
   Future<bool> putBlob({
@@ -691,7 +697,11 @@ class _FakeRelayClient extends RelayClient {
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
   }) async {
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay transfer cancelled.');
+    }
     if (blobHashOf(bytes) != hash) return false;
     blobs[hash] = bytes;
     blobSecretsSeen.add(secret);
@@ -709,7 +719,11 @@ class _FakeRelayClient extends RelayClient {
     required List<String> hashes,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
   }) async {
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay transfer cancelled.');
+    }
     blobDeleteBatches.add(hashes.length);
     final busy = <String>{};
     for (final hash in hashes) {
@@ -736,7 +750,12 @@ class _FakeRelayClient extends RelayClient {
     required String secret,
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    Future<void>? cancelled,
+    bool Function()? stillAllowed,
   }) async {
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay transfer cancelled.');
+    }
     blobGets++;
     final gate = blobReadGate;
     if (gate != null) await gate;

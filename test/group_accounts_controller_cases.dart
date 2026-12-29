@@ -862,6 +862,62 @@ void _groupAccountsControllerTests() {
           expect(peer.groups.single.roleFor(carol), GroupMemberRole.moderator);
           expect(peer.groups.single.hasActiveMember(phone), isFalse);
         }
+        // A new member learns the original signed root through the
+        // accepted successor, even with no direct route to the founder.
+        final dave = await _createController(
+          relayClient: t.relay,
+          displayName: 'Dave',
+          transportRegistryFactory: t.network.registry,
+        );
+        addTearDown(dave.dispose);
+        await _pairControllers(t.bob, dave);
+        final recipient = dave.identity!.deviceId;
+        var hold = true;
+        final requests = <String>{};
+        bool loseProofRequest(RelayEnvelope envelope) {
+          if (envelope.senderDeviceId != recipient ||
+              envelope.recipientDeviceId != desk ||
+              envelope.kind != 'group_history' ||
+              envelope.conversationId != id) {
+            return false;
+          }
+          requests.add(envelope.messageId);
+          return hold;
+        }
+
+        t.network.holdEnvelope = (envelope) async => loseProofRequest(envelope);
+        t.relay.shouldFailStore = (_, _, _, target, envelope) =>
+            target == phone || loseProofRequest(envelope);
+        await t.bob.addGroupMembers(
+          groupId: id,
+          members: [
+            t.bob.contacts.firstWhere(
+              (contact) => contact.deviceId == recipient,
+            ),
+          ],
+        );
+        await dave.pollNow();
+        await _waitForIroh(() => requests.isNotEmpty);
+        expect(dave.groups, isEmpty);
+        final interrupted = requests.length;
+        hold = false;
+        // The sender does not issue another invitation. The route change
+        // retires the unanswered request and resumes the same signed pull.
+        dave.onConnectivityChanged(interfaceLabel: 'wifi');
+        for (var i = 0; i < 180 && dave.groups.isEmpty; i++) {
+          await dave.pollNow();
+          await t.bob.pollNow();
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        }
+        expect(requests.length, greaterThan(interrupted));
+        final received = (await dave.currentSignedGroupForTesting(id))!;
+        expect(received.ownerDeviceId, desk);
+        expect(received.hasActiveMember(recipient), isTrue);
+        expect(received.hasActiveMember(phone), isFalse);
+        expect(
+          received.membershipVersion,
+          t.bob.groups.single.membershipVersion,
+        );
       },
     );
 
@@ -3004,6 +3060,49 @@ void _groupAccountsControllerTests() {
         timeout: const Timeout(Duration(minutes: 2)),
       );
     }
+
+    test(
+      'M29 same-profile reload binds a fresh review to the reopened journal',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final t = await joinedPhone(
+          aliceVault: _MemoryVaultStore(),
+          confirmFirst: true,
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        final owner = t.alice;
+        final phone = t.phone.identity!.deviceId;
+        final bob = t.bob.identity!.deviceId;
+        final id = t.groupId;
+        final stale = await owner.reviewAccountDevice(
+          groupId: id,
+          deviceId: phone,
+        );
+        await owner.flushPendingChanges();
+        await owner.initialize();
+        await expectLater(
+          owner.decideReviewedAccountDevice(stale, approve: true),
+          throwsStateError,
+        );
+        await owner.handleGroupDevicesForTesting(id, bob, {
+          'lists': [t.bob.accountDevices!.toJson()],
+        });
+        final fresh = await owner.reviewAccountDevice(
+          groupId: id,
+          deviceId: phone,
+        );
+        await owner.decideReviewedAccountDevice(fresh, approve: true);
+        final accepted = (await owner.currentSignedGroupForTesting(id))!;
+        expect(accepted.hasActiveMember(phone), isTrue);
+        await owner.flushPendingChanges();
+        await owner.initialize();
+        final replay = (await owner.currentSignedGroupForTesting(id))!;
+        expect(replay.membershipVersion, accepted.membershipVersion);
+        expect(replay.hasActiveMember(phone), isTrue);
+        expect(owner.groups.single.hasActiveMember(phone), isTrue);
+      },
+    );
 
     test(
       'M29 offline restart retains a revocation beyond 512 older lists',

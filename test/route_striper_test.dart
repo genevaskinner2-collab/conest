@@ -10,6 +10,47 @@ class _Path {
 
 void main() {
   test(
+    'a late fast route yields the next block but remains a fallback',
+    () async {
+      var now = DateTime.utc(2026);
+      final routes = RouteStriper<String>(
+        now: () => now,
+        priorBytesPerSecond: const {'lan': 8, 'iroh': 1},
+      );
+      const pair = ['lan', 'iroh'];
+      expect(routes.order(pair), pair);
+      routes.noteLate('lan');
+      expect(routes.order(pair), ['iroh', 'lan']);
+      expect(routes.order(['lan', 'lan']), ['lan']);
+      now = now.add(const Duration(minutes: 2));
+      expect(routes.order(pair), pair);
+      routes.noteLate('lan');
+      final sent = <String>[];
+      expect(
+        await routes.sendBlock(
+          pair,
+          bytes: 1024,
+          send: (route) async {
+            sent.add(route);
+            return route == 'lan';
+          },
+          stillActive: () => true,
+          hedgesAllowed: () => false,
+          isCancellation: (_) => false,
+        ),
+        isTrue,
+      );
+      expect(sent, ['iroh', 'lan']);
+      expect(routes.isLate('lan'), isFalse);
+      expect(routes.isResting('iroh'), isTrue);
+      routes.noteLate('lan');
+      expect(routes.order(['iroh', 'lan']), pair);
+      routes.resetRoutes();
+      expect(routes.order(pair), pair);
+    },
+  );
+
+  test(
     'an old timed-out block cannot undo a newer arrival on the same route',
     () {
       final instant = DateTime.utc(2026);

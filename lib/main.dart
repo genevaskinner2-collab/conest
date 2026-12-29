@@ -545,11 +545,13 @@ Future<void> _openLockedProfile(
     },
     onHandOverFailed: CrashCatcher.instance.markRunning,
   );
-  final androidNetwork = Platform.isAndroid
+  final networkMonitor = Platform.isAndroid
       ? NetworkMonitor.android(platformBridge, controller.primeNetworkCost)
+      : Platform.isLinux
+      ? NetworkMonitor.linux(controller.primeNetworkCost)
       : null;
-  if (androidNetwork != null) {
-    controller.attachNetworkEvents(androidNetwork.dispose);
+  if (networkMonitor != null) {
+    controller.attachNetworkEvents(networkMonitor.dispose);
   }
   try {
     await controller.initialize(
@@ -576,8 +578,8 @@ Future<void> _openLockedProfile(
       ),
     );
   }
-  if (androidNetwork != null) {
-    androidNetwork.activate(
+  if (networkMonitor != null) {
+    networkMonitor.activate(
       initial: controller.noteInitialNetwork,
       changed: (label) => controller.onConnectivityChanged(interfaceLabel: label),
     );
@@ -24379,7 +24381,13 @@ class _AttachmentRow extends StatelessWidget {
     final relayBytes = showRelayCopy
         ? controller.relayCopyUploadedBytes(descriptor.id)
         : null;
-    if (relayBytes != null) {
+    final restoring = outbound && snapshot?.phase == TransferPhase.preparing
+        ? controller.relayRecoveryVerifiedBytes(descriptor.id)
+        : null;
+    if (restoring != null) {
+      statusLine = '${l10nOf(context).uiRelayBD28B2} ↓ · '
+          '${_formatBytes(restoring)} / ${_formatBytes(descriptor.sizeBytes)}';
+    } else if (relayBytes != null) {
       statusLine = '${l10nOf(context).uiRelayBD28B2} ↑ · '
           '${_formatBytes(relayBytes)} / ${_formatBytes(descriptor.sizeBytes)}';
     } else if (showRelayCopy && controller.relayCopyAnnounced(descriptor.id)) {
@@ -24460,7 +24468,9 @@ class _AttachmentRow extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 2),
-                      if (messageState == DeliveryState.failed && outbound)
+                      if (messageState == DeliveryState.failed &&
+                          outbound &&
+                          restoring == null)
                         InkWell(
                           onTap: () {
                             controller.retryAttachment(descriptor.id);
@@ -25226,7 +25236,8 @@ Future<void> _sendViaPlainMatrix(
   ChatMessage message,
 ) async {
   final userId = controller.matrixUserIdFor(contact.deviceId);
-  if (userId == null) return;
+  final session = controller.matrixClient?.sessionIncarnation;
+  if (userId == null || session == null) return;
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
@@ -25249,7 +25260,12 @@ Future<void> _sendViaPlainMatrix(
       ],
     ),
   );
-  if (confirmed != true) return;
+  if (confirmed != true ||
+      !context.mounted ||
+      !identical(session, controller.matrixClient?.sessionIncarnation) ||
+      controller.matrixUserIdFor(contact.deviceId) != userId) {
+    return;
+  }
   try {
     await controller.sendViaPlainMatrix(
       contact: contact,

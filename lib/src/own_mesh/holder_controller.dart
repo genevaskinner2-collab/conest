@@ -1,5 +1,15 @@
 part of '../messenger_controller.dart';
 
+/// A temporary reply hint. A known sibling remains tied to the exact
+/// link and choice under which the endpoint was observed.
+typedef _ForwardReturnPath = (
+  String,
+  DateTime, {
+  String recipient,
+  WeakReference<_HistoryLink>? link,
+  WeakReference<PrivateHolderSettings>? choice,
+});
+
 typedef _HolderOffer = ({
   ContactRecord peer,
   Set<TransportKind> routes,
@@ -147,17 +157,90 @@ extension _PrivateHolderRouting on MessengerController {
     return live != null &&
         live.canSendOutbound &&
         !live.isArchived &&
-        original.accountId == live.accountId &&
-        original.ownDevice == live.ownDevice &&
+        original.sameRecipientAs(live) &&
         original.pairingRequestId == live.pairingRequestId &&
         original.irohEndpointId == live.irohEndpointId &&
-        MessengerController._sameKeys(original, live) &&
         identical(original.routing, live.routing) &&
         original.peerContentRefusals == live.peerContentRefusals &&
         (!holder ||
             live.featureCapabilities.contains(
               ApplicationCapability.forwardForContactsV1,
             ));
+  }
+
+  String _returnRecipient(ContactRecord contact) => _historyStamp([
+    'forward-return-v1',
+    contact.deviceId,
+    contact.accountId,
+    contact.accountKeyBase64,
+    contact.accountAnchorDeviceId,
+    contact.trustedAt.microsecondsSinceEpoch,
+    contact.pairingRequestId,
+    contact.revivedAt?.microsecondsSinceEpoch,
+    contact.publicKeyBase64,
+    contact.signingPublicKeyBase64,
+    contact.ownDevice,
+  ]);
+
+  /// The inner recipient is authenticated separately from the Iroh hop.
+  /// If the hop was a sibling, losing its certificate or withdrawing its
+  /// choice must not turn it into an unrestricted external endpoint.
+  bool Function()? _prepareForwardReturn(
+    ContactRecord sender,
+    String accountId,
+    String endpoint,
+  ) {
+    final owner = _forwards;
+    final session = _contactApprovalOwner;
+    if (session == null ||
+        !sender.canSendOutbound ||
+        sender.accountId != accountId ||
+        !MessengerController._irohEndpointPattern.hasMatch(endpoint)) {
+      return null;
+    }
+    final sibling = ownDevices
+        .where((peer) => peer.irohEndpointId == endpoint)
+        .firstOrNull;
+    final choice = sibling?.routing.privateHolder;
+    final permit = sibling == null ? null : _forwardPermission(sibling);
+    final epoch = sibling == null ? null : _historyPeerEpochs[sibling.deviceId];
+    if (sibling != null &&
+        (permit == null || choice?.permitsUnscoped != true || epoch == null)) {
+      return null;
+    }
+    final recipient = _returnRecipient(sender);
+    return () {
+      if (_disposed ||
+          !identical(session, _contactApprovalOwner) ||
+          !identical(owner, _forwards) ||
+          !_sameForwardContact(sender) ||
+          (permit != null && !permit())) {
+        return false;
+      }
+      final path = (
+        endpoint,
+        _now().add(MessengerController._forwardLifetime),
+        recipient: recipient,
+        link: epoch == null ? null : WeakReference(epoch),
+        choice: choice == null ? null : WeakReference(choice),
+      );
+      if (!_returnLinkCurrent(path)) return false;
+      _forwardReturnPaths[sender.deviceId] = path;
+      return true;
+    };
+  }
+
+  bool _returnLinkCurrent(_ForwardReturnPath path) {
+    ContactRecord? sibling;
+    for (final peer in ownDevices) {
+      if (peer.irohEndpointId != path.$1) continue;
+      if (sibling != null) return false;
+      sibling = peer;
+    }
+    if (sibling == null) return path.link == null;
+    return path.link != null &&
+        _historyPeerCurrent(sibling.deviceId, path.link!.target) &&
+        identical(path.choice?.target, sibling.routing.privateHolder);
   }
 
   /// A v1 request carries an already sealed direct envelope. The outer
@@ -385,6 +468,12 @@ extension _PrivateHolderRouting on MessengerController {
     if (back == null || !automatic(targetPolicy[TransportKind.iroh])) {
       return null;
     }
+    if (!_returnLinkCurrent(back) ||
+        back.recipient != _returnRecipient(recipient) ||
+        !_now().isBefore(back.$2)) {
+      _forwardReturnPaths.remove(recipient.deviceId);
+      return null;
+    }
     final sibling = ownDevices
         .where((peer) => peer.irohEndpointId == back.$1)
         .firstOrNull;
@@ -398,6 +487,7 @@ extension _PrivateHolderRouting on MessengerController {
       authorized: () {
         requireTarget();
         return _forwardReturnPaths[recipient.deviceId] == back &&
+            _returnLinkCurrent(back) &&
             (permitted?.call() ?? true) &&
             _now().isBefore(back.$2);
       },

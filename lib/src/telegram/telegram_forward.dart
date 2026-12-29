@@ -22,7 +22,7 @@ final class TelegramDestination {
             (identical(_owner.client.chats[chat.id], chat) &&
                 chat.title == title &&
                 chat.orders.values.any((order) => order > 0) &&
-                chat.canPost));
+                chat.permits(_owner.source.content.kind)));
   }
 }
 
@@ -70,7 +70,8 @@ final class TelegramForward {
         client.chats.values,
         source.chatId,
       ))
-        TelegramDestination._(this, chat),
+        if (chat.permits(source.content.kind))
+          TelegramDestination._(this, chat),
     ];
   }
 
@@ -107,7 +108,7 @@ final class TelegramForward {
     }
     if (target == null ||
         !active() ||
-        !target.canPost ||
+        !target.permits(source.content.kind) ||
         !identical(client.chats[target.id], target) ||
         target.id == source.chatId) {
       return TelegramForwardState.stale;
