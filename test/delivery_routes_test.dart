@@ -96,6 +96,54 @@ void main() {
     tracker = RouteHealthTracker(nowProvider: () => now);
   });
 
+  test('probe order favors a live route and breaks same-tier ties stably', () {
+    final mode = Platform.environment['CONEST_PROBE_ORDER_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativeProbeOrder, mode == '1');
+    PeerRouteHealth sample(PeerEndpoint route, int? us) => PeerRouteHealth(
+      route: route,
+      available: us != null,
+      latency: us == null ? null : Duration(microseconds: us),
+      checkedAt: now,
+    );
+    final rows = [
+      sample(store, null),
+      sample(local, 10),
+      sample(direct, 1),
+      sample(cable, 10),
+      sample(store, 2),
+      sample(local, null),
+    ];
+    expect(DeliveryRoutes.rankedProbes(rows, tracker), [
+      for (final i in [1, 3, 2, 4, 5, 0]) rows[i],
+    ]);
+  });
+
+  test('invite slots exclude private paths and skip duplicate contacts', () {
+    PeerEndpoint relay(String host, PeerRouteProtocol protocol) => PeerEndpoint(
+      kind: PeerRouteKind.relay,
+      host: host,
+      port: 7667,
+      protocol: protocol,
+    );
+    final hidden = relay('hidden.test', PeerRouteProtocol.wss);
+    final borrowed = relay('hidden.test', PeerRouteProtocol.borrowed);
+    final web = relay('b.test', PeerRouteProtocol.http);
+    final tls = relay('c.test', PeerRouteProtocol.https);
+    final equal = relay('a.test', PeerRouteProtocol.https);
+    final plan = InviteRelayPlan(
+      [hidden, borrowed, store],
+      [store, local, web, tls, equal],
+    );
+    healthy(store, 1, 0);
+    healthy(web, 20, 0);
+    healthy(tls, 20, 0);
+    healthy(equal, 20, 0);
+    expect(plan.select(tracker), [store, equal]);
+    healthy(tls, 3, 0);
+    expect(plan.select(tracker), [store, tls]);
+    expect(InviteRelayPlan([hidden, borrowed], []).select(tracker), isEmpty);
+  });
+
   test('selected delivery route implementation is loaded', () {
     final required = Platform.environment['CONEST_DELIVERY_ROUTES_NATIVE'];
     if (required != null) expect(DeliveryRoutes.isNative, required == '1');

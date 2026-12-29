@@ -2,7 +2,7 @@ import 'dart:ffi';
 
 import 'telegram_native.dart';
 
-typedef _Native = Uint8 Function(Uint8, Uint8, Uint8, Uint8, Uint8);
+typedef _Native = Uint16 Function(Uint16, Uint8, Uint16, Uint8, Uint8);
 typedef _Posting = int Function(int, int, int, int, int);
 
 /// TDLib sends default chat permissions and current-account status in
@@ -16,25 +16,34 @@ abstract final class TelegramPosting {
   static const audio = 32;
   static const other = 64;
   static const reactions = 128;
-  static const all = 255;
+  static const videoNotes = 256;
+  static const polls = 512;
+  static const all = 1023;
 
   static final _native = _load();
   static bool get native => _native != null;
   static _Posting? _load() {
-    const symbol = 'conest_telegram_posting_v1';
+    const symbol = 'conest_telegram_posting_v2';
     final library = telegramNativeLibrary;
-    if (library == null || !library.providesSymbol(symbol)) return null;
+    // Early v2 binaries only understood the nine non-poll bits.
+    if (library == null ||
+        !library.providesSymbol(symbol) ||
+        !library.providesSymbol('conest_telegram_poll_v1')) {
+      return null;
+    }
     return library.lookupFunction<_Native, _Posting>(symbol, isLeaf: true);
   }
 
   static int mask(Object? permissions, {bool personal = false}) {
-    if (permissions is! Map) return personal ? 0 : all;
+    if (permissions is! Map) return personal ? 0 : all & ~(videoNotes | polls);
     final strict = personal || permissions['@type'] == 'chatPermissions';
     bool allows(String field) =>
         strict ? permissions[field] == true : permissions[field] != false;
     return (allows('can_send_basic_messages') ? basic : 0) |
         (allows('can_send_photos') ? photos : 0) |
         (allows('can_send_videos') ? videos : 0) |
+        (permissions['can_send_video_notes'] == true ? videoNotes : 0) |
+        (permissions['can_send_polls'] == true ? polls : 0) |
         (allows('can_send_documents') ? documents : 0) |
         (allows('can_send_voice_notes') ? voice : 0) |
         (allows('can_send_audios') ? audio : 0) |
@@ -49,6 +58,14 @@ abstract final class TelegramPosting {
     int personal = 0,
     bool publisher = false,
   }) {
+    if (defaults < 0 ||
+        defaults > all ||
+        personal < 0 ||
+        personal > all ||
+        role < 0 ||
+        role > 5) {
+      return 0;
+    }
     final decide = _native;
     if (decide != null) {
       return decide(

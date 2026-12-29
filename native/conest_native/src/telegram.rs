@@ -92,6 +92,26 @@ pub unsafe extern "C" fn conest_telegram_cursor_v1(
         .map_or(-1, |(skip, next)| next | (i64::from(skip) << 53))
 }
 
+/// Return visible slots in the low word and the exact anchor in the high word.
+///
+/// # Safety
+/// Caller provides an aligned array of three i64 values per row through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_context_v1(
+    chat: i64,
+    anchor: i64,
+    input: *const i64,
+    rows: usize,
+) -> i64 {
+    if !(1..=31).contains(&rows) || input.is_null() || !input.is_aligned() {
+        return -1;
+    }
+    // SAFETY: bounded length and caller's valid triple array.
+    let items = unsafe { std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows) };
+    conest_core::telegram::context(chat, anchor, items)
+        .map_or(-1, |(visible, at)| i64::from(visible) | ((at as i64) << 32))
+}
+
 /// A null target mask orders a complete dialog list. Otherwise select
 /// destinations. Bit 16 identifies ties for compatibility ordering.
 ///
@@ -240,6 +260,41 @@ pub extern "C" fn conest_telegram_posting_v1(
         return 0;
     }
     conest_core::telegram::posting(defaults, role, personal, channel == 1, publisher == 1)
+}
+
+/// Video notes have a separate Telegram permission from voice and video.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_posting_v2(
+    defaults: u16,
+    role: u8,
+    personal: u16,
+    channel: u8,
+    publisher: u8,
+) -> u16 {
+    if channel > 1 || publisher > 1 {
+        return 0;
+    }
+    conest_core::telegram::posting_v2(defaults, role, personal, channel == 1, publisher == 1)
+}
+
+/// Validate poll display order and return vote and results visibility bits.
+///
+/// # Safety
+/// Caller provides a readable buffer of two bytes per option through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_poll_v1(
+    input: *const u8,
+    rows: usize,
+    flags: u8,
+    close: i64,
+    now: i64,
+) -> i32 {
+    if !(2..=64).contains(&rows) || input.is_null() {
+        return -1;
+    }
+    // SAFETY: u8 alignment and bounded row count, caller guarantees length.
+    let items = unsafe { std::slice::from_raw_parts(input.cast::<[u8; 2]>(), rows) };
+    conest_core::telegram::poll(items, flags, close, now).map_or(-1, i32::from)
 }
 
 /// The upper bits carry the updated marker. Low bits are 0 hidden, 1 sent, 2 read.
@@ -752,6 +807,41 @@ pub unsafe extern "C" fn conest_telegram_audio_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_note_grant_does_not_change_legacy_mask() {
+        assert_eq!(conest_telegram_posting_v1(1, 4, 0, 1, 0), 255);
+        assert_eq!(conest_telegram_posting_v2(1, 4, 0, 1, 0), 1023);
+        assert_eq!(conest_telegram_posting_v2(511, 2, 257, 0, 0), 257);
+        assert_eq!(conest_telegram_posting_v2(511, 2, 21, 0, 0), 21);
+        assert_eq!(conest_telegram_posting_v2(511, 3, 0, 1, 2), 0);
+        assert_eq!(conest_telegram_posting_v2(511, 4, 0, 2, 1), 0);
+    }
+
+    #[test]
+    fn context_requires_checked_triples_and_exact_center() {
+        let rows = [-5, 11, 1, -5, 10, 0, -5, 9, 0];
+        // SAFETY: valid triples or arguments rejected before dereference.
+        unsafe {
+            assert_eq!(
+                conest_telegram_context_v1(-5, 10, rows.as_ptr(), 3),
+                (1i64 << 32) | 6
+            );
+            assert_eq!(conest_telegram_context_v1(-5, 10, rows.as_ptr(), 32), -1);
+            assert_eq!(conest_telegram_context_v1(-5, 10, std::ptr::null(), 3), -1);
+        }
+    }
+
+    #[test]
+    fn polls_check_lengths_before_reading_option_indexes() {
+        let order = [1u8, 0, 0, 0];
+        // SAFETY: valid pair array or arguments rejected before dereference.
+        unsafe {
+            assert_eq!(conest_telegram_poll_v1(order.as_ptr(), 2, 127, 0, 7), 1);
+            assert_eq!(conest_telegram_poll_v1(order.as_ptr(), 65, 127, 0, 7), -1);
+            assert_eq!(conest_telegram_poll_v1(std::ptr::null(), 2, 0, 0, 7), -1);
+        }
+    }
 
     #[test]
     fn audio_sniffing_checks_buffer_bounds() {

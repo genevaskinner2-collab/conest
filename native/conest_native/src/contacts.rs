@@ -2,6 +2,46 @@
 //! 20 classifications, three bits per row, low-order row first.
 use conest_core::contacts::{Action, Local, plan_page};
 
+/// Five live-count bits, thirteen withdrawal-offset bits, five withdrawal
+/// count bits, and a boundary (more, terminal, look ahead one).
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_projection_v1(offset: i64, contacts: i64, mutations: i64) -> i64 {
+    let (Ok(offset), Ok(contacts), 0..=1) = (offset.try_into(), contacts.try_into(), mutations)
+    else {
+        return -1;
+    };
+    let Some(page) = conest_core::contacts::project(offset, contacts, mutations == 1) else {
+        return -1;
+    };
+    let boundary = page.terminal.map_or(2, i64::from);
+    i64::from(page.live)
+        | (i64::from(page.skip) << 5)
+        | (i64::from(page.take) << 18)
+        | (boundary << 23)
+}
+
+#[test]
+fn projected_withdrawals_never_extend_the_wire_limit() {
+    let plan = conest_contact_projection_v1;
+    assert_eq!(plan(0, 21, 1), 20);
+    assert_eq!(plan(0, 20, 1), 20 | (2 << 23));
+    assert_eq!(plan(0, 20, 0), 20 | (1 << 23));
+    assert_eq!(plan(20, 25, 1), 5 | (15 << 18) | (2 << 23));
+    assert_eq!(
+        plan(8180, i64::MAX, 1),
+        (4084 << 5) | (12 << 18) | (1 << 23)
+    );
+    for args in [
+        (1, 1, 1),
+        (4100, 1, 0),
+        (0, -1, 1),
+        (0, 1, 2),
+        (65536, 1, 0),
+    ] {
+        assert_eq!(plan(args.0, args.1, args.2), -1);
+    }
+}
+
 /// Flags describe the local record and the authority behind the row.
 /// Only the relative order of authenticated source IDs crosses the ABI.
 #[unsafe(no_mangle)]
@@ -619,6 +659,27 @@ pub extern "C" fn conest_contact_notice_v1(
         Some(Notice::Skip) => 0,
         Some(Notice::Repeat) => 1,
         Some(Notice::Prune) => 2,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_invitation_v1(origin: u8, bits: u16) -> i32 {
+    use conest_core::contacts::{Invitation::*, invitation};
+    match invitation(origin, bits) {
+        Some(Stale) => 0,
+        Some(SelfInvite) => 1,
+        Some(Duplicate) => 2,
+        Some(OutsideGroup) => 3,
+        Some(Reconnect) => 4,
+        Some(Crossed) => 5,
+        Some(Queue) => 6,
+        Some(QueueForReview) => 7,
+        Some(Accept) => 8,
+        Some(AcceptForReview) => 9,
+        Some(Decline) => 10,
+        Some(Cancel) => 11,
+        Some(Ignore) => 12,
         None => -1,
     }
 }

@@ -107,6 +107,49 @@ void main() {
     await client.loadOlder(2);
   });
 
+  test('M30 poll forwarding requires an explicit grant', () {
+    final group = client.chats[-12]!;
+    const defaults = {
+      '@type': 'chatPermissions',
+      'can_send_basic_messages': true,
+      'can_send_polls': true,
+    };
+    expect(group.permits(TgContentKind.poll), isFalse);
+    group.restrictPermissions(defaults);
+    group.applyRole(1, null, publisher: false);
+    expect(group.permits(TgContentKind.poll), isTrue);
+    group.applyRole(2, _restricted['permissions'], publisher: false);
+    expect(group.permits(TgContentKind.poll), isFalse);
+    expect(group.canPost, isTrue);
+  });
+
+  test('M30 video note rights never follow ordinary video or voice', () {
+    final group = client.chats[-12]!;
+    const defaults = {
+      '@type': 'chatPermissions',
+      'can_send_basic_messages': true,
+      'can_send_voice_notes': true,
+      'can_send_videos': true,
+    };
+    expect(TelegramPosting.mask(null) & TelegramPosting.videoNotes, 0);
+    group.restrictPermissions({...defaults, 'can_send_video_notes': true});
+    group.applyRole(1, null, publisher: false);
+    expect(group.permits(TgContentKind.videoNote), isTrue);
+    group.applyRole(2, defaults, publisher: false);
+    expect(group.permits(TgContentKind.videoNote), isFalse);
+    expect(group.permits(TgContentKind.video), isTrue);
+    expect(group.permits(TgContentKind.voice), isTrue);
+    group.applyRole(2, {
+      ...defaults,
+      'can_send_video_notes': true,
+    }, publisher: false);
+    expect(group.permits(TgContentKind.videoNote), isTrue);
+    group.restrictPermissions(defaults);
+    expect(group.permits(TgContentKind.videoNote), isFalse);
+    expect(group.permits(TgContentKind.video), isTrue);
+    expect(TelegramPosting.decide(1024, role: 4, channel: true), 0);
+  });
+
   for (final id in [-12, -1005]) {
     test('M30 active group role bound media and reactions $id', () async {
       final group = client.chats[id]!;

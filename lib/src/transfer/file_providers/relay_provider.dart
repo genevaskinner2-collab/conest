@@ -89,6 +89,9 @@ extension _RelayProvider on MessengerController {
       stillAllowed: current,
     );
     if (!current()) throw StateError('Relay registration cancelled.');
+    if (!RelayClient.usableRegistration(token, _now())) {
+      throw StateError('Relay registration unavailable.');
+    }
     await _publishVaultDecision(
       current: current,
       apply: (source) =>
@@ -347,7 +350,10 @@ extension _RelayProvider on MessengerController {
   bool _hasRelayCopy(String id) =>
       _leftBlobs[id]?.uploading == true || _relayCopyAvailable(id);
 
-  Future<void> _noteRelayCopyAnnounced(
+  /// Complete private-spool uploads need a durable ownership record
+  /// before any control frame can grant access. This record is not a
+  /// delivery receipt and never marks the sender as finished.
+  Future<Map<String, dynamic>?> _stageRelayCopy(
     _OutboundAttachmentState state,
     BlobAnnouncement announcement,
     Map<PeerEndpoint, String> relays,
@@ -361,32 +367,53 @@ extension _RelayProvider on MessengerController {
         session.messageId != state.messageId ||
         session.state == TransferState.canceled ||
         session.state == TransferState.completed ||
+        session.peerDeviceIds.singleOrNull != contact.deviceId ||
         state.peerDeviceId != contact.deviceId ||
-        !_mayLeaveBlobs(contact, state.descriptor.sizeBytes)) {
-      return;
+        !permitted()) {
+      throw const TransportSendCancelled('Relay transfer changed.');
     }
-    state.relayCopyAnnounced = true;
-    // Keep an encrypted, bounded recovery record only for our own spool.
-    // Completion or cancellation drops this along with the relay copy.
-    if (session.sourceKind == TransferSourceKind.privateSpool) {
-      _upsertTransferSession(
-        session.copyWith(
-          relayBlobOffer: {
-            ...announcement.toJson(),
-            'peerSigningKey': contact.signingPublicKeyBase64,
-            'pins': {
-              for (final entry in relays.entries)
-                if (announcement.relays.contains(entry.key.routeKey))
-                  entry.key.routeKey: entry.value,
-            },
-          },
-        ),
-      );
-      await _saveSnapshotSilently(notify: false);
+    if (session.sourceKind != TransferSourceKind.privateSpool) return null;
+    if (session.attachment.fileHashBase64 != state.descriptor.fileHashBase64 ||
+        !announcement.matchesSavedUpload(
+          session.attachment,
+          blockBytes: MessengerController._attachmentChunkSize,
+        )) {
+      throw const TransportSendCancelled('Relay spool changed.');
     }
+    final saved = {
+      ...announcement.toJson(),
+      'peerSigningKey': contact.signingPublicKeyBase64,
+      ...announcement.localBindings(relays),
+    };
+    final candidate = session.copyWith(relayBlobOffer: saved);
+    await _publishVaultDecision(
+      current: () =>
+          !_disposed &&
+          identical(_outboundAttachments[id], state) &&
+          identical(_transferSessionById(id), session),
+      withinWindow: permitted,
+      apply: (source) {
+        final sessions = source.transferSessions.toList(growable: false);
+        final index = sessions.indexWhere((value) => identical(value, session));
+        if (index < 0) {
+          throw const TransportSendCancelled('Relay transfer changed.');
+        }
+        sessions[index] = candidate;
+        return source.copyWith(transferSessions: sessions);
+      },
+    );
+    return saved;
+  }
+
+  void _noteRelayCopyAnnounced(
+    _OutboundAttachmentState state,
+    ContactRecord contact,
+    bool Function() permitted,
+  ) {
+    final id = state.descriptor.id;
     if (!_disposed && identical(_outboundAttachments[id], state)) {
-      // The receiver may have started directly during the vault write.
-      // Never retire that lane on behalf of an earlier relay upload.
+      state.relayCopyAnnounced = true;
+      // The receiver may have started directly during the handoff.
       if (permitted()) _parkRelayCopy(contact, state, retryIfLost: true);
       notifyListeners();
     }
@@ -473,6 +500,16 @@ extension _RelayProvider on MessengerController {
         cost == NetworkCostClass.unmetered;
   }
 
+  /// Recipients still use their read secret. Only a new mutation needs
+  /// this profile's live registration, verified again at handoff.
+  String? _uploadRelayPin(PeerEndpoint relay) {
+    final pin = _registeredSpoolPin(relay);
+    if (pin == null) return null;
+    return RelayClient.usableRegistration(_snapshot.relayTokens[pin], _now())
+        ? pin
+        : null;
+  }
+
   // Look up live contact data after every asynchronous boundary. A
   // caller-owned list may have been reordered in place.
   ContactRecord? _relayContact(String deviceId) =>
@@ -503,35 +540,162 @@ extension _RelayProvider on MessengerController {
         policy == TransportPolicy.preferred;
   }
 
-  // An identical handoff can arrive again over a second envelope path. Do
-  // not throw away reads already in flight, or overwrite a changed binding.
-  bool _sameRelaySources(
-    _InboundAttachmentState state,
+  // Older saved offers have only relay pins. Once the sender was pinned,
+  // both fetching and publishing the finished checkpoint need that sender.
+  bool _savedBlobPeerMatches(
     ContactRecord sender,
-    BlobAnnouncement announcement,
-    Map<String, ({PeerEndpoint endpoint, String pin})> relays,
-  ) {
-    final previous = state.blobs;
-    if (previous == null ||
-        state.blobPeerKey != sender.publicKeyBase64 ||
-        state.blobPeerSigningKey != sender.signingPublicKeyBase64 ||
-        state.blobRelays.length != relays.length) {
+    Map<String, dynamic> offer,
+  ) =>
+      (!offer.containsKey('peerSigningKey') &&
+          !offer.containsKey('peerPublicKey')) ||
+      (offer['peerSigningKey'] == sender.signingPublicKeyBase64 &&
+          offer['peerPublicKey'] == sender.publicKeyBase64);
+
+  /// The sender left [payload]'s blocks on relays: they become a source of
+  /// the file when this device has the same relays configured (a sender
+  /// cannot send this device to a server of its choosing).
+  // A relay announcement can outlive the sender's connection. Rebuild only
+  // the sources we pinned when the authenticated announcement arrived.
+  bool _attachRelaySources(
+    ContactRecord sender,
+    _InboundAttachmentState state,
+    Map<String, dynamic> payload, {
+    required bool restoring,
+  }) {
+    final me = identity;
+    if (me == null ||
+        (restoring && !_savedBlobPeerMatches(sender, payload)) ||
+        !sender.canSendOutbound ||
+        state.peerDeviceId != sender.deviceId ||
+        state.fromOwnDevice ||
+        state.descriptor.id != payload['attachmentId'] ||
+        state.descriptor.chunkSize !=
+            MessengerController._attachmentChunkSize) {
       return false;
     }
-    var reading = false;
-    for (final entry in relays.entries) {
-      final bound = state.blobRelays[entry.key];
-      if (bound == null ||
-          bound.pin != entry.value.pin ||
-          bound.endpoint.routeKey != entry.value.endpoint.routeKey ||
-          bound.endpoint.path != entry.value.endpoint.path) {
-        return false;
+    final announcement = BlobAnnouncement.parse(
+      payload,
+      blocks: state.descriptor.effectiveChunkCount,
+    );
+    if (announcement == null) return false;
+    final pins = payload['pins'];
+    final relays = <String, ({PeerEndpoint endpoint, String pin})>{};
+    for (final relay in me.configuredRelays) {
+      if (!RelayClient.supportsSessionProtocol(relay.protocol)) continue;
+      final route = relay.routeKey;
+      if (!announcement.relays.contains(route)) continue;
+      final key = _pinnedIdentityKeyForRoute(relay);
+      if (key == null ||
+          (restoring &&
+              (pins is! Map ||
+                  pins[route] != key ||
+                  !announcement.matchesLocalPath(relay, key, payload)))) {
+        continue;
       }
-      if (state.sources.inFlightOn(BlockSource.relayBlob(entry.key)) > 0) {
-        reading = true;
-      }
+      relays[route] = (endpoint: relay, pin: key);
     }
-    return reading && previous.sameOffer(announcement);
+    if (relays.isEmpty) return false;
+    // An updated destination does not revoke the other authenticated
+    // reads. Retire only changed bindings, including a narrower lifetime.
+    // The peer, signed object set and secret apply to every binding.
+    final previous = state.blobs;
+    final same =
+        previous != null &&
+        state.blobPeerKey == sender.publicKeyBase64 &&
+        state.blobPeerSigningKey == sender.signingPublicKeyBase64 &&
+        previous.sameObjects(announcement);
+    var changed =
+        !same ||
+        !previous.sameDestinations(announcement) ||
+        state.blobRelays.length != relays.length;
+    var reading = false;
+    for (final entry in state.blobRelays.entries) {
+      final key = entry.key;
+      final next = relays[key];
+      final source = BlockSource.relayBlob(key);
+      if (!same ||
+          next == null ||
+          next.pin != entry.value.pin ||
+          next.endpoint.routeKey != entry.value.endpoint.routeKey ||
+          next.endpoint.path != entry.value.endpoint.path ||
+          previous.relayExpiryMs[key] != announcement.relayExpiryMs[key]) {
+        state.requestedInFlight.removeAll(state.sources.remove(source));
+        changed = true;
+        continue;
+      }
+      relays[key] = entry.value;
+      reading |= state.sources.inFlightOn(source) > 0;
+    }
+    if (!restoring && !changed && reading) return false;
+    state.blobPeerKey = sender.publicKeyBase64;
+    state.blobPeerSigningKey = sender.signingPublicKeyBase64;
+    state.blobs = announcement;
+    state.blobRelays
+      ..clear()
+      ..addAll(relays);
+    for (final route in relays.keys) {
+      state.sources.add(BlockSource.relayBlob(route));
+    }
+    return true;
+  }
+
+  Future<void> _handleAttachmentBlobs(
+    ContactRecord sender,
+    Map<String, dynamic> payload,
+  ) async {
+    final id = payload['attachmentId'];
+    if (_disposed || !hasIdentity || id is! String || id.length > 160) return;
+    final current = _relayContact(sender.deviceId);
+    if (current == null ||
+        !current.canSendOutbound ||
+        !sender.sameRecipientAs(current)) {
+      return;
+    }
+    final state = _inboundAttachments[id];
+    final session = _transferSessionById(id);
+    if (session == null &&
+        !_outboundAttachments.containsKey(id) &&
+        (state == null || state.peerDeviceId == sender.deviceId)) {
+      _earlyBlobs.stage(this, sender, payload);
+      return;
+    }
+    if (state == null ||
+        session == null ||
+        session.direction != TransferDirection.inbound ||
+        !_attachRelaySources(sender, state, payload, restoring: false)) {
+      return;
+    }
+    // Store only bounded, parsed fields. Never trust pins from the wire.
+    final saved = state.blobs!;
+    _upsertTransferSession(
+      session.copyWith(
+        relayBlobOffer: {
+          ...saved.toJson(),
+          'peerSigningKey': sender.signingPublicKeyBase64,
+          'peerPublicKey': sender.publicKeyBase64,
+          ...saved.localBindings({
+            for (final relay in state.blobRelays.values)
+              relay.endpoint: relay.pin,
+          }),
+        },
+      ),
+    );
+    await _saveSnapshotSilently(notify: false);
+    final live = _relayContact(sender.deviceId);
+    if (!_fileRoutesActive ||
+        !identical(_inboundAttachments[id], state) ||
+        !identical(saved, state.blobs) ||
+        live == null ||
+        !sender.sameRecipientAs(live)) {
+      return;
+    }
+    appendDebugLog('Blocks of ${state.descriptor.id} are also on a relay.');
+    if (!state.paused &&
+        state.accepted &&
+        !state.awaitingAcceptance &&
+        state.partialPath != null) {
+      _startInboundRequestWindow(state, live);
+    }
   }
 
   // An unsuccessful provider read uses the same bounded wakeup as a
@@ -682,7 +846,6 @@ extension _RelayProvider on MessengerController {
         !_disposed &&
         identical(owner, _contactApprovalGeneration) &&
         identical(_inboundAttachments[id], state) &&
-        identical(blobs, state.blobs) &&
         state.requestedInFlight.contains(index) &&
         !state.received.contains(index);
     bool current() {
@@ -701,6 +864,19 @@ extension _RelayProvider on MessengerController {
           index >= blobs.blobHashes.length ||
           relay == null ||
           state.blobRelays[source.id] != binding) {
+        return false;
+      }
+      // Replacement grants retire their original lease synchronously.
+      // A surviving GET can finish after a different destination changed.
+      final live = state.blobs;
+      if (!identical(blobs, live) &&
+          (live == null ||
+              live.attachmentId != id ||
+              live.readSecret != blobs.readSecret ||
+              live.relayExpiryMs[source.id] != blobs.relayExpiryMs[source.id] ||
+              index >= live.blobHashes.length ||
+              live.blobHashes[index] != blobs.blobHashes[index] ||
+              !listEquals(live.plainHashes[index], blobs.plainHashes[index]))) {
         return false;
       }
       final contact = _relayContact(state.peerDeviceId);
@@ -889,9 +1065,7 @@ extension _RelayProvider on MessengerController {
             state.paused ||
             !_blobUploadAllowed ||
             !_mayLeaveBlobs(contact, descriptor.sizeBytes) ||
-            identity?.configuredRelays.any(
-                  (r) => _registeredSpoolPin(r) != null,
-                ) !=
+            identity?.configuredRelays.any((r) => _uploadRelayPin(r) != null) !=
                 true,
         idle: last == null ? stall : DateTime.now().toUtc().difference(last),
         stall: stall,
@@ -935,8 +1109,9 @@ extension _RelayProvider on MessengerController {
   Future<void> _sendRelayAnnouncement(
     ContactRecord contact,
     BlobAnnouncement announcement,
-    bool Function() permitted,
-  ) async {
+    bool Function() permitted, {
+    void Function()? onHandoff,
+  }) async {
     void check() {
       if (!permitted()) {
         throw const TransportSendCancelled('Relay copy authorization changed.');
@@ -960,7 +1135,10 @@ extension _RelayProvider on MessengerController {
       contact: contact,
       recipientDeviceId: contact.deviceId,
       envelope: envelope,
-      beforeHandoff: check,
+      beforeHandoff: () {
+        check();
+        onHandoff?.call();
+      },
     );
   }
 
@@ -1086,6 +1264,7 @@ extension _RelayProvider on MessengerController {
     }
     LeftBlobs? left;
     LeftBlobs? previous;
+    Set<String>? handedOff;
     Future<bool>? outstanding;
     final startedAt = DateTime.now().toUtc();
     var announced = false;
@@ -1097,7 +1276,7 @@ extension _RelayProvider on MessengerController {
       final me = _requireIdentity();
       final plan = RelayUploadPlan(
         me.configuredRelays,
-        _registeredSpoolPin,
+        _uploadRelayPin,
         peerHints: contact.routeHints,
         priorFailures: _blobAttempts[id] ?? 0,
       );
@@ -1106,7 +1285,10 @@ extension _RelayProvider on MessengerController {
       previous = _savedRelayUploads(id, resumeFor: state);
       final resume = previous?.announcement == null
           ? null
-          : RelayUploadResume(previous!);
+          : RelayUploadResume(
+              previous!,
+              saved: _transferSessionById(id)?.relayBlobOffer,
+            );
       final leftNow = left = LeftBlobs(
         peerDeviceId: contact.deviceId,
         relays: {
@@ -1197,9 +1379,21 @@ extension _RelayProvider on MessengerController {
                 return accepted = true;
               }
             }
+            final pin = relays[relay]!;
+            final ownerToken = _snapshot.relayTokens[pin];
+            if (ownerToken == null ||
+                !RelayClient.usableRegistration(ownerToken, _now())) {
+              return false;
+            }
+            final until = RelayClient.tokenExpiry(ownerToken);
             leftNow.note(relay.routeKey, name);
             accepted = await _relayClient.putBlob(
-              stillAllowed: () => permitted() && registered(relay),
+              ownerToken: ownerToken,
+              stillAllowed: () =>
+                  permitted() &&
+                  registered(relay) &&
+                  _snapshot.relayTokens[pin] == ownerToken &&
+                  (until == null || until.isAfter(_now())),
               host: relay.host,
               port: relay.port,
               protocol: relay.protocol,
@@ -1216,9 +1410,7 @@ extension _RelayProvider on MessengerController {
             );
             return accepted;
           } catch (error) {
-            appendDebugLog(
-              'Blob upload to ${relay.label} failed: ${error.runtimeType}',
-            );
+            appendDebugLog('Blob upload failed: ${error.runtimeType}');
             return false;
           } finally {
             // A refused piece can settle while the next block is being
@@ -1298,8 +1490,26 @@ extension _RelayProvider on MessengerController {
         plainHashes: plainHashes,
         readSecret: readSecret,
       );
-      bool mayAnnounce() => permitted() && working.every(registered);
-      await _sendRelayAnnouncement(contact, announcement, mayAnnounce);
+      bool available() => permitted() && working.every(registered);
+      final saved = await _stageRelayCopy(
+        state,
+        announcement,
+        relays,
+        contact,
+        available,
+      );
+      bool mayAnnounce() =>
+          available() &&
+          (saved == null ||
+              identical(_transferSessionById(id)?.relayBlobOffer, saved));
+      await _sendRelayAnnouncement(
+        contact,
+        announcement,
+        mayAnnounce,
+        onHandoff: () {
+          if (saved != null) handedOff ??= announcement.relays.toSet();
+        },
+      );
       if (attached() && identical(_leftBlobs[id], leftNow)) {
         announced = true;
         leftNow.announcement = announcement;
@@ -1309,13 +1519,7 @@ extension _RelayProvider on MessengerController {
           unawaited(_deleteLeftBlobs(id, partial));
         }
         _watchRelayExpiry(id, leftNow);
-        await _noteRelayCopyAnnounced(
-          state,
-          announcement,
-          relays,
-          contact,
-          permitted,
-        );
+        _noteRelayCopyAnnounced(state, contact, mayAnnounce);
       }
     } on AttachmentBlockBusy {
       // The next relay opportunity can start a fresh upload.
@@ -1340,12 +1544,18 @@ extension _RelayProvider on MessengerController {
             _forgetRelayExpiry(id);
           }
           if (!_disposed && identical(owner, _contactApprovalGeneration)) {
+            var reclaim = left;
             if (retained && attached()) {
-              left.preserve(previous);
+              // A transport failure after handoff is not proof the
+              // recipient missed the grant. Keep complete saved copies
+              // available for that reader and a bounded retry.
+              final protected = handedOff;
+              if (protected != null) reclaim = left.takePartial(protected);
+              reclaim.preserve(previous);
             } else {
               left.include(previous);
             }
-            unawaited(_deleteLeftBlobs(id, left));
+            unawaited(_deleteLeftBlobs(id, reclaim));
           }
         }
       }
@@ -1391,9 +1601,19 @@ extension _RelayProvider on MessengerController {
         if (!permitted()) break;
         try {
           final batch = hashes.sublist(start, min(start + 64, hashes.length));
+          final ownerToken = _snapshot.relayTokens[relay.key];
+          if (ownerToken == null ||
+              !RelayClient.usableRegistration(ownerToken, _now())) {
+            break;
+          }
+          final until = RelayClient.tokenExpiry(ownerToken);
           _registerHiddenRoute(relay.endpoint);
           final busy = await _relayClient.deleteBlobs(
-            stillAllowed: permitted,
+            ownerToken: ownerToken,
+            stillAllowed: () =>
+                permitted() &&
+                _snapshot.relayTokens[relay.key] == ownerToken &&
+                (until == null || until.isAfter(_now())),
             host: relay.endpoint.host,
             port: relay.endpoint.port,
             protocol: relay.endpoint.protocol,

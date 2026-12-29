@@ -4,7 +4,7 @@ import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:conest/src/models.dart'
-    show AttachmentDescriptor, PeerEndpoint, PeerRouteKind;
+    show AttachmentDescriptor, PeerEndpoint, PeerRouteKind, PeerRouteProtocol;
 import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
 import 'package:conest/src/transfer/relay_blobs.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -80,6 +80,78 @@ void main() {
     live = false;
     await expectLater(revoked, throwsStateError);
   });
+
+  test(
+    'hidden route recovery keeps a local binding outside the announcement',
+    () async {
+      PeerEndpoint hidden(String path) => PeerEndpoint(
+        kind: PeerRouteKind.relay,
+        protocol: PeerRouteProtocol.wss,
+        host: 'a',
+        port: 443,
+        path: path,
+      );
+      final first = hidden('/private-old');
+      final moved = hidden('/private-next');
+      final key = first.routeKey;
+      expect(moved.routeKey, key);
+      final hash = 'a' * 64;
+      final offer = BlobAnnouncement(
+        attachmentId: 'original',
+        relays: [key],
+        blobHashes: [hash],
+        plainHashes: [Uint8List(32)],
+        readSecret: deriveReadSecret(Uint8List(32), 'original'),
+        relayExpiryMs: {key: 100},
+      );
+      final stored = offer.localBindings({first: 'pin'});
+      expect(jsonEncode(stored), isNot(contains(first.path!)));
+      expect(stored['localPathTags'], isNotNull);
+      expect(offer.toJson(), isNot(contains('localPathTags')));
+      final legacy = {
+        'pins': {key: 'pin'},
+      };
+      List<PeerEndpoint> restore(Map saved) => offer.savedEndpoints(
+        [moved, first],
+        saved['pins'] as Map,
+        (_) => 'pin',
+        saved: saved,
+      );
+      expect(restore(stored).single, same(first));
+      expect(restore(legacy).single, same(moved));
+      expect(restore({...stored, 'localPathTags': null}), isEmpty);
+      expect(offer.matchesLocalPath(first, 'other', stored), isFalse);
+      final left =
+          LeftBlobs(
+              peerDeviceId: 'peer',
+              relays: {key: (endpoint: first, key: 'pin')},
+            )
+            ..announcement = offer
+            ..noteExpiry(key, 100)
+            ..note(key, hash);
+      var probes = 0;
+      Future<int?> resume(Map saved, PeerEndpoint relay) =>
+          RelayUploadResume(left, saved: saved).confirmed(
+            relay: relay,
+            pin: 'pin',
+            index: 0,
+            hash: hash,
+            secret: offer.readSecret,
+            permitted: () => true,
+            nowMs: () => 1,
+            lookup: (names) async {
+              probes++;
+              return names.toSet();
+            },
+          );
+      expect(await resume(legacy, first), isNull);
+      expect(await resume(stored, moved), isNull);
+      expect(await resume(offer.localBindings({moved: 'pin'}), first), isNull);
+      expect(probes, 0);
+      expect(await resume(stored, first), 100);
+      expect(probes, 1);
+    },
+  );
 
   test(
     'a restored deletion list belongs to the exact spool and still-pinned destinations',
@@ -286,6 +358,15 @@ void main() {
     final altered = replay();
     altered.plainHashes.last.last = 0;
     expect(first.sameOffer(altered), isFalse);
+    expect(first.sameObjects(altered), isFalse);
+    expect(first.sameDestinations(altered), isTrue);
+    final otherReplica = BlobAnnouncement.parse({
+      ...first.toJson(),
+      'relays': ['a', 'c'],
+    }, blocks: 2)!;
+    expect(first.sameObjects(otherReplica), isTrue);
+    expect(first.sameDestinations(otherReplica), isFalse);
+    expect(first.sameOffer(otherReplica), isFalse);
     final replaced = replay();
     replaced.blobHashes.last = 'c' * 64;
     expect(first.sameOffer(replaced), isFalse);

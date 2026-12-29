@@ -587,3 +587,80 @@ mod poll_tests {
         );
     }
 }
+
+/// Select one of two mailbox watchers. The first ready transport for each
+/// distinct host wins in configured order. If there are too few ready
+/// hosts, wake only at the earliest deadline that can fill this slot.
+///
+/// Each row is an opaque host ordinal and a nonnegative delay in micros.
+/// Positive results are one-based indexes, negative results are waits,
+/// zero means no timer is necessary.
+pub fn relay_watch(routes: &[[i64; 2]], slot: usize) -> Option<i64> {
+    if slot > 1 {
+        return None;
+    }
+    let mut first: Option<(i64, usize, i64)> = None;
+    let mut second: Option<(i64, usize, i64)> = None;
+    for (index, &[host, delay]) in routes.iter().enumerate() {
+        if host < 0 || delay < 0 {
+            return None;
+        }
+        let row = (delay, index, host);
+        if first.is_none_or(|x| row < x) {
+            if first.is_some_and(|x| x.2 != host) {
+                second = first;
+            }
+            first = Some(row);
+        } else if first.is_some_and(|x| x.2 != host) && second.is_none_or(|x| row < x) {
+            second = Some(row);
+        }
+    }
+    Some(match if slot == 0 { first } else { second } {
+        None => 0,
+        Some((0, index, _)) => index as i64 + 1,
+        Some((delay, _, _)) => -delay,
+    })
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    #[test]
+    fn address_changes_can_swap_the_two_hosts() {
+        assert_eq!(relay_watch(&[], 0), Some(0));
+        assert_eq!(relay_watch(&[[2, 0], [2, 0]], 1), Some(0));
+        assert_eq!(relay_watch(&[[2, 0], [1, 0], [2, 0]], 1), Some(2));
+        let routes = [[4, 800], [3, 500], [1, 400], [3, 100], [3, 0], [4, 200]];
+        assert_eq!(relay_watch(&routes, 0), Some(5));
+        assert_eq!(relay_watch(&routes, 1), Some(-200));
+        assert_eq!(relay_watch(&[[0, -1]], 0), None);
+        assert_eq!(relay_watch(&[[0, 0]], 2), None);
+    }
+
+    #[test]
+    fn matches_sorted_unique_hosts() {
+        let mut seed = 7u32;
+        for len in 0..96 {
+            let routes: Vec<_> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    [i64::from(seed % 9), i64::from((seed >> 10) % 4)]
+                })
+                .collect();
+            let mut rows: Vec<_> = routes.iter().enumerate().collect();
+            rows.sort_by_key(|(_, r)| r[1]);
+            let mut seen = std::collections::BTreeSet::new();
+            rows.retain(|(_, r)| seen.insert(r[0]));
+            for slot in 0..=1 {
+                let expected =
+                    rows.get(slot).map_or(
+                        0,
+                        |&(i, row)| {
+                            if row[1] == 0 { i as i64 + 1 } else { -row[1] }
+                        },
+                    );
+                assert_eq!(relay_watch(&routes, slot), Some(expected));
+            }
+        }
+    }
+}

@@ -1,0 +1,314 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/messenger_controller.dart';
+import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_client.dart';
+import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_policy.dart';
+import 'package:conest/src/telegram/telegram_service.dart';
+import 'package:conest/src/ui/telegram_chats_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_td_engine.dart';
+
+Map<String, dynamic> _row(int id) => {
+  ...FakeTdEngine.message(
+    id: id,
+    chatId: 10,
+    text: id == 39 ? 'blocked' : 'Row $id',
+    replyTo: id == 500
+        ? {'@type': 'messageReplyToMessage', 'chat_id': 10, 'message_id': 40}
+        : null,
+  ),
+  if (id == 41) 'self_destruct_type': {'@type': 'messageSelfDestructTypeTimer'},
+};
+
+class _Engine extends FakeTdEngine {
+  _Engine() : super(loggedIn: true) {
+    addChat(
+      10,
+      'History',
+      messages: [for (var id = 1; id <= 500; id++) _row(id)],
+    );
+  }
+  final contexts = <Map<String, Object?>>[];
+  final started = Completer<void>();
+  Completer<void>? release;
+  String change = '';
+  int count(String type) => requests.where((r) => r['@type'] == type).length;
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    if (request['@type'] == 'searchChatMessages') {
+      requests.add(request);
+      return {
+        '@type': 'foundChatMessages',
+        'next_from_message_id': 0,
+        'messages': [
+          {
+            ..._row(40),
+            'is_pinned': true,
+            'contains_unread_mention': true,
+            'unread_reactions': [
+              {'@type': 'unreadReaction'},
+            ],
+          },
+        ],
+      };
+    }
+    if (request['@type'] != 'getChatHistory' || request['offset'] != -15) {
+      return super.send(request, timeout: timeout);
+    }
+    contexts.add(request);
+    if (!started.isCompleted) started.complete();
+    await release?.future;
+    final id = request['from_message_id'] as int;
+    final rows = [
+      for (var i = id + 15; i >= id - 15; i--)
+        if (i > 0 && i <= 500) _row(i),
+    ];
+    switch (change) {
+      case 'missing':
+        rows.removeAt(15);
+      case 'foreign':
+        rows.first['chat_id'] = 11;
+      case 'duplicate':
+        rows.last = rows.first;
+      case 'hidden':
+        rows[15]['content'] = _row(39)['content'];
+      case 'modified':
+        rows[15]['content'] = _row(33)['content'];
+      case 'repeated':
+        rows.removeRange(16, rows.length);
+    }
+    return {'@type': 'messages', 'messages': rows};
+  }
+}
+
+class _Service extends Fake implements TelegramService {
+  _Service(this.client);
+  @override
+  final TelegramClient client;
+  @override
+  void addListener(VoidCallback listener) => client.addListener(listener);
+  @override
+  void removeListener(VoidCallback listener) => client.removeListener(listener);
+}
+
+class _Owner extends Fake implements MessengerController {
+  _Owner(TelegramClient client) : telegram = _Service(client);
+  @override
+  final _Service telegram;
+}
+
+void main() {
+  test(
+    'M30 exact context requires a complete ordered anchor and excludes suppressed rows',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramPolicy.nativeContext, mode == '1');
+      final rows = [for (var i = 0; i < 31; i++) (10, 55 - i, i == 0 ? 1 : 0)];
+      expect(TelegramPolicy.context(10, 40, rows), (
+        visible: 0x7ffffffe,
+        at: 15,
+      ));
+      expect(TelegramPolicy.context(10, 39, rows), isNull);
+      expect(TelegramPolicy.context(10, 55, rows), isNull);
+      expect(TelegramPolicy.context(10, 40, [...rows, (10, 24, 0)]), isNull);
+      for (final invalid in [
+        (10, 40, 1),
+        (10, 40, 8),
+        (10, 41, 0),
+        (11, 40, 0),
+      ]) {
+        expect(
+          TelegramPolicy.context(10, 40, [...rows]..[15] = invalid),
+          isNull,
+        );
+      }
+    },
+  );
+
+  group('M30 surrounding history', () {
+    late _Engine engine;
+    late TelegramClient client;
+    late TgChat chat;
+    bool active() => true;
+    TelegramMessageContext reply() => TelegramMessageContext.fromReply(
+      client,
+      chat,
+      client.visibleMessage(10, 500)!,
+    )!;
+    setUp(() async {
+      engine = _Engine();
+      client = TelegramClient(
+        engine: engine,
+        keys: const TelegramApiKeys(1, 'fake'),
+        databaseKey: 'fixture',
+        databaseDirectory: 'unused',
+        filesDirectory: 'unused',
+      );
+      addTearDown(client.dispose);
+      await client.start();
+      await Future<void>.delayed(Duration.zero);
+      client.mods.hiddenWords = ['blocked'];
+      await client.loadOlder(10);
+      chat = client.chats[10]!;
+    });
+
+    test(
+      'a distant reply loads and pages both ways without modifying live rows',
+      () async {
+        final before = client.messagesOf(10);
+        final view = reply();
+        expect(await view.load(stillCurrent: active), isTrue);
+        expect(engine.contexts.single, {
+          '@type': 'getChatHistory',
+          'chat_id': 10,
+          'from_message_id': 40,
+          'offset': -15,
+          'limit': 31,
+          'only_local': false,
+        });
+        expect(view.rows[view.focus].id, 40);
+        expect(view.rows.map((r) => r.id), isNot(contains(39)));
+        expect(view.rows.map((r) => r.id), isNot(contains(41)));
+        expect(
+          await view.load(towardsOlder: true, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.rows[view.focus].id, 25);
+        expect(
+          await view.load(towardsOlder: false, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.rows[view.focus].id, 40);
+        expect(client.messagesOf(10), before);
+        expect(client.visibleMessage(10, 40), isNull);
+        expect(engine.count('viewMessages'), 0);
+        view.close();
+        expect(view.rows, isEmpty);
+        expect(client.searchHistory(chat), isNotNull);
+      },
+    );
+
+    for (final filter in TelegramHistoryFilter.values) {
+      test('a $filter result retains its page when context closes', () async {
+        final page = client.filteredHistory(chat, filter)!;
+        expect(await page.load(stillCurrent: active), isTrue);
+        final pin = page.visibleRows.single;
+        expect(TelegramMessageContext.fromPage(page, pin.copyWith()), isNull);
+        final view = TelegramMessageContext.fromPage(page, pin)!;
+        expect(await view.load(stillCurrent: active), isTrue);
+        expect(view.rows[view.focus].id, pin.id);
+        view.close();
+        expect(page.current, isTrue);
+        expect(page.visibleRows.single, same(pin));
+        expect(engine.count('viewMessages'), 0);
+      });
+    }
+
+    test(
+      'local search stays private and previous results survive bad edges',
+      () async {
+        final page = client.searchHistory(chat)!;
+        final matches = await page.search('Row 475', stillCurrent: active);
+        final row = matches!.rows.single;
+        final view = TelegramMessageContext.fromPage(page, row)!;
+        expect(await view.load(stillCurrent: active), isTrue);
+        final prior = view.rows;
+        for (final change in [
+          'missing',
+          'foreign',
+          'duplicate',
+          'hidden',
+          'modified',
+        ]) {
+          engine.change = change;
+          expect(
+            await view.load(towardsOlder: true, stillCurrent: active),
+            isFalse,
+            reason: change,
+          );
+          expect(view.rows, same(prior));
+        }
+        engine.change = 'repeated';
+        expect(
+          await view.load(towardsOlder: true, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.older, isFalse);
+        expect(view.rows, same(prior));
+        expect(engine.count('searchChatMessages'), 0);
+        expect(engine.contexts.any((r) => r.containsKey('query')), isFalse);
+        view.close();
+        expect(page.visibleRows, contains(row));
+      },
+    );
+
+    for (final change in ['logout', 'delete', 'dismiss', 'covered']) {
+      test('late context retires after $change', () async {
+        engine.release = Completer<void>();
+        final view = reply();
+        var visible = true;
+        final pending = view.load(stillCurrent: () => visible);
+        await engine.started.future;
+        switch (change) {
+          case 'logout':
+            client.retireSession();
+          case 'delete':
+            engine.emit({
+              '@type': 'updateDeleteMessages',
+              'chat_id': 10,
+              'message_ids': [40],
+              'is_permanent': true,
+            });
+            await Future<void>.delayed(Duration.zero);
+          case 'dismiss':
+            view.close();
+          case 'covered':
+            visible = false;
+        }
+        engine.release!.complete();
+        expect(await pending, isFalse);
+        expect(view.rows, isEmpty);
+        expect(engine.count('viewMessages'), 0);
+      });
+    }
+
+    testWidgets(
+      'a reply outside the live window opens its target and returns without reading',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: TelegramChatScreen(controller: _Owner(client), chatId: 10),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final reads = engine.count('viewMessages');
+        Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
+        await tester.tap(key('reply-context-500'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('context-40')).selected, isTrue);
+        expect(key('context-39'), findsNothing);
+        expect(key('context-41'), findsNothing);
+        await tester.tap(key('context-older'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('context-25')).selected, isTrue);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(key('reply-context-500'), findsOneWidget);
+        expect(engine.count('viewMessages'), reads);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  });
+}

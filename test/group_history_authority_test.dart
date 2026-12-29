@@ -33,6 +33,20 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
   }
 
   void Function(int)? afterPage;
+  final conversations = <String?>[];
+  int? conversationLimit;
+
+  @override
+  Future<({List<GroupHistoryEvent> events, String? next})>
+  readConversationPage({String? beforeEventId, int limit = 50}) async {
+    conversations.add(beforeEventId);
+    final page = await source.readConversationPage(
+      beforeEventId: beforeEventId,
+      limit: conversationLimit ?? limit,
+    );
+    afterPage?.call(limit);
+    return page;
+  }
 
   @override
   Future<List<GroupHistoryEvent>> readMembershipPage({
@@ -697,6 +711,167 @@ void main() {
       expect(access.current(), isTrue);
       return access.current;
     }
+
+    test(
+      'M29 loading older rows starts behind the restored conversation page',
+      () async {
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        )..conversationLimit = 1;
+        final latest = await fx.sign(
+          author: carol,
+          membershipId: joined.id,
+          kind: GroupEventKind.message,
+          payload: {
+            'messageId': 'after-file',
+            'body': 'catch up',
+            'createdAt': fixtureEpoch.toIso8601String(),
+          },
+        );
+        await journal.source.append(latest);
+        final shown = <String>[];
+        final restored = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, projection) => shown.add(projection.original.eventId),
+          onAttachment: (_, event, _) => shown.add(event.eventId),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(restored.close);
+        await restored.restoreCurrentProjection(fx.groupId);
+        expect(shown, [latest.eventId]);
+        expect(await restored.projectOlderPage(fx.groupId), isNull);
+        expect(shown, [latest.eventId, attachment.eventId]);
+        expect(journal.conversations, [null, latest.eventId]);
+      },
+    );
+
+    test(
+      'M29 reconnect retires a pull before its first network request',
+      () async {
+        final old = coordinator.synchronize(fx.groupId, carol.id);
+        coordinator.onConnectivityChanged();
+        await expectLater(old, throwsStateError);
+        expect(coordinator.activePull(fx.groupId, carol.id), isNull);
+        final journal = await coordinator.vault.openGroupHistory(fx.groupId);
+        expect(await journal.syncProgress(carol.id), isEmpty);
+      },
+    );
+
+    test(
+      'M29 interruption displays the durable page and resumes at its successor',
+      () async {
+        final row = await fx.sign(
+          author: carol,
+          membershipId: joined.id,
+          kind: GroupEventKind.message,
+          payload: {
+            'messageId': 'before-link-loss',
+            'body': 'retained',
+            'createdAt': fixtureEpoch.toIso8601String(),
+          },
+        );
+        final shown = <String>[];
+        final operations = <String>[];
+        final cursors = <Object?>[];
+        final lost = StateError('Link dropped');
+        final position = {
+          'authorDeviceId': carol.id,
+          'afterSequence': row.sequence,
+        };
+        late final GroupHistoryCoordinator restored;
+        restored = GroupHistoryCoordinator(
+          vault: coordinator.vault,
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (id, peer, request) async {
+            final operation = request['operation'] as String;
+            operations.add(operation);
+            final Map<String, Object?> response;
+            if (operation == 'memberships') {
+              response = {'events': []};
+            } else if (operation == 'inventory') {
+              final args = request['payload'] as Map<String, Object?>;
+              cursors.add(args['cursor']);
+              if (cursors.length == 2) throw lost;
+              response = cursors.length == 1
+                  ? {
+                      'entries': [
+                        {
+                          'eventId': row.eventId,
+                          'authorDeviceId': carol.id,
+                          'sequence': row.sequence,
+                        },
+                      ],
+                      'next': position,
+                    }
+                  : {'entries': [], 'next': null};
+            } else if (operation == 'events') {
+              response = {
+                'events': [row.toJson()],
+              };
+            } else {
+              fail('Unexpected operation $operation');
+            }
+            await restored.handle(id, peer, {
+              ...request,
+              'type': 'response',
+              'payload': response,
+            });
+          },
+          onMessage: (_, projection) => shown.add(projection.original.eventId),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(restored.close);
+        await expectLater(
+          restored.synchronize(fx.groupId, carol.id),
+          throwsA(same(lost)),
+        );
+        expect(shown, [row.eventId]);
+        expect(cursors, [null, position]);
+        final revision = restored.pageRevision(fx.groupId);
+        expect(revision, isNotNull);
+        restored.onConnectivityChanged();
+        expect(await restored.synchronize(fx.groupId, carol.id), 0);
+        expect(cursors, [null, position, position]);
+        expect(operations.where((name) => name == 'events'), hasLength(1));
+        expect(restored.pageRevision(fx.groupId), same(revision));
+      },
+    );
+
+    test(
+      'M29 a group notice repairs an interior gap below a retained head',
+      () async {
+        final journal = await coordinator.vault.openGroupHistory(fx.groupId);
+        final middle = await fx.message(joined, carol);
+        final newest = await fx.message(joined, carol);
+        await journal.append(newest);
+        final heads = await coordinator.authorHeads(fx.groupId, [
+          carol.id,
+          'unknown',
+        ]);
+        expect(heads, {carol.id: newest.sequence});
+        expect(await coordinator.hasNewerThanHeld(fx.groupId, heads), isTrue);
+        await journal.append(middle);
+        expect(await coordinator.hasNewerThanHeld(fx.groupId, heads), isFalse);
+        expect(
+          await coordinator.hasNewerThanHeld(fx.groupId, {
+            carol.id: newest.sequence + 1,
+          }),
+          isTrue,
+        );
+        expect(
+          await coordinator.hasNewerThanHeld(fx.groupId, {carol.id: 0}),
+          isTrue,
+        );
+      },
+    );
 
     test('a signed revocation expires the wait without a new head', () async {
       final current = await admit();

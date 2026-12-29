@@ -5288,6 +5288,19 @@ void registerMessengerControllerShard04() {
     );
 
     final accepted = await alice.sendLanLobbyMessage('hello nearby');
+    // A damaged first delivery must not retire the valid copy's id.
+    final queue = relayClient._queues['lan-lobby-v1']!;
+    final envelope = queue.first;
+    final data = jsonDecode(utf8.decode(base64Decode(envelope.payloadBase64!)))
+        as Map<String, dynamic>;
+    data['body'] = 'damaged';
+    queue.insert(
+      0,
+      RelayEnvelope.fromJson({
+        ...envelope.toJson(),
+        'payloadBase64': base64Encode(utf8.encode(jsonEncode(data))),
+      }),
+    );
     await bob.pollNow();
 
     expect(accepted, greaterThan(0));
@@ -5298,6 +5311,28 @@ void registerMessengerControllerShard04() {
     expect(bob.lanLobbyMessages.single.body, 'hello nearby');
     expect(bob.lanLobbyMessages.single.senderDisplayName, 'Alice');
     expect(bob.lanLobbyMessages.single.untrusted, isTrue);
+
+    await expectLater(
+      alice.sendLanLobbyMessage('🚦' * 26000),
+      throwsArgumentError,
+    );
+    expect(alice.lanLobbyMessages, hasLength(1));
+    expect(queue, isEmpty);
+  });
+
+  test('a retired lobby send cannot publish into a reset profile', () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(alice.dispose);
+    final old = alice.sendLanLobbyMessage('retired');
+    await alice.resetIdentity();
+    expect(await old, 0);
+    expect(alice.lanLobbyMessages, isEmpty);
+    expect(relay.storedEnvelopes.where((e) => e.kind == 'lan_lobby_message'), isEmpty);
   });
 
   test(
@@ -6013,6 +6048,28 @@ void registerMessengerControllerShard04() {
     },
   );
 
+  test('contact removal while preparing a preview retires the send', () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(relayClient: relay, displayName: 'A');
+    final bob = await _createController(relayClient: relay, displayName: 'B');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+
+    final contact = alice.contacts.single;
+    final url = Uri.parse('https://example.test/hello');
+    final posting = alice.sendMessage(
+      contact: contact,
+      body: url.toString(),
+      linkPreview: LinkPreview(url: url, fetchedAt: DateTime.utc(2026)),
+    );
+    final rejected = expectLater(posting, throwsStateError);
+    await alice.removeContact(contact.deviceId, notifyPeer: false);
+    await rejected;
+    expect(alice.messagesFor(contact.deviceId), isEmpty);
+    expect(alice.pendingOutboundCount, 0);
+  });
+
   test('pending messages can be canceled before retry', () async {
     final relayClient = _FakeRelayClient(
       allowedHosts: <String>{'192.168.1.25:7667', 'relay.example:7667'},
@@ -6033,6 +6090,15 @@ void registerMessengerControllerShard04() {
     final contact = controller.contacts.single;
     await controller.sendMessage(contact: contact, body: 'cancel this');
     final pending = controller.messagesFor(contact.deviceId).single;
+
+    await expectLater(
+      controller.cancelPendingMessage(
+        contact: contact.copyWith(publicKeyBase64: 'another key'),
+        messageId: pending.id,
+      ),
+      throwsArgumentError,
+    );
+    expect(controller.messagesFor(contact.deviceId).single.id, pending.id);
 
     await controller.cancelPendingMessage(
       contact: contact,

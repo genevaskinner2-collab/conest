@@ -91,7 +91,7 @@ final class LinkedHistoryEditor {
     }
     final contactsChanged = c._refreshLinkedPreferences(_connection, next);
     if (tell && _sameView && identical(c.identity?.connectivity, next)) {
-      c._tellSharedSettings(next);
+      c._tellSharedSettings(next, persisted: true);
     }
     if (_contactTrial && contactsChanged && _sameView) {
       for (final peer in c.ownDevices) {

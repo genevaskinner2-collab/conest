@@ -149,6 +149,54 @@ void main() {
     }
   });
 
+  test('the nearby mailbox requires a matching local store and reader', () {
+    final lobby = RelayEnvelope(
+      protocolVersion: 1,
+      kind: 'lan_lobby_message',
+      messageId: 'lanmsg-local',
+      conversationId: 'conv-lan-lobby',
+      senderAccountId: 'a',
+      senderDeviceId: 'd1',
+      recipientDeviceId: lanLobbyMailboxId,
+      createdAt: DateTime.utc(2026),
+    );
+    for (final address in [
+      '127.0.0.1',
+      '10.23.1.25',
+      '192.168.42.2',
+      '172.20.10.3',
+      '169.254.1.1',
+      '::ffff:192.168.42.2',
+      '::1',
+      'fe80::1',
+      'fd12::2',
+    ]) {
+      expect(localRelayAllowsMailbox(address, lanLobbyMailboxId), isTrue);
+      expect(
+        localRelayAllowsMailbox(address, lanLobbyMailboxId, store: lobby),
+        isTrue,
+      );
+    }
+    for (final address in [
+      '192.0.2.1',
+      '::ffff:192.0.2.1',
+      '2001:db8::1',
+      'invalid',
+    ]) {
+      expect(localRelayAllowsMailbox(address, lanLobbyMailboxId), isFalse);
+      expect(
+        localRelayAllowsMailbox(address, lanLobbyMailboxId, store: lobby),
+        isFalse,
+      );
+      expect(localRelayAllowsMailbox(address, 'd2'), isTrue);
+    }
+    expect(localRelayAllowsMailbox('::1', 'd2', store: lobby), isFalse);
+    expect(
+      localRelayAllowsMailbox('::1', lanLobbyMailboxId, store: _envelope('m', 1)),
+      isFalse,
+    );
+  });
+
   test('ephemeral relays keep distinct matching TCP and UDP ports', () async {
     final nodes = List.generate(4, (_) => LocalRelayNode());
     for (final node in nodes) {

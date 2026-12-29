@@ -76,7 +76,7 @@ impl AccountStore {
         self.root.join(&self.name)
     }
 
-    fn generated(&self) -> bool {
+    pub(super) fn generated(&self) -> bool {
         self.name.strip_prefix('s').is_some_and(|id| {
             id.len() == 32
                 && id

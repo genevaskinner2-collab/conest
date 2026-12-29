@@ -52,7 +52,11 @@ void main() {
   final frame = find.byKey(const ValueKey('telegram-video-frame'));
   final toggle = find.byKey(const ValueKey('telegram-video-toggle'));
 
-  Future<void> show(WidgetTester tester, {bool held = false}) async {
+  Future<void> show(
+    WidgetTester tester, {
+    bool held = false,
+    bool circular = false,
+  }) async {
     session = ValueNotifier(true);
     addTearDown(session.dispose);
     opens = 0;
@@ -65,6 +69,7 @@ void main() {
         home: TelegramVideoScreen(
           current: () => session.value,
           session: session,
+          circular: circular,
           prepare: (_) async => player,
           presented: () async {
             opens++;
@@ -106,6 +111,26 @@ void main() {
       expect(opens, 1);
     },
   );
+
+  testWidgets('M30 video notes are clipped to a circle and retire on logout', (
+    tester,
+  ) async {
+    await show(tester, circular: true);
+    final circle = find.byKey(const ValueKey('telegram-video-note'));
+    expect(find.descendant(of: circle, matching: frame), findsOneWidget);
+    final size = tester.getSize(circle);
+    expect(size.width, size.height);
+    expect(opens, 0);
+    player.value = player.value.copyWith(
+      position: const Duration(milliseconds: 25),
+    );
+    await tester.pump();
+    expect(opens, 1);
+    session.value = false;
+    await tester.pump();
+    expect(circle, findsNothing);
+    expect(player.releases, 1);
+  });
 
   testWidgets('M30 a late decoder startup never plays a withdrawn video', (
     tester,

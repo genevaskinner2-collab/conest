@@ -53,6 +53,49 @@ class _Engine extends FakeTdEngine {
   }
 }
 
+class _EmailEngine extends _Engine {
+  _EmailEngine() : super(password: 'two-step');
+
+  final submitted = <Map<String, Object?>>[];
+  Completer<void>? delivery;
+
+  void challenge(String type) => emit({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {
+      '@type': 'authorizationStateWait$type',
+      if (type == 'EmailCode')
+        'code_info': {
+          '@type': 'emailAddressAuthenticationCodeInfo',
+          'email_address_pattern': 'f***@example.invalid',
+          'length': 5,
+        },
+    },
+  });
+
+  @override
+  Future<Map<String, dynamic>> send(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    switch (request['@type']) {
+      case 'setAuthenticationEmailAddress':
+        submitted.add(request);
+        challenge('EmailCode');
+        return {'@type': 'ok'};
+      case 'checkAuthenticationEmailCode':
+        submitted.add(request);
+        final held = delivery;
+        if (held != null) {
+          await held.future;
+        } else {
+          challenge('Password');
+        }
+        return {'@type': 'ok'};
+    }
+    return super.send(request, timeout: timeout);
+  }
+}
+
 class _Owner extends Fake implements MessengerController {
   _Owner(List<_Engine> engines, {bool multiple = false}) {
     var next = 0;
@@ -121,6 +164,10 @@ void main() {
   Finder control(String name) => find.byKey(ValueKey('telegram-$name'));
   final phone = control('phone-field');
   final submitPhone = control('phone-continue');
+  final email = control('email-field');
+  final submitEmail = control('email-continue');
+  final emailCode = control('email-code-field');
+  final submitEmailCode = control('email-code-continue');
   final code = control('code-field');
   final submitCode = control('code-continue');
   final password = control('password-field');
@@ -137,6 +184,114 @@ void main() {
     await tester.pumpAndSettle();
     expect(code, findsOneWidget);
   }
+
+  testWidgets('M30 panel handles Telegram email and then two-step login', (
+    tester,
+  ) async {
+    final engine = _EmailEngine();
+    final owner = _Owner([engine]);
+    await _show(tester, owner);
+    engine.challenge('EmailAddress');
+    await tester.pumpAndSettle();
+    final address = tester.widget<TextField>(email);
+    expect(address.keyboardType, TextInputType.emailAddress);
+    expect(address.enableIMEPersonalizedLearning, isFalse);
+    await tester.enterText(email, ' fixture@example.invalid ');
+    await tester.tap(submitEmail);
+    await tester.pumpAndSettle();
+    expect(address.controller!.text, isEmpty);
+    expect(email, findsNothing);
+    final field = tester.widget<TextField>(emailCode);
+    expect(field.obscureText, isTrue);
+    expect(field.enableIMEPersonalizedLearning, isFalse);
+    await tester.enterText(emailCode, ' 10203 ');
+    await tester.tap(submitEmailCode);
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, isEmpty);
+    expect(engine.submitted, [
+      {
+        '@type': 'setAuthenticationEmailAddress',
+        'email_address': 'fixture@example.invalid',
+      },
+      {
+        '@type': 'checkAuthenticationEmailCode',
+        'code': {'@type': 'emailAddressAuthenticationCode', 'code': '10203'},
+      },
+    ]);
+    expect(password, findsOneWidget);
+    expect(owner.telegram.client!.bridgeLogin, isNull);
+    await tester.enterText(password, engine.password!);
+    await tester.tap(submitPassword);
+    await tester.pumpAndSettle();
+    expect(control('signed-in'), findsOneWidget);
+  });
+
+  testWidgets(
+    'M30 replacement email challenge retires its previous controls and pending reply',
+    (tester) async {
+      final engine = _EmailEngine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      final client = owner.telegram.client!;
+      final first = client.challengeRevision!;
+      final stale = tester.widget<FilledButton>(submitEmailCode).onPressed!;
+      final held = engine.delivery = Completer<void>();
+      await tester.enterText(emailCode, '12345');
+      await tester.tap(submitEmailCode);
+      await tester.pump();
+      expect(enabled(tester, submitEmailCode), isFalse);
+      expect(empty(tester, emailCode), isTrue);
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      expect(enabled(tester, submitEmailCode), isTrue);
+      await tester.enterText(emailCode, '23456');
+      stale();
+      await expectLater(
+        client.submitEmailCode(first, '12345'),
+        throwsStateError,
+      );
+      held.completeError(const TdError(400, 'EMAIL_CODE_INVALID'));
+      await tester.pumpAndSettle();
+      expect(client.authError, isNull);
+      expect(empty(tester, emailCode), isFalse);
+      expect(engine.submitted, hasLength(1));
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      expect(empty(tester, emailCode), isTrue);
+      expect(engine.submitted, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'M30 rejected email code never retains or renders a provider echo',
+    (tester) async {
+      final engine = _EmailEngine();
+      final owner = _Owner([engine]);
+      await _show(tester, owner);
+      engine.challenge('EmailCode');
+      await tester.pumpAndSettle();
+      final held = engine.delivery = Completer<void>();
+      await tester.enterText(emailCode, '87421');
+      await tester.tap(submitEmailCode);
+      await tester.pump();
+      held.completeError(
+        const TdError(400, 'Rejected 87421 for fixture@example.invalid'),
+      );
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client!.authError, isNull);
+      expect(find.textContaining('87421'), findsNothing);
+      expect(find.textContaining('fixture@example.invalid'), findsNothing);
+      expect(empty(tester, emailCode), isTrue);
+      expect(enabled(tester, submitEmailCode), isTrue);
+      engine.delivery = null;
+      await tester.enterText(emailCode, '01925');
+      await tester.tap(submitEmailCode);
+      await tester.pumpAndSettle();
+      expect(password, findsOneWidget);
+    },
+  );
 
   testWidgets(
     'M30 panel advances to a new challenge before the previous reply and keeps the new submit locked',

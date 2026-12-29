@@ -14,6 +14,8 @@ import 'posix_permissions.dart';
 part 'matrix_accounts.dart';
 part 'matrix_draft.dart';
 part 'matrix_notifications.dart';
+part 'matrix_roster.dart';
+part 'matrix_recent.dart';
 
 /// What [MatrixClientService] needs from the native client; tests supply a
 /// fake.
@@ -533,6 +535,9 @@ class MatrixClientService extends ChangeNotifier {
   bool get supportsThreads => _threads;
   bool _directHandoffs = false;
   bool _reviewedLeave = false;
+  bool _roomMembers = false;
+  bool _recentHistory = false;
+  ({String roomId, Object ticket})? _openHistory;
   bool get canLeaveRoom => _reviewedLeave && sessionIncarnation != null;
   bool _privateRooms = false;
   bool _localDrafts = false;
@@ -895,6 +900,8 @@ class MatrixClientService extends ChangeNotifier {
       if (supportsNotifications) _notices = _MatrixNotifications(this);
       _directHandoffs = started['directHandoffs'] == 1;
       _reviewedLeave = started['reviewedLeave'] == 1;
+      _roomMembers = started['roomMembers'] == 1;
+      _recentHistory = started['recentHistory'] == 1;
       _privateRooms = started['privateRooms'] == 1;
       _localDrafts = started['localDrafts'] == 1;
     } catch (error) {
@@ -1008,6 +1015,9 @@ class MatrixClientService extends ChangeNotifier {
     _threads = false;
     _directHandoffs = false;
     _reviewedLeave = false;
+    _roomMembers = false;
+    _recentHistory = false;
+    _openHistory = null;
     _privateRooms = false;
     _localDrafts = false;
     _draftTail = Future.value();
@@ -1181,6 +1191,9 @@ class MatrixClientService extends ChangeNotifier {
             .whereType<Map<String, dynamic>>()
             .toList();
         final end = page['end'] as String?;
+        if (events.isNotEmpty && _openHistory?.roomId == roomId) {
+          _openHistory = null;
+        }
         before.prependPage(events);
         // A filtered /messages page can be empty before history ends.
         // Leave the next request to the caller, but never repeat a cursor.
@@ -1811,6 +1824,7 @@ class MatrixClientService extends ChangeNotifier {
             notice is Map &&
             notice['eventId'] is String &&
             room[notice['eventId'] as String] == null;
+        if (_openHistory?.roomId == roomId) _openHistory = null;
         room.appendAll(events);
         _notices?.update(roomId, eligible ? notice : null);
         _notify();

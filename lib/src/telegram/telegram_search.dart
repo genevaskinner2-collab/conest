@@ -37,7 +37,7 @@ abstract final class TelegramSearch {
 
   static int _media(TgContentKind kind) => switch (kind) {
     TgContentKind.photo => 2,
-    TgContentKind.video => 3,
+    TgContentKind.video || TgContentKind.videoNote => 3,
     TgContentKind.document => 4,
     TgContentKind.voice => 5,
     TgContentKind.audio => 6,

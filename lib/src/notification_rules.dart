@@ -4,6 +4,9 @@ export 'conversation_notifications.dart'
     show
         NotificationContent,
         NotificationTail,
+        NoticeAction,
+        NoticeRequest,
+        noticeAction,
         notificationContent,
         notificationTail;
 

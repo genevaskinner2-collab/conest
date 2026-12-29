@@ -103,6 +103,35 @@ pub fn cursor(before: i64, continuation: Option<i64>, ids: &[i64]) -> Option<(bo
     ))
 }
 
+/// Validate an exact target with up to 15 newer neighbors. Each row is
+/// chat, message, and hidden/expiring/non-final flags. No adjacent message
+/// may stand in for a missing or hidden anchor. The mask indexes raw slots.
+pub fn context(chat: i64, anchor: i64, rows: &[[i64; 3]]) -> Option<(u32, usize)> {
+    if chat == 0
+        || !(-MAX_USER..=MAX_USER).contains(&chat)
+        || !(1..=MAX_USER).contains(&anchor)
+        || !(1..=31).contains(&rows.len())
+    {
+        return None;
+    }
+    let mut previous = MAX_USER + 1;
+    let mut found = None;
+    let mut visible = 0u32;
+    for (i, &[peer, id, flags]) in rows.iter().enumerate() {
+        if peer != chat || id <= 0 || id >= previous || !(0..=7).contains(&flags) {
+            return None;
+        }
+        previous = id;
+        if flags == 0 {
+            visible |= 1 << i;
+            if id == anchor && i <= 15 {
+                found = Some(i);
+            }
+        }
+    }
+    Some((visible, found?))
+}
+
 pub const MAX_CHATS: usize = 3000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -285,10 +314,21 @@ pub fn schedule(rows: &[[i64; 3]], now: i64, out: &mut [u32]) -> Option<usize> {
 /// permits reactions independently of posting. Role 5 is the non-admin
 /// default before a group role lookup and for direct chats.
 pub fn posting(defaults: u8, role: u8, personal: u8, channel: bool, publisher: bool) -> u8 {
+    posting_v2(defaults.into(), role, personal.into(), channel, publisher) as u8
+}
+
+/// Bit 8 permits video notes independently of regular videos and voice notes.
+/// Bit 9 permits forwarding a poll, separate from answering one.
+/// Reject unknown bits before considering publisher overrides.
+pub fn posting_v2(defaults: u16, role: u8, personal: u16, channel: bool, publisher: bool) -> u16 {
+    const ALL: u16 = 0x3ff;
+    if (defaults | personal) > ALL {
+        return 0;
+    }
     let candidate = match role {
         1 | 5 => defaults,
         2 => defaults & personal,
-        3 | 4 => u8::MAX,
+        3 | 4 => ALL,
         _ => return 0,
     };
     if channel && !(role == 4 || (role == 3 && publisher)) {
@@ -299,6 +339,26 @@ pub fn posting(defaults: u8, role: u8, personal: u8, channel: bool, publisher: b
     } else {
         candidate
     }
+}
+
+/// Validate TDLib's complete display permutation before mapping a vote to
+/// a wire index. Each row is the original zero-based option number followed
+/// by chosen, pending and media bits. Only the first answer to an unrestricted,
+/// anonymous single-choice text poll is offered. Bit 7 is results visibility.
+pub fn poll(options: &[[u8; 2]], flags: u8, close: i64, now: i64) -> Option<u8> {
+    if !(2..=64).contains(&options.len()) || !(0..=i32::MAX as i64).contains(&close) || now <= 0 {
+        return None;
+    }
+    let mut seen = 0u64;
+    let mut vote = flags & 127 == 127 && (close == 0 || close > now);
+    for &[index, state] in options {
+        if usize::from(index) >= options.len() || state > 7 || seen & (1u64 << index) != 0 {
+            return None;
+        }
+        seen |= 1u64 << index;
+        vote &= state == 0;
+    }
+    Some(u8::from(vote) | ((flags >> 7) << 1))
 }
 
 /// A direct chat's TDLib outbox watermark and eligible bubble indicator.
@@ -1716,6 +1776,26 @@ mod dialog_tests {
     }
 
     #[test]
+    fn video_notes_need_their_own_permission() {
+        for defaults in 0..=0x3ff {
+            for personal in [0x1ff, 257, 21, 256, 1, 0] {
+                let allowed = posting_v2(defaults, 2, personal, false, false);
+                let note = (defaults & personal & 257) == 257;
+                assert_eq!(allowed & 256 != 0, note);
+                assert_eq!(
+                    allowed as u8,
+                    posting(defaults as u8, 2, personal as u8, false, false)
+                );
+            }
+            assert_eq!(posting_v2(defaults, 3, 0, true, true), 0x3ff);
+            assert_eq!(posting_v2(defaults, 3, 0, true, false), defaults & 128);
+        }
+        assert_eq!(posting_v2(1023, 2, 513, false, false), 513);
+        assert_eq!(posting_v2(1024, 4, 0, true, true), 0);
+        assert_eq!(posting_v2(1, 4, 1024, true, true), 0);
+    }
+
+    #[test]
     fn only_a_current_publisher_can_override_room_defaults() {
         for defaults in 0..=u8::MAX {
             assert_eq!(posting(defaults, 0, 255, false, true), 0);
@@ -1735,6 +1815,51 @@ mod dialog_tests {
         }
         assert_eq!(posting(253, 2, 7, false, false), 5);
         assert_eq!(posting(255, 255, 255, false, true), 0);
+    }
+
+    #[test]
+    fn context_never_substitutes_a_neighbor_for_a_missing_or_hidden_message() {
+        let rows: [[i64; 3]; 31] = std::array::from_fn(|i| [-5, 50 - i as i64, 0]);
+        assert_eq!(context(-5, 35, &rows), Some((0x7fff_ffff, 15)));
+        assert_eq!(context(-5, 35, &rows[15..16]), Some((1, 0)));
+        assert_eq!(context(-5, 34, &rows), None);
+        assert_eq!(context(-5, 51, &rows), None);
+        for bad in [
+            [-6, 35, 0],
+            [-5, 36, 0],
+            [-5, 34, 0],
+            [-5, 35, 1],
+            [-5, 35, 8],
+        ] {
+            let mut changed = rows;
+            changed[15] = bad;
+            assert_eq!(context(-5, 35, &changed), None);
+        }
+        let mut hidden = rows;
+        hidden[0][2] = 2;
+        hidden[30][2] = 5;
+        assert_eq!(context(-5, 35, &hidden), Some((0x3fff_fffe, 15)));
+    }
+
+    #[test]
+    fn voting_validates_option_order_visibility_and_prior_responses() {
+        let options = [[2, 0], [0, 0], [1, 0]];
+        assert_eq!(poll(&options, 127, 0, 50), Some(1));
+        assert_eq!(poll(&options, 255, 51, 50), Some(3));
+        assert_eq!(poll(&options, 255, 50, 50), Some(2));
+        for bit in 0..7 {
+            assert_eq!(poll(&options, 127 ^ (1 << bit), 0, 50), Some(0));
+        }
+        for state in 1..=7 {
+            assert_eq!(poll(&[[0, state], [1, 0]], 127, 0, 50), Some(0));
+        }
+        for invalid in [[[0, 0], [0, 0]], [[0, 0], [2, 0]], [[1, 8], [0, 0]]] {
+            assert_eq!(poll(&invalid, 255, 0, 50), None);
+        }
+        let max: [[u8; 2]; 64] = std::array::from_fn(|i| [i as u8, 0]);
+        assert_eq!(poll(&max, 255, 0, 50), Some(3));
+        assert_eq!(poll(&options, 255, -1, 50), None);
+        assert_eq!(poll(&options, 255, 0, 0), None);
     }
 
     #[test]

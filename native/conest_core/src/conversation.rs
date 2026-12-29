@@ -1157,3 +1157,140 @@ mod group_copy_tests {
         }
     }
 }
+
+/// Text publication, handoff after persistence, failed handoff and
+/// cancellation all use current facts supplied by the profile owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Compose {
+    Ignore,
+    Reject,
+    Save,
+    Hold,
+    Send,
+    Retry,
+    Cancel,
+    CancelFile,
+    NotPending,
+}
+
+pub fn compose(stage: u8, flags: u16) -> Option<Compose> {
+    use Compose::*;
+    if stage > 3 || flags > 511 {
+        return None;
+    }
+    let bound = flags & 3 == 3;
+    let saved = flags & 4 != 0;
+    let eligible = flags & 8 != 0;
+    let accepted = flags & 16 != 0;
+    let explicit = flags & 32 != 0;
+    let current = flags & 64 != 0;
+    let pending = flags & 128 != 0;
+    let file = flags & 256 != 0;
+    Some(match stage {
+        0 if !bound || file => Reject,
+        0 if saved => Save,
+        0 if !eligible || (explicit && !accepted) => Reject,
+        0 if !accepted => Hold,
+        0 => Send,
+        3 if !bound || !current => Reject,
+        3 if !pending => NotPending,
+        3 if file && eligible && accepted && !saved => CancelFile,
+        3 => Cancel,
+        _ if !bound || !current || saved || file || !eligible || !accepted || !pending => Ignore,
+        1 => Send,
+        _ => Retry,
+    })
+}
+
+#[test]
+fn direct_composition_rechecks_acceptance_and_protects_later_receipts() {
+    use Compose::*;
+    assert_eq!(compose(0, 7), Some(Save));
+    assert_eq!(compose(0, 6), Some(Reject));
+    assert_eq!(compose(0, 11), Some(Hold));
+    assert_eq!(compose(0, 43), Some(Reject));
+    assert_eq!(compose(0, 59), Some(Send));
+    let live = 3 | 8 | 16 | 64 | 128;
+    assert_eq!(compose(1, live), Some(Send));
+    assert_eq!(compose(2, live), Some(Retry));
+    for lost in [1, 2, 8, 16, 64, 128] {
+        assert_eq!(compose(1, live ^ lost), Some(Ignore));
+        assert_eq!(compose(2, live ^ lost), Some(Ignore));
+    }
+    assert_eq!(compose(3, live ^ 128), Some(NotPending));
+    assert_eq!(compose(3, live | 256), Some(CancelFile));
+    assert_eq!(compose(3, (live | 256) ^ 16), Some(Cancel));
+    assert_eq!(compose(3, live ^ 64), Some(Reject));
+    assert_eq!(compose(4, live), None);
+    assert_eq!(compose(0, 512), None);
+}
+
+/// A platform event may arrive before the first unlock, during a replay,
+/// or while a reply is waiting on transport. The caller retains the text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoticeAction {
+    Ignore,
+    Queue,
+    Mark,
+    Reply,
+    Answer,
+    Decline,
+    FailedHidden,
+    FailedSender,
+    FailedFull,
+}
+
+pub fn notice_action(kind: u8, bits: u16, queued: u8, preview: u8) -> Option<NoticeAction> {
+    use NoticeAction::*;
+    if bits > 1023 || kind > 4 || preview > 2 {
+        return None;
+    }
+    let current = bits & 1 != 0;
+    let opening = bits & 2 != 0;
+    let replay = bits & 4 != 0;
+    let target = bits & 8 != 0;
+    let visible = bits & 16 != 0;
+    let typed = bits & 32 != 0;
+    let ringing = bits & 64 != 0;
+    let failed = bits & 128 != 0;
+    let sent = bits & 256 != 0;
+    let bounded = bits & 512 != 0;
+    Some(match kind {
+        0 => Ignore,
+        _ if opening && !replay && !sent && !failed && queued < 32 => Queue,
+        _ if !current || opening => Ignore,
+        2 if typed && !sent && (failed || !target || bounded && !visible) => match preview {
+            0 => FailedFull,
+            1 => FailedSender,
+            _ => FailedHidden,
+        },
+        _ if failed => Ignore,
+        1 if target && visible => Mark,
+        2 if typed && !sent => Reply,
+        2 if sent && target && visible => Mark,
+        3 if ringing => Answer,
+        4 if ringing => Decline,
+        _ => Ignore,
+    })
+}
+
+#[test]
+fn notice_replay_and_privacy_remain_bound_to_the_initial_owner() {
+    use NoticeAction::*;
+    let reply = 1 | 8 | 16 | 32 | 512;
+    assert_eq!(notice_action(2, 2 | 32, 31, 0), Some(Queue));
+    assert_eq!(notice_action(2, 2 | 32, 32, 0), Some(Ignore));
+    assert_eq!(notice_action(2, 2 | 4 | 32, 0, 0), Some(Ignore));
+    assert_eq!(notice_action(2, reply, 0, 2), Some(Reply));
+    assert_eq!(notice_action(2, reply ^ 16, 0, 2), Some(FailedHidden));
+    assert_eq!(notice_action(2, reply | 128, 0, 1), Some(FailedSender));
+    assert_eq!(notice_action(2, reply | 256, 0, 0), Some(Mark));
+    assert_eq!(notice_action(2, reply | 256 | 128, 0, 0), Some(Ignore));
+    for bits in [reply, reply | 256, reply | 128] {
+        assert_eq!(notice_action(2, bits ^ 1, 0, 0), Some(Ignore));
+    }
+    assert_eq!(notice_action(3, 65, 0, 0), Some(Answer));
+    assert_eq!(notice_action(4, 65, 0, 0), Some(Decline));
+    assert_eq!(notice_action(4, 1, 0, 0), Some(Ignore));
+    assert_eq!(notice_action(1, 1024, 0, 0), None);
+}

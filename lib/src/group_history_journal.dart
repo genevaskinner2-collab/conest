@@ -9,6 +9,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:path/path.dart' as paths;
 
 import 'group_history_event.dart';
+import 'group_inventory.dart' show GroupAuthorWindow, groupNoticeLimit;
 import 'group_message_projection.dart';
 
 List<String> _searchTerms(String value) {
@@ -149,6 +150,14 @@ class GroupHistoryJournal {
   }) async => (await _request('page', [beforeEventId, limit]) as List)
       .cast<GroupHistoryEvent>();
 
+  /// A conversation page contains originals and attachments. A recent
+  /// mutation brings its original into the page once. Control records stay
+  /// in the journal and never displace visible messages.
+  Future<({List<GroupHistoryEvent> events, String? next})>
+  readConversationPage({String? beforeEventId, int limit = 50}) async =>
+      await _request('conversation', [beforeEventId, limit])
+          as ({List<GroupHistoryEvent> events, String? next});
+
   Future<List<String>> authors({String? after, int limit = 16}) async =>
       (await _request('authors', [after, limit]) as List).cast<String>();
 
@@ -170,6 +179,17 @@ class GroupHistoryJournal {
     int limit = 50,
   }) async => (await _request('search', [query, limit]) as List)
       .cast<GroupHistoryEvent>();
+
+  /// Fetch only sequence metadata for the whole notice in one worker
+  /// turn. The journal already maintains each author's contiguous runs.
+  Future<Map<String, GroupAuthorWindow>> authorWindows(
+    Iterable<String> authors,
+  ) async {
+    final ids = authors.take(groupNoticeLimit + 1).toList(growable: false);
+    if (ids.isEmpty) return const {};
+    return await _request('authorWindows', ids)
+        as Map<String, GroupAuthorWindow>;
+  }
 
   Future<GroupHistoryEvent?> authorHead(String author) async =>
       await _request('authorHead', [author]) as GroupHistoryEvent?;
@@ -334,6 +354,14 @@ Future<void> _runJournal(List<Object?> input) async {
   }
 }
 
+typedef _MutationKey = ({
+  String account,
+  String device,
+  String signer,
+  GroupEventKind kind,
+  String? emoji,
+});
+
 class _JournalWorker {
   _JournalWorker(this.file, this.key, this.groupId);
 
@@ -351,9 +379,13 @@ class _JournalWorker {
   // and durability checks. A gap never supplies evidence for the other side.
   final _runs = <String, SplayTreeMap<int, int>>{};
   final _ordered = <_JournalEntry>[];
+  // References only. Long control-only stretches can be skipped without
+  // decrypting them or walking every earlier page again.
+  final _memberships = <_JournalEntry>[];
+  final _conversation = <_JournalEntry>[];
   final _authorHeads = <String, _JournalEntry>{};
-  final _sourceMessages = <String, _JournalEntry>{};
-  final _messageMutations = <String, Map<String, _JournalEntry>>{};
+  final _sourceMessages = <(String, String), _JournalEntry>{};
+  final _messageMutations = <String, Map<_MutationKey, _JournalEntry>>{};
   final _searchIndex = <String, Set<String>>{};
   RandomAccessFile? _handle;
   int _end = 0;
@@ -505,8 +537,7 @@ class _JournalWorker {
         ? event.payload['messageId']
         : null;
     if (source is String) {
-      final existing =
-          _sourceMessages[jsonEncode([event.authorDeviceId, source])];
+      final existing = _sourceMessages[(event.authorDeviceId, source)];
       if (existing != null && existing.id != event.eventId) {
         throw StateError('Conflicting group source message identity.');
       }
@@ -531,7 +562,10 @@ class _JournalWorker {
 
   void _index(GroupHistoryEvent event, int offset, int size) {
     if (_entries.containsKey(event.eventId)) return;
-    final entry = _JournalEntry(event, offset, size);
+    final target = GroupMessageProjection.isMutation(event)
+        ? event.payload['targetEventId'] as String
+        : null;
+    final entry = _JournalEntry(event, offset, size, target);
     _entries[entry.id] = entry;
     final author = _authors[event.authorDeviceId] ??=
         SplayTreeMap<int, _JournalEntry>();
@@ -551,35 +585,99 @@ class _JournalWorker {
         ? event.payload['messageId']
         : null;
     if (source is String) {
-      _sourceMessages[jsonEncode([event.authorDeviceId, source])] = entry;
+      _sourceMessages[(event.authorDeviceId, source)] = entry;
     }
-    if (GroupMessageProjection.isMutation(event)) {
-      final target = event.payload['targetEventId'] as String;
+    if (target != null) {
       final mutations = _messageMutations[target] ??= {};
-      final key = jsonEncode([
-        event.authorAccountId,
-        event.authorDeviceId,
-        event.signingPublicKeyBase64,
-        event.kind.name,
-        if (event.kind == GroupEventKind.reaction) event.payload['emoji'],
-      ]);
+      final key = (
+        account: event.authorAccountId,
+        device: event.authorDeviceId,
+        signer: event.signingPublicKeyBase64,
+        kind: event.kind,
+        emoji: event.kind == GroupEventKind.reaction
+            ? event.payload['emoji'] as String
+            : null,
+      );
       final previous = mutations[key];
       if (previous == null || previous.compareTo(entry) < 0) {
         mutations[key] = entry;
       }
     }
     _indexSearchTerms(event);
+    _insert(_ordered, entry);
+    if (event.kind == GroupEventKind.membership) {
+      _insert(_memberships, entry);
+    } else if (target != null ||
+        event.kind == GroupEventKind.message ||
+        event.kind == GroupEventKind.attachment) {
+      _insert(_conversation, entry);
+    }
+  }
+
+  static int _position(List<_JournalEntry> rows, _JournalEntry anchor) {
     var low = 0;
-    var high = _ordered.length;
+    var high = rows.length;
     while (low < high) {
       final middle = (low + high) ~/ 2;
-      if (_ordered[middle].compareTo(entry) < 0) {
+      if (rows[middle].compareTo(anchor) < 0) {
         low = middle + 1;
       } else {
         high = middle;
       }
     }
-    _ordered.insert(low, entry);
+    return low;
+  }
+
+  static void _insert(List<_JournalEntry> rows, _JournalEntry entry) {
+    if (rows.isEmpty || rows.last.compareTo(entry) < 0) {
+      rows.add(entry);
+    } else {
+      rows.insert(_position(rows, entry), entry);
+    }
+  }
+
+  Iterable<_JournalEntry> _before(_JournalEntry? anchor) sync* {
+    var index = anchor == null ? _ordered.length : _position(_ordered, anchor);
+    while (index > 0) {
+      yield _ordered[--index];
+    }
+  }
+
+  Future<({List<GroupHistoryEvent> events, String? next})> _conversationPage(
+    _JournalEntry? before,
+    int limit,
+  ) async {
+    _checkLimit(limit, 128);
+    final start = before == null
+        ? _conversation.length
+        : _position(_conversation, before);
+    final selected = <_JournalEntry>{};
+    var index = start;
+    var bytes = 0;
+    // Keep retries bounded even when many reactions name a single row.
+    // The cursor follows the last consumed event, including mutations,
+    // so an older original cannot jump over intervening rows.
+    while (index > 0 && start - index < 512 && selected.length < limit) {
+      final row = _conversation[index - 1];
+      final original = row.target == null ? row : _entries[row.target];
+      if (original != null &&
+          (original.kind == GroupEventKind.message ||
+              (identical(row, original) &&
+                  original.kind == GroupEventKind.attachment)) &&
+          !selected.contains(original)) {
+        if (bytes + original.size > _pageBytes) break;
+        selected.add(original);
+        bytes += original.size;
+      }
+      index--;
+    }
+    // Project in chronological order even when a new edit pulled an old
+    // original into this batch.
+    final descending = selected.toList()..sort((a, b) => b.compareTo(a));
+    return (
+      events: await _read(descending, limit),
+      next: index == 0 ? null : _conversation[index].id,
+    );
   }
 
   void _indexSearchTerms(GroupHistoryEvent event) {
@@ -677,8 +775,7 @@ class _JournalWorker {
         _checkLimit(args.length, 128);
         final matches = <String>{};
         for (final (author, id) in args.cast<(String, String)>()) {
-          final source =
-              _sourceMessages[jsonEncode([author, id])] ?? _entries[id];
+          final source = _sourceMessages[(author, id)] ?? _entries[id];
           if (source != null &&
               source.author == author &&
               source.kind == GroupEventKind.message &&
@@ -691,18 +788,15 @@ class _JournalWorker {
       case 'targetMutations':
         final candidates = _messageMutations[args[0]];
         if (candidates == null) return <GroupHistoryEvent>[];
-        final entries =
-            candidates.values
-                .where(
-                  (entry) =>
-                      operation == 'targetMutations' ||
-                      entry.kind == GroupEventKind.reaction ||
-                      (entry.event.authorAccountId == args[1] &&
-                          entry.event.authorDeviceId == args[2] &&
-                          entry.event.signingPublicKeyBase64 == args[3]),
-                )
-                .toList()
-              ..sort();
+        final entries = [
+          for (final entry in candidates.entries)
+            if (operation == 'targetMutations' ||
+                entry.key.kind == GroupEventKind.reaction ||
+                (entry.key.account == args[1] &&
+                    entry.key.device == args[2] &&
+                    entry.key.signer == args[3]))
+              entry.value,
+        ]..sort();
         return _read(entries, 128);
       case 'inventoryPage':
         String? author = args[0] as String? ?? _authors.firstKey();
@@ -729,11 +823,25 @@ class _JournalWorker {
         }
         final events = await _read(candidates, limit);
         return (events: events, more: events.length < candidates.length);
+      case 'authorWindows':
+        _checkLimit(args.length, groupNoticeLimit);
+        final windows = <String, GroupAuthorWindow>{};
+        for (final author in args.cast<String>()) {
+          final runs = _runs[author];
+          if (runs == null || runs.isEmpty) continue;
+          final end = runs.firstKey()!;
+          windows[author] = (
+            first: runs[end]!,
+            through: end,
+            newest: runs.lastKey()!,
+          );
+        }
+        return windows;
       case 'authorHead':
       case 'sourceMessage':
         final entry = operation == 'authorHead'
             ? _authorHeads[args[0]]
-            : _sourceMessages[jsonEncode(args)];
+            : _sourceMessages[(args[0] as String, args[1] as String)];
         return entry == null ? null : (await _read([entry], 1)).single;
       case 'syncProgress':
         return (await _loadSyncProgress())[args[0]] ?? <String, Object?>{};
@@ -786,26 +894,24 @@ class _JournalWorker {
         if (afterId != null && after == null) {
           throw ArgumentError('Unknown membership page cursor.');
         }
-        return _read(
-          _ordered.where(
-            (entry) =>
-                entry.kind == GroupEventKind.membership &&
-                (after == null || entry.compareTo(after) > 0),
-          ),
-          args[1] as int,
-        );
+        var start = after == null ? 0 : _position(_memberships, after);
+        if (after != null &&
+            start < _memberships.length &&
+            identical(_memberships[start], after)) {
+          start++;
+        }
+        return _read(_memberships.skip(start), args[1] as int);
+      case 'conversation':
       case 'page':
         final beforeId = args[0] as String?;
         final before = _entries[beforeId];
         if (beforeId != null && before == null) {
           throw ArgumentError('Unknown group history page cursor.');
         }
-        return _read(
-          _ordered.reversed.where(
-            (entry) => before == null || entry.compareTo(before) < 0,
-          ),
-          args[1] as int,
-        );
+        if (operation == 'conversation') {
+          return _conversationPage(before, args[1] as int);
+        }
+        return _read(_before(before), args[1] as int);
       case 'authors':
         final after = args[0] as String?;
         final limit = args[1] as int;
@@ -898,8 +1004,10 @@ class _JournalWorker {
   }
 }
 
+// Keep only lookup and ordering metadata. Full event bodies are read on
+// demand. Retaining them here would pin every decoded page until close.
 class _JournalEntry implements Comparable<_JournalEntry> {
-  _JournalEntry(this.event, this.offset, this.size)
+  _JournalEntry(GroupHistoryEvent event, this.offset, this.size, this.target)
     : id = event.eventId,
       author = event.authorDeviceId,
       sequence = event.sequence,
@@ -908,7 +1016,7 @@ class _JournalEntry implements Comparable<_JournalEntry> {
       kind = event.kind;
 
   final String id;
-  final GroupHistoryEvent event;
+  final String? target;
   final String author;
   final int sequence;
   final String? previousId;

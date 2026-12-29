@@ -6514,6 +6514,13 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramPhoneField => 'رقم الهاتف (+…)';
 
   @override
+  String get telegramEmailField =>
+      'البريد الإلكتروني لتسجيل الدخول إلى تيليجرام';
+
+  @override
+  String get telegramEmailCodeField => 'الرمز المُرسل عبر البريد الإلكتروني';
+
+  @override
   String get telegramCodeField => 'رمز الدخول';
 
   @override
@@ -6650,6 +6657,18 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramDownloads => 'التنزيلات';
 
   @override
+  String get telegramAnonymousPoll => 'استطلاع مجهول الهوية';
+
+  @override
+  String get telegramPublicPoll => 'استطلاع علني';
+
+  @override
+  String get telegramQuiz => 'اختبار';
+
+  @override
+  String get telegramPollReadOnly => 'للعرض فقط';
+
+  @override
   String get telegramComments => 'التعليقات';
 
   @override
@@ -6663,6 +6682,18 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get telegramLatestMessages => 'الانتقال إلى أحدث الرسائل';
+
+  @override
+  String get telegramOriginalMessage => 'الرسالة الأصلية';
+
+  @override
+  String get telegramShowContext => 'عرض الرسائل المحيطة';
+
+  @override
+  String get telegramOlderContext => 'رسائل أقدم';
+
+  @override
+  String get telegramNewerContext => 'رسائل أحدث';
 
   @override
   String get telegramEarlierMessages => 'الرسائل الأقدم';

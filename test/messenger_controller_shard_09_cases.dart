@@ -1098,6 +1098,8 @@ void registerMessengerControllerShard09() {
         DownloadCategory.photo, 123456, group: true,
       );
       await phone.updateAutomaticDownloads(local);
+      final received = <bool>[];
+      phone.linkSettingsReceivedForTesting = received.add;
       await alice.updateGlobalConnectivity(
         alice.identity!.connectivity.copyWith(autoDownloadPreset: AutoDownloadPreset.custom),
       );
@@ -1105,6 +1107,7 @@ void registerMessengerControllerShard09() {
         alice, phone, [bob],
         choice: const LinkChoice(settings: LinkSettingsChoice.takeAccount),
       );
+      expect(received, [true]);
       final prefs = phone.identity!.connectivity;
       expect(prefs.autoDownloadPreset, AutoDownloadPreset.custom);
       expect(prefs.automaticDownloads?.toJson(), local.toJson());
@@ -1138,7 +1141,11 @@ void registerMessengerControllerShard09() {
 
     test('keeping this device\'s settings leaves them', () async {
       final (alice, bob, phone, _) = await withData();
+      final received = <bool>[];
+      phone.linkSettingsReceivedForTesting = received.add;
       await link(alice, phone, [bob]);
+      // The signed choice must also govern what crossed the wire.
+      expect(received, [false]);
       expect(
         phone.identity!.connectivity.autoDownloadPreset,
         AutoDownloadPreset.low,
@@ -1697,6 +1704,21 @@ void registerMessengerControllerShard09() {
       final (alice, other, phone) = await make3(['Alice', 'Other', 'Phone']);
       await link(other, phone, [alice]);
       final oldAccount = phone.identity!.accountId;
+      final oldPeer = other.identity!.deviceId;
+      await phone.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+      await phone.setShareSettings(true);
+      await phone.updateStorageReserveEnabled(false);
+      await phone.sendMessage(
+        contact: phone.savedMessagesContact!,
+        body: 'Keep my local note',
+      );
+      final previous = phone.identity!.connectivity.settingsChangedAt;
+      expect(previous, isNotNull);
+      await phone.flushPendingChanges();
+      await phone.initialize();
+      expect(phone.identity!.connectivity.settingsChangedAt, previous);
+      expect(phone.queuedSyncForTesting('settings', oldPeer), 1);
+      expect(phone.queuedSyncForTesting('sent', oldPeer), 1);
       expect(phone.ownDevices, hasLength(1));
       expect(phone.deviceLinkPreview().joinsOtherAccount, isTrue);
       await expectLater(
@@ -1706,6 +1728,25 @@ void registerMessengerControllerShard09() {
       await link(alice, phone, [other], leaveAccount: true);
       expect(phone.identity!.accountId, alice.identity!.accountId);
       expect(phone.identity!.accountId, isNot(oldAccount));
+      void isolated() {
+        final prefs = phone.identity!.connectivity;
+        expect(prefs.syncSpeed, SyncSpeed.paused);
+        expect(prefs.storageReserveEnabled, isFalse);
+        expect(prefs.sharesOwnDeviceSettings, isTrue);
+        expect(prefs.settingsChangedAt, isNull);
+        expect(prefs.settingsClocks, isEmpty);
+        expect(phone.queuedSyncForTesting('settings', oldPeer), 0);
+        expect(phone.queuedSyncForTesting('sent', oldPeer), 0);
+        expect(
+          phone.messagesFor(phone.identity!.deviceId).map((m) => m.body),
+          contains('Keep my local note'),
+        );
+      }
+
+      isolated();
+      await phone.flushPendingChanges();
+      await phone.initialize();
+      isolated();
       expect(
         phone.ownDevices.map((d) => d.deviceId),
         [alice.identity!.deviceId],

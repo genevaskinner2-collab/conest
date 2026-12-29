@@ -17,6 +17,7 @@ class TelegramVideoScreen extends StatefulWidget {
     required this.current,
     required this.prepare,
     required this.presented,
+    this.circular = false,
   });
 
   // Linux uses the desktop viewer for exportable files. Loading its native
@@ -39,6 +40,7 @@ class TelegramVideoScreen extends StatefulWidget {
   final Future<VideoPlayerController?> Function(bool Function() current)
   prepare;
   final Future<void> Function() presented;
+  final bool circular;
 
   @override
   State<TelegramVideoScreen> createState() => _TelegramVideoScreenState();
@@ -178,6 +180,19 @@ class _TelegramVideoScreenState extends State<TelegramVideoScreen>
 
   @override
   Widget build(BuildContext context) {
+    Widget frame(VideoPlayerController player) {
+      final child = VideoPlayer(
+        player,
+        key: const ValueKey('telegram-video-frame'),
+      );
+      return AspectRatio(
+        aspectRatio: widget.circular ? 1 : player.value.aspectRatio,
+        child: widget.circular
+            ? ClipOval(key: const ValueKey('telegram-video-note'), child: child)
+            : child,
+      );
+    }
+
     final l10n = l10nOf(context);
     final player = _player;
     return Scaffold(
@@ -198,17 +213,7 @@ class _TelegramVideoScreenState extends State<TelegramVideoScreen>
             ? const Center(child: CircularProgressIndicator())
             : Column(
                 children: [
-                  Expanded(
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: player.value.aspectRatio,
-                        child: VideoPlayer(
-                          player,
-                          key: const ValueKey('telegram-video-frame'),
-                        ),
-                      ),
-                    ),
-                  ),
+                  Expanded(child: Center(child: frame(player))),
                   Row(
                     children: [
                       ValueListenableBuilder<bool>(

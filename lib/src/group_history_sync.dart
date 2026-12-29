@@ -2,12 +2,13 @@ import 'dart:async';
 
 import 'group_history_event.dart';
 import 'group_history_journal.dart';
+import 'group_inventory.dart';
 import 'account/account_model.dart';
 import 'group_accounts.dart';
 import 'group_membership_history.dart';
 import 'models.dart';
 
-const groupSyncPageSize = 32;
+export 'group_inventory.dart';
 
 typedef _TextProof = ({
   GroupHistoryEvent event,
@@ -21,35 +22,6 @@ extension GroupMessageOrder on ChatMessage {
       groupHistoryAuthorDeviceId == null &&
       groupHistorySequence == null &&
       groupHistoryLamport == null;
-}
-
-class GroupSyncCursor {
-  const GroupSyncCursor({
-    required this.authorDeviceId,
-    required this.afterSequence,
-  });
-  final String authorDeviceId;
-  final int afterSequence;
-}
-
-class GroupSyncInventoryEntry {
-  const GroupSyncInventoryEntry({
-    required this.eventId,
-    required this.authorDeviceId,
-    required this.sequence,
-  });
-  final String eventId;
-  final String authorDeviceId;
-  final int sequence;
-}
-
-class GroupSyncInventory {
-  GroupSyncInventory({
-    required List<GroupSyncInventoryEntry> entries,
-    required this.next,
-  }) : entries = List.unmodifiable(entries);
-  final List<GroupSyncInventoryEntry> entries;
-  final GroupSyncCursor? next;
 }
 
 /// Implement this interface using encrypted, group-scoped peer envelopes.
@@ -118,6 +90,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
 
   final GroupHistoryJournal journal;
   final String localDeviceId;
+
+  // New backfill can land on either side of an active page cursor.
+  // Local writes at the tail do not rewind someone reading older pages.
+  int _incomingRows = 0;
+  int get incomingRows => _incomingRows;
   GroupMembershipHistory _membership;
   Future<void> _tail = Future.value();
   GroupMembershipHistory get membership => _membership.fork();
@@ -386,7 +363,14 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     // The journal dispatches its command synchronously on entry.
     validatePublication?.call();
     final added = await journal.append(event);
-    if (added) onImported?.call(event);
+    if (added) {
+      if (carrierDeviceId != localDeviceId &&
+          event.kind != GroupEventKind.receipt &&
+          event.kind != GroupEventKind.membership) {
+        _incomingRows++;
+      }
+      onImported?.call(event);
+    }
     return added;
   });
 
@@ -598,9 +582,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   }) async {
     _requirePeer(requesterDeviceId);
     final current = _pageAuthority();
-    if (cursor != null &&
-        (cursor.afterSequence < 0 ||
-            cursor.afterSequence > groupEventMaxCounter)) {
+    if (cursor?.valid == false) {
       throw const FormatException('Invalid inventory cursor.');
     }
     final page = await journal.readInventoryPage(
@@ -676,6 +658,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     GroupHistoryExchange peer,
     String carrierDeviceId,
     int budget,
+    void Function() check,
   ) async {
     var imported = 0;
     final earlier = <(String, String)>{};
@@ -686,22 +669,18 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     );
     final anchors = latest.entries.map((e) => (e.key, e.value.eventId));
     final visited = <(String, String)>{};
-    final current = _pageAuthority();
     for (final (author, anchor) in anchors.followedBy(earlier)) {
       var wanted = anchor;
       // A long durable suffix must not exhaust the next pull's budget.
       // Charge only the missing predecessor at its exact signed boundary.
       while (visited.length < budget) {
+        check();
         final missing = await journal.firstMissingPredecessor(author, wanted);
-        if (!current()) {
-          throw StateError('Membership changed during history recovery.');
-        }
+        check();
         if (missing == null || !visited.add((author, missing))) break;
         wanted = missing;
         final received = await peer.events(localDeviceId, [wanted]);
-        if (!current()) {
-          throw StateError('Membership changed during history recovery.');
-        }
+        check();
         if (received.length != 1 ||
             received.single.eventId != wanted ||
             received.single.authorDeviceId != author) {
@@ -711,6 +690,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
           if (await importEvent(
             received.single,
             carrierDeviceId: carrierDeviceId,
+            validatePublication: check,
           )) {
             imported++;
           }
@@ -733,17 +713,17 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
   Future<int> _recoverRetained(
     GroupHistoryExchange peer,
     int budget,
-    ({String? root, void Function() check})? invitation,
+    void Function() check,
   ) async {
     var pages = 0;
     while (behind) {
-      invitation?.check();
+      check();
       if (++pages > budget) {
         throw StateError('History exchange work budget reached; resume later.');
       }
       final start = _restoreAfter;
       final page = await journal.readMembershipPage(afterEventId: start);
-      invitation?.check();
+      check();
       if (!behind || _restoreAfter != start) continue;
       if (page.isEmpty) {
         missingLists = const [];
@@ -753,13 +733,13 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       for (final proof in page) {
         final cursor = _restoreAfter;
         if (_membership.record(proof.eventId) == null) {
-          invitation?.check();
-          await _fetchLists(peer, proof, current: invitation?.check);
+          check();
+          await _fetchLists(peer, proof, current: check);
           final result = await importMembership(
             proof,
-            validateDecision: invitation?.check,
+            validateDecision: check,
           );
-          invitation?.check();
+          check();
           if (result == GroupMembershipImport.missingDeviceLists ||
               result == GroupMembershipImport.missingParents) {
             throw const FormatException('Peer omitted a retained dependency.');
@@ -780,8 +760,14 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     required String carrierDeviceId,
     int maxPages = 256,
     ({String? root, void Function() check})? invitation,
+    void Function()? checkConnection,
   }) async {
-    invitation?.check();
+    void check() {
+      checkConnection?.call();
+      invitation?.check();
+    }
+
+    check();
     if (maxPages < 1 || maxPages > 4096) {
       throw ArgumentError('Invalid sync work budget.');
     }
@@ -791,10 +777,10 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     if (expected != null && rootId != null && expected != rootId) {
       throw const FormatException('Group invitation root mismatch.');
     }
-    var pages = behind ? await _recoverRetained(peer, maxPages, invitation) : 0;
-    invitation?.check();
+    var pages = behind ? await _recoverRetained(peer, maxPages, check) : 0;
+    check();
     final progress = await journal.syncProgress(carrierDeviceId);
-    invitation?.check();
+    check();
     final sameHead = progress['head'] == _membership.current?.id;
     var membershipComplete =
         invitation == null && sameHead && progress['phase'] == 'inventory';
@@ -805,13 +791,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     if (sameHead &&
         progress['author'] is String &&
         progress['sequence'] is int) {
-      final sequence = progress['sequence'] as int;
-      if (sequence >= 0 && sequence <= groupEventMaxCounter) {
-        cursor = GroupSyncCursor(
-          authorDeviceId: progress['author'] as String,
-          afterSequence: sequence,
-        );
-      }
+      final resume = GroupSyncCursor(
+        authorDeviceId: progress['author'] as String,
+        afterSequence: progress['sequence'] as int,
+      );
+      if (resume.valid) cursor = resume;
     }
     Future<void> saveProgress() => journal.saveSyncProgress(carrierDeviceId, {
       'phase': membershipComplete ? 'inventory' : 'membership',
@@ -825,12 +809,12 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
       }
-      invitation?.check();
+      check();
       final page = await peer.membershipPage(
         localDeviceId,
         afterEventId: membershipCursor,
       );
-      invitation?.check();
+      check();
       if (page.length > groupSyncPageSize) {
         throw const FormatException('Oversized membership page.');
       }
@@ -841,13 +825,13 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       for (final proof in page) {
         Future<GroupMembershipImport> accept() => _importMembership(
           proof,
-          validateDecision: invitation?.check,
+          validateDecision: check,
           invitationRoot: invitation?.root,
         );
         var result = await accept();
         if (result == GroupMembershipImport.missingDeviceLists) {
-          invitation?.check();
-          await _fetchLists(peer, proof, current: invitation?.check);
+          check();
+          await _fetchLists(peer, proof, current: check);
           result = await accept();
         }
         if (result == GroupMembershipImport.missingParents ||
@@ -855,7 +839,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
           throw const FormatException('Peer omitted a membership dependency.');
         }
       }
-      invitation?.check();
+      check();
       if (membershipCursor == page.last.eventId) {
         throw const FormatException('Membership cursor did not advance.');
       }
@@ -863,51 +847,54 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       if (beforeHead != _membership.current?.id) cursor = null;
       await saveProgress();
     }
-    invitation?.check();
+    check();
     membershipCursor = null;
     if (beforeHead != _membership.current?.id) cursor = null;
+    final sameHistory = membershipGuard();
     await saveProgress();
+    check();
     if (invitation != null) {
       // The controller verifies the exact invitation and the live grant
       // before requesting any ordinary history, including attachments.
-      invitation.check();
       return 0;
     }
     _requirePeer(carrierDeviceId);
+    // A concurrent membership update can make previously filtered rows
+    // visible. Never carry a partially consumed inventory to the new head.
+    void checkPage() {
+      check();
+      if (!sameHistory()) {
+        throw StateError('Membership changed during catch-up.');
+      }
+    }
+
+    checkPage();
     var imported = await _backfillChains(
       peer,
       carrierDeviceId,
       (maxPages * groupSyncPageSize).clamp(1, 1024),
+      checkPage,
     );
     do {
       if (++pages > maxPages) {
         throw StateError('History exchange work budget reached; resume later.');
       }
+      checkPage();
       final page = await peer.inventory(localDeviceId, cursor: cursor);
-      if (page.entries.length > groupSyncPageSize) {
-        throw const FormatException('Oversized history inventory.');
-      }
-      final advertisedById = {for (final entry in page.entries) entry.eventId: entry};
+      checkPage();
+      final advertisedById = page.checkedEntries();
       final ids = advertisedById.keys.toList();
-      if (ids.length != page.entries.length ||
-          page.entries.any(
-            (entry) =>
-                !RegExp(r'^[0-9a-f]{64}$').hasMatch(entry.eventId) ||
-                entry.authorDeviceId.isEmpty ||
-                entry.authorDeviceId.length > 128 ||
-                entry.sequence < 1 ||
-                entry.sequence > groupEventMaxCounter,
-          )) {
-        throw const FormatException('Invalid group inventory entry.');
-      }
       final retained = ids.isEmpty
           ? <String>{}
           : await journal.retainedIds(ids);
-      final missing = ids.where((id) => !retained.contains(id)).toList();
+      checkPage();
+      final missing = page.missing(cursor, retained);
       if (missing.isNotEmpty) {
         final wanted = missing.toSet();
         while (wanted.isNotEmpty) {
+          checkPage();
           final received = await peer.events(localDeviceId, wanted.toList());
+          checkPage();
           if (received.length > groupSyncPageSize) {
             throw const FormatException('Oversized history response.');
           }
@@ -927,28 +914,25 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
                 'History response does not match inventory.',
               );
             }
-            if (await importEvent(event, carrierDeviceId: carrierDeviceId)) {
+            if (await importEvent(
+              event,
+              carrierDeviceId: carrierDeviceId,
+              validatePublication: checkPage,
+            )) {
               imported++;
             }
           }
         }
       }
-      final next = page.next;
-      if (cursor != null &&
-          next != null &&
-          (next.authorDeviceId.compareTo(cursor.authorDeviceId) < 0 ||
-              (next.authorDeviceId == cursor.authorDeviceId &&
-                  next.afterSequence <= cursor.afterSequence))) {
-        throw const FormatException(
-          'History inventory cursor did not advance.',
-        );
-      }
-      cursor = next;
-      // Completion clears progress below. Avoid flushing a redundant
-      // inventory-start checkpoint immediately before that clear.
-      if (next != null) await saveProgress();
+      checkPage();
+      cursor = page.next;
+      // A retry can recover a partially received page from durable IDs.
+      // Only a fully imported page can advance this peer's cursor.
+      if (cursor != null) await saveProgress();
     } while (cursor != null);
+    checkPage();
     await journal.saveSyncProgress(carrierDeviceId, {});
+    checkPage();
     return imported;
   }
 }

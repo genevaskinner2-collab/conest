@@ -6,6 +6,7 @@ import 'models.dart';
 import 'native_library.dart';
 import 'route_health_tracker.dart';
 
+typedef _ProbeRank = int Function(Pointer<Int64>, int, int, Pointer<Uint16>);
 typedef _RelayRank = int Function(Pointer<Uint32>, int, Pointer<Uint16>);
 typedef _RelayRefusal = int Function(int, int);
 
@@ -27,7 +28,9 @@ final class _DeliveryBuffer implements Finalizable {
   final _RelayRank? relayRank;
   final _RelayRefusal? refusal;
 
-  _DeliveryBuffer(this.rank, this.relayRank, this.refusal) {
+  final _ProbeRank? probe;
+
+  _DeliveryBuffer(this.rank, this.relayRank, this.refusal, this.probe) {
     _release.attach(this, rows.cast());
     _release.attach(this, result.cast());
   }
@@ -48,6 +51,7 @@ final class _DeliveryBuffer implements Finalizable {
       );
       const relay = 'conest_relay_preference_v1';
       const refusal = 'conest_relay_refusal_v1';
+      const probe = 'conest_probe_order_v1';
       final buffer = _DeliveryBuffer(
         call,
         library.providesSymbol(relay)
@@ -61,6 +65,12 @@ final class _DeliveryBuffer implements Finalizable {
                 Uint32 Function(Uint32, Uint8),
                 _RelayRefusal
               >(refusal, isLeaf: true)
+            : null,
+        library.providesSymbol(probe)
+            ? library.lookupFunction<
+                Int32 Function(Pointer<Int64>, UintPtr, Uint8, Pointer<Uint16>),
+                _ProbeRank
+              >(probe, isLeaf: true)
             : null,
       );
       for (var i = 0; i < 2 * stride; i++) {
@@ -128,6 +138,67 @@ abstract final class DeliveryRoutes {
   static bool get isNative => _native != null;
   static bool get nativeRelayPolicy =>
       _native?.relayRank != null && _native?.refusal != null;
+
+  static bool get nativeProbeOrder => _native?.probe != null;
+
+  static List<int>? _probes(
+    int count, {
+    required bool invite,
+    required PeerEndpoint Function(int) routeAt,
+    required bool Function(int) available,
+    required int Function(int) micros,
+    required bool Function(int) configured,
+  }) {
+    final buffer = _native;
+    final rank = buffer?.probe;
+    if (rank == null || buffer == null || count > _DeliveryBuffer.capacity) {
+      return null;
+    }
+    final rows = buffer.rows;
+    var at = 0;
+    for (var i = 0; i < count; i++) {
+      final route = routeAt(i);
+      rows[at++] = route.kind.index;
+      rows[at++] = available(i) ? 1 : 0;
+      rows[at++] = micros(i);
+      rows[at++] = route.protocol.index;
+      rows[at++] = configured(i) ? 1 : 0;
+    }
+    final n = rank(buffer.rows, count, invite ? 1 : 0, buffer.result);
+    if (n < 0 || n > count || (invite ? n > 2 : n != count)) {
+      throw StateError('Invalid probe ordering');
+    }
+    return buffer.result.asTypedList(n);
+  }
+
+  /// A completed probe is authoritative for this pass even when another
+  /// task has since produced a different health observation.
+  static List<PeerRouteHealth> rankedProbes(
+    List<PeerRouteHealth> checks,
+    RouteHealthTracker tracker,
+  ) {
+    if (checks.length < 2) return checks;
+    final order = _probes(
+      checks.length,
+      invite: false,
+      routeAt: (i) => checks[i].route,
+      available: (i) => checks[i].available,
+      micros: (i) => tracker.probeMicros(checks[i]),
+      configured: (_) => false,
+    );
+    if (order != null) return [for (final i in order) checks[i]];
+    final indices = List.generate(checks.length, (i) => i);
+    indices.sort((a, b) {
+      final left = checks[a];
+      final right = checks[b];
+      if (left.available != right.available) return left.available ? -1 : 1;
+      final kind = left.route.kind.index.compareTo(right.route.kind.index);
+      if (kind != 0) return kind;
+      final rank = tracker.compareHealth(left, right);
+      return rank == 0 ? a.compareTo(b) : rank;
+    });
+    return [for (final i in indices) checks[i]];
+  }
 
   static Duration? refusal(Duration? previous, {required bool overlapping}) {
     final prior = previous?.inSeconds ?? 0;
@@ -252,5 +323,57 @@ abstract final class DeliveryRoutes {
       for (final (route, _, _) in cached)
         if (!untested || route.kind != PeerRouteKind.relay) route,
     ];
+  }
+}
+
+/// Keep label ordering across repeated invitations for an unchanged
+/// address book. No host, port or path crosses the ranking boundary.
+final class InviteRelayPlan {
+  InviteRelayPlan(List<PeerEndpoint> configured, List<PeerEndpoint> routes) {
+    final explicit = {for (final r in configured) r.routeKey};
+    final candidates = dedupePeerEndpoints(
+      configured
+          .followedBy(routes)
+          .where(
+            (r) =>
+                r.kind == PeerRouteKind.relay &&
+                !isHiddenRouteProtocol(r.protocol),
+          ),
+    );
+    candidates.sort((a, b) => a.label.compareTo(b.label));
+    for (final route in candidates) {
+      _routes.add(route);
+      _explicit.add(explicit.contains(route.routeKey));
+    }
+  }
+
+  final _routes = <PeerEndpoint>[];
+  final _explicit = <bool>[];
+
+  List<PeerEndpoint> select(RouteHealthTracker tracker) {
+    if (_routes.isEmpty) return const [];
+    bool up(int i) => tracker.healthMap[_routes[i].routeKey]?.available == true;
+    int micros(int i) => tracker.rankMicrosFor(_routes[i]);
+    final order = DeliveryRoutes._probes(
+      _routes.length,
+      invite: true,
+      routeAt: (i) => _routes[i],
+      available: up,
+      micros: micros,
+      configured: (i) => _explicit[i],
+    );
+    if (order != null) return [for (final i in order) _routes[i]];
+    const protocols = [0, 1, 3, 2, 4, 5];
+    int priority(int i) => protocols[_routes[i].protocol.index];
+    final indices = List.generate(_routes.length, (i) => i);
+    indices.sort((a, b) {
+      if (_explicit[a] != _explicit[b]) return _explicit[a] ? -1 : 1;
+      if (up(a) != up(b)) return up(a) ? -1 : 1;
+      final latency = micros(a).compareTo(micros(b));
+      if (latency != 0) return latency;
+      final protocol = priority(a).compareTo(priority(b));
+      return protocol != 0 ? protocol : a.compareTo(b);
+    });
+    return [for (final i in indices.take(2)) _routes[i]];
   }
 }

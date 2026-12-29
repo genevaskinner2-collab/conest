@@ -16,8 +16,11 @@ mod event_queue;
 mod notifications;
 mod outbound;
 mod private_room;
+mod recent;
+mod recent_store;
 mod room_address;
 mod room_order;
+mod roster;
 mod sync_task;
 mod typing;
 mod upload;
@@ -700,6 +703,111 @@ async fn leave_selected(scope: ClientScope, op: &str, request: &Value) -> Result
     Ok(json!({}))
 }
 
+async fn membership(room: &matrix_sdk::Room) -> Result<OwnedEventId> {
+    use matrix_sdk::ruma::events::room::member::RoomMemberEventContent;
+    let own = room
+        .get_state_event_static_for_key::<RoomMemberEventContent, _>(room.own_user_id())
+        .await?
+        .context("missing Matrix membership")?
+        .deserialize()?;
+    anyhow::ensure!(
+        room.state() == RoomState::Joined
+            && own.user_id() == room.own_user_id()
+            && own.membership() == &MembershipState::Join,
+        "Matrix membership changed"
+    );
+    Ok(own
+        .event_id()
+        .context("missing Matrix membership event")?
+        .to_owned())
+}
+
+/// Read one page from the selected account's store. This never runs
+/// a full /members sync, looks up a global profile or creates a DM.
+async fn room_members(scope: ClientScope, request: &Value) -> Result<Value> {
+    use anyhow::ensure;
+    use matrix_sdk::ruma::events::room::{
+        member::RoomMemberEventContent, power_levels::UserPowerLevel,
+    };
+    let room = room(&scope.client()?, request)?;
+    ensure!(
+        text(request, "owner")? == room.own_user_id().as_str(),
+        "Matrix account changed"
+    );
+    let binding = membership(&room).await?;
+    if let Some(expected) = request.get("membership") {
+        ensure!(
+            expected.as_str() == Some(binding.as_str()),
+            "Matrix room membership changed"
+        );
+    }
+    let after: Option<OwnedUserId> = request
+        .get("after")
+        .map(|id| {
+            id.as_str()
+                .context("invalid Matrix cursor")?
+                .parse()
+                .context("invalid Matrix cursor")
+        })
+        .transpose()?;
+    ensure!(
+        after.is_none() || request.get("membership").is_some(),
+        "unbound Matrix cursor"
+    );
+    scope.require()?;
+    let ids = room.joined_user_ids().await?;
+    let count = ids.len();
+    let mut partial = !room.are_members_synced() || room.joined_members_count() != count as u64;
+    let page = roster::page(
+        ids,
+        request["query"].as_str().context("missing Matrix filter")?,
+        after.as_deref(),
+    )
+    .context("invalid Matrix filter")?;
+    scope.require()?;
+    let mut members = BTreeMap::new();
+    if !page.ids.is_empty() {
+        let events = room
+            .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(&page.ids)
+            .await?;
+        let levels = room.power_levels().await.ok();
+        for raw in events {
+            let member = raw.deserialize()?;
+            let id = member.user_id();
+            if member.membership() != &MembershipState::Join || member.event_id().is_none() {
+                continue;
+            }
+            ensure!(
+                page.ids
+                    .binary_search_by(|candidate| candidate.as_str().cmp(id.as_str()))
+                    .is_ok(),
+                "unexpected Matrix membership"
+            );
+            let power = levels.as_ref().map(|levels| levels.for_user(id));
+            let level = match power {
+                Some(UserPowerLevel::Int(level)) => Some(i64::from(level)),
+                _ => None,
+            };
+            let row = json!({"userId":id, "name":roster::label(member.displayname_value()),
+                "power":level, "creator":matches!(power, Some(UserPowerLevel::Infinite))});
+            ensure!(
+                members.insert(id.to_owned(), row).is_none(),
+                "duplicate Matrix membership"
+            );
+        }
+    }
+    partial |= members.len() != page.ids.len();
+    ensure!(
+        membership(&room).await? == binding,
+        "Matrix room membership changed"
+    );
+    scope.require()?;
+    Ok(
+        json!({"owner":room.own_user_id(), "roomId":room.room_id(), "membership":binding,
+        "partial":partial, "known":count, "next":page.next, "rows":members.into_values().collect::<Vec<_>>()}),
+    )
+}
+
 async fn room_summary(room: &matrix_sdk::Room, invited: bool) -> Value {
     let counts = room.unread_notification_counts();
     json!({
@@ -817,9 +925,10 @@ async fn run(
         "start_sync" => {
             let _owner = scope.guard()?;
             let client = client()?;
-            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
+            let history = recent_store::subscribe(&client);
+            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
+                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1163,6 +1272,9 @@ async fn run(
             Ok(json!({"roomId":created.room_id().as_str()}))
         }
         "room_priority" => change_room_priority(scope, request).await,
+        "room_members" => room_members(scope, request).await,
+        "recent_history" => recent_store::load(scope, request).await,
+        "clear_recent_history" => recent_store::clear(scope, request).await,
         "join_address" => join_address(scope, text(request, "address")?).await,
         "join" => {
             room(&scope.client()?, request)?.join().await?;
@@ -1352,7 +1464,7 @@ async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) ->
 
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
-async fn sync_loop(scope: ClientScope, client: Client) {
+async fn sync_loop(scope: ClientScope, client: Client, history: bool) {
     let mut notices = notifications::Notices::default();
     let mut backoff = Duration::from_secs(2);
     while scope.current() {
@@ -1363,6 +1475,7 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                 // Piggyback typing snapshots on the existing sync notice.
                 // No extra queue tickets or callbacks for notification-only rooms.
                 let mut typing = serde_json::Map::new();
+                let mut batches = Vec::new();
                 // New timeline events, already decrypted where keys exist.
                 for (room_id, update) in &response.rooms.joined {
                     if !update.ephemeral.is_empty()
@@ -1391,6 +1504,15 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                         events.push(raw);
                     }
                     if !events.is_empty() || update.timeline.limited {
+                        if history && let Some(owner) = client.user_id() {
+                            let batch = recent::Batch::capture(
+                                owner.as_str(),
+                                room_id.as_str(),
+                                &events,
+                                update.timeline.limited,
+                            );
+                            batches.push((room_id.to_owned(), batch));
+                        }
                         let mut frame = timeline_frame(
                             room_id.as_str(),
                             events,
@@ -1432,6 +1554,11 @@ async fn sync_loop(scope: ClientScope, client: Client) {
                     frame["typing"] = Value::Object(typing);
                 }
                 scope.emit(frame).await;
+                // Deliver live events first. Snapshot writes are optional,
+                // bounded, and finish before the next sync can overtake them.
+                if !batches.is_empty() {
+                    recent_store::save(scope, &client, batches).await;
+                }
             }
             Err(error) => {
                 scope
@@ -1571,6 +1698,9 @@ mod tests {
             "send_to_device",
             "join_address",
             "room_priority",
+            "room_members",
+            "recent_history",
+            "clear_recent_history",
             "review_group",
             "create_group",
             "send_message",

@@ -16,7 +16,7 @@ class _EarlyBlobOffers {
           String signingKey,
           String publicKey,
           BlobAnnouncement announcement,
-          Map<String, String> pins,
+          Map<String, dynamic> bindings,
         })
       >{};
   Timer? _timer;
@@ -40,12 +40,12 @@ class _EarlyBlobOffers {
     }
     final announcement = BlobAnnouncement.parse(payload, blocks: hashes.length);
     if (announcement == null) return;
-    final pins = <String, String>{};
+    final pins = <PeerEndpoint, String>{};
     for (final relay in owner.identity!.configuredRelays) {
       final route = relay.routeKey;
       if (!announcement.relays.contains(route)) continue;
       final pin = owner._pinnedIdentityKeyForRoute(relay);
-      if (pin != null && pin.isNotEmpty) pins[route] = pin;
+      if (pin != null && pin.isNotEmpty) pins[relay] = pin;
     }
     if (pins.isEmpty) return;
     final key = (sender.deviceId, announcement.attachmentId);
@@ -57,7 +57,7 @@ class _EarlyBlobOffers {
       signingKey: signing,
       publicKey: sender.publicKeyBase64,
       announcement: announcement,
-      pins: pins,
+      bindings: announcement.localBindings(pins),
     );
     _arm(owner);
   }
@@ -109,7 +109,7 @@ class _EarlyBlobOffers {
     }
     final saved = {
       ...entry.announcement.toJson(),
-      'pins': entry.pins,
+      ...entry.bindings,
       'peerSigningKey': entry.signingKey,
       'peerPublicKey': entry.publicKey,
     };

@@ -60,7 +60,8 @@ final class _MailboxRoutes {
     void include(PeerEndpoint route) {
       if (route.kind == PeerRouteKind.relay &&
           allowed(route) &&
-          _keys.add(route.routeKey)) {
+          !_byAddress.containsKey(route.routeKey)) {
+        _byAddress[route.routeKey] = route;
         routes.add(route);
       }
     }
@@ -85,9 +86,13 @@ final class _MailboxRoutes {
   final bool automatic;
   final bool online;
   final routes = <PeerEndpoint>[];
-  final _keys = <String>{};
+  final _byAddress = <String, PeerEndpoint>{};
+  late final invitations = InviteRelayPlan(configured, routes);
 
-  bool contains(PeerEndpoint route) => _keys.contains(route.routeKey);
+  bool contains(PeerEndpoint route) {
+    final active = _byAddress[route.routeKey];
+    return active != null && active.path == route.path;
+  }
 
   bool matches(IdentityRecord me, List<ContactRecord> rows) =>
       identical(configured, me.configuredRelays) &&
@@ -368,8 +373,33 @@ extension _RelayPollController on MessengerController {
     }
   }
 
+  DateTime? _relayReadyAt(PeerEndpoint route) {
+    final backoff = _routeHealthTracker.runtimeFor(route)?.backoffUntil;
+    // A reply can put all addresses of the same relay on hold, including
+    // addresses whose own most recent attempt succeeded.
+    final wait = (_relayClient as _ScoringRelayClient).rateLimitedUntil(
+      route.host,
+      route.port,
+      _pinnedIdentityKeyForRoute(route),
+    );
+    return backoff == null || (wait != null && wait.isAfter(backoff))
+        ? wait
+        : backoff;
+  }
+
+  RelayWatchChoice _watchChoice(IdentityRecord me, int slot) {
+    var plan = _watchPlan;
+    if (plan == null || !identical(plan.source, me.configuredRelays)) {
+      _watchPlan = plan = RelayWatchPlan(me.configuredRelays);
+    }
+    return plan.select(slot, _now(), _relayReadyAt);
+  }
+
   bool _shouldSkipSlowPollRoute(PeerEndpoint route) {
-    return !_routeHealthTracker.isEligibleNow(route);
+    if (route.kind != PeerRouteKind.relay) {
+      return !_routeHealthTracker.isEligibleNow(route);
+    }
+    return _relayReadyAt(route)?.isAfter(_now()) == true;
   }
 
   Future<void> _runLongPollLoop(RelayPollSlot slot) async {
@@ -381,16 +411,10 @@ extension _RelayPollController on MessengerController {
         await slot.park();
         continue;
       }
-      final route = _pickPrimaryRelayForLongPoll(me, slot: slot.index);
+      final choice = _watchChoice(me, slot.index);
+      final route = choice.route;
       if (route == null) {
-        // A missing second host never needs a five-second retry. Different
-        // transports on one host serve the same mailbox.
-        final delay = slot.retryIn(_now(), [
-          for (final relay in me.configuredRelays)
-            if (relay.kind == PeerRouteKind.relay)
-              (relay.host, _routeHealthTracker.runtimeFor(relay)?.backoffUntil),
-        ]);
-        await slot.park(delay);
+        await slot.park(choice.retry);
         continue;
       }
       // A relay with v2 sessions pushes instead (M26): one subscription.
@@ -418,23 +442,28 @@ extension _RelayPollController on MessengerController {
                 route.routeKey) {
           continue;
         }
-        batch = await _relayClient
-            .fetchLeasedEnvelopes(
-              host: route.host,
-              port: route.port,
-              protocol: route.protocol,
-              recipientDeviceId: me.deviceId,
-              waitFor: const Duration(seconds: 25),
-              timeout: _relayFetchTimeout(route),
-              leaseFor: _relayLeaseFor(route),
-              expectedIdentityPublicKeyBase64: expectedRelayKey,
-            )
-            .catchError((Object error) {
-              if (slot.active && turn.current && error is TimeoutException) {
-                _relayTiming.timedOut(route.routeKey);
-              }
-              throw error;
-            });
+        slot.fetching(route.routeKey);
+        try {
+          batch = await _relayClient
+              .fetchLeasedEnvelopes(
+                host: route.host,
+                port: route.port,
+                protocol: route.protocol,
+                recipientDeviceId: me.deviceId,
+                waitFor: const Duration(seconds: 25),
+                timeout: _relayFetchTimeout(route),
+                leaseFor: _relayLeaseFor(route),
+                expectedIdentityPublicKeyBase64: expectedRelayKey,
+              )
+              .catchError((Object error) {
+                if (slot.active && turn.current && error is TimeoutException) {
+                  _relayTiming.timedOut(route.routeKey);
+                }
+                throw error;
+              });
+        } finally {
+          slot.fetched();
+        }
         stopwatch.stop();
         if (!slot.active) return;
         if (!turn.accepts(route, expectedRelayKey)) continue;
@@ -522,7 +551,7 @@ extension _RelayPollController on MessengerController {
     var stoppedOnPurpose = false;
     try {
       final expectedRelayKey = await _requireOperationalRelayPin(route);
-      if (!selected()) return;
+      if (!selected() || !turn.accepts(route, expectedRelayKey)) return;
       final batches = _relayClient.subscribeEnvelopes(
         host: route.host,
         port: route.port,

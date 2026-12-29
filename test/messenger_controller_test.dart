@@ -699,6 +699,7 @@ class _FakeRelayClient extends RelayClient {
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    String? ownerToken,
     bool Function()? stillAllowed,
   }) async {
     if (stillAllowed?.call() == false) {
@@ -723,6 +724,7 @@ class _FakeRelayClient extends RelayClient {
     required List<String> hashes,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
+    String? ownerToken,
     bool Function()? stillAllowed,
   }) async {
     if (stillAllowed?.call() == false) {

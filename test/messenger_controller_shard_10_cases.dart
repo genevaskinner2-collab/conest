@@ -102,6 +102,28 @@ class _HeldFileCheckpoint extends _MemoryVaultStore {
   }
 }
 
+class _HeldRelayOwnership extends _MemoryVaultStore {
+  final entered = Completer<VaultSnapshot>();
+  final release = Completer<void>();
+  bool failPublication = false;
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    if (!entered.isCompleted &&
+        snapshot.transferSessions.any((s) => s.relayBlobOffer != null)) {
+      entered.complete(snapshot);
+      await release.future;
+      if (failPublication) {
+        throw const FileSystemException('Interrupted relay publication');
+      }
+    }
+    await super.saveContactDecision(snapshot, current);
+  }
+}
+
 class _HeldFilePublication extends _MemoryVaultStore {
   String? target;
   final entered = Completer<VaultSnapshot>();
@@ -132,6 +154,26 @@ class _SettingsRelay extends _FakeLocalRelayNode {
   Future<void> stop() {
     stops++;
     return super.stop();
+  }
+}
+
+class _LocalSettingsWrite extends _MemoryVaultStore {
+  final staged = Completer<VaultSnapshot>();
+  final release = Completer<void>();
+  bool failFirst = true;
+
+  @override
+  Future<void> save(VaultSnapshot snapshot) async {
+    if (snapshot.identity?.connectivity.storageReserveEnabled == false &&
+        !release.isCompleted) {
+      if (failFirst) {
+        failFirst = false;
+        throw const FileSystemException('Interrupted local setting');
+      }
+      if (!staged.isCompleted) staged.complete(snapshot);
+      await release.future;
+    }
+    await super.save(snapshot);
   }
 }
 
@@ -7952,6 +7994,25 @@ void registerMessengerControllerShard10() {
             expect(alice.historyRequestIdForTesting(id, 'saved'), fresh);
             await alice.pullContactsForTesting(id);
             expect(queued('contact_pull_v1'), 0);
+
+            // An authenticated transition starts a turn even on a quiet
+            // link. These profiles contain no account statement or status
+            // event that could otherwise trigger a reconnect pull.
+            await profile(5, false);
+            advance(const Duration(hours: 6));
+            await profile(6, true);
+            await profile(6, true);
+            await _waitForIroh(() => queued('contact_pull_v1') == 1);
+            final issued = (await disk.load()).contactRepair[id]!;
+            expect(issued['ticket'], isNotNull);
+            advance(const Duration(hours: 6));
+            await profile(7, true);
+            await profile(4, false);
+            await profile(8, true);
+            final same = (await disk.load()).contactRepair[id]!;
+            expect(same['requestAt'], issued['requestAt']);
+            expect(same['ticket'], issued['ticket']);
+            expect(queued('contact_pull_v1'), 1);
           });
         }
 
@@ -8056,7 +8117,7 @@ void registerMessengerControllerShard10() {
 
           await configure(SyncAmount.all);
           await waitFor(() => offers(alice, true), 're-enabling was not received');
-          alice.sendSyncStatusForTesting(phoneId);
+          // Re-enabling is sufficient without a reconnect or manual pull.
           await waitFor(() => proposal() != null, 'the contact page never arrived');
           final row = proposal()!;
           expect(row.pendingVerification, isTrue);
@@ -8610,6 +8671,8 @@ void registerMessengerControllerShard10() {
                       await receiver.revokeAccountDevice(to);
                     };
                   } else {
+                    int received() => receiver.ownSyncStatus().quota!.receivedHistory;
+                    final before = received();
                     final invalid = await historyEnvelope(
                       phone, from, 'other-${ask['ticket']}',
                       {...answer, 'binding': '0' * 64},
@@ -8617,17 +8680,26 @@ void registerMessengerControllerShard10() {
                     await receiver.processEnvelopesForTesting(
                       [invalid], failOnProcessingError: true,
                     );
+                    await receiver.processEnvelopesForTesting([
+                      await historyEnvelope(
+                        phone, from, 'malformed-${ask['ticket']}',
+                        {...answer, 'ticket': 'malformed'},
+                      ),
+                    ], failOnProcessingError: true);
                     expect((await left.load()).contactRepair[to]!['ticket'], ask['ticket']);
+                    expect(received(), before);
                     if (answer['same'] == true) {
                       // An unchanged response has no page body to hash.
                       // A reused stamp must retain the original boundary.
+                      final wrong = {...answer, 'end': !(answer['end'] as bool)};
                       final wrongEnd = await historyEnvelope(
-                        phone, from, 'wrong-end-${ask['ticket']}',
-                        {...answer, 'end': !(answer['end'] as bool)},
+                        phone, from, 'wrong-end-${ask['ticket']}', wrong,
                       );
                       await receiver.processEnvelopesForTesting(
                         [wrongEnd], failOnProcessingError: true,
                       );
+                      final bytes = utf8.encode(jsonEncode({'events': [wrong]})).length;
+                      expect(received(), before + bytes);
                       final after = (await left.load()).contactRepair[to]!;
                       expect(after['ticket'], ask['ticket']);
                       expect(after['offset'], offset);
@@ -13642,10 +13714,61 @@ void registerMessengerControllerShard10() {
         expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
       });
 
+      test('failed local settings wait for a committed retry', () async {
+        final vault = _LocalSettingsWrite();
+        final (alice, _, phone, _, _, advance) = await linkedPair(aliceVault: vault);
+        final id = phone.identity!.deviceId;
+        await phone.setShareSettings(true);
+        advance(const Duration(seconds: 5));
+        await alice.setShareSettings(true);
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return alice.queuedSyncForTesting('settings', id) == 0 &&
+              phone.identity!.connectivity.settingsChangedAt ==
+                  alice.identity!.connectivity.settingsChangedAt;
+        });
+        advance(const Duration(seconds: 5));
+        final handoffs = <bool>[];
+        alice.onOwnSyncRetrySendForTesting = (event) {
+          if (event?['type'] == 'settings') handoffs.add(vault.release.isCompleted);
+        };
+        late Future<void> retry;
+        try {
+          await expectLater(
+            alice.updateStorageReserveEnabled(false),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(alice.queuedSyncForTesting('settings', id), 1);
+          retry = alice.retryPendingAckDeliveriesForTesting();
+          final image = await vault.staged.future.timeout(const Duration(seconds: 10));
+          final entry = image.pendingAckDeliveries.singleWhere((e) =>
+              e.targetDeviceId == id &&
+              e.kind == PendingAckKind.accountSync &&
+              (e.payload?.plaintext.contains('"type":"settings"') ?? false));
+          final event = jsonDecode(entry.payload!.plaintext)['events'].single;
+          final prefs = image.identity!.connectivity;
+          expect(event['at'], prefs.settingsChangedAt!.toIso8601String());
+          expect(event['values']['storageReserveEnabled'], isFalse);
+          expect((await vault.load()).identity!.connectivity.storageReserveEnabled, isTrue);
+          expect(phone.identity!.connectivity.storageReserveEnabled, isTrue);
+          expect(handoffs, isEmpty);
+        } finally {
+          vault.release.complete();
+        }
+        await retry;
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return !phone.identity!.connectivity.storageReserveEnabled;
+        });
+        expect(handoffs, [true]);
+        expect((await vault.load()).identity!.connectivity.storageReserveEnabled, isFalse);
+      });
+
       test(
         'paused sync holds settings through retry and resumes the latest',
         () async {
-          final (alice, _, phone, _, _, advance) = await linkedPair();
+          final vault = _MemoryVaultStore();
+          final (alice, _, phone, _, _, advance) = await linkedPair(aliceVault: vault);
           final id = phone.identity!.deviceId;
           await phone.setShareSettings(true);
           await alice.setShareSettings(true);
@@ -13660,6 +13783,10 @@ void registerMessengerControllerShard10() {
           }
           expect(phone.identity!.connectivity.storageReserveEnabled, isTrue);
           expect(phone.identity!.connectivity.irohTransferLimitEnabled, isTrue);
+          expect(alice.queuedSyncForTesting('settings', id), 1);
+          await alice.flushPendingChanges();
+          vault._snapshot = VaultSnapshot.fromJson((await vault.load()).toJson());
+          await alice.initialize();
           expect(alice.queuedSyncForTesting('settings', id), 1);
           await alice.setOwnDeviceSyncSpeed(SyncSpeed.steady);
           await _waitForIroh(() {
@@ -16231,6 +16358,65 @@ void registerMessengerControllerShard10() {
       expect(s.sender.relayCopyAnnounced(id), isFalse);
     });
 
+    for (final outcome in ['saved', 'failed', 'uncertain']) {
+      test('relay ownership precedes the read grant ($outcome)', () async {
+        final vault = _HeldRelayOwnership()
+          ..failPublication = outcome == 'failed';
+        final s = await backgroundOffer(senderVault: vault);
+        addTearDown(() {
+          if (!vault.release.isCompleted) vault.release.complete();
+          s.sender.dispose();
+          s.receiver.dispose();
+        });
+        final id = s.sender
+            .messagesFor(s.receiver.identity!.deviceId)
+            .singleWhere((m) => m.hasAttachment)
+            .attachment!
+            .id;
+        var sends = 0;
+        s.relay.shouldFailStore = (_, _, _, _, envelope) {
+          if (envelope.kind != 'attachment_blobs') return false;
+          sends++;
+          return outcome == 'uncertain';
+        };
+        await s.sender.flushPendingChanges();
+        final upload = s.sender.leaveBlobsForTesting(id);
+        final candidate = await vault.entered.future.timeout(
+          const Duration(seconds: 10),
+        );
+        expect(candidate.transferSessions.single.relayBlobOffer, isNotNull);
+        final initial = (await vault.load()).transferSessions.single;
+        expect(initial.relayBlobOffer, isNull);
+        expect(s.relay.blobs, hasLength(4));
+        expect(sends, 0);
+        expect(s.sender.relayCopyAnnounced(id), isFalse);
+        vault.release.complete();
+        if (outcome == 'failed') {
+          await expectLater(upload, throwsA(isA<FileSystemException>()));
+          await _waitForIroh(() => s.relay.blobs.isEmpty);
+          expect(sends, 0);
+          expect(s.sender.relayCopyAnnounced(id), isFalse);
+          final session = (await vault.load()).transferSessions.single;
+          expect(session.relayBlobOffer, isNull);
+          return;
+        }
+        if (outcome == 'uncertain') {
+          await expectLater(upload, throwsStateError);
+          expect(s.sender.relayCopyAnnounced(id), isFalse);
+        } else {
+          await upload;
+          expect(s.sender.relayCopyAnnounced(id), isTrue);
+        }
+        expect(sends, greaterThan(0));
+        expect(s.relay.blobs, hasLength(4));
+        expect(s.relay.blobDeletes, isEmpty);
+        final session = (await vault.load()).transferSessions.single;
+        expect(session.relayBlobOffer?['attachmentId'], id);
+        await s.sender.cancelTransfer(id);
+        await _waitForIroh(() => s.relay.blobs.isEmpty);
+      });
+    }
+
     test('retrying a parked relay offer does not resend bytes', () async {
       final s = await backgroundOffer(hidden: true, holdOffers: true);
       final id = s.sender
@@ -17182,6 +17368,62 @@ void registerMessengerControllerShard10() {
         }
       }, timeout: const Timeout(Duration(seconds: 90)));
     }
+
+    test(
+      'an updated replica preserves only unchanged active relay grants',
+      () async {
+        final vault = _MemoryVaultStore();
+        final s = await offlineSender(accept: false, restartVault: vault);
+        final hold = Completer<void>();
+        addTearDown(() {
+          if (!hold.isCompleted) hold.complete();
+          s.alice.dispose();
+          s.bob.dispose();
+        });
+        await s.alice.flushPendingChanges();
+        final session = (await vault.load()).transferSessions.single;
+        final offer = session.relayBlobOffer!;
+        final peer = s.bob.identity!.deviceId;
+        s.relay.blobReadGate = hold.future;
+        await s.alice.acceptIncomingAttachment(s.id);
+        await _waitForIroh(() => s.relay.blobGets > 0);
+        final set = s.alice.blockSourcesForTesting(s.id)!;
+        final source = set.sources.firstWhere(
+          (route) => route.route == SourceRoute.relayBlob,
+        );
+        final index = List.generate(
+          session.attachment.effectiveChunkCount,
+          (index) => index,
+        ).firstWhere((index) => set.requestTurn(index, source) != null);
+        final original = set.requestTurn(index, source)!;
+        s.alice.handleBlobAnnouncementForTesting(peer, {
+          ...offer,
+          'relays': [source.id, 'not-configured'],
+        });
+        expect(set.requestTurn(index, source), same(original));
+        expect(
+          set.contains(const BlockSource.relayBlob('not-configured')),
+          isFalse,
+        );
+        s.alice.handleBlobAnnouncementForTesting(peer, {
+          ...offer,
+          'relayExpiryMs': {
+            source.id: DateTime.now()
+                .add(const Duration(hours: 1))
+                .millisecondsSinceEpoch,
+          },
+        });
+        expect(set.requestTurn(index, source), isNot(same(original)));
+        hold.complete();
+        await _waitForIroh(
+          () => s.alice.attachmentAvailableLocally(s.id),
+          timeout: const Duration(seconds: 30),
+        );
+        final path = await s.alice.attachmentCachePathFor(s.id);
+        expect(await File(path!).readAsBytes(), s.bytes);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
 
     test(
       'a late relay reply cannot commit a paused or replaced read',

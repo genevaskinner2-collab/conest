@@ -6,6 +6,7 @@ library;
 import 'telegram_content_access.dart';
 import 'telegram_inbox.dart';
 import 'telegram_outbox.dart';
+import 'telegram_poll.dart';
 import 'telegram_posting.dart';
 import 'telegram_photo.dart';
 
@@ -48,10 +49,12 @@ enum TgContentKind {
   text,
   photo,
   video,
+  videoNote,
   document,
   voice,
   audio,
   sticker,
+  poll,
   other,
 
   /// The sender deleted the message; its content is dropped, not kept.
@@ -120,7 +123,9 @@ class TgContent {
     this.file,
     this.typeName = '',
     this.captionAboveMedia = false,
+    this.poll,
     this.listened,
+    this.viewed,
     this.secret = false,
   });
 
@@ -136,6 +141,15 @@ class TgContent {
 
   /// Confirmed by TDLib for voice notes. Missing on older snapshots.
   final bool? listened;
+  final TelegramPoll? poll;
+  final bool? viewed;
+  bool get isVideo =>
+      kind == TgContentKind.video || kind == TgContentKind.videoNote;
+  bool? get noteOpened => switch (kind) {
+    TgContentKind.voice => listened,
+    TgContentKind.videoNote => viewed,
+    _ => null,
+  };
   final bool secret;
 
   bool get supportsCaption => switch (kind) {
@@ -156,14 +170,16 @@ class TgContent {
   Object get revision =>
       file == null ? this : (_fileRevisions[this] ??= Object());
 
-  TgContent withFile(TgFile? next, {bool? listened}) {
+  TgContent withFile(TgFile? next, {bool? listened, bool? viewed}) {
     final updated = TgContent(
       kind,
       text: text,
       file: next,
       typeName: typeName,
       captionAboveMedia: captionAboveMedia,
+      poll: poll,
       listened: listened ?? this.listened,
+      viewed: viewed ?? this.viewed,
       secret: secret,
     );
     if (next != null && next.id == file?.id && next.name == file?.name) {
@@ -232,6 +248,17 @@ class TgContent {
                 )
               : null,
         );
+      case 'messageVideoNote':
+        final note = json['video_note'];
+        final secret = json['is_secret'] != false;
+        return TgContent(
+          TgContentKind.videoNote,
+          secret: secret,
+          viewed: json['is_viewed'] is bool ? json['is_viewed'] as bool : null,
+          file: note is Map && !secret
+              ? TgFile.parse(note['video'], name: 'video-note.mp4')
+              : null,
+        );
       case 'messageDocument':
         final document = json['document'];
         return TgContent(
@@ -268,6 +295,18 @@ class TgContent {
                 )
               : null,
         );
+      case 'messagePoll':
+        final data = json['poll'];
+        final poll = data is Map
+            ? TelegramPoll.parse(json, tdDecimalInt(data['id']))
+            : null;
+        if (poll != null) {
+          return TgContent(
+            TgContentKind.poll,
+            text: poll.plainText,
+            poll: poll,
+          );
+        }
       case 'messageSticker':
         final sticker = json['sticker'];
         return TgContent(
@@ -539,7 +578,7 @@ class TgChat {
         row.content.kind == TgContentKind.photo ||
         row.content.kind == TgContentKind.voice ||
         audioViewer && row.content.kind == TgContentKind.audio ||
-        videoViewer && row.content.kind == TgContentKind.video,
+        videoViewer && row.content.isVideo,
   );
   int unread;
   TelegramActivity _activity = TelegramActivity.empty;
@@ -605,6 +644,8 @@ class TgChat {
       TgContentKind.text => TelegramPosting.basic,
       TgContentKind.photo => TelegramPosting.photos,
       TgContentKind.video => TelegramPosting.videos,
+      TgContentKind.videoNote => TelegramPosting.videoNotes,
+      TgContentKind.poll => TelegramPosting.polls,
       TgContentKind.document => TelegramPosting.documents,
       TgContentKind.audio => TelegramPosting.audio,
       TgContentKind.voice => TelegramPosting.voice,

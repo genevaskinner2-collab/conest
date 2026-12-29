@@ -1,5 +1,9 @@
 import 'conversation_receipts.dart';
 
+export 'conversation_lobby_wire.dart'
+    show LobbyPhase, lobbyAccept, lobbyJson, lobbyPayloadLimit;
+export 'conversation_compose_plan.dart'
+    show ComposeAction, ComposeStep, composeAction;
 export 'conversation_timeline.dart' show HistoryTimeline;
 export 'conversation_join_plan.dart'
     show JoinDevice, joinDevice, deletionOriginBinding, retainDeletionOrigin;

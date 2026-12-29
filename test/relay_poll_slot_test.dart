@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:conest/src/models.dart';
 
 import 'package:conest/src/net/relay_poll_slot.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,25 +27,87 @@ class _Deadline implements Timer {
 void main() {
   test('watchers wait for distinct hosts, coalescing transport backoffs', () {
     final now = DateTime.utc(2026, 12);
-    final first = RelayPollSlot(0);
-    final second = RelayPollSlot(1);
+    final required = Platform.environment['CONEST_RELAY_WATCH_NATIVE'];
+    if (required != null) expect(nativeRelayWatchAvailable, required == '1');
+    Duration? retryIn(
+      int slot,
+      DateTime now,
+      List<(String, DateTime?)> routes,
+    ) {
+      final plan = RelayWatchPlan([
+        for (var i = 0; i < routes.length; i++)
+          PeerEndpoint(
+            kind: PeerRouteKind.relay,
+            host: routes[i].$1,
+            port: i + 1,
+          ),
+      ]);
+      final choice = plan.select(
+        slot,
+        now,
+        (route) => routes[route.port - 1].$2,
+      );
+      return choice.retry;
+    }
+
     DateTime at(int seconds) => now.add(Duration(seconds: seconds));
     final routes = [('a', at(20)), ('b', at(6)), ('b', at(4)), ('c', at(50))];
-    expect(first.retryIn(now, []), isNull);
-    expect(second.retryIn(now, [('a', null), ('a', at(2))]), isNull);
-    expect(first.retryIn(now, routes), const Duration(seconds: 4));
-    expect(second.retryIn(now, routes), const Duration(seconds: 20));
+    expect(retryIn(0, now, []), isNull);
+    expect(retryIn(1, now, [('a', null), ('a', at(2))]), isNull);
+    expect(retryIn(0, now, routes), const Duration(seconds: 4));
+    expect(retryIn(1, now, routes), const Duration(seconds: 20));
     expect(
-      second.retryIn(now, [...routes, ('a', null)]),
+      retryIn(1, now, [...routes, ('a', null)]),
       const Duration(seconds: 4),
     );
-    expect(first.retryIn(at(5), routes), Duration.zero);
-    expect(second.retryIn(at(20), routes), Duration.zero);
+    expect(retryIn(0, at(5), routes), Duration.zero);
+    expect(retryIn(1, at(20), routes), Duration.zero);
     expect(
-      second.retryIn(now, [('a', at(40)), ('b', at(40))]),
+      retryIn(1, now, [('a', at(40)), ('b', at(40))]),
       const Duration(seconds: 40),
     );
   });
+
+  test('watcher selects one ready transport per host without moving ties', () {
+    final now = DateTime.utc(2026, 12);
+    final plan = RelayWatchPlan([
+      for (var i = 1; i <= 4; i++)
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: i < 3 ? 'a' : 'b',
+          port: i,
+        ),
+    ]);
+    DateTime? until(PeerEndpoint route) =>
+        route.port == 1 ? now.add(const Duration(seconds: 2)) : null;
+    expect(plan.select(0, now, until).route?.port, 2);
+    expect(plan.select(1, now, until).route?.port, 3);
+    expect(
+      plan.select(0, now.add(const Duration(seconds: 2)), until).route?.port,
+      1,
+    );
+    expect(plan.select(1, now, (_) => null).route?.port, 3);
+  });
+
+  test(
+    'parked watchers and retired fetches do not count as receiving',
+    () async {
+      final slot = RelayPollSlot(0);
+      expect(slot.receiving, isFalse);
+      slot.fetching('tcp');
+      expect(slot.receiving, isTrue);
+      slot.reconsider(() => 'udp');
+      expect(slot.receiving, isFalse);
+      slot.fetched();
+      final pending = slot.park();
+      expect(slot.receiving, isFalse);
+      slot.available();
+      await pending;
+      slot.fetching('udp');
+      slot.stop();
+      expect(slot.receiving, isFalse);
+    },
+  );
 
   test(
     'a parked second slot owns no timers while routes or power are missing',

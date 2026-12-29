@@ -9218,6 +9218,14 @@
   "@telegramPhoneField": {
     "description": "Telegram sign-in: phone number field."
   },
+  "telegramEmailField": "Email for Telegram sign-in",
+  "@telegramEmailField": {
+    "description": "Email address requested by Telegram during sign-in."
+  },
+  "telegramEmailCodeField": "Code sent by email",
+  "@telegramEmailCodeField": {
+    "description": "Code sent to the user by email during Telegram sign-in."
+  },
   "telegramCodeField": "Login code",
   "@telegramCodeField": {
     "description": "Telegram sign-in: login code field."
@@ -9392,6 +9400,22 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramAnonymousPoll": "Anonymous poll",
+  "@telegramAnonymousPoll": {
+    "description": "Title of an anonymous Telegram poll."
+  },
+  "telegramPublicPoll": "Public poll",
+  "@telegramPublicPoll": {
+    "description": "Title of a Telegram poll where votes are public."
+  },
+  "telegramQuiz": "Quiz",
+  "@telegramQuiz": {
+    "description": "Title of a quiz in a Telegram conversation."
+  },
+  "telegramPollReadOnly": "View only",
+  "@telegramPollReadOnly": {
+    "description": "Voting is unavailable for this Telegram poll."
+  },
   "telegramComments": "Comments",
   "@telegramComments": {
     "description": "Open the discussion of a Telegram channel post."
@@ -9411,6 +9435,22 @@
   "telegramLatestMessages": "Go to latest messages",
   "@telegramLatestMessages": {
     "description": "Return to the latest messages in the live Telegram chat."
+  },
+  "telegramOriginalMessage": "Original message",
+  "@telegramOriginalMessage": {
+    "description": "Open the original Telegram message referenced by a reply."
+  },
+  "telegramShowContext": "Show surrounding messages",
+  "@telegramShowContext": {
+    "description": "Show messages before and after the selected Telegram message."
+  },
+  "telegramOlderContext": "Older messages",
+  "@telegramOlderContext": {
+    "description": "Move to older messages around the selected Telegram message."
+  },
+  "telegramNewerContext": "Newer messages",
+  "@telegramNewerContext": {
+    "description": "Move to newer messages around the selected Telegram message."
   },
   "telegramEarlierMessages": "Earlier messages",
   "telegramNoEarlier": "No earlier messages to show.",

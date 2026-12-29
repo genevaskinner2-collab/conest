@@ -309,3 +309,94 @@ mod tests {
         assert_eq!(encode(&input, &mut output), None);
     }
 }
+
+/// The v1 lobby signs exactly this ordered JSON object without the final
+/// signature field. Bounds apply to the escaped payload, including that field.
+pub const LOBBY_LIMIT: usize = 96 * 1024;
+const LOBBY_KEYS: [&[u8]; 8] = [
+    b"messageId",
+    b"senderAccountId",
+    b"senderDeviceId",
+    b"senderDisplayName",
+    b"createdAt",
+    b"body",
+    b"publicKeyBase64",
+    b"signatureBase64",
+];
+
+pub fn lobby_json(mut input: &[u16], output: &mut [u8]) -> Option<usize> {
+    if input.len() > LOBBY_LIMIT || output.len() > LOBBY_LIMIT {
+        return None;
+    }
+    let mut json = Json {
+        bytes: output,
+        used: 0,
+    };
+    json.raw(br#"{"version":1"#)?;
+    for (i, key) in LOBBY_KEYS.iter().enumerate() {
+        if i == 7 && input.is_empty() {
+            break;
+        }
+        let (&[lo, hi], rest) = input.split_first_chunk::<2>()?;
+        let n = usize::from(lo) | (usize::from(hi) << 16);
+        let (field, rest) = rest.split_at_checked(n)?;
+        if (i != 3 && field.is_empty()) || (i < 3 && n > 160) {
+            return None;
+        }
+        json.key(key)?;
+        json.string(field)?;
+        input = rest;
+    }
+    json.raw(b"}")?;
+    input.is_empty().then_some(json.used)
+}
+
+/// Only a current LAN profile may receive or advertise. Discovery and
+/// signing may suspend, so publishing and every handoff recheck ownership.
+pub fn lobby_accept(stage: u8, bits: u8, bytes: usize) -> Option<bool> {
+    if stage > 3 || bits > 63 {
+        return None;
+    }
+    let current = bits & 1 != 0;
+    let enabled = bits & 2 != 0;
+    let local = bits & 4 != 0;
+    let fresh = bits & 8 != 0;
+    let matched = bits & 16 != 0;
+    let verified = bits & 32 != 0;
+    Some(
+        current
+            && enabled
+            && match stage {
+                0 => bytes <= LOBBY_LIMIT,
+                1 => local && (1..=LOBBY_LIMIT).contains(&bytes),
+                2 => local && fresh && matched && (1..=LOBBY_LIMIT).contains(&bytes),
+                _ => local && fresh && matched && verified && (1..=LOBBY_LIMIT).contains(&bytes),
+            },
+    )
+}
+
+#[test]
+fn lobby_v1_order_size_and_commit_requirements() {
+    let mut words = Vec::new();
+    for field in ["lanmsg-i", "a", "d", "", "t", "hi\n", "k"] {
+        words.extend([field.len() as u16, 0]);
+        words.extend(field.encode_utf16());
+    }
+    let mut buf = [0; 320];
+    let len = lobby_json(&words, &mut buf).unwrap();
+    assert_eq!(&buf[..len], br#"{"version":1,"messageId":"lanmsg-i","senderAccountId":"a","senderDeviceId":"d","senderDisplayName":"","createdAt":"t","body":"hi\n","publicKeyBase64":"k"}"#);
+    assert_eq!(lobby_json(&words, &mut buf[..len - 1]), None);
+    words.extend([1, 0, 0xd800]);
+    let len = lobby_json(&words, &mut buf).unwrap();
+    assert!(buf[..len].ends_with(br#","signatureBase64":"\ud800"}"#));
+    words.push(0);
+    assert_eq!(lobby_json(&words, &mut buf), None);
+    assert_eq!(lobby_accept(0, 3, 0), Some(true));
+    assert_eq!(lobby_accept(1, 3, len), Some(false));
+    assert_eq!(lobby_accept(2, 31, len), Some(true));
+    for bit in 0..6 {
+        assert_eq!(lobby_accept(3, 63 ^ (1 << bit), len), Some(false));
+    }
+    assert_eq!(lobby_accept(3, 63, LOBBY_LIMIT), Some(true));
+    assert_eq!(lobby_accept(3, 63, LOBBY_LIMIT + 1), Some(false));
+}

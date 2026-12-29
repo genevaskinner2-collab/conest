@@ -216,6 +216,14 @@ class MatrixTimeline {
 
   MatrixTimelineItem? operator [](String eventId) => _byId[eventId];
 
+  /// A saved message or replacement must not resurface after its
+  /// redaction arrived over live sync or an independent history page.
+  bool allowsCachedMessage(String id) =>
+      !_pendingRedactions.contains(id) &&
+      (!_seen.contains(id) ||
+          _edits.containsKey(id) ||
+          _byId.containsKey(id) && _byId[id]?.kind != MatrixItemKind.redacted);
+
   /// Adds newer events (sync) in order.
   void appendAll(Iterable<Map<String, dynamic>> events) {
     for (final event in events) {

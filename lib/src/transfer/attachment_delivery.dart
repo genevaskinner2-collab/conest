@@ -3,6 +3,247 @@ part of '../messenger_controller.dart';
 /// One encrypted attachment range. Discovery, adapter retries and the
 /// outer timeout must all belong to the same registered endpoint.
 extension _AttachmentDelivery on MessengerController {
+  Future<bool> _sendAttachmentChunkRequest(
+    ContactRecord peer,
+    String attachmentId,
+    int index, {
+    required bool Function() leaseCurrent,
+  }) async {
+    final me = _requireIdentity();
+    final inbound = _inboundAttachments[attachmentId];
+    if (inbound == null || !inbound.accepted || inbound.partialPath == null) {
+      return false;
+    }
+    final generation = _contactApprovalGeneration;
+    final network = _blockNetwork;
+    final list = peer.ownDevice ? me.accountDeviceList : null;
+    final size = inbound.descriptor.sizeBytes;
+    final requiresLan = size > MessengerController.maxAttachmentSizeBytes;
+    final advertisedLimit = maxIrohAttachmentBytes;
+    final recipient = _relayContact(peer.deviceId);
+    if (recipient == null || !peer.sameRecipientAs(recipient)) return false;
+    final hint = _localLanDirectHintPayload(recipient);
+    bool currentRequest() {
+      if (!_fileRoutesActive ||
+          !leaseCurrent() ||
+          !identical(generation, _contactApprovalGeneration) ||
+          !identical(network, _blockNetwork) ||
+          !identical(_inboundAttachments[attachmentId], inbound) ||
+          !inbound.accepted ||
+          inbound.paused ||
+          inbound.finalizing ||
+          inbound.recoverCheckpoint ||
+          inbound.partialPath == null ||
+          inbound.received.contains(index) ||
+          (peer.ownDevice &&
+              (list == null ||
+                  !identical(list, identity?.accountDeviceList))) ||
+          (size <= advertisedLimit && !_irohFileAllowed(size)) ||
+          !_ownFileRequestCurrent(peer, inbound)) {
+        return false;
+      }
+      final live = _relayContact(peer.deviceId);
+      return live != null &&
+          live.canSendOutbound &&
+          peer.sameRecipientAs(live) &&
+          (hint.isEmpty || _effectiveTransports(live).lan);
+    }
+
+    if (!currentRequest()) return false;
+    final envelope = await _crypto.encryptPayloadEnvelope(
+      kind: 'attachment_chunk_request',
+      messageId: _randomId('areq'),
+      conversationId: _crypto.conversationIdFor(peer.deviceId),
+      senderAccountId: me.accountId,
+      senderDeviceId: me.deviceId,
+      recipientDeviceId: peer.deviceId,
+      contact: peer,
+      plaintext: jsonEncode({
+        'attachmentId': attachmentId,
+        'index': index,
+        'senderIrohBinaryVersion': 1,
+        'maxIrohBytes': advertisedLimit,
+        ...hint,
+      }),
+    );
+    if (!currentRequest()) return false;
+    final live = _relayContact(peer.deviceId)!;
+    final lanDirectChannel = _lanDirectChannel;
+    final lanDirectEndpoint = _peerLanDirect[peer.deviceId];
+    if (inbound.debugTest?.irohOnly != true &&
+        _effectiveTransports(live).lan &&
+        _fileBlocksAllowed(live, TransportKind.lan, size) &&
+        lanDirectChannel != null &&
+        lanDirectChannel.isRunning &&
+        lanDirectEndpoint != null &&
+        _lanDirectEndpointUsable(lanDirectEndpoint)) {
+      final version = lanDirectEndpoint.successGeneration;
+      var pending = true;
+      Future<bool> sendLan() async {
+        bool ok;
+        try {
+          ok = await lanDirectChannel.putEnvelope(
+            host: lanDirectEndpoint.host,
+            port: lanDirectEndpoint.port,
+            envelope: envelope,
+            timeout: const Duration(seconds: 5),
+          );
+        } catch (_) {
+          ok = false;
+        }
+        if (_fileRoutesActive &&
+            identical(network, _blockNetwork) &&
+            (ok ||
+                (pending &&
+                    version == lanDirectEndpoint.successGeneration &&
+                    currentRequest())) &&
+            identical(_peerLanDirect[peer.deviceId], lanDirectEndpoint)) {
+          appendDebugLog(
+            'LAN-direct PUT chunk_request to ${peer.alias} '
+            '${lanDirectEndpoint.host}:${lanDirectEndpoint.port} '
+            'result=${ok ? "ok" : "fail"}',
+          );
+          _recordLanDirectPutOutcome(peer.deviceId, lanDirectEndpoint, ok);
+        }
+        return ok;
+      }
+
+      final lan = sendLan();
+      // A stalled request stops the sender before block striping even starts.
+      // Give a late request one direct-only copy within the existing window.
+      // The LAN result still releases ordinary fallback on its own deadline.
+      bool canCopy() {
+        final current = _relayContact(peer.deviceId);
+        return pending &&
+            currentRequest() &&
+            _irohFileAllowed(size) &&
+            conestActive &&
+            identical(_inboundAttachments[attachmentId], inbound) &&
+            inbound.accepted &&
+            !inbound.paused &&
+            inbound.requestedInFlight.contains(index) &&
+            !inbound.received.contains(index) &&
+            _allowBlockHedges &&
+            current != null &&
+            current.canSendOutbound &&
+            !current.ownDevice &&
+            current.accountId == peer.accountId &&
+            current.signingPublicKeyBase64 == peer.signingPublicKeyBase64 &&
+            current.publicKeyBase64 == peer.publicKeyBase64 &&
+            current.irohEndpointId == peer.irohEndpointId &&
+            _canUseIrohForContact(current) &&
+            _fileBlocksAllowed(
+              current,
+              TransportKind.iroh,
+              inbound.descriptor.sizeBytes,
+            );
+      }
+
+      Future<bool> copy() async {
+        if (!canCopy()) return false;
+        try {
+          await _deliverToContact(
+            contact: _relayContact(peer.deviceId)!,
+            recipientDeviceId: peer.deviceId,
+            envelope: envelope,
+            allowRelayedPaths: false,
+            allowLegacyRoutes: false,
+            allowForwarding: false,
+            background: true,
+            allowedUnifiedKinds: const {TransportKind.iroh},
+            fileSizeBytes: inbound.descriptor.sizeBytes,
+            beforeHandoff: () {
+              if (!canCopy()) {
+                throw const TransportSendCancelled('Chunk no longer needed.');
+              }
+            },
+          );
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      // Large files retain their existing direct/relay consent path.
+      final duplicateEligible =
+          !requiresLan &&
+          size <= advertisedLimit &&
+          !peer.ownDevice &&
+          !inbound.fromOwnDevice &&
+          inbound.debugTest == null &&
+          _allowBlockHedges &&
+          _canUseIrohForContact(live);
+      final ok = duplicateEligible
+          ? await lan.timeout(
+              const Duration(milliseconds: 800),
+              onTimeout: () =>
+                  Future.any([lan, copy().then((sent) => sent ? true : lan)]),
+            )
+          : await lan;
+      pending = false;
+      if (!currentRequest() ||
+          inbound.paused ||
+          !inbound.accepted ||
+          inbound.received.contains(index)) {
+        return ok;
+      }
+      if (ok) {
+        if (requiresLan) {
+          _setTransferSessionState(attachmentId, TransferState.transferring);
+        }
+        return true;
+      }
+      // Changing endpoint retires this peer lease and refills only its
+      // missing indices. Never also send the obsolete request on a relay.
+      if (version == lanDirectEndpoint.successGeneration &&
+          _switchFailedLanToCable(
+            peer.deviceId,
+            lanDirectEndpoint,
+            retry: true,
+          )) {
+        return false;
+      }
+    }
+    if (!currentRequest()) return false;
+    final current = _relayContact(peer.deviceId)!;
+    try {
+      await _deliverToContact(
+        contact: current,
+        recipientDeviceId: peer.deviceId,
+        envelope: envelope,
+        allowRelayedPaths:
+            inbound.debugTest?.irohOnly != true ||
+            inbound.debugTest?.allowIrohRelay == true,
+        allowLegacyRoutes: inbound.debugTest?.irohOnly != true,
+        allowedUnifiedKinds: inbound.debugTest?.irohOnly == true
+            ? {TransportKind.iroh}
+            : null,
+        fileSizeBytes: inbound.descriptor.sizeBytes,
+        beforeHandoff: () {
+          if (!currentRequest()) {
+            throw const TransportSendCancelled('File request retired.');
+          }
+        },
+      );
+    } catch (error) {
+      // Retry on next poll cycle; the receiver still has the inbound
+      // state, so the request will be re-issued.
+      if (!currentRequest()) return false;
+      if (inbound.sources.sources.length <= 1 &&
+          (error is NoAllowedRouteException ||
+              !_hasAllowedFileRoute(current, inbound.descriptor.sizeBytes))) {
+        _markInboundWithoutFileRoute(inbound, current);
+        return false;
+      }
+      appendDebugLog(
+        'chunk_req route failed → ${peer.alias} idx=$index '
+        'attachmentId=$attachmentId: $error',
+      );
+      return false;
+    }
+    return true;
+  }
+
   /// Retry the same authenticated block once. Re-read the selected
   /// endpoint, transfer ownership, peer keys and policy after every wait.
   Future<bool> _deliverBinaryLanBlock({

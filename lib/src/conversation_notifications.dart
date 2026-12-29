@@ -173,3 +173,116 @@ NotificationTail<T>? notificationTail<T>(
     calloc.free(state);
   }
 }
+
+enum NoticeRequest { unknown, mark, reply, answer, decline }
+
+enum NoticeAction {
+  ignore,
+  queue,
+  mark,
+  reply,
+  answer,
+  decline,
+  failedHidden,
+  failedSender,
+  failedFull,
+}
+
+typedef _ActionNative = Int32 Function(Uint8, Uint16, Uint8, Uint8);
+typedef _Action = int Function(int, int, int, int);
+final _action = _loadAction();
+
+_Action? _loadAction() {
+  const name = 'conest_notification_action_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final action = library.lookupFunction<_ActionNative, _Action>(
+      name,
+      isLeaf: true,
+    );
+    if (action(0, 0, 0, 0) != 0 ||
+        action(1, 2, 31, 0) != 1 ||
+        action(1, 25, 32, 0) != 2 ||
+        action(2, 41, 0, 0) != 3 ||
+        action(3, 65, 0, 0) != 4 ||
+        action(4, 65, 0, 0) != 5 ||
+        action(2, 553, 0, 2) != 6 ||
+        action(2, 33, 0, 1) != 7 ||
+        action(2, 33, 0, 0) != 8 ||
+        action(1, 1024, 0, 0) != -1) {
+      throw StateError('Notification action ABI mismatch.');
+    }
+    return action;
+  }
+  return null;
+}
+
+bool get nativeNoticeActionAvailable => _action != null;
+
+NoticeAction noticeAction(
+  NoticeRequest request, {
+  required bool current,
+  required int preview,
+  bool opening = false,
+  bool replay = false,
+  int queued = 0,
+  bool target = false,
+  bool visible = false,
+  bool typed = false,
+  bool ringing = false,
+  bool failed = false,
+  bool sent = false,
+  bool bounded = false,
+}) {
+  if (preview < 0 || preview > 2 || queued < 0) return NoticeAction.ignore;
+  final native = _action;
+  if (native != null) {
+    final bits =
+        (current ? 1 : 0) |
+        (opening ? 2 : 0) |
+        (replay ? 4 : 0) |
+        (target ? 8 : 0) |
+        (visible ? 16 : 0) |
+        (typed ? 32 : 0) |
+        (ringing ? 64 : 0) |
+        (failed ? 128 : 0) |
+        (sent ? 256 : 0) |
+        (bounded ? 512 : 0);
+    return NoticeAction.values[native(
+      request.index,
+      bits,
+      queued.clamp(0, 255),
+      preview,
+    )];
+  }
+  if (request == NoticeRequest.unknown) return NoticeAction.ignore;
+  if (opening && !replay && !sent && !failed && queued < 32) {
+    return NoticeAction.queue;
+  }
+  if (!current || opening) return NoticeAction.ignore;
+  if (request == NoticeRequest.reply &&
+      typed &&
+      !sent &&
+      (failed || !target || bounded && !visible)) {
+    return switch (preview) {
+      0 => NoticeAction.failedFull,
+      1 => NoticeAction.failedSender,
+      _ => NoticeAction.failedHidden,
+    };
+  }
+  if (failed) return NoticeAction.ignore;
+  return switch (request) {
+    NoticeRequest.mark when target && visible => NoticeAction.mark,
+    NoticeRequest.reply when typed && !sent => NoticeAction.reply,
+    NoticeRequest.reply when sent && target && visible => NoticeAction.mark,
+    NoticeRequest.answer when ringing => NoticeAction.answer,
+    NoticeRequest.decline when ringing => NoticeAction.decline,
+    _ => NoticeAction.ignore,
+  };
+}

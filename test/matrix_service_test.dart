@@ -184,6 +184,333 @@ void main() {
     expect(api.ops.where((op) => op == 'verify_user'), hasLength(1));
   });
 
+  Future<Object> historyLogin() async {
+    api.respond('login_password', {
+      'userId': '@a:x',
+      'deviceId': 'd',
+      'accessToken': 't',
+    });
+    api.respond('start_sync', {'recentHistory': 1});
+    api.respond('rooms', {
+      'rooms': [pair],
+    });
+    await service.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'a',
+      password: 'p',
+    );
+    await Future<void>.delayed(Duration.zero);
+    return service.roomIncarnation('!dm:x')!;
+  }
+
+  Map<String, dynamic> synced(List<Map<String, dynamic>> events) => {
+    'roomId': '!dm:x',
+    'owner': '@a:x',
+    'membership': r'$join',
+    'events': events,
+  };
+
+  test(
+    'Matrix recent history stays separate from live rooms and disappears after a redaction',
+    () async {
+      final membership = await historyLogin();
+      final cursor = service.hasOlder('!dm:x');
+      final message = _message(r'$sent', 'private message', 1);
+      api.respond('recent_history', synced([message]));
+      final snapshot = await service.recentHistory('!dm:x', membership);
+      expect(snapshot.messages.single.body, 'private message');
+      expect(api.last('recent_history'), {'owner': '@a:x', 'roomId': '!dm:x'});
+      expect(service.timeline('!dm:x').isEmpty, isTrue);
+      expect(service.hasOlder('!dm:x'), cursor);
+      expect(api.ops, isNot(contains('read_receipt')));
+      api.emit({
+        'type': 'timeline',
+        'roomId': '!dm:x',
+        'events': [
+          {
+            'event_id': r'$cut',
+            'type': 'm.room.redaction',
+            'redacts': r'$sent',
+          },
+        ],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(snapshot.current, isFalse);
+      expect(snapshot.messages, isEmpty);
+      final after = await service.recentHistory('!dm:x', membership);
+      expect(after.current, isTrue);
+      expect(after.messages, isEmpty);
+    },
+  );
+
+  test(
+    'Matrix recent history cannot replay a removed replacement or another account',
+    () async {
+      final membership = await historyLogin();
+      final first = _message(r'$first', 'original', 1);
+      final edit = {
+        ..._message(r'$edit', 'edited', 2),
+        'content': {
+          'm.new_content': {'msgtype': 'm.text', 'body': 'replacement'},
+          'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$first'},
+        },
+      };
+      final data = synced([first, edit]);
+      api.responses['recent_history'] = [
+        {...data, 'owner': '@other:x'},
+        {...data, 'roomId': '!other:x'},
+        synced([
+          {...first, 'room_id': '!other:x'},
+        ]),
+        data,
+      ];
+      for (var i = 0; i < 3; i++) {
+        await expectLater(
+          service.recentHistory('!dm:x', membership),
+          throwsStateError,
+        );
+      }
+      final before = await service.recentHistory('!dm:x', membership);
+      expect(before.messages.single.body, 'replacement');
+      api.emit({
+        'type': 'timeline',
+        'roomId': '!dm:x',
+        'events': [
+          {
+            'event_id': r'$cut',
+            'type': 'm.room.redaction',
+            'redacts': r'$edit',
+          },
+        ],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(before.messages, isEmpty);
+      final after = await service.recentHistory('!dm:x', membership);
+      expect(after.messages.single.body, 'original');
+      await service.signOut(force: true);
+      expect(after.messages, isEmpty);
+    },
+  );
+
+  test(
+    'Matrix recent history discards an account switch and older libraries keep live messages',
+    () async {
+      final membership = await historyLogin();
+      final gate = api.gates['recent_history'] = Completer<void>();
+      api.respond('recent_history', synced([_message(r'$old', 'old', 1)]));
+      final late = service.recentHistory('!dm:x', membership);
+      await service.signOut(force: true);
+      api.responses['start_sync'] = [{}];
+      await startPair(legacy: true);
+      gate.complete();
+      await expectLater(late, throwsStateError);
+      expect(service.supportsRecentHistory, isFalse);
+      await expectLater(
+        service.recentHistory('!dm:x', service.roomIncarnation('!dm:x')!),
+        throwsStateError,
+      );
+      expect(api.ops.where((op) => op == 'recent_history'), hasLength(1));
+      expect(service.timeline('!dm:x').isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'Matrix recent cache removal requires the current account and reviewed room',
+    () async {
+      final membership = await historyLogin();
+      api.respond('recent_history', synced([_message(r'$sent', 'message', 1)]));
+      api.respond('clear_recent_history', {'cleared': '!dm:x'});
+      final old = await service.recentHistory('!dm:x', membership);
+      final current = await service.recentHistory('!dm:x', membership);
+      await expectLater(old.clearCache(), throwsStateError);
+      expect(api.ops, isNot(contains('clear_recent_history')));
+      await current.clearCache();
+      expect(current.messages, isEmpty);
+      expect(api.last('clear_recent_history'), {
+        'owner': '@a:x',
+        'roomId': '!dm:x',
+        'membership': r'$join',
+      });
+      await expectLater(current.clearCache(), throwsStateError);
+      final stale = await service.recentHistory('!dm:x', membership);
+      await service.signOut(force: true);
+      await expectLater(stale.clearCache(), throwsStateError);
+      expect(api.ops.where((op) => op == 'clear_recent_history'), hasLength(1));
+    },
+  );
+
+  const memberList = {
+    'roomId': '!group:x',
+    'owner': '@a:x',
+    'membership': r'$join',
+    'partial': true,
+    'known': 73,
+    'next': '@b:x',
+    'rows': [
+      {'userId': '@a:x', 'creator': true},
+      {'userId': '@b:x', 'name': 'Bee', 'power': 10},
+    ],
+  };
+
+  const group = {'roomId': '!group:x'};
+  Future<MatrixRoster> openMembers() async {
+    api.respond('login_password', {
+      'userId': '@a:x',
+      'deviceId': 'd',
+      'accessToken': 't',
+    });
+    api.respond('start_sync', {'roomMembers': 1});
+    api.respond('rooms', {
+      'rooms': [group, pair],
+    });
+    api.respond('room_members', memberList);
+    await service.signInWithPassword(
+      homeserver: 'https://x',
+      user: 'a',
+      password: 'p',
+    );
+    return service.openRoster('!group:x', service.roomIncarnation('!group:x')!);
+  }
+
+  test(
+    'Matrix roster pages are local and bound to the reviewed membership',
+    () async {
+      final roster = await openMembers();
+      await roster.read(query: ':x');
+      expect(api.last('room_members'), {
+        'owner': '@a:x',
+        'roomId': '!group:x',
+        'query': ':x',
+      });
+      expect(roster.members.first.creator, isTrue);
+      expect(roster.members.last.name, 'Bee');
+      expect(roster.members.last.power, 10);
+      expect(roster.partial, isTrue);
+      expect(roster.known, 73);
+      expect(api.ops, isNot(contains('user_verified')));
+      await expectLater(
+        roster.checkIdentity(roster.members.first),
+        throwsStateError,
+      );
+      final old = roster.members.last;
+      api.responses['room_members'] = [
+        {
+          ...memberList,
+          'next': null,
+          'rows': [
+            {'userId': '@c:x'},
+          ],
+        },
+        {...memberList, 'membership': r'$replacement'},
+        {...memberList, 'owner': '@other:x'},
+        {...memberList, 'roomId': '!different:x'},
+        {
+          ...memberList,
+          'rows': [
+            {'userId': '@a:x'},
+            {'userId': '@a:x'},
+          ],
+        },
+      ];
+      await roster.read(query: ':x', after: roster.next);
+      expect(api.last('room_members'), {
+        'owner': '@a:x',
+        'roomId': '!group:x',
+        'query': ':x',
+        'after': '@b:x',
+        'membership': r'$join',
+      });
+      expect(roster.members.single.userId, '@c:x');
+      await expectLater(roster.checkIdentity(old), throwsStateError);
+      for (var i = 0; i < 4; i++) {
+        await expectLater(roster.read(), throwsStateError);
+        expect(roster.members, isEmpty);
+      }
+      expect(api.ops, isNot(contains('create_dm')));
+    },
+  );
+
+  test(
+    'Matrix roster verification requires one existing encrypted chat',
+    () async {
+      final roster = await openMembers();
+      await roster.read();
+      final selected = roster.members.last;
+      api.respond('user_verified', {'verified': false, 'crossSigning': true});
+      api.respond('verify_user', {'flowId': 'confirmed'});
+      expect((await roster.checkIdentity(selected)).crossSigning, isTrue);
+      expect(api.last('user_verified'), {'userId': '@b:x'});
+      final chat = roster.privateChat(selected)!;
+      expect(await roster.verify(selected, chat), 'confirmed');
+      expect(api.last('verify_user'), {'roomId': '!dm:x', 'userId': '@b:x'});
+      api.responses['rooms'] = [
+        {
+          'rooms': [
+            group,
+            pair,
+            {...pair, 'roomId': '!other:x'},
+          ],
+        },
+        {
+          'rooms': [
+            group,
+            {...pair, 'encrypted': false},
+          ],
+        },
+        {
+          'rooms': [group],
+        },
+        {
+          'rooms': [group, pair],
+        },
+      ];
+      for (var i = 0; i < 3; i++) {
+        await service.refreshRooms();
+        expect(roster.privateChat(selected), isNull);
+        await expectLater(roster.verify(selected, chat), throwsStateError);
+      }
+      await service.refreshRooms();
+      expect(roster.privateChat(selected), isNotNull);
+      await expectLater(roster.verify(selected, chat), throwsStateError);
+      expect(api.ops.where((op) => op == 'verify_user'), hasLength(1));
+      expect(api.ops, isNot(contains('create_dm')));
+    },
+  );
+
+  test('Matrix roster discards a late page after a room change', () async {
+    final roster = await openMembers();
+    final gate = api.gates['room_members'] = Completer<void>();
+    final loading = roster.read();
+    await expectLater(roster.read(), throwsStateError);
+    api.responses['rooms'] = [
+      {
+        'rooms': [pair],
+      },
+      {
+        'rooms': [group, pair],
+      },
+    ];
+    await service.refreshRooms();
+    await service.refreshRooms();
+    gate.complete();
+    await expectLater(loading, throwsStateError);
+    expect(roster.members, isEmpty);
+    await expectLater(roster.read(), throwsStateError);
+    expect(api.ops.where((op) => op == 'room_members'), hasLength(1));
+  });
+
+  test('Matrix roster hides controls on an older native library', () async {
+    await startPair(legacy: true);
+    expect(service.supportsRoomMembers, isFalse);
+    await expectLater(
+      Future.sync(
+        () => service.openRoster('!dm:x', service.roomIncarnation('!dm:x')!),
+      ),
+      throwsStateError,
+    );
+    expect(api.ops, isNot(contains('room_members')));
+  });
+
   test('Matrix departure requires the same reviewed joined membership', () async {
     const answer = {
       'roomId': '!dm:x', 'owner': '@a:x', 'membership': r'$join',

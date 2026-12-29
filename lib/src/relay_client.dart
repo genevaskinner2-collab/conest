@@ -415,12 +415,33 @@ class RelayClient {
 
   /// When [token] (`v1.account.scope.quota.expiry.mac`) runs out.
   static DateTime? tokenExpiry(String token) {
+    if (token.length > 256) return null;
     final parts = token.split('.');
     if (parts.length != 6) return null;
     final millis = int.tryParse(parts[4]);
-    return millis == null
-        ? null
-        : DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+    if (millis == null ||
+        millis < -8640000000000000 ||
+        millis > 8640000000000000) {
+      return null;
+    }
+    return DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+  }
+
+  /// Older opaque credentials have no local deadline. Only a pinned
+  /// relay session can decide whether it accepts a registration.
+  static bool usableRegistration(String? token, DateTime now) {
+    if (token == null || token.isEmpty || token.length > 256) return false;
+    return !token.startsWith('v1.') || tokenExpiry(token)?.isAfter(now) == true;
+  }
+
+  /// Resolve once before discovery or queuing. A standalone client may
+  /// have no registration. An explicitly empty scope never borrows one.
+  static String? _blobOwner(String? identity, String? ownerToken) {
+    final selected = ownerToken ?? _tokens[identity];
+    if (selected != null && !usableRegistration(selected, DateTime.now())) {
+      throw StateError('Relay registration unavailable.');
+    }
+    return selected;
   }
 
   /// Registers this app on the relay at [host]:[port] (pinned to
@@ -648,7 +669,9 @@ class RelayClient {
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
     bool Function()? stillAllowed,
+    String? ownerToken,
   }) async {
+    final owner = _blobOwner(expectedIdentityPublicKeyBase64, ownerToken);
     var offset = 0;
     while (offset < bytes.length) {
       final end = min(offset + blobPartBytes, bytes.length);
@@ -666,6 +689,7 @@ class RelayClient {
           'secret': secret,
           'data': base64Encode(Uint8List.sublistView(bytes, offset, end)),
         },
+        blobOwner: owner,
         stillAllowed: stillAllowed,
         expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
       );
@@ -690,13 +714,16 @@ class RelayClient {
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
     bool Function()? stillAllowed,
+    String? ownerToken,
   }) async {
+    final owner = _blobOwner(expectedIdentityPublicKeyBase64, ownerToken);
     final result = await _sendRequest(
       host: host,
       port: port,
       protocol: protocol,
       timeout: timeout,
       request: {'action': 'blob_delete', 'hashes': hashes},
+      blobOwner: owner,
       stillAllowed: stillAllowed,
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
@@ -1008,6 +1035,7 @@ class RelayClient {
     required Duration timeout,
     required Map<String, dynamic> request,
     String? expectedIdentityPublicKeyBase64,
+    String? blobOwner,
     bool Function()? stillAllowed,
     Future<void>? cancelled,
     bool stageHealth = false,
@@ -1055,6 +1083,7 @@ class RelayClient {
     }
     if (canUseSession) {
       final viaSession = await _trySession(
+        blobOwner: blobOwner,
         stillAllowed: stillAllowed,
         cancelled: cancelled,
         stageHealth: stageHealth,
@@ -1532,6 +1561,7 @@ class RelayClient {
     required String expectedIdentityPublicKeyBase64,
     required int maxResponseBytes,
     required bool stageHealth,
+    String? blobOwner,
     bool Function()? stillAllowed,
     Future<void>? cancelled,
   }) async {
@@ -1610,18 +1640,15 @@ class RelayClient {
         return fallback('proof failed');
       }
     }
-    final token = _tokens[expectedIdentityPublicKeyBase64];
-    // The token goes with stores (tier 1) and with health (so the relay can
-    // tell a registered user from a passer-by before it says its hidden
-    // addresses).
-    final outgoing =
-        (request['action'] == 'store' ||
-                request['action'] == 'health' ||
-                request['action'] == 'blob_put' ||
-                request['action'] == 'blob_delete') &&
-            token != null
-        ? {...request, 'token': token}
-        : request;
+    // A blob mutation belongs to the account that started it, even
+    // across a profile switch or a pooled-session wait. Never add a
+    // registration to GET, HAS or any cleartext fallback.
+    final token = switch (request['action']) {
+      'blob_put' || 'blob_delete' => blobOwner,
+      'store' || 'health' => _tokens[expectedIdentityPublicKeyBase64],
+      _ => null,
+    };
+    final outgoing = token == null ? request : {...request, 'token': token};
     final Map<String, dynamic> body;
     try {
       if (stillAllowed?.call() == false) {

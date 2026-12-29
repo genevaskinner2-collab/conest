@@ -263,3 +263,18 @@ pub extern "C" fn conest_relay_timing_v1(previous: i64, sample: i64) -> i64 {
     };
     value.min(i64::MAX as u64) as i64
 }
+
+/// # Safety
+/// Caller supplies count readable, aligned pairs of i64 for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_relay_watch_v1(
+    routes: *const [i64; 2],
+    count: usize,
+    slot: u8,
+) -> i64 {
+    if count > 256 || routes.is_null() || !routes.is_aligned() {
+        return i64::MIN;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(routes, count) };
+    conest_core::adaptation::relay_watch(rows, slot.into()).unwrap_or(i64::MIN)
+}

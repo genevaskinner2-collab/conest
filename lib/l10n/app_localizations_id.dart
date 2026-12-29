@@ -6380,6 +6380,12 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramPhoneField => 'Nomor telepon (+…)';
 
   @override
+  String get telegramEmailField => 'Email untuk masuk ke Telegram';
+
+  @override
+  String get telegramEmailCodeField => 'Kode yang dikirim lewat email';
+
+  @override
   String get telegramCodeField => 'Kode masuk';
 
   @override
@@ -6519,6 +6525,18 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramDownloads => 'Unduhan';
 
   @override
+  String get telegramAnonymousPoll => 'Jajak pendapat anonim';
+
+  @override
+  String get telegramPublicPoll => 'Jajak pendapat publik';
+
+  @override
+  String get telegramQuiz => 'Kuis';
+
+  @override
+  String get telegramPollReadOnly => 'Hanya lihat';
+
+  @override
   String get telegramComments => 'Komentar';
 
   @override
@@ -6532,6 +6550,18 @@ class AppLocalizationsId extends AppLocalizations {
 
   @override
   String get telegramLatestMessages => 'Buka pesan terbaru';
+
+  @override
+  String get telegramOriginalMessage => 'Pesan asli';
+
+  @override
+  String get telegramShowContext => 'Tampilkan pesan di sekitarnya';
+
+  @override
+  String get telegramOlderContext => 'Pesan lebih lama';
+
+  @override
+  String get telegramNewerContext => 'Pesan lebih baru';
 
   @override
   String get telegramEarlierMessages => 'Pesan sebelumnya';

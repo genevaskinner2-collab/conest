@@ -35,10 +35,13 @@ import 'telegram_comment_composer.dart';
 import 'telegram_creation.dart';
 import 'telegram_forward.dart';
 import 'telegram_photo.dart';
+import 'telegram_poll_dialog.dart';
 import 'telegram_profile.dart';
 import 'telegram_schedule.dart';
 import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
+
+part 'telegram_context_screen.dart';
 
 /// What to call a chat: Saved Messages by its own name.
 String telegramChatTitle(BuildContext? context, TgChat chat) =>
@@ -53,6 +56,7 @@ String telegramPreview(BuildContext? context, TgMessage? message) {
   if (content.kind == TgContentKind.deleted) {
     return l10nOf(context).telegramDeletedBySender;
   }
+  if (content.poll case final poll?) return poll.question;
   if (content.text.isNotEmpty) return content.text;
   return switch (content.kind) {
     TgContentKind.text => '',
@@ -2034,6 +2038,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     bool search = false,
     TelegramHistoryFilter? filter,
     TgMessage? post,
+    TgMessage? reply,
   }) async {
     bool current() =>
         mounted &&
@@ -2041,7 +2046,12 @@ class _TelegramChatScreenState extends State<_ChatSession>
         identical(client, _client) &&
         identical(chat, client.chats[widget.chatId]);
     if (!current() || !_visible || !_ready || _busy) return;
-    final history = post != null
+    final view = reply == null
+        ? null
+        : TelegramMessageContext.fromReply(client, chat, reply);
+    final history = reply != null
+        ? view?.history
+        : post != null
         ? client.comments(chat, post)
         : search
         ? client.searchHistory(chat)
@@ -2059,8 +2069,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final latest = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
           allowSnapshotting: false,
-          builder: (_) =>
-              _EarlierMessages(history: history, stillCurrent: current),
+          builder: (_) => view != null
+              ? _MessageContextScreen(view: view, stillCurrent: current)
+              : _EarlierMessages(history: history, stillCurrent: current),
         ),
       );
       if (latest == true &&
@@ -2123,8 +2134,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     bool playVideo = false,
   }) async {
     final videoViewer =
-        TelegramVideoScreen.supported &&
-        message.content.kind == TgContentKind.video;
+        TelegramVideoScreen.supported && message.content.isVideo;
     if (playVideo && !videoViewer) return;
     bool current() {
       // The local login proof retires before TDLib reports sign-out.
@@ -2190,6 +2200,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     path,
                     active,
                   ),
+                  circular: message.content.kind == TgContentKind.videoNote,
                   presented: () => client.videoOpened(message),
                 )
               : TelegramPhotoScreen(
@@ -2274,9 +2285,35 @@ class _TelegramChatScreenState extends State<_ChatSession>
         ),
       );
     }
+    if (content.poll case final poll?) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(poll.question),
+          TextButton.icon(
+            key: ValueKey('telegram-poll-${message.id}'),
+            icon: const Icon(Icons.poll_outlined),
+            label: Text(telegramPollLabel(context, poll)),
+            onPressed: () {
+              bool current() => _current() && _service.ownsClient(client);
+              if (!current() || !_visible) return;
+              final ballot = TelegramBallot.open(client, chat, message);
+              if (ballot == null) return;
+              showDialog<void>(
+                context: context,
+                builder: (_) => TelegramPollDialog(
+                  ballot: ballot,
+                  current: current,
+                  session: _service,
+                ),
+              );
+            },
+          ),
+        ],
+      );
+    }
     final file = content.file;
-    final videoViewer =
-        content.kind == TgContentKind.video && TelegramVideoScreen.supported;
+    final videoViewer = content.isVideo && TelegramVideoScreen.supported;
     final music =
         content.kind == TgContentKind.audio && TelegramAudio.supported;
     final access = file == null
@@ -2306,8 +2343,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 ),
               ),
               const SizedBox(width: 6),
-              if (content.kind == TgContentKind.voice &&
-                  content.listened == false)
+              if (content.noteOpened == false)
                 Padding(
                   padding: const EdgeInsetsDirectional.only(end: 4),
                   child: Icon(
@@ -2315,7 +2351,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     key: ValueKey('telegram-unheard-${message.id}'),
                     size: 7,
                     color: theme.colorScheme.primary,
-                    semanticLabel: l10n.uiPlayVoiceMessageB16684,
+                    semanticLabel: content.kind == TgContentKind.videoNote
+                        ? l10n.uiPlayPreview47BB44
+                        : l10n.uiPlayVoiceMessageB16684,
                   ),
                 ),
               if (file.path != null && videoViewer && access?.fetch == true)
@@ -2517,6 +2555,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final quoted = replyId == null
           ? null
           : client.visibleMessage(widget.chatId, replyId);
+      final canJump =
+          replyId != null &&
+          replyId > 0 &&
+          replyId < message.id &&
+          TelegramMessageContext.available(chat, message);
       final wrapReactions =
           widget.canaryFeatures && message.reactions.isNotEmpty;
       // Keep each reaction and count together while wrapping between pairs.
@@ -2569,15 +2612,25 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final body = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (quoted != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(
-                telegramPreview(context, quoted),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.hintColor,
+          if (quoted != null || canJump)
+            InkWell(
+              key: ValueKey('telegram-reply-context-${message.id}'),
+              onTap: canJump
+                  ? () => _browseEarlier(client, chat, reply: message)
+                  : null,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  quoted == null
+                      ? l10n.telegramOriginalMessage
+                      : telegramPreview(context, quoted),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: canJump
+                        ? theme.colorScheme.primary
+                        : theme.hintColor,
+                  ),
                 ),
               ),
             ),
@@ -3039,6 +3092,23 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
     }
   }
 
+  Future<void> _showContext(TgMessage row) async {
+    if (_loading || !_canPublish()) return;
+    final view = TelegramMessageContext.fromPage(widget.history, row);
+    if (view == null) return;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          allowSnapshotting: false,
+          builder: (_) =>
+              _MessageContextScreen(view: view, stillCurrent: () => _active),
+        ),
+      );
+    } finally {
+      view.close();
+    }
+  }
+
   Future<void> _load() async {
     if (_loading || !_active || !widget.history.canContinue) return;
     setState(() => _loading = true);
@@ -3086,7 +3156,6 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
     final rows = page.searching
         ? matches?.rows ?? const <TgMessage>[]
         : page.visibleRows;
-    final material = MaterialLocalizations.of(context);
     return Scaffold(
       appBar: AppBar(
         title: Text(switch (page.filter) {
@@ -3207,18 +3276,30 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
                       itemCount: rows.length,
                       itemBuilder: (context, index) {
                         final row = rows[index];
-                        final date = row.date.toLocal();
-                        Widget details(String sender) => Text(
-                          [
-                            if (sender.isNotEmpty) sender,
-                            material.formatMediumDate(date),
-                            material.formatTimeOfDay(
-                              TimeOfDay.fromDateTime(date),
-                            ),
-                          ].join(' · '),
-                        );
                         return ListTile(
                           key: ValueKey('telegram-earlier-${row.id}'),
+                          trailing:
+                              !page.comments &&
+                                  TelegramMessageContext.available(
+                                    page.chat,
+                                    row,
+                                  )
+                              ? IconButton(
+                                  key: ValueKey(
+                                    'telegram-show-context-${row.id}',
+                                  ),
+                                  icon: const Icon(Icons.subject),
+                                  tooltip: l10n.telegramShowContext,
+                                  onPressed: _loading
+                                      ? null
+                                      : () {
+                                          if (!page.searching ||
+                                              identical(matches, _matches)) {
+                                            unawaited(_showContext(row));
+                                          }
+                                        },
+                                )
+                              : null,
                           title: Text(
                             [
                               telegramPreview(context, row),
@@ -3228,14 +3309,7 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
                                 row.content.file!.name,
                             ].join('\n'),
                           ),
-                          subtitle: row.outgoing
-                              ? details(l10n.uiYou905CB3)
-                              : ValueListenableBuilder<String>(
-                                  valueListenable: page.client.senderName(
-                                    row.senderId,
-                                  ),
-                                  builder: (_, name, _) => details(name),
-                                ),
+                          subtitle: _historyDetails(context, page.client, row),
                         );
                       },
                     ),

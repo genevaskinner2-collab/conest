@@ -201,6 +201,55 @@ void main() {
   );
 
   test(
+    'M29 a stale continuation cannot advance a durable group page',
+    () async {
+      final first = await send('a');
+      final second = await send('a');
+      final peer = _InterruptedPeer(replicas['a']!, staleCursor: true);
+      final receiver = replicas['b']!;
+      await expectLater(
+        receiver.pullFrom(peer, carrierDeviceId: 'a'),
+        throwsFormatException,
+      );
+      expect(peer.requests, 0);
+      expect(receiver.incomingRows, 0);
+      expect((await receiver.journal.syncProgress('a'))['author'], isNull);
+      final healthy = _InterruptedPeer(replicas['a']!);
+      expect(await receiver.pullFrom(healthy, carrierDeviceId: 'a'), 2);
+      expect(healthy.requested, {first.eventId, second.eventId});
+      expect(receiver.incomingRows, 2);
+      expect(await receiver.pullFrom(healthy, carrierDeviceId: 'a'), 0);
+      expect(receiver.incomingRows, 2);
+      expect(healthy.requests, 1);
+    },
+  );
+
+  test('M29 a response after reconnect cannot consume a new page', () async {
+    final message = await send('a');
+    var connected = true;
+    final peer = _InterruptedPeer(replicas['a']!)
+      ..beforeResponse = () => connected = false;
+    final receiver = replicas['b']!;
+    await expectLater(
+      receiver.pullFrom(
+        peer,
+        carrierDeviceId: 'a',
+        checkConnection: () {
+          if (!connected) throw StateError('Connection changed');
+        },
+      ),
+      throwsStateError,
+    );
+    expect(peer.requests, 1);
+    expect(await messages('b'), isEmpty);
+    expect(receiver.incomingRows, 0);
+    expect((await receiver.journal.syncProgress('a'))['sequence'], isNull);
+    final fresh = _InterruptedPeer(replicas['a']!);
+    expect(await receiver.pullFrom(fresh, carrierDeviceId: 'a'), 1);
+    expect(fresh.requested, {message.eventId});
+  });
+
+  test(
     'interrupted catch-up resumes after restart without requesting durable events again',
     () async {
       for (var index = 0; index < 70; index++) {
@@ -214,6 +263,7 @@ void main() {
       final retained = await messages('b');
       expect(retained, isNotEmpty);
       expect(retained.length, lessThan(70));
+      expect(replicas['b']!.incomingRows, retained.length);
       await replicas['b']!.journal.close();
       await restore('b');
       final resumed = _InterruptedPeer(replicas['a']!);
@@ -442,7 +492,14 @@ void main() {
 }
 
 class _InterruptedPeer implements GroupHistoryExchange {
-  _InterruptedPeer(this.delegate, {this.failRequest, this.takeAtMost});
+  _InterruptedPeer(
+    this.delegate, {
+    this.failRequest,
+    this.takeAtMost,
+    this.staleCursor = false,
+  });
+  final bool staleCursor;
+  void Function()? beforeResponse;
   final GroupHistoryExchange delegate;
   final int? failRequest;
   final int? takeAtMost;
@@ -459,9 +516,18 @@ class _InterruptedPeer implements GroupHistoryExchange {
   Future<GroupSyncInventory> inventory(
     String requesterDeviceId, {
     GroupSyncCursor? cursor,
-  }) {
+  }) async {
     inventories++;
-    return delegate.inventory(requesterDeviceId, cursor: cursor);
+    final page = await delegate.inventory(requesterDeviceId, cursor: cursor);
+    if (!staleCursor) return page;
+    final first = page.entries.first;
+    return GroupSyncInventory(
+      entries: page.entries,
+      next: GroupSyncCursor(
+        authorDeviceId: first.authorDeviceId,
+        afterSequence: first.sequence,
+      ),
+    );
   }
 
   @override
@@ -472,6 +538,7 @@ class _InterruptedPeer implements GroupHistoryExchange {
     if (++requests == failRequest) throw StateError('Simulated link loss.');
     requested.addAll(ids);
     final result = await delegate.events(requesterDeviceId, ids);
+    beforeResponse?.call();
     return takeAtMost == null ? result : result.take(takeAtMost!).toList();
   }
 }

@@ -272,8 +272,10 @@ class _ScoringRelayClient implements RelayClient {
     required List<String> hashes,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
+    String? ownerToken,
     bool Function()? stillAllowed,
   }) => inner.deleteBlobs(
+    ownerToken: ownerToken,
     stillAllowed: stillAllowed,
     host: host,
     port: port,
@@ -295,8 +297,10 @@ class _ScoringRelayClient implements RelayClient {
     Duration ttl = const Duration(hours: 24),
     Duration timeout = const Duration(seconds: 10),
     String? expectedIdentityPublicKeyBase64,
+    String? ownerToken,
     bool Function()? stillAllowed,
   }) => inner.putBlob(
+    ownerToken: ownerToken,
     stillAllowed: stillAllowed,
     host: host,
     port: port,

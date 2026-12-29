@@ -154,6 +154,65 @@ impl DeviceEvidence {
     }
 }
 
+/// One history exchange advertises at most 32 events. The first three
+/// words carry the previous cursor, continuation, and already durable mask.
+/// Remaining words pack a one-based local author ordinal and the 53-bit
+/// sequence. Zero is reserved for an absent cursor. Gaps are normal when
+/// membership filters hide events or an author starts on another device.
+pub const INVENTORY_LIMIT: usize = 32;
+
+pub fn inventory_requests(words: &[u64]) -> Option<u32> {
+    let [start, next, retained, rows @ ..] = words else {
+        return None;
+    };
+    if rows.len() > INVENTORY_LIMIT || retained >> rows.len() != 0 {
+        return None;
+    }
+    const SEQUENCE: u64 = (1 << 53) - 1;
+    let valid = |word: u64| (1..=rows.len() as u64 + 2).contains(&(word >> 53));
+    if (*start != 0 && !valid(*start)) || (*next != 0 && (!valid(*next) || next <= start)) {
+        return None;
+    }
+    let mut previous = *start;
+    for &row in rows {
+        if row <= previous || row & SEQUENCE == 0 || !valid(row) {
+            return None;
+        }
+        previous = row;
+    }
+    if *next != 0 && *next < previous {
+        return None;
+    }
+    let advertised = (1_u64 << rows.len()) - 1;
+    Some((advertised & !retained) as u32)
+}
+
+/// One row per author: first locally retained sequence, last consecutive
+/// sequence from that starting point, and the advertised sequence.
+/// An admission can legitimately start after 1, but a later isolated row
+/// cannot stand for a missing event inside the retained interval.
+pub const NOTICE_LIMIT: usize = 64;
+
+pub fn notice_requires_pull(words: &[u64]) -> Option<bool> {
+    const MAX: u64 = (1 << 53) - 1;
+    let (rows, rest) = words.as_chunks::<3>();
+    if !rest.is_empty() || !(1..=NOTICE_LIMIT).contains(&rows.len()) {
+        return None;
+    }
+    let mut needed = false;
+    for &[first, through, advertised] in rows {
+        if first > through
+            || through > MAX
+            || (first == 0 && through != 0)
+            || !(1..=MAX).contains(&advertised)
+        {
+            return None;
+        }
+        needed |= !(first..=through).contains(&advertised);
+    }
+    Some(needed)
+}
+
 /// One ordinal and the encoded byte length fit in a single word.
 /// Neither identities nor envelope content enter this command.
 pub const PENDING_LIMIT: usize = 1 << 15;
@@ -535,6 +594,71 @@ mod tests {
             .classify(true, false),
             None
         );
+    }
+
+    #[test]
+    fn history_notices_respect_admission_and_gaps() {
+        assert_eq!(notice_requires_pull(&[5, 8, 8, 1, 3, 1]), Some(false));
+        assert_eq!(notice_requires_pull(&[5, 8, 4]), Some(true));
+        assert_eq!(notice_requires_pull(&[5, 8, 10]), Some(true));
+        assert_eq!(notice_requires_pull(&[0, 0, 1]), Some(true));
+        assert_eq!(
+            notice_requires_pull(&[1, 1, 1].repeat(NOTICE_LIMIT)),
+            Some(false)
+        );
+        assert_eq!(
+            notice_requires_pull(&[1, 1, 1].repeat(NOTICE_LIMIT + 1)),
+            None
+        );
+        for words in [
+            vec![],
+            vec![0, 0],
+            vec![8, 7, 9],
+            vec![0, 4, 4],
+            vec![1, 2, 0],
+            vec![0, 0, 1 << 53],
+        ] {
+            assert_eq!(notice_requires_pull(&words), None);
+        }
+    }
+
+    #[test]
+    fn inventory_progress_requires_a_whole_ordered_window() {
+        let a = 1 << 53;
+        let b = 2 << 53;
+        assert_eq!(inventory_requests(&[0, 0, 0]), Some(0));
+        assert_eq!(inventory_requests(&[a + 9, b, 0]), Some(0));
+        assert_eq!(
+            inventory_requests(&[a + 2, b + 6, 2, a + 9, b + 1, b + 6]),
+            Some(5)
+        );
+        assert_eq!(
+            inventory_requests(&[a + 2, 0, 4, a + 9, b + 1, b + 6]),
+            Some(3)
+        );
+        for broken in [
+            vec![0, 0],
+            vec![0, 0, 1],
+            vec![a, a, 0],
+            vec![b, a, 0],
+            vec![0, a, 0, a + 3],
+            vec![0, 0, 0, b + 1, a + 3],
+            vec![0, 0, 0, a + 1, a + 1],
+            vec![a + 4, 0, 0, a + 3],
+            vec![0, 0, 0, b],
+            vec![0, 0, 0, 1],
+            vec![0, 0, 0, 4 << 53],
+            vec![0, 0, 2, a + 2],
+        ] {
+            assert_eq!(inventory_requests(&broken), None);
+        }
+        let mut full = vec![0, 0, 0];
+        full.extend((1..=32).map(|i| a + i));
+        assert_eq!(inventory_requests(&full), Some(u32::MAX));
+        full[2] = u32::MAX as u64;
+        assert_eq!(inventory_requests(&full), Some(0));
+        full.push(a + 33);
+        assert_eq!(inventory_requests(&full), None);
     }
 
     #[test]

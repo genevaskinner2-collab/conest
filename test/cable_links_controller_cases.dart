@@ -421,20 +421,29 @@ void _cableLinkControllerTests() {
       bool holdProbe = false,
       bool mixed = false,
       bool lateProof = false,
+      bool requestFailover = false,
     }) async {
       const oldHost = '169.254.20.2';
       const newHost = '169.254.30.2';
       const wifi = '192.168.1.30';
       const replacementLocal = '169.254.30.1';
-      final sender = _RecordingCableBlockChannel(host: '192.168.1.20');
-      final receiver = _InProcessLanDirectChannel(host: oldHost);
+      const senderWifi = '192.168.1.20';
+      const senderCable = '169.254.10.1';
+      final sender = _RecordingCableBlockChannel(
+        host: requestFailover ? senderCable : senderWifi,
+      );
+      final receiver = _RecordingCableBlockChannel(
+        host: requestFailover ? wifi : oldHost,
+      );
       addTearDown(sender.stop);
       addTearDown(receiver.stop);
       await rig(
         bobAnswers: false,
         aliceChannel: sender,
         bobChannel: receiver,
-        bobLanAddresses: mixed ? const [wifi] : const ['192.168.99.20'],
+        bobLanAddresses: mixed || requestFailover
+            ? const [wifi]
+            : const ['192.168.99.20'],
       );
       for (final side in [alice, bob]) {
         final connectivity = side.identity!.connectivity;
@@ -516,6 +525,42 @@ void _cableLinkControllerTests() {
         }
         unawaited(alice.pollNow());
         return attachmentId;
+      }
+
+      if (requestFailover) {
+        final receiving = bob.cableLinks!;
+        await receiving.onLinksChanged();
+        final senderPort = (await sender.start())!;
+        expect(
+          receiving.observeBeacon(
+            deviceId: aliceId,
+            address: senderCable,
+            relayPort: alice.identity!.localRelayPort,
+            ifIndex: 8,
+          ),
+          isTrue,
+        );
+        receiving.notePorts(aliceId, {'direct': senderPort, 'binary': 1});
+        expect(
+          receiving.onProbeReply(
+            receiving.pendingProbeIdsForTesting.single,
+            aliceId,
+            replyPorts: receiving.hints.portsFor(aliceId)!,
+          ),
+          isTrue,
+        );
+        bob.cachePeerLanDirectHintForTesting(aliceId, {
+          'senderLanDirectPort': senderPort,
+          'senderLanAddresses': [senderWifi],
+          'senderLanBinaryVersion': 1,
+        });
+        expect(bob.peerLanDirectEndpointForTesting(aliceId)?.host, senderWifi);
+        final id = await offerFile('request.bin');
+        await _waitForIroh(() => bob.attachmentAvailableLocally(id));
+        expect(receiver.requestDestinations, [senderWifi, senderCable]);
+        final path = await bob.attachmentCachePathFor(id);
+        expect(await File(path!).readAsBytes(), contents);
+        return;
       }
 
       if (mixed) {
@@ -677,6 +722,13 @@ void _cableLinkControllerTests() {
       'failed Wi-Fi yields to the proven cable while both are listed',
       () async {
         await testCableReplug(mixed: true, lateProof: true);
+      },
+    );
+
+    test(
+      'a failed Wi-Fi request refills once through the proven cable',
+      () async {
+        await testCableReplug(requestFailover: true);
       },
     );
 
@@ -1525,9 +1577,28 @@ class _RecordingCableBlockChannel extends _InProcessLanDirectChannel {
   _RecordingCableBlockChannel({required super.host});
 
   final blockDestinations = <String>[];
+  final requestDestinations = <String>[];
   final secondPut = Completer<void>();
   final probeStarted = Completer<void>();
   Future<bool>? heldProbe;
+
+  @override
+  Future<bool> putEnvelope({
+    required String host,
+    required int port,
+    required RelayEnvelope envelope,
+    Duration timeout = const Duration(seconds: 10),
+  }) {
+    if (envelope.kind == 'attachment_chunk_request') {
+      requestDestinations.add(host);
+    }
+    return super.putEnvelope(
+      host: host,
+      port: port,
+      envelope: envelope,
+      timeout: timeout,
+    );
+  }
 
   @override
   Future<bool> probeReachable({

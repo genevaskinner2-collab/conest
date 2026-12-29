@@ -24,9 +24,12 @@ extension _ConversationHistoryWrite on MessengerController {
     _writeChatRow(ConversationKind.group, groupId, message);
   }
 
-  void _upsertLanLobbyMessage(ChatMessage message) {
-    _writeChatRow(ConversationKind.lanLobby, _lanLobbyMailboxId, message);
-  }
+  bool _upsertLanLobbyMessage(ChatMessage message) => _writeChatRow(
+    ConversationKind.lanLobby,
+    _lanLobbyMailboxId,
+    message,
+    inboxOwner: _directInboxOwner,
+  );
 
   bool _writeChatRow(
     ConversationKind kind,
@@ -62,6 +65,7 @@ extension _ConversationHistoryWrite on MessengerController {
       message.id,
       immutable: immutable,
     );
+    if (kind == ConversationKind.lanLobby && found >= 0) return false;
     final before = found < 0 ? null : previous[found];
     final length = previous.length;
     final change = HistoryChange.plan(

@@ -119,6 +119,40 @@ pub extern "C" fn conest_group_device_admission_v1(
     })
 }
 
+/// Return the requested inventory rows as a 32-bit mask or -1 on an
+/// inconsistent cursor. No author or event identifiers cross the ABI.
+///
+/// # Safety
+/// Caller provides a shared borrow of len initialized, aligned u64 values
+/// until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_inventory_v1(input: *const u64, len: usize) -> i64 {
+    use conest_core::authority::{INVENTORY_LIMIT, inventory_requests};
+    if input.is_null() || !input.is_aligned() || !(3..=3 + INVENTORY_LIMIT).contains(&len) {
+        return -1;
+    }
+    // SAFETY: required by caller above, checked length is at most 35.
+    let words = unsafe { std::slice::from_raw_parts(input, len) };
+    inventory_requests(words).map_or(-1, i64::from)
+}
+
+/// Return 1 to request inventory, 0 when every announcement is covered,
+/// and -1 for a malformed notice. Only 0 allows skipping catch-up.
+///
+/// # Safety
+/// Caller provides a shared borrow of len initialized, aligned u64 values
+/// until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_notice_v1(input: *const u64, len: usize) -> i64 {
+    use conest_core::authority::{NOTICE_LIMIT, notice_requires_pull};
+    if input.is_null() || !input.is_aligned() || !(3..=3 * NOTICE_LIMIT).contains(&len) {
+        return -1;
+    }
+    // SAFETY: required by caller above, checked length is at most 192.
+    let words = unsafe { std::slice::from_raw_parts(input, len) };
+    notice_requires_pull(words).map_or(-1, i64::from)
+}
+
 /// Replace the input prefix with retained envelope ordinals, oldest first.
 /// Returns a count, or -1 without mutation for an invalid frame.
 ///
@@ -284,6 +318,38 @@ mod tests {
             words[0] = 1;
             assert_eq!(select(words.as_mut_ptr(), words.len()), 2);
             assert_eq!(words, [1, 2, 65536]);
+        }
+    }
+
+    #[test]
+    fn notice_requires_every_reported_sequence() {
+        use super::conest_group_notice_v1 as notice;
+        let words = [3, 6, 6, 4, 8, 9];
+        // SAFETY: initialized array prefix, null is rejected before use.
+        unsafe {
+            assert_eq!(notice(words.as_ptr(), 3), 0);
+            assert_eq!(notice(words.as_ptr(), 4), -1);
+            assert_eq!(notice(words.as_ptr(), 6), 1);
+            assert_eq!(notice(std::ptr::null(), 3), -1);
+        }
+    }
+
+    #[test]
+    fn inventory_returns_the_high_bit_without_changing_cursors() {
+        use super::conest_group_inventory_v1 as select;
+        let mut words = [0; 35];
+        for i in 1..=32 {
+            words[i + 2] = (1 << 53) + i as u64;
+        }
+        words[2] = (1 << 31) - 1;
+        // SAFETY: valid arrays are fully initialized, invalid lengths and
+        // null pointers return before slice construction.
+        unsafe {
+            assert_eq!(select(words.as_ptr(), 35), 1 << 31);
+            assert_eq!(select(words.as_ptr(), 36), -1);
+            assert_eq!(select(std::ptr::null(), 3), -1);
+            words[1] = words[33];
+            assert_eq!(select(words.as_ptr(), 35), -1);
         }
     }
 

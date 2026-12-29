@@ -1228,6 +1228,40 @@ void registerMessengerControllerShard06() {
     expect(fetched(), isTrue);
   });
 
+  test('a rotated private mailbox path retires a suspended poll', () async {
+    final relay = _BlockingFetchRelayClient();
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(controller.dispose);
+    Future<void> install(String suffix) => controller.addRelay(
+      host: 'wss://private.example:443/route_path_$suffix',
+      port: 443,
+    );
+    await install('one');
+    final original = controller.configuredRelays.single;
+    await controller.pollNow();
+    bool fetched() => relay.fetchAttempts.contains('private.example:443');
+    expect(fetched(), isTrue);
+    relay.fetchAttempts.clear();
+    final entered = relay.blockNextFetch();
+    addTearDown(relay.releaseBlockedFetch);
+    final oldPoll = controller.pollNow();
+    await entered.timeout(const Duration(seconds: 2));
+    await controller.removeRelay(original);
+    await install('two');
+    final current = controller.configuredRelays.single;
+    expect(current.routeKey, original.routeKey);
+    expect(current.path, isNot(original.path));
+    relay.releaseBlockedFetch();
+    await oldPoll;
+    expect(fetched(), isFalse);
+    await controller.pollNow();
+    expect(fetched(), isTrue);
+  });
+
   test('contact mailbox polling follows the current automatic relay choice',
       () async {
     final relay = _FakeRelayClient();

@@ -570,6 +570,58 @@ void registerMessengerControllerShard02() {
       );
     }
 
+    test('an invitation save failure leaves the request retryable', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      final prior = bobVault._snapshot;
+      bobVault.failSaves = true;
+      try {
+        await expectLater(
+          bob.approvePendingContactRequest(request.id),
+          throwsA(isA<FileSystemException>()),
+        );
+      } finally {
+        bobVault.failSaves = false;
+      }
+      expect(contactOf(bob, alice), isNull);
+      expect(bob.pendingContactRequests.single, same(request));
+      expect(bobVault._snapshot.contacts, prior.contacts);
+      await bob.approvePendingContactRequest(request.id);
+      expect(bob.pendingContactRequests, isEmpty);
+      expect(bobVault._snapshot.pendingContactRequests, isEmpty);
+      expect(bobVault._snapshot.contacts.single.deviceId, id(alice));
+      expect(
+        bobVault._snapshot.conversations.where(
+          (chat) => chat.peerDeviceId == id(alice),
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('simultaneous approvals create only one direct chat', () async {
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      final results = await Future.wait([
+        for (var i = 0; i < 2; i++)
+          bob.approvePendingContactRequest(request.id).then(
+            (_) => true,
+            onError: (Object error) {
+              if (error is StateError) return false;
+              throw error;
+            },
+          ),
+      ]);
+      expect(results, unorderedEquals([true, false]));
+      expect(bob.contacts.single.deviceId, id(alice));
+      expect(bob.pendingContactRequests, isEmpty);
+      expect(
+        bobVault._snapshot.conversations.where(
+          (chat) => chat.peerDeviceId == id(alice),
+        ),
+        hasLength(1),
+      );
+    });
+
     test('a later rejection retires an in-flight request approval', () async {
       await add(alice, bob);
       final request = await requestAt(bob, alice);
@@ -3502,9 +3554,33 @@ void registerMessengerControllerShard02() {
           peer.pendingContactRequests.single.id,
         );
       }
+      final invitees = [bob, carol, dave];
+      await _waitForIroh(
+        () => invitees.every(
+          (peer) =>
+              alice.contactByDeviceId(peer.identity!.deviceId)?.canSendOutbound ==
+              true,
+        ),
+        reason: 'All three contact approvals must reach Alice.',
+      );
       final group = await alice.createGroup(
         title: 'Carried history',
         members: alice.contacts,
+      );
+      // Creation returns after sending. Exercise the non-owner decision
+      // only once the invitees have actually installed and acknowledged it.
+      await _waitForIroh(
+        () =>
+            alice.pendingGroupMembershipDeliveries.isEmpty &&
+            invitees.every(
+              (peer) => peer.groups.any(
+                (row) =>
+                    row.groupId == group.groupId &&
+                    row.hasActiveMember(peer.identity!.deviceId) &&
+                    row.ownerDeviceId == alice.identity!.deviceId,
+              ),
+            ),
+        reason: 'All three invitees must join before history policy changes.',
       );
       expect(
         await alice.groupHistoryIncludesEarlierMessages(group.groupId),

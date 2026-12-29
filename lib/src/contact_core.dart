@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'account/account_model.dart' show maxDeviceListVersion;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_invite_plan.dart' show InviteSource, InviteAction, inviteAction;
 export 'conversation_contacts.dart' show ContactLifecycle, PairingPhase, RemovalNotice;
 
 enum ProposalState {
@@ -47,6 +48,26 @@ _ThreeInts? _loadSource() {
     throw StateError('Contact draft source ABI mismatch');
   }
   return select;
+}
+
+typedef ContactProjection = ({int live, int skip, int take, bool? terminal});
+
+_ThreeInts? _loadProjection() {
+  const name = 'conest_contact_projection_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final plan = library.lookupFunction<_ThreeIntsNative, _ThreeInts>(
+    name,
+    isLeaf: true,
+  );
+  if (plan(0, 21, 1) != 20 ||
+      plan(0, 20, 1) != (20 | (2 << 23)) ||
+      plan(0, 20, 0) != (20 | (1 << 23)) ||
+      plan(8180, 4096, 1) != ((4084 << 5) | (12 << 18) | (1 << 23)) ||
+      plan(0, -1, 0) != -1) {
+    throw StateError('Contact projection ABI mismatch');
+  }
+  return plan;
 }
 
 _ThreeInts? _loadReceipt() {
@@ -663,6 +684,54 @@ class ContactCore {
       return turn == ContactTurn.pull ? 0 : null;
     }
     return offset;
+  }
+
+  static final _projection = _loadProjection();
+  static bool get nativeProjection => _projection != null;
+
+  static ContactProjection project(int offset, int contacts, bool mutations) {
+    if (offset < 0 ||
+        offset >= (mutations ? 8192 : 4096) ||
+        offset % 20 != 0 ||
+        contacts < 0) {
+      throw ArgumentError('Invalid contact page');
+    }
+    final plan = _projection;
+    if (plan != null) {
+      final result = plan(offset, contacts, mutations ? 1 : 0);
+      final live = result & 31;
+      final skip = (result >> 5) & 8191;
+      final take = (result >> 18) & 31;
+      final boundary = result >> 23;
+      if (result < 0 ||
+          boundary > 2 ||
+          live + take > 20 ||
+          (live > 0 && (offset + live > contacts || offset + live > 4096)) ||
+          skip + take > 4096 ||
+          (!mutations && (take != 0 || boundary == 2))) {
+        throw StateError('Invalid contact projection');
+      }
+      return (
+        live: live,
+        skip: skip,
+        take: take,
+        terminal: boundary == 2 ? null : boundary == 1,
+      );
+    }
+    final count = contacts.clamp(0, 4096);
+    final live = (count - offset).clamp(0, 20);
+    final atEnd = offset + 20 >= count;
+    if (!mutations || !atEnd) {
+      return (live: live, skip: 0, take: 0, terminal: atEnd);
+    }
+    final skip = (offset - count).clamp(0, 4096);
+    final take = (20 - live).clamp(0, 4096 - skip);
+    return (
+      live: live,
+      skip: skip,
+      take: take,
+      terminal: skip + take == 4096 ? true : null,
+    );
   }
 
   static final _receipt = _loadReceipt();

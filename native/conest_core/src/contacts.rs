@@ -206,6 +206,68 @@ const WINDOW_MS: i64 = 5 * 60 * 60 * 1000;
 const CONTACTS: u16 = 4096;
 const PAGE: u16 = 20;
 
+/// Live slots remain stable even when a row is private. The second section
+/// counts only shareable withdrawals, never a local-only refusal. When the
+/// boundary is open, look ahead by one eligible record without emitting it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Projection {
+    pub live: u16,
+    pub skip: u16,
+    pub take: u16,
+    pub terminal: Option<bool>,
+}
+
+pub fn project(offset: u16, count: u64, mutations: bool) -> Option<Projection> {
+    let limit = if mutations { CONTACTS * 2 } else { CONTACTS };
+    if offset >= limit || !offset.is_multiple_of(PAGE) {
+        return None;
+    }
+    let contacts = count.min(u64::from(CONTACTS)) as u16;
+    let live = contacts.saturating_sub(offset).min(PAGE);
+    let at_end = offset + PAGE >= contacts;
+    if !mutations || !at_end {
+        return Some(Projection {
+            live,
+            skip: 0,
+            take: 0,
+            terminal: Some(at_end),
+        });
+    }
+    let skip = offset.saturating_sub(contacts).min(CONTACTS);
+    let take = (PAGE - live).min(CONTACTS - skip);
+    Some(Projection {
+        live,
+        skip,
+        take,
+        terminal: (skip + take == CONTACTS).then_some(true),
+    })
+}
+
+#[test]
+fn contact_projection_and_receipt_share_page_boundaries() {
+    for mutations in [false, true] {
+        let limit = if mutations { 8192 } else { 4096 };
+        for offset in (0..limit).step_by(20) {
+            for count in [0, 1, 19, 20, 21, 4095, 4096, u64::MAX] {
+                let plan = project(offset, count, mutations).unwrap();
+                for removed in [0, 1, 19, 20, 21, 4095, 4096_u16] {
+                    let available = if mutations { removed } else { 0 };
+                    let total = count.min(4096) as u16 + available;
+                    let rows = plan.live + available.saturating_sub(plan.skip).min(plan.take);
+                    let end = plan.terminal.unwrap_or(available <= plan.skip + plan.take);
+                    assert_eq!(rows, total.saturating_sub(offset).min(20));
+                    assert_eq!(end, offset + 20 >= total);
+                    assert!(receipt(
+                        offset, rows, mutations, mutations, false, end, None
+                    ));
+                }
+            }
+        }
+        assert_eq!(project(limit, 1, mutations), None);
+        assert_eq!(project(19, 1, mutations), None);
+    }
+}
+
 /// Resume a nonterminal contact page without manufacturing a first pull.
 /// A committed page has a matching receipt. An interrupted subsequent pull
 /// has a newer debit and must observe another complete window.
@@ -1161,4 +1223,82 @@ mod lifecycle_tests {
         assert_eq!(notice(0, 11, 0, 10), Some(Notice::Skip));
         assert_eq!(notice(16, 11, 0, 10), None);
     }
+}
+
+/// Local direct invitation decisions. A signed group profile is not a
+/// pairing approval. A name match with different keys remains quarantined,
+/// even if this user accepts the remote pairing request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Invitation {
+    Stale,
+    SelfInvite,
+    Duplicate,
+    OutsideGroup,
+    Reconnect,
+    Crossed,
+    Queue,
+    QueueForReview,
+    Accept,
+    AcceptForReview,
+    Decline,
+    Cancel,
+    Ignore,
+}
+
+pub fn invitation(origin: u8, bits: u16) -> Option<Invitation> {
+    use Invitation::*;
+    if origin > 4 || bits > 1023 {
+        return None;
+    }
+    let current = bits & 1 != 0;
+    let own = bits & 2 != 0;
+    let known = bits & 4 != 0;
+    let pinned = bits & 8 != 0;
+    let reconnect = bits & 16 != 0;
+    let waiting = bits & 32 != 0;
+    let blocked = bits & 64 != 0;
+    let predecessor = bits & 128 != 0;
+    let member = bits & 256 != 0;
+    let requested = bits & 512 != 0;
+    Some(match origin {
+        _ if !current => Stale,
+        4 if known && waiting && !own => Cancel,
+        4 => Ignore,
+        3 if requested && !own => Decline,
+        3 => Ignore,
+        1 if !requested => Stale,
+        2 if !member || own => OutsideGroup,
+        _ if own => SelfInvite,
+        1 if known && pinned && waiting && !blocked && !reconnect => Crossed,
+        0 | 1 if known && pinned && reconnect && !blocked => Reconnect,
+        _ if known => Duplicate,
+        1 if predecessor => AcceptForReview,
+        1 => Accept,
+        _ if predecessor => QueueForReview,
+        _ => Queue,
+    })
+}
+
+#[test]
+fn invitations_do_not_confer_approval_through_a_group_or_name_match() {
+    use Invitation::*;
+    assert_eq!(invitation(0, 1), Some(Queue));
+    assert_eq!(invitation(0, 3), Some(SelfInvite));
+    assert_eq!(invitation(2, 1), Some(OutsideGroup));
+    assert_eq!(invitation(2, 257), Some(Queue));
+    assert_eq!(invitation(2, 385), Some(QueueForReview));
+    assert_eq!(invitation(1, 513), Some(Accept));
+    assert_eq!(invitation(1, 641), Some(AcceptForReview));
+    assert_eq!(invitation(1, 557), Some(Crossed));
+    assert_eq!(invitation(1, 549), Some(Duplicate));
+    assert_eq!(invitation(1, 621), Some(Duplicate));
+    assert_eq!(invitation(1, 541), Some(Reconnect));
+    assert_eq!(invitation(3, 513), Some(Decline));
+    assert_eq!(invitation(4, 37), Some(Cancel));
+    assert_eq!(invitation(4, 5), Some(Ignore));
+    for origin in 0..=4 {
+        assert_eq!(invitation(origin, 1022), Some(Stale));
+    }
+    assert_eq!(invitation(5, 1), None);
+    assert_eq!(invitation(0, 1024), None);
 }

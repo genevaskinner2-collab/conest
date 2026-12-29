@@ -292,6 +292,21 @@ void main() {
       expect(node.sessionsServed, sessions);
     });
 
+    test('only live versioned registrations can authorize a mutation', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(20, isUtc: true);
+      bool valid(String? value) => RelayClient.usableRegistration(value, now);
+      expect(valid('v1.account.7.1024.21.tag'), isTrue);
+      expect(valid('v1.account.7.1024.20.tag'), isFalse);
+      expect(valid('v1.account.7.1024.19.tag'), isFalse);
+      expect(valid('v1.account.7.1024.date.tag'), isFalse);
+      expect(valid('v1.account.7.1024.9223372036854775807.tag'), isFalse);
+      expect(valid('v1.account.7.1024.-9223372036854775808.tag'), isFalse);
+      expect(valid('opaque-legacy'), isTrue);
+      expect(valid(''), isFalse);
+      expect(valid(null), isFalse);
+      expect(valid('a' * 257), isFalse);
+    });
+
     test(
       'cold blob requests share a signed probe and remain session-only',
       () async {
@@ -302,11 +317,13 @@ void main() {
         Future<Set<String>> remove({
           PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
           bool Function()? allowed,
+          String? owner,
         }) => const RelayClient().deleteBlobs(
           host: '127.0.0.1',
           port: port,
           protocol: protocol,
           hashes: ['0' * 64],
+          ownerToken: owner,
           expectedIdentityPublicKeyBase64: identity,
           stillAllowed: allowed,
         );
@@ -336,6 +353,18 @@ void main() {
           expectLater(withdrawn, failure('Relay transfer cancelled.')),
           expectLater(live, failure('Unsupported action: blob_delete')),
         ]);
+        RelayClient.setRelayTokens({identity: 'another-profile'});
+        await expectLater(
+          remove(owner: ''),
+          failure('Relay registration unavailable.'),
+        );
+        RelayClient.setRelayTokens({identity: 'v1.account.7.1024.1.tag'});
+        await expectLater(remove(), failure('Relay registration unavailable.'));
+        await expectLater(
+          remove(owner: 'selected-profile'),
+          failure('Unsupported action: blob_delete'),
+        );
+        RelayClient.setRelayTokens(const {});
         expect(node.v1RequestsSeen, before + 1);
         expect(node.sessionsServed, sessions + 1);
       },

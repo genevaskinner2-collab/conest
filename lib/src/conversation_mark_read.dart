@@ -57,6 +57,7 @@ extension _ConversationMarkRead on MessengerController {
     String id, {
     ChatMessage? shown,
     bool group = false,
+    bool fromNotice = false,
   }) async {
     final owner = appModeOwner;
     if (owner == null ||
@@ -71,6 +72,7 @@ extension _ConversationMarkRead on MessengerController {
         !identical(owner, appModeOwner)) {
       return;
     }
+    final noticeId = group ? id : _crypto.conversationIdFor(id);
     if (boundary.$1 == ReadBoundary.mark) {
       final row = boundary.$2;
       await _markConversationReadWhere(
@@ -86,17 +88,19 @@ extension _ConversationMarkRead on MessengerController {
       // A newer arrival, withdrawal or profile change must not let an old
       // save clear a replacement notification.
       final current = _historyMessage(live, row.id);
+      final issued = _shownNoticeBoundaries[noticeId];
       if (current == null ||
           !_sameReadRevision(row, current) ||
-          _unreadCountForConversation(live) != 0) {
+          (fromNotice && issued != null && issued != row.id) ||
+          ((!fromNotice || issued != row.id) &&
+              _unreadCountForConversation(live) != 0)) {
         return;
       }
     }
     if (!identical(owner, appModeOwner)) return;
+    _shownNoticeBoundaries.remove(noticeId);
     unawaited(
-      _platformBridge.dismissMessageNotification(
-        conversationId: group ? id : _crypto.conversationIdFor(id),
-      ),
+      _platformBridge.dismissMessageNotification(conversationId: noticeId),
     );
   }
 

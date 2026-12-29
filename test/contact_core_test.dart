@@ -5,6 +5,34 @@ import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('live contact slots precede bounded withdrawal windows', () {
+    final expected = Platform.environment['CONEST_CONTACT_PROJECTION_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeProjection, expected == '1');
+    expect(
+      ContactCore.project(0, 20, false),
+      (live: 20, skip: 0, take: 0, terminal: true),
+    );
+    expect(
+      ContactCore.project(0, 20, true),
+      (live: 20, skip: 0, take: 0, terminal: null),
+    );
+    expect(
+      ContactCore.project(20, 25, true),
+      (live: 5, skip: 0, take: 15, terminal: null),
+    );
+    expect(
+      ContactCore.project(40, 25, true),
+      (live: 0, skip: 15, take: 20, terminal: null),
+    );
+    expect(
+      ContactCore.project(8180, 4097, true),
+      (live: 0, skip: 4084, take: 12, terminal: true),
+    );
+    for (final (offset, count) in [(0, -1), (-1, 1), (4100, 1), (19, 20)]) {
+      expect(() => ContactCore.project(offset, count, false), throwsArgumentError);
+    }
+  });
+
   test('partial contact repair requires matching receipts and rate debits', () {
     final expected = Platform.environment['CONEST_CONTACT_WAKE_NATIVE'];
     if (expected != null) expect(ContactCore.nativeWake, expected == '1');

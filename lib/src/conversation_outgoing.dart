@@ -5,7 +5,7 @@ extension _ConversationOutgoing on MessengerController {
   /// including successful sends that finish while this pass is waiting.
   Future<void> _retryPendingAckDeliveries({
     bool force = false,
-    Set<PendingAckDelivery>? paced,
+    Set<PendingAckDelivery>? selected,
   }) async {
     final initial = _snapshot.pendingAckDeliveries;
     final me = _snapshot.identity;
@@ -24,7 +24,7 @@ extension _ConversationOutgoing on MessengerController {
     final now = _now();
     final settingsEpoch = _settingsShareEpoch;
     final pending = List<PendingAckDelivery>.of(
-      paced == null ? initial : initial.where(paced.contains),
+      selected == null ? initial : initial.where(selected.contains),
       growable: false,
     );
     if (pending.isEmpty) return;
@@ -63,6 +63,7 @@ extension _ConversationOutgoing on MessengerController {
         }
         final peer = entry.targetDeviceId;
         final sync = entry.kind == PendingAckKind.accountSync;
+        if (sync && _settingsAwaitingWrite(entry)) continue;
         if (_settingsWithdrawn(entry, settingsEpoch)) {
           _retireAckAttempt(entry);
           continue;

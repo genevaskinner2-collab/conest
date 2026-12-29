@@ -6521,6 +6521,12 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramPhoneField => 'Номер телефона (+…)';
 
   @override
+  String get telegramEmailField => 'Электронная почта для входа в Telegram';
+
+  @override
+  String get telegramEmailCodeField => 'Код из письма';
+
+  @override
   String get telegramCodeField => 'Код входа';
 
   @override
@@ -6659,6 +6665,18 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramDownloads => 'Загрузки';
 
   @override
+  String get telegramAnonymousPoll => 'Анонимный опрос';
+
+  @override
+  String get telegramPublicPoll => 'Открытый опрос';
+
+  @override
+  String get telegramQuiz => 'Викторина';
+
+  @override
+  String get telegramPollReadOnly => 'Только просмотр';
+
+  @override
   String get telegramComments => 'Комментарии';
 
   @override
@@ -6672,6 +6690,18 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get telegramLatestMessages => 'К последним сообщениям';
+
+  @override
+  String get telegramOriginalMessage => 'Исходное сообщение';
+
+  @override
+  String get telegramShowContext => 'Показать соседние сообщения';
+
+  @override
+  String get telegramOlderContext => 'Более ранние сообщения';
+
+  @override
+  String get telegramNewerContext => 'Более новые сообщения';
 
   @override
   String get telegramEarlierMessages => 'Более ранние сообщения';

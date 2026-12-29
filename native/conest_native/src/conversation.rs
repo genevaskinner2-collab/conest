@@ -356,3 +356,42 @@ pub extern "C" fn conest_group_projection_v1(
         AppendOrdered => 4,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_compose_v1(stage: u8, flags: u16) -> i32 {
+    use conest_core::conversation::{Compose::*, compose};
+    match compose(stage, flags) {
+        Some(Ignore) => 0,
+        Some(Reject) => 1,
+        Some(Save) => 2,
+        Some(Hold) => 3,
+        Some(Send) => 4,
+        Some(Retry) => 5,
+        Some(Cancel) => 6,
+        Some(CancelFile) => 7,
+        Some(NotPending) => 8,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_notification_action_v1(
+    kind: u8,
+    flags: u16,
+    queued: u8,
+    preview: u8,
+) -> i32 {
+    use conest_core::conversation::{NoticeAction::*, notice_action};
+    match notice_action(kind, flags, queued, preview) {
+        Some(Ignore) => 0,
+        Some(Queue) => 1,
+        Some(Mark) => 2,
+        Some(Reply) => 3,
+        Some(Answer) => 4,
+        Some(Decline) => 5,
+        Some(FailedHidden) => 6,
+        Some(FailedSender) => 7,
+        Some(FailedFull) => 8,
+        None => -1,
+    }
+}

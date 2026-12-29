@@ -73,6 +73,7 @@ import 'src/ui/internet_transports.dart';
 import 'src/network_errors.dart';
 import 'src/messenger_controller.dart';
 import 'src/models.dart';
+import 'src/group_history_pages.dart';
 import 'src/network_monitor.dart';
 import 'src/platform_bridge.dart';
 import 'src/qr_scan_screen.dart';
@@ -10513,63 +10514,83 @@ mixin _ChatSelection<T extends StatefulWidget> on State<T> {
 }
 
 class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_GroupChatPanel> {
-  String? _historyCursor;
-  bool _loadingHistory = false;
-  bool _historyExhausted = false;
+  final _historyPages = GroupHistoryPages();
+  bool get _loadingHistory => _historyPages.loading;
+  bool get _historyExhausted => _historyPages.exhausted;
+  Object get _historyScope => (
+    controller,
+    group.groupId,
+    group.membershipVersion,
+    controller.groupHistoryPageRevision(group.groupId),
+  );
 
-  ({String id, double top})? _captureScrollAnchor() {
-    ({String id, double top})? anchor;
+  ({String id, double top, double pixels})? _captureScrollAnchor() {
+    if (!_scrollController.hasClients) return null;
+    final pixels = _scrollController.position.pixels;
+    ({String id, double top, double pixels})? anchor;
     for (final row in _rows.visible(_messageListKey)) {
       if (anchor == null || row.top < anchor.top) {
-        anchor = (id: row.message.id, top: row.top);
+        anchor = (id: row.message.id, top: row.top, pixels: pixels);
       }
     }
     return anchor;
   }
 
-  void _restoreScrollAnchor(({String id, double top})? anchor) {
+  void _restoreScrollAnchor(
+    GroupPageRequest request,
+    ({String id, double top, double pixels})? anchor,
+  ) {
     if (anchor == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
+      if (!mounted ||
+          !_scrollController.hasClients ||
+          !_historyPages.current(request, _historyScope)) {
+        return;
+      }
       final box =
           _rows.keys[anchor.id]?.currentContext?.findRenderObject()
               as RenderBox?;
-      if (box == null || !box.attached) return;
-      final currentTop = box.localToGlobal(Offset.zero).dy;
-      final delta = currentTop - anchor.top;
-      if (delta.abs() < 0.5) return;
+      if (box == null || !box.attached || !box.hasSize) return;
       final position = _scrollController.position;
-      final target = (position.pixels + delta).clamp(
-        position.minScrollExtent,
-        position.maxScrollExtent,
+      final target = groupHistoryAnchor(
+        startPixels: anchor.pixels,
+        pixels: position.pixels,
+        top: box.localToGlobal(Offset.zero).dy,
+        previousTop: anchor.top,
+        min: position.minScrollExtent,
+        max: position.maxScrollExtent,
       );
-      _scrollController.jumpTo(target.toDouble());
+      if (target != null) _scrollController.jumpTo(target);
     });
   }
 
   Future<void> _loadOlderHistory() async {
-    if (_loadingHistory || _historyExhausted) return;
-    final requestedGroup = group.groupId;
+    final request = _historyPages.start(_historyScope);
+    if (request == null) return;
     final anchor = _captureScrollAnchor();
-    setState(() => _loadingHistory = true);
+    setState(() {});
     try {
       final next = await controller.loadOlderGroupHistory(
-        requestedGroup,
-        beforeEventId: _historyCursor,
+        group.groupId,
+        beforeEventId: request.before,
       );
-      if (!mounted || group.groupId != requestedGroup) return;
+      if (!mounted) return;
       setState(() {
-        _historyCursor = next;
-        _historyExhausted = next == null;
+        if (_historyPages.finish(request, _historyScope, next: next)) {
+          _restoreScrollAnchor(request, anchor);
+        }
       });
-      _restoreScrollAnchor(anchor);
     } catch (error) {
-      if (mounted) {
+      if (!mounted) return;
+      final live = _historyPages.finish(
+        request,
+        _historyScope,
+        next: null,
+        failed: true,
+      );
+      setState(() {});
+      if (live) {
         controller.setStatus('Could not load older group history: $error');
-      }
-    } finally {
-      if (mounted && group.groupId == requestedGroup) {
-        setState(() => _loadingHistory = false);
       }
     }
   }
@@ -11060,12 +11081,10 @@ class _GroupChatPanelState extends State<_GroupChatPanel> with _ChatSelection<_G
   @override
   void didUpdateWidget(covariant _GroupChatPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _historyPages.bind(_historyScope);
     if (oldWidget.group.groupId != widget.group.groupId ||
         !identical(oldWidget.controller, widget.controller)) {
       _resetSelection();
-      _historyCursor = null;
-      _loadingHistory = false;
-      _historyExhausted = false;
       controller.requestGroupHistoryCatchUp(group.groupId);
       _rows.clear();
       _searchGeneration++;

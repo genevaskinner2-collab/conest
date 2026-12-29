@@ -11,6 +11,33 @@ import 'models.dart';
 import 'relay_v2/frames.dart';
 import 'relay_v2/session_server.dart';
 
+const String lanLobbyMailboxId = 'lan-lobby-v1';
+
+/// Keep the public nearby chat on local links. Fetch, leases and session
+/// subscriptions check the same source rule as the rapid receive callback.
+bool localRelayAllowsMailbox(
+  String peer,
+  String mailbox, {
+  RelayEnvelope? store,
+}) {
+  final lobby = mailbox == lanLobbyMailboxId;
+  if (store != null &&
+      (lobby != (store.recipientDeviceId == lanLobbyMailboxId) ||
+          lobby != (store.kind == 'lan_lobby_message'))) {
+    return false;
+  }
+  if (!lobby || isLocalNetworkAddress(peer)) return true;
+  // Dual-stack listeners can present an IPv4 peer as ::ffff:a.b.c.d.
+  final raw = InternetAddress.tryParse(peer)?.rawAddress;
+  if (raw == null || raw.length != 16 || raw[10] != 255 || raw[11] != 255) {
+    return false;
+  }
+  for (var i = 0; i < 10; i++) {
+    if (raw[i] != 0) return false;
+  }
+  return isLocalNetworkAddress(raw.skip(12).join('.'));
+}
+
 const int _defaultMaxQueuePerMailbox = 512;
 const int _defaultMaxFetchLimit = 128;
 const int _defaultMaxEnvelopeBytes = 256 * 1024;
@@ -592,12 +619,20 @@ class LocalRelayNode {
     }
     final action = request['action'] as String?;
     try {
+      if (action != 'store' &&
+          request['recipient_device_id'] == lanLobbyMailboxId &&
+          !localRelayAllowsMailbox(peer, lanLobbyMailboxId)) {
+        throw ArgumentError('LAN lobby needs a local connection.');
+      }
       switch (action) {
         case 'store':
           final recipientDeviceId = request['recipient_device_id'] as String;
           final envelope = RelayEnvelope.fromJson(
             request['envelope'] as Map<String, dynamic>,
           );
+          if (!localRelayAllowsMailbox(peer, recipientDeviceId, store: envelope)) {
+            throw ArgumentError('LAN lobby needs a matching local mailbox.');
+          }
           _storingPeer = peer;
           try {
             _store(recipientDeviceId, envelope);
@@ -771,23 +806,27 @@ class LocalRelayNode {
     _LocalRelayIdentity identity,
   ) async {
     _sessionsServed++;
+    final peer = socket.remoteAddress.address;
     final server = RelaySessionServer(
       staticKeyPair: identity.noise,
       maxFramePayload: maxLineBytes + 4096,
-      onRequest: (request) async =>
-          _handleRequest(request, peer: socket.remoteAddress.address),
-      onSubscribe: _subscribeLocal,
+      onRequest: (request) async => _handleRequest(request, peer: peer),
+      onSubscribe: (mailboxes, request) => _subscribeLocal(peer, mailboxes, request),
     );
     await server.serve(input: incoming, write: socket.add, flush: socket.flush);
   }
 
   Stream<Map<String, dynamic>> _subscribeLocal(
+    String peer,
     List<String> mailboxes,
     Map<String, dynamic> request,
   ) {
     try {
       for (final mailbox in mailboxes) {
         _validateMailboxId(mailbox);
+        if (!localRelayAllowsMailbox(peer, mailbox)) {
+          throw ArgumentError('LAN lobby needs a local connection.');
+        }
       }
     } on ArgumentError catch (error) {
       return Stream.error(StateError(error.message.toString()));

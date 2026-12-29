@@ -6390,6 +6390,12 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramPhoneField => 'شماره تلفن (+…)';
 
   @override
+  String get telegramEmailField => 'ایمیل ورود به تلگرام';
+
+  @override
+  String get telegramEmailCodeField => 'کد ارسال‌شده با ایمیل';
+
+  @override
   String get telegramCodeField => 'کد ورود';
 
   @override
@@ -6527,6 +6533,18 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramDownloads => 'دانلودها';
 
   @override
+  String get telegramAnonymousPoll => 'نظرسنجی ناشناس';
+
+  @override
+  String get telegramPublicPoll => 'نظرسنجی عمومی';
+
+  @override
+  String get telegramQuiz => 'آزمون';
+
+  @override
+  String get telegramPollReadOnly => 'فقط برای مشاهده';
+
+  @override
   String get telegramComments => 'دیدگاه‌ها';
 
   @override
@@ -6540,6 +6558,18 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get telegramLatestMessages => 'رفتن به آخرین پیام‌ها';
+
+  @override
+  String get telegramOriginalMessage => 'پیام اصلی';
+
+  @override
+  String get telegramShowContext => 'نمایش پیام‌های قبل و بعد';
+
+  @override
+  String get telegramOlderContext => 'پیام‌های قدیمی‌تر';
+
+  @override
+  String get telegramNewerContext => 'پیام‌های جدیدتر';
 
   @override
   String get telegramEarlierMessages => 'پیام‌های قبلی';

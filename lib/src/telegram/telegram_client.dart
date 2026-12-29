@@ -14,13 +14,16 @@ import 'telegram_members.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
 import 'telegram_policy.dart';
+import 'telegram_poll.dart';
 import 'telegram_reactions.dart';
 import 'telegram_search.dart';
 import 'telegram_unread.dart';
 import 'telegram_video.dart';
 import 'telegram_voice.dart';
 
+part 'telegram_ballot.dart';
 part 'telegram_comment_reply.dart';
+part 'telegram_context.dart';
 part 'telegram_creation.dart';
 part 'telegram_directory.dart';
 part 'telegram_discussion.dart';
@@ -31,6 +34,8 @@ enum TgAuth {
   /// Not started, or TDLib is starting.
   starting,
   waitPhone,
+  waitEmail,
+  waitEmailCode,
   waitCode,
   waitPassword,
 
@@ -160,7 +165,18 @@ class TelegramClient extends ChangeNotifier {
   /// The tg://login link for the QR code while [auth] is waitQr.
   String? qrLink;
 
-  /// Why the last sign-in step failed, in Telegram's words.
+  /// Identifies the current prompt even when TDLib replaces one code with
+  /// another. QR refreshes must not interrupt manual phone entry.
+  int? get challengeRevision => switch (auth) {
+    TgAuth.waitPhone ||
+    TgAuth.waitEmail ||
+    TgAuth.waitEmailCode ||
+    TgAuth.waitCode ||
+    TgAuth.waitPassword => _startupGeneration,
+    _ => null,
+  };
+
+  /// Only fixed provider error names are safe to retain or render.
   String? authError;
   TelegramBridgeLogin? _resumingLogin;
   TelegramBridgeLogin? _login;
@@ -221,6 +237,7 @@ class TelegramClient extends ChangeNotifier {
 
   final _retrying = <(TelegramBridgeLogin, int, int)>{};
   final _changing = <(TelegramBridgeLogin, int, int)>{};
+  final _answering = <(TelegramBridgeLogin, int)>{};
   final _draftChanges = StreamController<int>.broadcast(sync: true);
 
   /// Notify only open composers. Typing does not refresh the chat list,
@@ -637,11 +654,22 @@ class TelegramClient extends ChangeNotifier {
     try {
       await engine.send(request);
     } on TdError catch (error) {
+      final reason = switch (error.message) {
+        'PHONE_NUMBER_INVALID' ||
+        'PHONE_NUMBER_BANNED' ||
+        'PHONE_CODE_INVALID' ||
+        'PHONE_CODE_EXPIRED' ||
+        'EMAIL_INVALID' ||
+        'EMAIL_CODE_INVALID' ||
+        'EMAIL_CODE_EXPIRED' ||
+        'PASSWORD_HASH_INVALID' => error.message,
+        _ => null,
+      };
       if (!_closed && generation == _startupGeneration) {
-        authError = error.message;
+        authError = reason;
         notifyListeners();
       }
-      rethrow;
+      throw TdError(error.code, reason ?? 'SIGN_IN_FAILED');
     }
   }
 
@@ -649,6 +677,26 @@ class TelegramClient extends ChangeNotifier {
     '@type': 'setAuthenticationPhoneNumber',
     'phone_number': phone.trim(),
   });
+
+  Future<void> submitEmail(int revision, String address) async {
+    if (auth != TgAuth.waitEmail || revision != challengeRevision) {
+      throw StateError('Telegram sign-in changed. Please retry.');
+    }
+    await _authStep({
+      '@type': 'setAuthenticationEmailAddress',
+      'email_address': address.trim(),
+    });
+  }
+
+  Future<void> submitEmailCode(int revision, String code) async {
+    if (auth != TgAuth.waitEmailCode || revision != challengeRevision) {
+      throw StateError('Telegram sign-in changed. Please retry.');
+    }
+    await _authStep({
+      '@type': 'checkAuthenticationEmailCode',
+      'code': {'@type': 'emailAddressAuthenticationCode', 'code': code.trim()},
+    });
+  }
 
   Future<void> submitCode(String code) =>
       _authStep({'@type': 'checkAuthenticationCode', 'code': code.trim()});
@@ -854,22 +902,29 @@ class TelegramClient extends ChangeNotifier {
             message <= 0) {
           return;
         }
-        bool unheard(TgMessage row) =>
-            row.content.kind == TgContentKind.voice &&
+        bool unopened(TgMessage row) =>
+            (row.content.kind == TgContentKind.voice ||
+                row.content.kind == TgContentKind.videoNote) &&
             !row.selfDestruct &&
-            row.content.listened != true;
+            !row.content.secret &&
+            row.content.noteOpened != true;
         _changeMessage(
           chat,
           message,
-          (row) => unheard(row)
+          (row) => unopened(row)
               ? row.copyWith(
                   content: row.content.withFile(
                     row.content.file,
-                    listened: true,
+                    listened: row.content.kind == TgContentKind.voice
+                        ? true
+                        : null,
+                    viewed: row.content.kind == TgContentKind.videoNote
+                        ? true
+                        : null,
                   ),
                 )
               : row,
-          previewIf: unheard,
+          previewIf: unopened,
         );
       case 'updateMessageContent':
         final chat = tdDecimalInt(update['chat_id']);
@@ -1070,6 +1125,10 @@ class TelegramClient extends ChangeNotifier {
       case 'authorizationStateWaitOtherDeviceConfirmation':
         qrLink = tdText(fields['link'], 512);
         _set(TgAuth.waitQr);
+      case 'authorizationStateWaitEmailAddress':
+        _set(TgAuth.waitEmail);
+      case 'authorizationStateWaitEmailCode':
+        _set(TgAuth.waitEmailCode);
       case 'authorizationStateWaitCode':
         _set(TgAuth.waitCode);
       case 'authorizationStateWaitPassword':
@@ -2695,22 +2754,28 @@ class TelegramClient extends ChangeNotifier {
       _opened(target, TgContentKind.photo);
 
   Future<void> videoOpened(TgMessage target) =>
-      _opened(target, TgContentKind.video);
+      target.content.kind == TgContentKind.videoNote
+      ? _noteOpened(target, TgContentKind.videoNote)
+      : _opened(target, TgContentKind.video);
 
   Future<void> audioListened(TgMessage target) =>
       _opened(target, TgContentKind.audio);
 
-  Future<void> voiceListened(TgMessage target) async {
+  Future<void> voiceListened(TgMessage target) =>
+      _noteOpened(target, TgContentKind.voice);
+
+  Future<void> _noteOpened(TgMessage target, TgContentKind kind) async {
     if (target.outgoing ||
-        target.content.listened != false ||
-        visibleMessage(target.chatId, target.id)?.content.listened != false) {
+        target.content.noteOpened != false ||
+        visibleMessage(target.chatId, target.id)?.content.noteOpened != false) {
       return;
     }
-    await _opened(target, TgContentKind.voice);
+    await _opened(target, kind);
   }
 
   Future<void> _opened(TgMessage target, TgContentKind kind) async {
     if (target.content.kind != kind ||
+        target.content.secret ||
         target.selfDestruct ||
         target.scheduled ||
         target.sendState != TgSendState.sent ||
@@ -2998,6 +3063,7 @@ class TelegramEarlierHistory {
   final bool searching;
   final TelegramHistoryFilter? filter;
   final _TelegramDiscussion? _discussion;
+  TelegramMessageContext? _context;
   bool get comments => _discussion != null;
   bool get showCommentComposer => _discussion?._ready == true && current;
   bool get canComposeComment =>
@@ -3086,6 +3152,7 @@ class TelegramEarlierHistory {
   void close() {
     if (!identical(client._earlier, this)) return;
     client._earlier = null;
+    _context?.close();
     if (comments) {
       client.removeListener(_checkSource);
       _discussion?._submitting?._finish(TelegramDelivery.invalid);
@@ -3141,7 +3208,9 @@ class TelegramEarlierHistory {
   /// A false result means no page was accepted. An empty successful reply
   /// stops this direction without claiming the server's history is exhausted.
   Future<bool> load({required bool Function() stillCurrent}) async {
-    if (!canContinue || client._earlierPending) return false;
+    if (!canContinue || _context != null || client._earlierPending) {
+      return false;
+    }
     _busy = true;
     client._earlierPending = true;
     try {

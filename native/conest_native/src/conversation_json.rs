@@ -53,3 +53,37 @@ mod tests {
         }
     }
 }
+
+/// # Safety
+/// Caller provides a bounded aligned UTF-16 input and a disjoint exclusive
+/// initialized output for this call. No field or pointer escapes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_lobby_json_v1(
+    input: *const u16,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    use conest_core::conversation_json::{LOBBY_LIMIT, lobby_json};
+    if input.is_null()
+        || !input.is_aligned()
+        || !(1..=LOBBY_LIMIT).contains(&count)
+        || output.is_null()
+        || !(1..=LOBBY_LIMIT).contains(&capacity)
+    {
+        return 0;
+    }
+    // SAFETY: disjoint caller buffers are borrowed only during encoding.
+    unsafe {
+        lobby_json(
+            std::slice::from_raw_parts(input, count),
+            std::slice::from_raw_parts_mut(output, capacity),
+        )
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_lobby_accept_v1(stage: u8, bits: u8, bytes: usize) -> i32 {
+    conest_core::conversation_json::lobby_accept(stage, bits, bytes).map_or(-1, i32::from)
+}

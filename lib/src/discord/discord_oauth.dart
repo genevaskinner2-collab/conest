@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
 
+import '../native_library.dart';
 import 'discord_directory.dart';
 
+part 'discord_http.dart';
 part 'discord_sessions.dart';
 
 typedef DiscordBrowser = Future<void> Function(Uri url);
@@ -136,6 +141,8 @@ final class _OAuthConnection
 
   final bool Function()? _allowed;
   HttpClient? _client;
+  _DiscordHttp? _http;
+  bool _transportChosen = false;
   HttpClient _transport() => _client ??= (HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..userAgent = 'Conest (https://github.com/glitch-228/conest, OAuth2)');
@@ -197,6 +204,8 @@ final class _OAuthConnection
     if (waiting != null && !waiting.isCompleted) {
       waiting.completeError(DiscordSignInError.cancelled);
     }
+    _http?.close();
+    _http = null;
     _client?.close(force: true);
     _client = null;
     final server = _listener;
@@ -368,11 +377,12 @@ final class _OAuthConnection
     }
   }
 
-  Future<void> _exchange(Map<String, String> form) async {
+  Future<void> _exchange(Map<String, String> form, String? expected) async {
     final started = _clock.elapsed;
     final body = await _request(
       '/api/oauth2/token',
       form: {'client_id': _application!, ...form},
+      expected: expected,
     );
     _check();
     if (body is! Map) throw DiscordSignInError.invalid;
@@ -383,8 +393,9 @@ final class _OAuthConnection
     final duration = body['expires_in'];
     if (type is! String ||
         scope is! String ||
-        token is! String ||
-        !_validToken(token) ||
+        (_http == null
+            ? token is! String || !_validToken(token)
+            : token != null) ||
         (refresh != null && (refresh is! String || !_validToken(refresh))) ||
         duration is! int) {
       throw DiscordSignInError.invalid;
@@ -397,7 +408,7 @@ final class _OAuthConnection
     );
     clearMemberships();
     _grant = grant;
-    _access = token;
+    _access = token as String?;
     // An issuer may keep the existing refresh grant instead of rotating it.
     _refresh = (refresh ?? form['refresh_token']) as String?;
     _renewAt = started + grant.renewAfter;
@@ -433,7 +444,7 @@ final class _OAuthConnection
       await _exchange({
         'grant_type': kind,
         if (proof != null) ...proof else 'refresh_token': _refresh!,
-      });
+      }, expected);
     }
     Object? user;
     if (plan.identify case final path?) {
@@ -518,8 +529,55 @@ final class _OAuthConnection
     String path, {
     Map<String, String>? form,
     Map<String, String>? query,
+    String? expected,
   }) async {
     _check();
+    if (!_transportChosen) {
+      // Preserve configured application HTTP overrides and keep one
+      // transport for the entire browser grant, including renewal.
+      if (DiscordDirectory.features.nativeHttp &&
+          HttpOverrides.current == null) {
+        _http = _DiscordHttp();
+      }
+      _transportChosen = true;
+    }
+    if (_http case final http?) {
+      final Map<String, dynamic> response;
+      try {
+        response = await http
+            .send({
+              'path': path,
+              if (form != null) ...{
+                'form': form,
+                'connections': _requestedConnections,
+                'expected': expected,
+              },
+            })
+            .timeout(const Duration(seconds: 30));
+      } on TimeoutException {
+        close();
+        throw DiscordSignInError.timeout;
+      } catch (_) {
+        close();
+        throw DiscordSignInError.invalid;
+      }
+      _check();
+      if (response['error'] case final String error) {
+        final reason = DiscordSignInError.values.byName(error);
+        if (reason == DiscordSignInError.rateLimited) {
+          _retryAt =
+              _clock.elapsed + Duration(seconds: response['seconds'] as int);
+        } else if (reason == DiscordSignInError.timeout) {
+          if (form == null && _directory != null) {
+            throw DiscordSignInError.readTimeout;
+          }
+          close();
+        }
+        throw reason;
+      }
+      if (!response.containsKey('ok')) throw DiscordSignInError.invalid;
+      return response['ok'];
+    }
     final transport = _transport();
     void current() {
       if (!identical(transport, _client)) throw DiscordSignInError.cancelled;

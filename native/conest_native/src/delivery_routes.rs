@@ -142,3 +142,27 @@ pub unsafe extern "C" fn conest_relay_preference_v1(
 pub extern "C" fn conest_relay_refusal_v1(previous_seconds: u32, overlapping: u8) -> u32 {
     conest_core::delivery_routes::relay_refusal(previous_seconds, overlapping != 0)
 }
+
+/// # Safety
+/// Caller provides count aligned observations and a disjoint count-item
+/// result buffer, each valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_probe_order_v1(
+    rows: *const conest_core::delivery_routes::Probe,
+    count: usize,
+    invite: u8,
+    out: *mut u16,
+) -> i32 {
+    if count > LIMIT
+        || invite > 1
+        || rows.is_null()
+        || out.is_null()
+        || !rows.is_aligned()
+        || !out.is_aligned()
+    {
+        return -1;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(rows, count) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, count) };
+    conest_core::delivery_routes::rank_probes(rows, invite != 0, out).map_or(-1, |n| n as i32)
+}

@@ -10282,6 +10282,18 @@ abstract class AppLocalizations {
   /// **'Phone number (+…)'**
   String get telegramPhoneField;
 
+  /// Email address requested by Telegram during sign-in.
+  ///
+  /// In en, this message translates to:
+  /// **'Email for Telegram sign-in'**
+  String get telegramEmailField;
+
+  /// Code sent to the user by email during Telegram sign-in.
+  ///
+  /// In en, this message translates to:
+  /// **'Code sent by email'**
+  String get telegramEmailCodeField;
+
   /// Telegram sign-in: login code field.
   ///
   /// In en, this message translates to:
@@ -10528,6 +10540,30 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Title of an anonymous Telegram poll.
+  ///
+  /// In en, this message translates to:
+  /// **'Anonymous poll'**
+  String get telegramAnonymousPoll;
+
+  /// Title of a Telegram poll where votes are public.
+  ///
+  /// In en, this message translates to:
+  /// **'Public poll'**
+  String get telegramPublicPoll;
+
+  /// Title of a quiz in a Telegram conversation.
+  ///
+  /// In en, this message translates to:
+  /// **'Quiz'**
+  String get telegramQuiz;
+
+  /// Voting is unavailable for this Telegram poll.
+  ///
+  /// In en, this message translates to:
+  /// **'View only'**
+  String get telegramPollReadOnly;
+
   /// Open the discussion of a Telegram channel post.
   ///
   /// In en, this message translates to:
@@ -10557,6 +10593,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Go to latest messages'**
   String get telegramLatestMessages;
+
+  /// Open the original Telegram message referenced by a reply.
+  ///
+  /// In en, this message translates to:
+  /// **'Original message'**
+  String get telegramOriginalMessage;
+
+  /// Show messages before and after the selected Telegram message.
+  ///
+  /// In en, this message translates to:
+  /// **'Show surrounding messages'**
+  String get telegramShowContext;
+
+  /// Move to older messages around the selected Telegram message.
+  ///
+  /// In en, this message translates to:
+  /// **'Older messages'**
+  String get telegramOlderContext;
+
+  /// Move to newer messages around the selected Telegram message.
+  ///
+  /// In en, this message translates to:
+  /// **'Newer messages'**
+  String get telegramNewerContext;
 
   /// Open a read-only page of older Telegram messages.
   ///

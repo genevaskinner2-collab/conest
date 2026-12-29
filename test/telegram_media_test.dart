@@ -5,6 +5,7 @@ import 'package:conest/src/telegram/telegram_api_keys.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_delivery.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
+import 'package:conest/src/telegram/telegram_search.dart';
 import 'package:conest/src/telegram/telegram_video.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -301,6 +302,90 @@ void main() {
         }
       },
     );
+
+    const videoNote = {
+      '@type': 'messageVideoNote',
+      'is_viewed': false,
+      'is_secret': false,
+      'video_note': {
+        '@type': 'videoNote',
+        'video': {
+          'id': 64,
+          'size': 3000,
+          'local': {
+            'is_downloading_completed': true,
+            'path': '/fixtures/video-note.mp4',
+          },
+        },
+      },
+    };
+
+    test('video notes hide secret, unknown and expiring files', () {
+      for (final secret in [true, null, 'false', 0]) {
+        final content = TgContent.parse({...videoNote, 'is_secret': secret});
+        expect(content.file, isNull);
+        expect(content.secret, isTrue);
+      }
+      final target = TgMessage.parse({
+        ...FakeTdEngine.message(id: 9, chatId: 2, content: videoNote),
+        'self_destruct_type': {'@type': 'messageSelfDestructTypeImmediately'},
+      })!;
+      expect(target.content.file, isNull);
+      expect(
+        target.copyWith(content: TgContent.parse(videoNote)).content.file,
+        isNull,
+      );
+    });
+
+    test('video notes use local playback and exact viewed updates', () async {
+      engine.emit({
+        '@type': 'updateNewMessage',
+        'message': FakeTdEngine.message(id: 9, chatId: 2, content: videoNote),
+      });
+      await Future<void>.delayed(Duration.zero);
+      final chat = client.chats[2]!..hasProtectedContent = true;
+      final target = client.visibleMessage(2, 9)!;
+      expect(target.content.kind, TgContentKind.videoNote);
+      expect(target.content.file?.id, 64);
+      expect(target.content.viewed, isFalse);
+      expect(target.content.supportsCaption, isFalse);
+      expect(chat.access(target).fetch, isFalse);
+      final access = chat.access(target, videoViewer: true);
+      expect(access.fetch, isTrue);
+      expect(access.external, isFalse);
+      expect(access.forward, isFalse);
+      final found = <TgMessage>[];
+      TelegramSearch.append(
+        found,
+        client.messagesOf(2),
+        '',
+        TelegramSearchFilter.videos,
+      );
+      expect(found.single.id, 9);
+      final opened = engine.requests.where(
+        (r) => r['@type'] == 'openMessageContent',
+      );
+      expect(opened, isEmpty);
+      await client.videoOpened(target);
+      expect(opened.single, {
+        '@type': 'openMessageContent',
+        'chat_id': 2,
+        'message_id': 9,
+      });
+      engine.emit({
+        '@type': 'updateMessageContentOpened',
+        'chat_id': 2,
+        'message_id': 9,
+      });
+      await Future<void>.delayed(Duration.zero);
+      final updated = client.visibleMessage(2, 9)!;
+      expect(updated.content.viewed, isTrue);
+      expect(updated.content.listened, isNull);
+      expect(client.hasCurrentTarget(target), isTrue);
+      await client.videoOpened(target);
+      await client.videoOpened(updated);
+      expect(opened, hasLength(1));
+    });
 
     test('secret and self-destructing videos expose no download', () {
       final ordinary = {

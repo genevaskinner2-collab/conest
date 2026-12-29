@@ -487,3 +487,115 @@ mod relay_score_tests {
         assert_eq!(relay_refusal(120, false), 120);
     }
 }
+
+/// Fresh probes rank by availability, then path class, then smoothed
+/// latency. An invitation has two relay slots. The configured tier takes
+/// precedence, hidden protocols are excluded, then health and protocol
+/// preference apply. The adapter supplies the final label tie order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Probe {
+    pub kind: i64,
+    pub available: i64,
+    pub latency_us: i64,
+    pub protocol: i64,
+    pub configured: i64,
+}
+
+pub fn rank_probes(rows: &[Probe], invitation: bool, out: &mut [u16]) -> Option<usize> {
+    if rows.len() > LIMIT || out.len() < rows.len() {
+        return None;
+    }
+    let mut used = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        if !(0..=2).contains(&row.kind)
+            || !(0..=5).contains(&row.protocol)
+            || !(0..=1).contains(&row.available)
+            || !(0..=1).contains(&row.configured)
+        {
+            return None;
+        }
+        if invitation && (row.kind != RELAY || row.protocol >= 4) {
+            continue;
+        }
+        out[used] = i as u16;
+        used += 1;
+    }
+    if invitation {
+        let rank = |i: &u16| {
+            let row = rows[*i as usize];
+            let protocol = [0, 1, 3, 2][row.protocol as usize];
+            (
+                1 - row.configured,
+                1 - row.available,
+                row.latency_us,
+                protocol,
+                *i,
+            )
+        };
+        // Linear time for two slots, even with many distinct contacts.
+        if used > 2 {
+            out[..used].select_nth_unstable_by_key(2, rank);
+            used = 2;
+        }
+        out[..used].sort_unstable_by_key(rank);
+    } else {
+        out[..used].sort_unstable_by_key(|i| {
+            let row = rows[*i as usize];
+            (1 - row.available, row.kind, row.latency_us, *i)
+        });
+    }
+    Some(used)
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn invite_keeps_configured_and_never_advertises_private_paths() {
+        let relay = Probe {
+            kind: RELAY,
+            available: 1,
+            latency_us: 4,
+            protocol: 0,
+            configured: 0,
+        };
+        let mut out = [0; 7];
+        let mut rows = [
+            Probe {
+                protocol: 4,
+                configured: 1,
+                ..relay
+            },
+            Probe {
+                protocol: 5,
+                configured: 1,
+                ..relay
+            },
+            Probe {
+                available: 0,
+                configured: 1,
+                ..relay
+            },
+            Probe {
+                protocol: 2,
+                ..relay
+            },
+            Probe {
+                protocol: 3,
+                ..relay
+            },
+            Probe { kind: 1, ..relay },
+            Probe { kind: 0, ..relay },
+        ];
+        assert_eq!(rank_probes(&rows, true, &mut out), Some(2));
+        assert_eq!(&out[..2], &[2, 4]);
+        assert_eq!(rank_probes(&rows, false, &mut out), Some(7));
+        assert_eq!(out, [6, 5, 0, 1, 3, 4, 2]);
+        rows[0].protocol = 1;
+        assert_eq!(rank_probes(&rows, true, &mut out), Some(2));
+        assert_eq!(&out[..2], &[0, 2]);
+        rows[2].kind = -1;
+        assert!(rank_probes(&rows, false, &mut out).is_none());
+    }
+}

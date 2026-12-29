@@ -49,6 +49,9 @@ class _Native extends FakeMatrixNative {
   final commands = <Map<String, Object?>>[];
   bool privateRooms = false;
   bool reviewedLeave = false;
+  bool roomMembers = false;
+  bool recentHistory = false;
+  final memberSearches = <String>[];
   bool localDrafts = false;
   final draftWrites = <Map<String, Object?>>[];
   final transactions = <String>[];
@@ -77,7 +80,12 @@ class _Native extends FakeMatrixNative {
       return {};
     }
     if (op == 'start_sync' &&
-        (messageCommands || privateRooms || localDrafts || reviewedLeave)) {
+        (messageCommands ||
+            privateRooms ||
+            localDrafts ||
+            reviewedLeave ||
+            recentHistory ||
+            roomMembers)) {
       ops.add(op);
       return {
         if (messageCommands) 'messageCommands': 1,
@@ -85,6 +93,45 @@ class _Native extends FakeMatrixNative {
         if (privateRooms) 'privateRooms': 1,
         if (localDrafts) 'localDrafts': 1,
         if (reviewedLeave) 'reviewedLeave': 1,
+        if (roomMembers) 'roomMembers': 1,
+        if (recentHistory) 'recentHistory': 1,
+      };
+    }
+    if (op == 'recent_history') {
+      ops.add(op);
+      return {
+        'owner': '@alice:fake.test',
+        'roomId': parameters['roomId'],
+        'membership': r'$join',
+        'events': [
+          {
+            ..._message,
+            'event_id': r'$recent',
+            'content': {'msgtype': 'm.text', 'body': 'Cached only'},
+          },
+        ],
+      };
+    }
+    if (op == 'clear_recent_history') {
+      ops.add(op);
+      return {'cleared': parameters['roomId']};
+    }
+    if (op == 'room_members') {
+      ops.add(op);
+      final query = parameters['query'] as String;
+      memberSearches.add(query);
+      return {
+        'owner': '@alice:fake.test',
+        'roomId': parameters['roomId'],
+        'membership': r'$join',
+        'partial': true,
+        'known': 2,
+        'rows': [
+          if ('@alice:fake.test'.contains(query))
+            {'userId': '@alice:fake.test', 'name': 'Alice'},
+          if ('@bob:test'.contains(query))
+            {'userId': '@bob:test', 'name': 'Bob', 'power': 10},
+        ],
       };
     }
     if (op == 'review_leave') {
@@ -215,6 +262,107 @@ void main() {
     expect(text(), 'Matrix');
     expect(native.ops, isNot(contains('typing_notice')));
   });
+
+  testWidgets(
+    'Matrix member search and identity checks retire with the reviewed chat',
+    (tester) async {
+      final native = _Native()
+        ..roomMembers = true
+        ..rooms = [
+          _joined,
+          {
+            ..._other,
+            'encrypted': true,
+            'members': 2,
+            'direct': true,
+            'directTargets': ['@bob:test'],
+          },
+        ]
+        ..crossSigningUsers.add('@bob:test');
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      await tester.tap(key('matrix-room-details'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('matrix-members'));
+      await tester.pumpAndSettle();
+      expect(key('matrix-member-@alice:fake.test'), findsOneWidget);
+      expect(find.text('Partial list · 2 synced'), findsOneWidget);
+      await tester.enterText(key('matrix-member-search'), 'bob');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(native.memberSearches, ['', 'bob']);
+      expect(key('matrix-member-@alice:fake.test'), findsNothing);
+      await tester.tap(key('matrix-member-@bob:test'));
+      await tester.pumpAndSettle();
+      expect(find.text('Power level · 10'), findsOneWidget);
+      expect(native.ops, isNot(contains('user_verified')));
+      await tester.tap(key('matrix-member-check'));
+      await tester.pumpAndSettle();
+      expect(find.text(_otherId), findsOneWidget);
+      final verify = tester
+          .widget<FilledButton>(key('matrix-member-verify'))
+          .onPressed!;
+      expect(native.verificationsStarted, isEmpty);
+      native.rooms = [_joined];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      expect(key('matrix-member-verify'), findsNothing);
+      verify();
+      await tester.pumpAndSettle();
+      expect(native.verificationsStarted, isEmpty);
+      expect(native.ops, isNot(contains('create_dm')));
+      native.rooms = [];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      expect(key('matrix-member-check'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Matrix recent messages are read-only and retire on live redaction',
+    (tester) async {
+      final native = _Native()..recentHistory = true;
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      await tester.tap(key('matrix-room-details'));
+      await tester.pumpAndSettle();
+      await tester.tap(key('matrix-recent-history'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cached only'), findsOneWidget);
+      expect(native.reads, isEmpty);
+      expect(client.timeline(_roomId).isEmpty, isTrue);
+      await tester.tap(key('matrix-history-clear'));
+      await tester.pumpAndSettle();
+      final stale = tester
+          .widget<FilledButton>(key('matrix-history-confirm-clear'))
+          .onPressed!;
+      native.emit({
+        'type': 'timeline',
+        'roomId': _roomId,
+        'events': [
+          {
+            'event_id': r'$cut',
+            'type': 'm.room.redaction',
+            'redacts': r'$recent',
+          },
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Cached only'), findsNothing);
+      expect(find.textContaining('The room changed.'), findsOneWidget);
+      stale();
+      expect(native.ops, isNot(contains('clear_recent_history')));
+      await tester.tap(find.byTooltip('Refresh from local sync'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('No recent synced messages are available here.'),
+        findsOneWidget,
+      );
+      expect(native.reads, isEmpty);
+    },
+  );
 
   testWidgets('Matrix room priority dialog retires with its membership', (
     tester,

@@ -1,6 +1,8 @@
 //! Bounded projection of the OAuth user's own profile and server directory.
 //! Access decisions use status and non-secret metadata only.
 
+mod http;
+
 use conest_core::discord::{self, Failure, Guild, Role};
 use serde_json::{Value, json};
 
@@ -187,7 +189,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp"]
         })),
         "browser" => {
             let application = data["application"].as_str()?;
@@ -668,6 +670,7 @@ mod tests {
             "authorization",
             "browser",
             "privileges",
+            "nativeHttp",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }

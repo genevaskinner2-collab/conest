@@ -345,7 +345,30 @@ class GroupHistoryCoordinator {
   final _writes = <String, Future<void>>{};
   final _wires = <String, GroupHistoryWire>{};
   final _pulls = <String, Future<int>>{};
+  final _revisions = <String, Object>{};
+  final _projectedHeads = <String, ({String? next, bool Function() current})>{};
+
+  /// An interrupted pull can make earlier pages available too.
+  Object? pageRevision(String id) => _revisions[id];
+
+  Future<String?> projectOlderPage(String id, {String? beforeEventId}) async {
+    if (_closed) return null;
+    final restored = _projectedHeads[id];
+    if (beforeEventId == null && restored != null && restored.current()) {
+      beforeEventId = restored.next;
+      if (beforeEventId == null) return null;
+    }
+    return projectPage(id, beforeEventId: beforeEventId);
+  }
+
   bool _closed = false;
+  Object _connection = Object();
+
+  void _requireConnection(Object connection) {
+    if (_closed || !identical(connection, _connection)) {
+      throw StateError('The group history connection changed.');
+    }
+  }
 
   Future<T> _write<T>(String id, Future<T> Function() action) {
     final result = (_writes[id] ?? Future<void>.value()).then((_) {
@@ -404,8 +427,10 @@ class GroupHistoryCoordinator {
     required String? root,
     required bool Function() current,
   }) async {
+    final connection = _connection;
     void check() {
-      if (_closed || !_ownerHints.containsKey(id) || !current()) {
+      _requireConnection(connection);
+      if (!_ownerHints.containsKey(id) || !current()) {
         throw StateError('The group invitation changed.');
       }
     }
@@ -1327,7 +1352,7 @@ class GroupHistoryCoordinator {
   });
 
   /// Most authors named in one announcement.
-  static const int maxAnnouncedHeads = 64;
+  static const int maxAnnouncedHeads = groupNoticeLimit;
 
   /// The newest sequence this device holds from each of [authors].
   Future<Map<String, int>> authorHeads(
@@ -1335,12 +1360,10 @@ class GroupHistoryCoordinator {
     Iterable<String> authors,
   ) async {
     final replica = await _replica(id);
-    final heads = <String, int>{};
-    for (final author in authors.take(maxAnnouncedHeads)) {
-      final head = await replica.journal.authorHead(author);
-      if (head != null) heads[author] = head.sequence;
-    }
-    return heads;
+    final windows = await replica.journal.authorWindows(
+      authors.take(maxAnnouncedHeads),
+    );
+    return {for (final row in windows.entries) row.key: row.value.newest};
   }
 
   /// Whether [heads] (from an announcement) name anything this device does
@@ -1349,13 +1372,21 @@ class GroupHistoryCoordinator {
     if (heads is! Map || heads.isEmpty || heads.length > maxAnnouncedHeads) {
       return true;
     }
-    final replica = await _replica(id);
+    final announced = <String, int>{};
     for (final MapEntry(key: author, value: sequence) in heads.entries) {
-      if (author is! String || sequence is! int) return true;
-      final held = await replica.journal.authorHead(author);
-      if ((held?.sequence ?? 0) < sequence) return true;
+      if (author is! String ||
+          author.isEmpty ||
+          author.length > 128 ||
+          sequence is! int ||
+          sequence < 1 ||
+          sequence > groupEventMaxCounter) {
+        return true;
+      }
+      announced[author] = sequence;
     }
-    return false;
+    final replica = await _replica(id);
+    final held = await replica.journal.authorWindows(announced.keys);
+    return GroupSyncInventory.needsPull(announced, held);
   }
 
   Future<bool> handle(String id, String peer, Map<String, Object?> payload) {
@@ -1375,7 +1406,10 @@ class GroupHistoryCoordinator {
   Future<int> synchronize(String id, String peer) {
     final key = jsonEncode([id, peer]);
     return _pulls.putIfAbsent(key, () {
+      final connection = _connection;
+      void check() => _requireConnection(connection);
       final result = () async {
+        check();
         final snapshot = group(id);
         if (snapshot.localRemovedAt != null ||
             !snapshot.hasActiveMember(identity().deviceId) ||
@@ -1383,17 +1417,39 @@ class GroupHistoryCoordinator {
           throw StateError('Group history is not available to this peer.');
         }
         final replica = await _replica(id);
+        check();
         // A missing retained list forbids signing. The authenticated pull
         // itself is how we recover that list after an interrupted save.
         // The peer may already have the owner's resolution. Do not try to
         // sign the local projection while the effective heads disagree.
         if (!replica.behind && !replica.hasMembershipConflict) {
           await prepareMembership(snapshot);
+          check();
         }
-        final count = await replica.pullFrom(
-          _wire(id).remote(peer),
-          carrierDeviceId: peer,
-        );
+        final incoming = replica.incomingRows;
+        final int count;
+        try {
+          count = await replica.pullFrom(
+            _wire(id).remote(peer),
+            carrierDeviceId: peer,
+            checkConnection: check,
+          );
+          check();
+        } catch (error, stack) {
+          // A lost response must not hide an earlier durable page until
+          // reconnect. Projection reads the current local journal only.
+          if (!_closed && incoming != replica.incomingRows) {
+            _invalidatePages(id);
+            try {
+              await projectPage(id);
+            } catch (_) {
+              // Preserve the original pull failure. The journal remains
+              // available for the next local restore or peer.
+            }
+          }
+          Error.throwWithStackTrace(error, stack);
+        }
+        if (incoming != replica.incomingRows) _invalidatePages(id);
         // Bounded initial projection; older pages are exposed separately below.
         await projectPage(id);
         // A mutation may precede the newest page. Query the worker index
@@ -1438,34 +1494,50 @@ class GroupHistoryCoordinator {
     });
   }
 
+  void _invalidatePages(String id) {
+    _revisions[id] = Object();
+    _projectedHeads.remove(id);
+  }
+
   Future<String?> projectPage(String id, {String? beforeEventId}) async {
     if (_closed || group(id).localRemovedAt != null) return null;
     final replica = await _replica(id);
-    final page = await replica.journal.readPage(beforeEventId: beforeEventId);
-    final projected = <String>{};
-    for (final event in page.reversed) {
+    if (_closed) return null;
+    final incoming = replica.incomingRows;
+    final view = viewFor?.call(id);
+    final valid = replica.projectionAuthority(view);
+    if (valid == null) return null;
+    bool current() =>
+        !_closed &&
+        valid() &&
+        identical(viewFor?.call(id), view) &&
+        identity().deviceId == replica.localDeviceId &&
+        group(id).localRemovedAt == null;
+    final page = await replica.journal.readConversationPage(
+      beforeEventId: beforeEventId,
+    );
+    for (final event in page.events.reversed) {
+      if (!current()) return null;
       if (event.kind == GroupEventKind.attachment) {
         final manifest = await fileForPeer(
           id,
           event.eventId,
-          identity().deviceId,
+          replica.localDeviceId,
         );
+        if (!current()) return null;
         if (manifest != null) onAttachment?.call(id, event, manifest);
-        continue;
+      } else {
+        await _projectOriginal(id, replica, event);
       }
-      GroupHistoryEvent? original;
-      if (event.kind == GroupEventKind.message) {
-        original = event;
-      } else if (GroupMessageProjection.isMutation(event)) {
-        final targets = await replica.journal.readEvents([
-          event.payload['targetEventId'] as String,
-        ]);
-        if (targets.isNotEmpty) original = targets.single;
-      }
-      if (original == null || !projected.add(original.eventId)) continue;
-      await _projectOriginal(id, replica, original);
     }
-    return page.isEmpty ? null : page.last.eventId;
+    if (!current()) return null;
+    if (beforeEventId == null && replica.incomingRows == incoming) {
+      _projectedHeads[id] = (
+        next: page.next,
+        current: () => replica.incomingRows == incoming && current(),
+      );
+    }
+    return page.next;
   }
 
   /// Rebuilds the newest visible conversation page from the encrypted journal.
@@ -1521,7 +1593,8 @@ class GroupHistoryCoordinator {
 
   void onConnectivityChanged() {
     // Requests accepted by the old transport may never receive a response.
-    // Resume from durable cursors using fresh correlation IDs and connections.
+    // Also retire pulls awaiting a local read before their first request.
+    _connection = Object();
     for (final wire in _wires.values) {
       wire.close();
     }

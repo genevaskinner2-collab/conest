@@ -77,14 +77,58 @@ class BlobAnnouncement {
     }
   }
 
+  /// Route keys exclude hidden addresses. A vault-only tag lets a
+  /// restarted transfer recognize the original path without storing it
+  /// in a transfer record, diagnostic or recipient announcement.
+  String _pathTag(PeerEndpoint relay, String pin) {
+    final fields = jsonEncode([
+      'conest-relay-file-path-v1',
+      attachmentId,
+      relay.routeKey,
+      pin,
+      relay.path,
+    ]);
+    final mac = crypto.Hmac(crypto.sha256, utf8.encode(readSecret));
+    return base64Url.encode(mac.convert(utf8.encode(fields)).bytes);
+  }
+
+  Map<String, dynamic> localBindings(Map<PeerEndpoint, String> endpoints) {
+    final pins = <String, String>{};
+    final paths = <String, String>{};
+    for (final entry in endpoints.entries) {
+      final relay = entry.key;
+      final route = relay.routeKey;
+      if (!relays.contains(route) || entry.value.isEmpty) continue;
+      pins[route] = entry.value;
+      if (relay.path != null) paths[route] = _pathTag(relay, entry.value);
+    }
+    return {'pins': pins, if (paths.isNotEmpty) 'localPathTags': paths};
+  }
+
+  /// Legacy offers retain pin-only recovery. They cannot establish
+  /// path equality for skipping a fresh PUT on a hidden route.
+  bool matchesLocalPath(
+    PeerEndpoint relay,
+    String pin,
+    Map saved, {
+    bool requireTag = false,
+  }) {
+    if (!saved.containsKey('localPathTags')) return !requireTag;
+    final tags = saved['localPathTags'];
+    if (tags is! Map || tags.length > maxRelays) return false;
+    if (relay.path == null) return !tags.containsKey(relay.routeKey);
+    return tags[relay.routeKey] == _pathTag(relay, pin);
+  }
+
   /// Resolve only locally configured destinations pinned when this copy
   /// was made. Reordering the preferred upload pair cannot strand an
   /// existing copy on a third configured relay.
   List<PeerEndpoint> savedEndpoints(
     Iterable<PeerEndpoint> configured,
     Map<dynamic, dynamic> pins,
-    String? Function(PeerEndpoint) registeredPin,
-  ) {
+    String? Function(PeerEndpoint) registeredPin, {
+    Map? saved,
+  }) {
     final found = <String, PeerEndpoint>{};
     for (final relay in configured) {
       final route = relay.routeKey;
@@ -93,6 +137,7 @@ class BlobAnnouncement {
       if (pin is! String || pin.isEmpty || registeredPin(relay) != pin) {
         continue;
       }
+      if (saved != null && !matchesLocalPath(relay, pin, saved)) continue;
       found[route] = relay;
       if (found.length == relays.length) break;
     }
@@ -104,20 +149,29 @@ class BlobAnnouncement {
 
   /// An exact replay is harmless while a GET is active. Include both
   /// hash lists and the secret so a genuine replacement still retires it.
-  bool sameOffer(BlobAnnouncement other) {
-    if (attachmentId != other.attachmentId ||
-        readSecret != other.readSecret ||
-        relays.length != other.relays.length ||
-        blobHashes.length != other.blobHashes.length ||
-        plainHashes.length != other.plainHashes.length ||
-        blobHashes.length != plainHashes.length) {
-      return false;
-    }
+  bool sameOffer(BlobAnnouncement other) =>
+      sameDestinations(other) && sameObjects(other);
+
+  bool sameDestinations(BlobAnnouncement other) {
+    if (relays.length != other.relays.length) return false;
     for (var i = 0; i < relays.length; i++) {
       if (relays[i] != other.relays[i]) return false;
       if (relayExpiryMs[relays[i]] != other.relayExpiryMs[relays[i]]) {
         return false;
       }
+    }
+    return true;
+  }
+
+  /// An additional replica can change without replacing any object on
+  /// an existing destination. The read grant still binds both hash lists.
+  bool sameObjects(BlobAnnouncement other) {
+    if (attachmentId != other.attachmentId ||
+        readSecret != other.readSecret ||
+        blobHashes.length != other.blobHashes.length ||
+        plainHashes.length != other.plainHashes.length ||
+        blobHashes.length != plainHashes.length) {
+      return false;
     }
     for (var i = 0; i < blobHashes.length; i++) {
       if (blobHashes[i] != other.blobHashes[i]) return false;
@@ -401,7 +455,12 @@ class LeftBlobs {
     if (advertised == null || advertised.peerDeviceId != peerDeviceId) return;
     for (final entry in advertised.uploads.entries) {
       final relay = advertised.relays[entry.key];
-      if (relay == null || relay.key != relays[entry.key]?.key) continue;
+      final here = relays[entry.key];
+      if (relay == null ||
+          relay.key != here?.key ||
+          relay.endpoint.path != here?.endpoint.path) {
+        continue;
+      }
       (uploads[entry.key] ??= <String>{}).addAll(entry.value);
     }
   }
@@ -411,9 +470,20 @@ class LeftBlobs {
 /// read secret. Cache only the current bounded query at each pinned server.
 /// A confirmation cannot extend an earlier expiry or grant delete rights.
 final class RelayUploadResume {
-  RelayUploadResume(this.previous);
+  RelayUploadResume(this.previous, {Map? saved}) {
+    final prior = previous.announcement;
+    if (prior == null || saved == null) return;
+    for (final binding in previous.relays.values) {
+      final relay = binding.endpoint;
+      if (relay.path != null &&
+          prior.matchesLocalPath(relay, binding.key, saved, requireTag: true)) {
+        _verifiedPaths.add(relay.routeKey);
+      }
+    }
+  }
 
   final LeftBlobs previous;
+  final _verifiedPaths = <String>{};
   final _queries = <String, (int, Future<Set<String>>)>{};
   final _unsupported = <String>{};
 
@@ -431,12 +501,11 @@ final class RelayUploadResume {
     final offer = previous.announcement;
     final binding = previous.relays[key];
     final expiry = previous.expiryOf(key);
-    // Hidden paths are intentionally absent from saved route keys. A
-    // restart cannot demonstrate path equality, so use the existing PUT.
+    // A prior hidden upload needs an exact local binding before a probe.
     if (offer == null ||
         binding == null ||
         expiry == null ||
-        relay.path != null ||
+        (relay.path != null && !_verifiedPaths.contains(key)) ||
         _unsupported.contains(key)) {
       return null;
     }
@@ -444,7 +513,7 @@ final class RelayUploadResume {
     final matches =
         pin.isNotEmpty &&
         binding.key == pin &&
-        binding.endpoint.path == null &&
+        binding.endpoint.path == relay.path &&
         offer.readSecret == secret &&
         offer.relays.contains(key) &&
         previous.uploads[key]?.contains(hash) == true &&

@@ -105,7 +105,9 @@ Map<String, Object?>? bridgeEventFor({
     return null;
   }
   final content = message.content;
-  var text = content.text;
+  // A poll belongs to the Telegram dialog. In particular, never turn a
+  // Telegram answer or its results into a synchronized Conest poll.
+  var text = content.kind == TgContentKind.poll ? '[poll]' : content.text;
   if (text.isEmpty) {
     // Files and other content are not relayed: a note says so.
     text = switch (content.kind) {

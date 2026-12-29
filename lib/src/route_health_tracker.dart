@@ -105,19 +105,19 @@ class RouteHealthTracker {
   /// Static comparator: routes that have established lower latency win.
   /// Routes that never reported a latency sort last.
   int compareHealth(PeerRouteHealth left, PeerRouteHealth right) {
-    return _rankMicros(left).compareTo(_rankMicros(right));
+    return probeMicros(left).compareTo(probeMicros(right));
   }
 
   /// [compareHealth]'s figure for [route] (last in line when unknown).
   int rankMicrosFor(PeerEndpoint route) {
     final health = _health[route.routeKey];
-    return health == null ? 1 << 62 : _rankMicros(health);
+    return health == null ? 1 << 62 : probeMicros(health);
   }
 
   /// The round trip a route is ranked by: its smoothed figure from
   /// [RouteRuntimeState.stats] while its last check answered, otherwise the
   /// check's own time; a route that never answered goes last.
-  int _rankMicros(PeerRouteHealth health) {
+  int probeMicros(PeerRouteHealth health) {
     final latency = health.latency;
     if (latency == null) return 1 << 62;
     final smoothed = _runtime[health.route.routeKey]?.stats.rttMs;

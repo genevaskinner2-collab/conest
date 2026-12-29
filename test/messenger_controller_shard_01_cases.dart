@@ -419,6 +419,56 @@ void registerMessengerControllerShard01() {
     expect(notSent.conversationId, 'a-chat-since-removed');
   });
 
+  test('an old notification action preserves a newer notice and private text',
+      () async {
+    final relay = _FakeRelayClient();
+    final recorder = _RecordingPlatformBridge();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      platformBridge: recorder,
+    );
+    final bob = await _createController(relayClient: relay, displayName: 'Bob');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    alice.setAppForegroundState(false);
+    final peer = bob.identity!.deviceId;
+    for (final body in ['first', 'second']) {
+      await bob.sendMessage(contact: bob.contacts.single, body: body);
+      for (var i = 0; i < 8 && !recorder.shown.any((n) => n.body == body); i++) {
+        await alice.pollNow();
+      }
+    }
+    final first = recorder.shown.firstWhere((n) => n.body == 'first');
+    final last = recorder.shown.firstWhere((n) => n.body == 'second');
+    expect(first.throughMessageId, isNot(last.throughMessageId));
+    recorder.dismissed.clear();
+    var done = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: first.conversationId,
+      action: PlatformBridge.notificationMarkRead,
+      text: null,
+      throughMessageId: first.throughMessageId,
+    ));
+    await _waitForIroh(() => recorder.actionsDone > done);
+    expect(alice.unreadCountFor(peer), 1);
+    expect(recorder.dismissed, isNot(contains(first.conversationId)));
+    await alice.updateNotificationPreview(NotificationPreview.senderOnly);
+    done = recorder.actionsDone;
+    recorder.actions.add((
+      conversationId: first.conversationId,
+      action: PlatformBridge.notificationReply,
+      text: 'private words',
+      throughMessageId: 'stale',
+    ));
+    await _waitForIroh(() => recorder.actionsDone > done);
+    expect(recorder.shown.last.title, 'Bob');
+    expect(recorder.shown.last.body, 'A reply was not sent');
+    expect(alice.messagesFor(peer).where((m) => m.outbound), isEmpty);
+    expect(alice.unreadCountFor(peer), 1);
+  });
+
   test('a message kept only as a deletion marker is not "new"', () async {
     final relay = _FakeRelayClient();
     final aliceVault = _MemoryVaultStore();

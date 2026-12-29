@@ -19,6 +19,7 @@ typedef _LoginScope = ({
   Object? profile,
   TelegramClient? client,
   TgAuth? auth,
+  int? challenge,
   TelegramBridgeLogin? login,
   bool enabled,
 });
@@ -193,6 +194,7 @@ class TelegramClientPanel extends StatefulWidget {
 class _TelegramClientPanelState extends State<TelegramClientPanel>
     with _AccountConsent {
   final _phone = TextEditingController();
+  final _email = TextEditingController();
   final _code = TextEditingController();
   final _password = TextEditingController();
   late _LoginScope _scope;
@@ -226,6 +228,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
       profile: owner == null ? service : owner(),
       client: client,
       auth: client?.auth,
+      challenge: client?.challengeRevision,
       login: client?.bridgeLogin,
       enabled: service.enabled,
     );
@@ -276,6 +279,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
     _enterPhone = false;
     _error = null;
     _phone.clear();
+    _email.clear();
     _code.clear();
     _password.clear();
   }
@@ -284,6 +288,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
   void dispose() {
     widget.controller.removeListener(_changed);
     _phone.dispose();
+    _email.dispose();
     _code.dispose();
     _password.dispose();
     super.dispose();
@@ -326,11 +331,15 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
       if (current()) _refreshLogin();
       // A failed close detaches the client but retains the local key.
       // Keep that failure visible for retry on the same vault only.
-      if (current() &&
+      if (mounted &&
+          current() &&
           (!signIn || (!_accountBusy && scope.client?.authError == null)) &&
           (identical(scope.client, service.client) ||
               (disabling && service.enabled && service.client == null))) {
-        setState(() => _error = describeActionError(error));
+        final message = signIn
+            ? l10nOf(context).uiRetry9F5CD8
+            : describeActionError(error);
+        setState(() => _error = message);
       }
     } finally {
       if (current()) {
@@ -351,6 +360,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
     String label,
     Key key, {
     bool obscure = false,
+    TextInputType? keyboardType,
   }) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
     child: TextField(
@@ -358,6 +368,8 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
       controller: text,
       enabled: !_busy,
       obscureText: obscure,
+      keyboardType: keyboardType,
+      enableIMEPersonalizedLearning: false,
       autocorrect: false,
       enableSuggestions: false,
       decoration: InputDecoration(labelText: label, isDense: true),
@@ -467,6 +479,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
   ) {
     final view = _view;
     final authError = client.authError;
+    final challenge = _scope.challenge;
     final service = widget.controller.telegram;
     final login = client.bridgeLogin;
     final retry = client.retryChats;
@@ -539,6 +552,46 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
             ),
           ],
         ),
+        TgAuth.waitEmail => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _field(
+              _email,
+              l10n.telegramEmailField,
+              const ValueKey('telegram-email-field'),
+              keyboardType: TextInputType.emailAddress,
+            ),
+            action(
+              l10n.actionContinue,
+              const ValueKey('telegram-email-continue'),
+              () {
+                final address = _email.text;
+                _email.clear();
+                return client.submitEmail(challenge!, address);
+              },
+            ),
+          ],
+        ),
+        TgAuth.waitEmailCode => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _field(
+              _code,
+              l10n.telegramEmailCodeField,
+              const ValueKey('telegram-email-code-field'),
+              obscure: true,
+            ),
+            action(
+              l10n.actionContinue,
+              const ValueKey('telegram-email-code-continue'),
+              () {
+                final code = _code.text;
+                _code.clear();
+                return client.submitEmailCode(challenge!, code);
+              },
+            ),
+          ],
+        ),
         TgAuth.waitCode => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -546,6 +599,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel>
               _code,
               l10n.telegramCodeField,
               const ValueKey('telegram-code-field'),
+              obscure: true,
             ),
             action(
               l10n.actionContinue,

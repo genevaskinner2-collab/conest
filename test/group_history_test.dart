@@ -317,6 +317,91 @@ void main() {
     }
   });
 
+  test(
+    'M29 conversation pages skip control tails and follow mutation anchors',
+    () async {
+      final journal = await open();
+      final original = await event();
+      final between = await event(sequence: 2, previous: original);
+      final edit = await event(
+        sequence: 3,
+        previous: between,
+        kind: GroupEventKind.edit,
+        payload: {
+          'targetEventId': original.eventId,
+          'body': 'corrected',
+          'changedAt': '2026-01-02T03:04:05Z',
+        },
+      );
+      final control = await event(
+        sequence: 4,
+        previous: edit,
+        kind: GroupEventKind.membership,
+      );
+      final receipt = await event(
+        sequence: 5,
+        previous: control,
+        kind: GroupEventKind.receipt,
+      );
+      Future<void> check(GroupHistoryJournal journal) async {
+        final first = await journal.readConversationPage(limit: 1);
+        expect(first.events.single.eventId, original.eventId);
+        expect(first.next, edit.eventId);
+        final older = await journal.readConversationPage(
+          beforeEventId: first.next,
+        );
+        expect(older.events.map((row) => row.eventId), [
+          between.eventId,
+          original.eventId,
+        ]);
+        expect(older.next, isNull);
+        final full = await journal.readConversationPage();
+        expect(full.events.map((row) => row.eventId), [
+          between.eventId,
+          original.eventId,
+        ]);
+        expect(full.next, isNull);
+        expect(
+          (await journal.readMembershipPage(
+            afterEventId: between.eventId,
+          )).single.eventId,
+          control.eventId,
+        );
+        expect(
+          await journal.readMembershipPage(afterEventId: control.eventId),
+          isEmpty,
+        );
+        expect(
+          (await journal.readPage(limit: 1)).single.eventId,
+          receipt.eventId,
+        );
+        await expectLater(
+          journal.readConversationPage(beforeEventId: 'absent'),
+          throwsStateError,
+        );
+        await expectLater(
+          journal.readConversationPage(limit: 129),
+          throwsStateError,
+        );
+      }
+
+      try {
+        for (final entry in [original, edit, receipt, between, control]) {
+          await journal.append(entry);
+        }
+        await check(journal);
+      } finally {
+        await journal.close();
+      }
+      final reopened = await open();
+      try {
+        await check(reopened);
+      } finally {
+        await reopened.close();
+      }
+    },
+  );
+
   test('inventory gaps and page anchors survive late older history', () async {
     final a1 = await event();
     final a2 = await event(sequence: 2, previous: a1);
@@ -325,6 +410,9 @@ void main() {
     try {
       await journal.append(a3);
       await journal.append(a1);
+      expect(await journal.authorWindows(['alice', 'missing']), {
+        'alice': (first: 1, through: 1, newest: 3),
+      });
       expect(await journal.rangesForAuthor('alice'), [
         (start: 1, end: 1),
         (start: 3, end: 3),
@@ -337,6 +425,13 @@ void main() {
       ]);
       final page = await journal.readPage(limit: 1);
       await journal.append(a2);
+      expect(await journal.authorWindows(['alice']), {
+        'alice': (first: 1, through: 3, newest: 3),
+      });
+      await expectLater(
+        journal.authorWindows(List.filled(65, 'alice')),
+        throwsStateError,
+      );
       expect(
         (await journal.readPage(
           beforeEventId: page.single.eventId,
@@ -392,6 +487,70 @@ void main() {
           b1.eventId,
         );
         expect((await journal.authorHead('alice'))!.eventId, a1.eventId);
+      } finally {
+        await journal.close();
+      }
+    },
+  );
+
+  test(
+    'M29 reaction lookup keeps the newest row for each author and emoji',
+    () async {
+      final original = await event(
+        payload: {'messageId': 'same', 'body': 'source'},
+      );
+      Future<GroupHistoryEvent> react(
+        String who,
+        GroupHistoryEvent? prior,
+        String emoji, {
+        bool active = true,
+      }) => event(
+        author: who,
+        kind: GroupEventKind.reaction,
+        previous: prior,
+        sequence: (prior?.sequence ?? 0) + 1,
+        payload: {
+          'targetEventId': original.eventId,
+          'changedAt': DateTime.utc(2026).toIso8601String(),
+          'emoji': emoji,
+          'active': active,
+        },
+      );
+      final mine = await react('alice', original, '👍');
+      final first = await react('bob', null, '👍');
+      final second = await react('bob', first, '🎉');
+      final last = await react('bob', second, '👍', active: false);
+      var journal = await open();
+      try {
+        for (final row in [original, mine, last, first, second]) {
+          await journal.append(row);
+        }
+        for (final restart in [false, true]) {
+          if (restart) {
+            await journal.close();
+            journal = await open();
+          }
+          final rows = await journal.messageMutations(original);
+          expect(
+            rows.map((row) => row.eventId),
+            unorderedEquals([mine.eventId, second.eventId, last.eventId]),
+          );
+          expect(
+            rows
+                .singleWhere((row) => row.eventId == last.eventId)
+                .payload['active'],
+            isFalse,
+          );
+          expect(
+            (await journal.readConversationPage()).events.single.eventId,
+            original.eventId,
+          );
+          expect(
+            (await journal.sourceMessage('alice', 'same'))?.eventId,
+            original.eventId,
+          );
+          expect(await journal.sourceMessage('bob', 'same'), isNull);
+        }
       } finally {
         await journal.close();
       }
@@ -608,6 +767,16 @@ void main() {
             (bytes, event) => bytes + utf8.encode(event.encode()).length,
           ),
           lessThanOrEqualTo(1024 * 1024),
+        );
+        final conversation = await journal.readConversationPage(limit: 128);
+        expect(conversation.next, page.last.eventId);
+        final more = await journal.readConversationPage(
+          beforeEventId: conversation.next,
+        );
+        expect(more.next, isNull);
+        expect(
+          [...conversation.events, ...more.events].map((row) => row.sequence),
+          List.generate(12, (index) => 12 - index),
         );
         final rest = await journal.readPage(beforeEventId: page.last.eventId);
         expect(

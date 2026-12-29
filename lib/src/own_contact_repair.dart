@@ -450,6 +450,49 @@ extension OwnContactRepair on MessengerController {
     ]);
   }
 
+  // The reconnect comparison runs before the authenticated profile is
+  // merged. A newly negotiated contact repair would otherwise have to wait
+  // for another reconnect. Let our reciprocal profile go out first.
+  Future<void> Function()? _firstContactPull(
+    ContactRecord prior,
+    SiblingProtocols? update,
+  ) {
+    if (!_contactTrial ||
+        update == null ||
+        update.accepted & ContactCore.repair == 0 ||
+        (prior.featureCapabilityVersion >= 1 &&
+            prior.featureCapabilities.contains(
+              ApplicationCapability.ownContactRepairV1,
+            ))) {
+      return null;
+    }
+    final peer = prior.deviceId;
+    final owner = _contactApprovalOwner;
+    final scope = _historyScope(peer);
+    if (owner == null ||
+        scope == null ||
+        !conestActive ||
+        !_repairAllowed(peer) ||
+        !identical(owner, _contactApprovalOwner) ||
+        (_contactStarts.length >= maxAccountDevices &&
+            !_contactStarts.containsKey(peer))) {
+      return null;
+    }
+    final turn = _contactStarts[peer] = Object();
+    bool current() =>
+        identical(_contactStarts[peer], turn) &&
+        identical(owner, _contactApprovalOwner) &&
+        _historyScope(peer) == scope;
+    return () async {
+      if (!current()) return;
+      try {
+        await _pullContacts(peer, due: current);
+      } finally {
+        if (identical(_contactStarts[peer], turn)) _contactStarts.remove(peer);
+      }
+    };
+  }
+
   void _retireSiblingProtocols(String peer, SiblingProtocols update) {
     if (update.retireRepair) _retireContactRepairs(peer);
     if (!_historyIdTrial || !update.retireHistory) return;
@@ -601,9 +644,11 @@ extension OwnContactRepair on MessengerController {
 
   void _cancelContactWakes([String? peer]) {
     if (peer != null) {
+      _contactStarts.remove(peer);
       _contactWakes.remove(peer)?.cancel();
       return;
     }
+    _contactStarts.clear();
     for (final timer in _contactWakes.values) {
       timer.cancel();
     }
@@ -644,7 +689,9 @@ extension OwnContactRepair on MessengerController {
 
   void _refreshContactWakes({bool restored = false}) {
     if (!_contactTrial ||
-        (_contactWakes.isEmpty && _snapshot.contactRepair.isEmpty)) {
+        (_contactWakes.isEmpty &&
+            _contactStarts.isEmpty &&
+            _snapshot.contactRepair.isEmpty)) {
       return;
     }
     if (!conestActive || _historyInactive || _contactApprovalOwner == null ||
@@ -777,10 +824,9 @@ extension OwnContactRepair on MessengerController {
     bool mutations,
   ) {
     final contacts = _snapshot.contacts;
-    final count = min(_slots, contacts.length);
-    final end = min(count, offset + _count);
+    final page = ContactCore.project(offset, contacts.length, mutations);
     final rows = <Map<String, Object?>>[];
-    for (var i = offset; i < end; i++) {
+    for (var i = offset; i < offset + page.live; i++) {
       final c = contacts[i];
       if (!MessengerController._historyContactEligible(c) ||
           !c.canSendOutbound ||
@@ -805,9 +851,8 @@ extension OwnContactRepair on MessengerController {
     // Keep contact positions stable. In the withdrawal section only
     // shareable records occupy slots. Look ahead one eligible record so
     // local-only removals cannot force another five-hour turn.
-    if (offset + _count < count) return (items: rows, end: false);
-    if (mutations) {
-      var index = count;
+    if (page.take != 0 || page.terminal == null) {
+      var index = 0;
       final removals = _snapshot.contactRemovalTombstones;
       for (final entry in removals.entries.take(_slots)) {
         final mark = entry.value.repairFingerprint;
@@ -817,13 +862,13 @@ extension OwnContactRepair on MessengerController {
             !_id.hasMatch(entry.key)) {
           continue;
         }
-        if (index >= offset + _count) return (items: rows, end: false);
-        if (index++ >= offset) {
+        if (index >= page.skip + page.take) return (items: rows, end: false);
+        if (index++ >= page.skip) {
           rows.add({'id': entry.key, 'withdraw': mark});
         }
       }
     }
-    return (items: rows, end: true);
+    return (items: rows, end: page.terminal ?? true);
   }
 
   static bool _validTicket(Object? ticket) =>
@@ -950,12 +995,8 @@ extension OwnContactRepair on MessengerController {
       }, only: peer);
       return;
     }
-    final rows = event['items'];
     final requestAt = state['requestAt'];
-    if (rows is! List ||
-        rows.length > _count ||
-        binding != state['binding'] ||
-        event['end'] is! bool ||
+    if (binding != state['binding'] ||
         state['ticket'] != ticket ||
         state['offset'] != offset ||
         ContactCore.cursor(
@@ -968,7 +1009,22 @@ extension OwnContactRepair on MessengerController {
         ) == null) {
       return;
     }
+    // Match the history boundary. A stale ticket pays nothing. All bytes
+    // of an authenticated answer to a live pull count, even if its rows or
+    // receipt are invalid. Do not spend the ticket until the page commits.
     final owner = _contactApprovalOwner;
+    final sender = _contactByDeviceId(peer);
+    if (sender == null ||
+        scope != _historyScope(peer) ||
+        !_recordReceivedPage(sender, _linkedPageBytes(event, framed)) ||
+        !current() ||
+        !conestActive ||
+        !identical(owner, _contactApprovalOwner) ||
+        !_sameRepairTurn(_snapshot.contactRepair[peer], state)) {
+      return;
+    }
+    final rows = event['items'];
+    if (rows is! List || rows.length > _count || event['end'] is! bool) return;
     final me = identity!;
     final held = _snapshot.contacts;
     final removals = _snapshot.contactRemovalTombstones;
@@ -1074,10 +1130,6 @@ extension OwnContactRepair on MessengerController {
       return;
     }
     if (!current() || !conestActive || !identical(owner, _contactApprovalOwner)) return;
-    final sender = _contactByDeviceId(peer);
-    if (sender == null || !_recordReceivedPage(sender, _linkedPageBytes(event, framed))) {
-      return;
-    }
     final decisions = ContactCore.decide(
       classifications,
       withdrawn,

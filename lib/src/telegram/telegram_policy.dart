@@ -16,6 +16,8 @@ typedef _Cursor = int Function(int, int, Pointer<Int64>, int);
 typedef _DiscussionNative =
     Int64 Function(Int64, Int64, Int64, Pointer<Int64>, Size);
 typedef _Discussion = int Function(int, int, int, Pointer<Int64>, int);
+typedef _ContextNative = Int64 Function(Int64, Int64, Pointer<Int64>, Size);
+typedef _Context = int Function(int, int, Pointer<Int64>, int);
 typedef TelegramSelection = ({List<int> positions, bool more});
 
 /// TDLib owns the full data. The core selects rows using only numeric IDs.
@@ -155,6 +157,72 @@ abstract final class TelegramPolicy {
     }
     final skip = rows.firstOrNull?.id == before;
     return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
+  }
+
+  static final _context = _loadContext();
+  static bool get nativeContext => _context != null;
+  static _Context? _loadContext() {
+    const symbol = 'conest_telegram_context_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_ContextNative, _Context>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// Each entry is (chat, message, suppression flags), newest first.
+  static ({int visible, int at})? context(
+    int chat,
+    int anchor,
+    List<(int, int, int)> rows,
+  ) {
+    if (rows.isEmpty || rows.length > 31) return null;
+    final native = _context;
+    if (native != null) {
+      final result = using((arena) {
+        final input = arena<Int64>(3 * rows.length);
+        for (final (i, row) in rows.indexed) {
+          input[3 * i] = row.$1;
+          input[3 * i + 1] = row.$2;
+          input[3 * i + 2] = row.$3;
+        }
+        return native(chat, anchor, input, rows.length);
+      });
+      if (result < 0) return null;
+      final at = result >> 32;
+      final visible = result & 0xffffffff;
+      if (at > 15 ||
+          at >= rows.length ||
+          visible >> rows.length != 0 ||
+          visible & (1 << at) == 0 ||
+          rows[at].$2 != anchor) {
+        return null;
+      }
+      return (visible: visible, at: at);
+    }
+    if (chat == 0 ||
+        chat < -maxUser ||
+        chat > maxUser ||
+        anchor <= 0 ||
+        anchor > maxUser) {
+      return null;
+    }
+    var previous = maxUser + 1;
+    var at = -1;
+    var visible = 0;
+    for (final (i, row) in rows.indexed) {
+      final (peer, id, flags) = row;
+      if (peer != chat || id <= 0 || id >= previous || flags < 0 || flags > 7) {
+        return null;
+      }
+      previous = id;
+      if (flags == 0) {
+        visible |= 1 << i;
+        if (id == anchor && i <= 15) at = i;
+      }
+    }
+    return at < 0 ? null : (visible: visible, at: at);
   }
 
   static final _discussion = _loadDiscussion();

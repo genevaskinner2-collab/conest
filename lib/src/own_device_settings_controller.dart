@@ -10,9 +10,128 @@ GlobalConnectivityPreferences _withSharedDownloadPreset(
   automaticDownloads: local.automaticDownloads,
 );
 
+// Only the latest local edit can be waiting for publication. Keep the
+// outgoing message IDs without retaining a whole vault image.
+final class _SettingsPublication {
+  _SettingsPublication(this.owner);
+  final Object owner;
+  final ids = <String>{};
+}
+
 /// The legacy event has one timestamp for the three shared settings.
 /// Its author is the authenticated device, never a field from the payload.
 extension OwnDeviceSettingsController on MessengerController {
+  // Keep the choices the user retained. Their previous account's writers
+  // have no standing to decide the order of edits on a new account.
+  GlobalConnectivityPreferences _settingsForNewAccount(
+    GlobalConnectivityPreferences local,
+  ) => local.copyWith(
+    clearSettingsChangedAt: true,
+    settingsClocks: {
+      for (final entry in local.settingsClocks.entries)
+        if (!SettingsCore.keys.contains(entry.key)) entry.key: entry.value,
+    },
+  );
+
+  // Only on a confirmed change of account. A reload or roster update
+  // keeps deliveries for the same owner. No message or file is deleted.
+  void _retirePreviousAccountSync() {
+    _settingsPublication = null;
+    _settingsShareEpoch++;
+    _settingsConsentEpoch++;
+    _lastSharedSettingsNotice = null;
+    _cancelContactWakes();
+    _pausedSavedIntents = null;
+    _ownReach.clear();
+    _reachSentAt = null;
+    _withdrawSyncControls((row) => row.kind == PendingAckKind.accountSync);
+    _encryptingSent.clear();
+    _sendingSync.clear();
+    _activeSyncRetryEntries.clear();
+  }
+
+  void _tellSharedSettings(
+    GlobalConnectivityPreferences prefs, {
+    bool persisted = false,
+  }) {
+    // Older bundles may still be encrypting before they enter the queue.
+    _settingsShareEpoch++;
+    final publication = _settingsPublication =
+        persisted ? null : _SettingsPublication(_contactApprovalGeneration);
+    _syncToOwnDevices({
+      'type': 'settings',
+      'at': prefs.settingsChangedAt!.toIso8601String(),
+      'values': MessengerController._sharedSettingsOf(prefs),
+    }, publication: publication);
+    if (publication != null && publication.ids.isEmpty &&
+        identical(publication, _settingsPublication)) {
+      _settingsPublication = null;
+    }
+  }
+
+  bool _currentPublication(_SettingsPublication publication) =>
+      !_disposed &&
+      identical(publication, _settingsPublication) &&
+      identical(publication.owner, _contactApprovalGeneration) &&
+      identity?.connectivity.sharesOwnDeviceSettings == true;
+
+  bool _settingsAwaitingWrite(PendingAckDelivery entry) {
+    final publication = _settingsPublication;
+    return publication != null &&
+        identical(publication.owner, _contactApprovalGeneration) &&
+        publication.ids.contains(entry.acknowledgedMessageId);
+  }
+
+  // The clocks and their outgoing rows share the same vault commit. A
+  // failed save leaves the rows parked until a successful write contains
+  // them. On restart only committed rows exist.
+  void _publishSettingsRows(VaultSnapshot stored) {
+    final publication = _settingsPublication;
+    if (publication == null) return;
+    if (!_currentPublication(publication)) {
+      _settingsPublication = null;
+      return;
+    }
+    final saved = {
+      for (final row in stored.pendingAckDeliveries)
+        if (row.kind == PendingAckKind.accountSync &&
+            publication.ids.contains(row.acknowledgedMessageId))
+          row.acknowledgedMessageId: row,
+    };
+    final waiting = <String>{};
+    final due = Set<PendingAckDelivery>.identity();
+    for (final row in _snapshot.pendingAckDeliveries) {
+      final id = row.acknowledgedMessageId;
+      if (row.kind != PendingAckKind.accountSync || !publication.ids.contains(id)) {
+        continue;
+      }
+      final committed = saved[id];
+      if (committed != null &&
+          committed.targetDeviceId == row.targetDeviceId &&
+          committed.payload?.plaintext == row.payload?.plaintext) {
+        due.add(row);
+      } else {
+        waiting.add(id);
+      }
+    }
+    publication.ids.retainAll(waiting);
+    if (publication.ids.isEmpty) _settingsPublication = null;
+    if (due.isEmpty || _liveSyncHeld) return;
+    final epoch = _settingsShareEpoch;
+    scheduleMicrotask(() {
+      if (_disposed ||
+          !identical(publication.owner, _contactApprovalGeneration) ||
+          epoch != _settingsShareEpoch ||
+          _liveSyncHeld) {
+        return;
+      }
+      unawaited(_retryPendingAckDeliveries(force: true, selected: due)
+          .catchError((Object error) {
+        appendDebugLog('Settings retry deferred: ${error.runtimeType}');
+      }));
+    });
+  }
+
   // Only legacy settings use this path. Leave other account events alone,
   // including unrelated messages that happen to contain the word settings.
   bool _isQueuedSettingsBundle(PendingAckDelivery entry) =>
@@ -21,6 +140,7 @@ extension OwnDeviceSettingsController on MessengerController {
       MessengerController._queuedSyncEvent(entry)?['type'] == 'settings';
 
   void _withdrawQueuedSettings() {
+    _settingsPublication = null;
     _settingsShareEpoch++;
     _settingsConsentEpoch++;
     // A session reset can replay accepted controls for 30 minutes. Never
@@ -63,6 +183,7 @@ extension OwnDeviceSettingsController on MessengerController {
       if (entry.targetDeviceId != peer || !_isQueuedSettingsBundle(entry)) {
         continue;
       }
+      if (_settingsAwaitingWrite(entry)) return;
       final payload = entry.payload!;
       if (bundle != null ||
           !SyncOutbox.plan(

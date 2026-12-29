@@ -752,7 +752,7 @@ extension OwnDeviceSyncController on MessengerController {
             due.isEmpty) {
           return;
         }
-        unawaited(_retryPendingAckDeliveries(force: true, paced: due)
+        unawaited(_retryPendingAckDeliveries(force: true, selected: due)
             .catchError((Object error) {
           appendDebugLog('Page retry deferred: ${error.runtimeType}');
         }));

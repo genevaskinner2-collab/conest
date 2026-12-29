@@ -240,6 +240,7 @@ extension _RelaySpoolRecovery on MessengerController {
       identity?.configuredRelays ?? const [],
       pins,
       _registeredSpoolPin,
+      saved: offer,
     )) {
       final route = relay.routeKey;
       left.relays[route] = (endpoint: relay, key: pins[route] as String);
@@ -370,6 +371,7 @@ extension _RelaySpoolRecovery on MessengerController {
           identity?.configuredRelays ?? const [],
           pins,
           _registeredSpoolPin,
+          saved: offer,
         );
         // A pin edit or explicit removal must release held reads now,
         // including a queued stream on a still-connected relay session.

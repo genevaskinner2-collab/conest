@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../app_locales.dart';
 import '../matrix_service.dart';
+import 'matrix_recent_history.dart';
+import 'matrix_room_members.dart';
 import 'route_visibility.dart';
 
 /// Only confirm a change for the same room membership and priority the
@@ -30,6 +32,8 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
   bool _failed = false;
   bool _reviewFailed = false;
   MatrixLeaveReview? _leaving;
+  MatrixRoster? _roster;
+  bool _recent = false;
   late final _original = _room?.priority;
 
   MatrixRoom? get _room =>
@@ -159,6 +163,29 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
       final labels = l10nOf(context);
       if (room == null) return const SizedBox.shrink();
       if (_leaving case final plan?) return _leaveReview(room, plan);
+      if (_recent) {
+        return MatrixRecentHistoryDialog(
+          client: widget.client,
+          roomId: room.roomId,
+          membership: widget.membership,
+          current: widget.current,
+          back: () {
+            if (_visible && _recent) setState(() => _recent = false);
+          },
+        );
+      }
+      if (_roster case final roster?) {
+        return MatrixRoomMembersDialog(
+          key: ObjectKey(roster),
+          roster: roster,
+          current: widget.current,
+          back: () {
+            if (_visible && identical(_roster, roster)) {
+              setState(() => _roster = null);
+            }
+          },
+        );
+      }
       final expected = _original;
       final changed = room.priority != expected;
       final choice = _choice ?? expected;
@@ -171,7 +198,52 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
           children: [
             if (room.alias case final alias?) SelectableText(alias),
             SelectableText(room.roomId),
-            if (room.members > 0) Text('Members · ${room.members}'),
+            if (widget.client.supportsRoomMembers && !room.invited)
+              TextButton.icon(
+                key: const ValueKey('matrix-members'),
+                icon: const Icon(Icons.people_outline),
+                label: Text(
+                  room.members > 0 ? 'Members · ${room.members}' : 'Members',
+                ),
+                onPressed: _busy
+                    ? null
+                    : () {
+                        if (!_visible ||
+                            _room?.invited != false ||
+                            _leaving != null ||
+                            _roster != null ||
+                            _recent ||
+                            !widget.client.supportsRoomMembers) {
+                          return;
+                        }
+                        setState(
+                          () => _roster = widget.client.openRoster(
+                            widget.roomId,
+                            widget.membership,
+                          ),
+                        );
+                      },
+              )
+            else if (room.members > 0)
+              Text('Members · ${room.members}'),
+            if (widget.client.supportsRecentHistory && !room.invited)
+              TextButton.icon(
+                key: const ValueKey('matrix-recent-history'),
+                icon: const Icon(Icons.history),
+                label: const Text('Recent messages on this device'),
+                onPressed: _busy
+                    ? null
+                    : () {
+                        if (!_visible ||
+                            _room?.invited != false ||
+                            _leaving != null ||
+                            _roster != null ||
+                            !widget.client.supportsRecentHistory) {
+                          return;
+                        }
+                        setState(() => _recent = true);
+                      },
+              ),
             if (room.public == true) const Text('Anyone can join'),
             if (room.public == false) const Text('Joining is restricted'),
             Text(

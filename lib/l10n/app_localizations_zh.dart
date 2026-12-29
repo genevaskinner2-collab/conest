@@ -6102,6 +6102,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramPhoneField => '手机号码 (+…)';
 
   @override
+  String get telegramEmailField => '用于登录 Telegram 的电子邮箱';
+
+  @override
+  String get telegramEmailCodeField => '邮件验证码';
+
+  @override
   String get telegramCodeField => '登录验证码';
 
   @override
@@ -6230,6 +6236,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramDownloads => '下载';
 
   @override
+  String get telegramAnonymousPoll => '匿名投票';
+
+  @override
+  String get telegramPublicPoll => '公开投票';
+
+  @override
+  String get telegramQuiz => '测验';
+
+  @override
+  String get telegramPollReadOnly => '仅供查看';
+
+  @override
   String get telegramComments => '评论';
 
   @override
@@ -6243,6 +6261,18 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telegramLatestMessages => '转到最新消息';
+
+  @override
+  String get telegramOriginalMessage => '原消息';
+
+  @override
+  String get telegramShowContext => '查看上下文';
+
+  @override
+  String get telegramOlderContext => '更早的消息';
+
+  @override
+  String get telegramNewerContext => '较新的消息';
 
   @override
   String get telegramEarlierMessages => '更早的消息';
