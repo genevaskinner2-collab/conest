@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart'
     show SecretBoxAuthenticationError;
 import 'package:ffi/ffi.dart';
@@ -290,8 +291,10 @@ class NativeAttachmentCrypto {
 
   /// Worker-only. Pack the owned native view straight into the isolate
   /// response, avoiding a second output buffer and an intermediate Dart copy.
-  ({TransferableTypedData output, Uint8List? hash}) applyWorkerBlock({
+  ({TransferableTypedData output, Uint8List? hash, String? sealedHash})
+  applyWorkerBlock({
     required bool seal,
+    bool nameSealed = false,
     required Uint8List key,
     required Uint8List nonce,
     required Uint8List aad,
@@ -306,6 +309,7 @@ class NativeAttachmentCrypto {
     if (apply == null) throw StateError('Missing native attachment support.');
     _validateCommon(key: key, nonce: nonce, aad: aad);
     if (aad.length > 4096 ||
+        (nameSealed && !seal) ||
         plaintextLength <= 0 ||
         plaintextLength > _maximumBlockLength ||
         index < 0 ||
@@ -347,7 +351,30 @@ class NativeAttachmentCrypto {
               : 'Attachment block authentication failed.',
         );
       }
+      String? sealedHash;
+      if (nameSealed) {
+        // The sealed frame already includes its tag. Hash it directly,
+        // writing the 32-byte result into its disjoint relay hash slot.
+        final hash = _bindings.hashPiece;
+        if (hash == null) {
+          sealedHash = crypto.sha256
+              .convert(Uint8List.sublistView(frame, dataStart, size))
+              .toString();
+        } else {
+          if (!hash(
+            pointer + dataStart,
+            size - dataStart,
+            pointer + blobStart,
+          )) {
+            throw StateError('Native relay block hashing failed.');
+          }
+          sealedHash = crypto.Digest(
+            frame.sublist(blobStart, aadStart),
+          ).toString();
+        }
+      }
       return (
+        sealedHash: sealedHash,
         output: TransferableTypedData.fromList([
           Uint8List.sublistView(
             frame,

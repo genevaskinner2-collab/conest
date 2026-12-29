@@ -7,6 +7,52 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final now = DateTime.utc(2026, 12, 1);
+  test('relay history keeps discovery ties and respects sample size', () {
+    final mode = Platform.environment['CONEST_RELAY_PREFERENCE_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativeRelayPolicy, mode == '1');
+    const history = [
+      (10, 2),
+      (4, 0),
+      (0, 0),
+      (50, 15),
+      (10, 3),
+      (5, 5),
+      (100, 19),
+    ];
+    final endpoints = [
+      for (var i = 0; i < history.length; i++)
+        PeerEndpoint(
+          kind: PeerRouteKind.relay,
+          host: 'relay.test',
+          port: i + 1,
+        ),
+    ];
+    final scores = <String, RelayHealthScore>{};
+    for (var i = 0; i < history.length; i++) {
+      final (attempts, successes) = history[i];
+      if (attempts == 0) continue;
+      final key = relayHealthEndpointKey(endpoints[i]);
+      scores[key] = RelayHealthScore(
+        endpointKey: key,
+        recentSamples: [
+          for (var j = 0; j < attempts; j++)
+            RelayAttemptSample(at: now, succeeded: j < successes),
+        ],
+      );
+    }
+    expect(DeliveryRoutes.rankRelays(endpoints, scores), [
+      for (final i in [2, 5, 3, 4, 1, 0, 6]) endpoints[i],
+    ]);
+    Duration? next(Duration? previous) =>
+        DeliveryRoutes.refusal(previous, overlapping: false);
+    final first = next(null);
+    expect(first?.inSeconds, 30);
+    expect(DeliveryRoutes.refusal(first, overlapping: true), isNull);
+    expect(next(first)?.inSeconds, 60);
+    expect(next(next(first))?.inSeconds, 120);
+    expect(next(next(next(first)))?.inSeconds, 120);
+  });
+
   late RouteHealthTracker tracker;
   const cable = PeerEndpoint(
     kind: PeerRouteKind.lan,

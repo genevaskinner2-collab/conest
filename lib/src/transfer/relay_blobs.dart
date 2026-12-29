@@ -40,6 +40,17 @@ class BlobAnnouncement {
   bool expired(String route, int nowMs) =>
       relayExpiryMs[route] != null && relayExpiryMs[route]! <= nowMs;
 
+  /// Apply the provider's hard request limit to a single relay lease. A
+  /// deadline may narrow that window but can never prolong a pending GET.
+  int? readTimeoutMs(String route, int sealedBytes, int nowMs) {
+    final expiry = relayExpiryMs[route];
+    if (expiry != null && expiry <= nowMs) return null;
+    return ProviderCoordinator.plan(
+      sealedBytes: sealedBytes,
+      remainingMs: expiry == null ? 60000 : min(60000, expiry - nowMs),
+    )?.timeoutMs;
+  }
+
   /// Only for a locally saved outbound spool. Received announcements,
   /// including legacy peers using a random secret, never prove ownership.
   bool matchesSavedUpload(
@@ -335,9 +346,12 @@ class LeftBlobs {
 
   /// Keep the uploaded status while at least one complete route has
   /// time left. A legacy relay without a deadline keeps the old behavior.
-  int? get finalExpiry {
+  int? get finalExpiry => finalExpiryWhere(null);
+
+  int? finalExpiryWhere(bool Function(String)? permitted) {
     int? last;
     for (final route in uploads.keys) {
+      if (permitted != null && !permitted(route)) continue;
       final value = _deadlines[route];
       if (value == null) return null;
       if (last == null || value > last) last = value;

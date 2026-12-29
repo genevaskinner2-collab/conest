@@ -483,3 +483,107 @@ mod cold_tests {
         assert_eq!(AlwaysOn.reconcile(false, false, false, 0, 0, 0), Start);
     }
 }
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PollTraffic {
+    Quiet,
+    Pushed,
+    Relayed,
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct PollState {
+    pub foreground: bool,
+    pub busy: bool,
+    pub android: bool,
+    pub background_allowed: bool,
+    pub cold: bool,
+    pub receipt_due: bool,
+    pub factor: u32,
+    pub traffic: PollTraffic,
+}
+
+/// Poll and heartbeat intervals in milliseconds. Delivery of user-visible
+/// work keeps its latency budget even on battery. Only a recent transfer
+/// over a polled mailbox needs the 250ms fallback.
+impl PollState {
+    pub fn cadence(self) -> (Option<u32>, u32) {
+        use PollTraffic::*;
+        let factor = self.factor.clamp(1, 8);
+        let heartbeat = match (self.foreground, self.android, self.busy) {
+            (true, _, true) => 60_000,
+            (true, _, false) => 180_000,
+            (false, true, _) => 600_000 * factor,
+            (false, false, _) => 180_000 * factor,
+        };
+        let poll = match self.traffic {
+            _ if self.cold => None,
+            Relayed => Some(250),
+            Pushed => Some(5000),
+            Quiet if self.foreground => Some(if self.busy { 5000 } else { 15_000 }),
+            Quiet if self.android && !self.background_allowed => None,
+            Quiet if self.android => Some(30_000 * factor),
+            Quiet if self.receipt_due => Some(5000),
+            Quiet => Some(15_000 * factor),
+        };
+        (poll, heartbeat)
+    }
+}
+
+/// Update a relay's non-waiting round trip estimate in microseconds.
+/// A timeout is a lower bound. A delayed subscription is never a sample.
+pub fn relay_estimate(previous: u64, sample: Option<u64>) -> u64 {
+    match sample {
+        Some(duration) if previous == 0 => duration.max(1),
+        Some(duration) => previous.div_ceil(2).saturating_add(duration.div_ceil(2)),
+        None => previous.max(fetch_timeout(previous)),
+    }
+}
+
+pub fn fetch_timeout(estimate: u64) -> u64 {
+    estimate.saturating_mul(3).clamp(4_000_000, 15_000_000)
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    #[test]
+    fn push_and_cold_suppress_the_fast_poll() {
+        let mut state = PollState {
+            foreground: false,
+            busy: false,
+            android: false,
+            background_allowed: true,
+            cold: false,
+            receipt_due: false,
+            factor: 8,
+            traffic: PollTraffic::Quiet,
+        };
+        assert_eq!(state.cadence(), (Some(120_000), 1_440_000));
+        state.receipt_due = true;
+        assert_eq!(state.cadence().0, Some(5000));
+        state.android = true;
+        assert_eq!(state.cadence(), (Some(240_000), 4_800_000));
+        state.background_allowed = false;
+        assert_eq!(state.cadence().0, None);
+        state.traffic = PollTraffic::Relayed;
+        assert_eq!(state.cadence().0, Some(250));
+        state.traffic = PollTraffic::Pushed;
+        assert_eq!(state.cadence().0, Some(5000));
+        state.cold = true;
+        assert_eq!(state.cadence().0, None);
+    }
+
+    #[test]
+    fn relay_deadline_adapts_to_missing_replies_and_recovery() {
+        assert_eq!(fetch_timeout(0), 4_000_000);
+        let first = relay_estimate(0, None);
+        assert_eq!(fetch_timeout(first), 12_000_000);
+        assert_eq!(fetch_timeout(relay_estimate(first, None)), 15_000_000);
+        assert_eq!(relay_estimate(101, Some(103)), 103);
+        assert_eq!(
+            fetch_timeout(relay_estimate(first, Some(400_000))),
+            6_600_000
+        );
+    }
+}

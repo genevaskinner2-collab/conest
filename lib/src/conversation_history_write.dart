@@ -134,6 +134,7 @@ extension _ConversationHistoryWrite on MessengerController {
         _deliveryCounts.upserted(previous, next, found);
         if (group) _verifiedGroupOrders.upserted(previous, next, found);
         if (change.appends) {
+          _chatPreviews.appended(this, chat, conversations[index], row);
           _historyIds.appended(previous, next);
           if (kind == ConversationKind.direct) {
             _historyTimes.appended(previous, next);

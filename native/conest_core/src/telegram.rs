@@ -1086,49 +1086,209 @@ pub fn document(extension: &[u8], bytes: i64, occupied: i64, count: i64, free: i
         && (1..=CAP).contains(&bytes)
         && (0..=CAP - bytes).contains(&occupied)
         && free >= bytes + RESERVE
-        && matches!(
-            extension,
-            b"pdf"
-                | b"txt"
-                | b"csv"
-                | b"rtf"
-                | b"doc"
-                | b"docx"
-                | b"odt"
-                | b"xls"
-                | b"xlsx"
-                | b"ods"
-                | b"ppt"
-                | b"pptx"
-                | b"odp"
-                | b"epub"
-                | b"jpg"
-                | b"jpeg"
-                | b"png"
-                | b"webp"
-                | b"gif"
-                | b"mp3"
-                | b"wav"
-                | b"ogg"
-                | b"opus"
-                | b"m4a"
-                | b"flac"
-                | b"mp4"
-                | b"webm"
-                | b"mov"
-                | b"mkv"
-                | b"zip"
-                | b"7z"
-        )
+        && view_suffix(extension)
+}
+
+/// Desktop opens the validated original directly. Keep the same list of
+/// viewer file types, without applying a temporary-copy quota.
+pub fn view_suffix(extension: &[u8]) -> bool {
+    matches!(
+        extension,
+        b"pdf"
+            | b"txt"
+            | b"csv"
+            | b"rtf"
+            | b"doc"
+            | b"docx"
+            | b"odt"
+            | b"xls"
+            | b"xlsx"
+            | b"ods"
+            | b"ppt"
+            | b"pptx"
+            | b"odp"
+            | b"epub"
+            | b"jpg"
+            | b"jpeg"
+            | b"png"
+            | b"webp"
+            | b"gif"
+            | b"mp3"
+            | b"wav"
+            | b"ogg"
+            | b"opus"
+            | b"m4a"
+            | b"flac"
+            | b"mp4"
+            | b"webm"
+            | b"mov"
+            | b"mkv"
+            | b"zip"
+            | b"7z"
+    )
+}
+
+/// Discussion rows are [linked chat, message, topic]. A channel's own
+/// message IDs never enter the linked group's cursor. The forwarded root
+/// marks the end of the page and is not itself a comment.
+pub fn discussion(chat: i64, root: i64, before: i64, rows: &[[i64; 3]]) -> Option<(bool, i64)> {
+    if rows.len() > 50
+        || !(-MAX_USER..0).contains(&chat)
+        || !(1..=MAX_USER).contains(&root)
+        || (before != 0 && !(root + 1..=MAX_USER).contains(&before))
+    {
+        return None;
+    }
+    let mut previous = MAX_USER + 1;
+    for &[peer, id, topic] in rows {
+        if peer != chat
+            || id < root
+            || id >= previous
+            || (before > 0 && id > before)
+            || (topic != root && !(id == root && topic == 0))
+        {
+            return None;
+        }
+        previous = id;
+    }
+    let skip = rows.first().is_some_and(|row| row[1] == before);
+    let next = if rows.len() == usize::from(skip) || previous == root {
+        0
+    } else {
+        previous
+    };
+    Some((skip, next))
+}
+
+/// Identify a bounded local audio header before invoking the platform player.
+/// Values are 1 for Ogg Opus/Vorbis, 2 for WAVE, 3 for FLAC, 4 for MPEG-1
+/// Layer III and zero for unsupported input (including text playlists).
+pub fn audio(header: &[u8], total_bytes: i64) -> u8 {
+    if !(12..=4096).contains(&header.len()) || total_bytes < header.len() as i64 {
+        return 0;
+    }
+    let le16 = |at| u16::from_le_bytes([header[at], header[at + 1]]);
+    let le32 =
+        |at| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    match &header[..4] {
+        b"OggS" if header.len() >= 28 && header[4] == 0 && header[5] == 2 && header[26] > 0 => {
+            let at = 27 + usize::from(header[26]);
+            let Some(packet) = header.get(at..at + usize::from(header[27])) else {
+                return 0;
+            };
+            let opus = packet.len() >= 19
+                && packet.starts_with(b"OpusHead")
+                && packet[8] == 1
+                && (1..=8).contains(&packet[9]);
+            let vorbis = packet.len() >= 30
+                && packet.starts_with(b"\x01vorbis\0\0\0\0")
+                && (1..=8).contains(&packet[11]);
+            u8::from(opus || vorbis)
+        }
+        b"RIFF"
+            if header.len() >= 44
+                && &header[8..16] == b"WAVEfmt "
+                && (16..=40).contains(&le32(16))
+                && matches!(le16(20), 1 | 3)
+                && (1..=8).contains(&le16(22))
+                && (8000..=384000).contains(&le32(24))
+                && matches!(le16(34), 8 | 16 | 24 | 32)
+                && i64::from(le32(4)) + 8 == total_bytes =>
+        {
+            2
+        }
+        b"fLaC"
+            if header.len() >= 42
+                && header[4] & 127 == 0
+                && header[5..8] == [0, 0, 34]
+                && u16::from_be_bytes([header[8], header[9]]) >= 16
+                && (header[18] != 0 || header[19] != 0 || header[20] >= 16) =>
+        {
+            3
+        }
+        _ if header[0] == 255 && header[1] & 254 == 250 => {
+            let kbps = [
+                0usize, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+            ][usize::from(header[2] >> 4)];
+            let rate = [44100, 48000, 32000, 0][usize::from((header[2] >> 2) & 3)];
+            if kbps == 0 || rate == 0 {
+                return 0;
+            }
+            let at = 144000 * kbps / rate + usize::from((header[2] >> 1) & 1);
+            if header.len() >= at + 4
+                && header[at] == 255
+                && header[at + 1] & 254 == 250
+                && (header[at + 2] & 12) == (header[2] & 12)
+                && (1..=14).contains(&(header[at + 2] >> 4))
+            {
+                4
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
     #[test]
+    fn audio_headers_require_real_stream_markers_before_local_playback() {
+        let mut ogg = [0u8; 47];
+        ogg[..4].copy_from_slice(b"OggS");
+        ogg[5] = 2;
+        ogg[26] = 1;
+        ogg[27] = 19;
+        ogg[28..36].copy_from_slice(b"OpusHead");
+        ogg[36] = 1;
+        ogg[37] = 2;
+        assert_eq!(audio(&ogg, 47), 1);
+        for end in 0..ogg.len() {
+            assert_eq!(audio(&ogg[..end], 47), 0);
+        }
+        ogg[26] = 255;
+        assert_eq!(audio(&ogg, 47), 0);
+        let mut frames = [0; 512];
+        frames[..4].copy_from_slice(&[255, 251, 144, 0]);
+        assert_eq!(audio(&frames, 1024), 0);
+        frames[417..421].copy_from_slice(&[255, 251, 144, 0]);
+        assert_eq!(audio(&frames, 1024), 4);
+        assert_eq!(audio(&frames, 1), 0);
+        assert_eq!(audio(b"#EXTM3U\nnot audio", 100), 0);
+    }
+
+    #[test]
+    fn comment_pages_are_confined_to_a_single_linked_chat_and_topic() {
+        let page = |before, rows: &[[i64; 3]]| discussion(-9, 7, before, rows);
+        assert_eq!(page(0, &[[-9, 11, 7], [-9, 10, 7]]), Some((false, 10)));
+        assert_eq!(
+            page(10, &[[-9, 10, 7], [-9, 8, 7], [-9, 7, 0]]),
+            Some((true, 0))
+        );
+        assert_eq!(page(8, &[[-9, 8, 7]]), Some((true, 0)));
+        assert_eq!(page(0, &[]), Some((false, 0)));
+        for row in [
+            [-8, 10, 7],
+            [-9, 10, 8],
+            [-9, 6, 7],
+            [-9, 10, 0],
+            [-9, 11, 7],
+        ] {
+            assert_eq!(page(10, &[row]), None);
+        }
+        assert_eq!(page(0, &[[-9, 9, 7], [-9, 9, 7]]), None);
+        assert_eq!(page(7, &[]), None);
+        assert_eq!(discussion(-9, i64::MAX, 0, &[]), None);
+    }
+
+    #[test]
     fn documents_preserve_cache_reserve_and_reject_launchers() {
         let cap = 512 << 20;
         let reserve = 128 << 20;
+        assert!(view_suffix(b"pdf"));
+        assert!(!view_suffix(b"lnk"));
+        assert!(!view_suffix(b"desktop"));
         assert!(document(b"pdf", cap, 0, 0, cap + reserve));
         assert!(document(b"7z", 1, cap - 1, 7, 1 + reserve));
         assert!(!document(b"pdf", 1, cap, 7, 1 + reserve));

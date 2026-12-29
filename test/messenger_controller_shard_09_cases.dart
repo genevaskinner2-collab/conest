@@ -505,7 +505,7 @@ void registerMessengerControllerShard09() {
 
   group('Linking a device that already has data', () {
     Future<(MessengerController, MessengerController, MessengerController)>
-    make3(List<String> names) async {
+    make3(List<String> names, {VaultStore? bobVault}) async {
       final network = _InProcessIrohNetwork();
       final relay = _FakeRelayClient();
       final list = <MessengerController>[];
@@ -513,6 +513,7 @@ void registerMessengerControllerShard09() {
         final controller = await _createController(
           relayClient: relay,
           displayName: name,
+          vaultStore: name == 'Bob' ? bobVault : null,
           transportRegistryFactory: network.registry,
         );
         addTearDown(controller.dispose);
@@ -577,6 +578,76 @@ void registerMessengerControllerShard09() {
         return added.linkState == LinkState.chooseData;
       }, reason: 'the choice did not come');
     }
+
+    test('a proven contact join keeps early deletions local through restart', () async {
+      final vault = _MemoryVaultStore();
+      final (alice, bob, phone) = await make3(
+        ['Alice', 'Bob', 'Phone'],
+        bobVault: vault,
+      );
+      await _pairControllers(alice, bob);
+      await _pairControllers(phone, bob);
+      final previous = phone.identity!.accountId;
+      final phoneId = phone.identity!.deviceId;
+      final bobId = bob.identity!.deviceId;
+      final aliceId = alice.identity!.deviceId;
+      Future<RelayEnvelope> send(String kind, String id, String body) {
+        final crypto = CryptoService(identityProvider: () => phone.identity!);
+        return crypto.encryptPayloadEnvelope(
+          kind: kind,
+          messageId: id,
+          conversationId: crypto.conversationIdFor(bobId),
+          senderDeviceId: phoneId,
+          senderAccountId: phone.identity!.accountId,
+          recipientDeviceId: bobId,
+          contact: phone.contactByDeviceId(bobId)!,
+          plaintext: body,
+        );
+      }
+      final early = await send(
+        'message_delete', 'early-join', jsonEncode({'targetMessageId': 'gone'}),
+      );
+      expect(await bob.processEnvelopesForTesting([early]), 1);
+      expect(vault._snapshot.directDeletionKeys, hasLength(1));
+      await bob.processEnvelopesForTesting([
+        await send('direct_message', 'unread', 'still new'),
+      ]);
+      expect(bob.unreadCountFor(phoneId), 1);
+      await link(alice, phone, [bob]);
+      await _waitForIroh(() {
+        unawaited(bob.pollNow());
+        return bob.linkedDevicesOf(aliceId).any((d) => d.deviceId == phoneId);
+      });
+      expect(bob.unreadCountFor(aliceId), 1);
+      await bob.saveForUpdate();
+      final frozen = vault._snapshot;
+      final copy = VaultSnapshot.fromJson(
+        jsonDecode(jsonEncode(frozen.captureForVaultWorker())) as Map<String, dynamic>,
+      );
+      expect(copy.directDeletionOrigins.values, [previous]);
+      expect(copy.directDeletionOrigins, frozen.directDeletionOrigins);
+      expect(copy.copyWith(clearIdentity: true).directDeletionOrigins, isEmpty);
+      final chat = copy.conversations.singleWhere((c) => c.peerDeviceId == aliceId);
+      final proof = copy.directDeletionOrigins.keys.single;
+      expect(jsonEncode(chat.toJson()), isNot(contains(proof)));
+      expect(jsonEncode(chat.messages.single.toJson(forSync: true)), isNot(contains(proof)));
+      final disk = _MemoryVaultStore().._snapshot = copy;
+      final restored = await _createController(
+        displayName: 'Bob',
+        relayClient: _FakeRelayClient(),
+        createIdentity: false,
+        vaultStore: disk,
+      );
+      addTearDown(restored.dispose);
+      expect(restored.unreadCountFor(aliceId), 1);
+      await restored.processEnvelopesForTesting([
+        await send('direct_message', 'gone', 'must stay removed'),
+        await send('direct_message', 'fresh', 'new chat row'),
+      ]);
+      final ids = restored.messagesFor(aliceId).map((row) => row.id);
+      expect(ids, containsAll(['unread', 'fresh']));
+      expect(ids, isNot(contains('gone')));
+    });
 
     test('a contact both devices know keeps one chat with every message '
         'once, and this device\'s own alias for them', () async {

@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
 import 'native_attachment_crypto.dart';
@@ -18,6 +19,7 @@ final class AttachmentBlockBusy extends StateError {
 typedef _BlockRequest = ({
   int id,
   bool encrypt,
+  bool nameSealed,
   Uint8List key,
   Uint8List nonce,
   Uint8List aad,
@@ -137,6 +139,7 @@ class AttachmentBlockWorker {
     Uint8List? bytes,
     Uint8List? hash, {
     String? blobHash,
+    void Function(String)? onBlobHash,
     int sourceId = 0,
     int index = 0,
     int? sourceLength,
@@ -172,12 +175,15 @@ class AttachmentBlockWorker {
       final id = _sequence++;
       final result = Completer<List<Object?>>();
       try {
-        if (sourceId != 0) {
+        // The optional native output ticket has no relay hash slot.
+        // Relay uploads use the worker-owned frame even during this trial.
+        if (sourceId != 0 && onBlobHash == null) {
           output = _nativeOutputs?.reserveSealedOutput(length);
         }
         final _BlockRequest request = (
           id: id,
           encrypt: encrypt,
+          nameSealed: onBlobHash != null,
           key: key,
           nonce: nonce,
           aad: aad,
@@ -197,6 +203,10 @@ class AttachmentBlockWorker {
         rethrow;
       }
       final response = await result.future;
+      if (onBlobHash != null) {
+        if (_closed) throw StateError('Attachment worker closed.');
+        onBlobHash(response[3] as String);
+      }
       if (output == null) return response;
       if (_closed || response[1] != true) {
         throw StateError('Attachment output unavailable.');
@@ -216,8 +226,19 @@ class AttachmentBlockWorker {
     required Uint8List nonce,
     required Uint8List aad,
     required Uint8List plaintext,
+    void Function(String)? onBlobHash,
   }) async {
-    return _encrypted(await _run(true, key, nonce, aad, plaintext, null));
+    return _encrypted(
+      await _run(
+        true,
+        key,
+        nonce,
+        aad,
+        plaintext,
+        null,
+        onBlobHash: onBlobHash,
+      ),
+    );
   }
 
   /// No plaintext crosses the UI isolate for an immutable private spool.
@@ -228,6 +249,7 @@ class AttachmentBlockWorker {
     required Uint8List aad,
     required int index,
     required int length,
+    void Function(String)? onBlobHash,
   }) => source.withHandle((id) async {
     return _encrypted(
       await _run(
@@ -240,6 +262,7 @@ class AttachmentBlockWorker {
         sourceId: id,
         index: index,
         sourceLength: length,
+        onBlobHash: onBlobHash,
       ),
     );
   });
@@ -363,6 +386,7 @@ Future<void> _runBlockWorker(SendPort replies) async {
       if (native != null && native.supportsInPlaceBlocks) {
         final result = native.applyWorkerBlock(
           seal: encrypt,
+          nameSealed: request.nameSealed,
           key: key,
           nonce: nonce,
           aad: aad,
@@ -373,7 +397,12 @@ Future<void> _runBlockWorker(SendPort replies) async {
           sourceId: request.sourceId,
           index: request.index,
         );
-        replies.send([id, result.output, if (encrypt) result.hash]);
+        replies.send([
+          id,
+          result.output,
+          if (encrypt) result.hash,
+          if (request.nameSealed) result.sealedHash,
+        ]);
         continue;
       }
       if (input == null || request.sourceId != 0) {
@@ -443,10 +472,22 @@ Future<void> _runBlockWorker(SendPort replies) async {
           output = [plaintext];
         }
       }
+      String? sealedHash;
+      if (request.nameSealed) {
+        // Older libraries and pure Dart may produce a separate tag.
+        // Stream both segments in wire order without joining the payload.
+        final sink = Sha256().newHashSink();
+        for (final part in output) {
+          sink.add(Uint8List.sublistView(part));
+        }
+        sink.close();
+        sealedHash = crypto.Digest((await sink.hash()).bytes).toString();
+      }
       replies.send([
         id,
         TransferableTypedData.fromList(output),
         if (encrypt) hash,
+        if (request.nameSealed) sealedHash,
       ]);
     } catch (error) {
       replies.send([id, error.toString()]);

@@ -1729,6 +1729,7 @@
   "telegramPermEditOutgoing": "修改你发送的内容",
   "telegramPermCommands": "添加命令",
   "telegramDownloads": "下载",
+  "telegramComments": "评论",
   "telegramUnreadMentions": "未读提及和回复",
   "telegramUnreadReactions": "未读回应",
   "telegramMarkUnread": "标记为未读",

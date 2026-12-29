@@ -195,6 +195,104 @@ impl Turn {
     }
 }
 
+/// One admission for a sealed forwarding request. A retry of an already
+/// queued envelope does not enter this command. No sender address crosses
+/// the boundary. The owner persists the accepted usage with the envelope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ForwardUsage {
+    pub count: u32,
+    pub bytes: u32,
+    pub rollover: bool,
+}
+
+impl ForwardUsage {
+    pub fn reserve(
+        prior_day: i64,
+        day: i64,
+        count: i64,
+        bytes: i64,
+        size: i64,
+        sender_pending: i64,
+        total_pending: i64,
+    ) -> Option<Self> {
+        if !(0..=100_000_000).contains(&day)
+            || !(0..=day).contains(&prior_day)
+            || !(0..=500).contains(&count)
+            || !(count..=8 * 1024 * 1024).contains(&bytes)
+            || bytes > count * 65536
+            || !(1..=65536).contains(&size)
+            || !(0..500).contains(&total_pending)
+            || !(0..50).contains(&sender_pending)
+            || sender_pending > total_pending
+        {
+            return None;
+        }
+        let rollover = day != prior_day;
+        let next_count = if rollover { 1 } else { count + 1 };
+        let next_bytes = if rollover { size } else { bytes + size };
+        if next_count > 500 || next_bytes > 8 * 1024 * 1024 {
+            return None;
+        }
+        Some(Self {
+            count: next_count as u32,
+            bytes: next_bytes as u32,
+            rollover,
+        })
+    }
+}
+
+/// Gateways are ordered lexically by the caller. Only local score bits,
+/// round-trip estimates and target-specific tie breaks enter this command.
+/// An incumbent yields only to better reach or a reachable direct path.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Gateway {
+    pub flags: u8,
+    pub rtt: f64,
+    pub tie: u32,
+}
+
+impl Gateway {
+    const REACH: u8 = 1;
+    const DIRECT: u8 = 2;
+    const MAINS: u8 = 4;
+    const DESKTOP: u8 = 8;
+    const METERED: u8 = 16;
+
+    pub fn rank(scores: &[Self], current: Option<usize>) -> Option<(Vec<usize>, usize)> {
+        if scores.is_empty()
+            || scores.len() > usize::from(CAPACITY)
+            || current.is_some_and(|id| id >= scores.len())
+            || scores.iter().any(|score| score.flags > 31)
+        {
+            return None;
+        }
+        let mut order: Vec<_> = (0..scores.len()).collect();
+        let has = |id: usize, bit| scores[id].flags & bit != 0;
+        order.sort_unstable_by(|&a, &b| {
+            let prefer = |bit| has(b, bit).cmp(&has(a, bit));
+            let x = scores[a];
+            let y = scores[b];
+            // Dart's double.compareTo puts all NaNs last and distinguishes
+            // negative and positive zero.
+            let rtt = |v: f64| if v.is_nan() { f64::NAN } else { v };
+            prefer(Self::REACH)
+                .then_with(|| prefer(Self::DIRECT))
+                .then_with(|| rtt(x.rtt).total_cmp(&rtt(y.rtt)))
+                .then_with(|| prefer(Self::MAINS))
+                .then_with(|| prefer(Self::DESKTOP))
+                .then_with(|| prefer(Self::METERED).reverse())
+                .then_with(|| x.tie.cmp(&y.tie))
+                .then_with(|| a.cmp(&b))
+        });
+        let first = order[0];
+        let keep = current.filter(|&old| {
+            !has(first, Self::REACH)
+                || (has(old, Self::REACH) && (!has(first, Self::DIRECT) || has(old, Self::DIRECT)))
+        });
+        Some((order, keep.unwrap_or(first)))
+    }
+}
+
 /// Relative release times for a single account's rolling frame quota.
 /// The ring has one entry per quota unit, with free entries first. Pacing
 /// continues while older sends expire. A new send reuses the earliest
@@ -252,6 +350,65 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_preserves_both_daily_limits_and_rolls_only_forward() {
+        let reserve = ForwardUsage::reserve;
+        let cap = 8 * 1024 * 1024;
+        assert_eq!(
+            reserve(7, 7, 499, cap - 1, 1, 49, 499),
+            Some(ForwardUsage {
+                count: 500,
+                bytes: cap as u32,
+                rollover: false,
+            })
+        );
+        assert_eq!(
+            reserve(7, 8, 500, cap, 65536, 0, 0),
+            Some(ForwardUsage {
+                count: 1,
+                bytes: 65536,
+                rollover: true,
+            })
+        );
+        assert_eq!(reserve(7, 6, 0, 0, 1, 0, 0), None);
+        assert_eq!(reserve(7, 7, 500, 500, 1, 0, 0), None);
+        assert_eq!(reserve(7, 7, 499, cap - 1, 2, 0, 0), None);
+        assert_eq!(reserve(7, 8, 1, 0, 1, 0, 0), None);
+        assert_eq!(reserve(7, 8, 0, 1, 1, 0, 0), None);
+        assert_eq!(reserve(7, 8, 1, 65537, 1, 0, 0), None);
+        assert_eq!(reserve(7, 7, 0, 0, 0, 0, 0), None);
+        assert_eq!(reserve(7, 7, 0, 0, 65537, 0, 0), None);
+        assert_eq!(reserve(7, 7, 0, 0, 1, 50, 50), None);
+        assert_eq!(reserve(7, 7, 0, 0, 1, 1, 0), None);
+        assert_eq!(reserve(7, 7, 0, 0, 1, 0, 500), None);
+    }
+
+    #[test]
+    fn gateway_priority_and_incumbent_hysteresis_are_distinct() {
+        let row = |flags, rtt, tie| Gateway { flags, rtt, tie };
+        let scores = [
+            row(0, 0.0, 0),
+            row(1, 0.0, 0),
+            row(3, 5.0, 1),
+            row(3, 5.0, 0),
+            row(3, 5.0, 0),
+            row(7, 5.0, u32::MAX),
+            row(15, 5.0, u32::MAX),
+            row(31, 5.0, u32::MAX),
+            row(3, 1.0, 0),
+        ];
+        let expected = vec![8, 6, 7, 5, 3, 4, 2, 1, 0];
+        for (old, elected) in [(None, 8), (Some(0), 8), (Some(1), 8), (Some(2), 2)] {
+            let result = Gateway::rank(&scores, old).unwrap();
+            assert_eq!(result.0, expected);
+            assert_eq!(result.1, elected);
+        }
+        assert_eq!(Gateway::rank(&scores, Some(9)), None);
+        assert_eq!(Gateway::rank(&[row(32, 0.0, 0)], None), None);
+        assert_eq!(Gateway::rank(&[Gateway::default(); 17], None), None);
+        assert_eq!(Gateway::rank(&[], None), None);
+    }
 
     #[test]
     fn chatmail_quota_expires_while_earlier_frames_are_paced() {

@@ -159,6 +159,55 @@ void main() {
     });
   }
 
+  testWidgets(
+    'verified channel readers can browse beyond the live cap until revoked',
+    (tester) async {
+      await open(tester, canary: false, kind: 'channel');
+      for (var i = 1; i < capacity ~/ 50; i++) {
+        await client.loadOlder(10);
+      }
+      await tester.pumpAndSettle();
+      expect(browse, findsNothing);
+      void status(String type) => engine.emit({
+        '@type': 'updateSupergroup',
+        'supergroup': {
+          '@type': 'supergroup',
+          'id': 10,
+          'is_channel': true,
+          'status': {'@type': type},
+        },
+      });
+      status('chatMemberStatusMember');
+      await tester.pumpAndSettle();
+      expect(client.chats[10]!.canPost, isFalse);
+      final stale = tester.widget<TextButton>(browse).onPressed!;
+      final reads = count('viewMessages');
+      final before = count('getChatHistory');
+      await tester.tap(browse);
+      await tester.pumpAndSettle();
+      expect(find.text('m100'), findsOneWidget);
+      expect(count('getChatHistory'), before + 1);
+      expect(client.visibleMessage(10, 100), isNull);
+      final next = tester
+          .widget<TextButton>(
+            find.byKey(const ValueKey('telegram-earlier-next')),
+          )
+          .onPressed!;
+      status('chatMemberStatusLeft');
+      await tester.pumpAndSettle();
+      expect(find.text('m100'), findsNothing);
+      next();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(browse, findsNothing);
+      stale();
+      await tester.pumpAndSettle();
+      expect(count('getChatHistory'), before + 1);
+      expect(count('viewMessages'), reads);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('unsupported channel at capacity offers no ineffective fetch', (
     tester,
   ) async {

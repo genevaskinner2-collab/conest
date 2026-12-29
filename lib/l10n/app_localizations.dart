@@ -10528,6 +10528,12 @@ abstract class AppLocalizations {
   /// **'Downloads'**
   String get telegramDownloads;
 
+  /// Open the discussion of a Telegram channel post.
+  ///
+  /// In en, this message translates to:
+  /// **'Comments'**
+  String get telegramComments;
+
   /// Open Telegram messages with unread mentions or replies.
   ///
   /// In en, this message translates to:

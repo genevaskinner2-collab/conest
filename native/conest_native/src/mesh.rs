@@ -158,6 +158,77 @@ pub extern "C" fn conest_mesh_turn_v2(
     .unwrap_or(-1)
 }
 
+/// Positive results carry the updated bytes, count at bit 32, and a
+/// rollover bit at 48. Zero denies capacity, including malformed inputs.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_forward_v1(
+    prior_day: i64,
+    day: i64,
+    count: i64,
+    bytes: i64,
+    size: i64,
+    sender_pending: i64,
+    total_pending: i64,
+) -> i64 {
+    conest_core::mesh::ForwardUsage::reserve(
+        prior_day,
+        day,
+        count,
+        bytes,
+        size,
+        sender_pending,
+        total_pending,
+    )
+    .map_or(0, |row| {
+        i64::from(row.bytes) | (i64::from(row.count) << 32) | (i64::from(row.rollover) << 48)
+    })
+}
+
+/// Each gateway supplies a score word (flags in bits 0..4, unsigned tie
+/// in the upper 32 bits) and a binary64 RTT. The output prefix contains
+/// ranked ordinals. Return the elected ordinal, or -1 on invalid input.
+///
+/// # Safety
+/// Caller lends exclusive access to an initialized, aligned array of
+/// exactly `count * 2` u64 words until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_mesh_gateway_v1(
+    input: *mut u64,
+    count: usize,
+    current: i32,
+) -> i32 {
+    use conest_core::mesh::{CAPACITY, Gateway};
+    const LIMIT: usize = CAPACITY as usize;
+    if input.is_null()
+        || !input.is_aligned()
+        || !(1..=LIMIT).contains(&count)
+        || !(-1..count as i32).contains(&current)
+    {
+        return -1;
+    }
+    // SAFETY: the caller lends exactly this bounded scratch array.
+    let words = unsafe { std::slice::from_raw_parts_mut(input, count * 2) };
+    let mut scores = [Gateway::default(); LIMIT];
+    for (row, pair) in scores.iter_mut().zip(words.chunks_exact(2)) {
+        if pair[0] as u32 > 31 {
+            return -1;
+        }
+        *row = Gateway {
+            flags: pair[0] as u8,
+            rtt: f64::from_bits(pair[1]),
+            tie: (pair[0] >> 32) as u32,
+        };
+    }
+    let Some((order, elected)) = Gateway::rank(&scores[..count], usize::try_from(current).ok())
+    else {
+        return -1;
+    };
+    for (word, index) in words.iter_mut().zip(order) {
+        *word = index as u64;
+    }
+    elected as i32
+}
+
 /// Simulate a bounded batch without changing the caller's live budget.
 /// Only relative times and token credit cross the boundary.
 ///
@@ -197,6 +268,38 @@ pub unsafe extern "C" fn conest_mesh_window_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_abi_never_truncates_counts_or_recovers_invalid_rows() {
+        let reserve = conest_mesh_forward_v1;
+        assert_eq!(reserve(2, 2, 3, 200, 40, 1, 2), (4 << 32) | 240);
+        assert_eq!(
+            reserve(2, 3, 500, 500, 40, 1, 2),
+            (1 << 48) | (1 << 32) | 40
+        );
+        assert_eq!(reserve(2, 1, 0, 0, 1, 0, 0), 0);
+        assert_eq!(reserve(2, 3, i64::MAX, i64::MAX, 1, 0, 0), 0);
+        assert_eq!(reserve(2, 3, 0, 0, i64::MAX, 0, 0), 0);
+        assert_eq!(reserve(2, 3, 0, 0, 1, 0, -1), 0);
+    }
+
+    #[test]
+    fn gateway_requires_legal_flags_and_preserves_unsigned_ties() {
+        let mut words = [u64::from(u32::MAX) << 32, 0, 1 << 32, 0, 0, 0];
+        let call = |rows: &mut [u64], current| unsafe {
+            conest_mesh_gateway_v1(rows.as_mut_ptr(), rows.len() / 2, current)
+        };
+        assert_eq!(call(&mut words, 3), -1);
+        assert_eq!(call(&mut words, -2), -1);
+        assert_eq!(call(&mut words, -1), 2);
+        assert_eq!(&words[..3], &[2, 1, 0]);
+        assert_eq!(call(&mut [32, 0], -1), -1);
+        assert_eq!(call(&mut [0; 34], -1), -1);
+        assert_eq!(
+            unsafe { conest_mesh_gateway_v1(std::ptr::null_mut(), 1, -1) },
+            -1
+        );
+    }
 
     #[test]
     fn window_needs_bounded_ordered_relative_expiries() {

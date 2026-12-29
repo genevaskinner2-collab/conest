@@ -1,21 +1,50 @@
 use conest_core::cable::{self, Endpoint, Probe};
 
-/// Age of the best proven candidate so far, or -1 before the first choice.
-#[unsafe(no_mangle)]
-pub extern "C" fn conest_cable_file_v1(age: i64, best: i64, flags: i32) -> i32 {
-    if best < -1 || !(0..=127).contains(&flags) {
-        return -1;
-    }
-    let candidate = cable::FileCandidate {
+fn file_candidate(flags: i32) -> cable::FileCandidate {
+    cable::FileCandidate {
         listed: flags & 1 != 0,
         has_port: flags & 2 != 0,
         group: flags & 4 != 0,
         ipv4: flags & 8 != 0,
         binary: flags & 16 != 0,
         cooling: flags & 32 != 0,
-    };
+    }
+}
+
+/// Age of the best proven candidate so far, or -1 before the first choice.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_file_v1(age: i64, best: i64, flags: i32) -> i32 {
+    if best < -1 || !(0..=127).contains(&flags) {
+        return -1;
+    }
+    let candidate = file_candidate(flags);
     let plan = cable::file_plan(candidate, age, (best >= 0).then_some(best), flags & 64 != 0);
     i32::from(plan.select) | i32::from(plan.renew) << 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_contact_file_v1(age: i64, best: i64, flags: i32) -> i32 {
+    if best < -1 || !(0..=127).contains(&flags) {
+        return -1;
+    }
+    i32::from(cable::contact_file_plan(
+        file_candidate(flags),
+        age,
+        (best >= 0).then_some(best),
+        flags & 64 != 0,
+    ))
+}
+
+#[test]
+fn contact_file_mask_excludes_group_authority() {
+    use conest_cable_contact_file_v1 as file;
+    assert_eq!(file(0, -1, 11), 1);
+    assert_eq!(file(0, -1, 75), 0);
+    assert_eq!(file(0, -1, 91), 1);
+    assert_eq!(file(0, -1, 95), 0);
+    assert_eq!(file(0, -1, 123), 0);
+    assert_eq!(file(0, -2, 91), -1);
+    assert_eq!(file(0, -1, 128), -1);
 }
 
 #[test]

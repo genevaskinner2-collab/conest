@@ -1156,6 +1156,7 @@ void _telegramControllerTests() {
       List<Map<String, dynamic>>? rows,
       _HeldChatEngine? replacement,
       PlatformBridge? platformBridge,
+      Directory? telegramRoot,
     }) async {
       final engine = _HeldChatEngine()
         ..hold = hold
@@ -1200,8 +1201,9 @@ void _telegramControllerTests() {
         },
       });
       final controller = (await tester.runAsync(() async {
-        final dir = await Directory.systemTemp.createTemp('tg-held-open-');
-        addTearDown(() => dir.delete(recursive: true));
+        final dir = telegramRoot ??
+            await Directory.systemTemp.createTemp('tg-held-open-');
+        if (telegramRoot == null) addTearDown(() => dir.delete(recursive: true));
         final c = await _createController(
           relayClient: _FakeRelayClient(),
           displayName: 'Owner',
@@ -1916,12 +1918,29 @@ void _telegramControllerTests() {
         testWidgets(
           'Telegram attachment action follows $scenario, downloaded=$downloaded',
           (tester) async {
-            const originalPath = '/tmp/fake/77.bin';
-            const replacementPath = '/tmp/fake/replacement.bin';
+            Directory? root;
+            var originalPath = '';
+            var replacementPath = '';
+            if (downloaded) {
+              await tester.runAsync(() async {
+                final dir = await Directory.systemTemp.createTemp('tg-document-');
+                addTearDown(() => dir.delete(recursive: true));
+                root = dir;
+                final files = await Directory('${dir.path}/telegram/files')
+                    .create(recursive: true);
+                Future<String> create(String name) async {
+                  final file = await File('${files.path}/$name.pdf')
+                      .writeAsBytes(List<int>.filled(100, 7));
+                  return file.resolveSymbolicLinks();
+                }
+                originalPath = await create('original');
+                replacementPath = await create('replacement');
+              });
+            }
             final platform = _RecordingPlatformBridge();
             Map<String, dynamic> content(
               int id, {
-              String path = originalPath,
+              String? path,
             }) => {
               '@type': 'messageDocument',
               'document': {
@@ -1930,7 +1949,7 @@ void _telegramControllerTests() {
                   'id': id,
                   'size': 100,
                   'local': {
-                    'path': path,
+                    'path': path ?? originalPath,
                     'is_downloading_completed': downloaded,
                   },
                 },
@@ -1941,6 +1960,7 @@ void _telegramControllerTests() {
               canary: true,
               nested: scenario == 'covered',
               platformBridge: platform,
+              telegramRoot: root,
               rows: [
                 FakeTdEngine.message(id: 101, chatId: 10, content: content(77)),
               ],
@@ -1994,6 +2014,7 @@ void _telegramControllerTests() {
             await tester.pumpAndSettle();
             captured();
             await tester.pumpAndSettle();
+            if (downloaded) await settleUi(tester);
             if (logout != null) {
               engine.released.complete();
               await logout;
@@ -2013,6 +2034,7 @@ void _telegramControllerTests() {
               }
               await tester.tap(button);
               await tester.pumpAndSettle();
+              if (downloaded) await settleUi(tester);
             }
             if (downloaded) {
               expect(platform.opened, [Uri.file(path)]);

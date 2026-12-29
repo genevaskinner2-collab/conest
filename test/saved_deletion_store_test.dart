@@ -1323,6 +1323,85 @@ void main() {
     },
   );
 
+  for (final first in ['picker ahead', 'local ahead', 'damaged local']) {
+    test('Saved picker retries preserve a verified floor after $first', () async {
+      final earlierFloor = await floor.readAsBytes();
+      final earlierReceipt = await receipt.readAsBytes();
+      final prior = File('${root.path}/prior');
+      await put(prior, earlierReceipt);
+      await removeRow();
+      final latest = await primary.readAsBytes();
+      await receipt.copy(retained.path);
+      final session = SavedRecoverySession();
+      // The bootstrap creates a new key provider and store on every attempt.
+      VaultStore attempt(File? selected, {File? profile}) => VaultStore(
+        vaultFileProvider: () async => profile ?? vault,
+        keyProvider: FileVaultKeyProvider(
+          fileProvider: () async => File('${root.path}/key'),
+        ),
+        requiredSavedReceipt: selected,
+        savedRecovery: session,
+      );
+      Future<void> staleSet() async {
+        await legacySave(original);
+        await put(floor, earlierFloor);
+        await put(primary, oldSet);
+        await put(mirror, oldSet);
+      }
+
+      if (first == 'damaged local') {
+        // The selected proof agrees, then the active receipt fails.
+        await put(receipt, [1, 2, 3]);
+        await expectLater(attempt(retained).load(), blocked);
+        await staleSet();
+      } else {
+        await staleSet();
+        if (first == 'picker ahead') await put(receipt, earlierReceipt);
+        await expectLater(
+          attempt(first == 'local ahead' ? null : retained).load(),
+          blocked,
+        );
+      }
+      await put(receipt, earlierReceipt);
+      await expectLater(attempt(prior).load(), blocked);
+      await expectLater(attempt(null).load(), blocked);
+      expect(await receipt.readAsBytes(), orderedEquals(earlierReceipt));
+      expect(await primary.readAsBytes(), orderedEquals(oldSet));
+
+      // A different path cannot silently discard this attempt's bound.
+      final other = File('${root.path}/other');
+      await expectLater(attempt(prior, profile: other).load(), blocked);
+      await expectLater(attempt(prior).load(), blocked);
+
+      await put(primary, latest);
+      await put(mirror, latest);
+      final verified = await attempt(retained).load();
+      expect(verified.conversations.single.messages.single.id, 'retained');
+      // Opening the vault can succeed before a later bootstrap step fails.
+      await staleSet();
+      await put(receipt, earlierReceipt);
+      await expectLater(attempt(prior).load(), blocked);
+      await put(primary, latest);
+      await put(mirror, latest);
+      await attempt(retained).load();
+      await checkRecovery();
+    });
+  }
+
+  test('a damaged picker receipt cannot bind a later attempt', () async {
+    final session = SavedRecoverySession();
+    Future<VaultSnapshot> attempt() => VaultStore(
+      vaultFileProvider: () async => vault,
+      keyProvider: keys,
+      requiredSavedReceipt: retained,
+      savedRecovery: session,
+    ).load();
+    await put(retained, [1, 2, 3]);
+    await expectLater(attempt(), blocked);
+    await receipt.copy(retained.path);
+    expect((await attempt()).conversations.single.messages, hasLength(2));
+  });
+
   test('replacement cannot hide a newer pending receipt', () async {
     final initial = await receipt.readAsBytes();
     final previous = await floor.readAsBytes();

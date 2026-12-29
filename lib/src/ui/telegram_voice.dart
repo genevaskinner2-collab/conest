@@ -239,12 +239,14 @@ class TelegramVoicePlayButton extends StatefulWidget {
     super.key,
     required this.path,
     required this.root,
+    this.music = false,
     required this.opened,
     required this.service,
     required this.current,
   });
   final String path;
   final String root;
+  final bool music;
   final Future<void> Function() opened;
   final VoiceMessageService Function() service;
   final bool Function() current;
@@ -269,7 +271,9 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
   @override
   void didUpdateWidget(TelegramVoicePlayButton oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path || oldWidget.root != widget.root) {
+    if (oldWidget.path != widget.path ||
+        oldWidget.root != widget.root ||
+        oldWidget.music != widget.music) {
       _playback.stop();
     }
   }
@@ -295,6 +299,7 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
         mounted &&
         request.path == widget.path &&
         request.root == widget.root &&
+        request.music == widget.music &&
         request.current() &&
         widget.current();
     try {
@@ -302,6 +307,7 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
         root: request.root,
         path: request.path,
         service: request.service,
+        music: request.music,
         current: current,
         opened: request.opened,
       );
@@ -309,7 +315,13 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
       if (mounted && current()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(l10nOf(context).uiVoiceMessageBytesAreNotF8339B),
+            content: Text(
+              request.music
+                  ? l10nOf(context).uiPlaybackFailedValue1C0E1A(
+                      l10nOf(context).uiUnavailable2C9C1F,
+                    )
+                  : l10nOf(context).uiVoiceMessageBytesAreNotF8339B,
+            ),
           ),
         );
       }
@@ -320,9 +332,13 @@ class _TelegramVoicePlayButtonState extends State<TelegramVoicePlayButton>
   Widget build(BuildContext context) {
     final labels = l10nOf(context);
     return IconButton(
-      tooltip: _playback.playing
-          ? labels.uiPauseVoiceMessageECD12D
-          : labels.uiPlayVoiceMessageB16684,
+      tooltip: widget.music
+          ? (_playback.playing
+                ? labels.uiPause781961
+                : labels.uiPlayPreview47BB44)
+          : (_playback.playing
+                ? labels.uiPauseVoiceMessageECD12D
+                : labels.uiPlayVoiceMessageB16684),
       visualDensity: VisualDensity.compact,
       icon: Icon(
         _playback.playing

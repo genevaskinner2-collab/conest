@@ -419,9 +419,12 @@ void _cableLinkControllerTests() {
       bool pause = false,
       bool holdRetry = false,
       bool holdProbe = false,
+      bool mixed = false,
+      bool lateProof = false,
     }) async {
       const oldHost = '169.254.20.2';
       const newHost = '169.254.30.2';
+      const wifi = '192.168.1.30';
       const replacementLocal = '169.254.30.1';
       final sender = _RecordingCableBlockChannel(host: '192.168.1.20');
       final receiver = _InProcessLanDirectChannel(host: oldHost);
@@ -431,7 +434,7 @@ void _cableLinkControllerTests() {
         bobAnswers: false,
         aliceChannel: sender,
         bobChannel: receiver,
-        bobLanAddresses: const ['192.168.99.20'],
+        bobLanAddresses: mixed ? const [wifi] : const ['192.168.99.20'],
       );
       for (final side in [alice, bob]) {
         final connectivity = side.identity!.connectivity;
@@ -460,7 +463,13 @@ void _cableLinkControllerTests() {
         );
         links.notePorts(bobId, {'direct': port, 'binary': 1});
         expect(
-          links.onProbeReply(links.pendingProbeIdsForTesting.single, bobId),
+          links.onProbeReply(
+            links.pendingProbeIdsForTesting.single,
+            bobId,
+            replyPorts: mixed && !lateProof
+                ? links.hints.portsFor(bobId)
+                : null,
+          ),
           isTrue,
         );
       }
@@ -507,6 +516,64 @@ void _cableLinkControllerTests() {
         }
         unawaited(alice.pollNow());
         return attachmentId;
+      }
+
+      if (mixed) {
+        void hint() => alice.cachePeerLanDirectHintForTesting(bobId, {
+          'senderLanDirectPort': port,
+          'senderLanAddresses': [wifi],
+          'senderLanBinaryVersion': 1,
+        });
+        hint();
+        final primary = alice.peerLanDirectEndpointForTesting(bobId)!;
+        expect(primary.host, wifi);
+        final probe = Completer<bool>();
+        if (lateProof) {
+          primary.consecutiveFailures = 1;
+          sender.heldProbe = probe.future;
+          addTearDown(() {
+            if (!probe.isCompleted) probe.complete(false);
+          });
+        }
+        final original = await offerFile('failed.bin');
+        if (lateProof) {
+          // A peer-wide legacy port alone could not redirect a block.
+          // A signed reply now binds the alternate during the TCP probe.
+          await sender.probeStarted.future.timeout(const Duration(seconds: 5));
+          aliceClockOffset = const Duration(seconds: 31);
+          links.reprobeConfirmed();
+          expect(
+            links.onProbeReply(
+              links.pendingProbeIdsForTesting.single,
+              bobId,
+              replyPorts: links.hints.portsFor(bobId)!,
+            ),
+            isTrue,
+          );
+          expect(alice.peerLanDirectEndpointForTesting(bobId), same(primary));
+          probe.complete(false);
+        }
+        await _waitForIroh(
+          () => alice.peerLanDirectEndpointForTesting(bobId)?.host == oldHost,
+          reason: 'failed Wi-Fi did not yield to the live cable',
+        );
+        expect(
+          sender.blockDestinations.take(2),
+          [wifi, lateProof ? wifi : oldHost],
+        );
+        hint();
+        expect(alice.peerLanDirectEndpointForTesting(bobId)?.host, oldHost);
+        final recovered = lateProof
+            ? await offerFile('recovered.bin')
+            : original;
+        await _waitForIroh(() => bob.attachmentAvailableLocally(recovered));
+        expect(sender.blockDestinations.last, oldHost);
+        final path = await bob.attachmentCachePathFor(recovered);
+        expect(await File(path!).readAsBytes(), contents);
+        aliceClockOffset += const Duration(seconds: 11);
+        hint();
+        expect(alice.peerLanDirectEndpointForTesting(bobId)?.host, wifi);
+        return;
       }
 
       if (holdProbe) {
@@ -605,6 +672,20 @@ void _cableLinkControllerTests() {
       final cache = await bob.attachmentCachePathFor(attachmentId);
       expect(await File(cache!).readAsBytes(), contents);
     }
+
+    test(
+      'failed Wi-Fi yields to the proven cable while both are listed',
+      () async {
+        await testCableReplug(mixed: true, lateProof: true);
+      },
+    );
+
+    test(
+      'one failed Wi-Fi block retries on the proven binary cable',
+      () async {
+        await testCableReplug(mixed: true);
+      },
+    );
 
     test(
       'a held binary file block retries on the freshly proved cable address',

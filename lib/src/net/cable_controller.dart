@@ -236,6 +236,9 @@ extension _CableController on MessengerController {
     );
     if (action == CableEndpoint.renew && existing != null) {
       existing.cachedAt = DateTime.now().toUtc();
+      // An authenticated proof, unlike a repeated offer hint, retires
+      // a reachability probe started against the previous endpoint.
+      existing.successGeneration++;
       return;
     }
     if (action == CableEndpoint.install && direct != null) {
@@ -251,6 +254,52 @@ extension _CableController on MessengerController {
       );
       if (resume) _cablePeerChanged(entry.deviceId);
     }
+  }
+
+  static final _recoveredCables = Expando<DateTime>();
+
+  /// During a failed route's cooldown, repeated Wi-Fi hints must not
+  /// immediately undo failover. A withdrawn or changed cable still loses.
+  bool _preferRecoveredCable(String id, LanDirectEndpoint endpoint) {
+    final until = _recoveredCables[endpoint];
+    return until != null &&
+        until.isAfter(_now()) &&
+        _lanDirectEndpointUsable(endpoint) &&
+        _isCableContact(id) &&
+        _cable?.isFreshFileEndpoint(id, endpoint.host, endpoint.port) == true;
+  }
+
+  /// The failed address can still be listed and its TCP port can be
+  /// listening. Select a different proved address and its own file port.
+  bool _switchFailedLanToCable(
+    String id,
+    LanDirectEndpoint failed, {
+    bool retry = false,
+  }) {
+    final cable = _cable;
+    if (cable == null ||
+        !_cableLinksActive ||
+        !identical(failed, _peerLanDirect[id])) {
+      return false;
+    }
+    const cooldown = MessengerController._lanDirectCooldown;
+    final alternate = cable.afterDirectFailure(
+      id,
+      failed.host,
+      failed.port,
+      binary: failed.binaryBlockVersion >= 1,
+      cooldown: cooldown,
+      onlyIfAlternate: retry,
+    );
+    if (alternate == null) return false;
+    failed.demotedUntil = DateTime.now().toUtc().add(cooldown);
+    _seedCableLanDirect(alternate, resume: false);
+    final replacement = _peerLanDirect[id];
+    if (replacement == null || identical(replacement, failed)) return false;
+    _recoveredCables[replacement] = _now().add(cooldown);
+    _blockStripers.remove(id)?.resetRoutes();
+    _cablePeerChanged(id);
+    return true;
   }
 
   /// A link watcher can report a USB unplug before a platform network

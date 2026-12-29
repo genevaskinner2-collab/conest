@@ -50,6 +50,26 @@ void main() {
     expect(result?.mark, available ? 17 : null);
     expect(result?.through, isNull);
   });
+  test('read boundary rejects stale, missing and hidden rows', () {
+    final native = Platform.environment['CONEST_HISTORY_READ_BOUNDARY_NATIVE'];
+    if (native != null) expect(nativeReadBoundaryAvailable, native == '1');
+    for (var flags = 0; flags < 64; flags++) {
+      bool has(int bit) => flags & bit != 0;
+      final action = readBoundary(
+        inbound: has(1),
+        visible: has(2),
+        held: has(4),
+        sameRevision: has(8),
+        empty: has(16),
+        localNotice: has(32),
+      );
+      expect(action, switch (flags) {
+        15 || 47 => ReadBoundary.mark,
+        51 => ReadBoundary.dismiss,
+        _ => ReadBoundary.ignore,
+      });
+    }
+  });
   if (!available) return;
 
   test('ambiguous prefixes preserve the deployed comparator', () {

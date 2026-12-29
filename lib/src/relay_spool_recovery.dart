@@ -30,6 +30,7 @@ final class _RelayRecovery {
 
   Future<Uint8List> read(
     PeerEndpoint relay,
+    int timeoutMs,
     Future<Uint8List> Function(Future<void> cancelled) start,
   ) async {
     if (stopped) throw StateError('Relay recovery cancelled.');
@@ -41,7 +42,13 @@ final class _RelayRecovery {
       final bytes = await Future.any<Uint8List?>([
         start(signal.future),
         signal.future.then<Uint8List?>((_) => null),
-      ]);
+      ]).timeout(
+        Duration(milliseconds: timeoutMs),
+        onTimeout: () {
+          if (!signal.isCompleted) signal.complete();
+          return null;
+        },
+      );
       if (stopped || signal.isCompleted || bytes == null) {
         throw StateError('Relay recovery cancelled.');
       }
@@ -300,6 +307,7 @@ extension _RelaySpoolRecovery on MessengerController {
         throw const FormatException('Invalid saved upload.');
       }
       final fileKey = base64Decode(descriptor.encryptionKeyBase64);
+      final header = AttachmentBlockHeader(descriptor);
       if (announcement.readSecret != deriveReadSecret(fileKey, id)) {
         throw const FormatException('Wrong upload.');
       }
@@ -390,12 +398,19 @@ extension _RelaySpoolRecovery on MessengerController {
           for (final relay in ordering.order(sources)) {
             check();
             if (!sources.contains(relay) || !authorized(relay)) continue;
+            final timeout = announcement.readTimeoutMs(
+              relay.routeKey,
+              size + 16,
+              _now().millisecondsSinceEpoch,
+            );
+            if (timeout == null) continue;
             final lease = ordering.begin(relay, size + 16);
             var received = false;
             try {
               _registerHiddenRoute(relay);
               final bytes = await recovery.read(
                 relay,
+                timeout,
                 (cancelled) => _relayClient.getBlob(
                   cancelled: cancelled,
                   stillAllowed: () {
@@ -420,12 +435,8 @@ extension _RelaySpoolRecovery on MessengerController {
               final block = await _attachmentBlockWorker.decryptRelay(
                 expectedBlobHash: announcement.blobHashes[index],
                 key: fileKey,
-                nonce: Uint8List.fromList(
-                  _attachmentBlockNonce(descriptor, index),
-                ),
-                aad: Uint8List.fromList(
-                  _attachmentChunkAssociatedData(descriptor, index, size),
-                ),
+                nonce: header.nonce(index),
+                aad: header.associatedData(index, size),
                 ciphertext: bytes,
                 expectedHash: announcement.plainHashes[index],
               );

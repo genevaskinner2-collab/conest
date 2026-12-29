@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import '../app_locales.dart';
 import '../messenger_controller.dart';
 import '../network_errors.dart';
+import '../telegram/telegram_audio.dart';
 import '../telegram/telegram_client.dart';
 import '../telegram/telegram_delivery.dart';
 import '../telegram/telegram_document.dart';
@@ -30,11 +31,13 @@ import 'courier_chat.dart';
 import 'route_visibility.dart';
 import 'file_metadata_consent.dart';
 import 'telegram_attachment.dart';
+import 'telegram_comment_composer.dart';
 import 'telegram_creation.dart';
 import 'telegram_forward.dart';
 import 'telegram_photo.dart';
 import 'telegram_profile.dart';
 import 'telegram_schedule.dart';
+import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
 
 /// What to call a chat: Saved Messages by its own name.
@@ -2030,6 +2033,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
     TgChat chat, {
     bool search = false,
     TelegramHistoryFilter? filter,
+    TgMessage? post,
   }) async {
     bool current() =>
         mounted &&
@@ -2037,7 +2041,9 @@ class _TelegramChatScreenState extends State<_ChatSession>
         identical(client, _client) &&
         identical(chat, client.chats[widget.chatId]);
     if (!current() || !_visible || !_ready || _busy) return;
-    final history = search
+    final history = post != null
+        ? client.comments(chat, post)
+        : search
         ? client.searchHistory(chat)
         : filter != null
         ? client.filteredHistory(chat, filter)
@@ -2113,8 +2119,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
     TelegramClient client,
     TgChat chat,
     TgMessage message,
-    TgFile file,
-  ) async {
+    TgFile file, {
+    bool playVideo = false,
+  }) async {
+    final videoViewer =
+        TelegramVideoScreen.supported &&
+        message.content.kind == TgContentKind.video;
+    if (playVideo && !videoViewer) return;
     bool current() {
       // The local login proof retires before TDLib reports sign-out.
       if (!mounted ||
@@ -2127,8 +2138,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
       final row = client.visibleMessage(chat.id, message.id);
       final attached = row?.content.file;
       return row != null &&
-          chat.access(row).fetch &&
+          chat
+              .access(
+                row,
+                videoViewer: videoViewer,
+                audioViewer: TelegramAudio.supported,
+              )
+              .fetch &&
           (file.path == null ||
+              playVideo ||
               row.content.kind == TgContentKind.photo ||
               chat.access(row).external) &&
           row.senderId == message.senderId &&
@@ -2138,6 +2156,8 @@ class _TelegramChatScreenState extends State<_ChatSession>
           attached.id == file.id &&
           attached.id > 0 &&
           attached.path == file.path &&
+          (file.path == null ||
+              attached.size == file.size && attached.name == file.name) &&
           (attached.downloaded || !attached.downloading);
     }
 
@@ -2147,7 +2167,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
       return;
     }
     if (!current()) return;
-    if (message.content.kind == TgContentKind.photo) {
+    if (playVideo || message.content.kind == TgContentKind.photo) {
       bool eligible() =>
           mounted &&
           identical(client, _client) &&
@@ -2161,49 +2181,78 @@ class _TelegramChatScreenState extends State<_ChatSession>
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
           allowSnapshotting: false,
-          builder: (_) => TelegramPhotoScreen(
-            root: client.filesDirectory,
-            path: path,
-            current: eligible,
-            session: session,
-            presented: () => client.photoOpened(message),
-          ),
+          builder: (_) => playVideo
+              ? TelegramVideoScreen(
+                  session: session,
+                  current: () => eligible() && _service.ownsClient(client),
+                  prepare: (active) => TelegramVideoScreen.prepareLocal(
+                    client.filesDirectory,
+                    path,
+                    active,
+                  ),
+                  presented: () => client.videoOpened(message),
+                )
+              : TelegramPhotoScreen(
+                  root: client.filesDirectory,
+                  path: path,
+                  current: eligible,
+                  session: session,
+                  presented: () => client.photoOpened(message),
+                ),
         ),
       );
       return;
     }
-    if (Platform.isAndroid) {
-      final l10n = l10nOf(context);
-      bool canShare() =>
-          current() &&
-          _service.ownsClient(client) &&
-          client.hasCurrentTarget(message) &&
-          chat.access(message).external;
-      if (!canShare() || _busy) return;
-      await _run(() async {
-        final opened = await TelegramDocument.open(
-          root: client.filesDirectory,
-          path: path,
-          name: file.name,
-          expectedSize: file.size,
-          current: canShare,
-          grant: widget.controller.platformBridge.openTelegramDocument,
+    final l10n = l10nOf(context);
+    final target = client.visibleMessage(chat.id, message.id);
+    if (target == null) return;
+    bool canShare() =>
+        current() &&
+        _service.ownsClient(client) &&
+        client.hasCurrentTarget(target) &&
+        chat.access(target).external;
+    if (!canShare() || _busy) return;
+    await _run(() async {
+      final opened = await _openDocument(client, file, path, canShare);
+      if (!opened && canShare()) {
+        _toast(
+          l10n.uiCouldNotOpenValueValue283326(
+            l10n.xmppFile,
+            l10n.uiUnavailable2C9C1F,
+          ),
         );
-        if (!opened && canShare()) {
-          _toast(
-            l10n.uiCouldNotOpenValueValue283326(
-              l10n.xmppFile,
-              l10n.uiUnavailable2C9C1F,
-            ),
-          );
-        }
-      }, stillCurrent: canShare);
-      return;
+      }
+    }, stillCurrent: canShare);
+  }
+
+  Future<bool> _openDocument(
+    TelegramClient client,
+    TgFile file,
+    String path,
+    bool Function() current,
+  ) async {
+    if (Platform.isAndroid) {
+      return TelegramDocument.open(
+        root: client.filesDirectory,
+        path: path,
+        name: file.name,
+        expectedSize: file.size,
+        current: current,
+        grant: widget.controller.platformBridge.openTelegramDocument,
+      );
     }
     try {
-      await widget.controller.openExternalUrl(Uri.file(path));
-    } catch (error) {
-      if (current()) _toast(error);
+      final uri = await TelegramDocument.desktopUri(
+        client.filesDirectory,
+        path,
+        file.size,
+      );
+      if (uri == null || !current()) return false;
+      await widget.controller.openExternalUrl(uri);
+      return true;
+    } catch (_) {
+      // A platform exception may include a private local path.
+      return false;
     }
   }
 
@@ -2226,7 +2275,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
       );
     }
     final file = content.file;
-    final access = file == null ? null : chat.access(message);
+    final videoViewer =
+        content.kind == TgContentKind.video && TelegramVideoScreen.supported;
+    final music =
+        content.kind == TgContentKind.audio && TelegramAudio.supported;
+    final access = file == null
+        ? null
+        : chat.access(message, videoViewer: videoViewer, audioViewer: music);
     final transfer =
         widget.canaryFeatures &&
             file != null &&
@@ -2263,10 +2318,29 @@ class _TelegramChatScreenState extends State<_ChatSession>
                     semanticLabel: l10n.uiPlayVoiceMessageB16684,
                   ),
                 ),
-              if (file.path != null && content.kind == TgContentKind.voice)
+              if (file.path != null && videoViewer && access?.fetch == true)
+                IconButton(
+                  key: ValueKey('telegram-play-video-${message.id}'),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: l10n.uiPlayPreview47BB44,
+                  icon: const Icon(Icons.play_circle_outline),
+                  onPressed: () => _useAttachment(
+                    client,
+                    chat,
+                    message,
+                    file,
+                    playVideo: true,
+                  ),
+                ),
+              if (file.path != null &&
+                  access?.fetch == true &&
+                  (music || content.kind == TgContentKind.voice))
                 TelegramVoicePlayButton(
                   root: client.filesDirectory,
-                  opened: () => client.voiceListened(message),
+                  music: music,
+                  opened: () => music
+                      ? client.audioListened(message)
+                      : client.voiceListened(message),
                   key: ValueKey('telegram-play-${message.id}'),
                   path: file.path!,
                   service: () => widget.controller.voiceMessageService,
@@ -2508,6 +2582,21 @@ class _TelegramChatScreenState extends State<_ChatSession>
               ),
             ),
           _content(client, chat, message, theme),
+          if (chat.kind == TgChatKind.channel &&
+              chat.channelMember &&
+              message.replyCount >= 0 &&
+              !message.selfDestruct &&
+              !message.scheduled &&
+              message.content.kind != TgContentKind.deleted &&
+              message.sendState == TgSendState.sent)
+            TextButton.icon(
+              key: ValueKey('telegram-comments-${message.id}'),
+              onPressed: _busy
+                  ? null
+                  : () => _browseEarlier(client, chat, post: message),
+              icon: const Icon(Icons.forum_outlined, size: 18),
+              label: Text('${l10n.telegramComments} · ${message.replyCount}'),
+            ),
         ],
       );
       Widget bubble(String sender) => CourierRoomBubble(
@@ -3006,6 +3095,7 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
           ),
           TelegramHistoryFilter.mentions => l10n.telegramUnreadMentions,
           TelegramHistoryFilter.reactions => l10n.telegramUnreadReactions,
+          null when page.comments => l10n.telegramComments,
           null =>
             page.searching && _revision == 0
                 ? telegramChatTitle(context, page.chat)
@@ -3106,7 +3196,7 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
                                   ? l10n.uiLoading33CE41
                                   : _failed
                                   ? l10n.uiUnavailable2C9C1F
-                                  : page.filter != null
+                                  : page.filter != null || page.comments
                                   ? l10n.uiNone3C6B18
                                   : l10n.telegramNoEarlier,
                             ),
@@ -3165,6 +3255,8 @@ class _EarlierMessagesState extends State<_EarlierMessages> {
                 padding: const EdgeInsets.all(12),
                 child: Text(l10n.telegramNoEarlier),
               ),
+            if (page.showCommentComposer)
+              TelegramCommentComposer(history: page, current: _canPublish),
           ],
         ),
       ),

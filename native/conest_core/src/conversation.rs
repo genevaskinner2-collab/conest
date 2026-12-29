@@ -168,6 +168,38 @@ pub fn preview(
     Some(Preview::Summary([seen, last, top, unread, first, flags]))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreviewStep {
+    Compare,
+    Append { latest: bool, unread: bool },
+}
+
+/// The caller proved an unchanged immutable prefix with a unique maximum.
+/// Its maximum is sufficient to continue the same ordering and read rules.
+/// A tie may reorder the deployed unstable timeline, so recompute exactly.
+pub fn advance_preview(
+    last_kind: i64,
+    last_key: i64,
+    next: [i64; PREVIEW_STRIDE],
+    read_through: i64,
+) -> Option<PreviewStep> {
+    if !(0..=3).contains(&last_kind) {
+        return None;
+    }
+    let previous = i64::from(last_kind != 0);
+    let initial = [previous, previous, last_key, 0, 0, last_kind << 2];
+    let step = match preview(&[next], read_through, initial)? {
+        Preview::Summary([seen, last, _, unread, _, flags]) if flags & TIED_MAX == 0 => {
+            PreviewStep::Append {
+                latest: seen == last,
+                unread: unread == 1,
+            }
+        }
+        _ => PreviewStep::Compare,
+    };
+    Some(step)
+}
+
 // Stable codes shared with the host's delivery adapter.
 const PENDING: u8 = 0;
 const LOCAL: u8 = 1;
@@ -702,6 +734,35 @@ mod tests {
         assert_eq!(delivery(&[8], i64::from(i32::MAX), -1, -1), None);
         assert_eq!(delivery(&[7], 0, -1, -1), None);
         assert_eq!(delivery(&[0; DELIVERY_BATCH + 1], 0, -1, -1), None);
+    }
+
+    #[test]
+    fn preview_extension_tracks_read_and_order_independently() {
+        use PreviewStep::{Append, Compare};
+        let step = |kind, key, next| advance_preview(kind, key, next, 10);
+        let earlier = Some(Append {
+            latest: false,
+            unread: true,
+        });
+        let latest = Some(Append {
+            latest: true,
+            unread: false,
+        });
+        assert_eq!(step(1, 2, [1, 1, 11]), earlier);
+        assert_eq!(step(1, 2, [1, 3, 10]), latest);
+        assert_eq!(step(0, 0, [3, -4, NO_ARRIVAL]), latest);
+        assert_eq!(
+            step(0, 0, [0, 0, 11]),
+            Some(Append {
+                latest: false,
+                unread: false
+            })
+        );
+        assert_eq!(step(1, 1, [1, 1, 9]), Some(Compare));
+        assert_eq!(step(3, 1, [2, 2, 9]), Some(Compare));
+        assert_eq!(step(3, 1, [3, 1, 9]), Some(Compare));
+        assert!(step(4, 1, [3, 1, 1]).is_none());
+        assert!(step(1, 1, [4, 1, 1]).is_none());
     }
 
     #[test]

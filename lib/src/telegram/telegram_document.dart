@@ -13,6 +13,8 @@ import 'telegram_native.dart';
 typedef _Native =
     Uint8 Function(Pointer<Uint8>, Size, Int64, Int64, Int64, Int64);
 typedef _Allow = int Function(Pointer<Uint8>, int, int, int, int, int);
+typedef _SuffixNative = Uint8 Function(Pointer<Uint8>, Size);
+typedef _Suffix = int Function(Pointer<Uint8>, int);
 
 /// An Android viewer needs a temporary content URI. Keep the provider
 /// separate from every TDLib account, and the sender's name out of paths.
@@ -25,6 +27,50 @@ abstract final class TelegramDocument {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_Native, _Allow>(symbol, isLeaf: true);
+  }
+
+  static final _suffix = _loadSuffix();
+  static bool get nativeSuffix => _suffix != null;
+
+  static _Suffix? _loadSuffix() {
+    const symbol = 'conest_telegram_view_suffix_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_SuffixNative, _Suffix>(symbol, isLeaf: true);
+  }
+
+  /// A desktop viewer receives the original path. Inspect its actual suffix
+  /// instead of trusting an unrelated file name displayed in a message.
+  static Future<Uri?> desktopUri(
+    String root,
+    String path,
+    int expectedSize,
+  ) async {
+    if (expectedSize < 0) return null;
+    final local = await TelegramDownload.localPath(root, path);
+    if (local == null || p.basename(local).contains(':')) return null;
+    final ext = p.extension(local);
+    if (ext.length < 3 || ext.length > 5 || ext.codeUnits.any((c) => c > 127)) {
+      return null;
+    }
+    final suffix = ext.substring(1).toLowerCase();
+    final decide = _suffix;
+    final eligible = decide == null
+        ? _legacyViewSuffix(suffix)
+        : using((arena) {
+            final input = arena<Uint8>(suffix.length);
+            input.asTypedList(suffix.length).setAll(0, suffix.codeUnits);
+            return decide(input, suffix.length) == 1;
+          });
+    if (!eligible) return null;
+    try {
+      if (expectedSize != 0 && await File(local).length() != expectedSize) {
+        return null;
+      }
+    } on FileSystemException {
+      return null;
+    }
+    return Uri.file(local);
   }
 
   static bool allow(
@@ -55,39 +101,43 @@ abstract final class TelegramDocument {
         occupied >= 0 &&
         occupied <= cap - bytes &&
         free >= bytes + (128 << 20) &&
-        const {
-          'pdf',
-          'txt',
-          'csv',
-          'rtf',
-          'doc',
-          'docx',
-          'odt',
-          'xls',
-          'xlsx',
-          'ods',
-          'ppt',
-          'pptx',
-          'odp',
-          'epub',
-          'jpg',
-          'jpeg',
-          'png',
-          'webp',
-          'gif',
-          'mp3',
-          'wav',
-          'ogg',
-          'opus',
-          'm4a',
-          'flac',
-          'mp4',
-          'webm',
-          'mov',
-          'mkv',
-          'zip',
-          '7z',
-        }.contains(suffix);
+        _legacyViewSuffix(suffix);
+  }
+
+  static bool _legacyViewSuffix(String suffix) {
+    return const {
+      'pdf',
+      'txt',
+      'csv',
+      'rtf',
+      'doc',
+      'docx',
+      'odt',
+      'xls',
+      'xlsx',
+      'ods',
+      'ppt',
+      'pptx',
+      'odp',
+      'epub',
+      'jpg',
+      'jpeg',
+      'png',
+      'webp',
+      'gif',
+      'mp3',
+      'wav',
+      'ogg',
+      'opus',
+      'm4a',
+      'flac',
+      'mp4',
+      'webm',
+      'mov',
+      'mkv',
+      'zip',
+      '7z',
+    }.contains(suffix);
   }
 
   static Future<int> _free(String directory) async {

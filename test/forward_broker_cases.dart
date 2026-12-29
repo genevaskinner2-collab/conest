@@ -18,13 +18,19 @@ class _HolderDecisionVault extends _MemoryVaultStore {
   final staged = Completer<void>();
   final release = Completer<void>();
   bool hold = false;
+  bool failForward = false;
   int commits = 0;
+  int refused = 0;
 
   @override
   Future<void> saveContactDecision(
     VaultSnapshot snapshot,
     bool Function() current,
   ) async {
+    if (failForward && snapshot.pendingForwards.isNotEmpty) {
+      refused++;
+      throw const FileSystemException('Cannot commit the forward');
+    }
     if (hold && !staged.isCompleted) {
       staged.complete();
       await release.future;
@@ -346,6 +352,171 @@ void registerForwardBrokerCases() {
         await _waitForIroh(() => f.attempts.length == 2);
       },
     );
+
+    test('M45 forwarding shares one durable charge and entry', () async {
+      final f = _ForwardFixture();
+      final vault = _HolderDecisionVault();
+      addTearDown(vault.unblock);
+      await f.start(vault: vault);
+      final sender = f.client.identity!.deviceId;
+      await f.holder.flushPendingChanges();
+      vault.hold = true;
+      final request = f.request(route: MessageRoute.viaContact);
+      await vault.staged.future.timeout(const Duration(seconds: 5));
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(vault._snapshot.forwardUsage, isNull);
+      expect(f.entered.isCompleted, isFalse);
+      vault.unblock();
+      await request;
+      await f.entered.future.timeout(const Duration(seconds: 5));
+      final row = vault._snapshot.pendingForwards.single;
+      final size = utf8.encode(jsonEncode(row.envelope.toJson())).length;
+      final charge = (1, size);
+      expect(vault._snapshot.forwardUsage!.usageOf(sender), charge);
+      final json = vault._snapshot.toJson();
+      expect(
+        VaultSnapshot.fromJson(json).forwardUsage!.usageOf(sender),
+        charge,
+      );
+      json.remove('forwardUsageV1');
+      expect(
+        VaultSnapshot.fromJson(json).forwardUsage!.usageOf(sender),
+        charge,
+      );
+      json['forwardUsageV1'] = null;
+      expect(VaultSnapshot.fromJson(json).forwardUsage!.blocked, isTrue);
+      await f.request(route: MessageRoute.viaContact);
+      expect(vault._snapshot.forwardUsage!.usageOf(sender), charge);
+      f.unblock();
+      await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+      await f.holder.flushPendingChanges();
+      await f.holder.initialize();
+      expect(vault._snapshot.pendingForwards, isEmpty);
+      expect(vault._snapshot.forwardUsage!.usageOf(sender), charge);
+      await f.request(route: MessageRoute.viaContact);
+      expect(vault._snapshot.forwardUsage!.usageOf(sender), (2, size * 2));
+      await _waitForIroh(() => f.holder.pendingForwardsForTesting.isEmpty);
+    });
+
+    test('M45 failed forwarding write allows one clean retry', () async {
+      final f = _ForwardFixture();
+      final vault = _HolderDecisionVault();
+      await f.start(vault: vault);
+      vault.failForward = true;
+      await f.request(route: MessageRoute.viaContact);
+      expect(vault.refused, 1);
+      expect(f.holder.pendingForwardsForTesting, isEmpty);
+      expect(vault._snapshot.forwardUsage, isNull);
+      await f.holder.retryUnacknowledgedMessagesNow();
+      expect(f.entered.isCompleted, isFalse);
+      vault.failForward = false;
+      f.unblock();
+      await f.request(route: MessageRoute.viaContact);
+      await _waitForIroh(() => f.attempts.length == 2);
+      final sender = f.client.identity!.deviceId;
+      expect(vault._snapshot.forwardUsage!.usageOf(sender)!.$1, 1);
+    });
+
+    test(
+      'M45 accepted direct traffic alone learns a fresh return route',
+      () async {
+        final f = _ForwardFixture();
+        await f.start();
+        final holder = f.holder;
+        final me = f.client.identity!;
+        final peer = f.client.contacts.single;
+        final crypto = CryptoService(identityProvider: () => me);
+        Future<RelayEnvelope> seal(String id, {bool receipt = false}) async {
+          final envelope = await crypto.encryptPayloadEnvelope(
+            kind: receipt ? 'ack' : 'direct_message',
+            messageId: id,
+            conversationId: crypto.conversationIdFor(peer.deviceId),
+            senderAccountId: me.accountId,
+            senderDeviceId: me.deviceId,
+            recipientDeviceId: peer.deviceId,
+            contact: peer,
+            acknowledgedMessageId: receipt ? 'ack-target' : null,
+            plaintext: receipt
+                ? jsonEncode({
+                    'receipt': 'delivered',
+                    'acknowledgedMessageId': 'ack-target',
+                  })
+                : 'forwarded locally',
+            createdAt: f.now,
+          );
+          return envelope.sealed();
+        }
+
+        Future<void> receive(
+          Map<String, dynamic> inner,
+          String endpoint,
+        ) async {
+          final accepted = await holder.handleForwardedForTesting(
+            TransportInboundEnvelope(
+              transport: TransportKind.iroh,
+              path: TransportPathKind.relayed,
+              senderTransportIdentity: endpoint,
+              receivedAt: f.now,
+              bytes: Uint8List.fromList(
+                utf8.encode(
+                  jsonEncode({'conestForwarded': 1, 'envelope': inner}),
+                ),
+              ),
+            ),
+          );
+          expect(accepted, isTrue);
+        }
+
+        String? route() => holder.forwardReturnForTesting(me.deviceId);
+        final first = await seal('forwarded-first');
+        final next = 'b' * 64;
+        await receive(first.toJson(), f.endpoint);
+        expect(route(), f.endpoint);
+        await receive(first.toJson(), next);
+        expect(route(), f.endpoint);
+        final broken = (await seal('interrupted-copy')).toJson()
+          ..['ciphertextBase64'] = '';
+        await receive(broken, next);
+        expect(route(), f.endpoint);
+        final receipt = await seal('forwarded-receipt', receipt: true);
+        await receive(receipt.toJson(), next);
+        expect(route(), next);
+        await receive(receipt.toJson(), f.endpoint);
+        expect(route(), next);
+      },
+    );
+
+    test('M45 delayed return routes retain arrival order and expiry', () async {
+      final f = _ForwardFixture();
+      await f.start();
+      final holder = f.holder;
+      final contact = holder.contacts.single;
+      String? route() => holder.forwardReturnForTesting(contact.deviceId);
+      bool Function() prepare(String value) =>
+          holder.prepareForwardReturnForTesting(contact, value * 64)!;
+
+      final older = prepare('a');
+      final latest = prepare('b');
+      expect(latest(), isTrue);
+      expect(latest(), isFalse);
+      expect(older(), isFalse);
+      expect(route(), 'b' * 64);
+      final start = f.now;
+      final early = prepare('c');
+      f.now = start.subtract(const Duration(microseconds: 1));
+      expect(early(), isFalse);
+      expect(route(), isNull);
+      f.now = start;
+      expect(early(), isFalse);
+      final expired = prepare('d');
+      final delayed = prepare('e');
+      f.now = start.add(const Duration(days: 6));
+      expect(delayed(), isTrue);
+      expect(route(), 'e' * 64);
+      f.now = start.add(const Duration(days: 7));
+      expect(route(), isNull);
+      expect(expired(), isFalse);
+    });
 
     for (final revoke in [true, false]) {
       test(

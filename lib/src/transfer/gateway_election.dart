@@ -1,6 +1,10 @@
 import 'dart:convert';
+import 'dart:ffi';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
+
+import '../native_library.dart' show conestNativeLibraryCandidates;
 
 /// How well one own device reaches a target (a contact, a group, a radio
 /// node), as that device itself reports it to the account's other devices.
@@ -28,10 +32,24 @@ class RouteScore {
   /// Heard from lately enough to count as in reach.
   static const Duration reachWindow = Duration(minutes: 15);
 
-  bool get inReach => heardAgo != null && heardAgo! <= reachWindow;
+  bool get inReach =>
+      heardAgo != null && !heardAgo!.isNegative && heardAgo! <= reachWindow;
+
+  /// A wall-clock correction must not promote a future observation to
+  /// evidence of an open path. The two signals have independent ages.
+  factory RouteScore.local(DateTime now, DateTime? heard, DateTime? twoWay) =>
+      RouteScore(
+        heardAgo: heard == null || heard.isAfter(now)
+            ? null
+            : now.difference(heard),
+        direct:
+            twoWay != null &&
+            !twoWay.isAfter(now) &&
+            now.difference(twoWay) < const Duration(minutes: 2),
+      );
 
   Map<String, Object> toJson() => {
-    if (heardAgo != null) 'heard': heardAgo!.inSeconds,
+    if (heardAgo != null && !heardAgo!.isNegative) 'heard': heardAgo!.inSeconds,
     if (direct) 'direct': true,
     if (rttMs != null) 'rtt': rttMs!.round(),
     if (mains) 'mains': true,
@@ -64,30 +82,7 @@ class RouteScore {
 /// device (so the tie breaks the same on every device, and differently
 /// for different targets, spreading the load).
 List<String> rankGateways(String target, Map<String, RouteScore> scores) {
-  int tie(String id) => sha256
-      .convert(utf8.encode('$target|$id'))
-      .bytes
-      .take(4)
-      .fold(0, (a, b) => a << 8 | b);
-  final ids = scores.keys.toList()
-    ..sort((a, b) {
-      final x = scores[a]!;
-      final y = scores[b]!;
-      for (final order in [
-        (y.inReach ? 1 : 0).compareTo(x.inReach ? 1 : 0),
-        (y.direct ? 1 : 0).compareTo(x.direct ? 1 : 0),
-        (x.rttMs ?? 1e9).compareTo(y.rttMs ?? 1e9),
-        (y.mains ? 1 : 0).compareTo(x.mains ? 1 : 0),
-        (y.desktop ? 1 : 0).compareTo(x.desktop ? 1 : 0),
-        (x.metered ? 1 : 0).compareTo(y.metered ? 1 : 0),
-        tie(a).compareTo(tie(b)),
-        a.compareTo(b),
-      ]) {
-        if (order != 0) return order;
-      }
-      return 0;
-    });
-  return ids;
+  return _plan(target, scores, null).ranked;
 }
 
 /// The gateway for [target]: the best ranked, but [current] stays while it
@@ -100,17 +95,156 @@ String? electGateway(
   Map<String, RouteScore> scores, {
   String? current,
 }) {
-  if (scores.isEmpty) return null;
-  final ranked = rankGateways(target, scores);
-  final best = ranked.first;
-  final held = current == null ? null : scores[current];
-  if (held == null || current == best) return best;
-  final top = scores[best]!;
-  // Keep the current one unless the best is better in reach or path.
-  final worse =
-      (top.inReach && !held.inReach) ||
-      (top.direct && !held.direct && top.inReach);
-  return worse ? best : current;
+  return _plan(target, scores, current).elected;
+}
+
+typedef _Native = Int32 Function(Pointer<Uint64>, UintPtr, Int32);
+typedef _Rank = int Function(Pointer<Uint64>, int, int);
+typedef _Score = ({int flags, double rtt});
+
+final _Rank? _rank = _load();
+bool get gatewayRankingNative => _rank != null;
+
+_Rank? _load() {
+  const name = 'conest_mesh_gateway_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final rank = library.lookupFunction<_Native, _Rank>(name);
+    final words = calloc<Uint64>(6);
+    try {
+      words[0] = 3 | (0xffffffff << 32);
+      words[4] = 3;
+      if (rank(words, 3, 0) != 0 ||
+          words[0] != 2 ||
+          words[1] != 0 ||
+          words[2] != 1) {
+        throw StateError('Gateway ranking ABI mismatch');
+      }
+    } finally {
+      calloc.free(words);
+    }
+    return rank;
+  }
+  return null;
+}
+
+_Score _score(RouteScore score) => (
+  flags:
+      (score.inReach ? 1 : 0) |
+      (score.direct ? 2 : 0) |
+      (score.mains ? 4 : 0) |
+      (score.desktop ? 8 : 0) |
+      (score.metered ? 16 : 0),
+  rtt: score.rttMs ?? 1e9,
+);
+
+({List<String> ranked, String? elected}) _plan(
+  String target,
+  Map<String, RouteScore> scores,
+  String? current,
+) {
+  if (scores.length <= 1) {
+    return (ranked: scores.keys.toList(), elected: scores.keys.firstOrNull);
+  }
+  final rows = <String, _Score>{};
+  for (final MapEntry(key: id, value: score) in scores.entries) {
+    final prior = rows[id];
+    final next = _score(score);
+    // Identity maps may carry two strings naming one signed device.
+    // Count it once, retaining only benefits both reports agree on.
+    rows[id] = prior == null
+        ? next
+        : (
+            flags:
+                (prior.flags & next.flags) | ((prior.flags | next.flags) & 16),
+            rtt: prior.rtt.compareTo(next.rtt) > 0 ? prior.rtt : next.rtt,
+          );
+  }
+  final ids = rows.keys.toList()..sort();
+  final n = ids.length;
+  final facts = [for (final id in ids) rows[id]!];
+  final ties = List<int>.filled(n, -1);
+  int tie(int index) {
+    if (ties[index] >= 0) return ties[index];
+    final bytes = sha256.convert(utf8.encode('$target|${ids[index]}')).bytes;
+    return ties[index] =
+        bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3];
+  }
+
+  final held = current == null ? -1 : ids.indexOf(current);
+  final rank = n > 16 ? null : _rank;
+  if (rank == null) {
+    // Older binaries retain the established score and lexical tie order.
+    final order = List.generate(n, (i) => i)
+      ..sort((a, b) {
+        final x = facts[a], y = facts[b];
+        int prefer(int bit) => (y.flags & bit).compareTo(x.flags & bit);
+        var diff = prefer(1);
+        if (diff == 0) diff = prefer(2);
+        if (diff == 0) diff = x.rtt.compareTo(y.rtt);
+        if (diff == 0) diff = prefer(4);
+        if (diff == 0) diff = prefer(8);
+        if (diff == 0) diff = -prefer(16);
+        if (diff == 0) diff = tie(a).compareTo(tie(b));
+        return diff == 0 ? a.compareTo(b) : diff;
+      });
+    final first = order.first;
+    final top = facts[first].flags;
+    final keep =
+        held >= 0 &&
+        (top & 1 == 0 ||
+            (facts[held].flags & 1 != 0 &&
+                (top & 2 == 0 || facts[held].flags & 2 != 0)));
+    return (
+      ranked: [for (final i in order) ids[i]],
+      elected: ids[keep ? held : first],
+    );
+  }
+
+  // Compute a tie once per tied device, never per comparison. Lexical
+  // ordinals let Rust break a 32-bit tie without receiving any identifiers.
+  final seen = <(int, double?), int>{};
+  for (final (i, row) in facts.indexed) {
+    final key = (row.flags, row.rtt.isNaN ? null : row.rtt);
+    final other = seen[key];
+    if (other == null) {
+      seen[key] = i;
+    } else {
+      tie(other);
+      tie(i);
+    }
+  }
+  final words = calloc<Uint64>(n * 2);
+  try {
+    final doubles = words.cast<Double>();
+    for (final (i, row) in facts.indexed) {
+      words[2 * i] = row.flags | ((ties[i] < 0 ? 0 : ties[i]) << 32);
+      doubles[2 * i + 1] = row.rtt;
+    }
+    final chosen = rank(words, n, held);
+    if (chosen < 0 || chosen >= n) {
+      throw StateError('Invalid gateway election');
+    }
+    final ranked = <String>[];
+    var remaining = (1 << n) - 1;
+    for (var i = 0; i < n; i++) {
+      final index = words[i];
+      if (index < 0 || index >= n || remaining & (1 << index) == 0) {
+        throw StateError('Invalid gateway order');
+      }
+      remaining &= ~(1 << index);
+      ranked.add(ids[index]);
+    }
+    return (ranked: ranked, elected: ids[chosen]);
+  } finally {
+    calloc.free(words);
+  }
 }
 
 /// How long [deviceId] waits before passing on a message from [target], by
@@ -122,8 +256,12 @@ Duration passOnDelay(
   Duration step = const Duration(seconds: 2),
   Duration cap = const Duration(seconds: 15),
 }) {
-  final index = ranked.indexOf(deviceId);
-  final place = index < 0 ? ranked.length : index;
+  final unique = ranked.toSet();
+  var place = 0;
+  for (final id in unique) {
+    if (id == deviceId) break;
+    place++;
+  }
   final delay = step * place;
   return delay > cap ? cap : delay;
 }

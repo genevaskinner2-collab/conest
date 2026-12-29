@@ -665,6 +665,20 @@ pub unsafe extern "C" fn conest_telegram_rules_v1(
     }
 }
 
+/// Check the extension of a local path before invoking a desktop viewer.
+///
+/// # Safety
+/// Caller provides a readable extension of len bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_view_suffix_v1(extension: *const u8, len: usize) -> u8 {
+    if extension.is_null() || !(2..=4).contains(&len) {
+        return 0;
+    }
+    // SAFETY: bounded length and caller-provided readable bytes.
+    let suffix = unsafe { std::slice::from_raw_parts(extension, len) };
+    u8::from(conest_core::telegram::view_suffix(suffix))
+}
+
 /// Approve a bounded viewing copy. The extension is ASCII without a dot.
 ///
 /// # Safety
@@ -688,15 +702,98 @@ pub unsafe extern "C" fn conest_telegram_document_v1(
     ))
 }
 
+/// Validate comment thread IDs. Bit 53 marks a repeated anchor, as for chat history.
+///
+/// # Safety
+/// Caller provides rows initialized triples of i64, aligned for this call.
+/// Input may be null for an empty page.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_discussion_v1(
+    chat: i64,
+    root: i64,
+    before: i64,
+    triples: *const i64,
+    rows: usize,
+) -> i64 {
+    if rows > 50 {
+        return -1;
+    }
+    let input = if rows == 0 {
+        &[]
+    } else {
+        if triples.is_null() || !triples.is_aligned() {
+            return -1;
+        }
+        // SAFETY: count bounded above and the caller provides full triples.
+        unsafe { std::slice::from_raw_parts(triples.cast::<[i64; 3]>(), rows) }
+    };
+    conest_core::telegram::discussion(chat, root, before, input)
+        .map_or(-1, |(skip, next)| next | (i64::from(skip) << 53))
+}
+
+/// Identify a local audio file from at most four KiB of header data.
+///
+/// # Safety
+/// Caller provides a readable header of len bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_audio_v1(
+    header: *const u8,
+    len: usize,
+    total_bytes: i64,
+) -> u8 {
+    if header.is_null() || !(12..=4096).contains(&len) {
+        return 0;
+    }
+    // SAFETY: bounded length and caller-provided readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(header, len) };
+    conest_core::telegram::audio(bytes, total_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_sniffing_checks_buffer_bounds() {
+        let mut data = [0u8; 42];
+        data[..10].copy_from_slice(&[102, 76, 97, 67, 128, 0, 0, 34, 0, 16]);
+        data[19] = 1;
+        // SAFETY: valid local header and invalid lengths rejected before dereferencing.
+        unsafe {
+            assert_eq!(conest_telegram_audio_v1(data.as_ptr(), 42, 100), 3);
+            assert_eq!(conest_telegram_audio_v1(data.as_ptr(), 4097, 8200), 0);
+            assert_eq!(conest_telegram_audio_v1(std::ptr::null(), 42, 100), 0);
+        }
+    }
+
+    #[test]
+    fn discussion_rows_use_triples_and_bound_repeated_anchors() {
+        let data = [-20, 15, 5, -20, 13, 5];
+        // SAFETY: two complete triples and deliberately rejected invalid lengths.
+        unsafe {
+            assert_eq!(
+                conest_telegram_discussion_v1(-20, 5, 15, data.as_ptr(), 2),
+                (1 << 53) | 13
+            );
+            assert_eq!(
+                conest_telegram_discussion_v1(-20, 5, 15, data.as_ptr(), 51),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_discussion_v1(-20, 5, 15, std::ptr::null(), 1),
+                -1
+            );
+        }
+    }
 
     #[test]
     fn document_extensions_are_bounded_before_reading() {
         // SAFETY: out-of-range lengths and nulls reject without dereference.
         unsafe {
             let input = b"opus".as_ptr();
+            assert_eq!(conest_telegram_view_suffix_v1(input, 4), 1);
+            assert_eq!(conest_telegram_view_suffix_v1(input, 5), 0);
+            assert_eq!(conest_telegram_view_suffix_v1(std::ptr::null(), 3), 0);
             assert_eq!(conest_telegram_document_v1(input, 4, 1, 0, 0, i64::MAX), 1);
             assert_eq!(conest_telegram_document_v1(input, 5, 1, 0, 0, i64::MAX), 0);
             assert_eq!(

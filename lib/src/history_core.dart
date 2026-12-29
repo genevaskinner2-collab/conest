@@ -60,6 +60,146 @@ _Step? _loadRestore() {
   return null;
 }
 
+typedef _HistoryRuleNative = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _HistoryRule = int Function(int, int, int, int);
+
+_HistoryRule? _loadHistoryRule(String name) {
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    return library.lookupFunction<_HistoryRuleNative, _HistoryRule>(
+      name,
+      isLeaf: true,
+    );
+  }
+  return null;
+}
+
+/// Inspect row lengths before any per-message JSON decoding or imports.
+/// A cursor is absent (null), validated (true), or malformed (false).
+abstract final class HistoryInbound {
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+  static _HistoryRule? _bind() {
+    final call = _loadHistoryRule('conest_history_inbound_v1');
+    if (call == null) return null;
+    if (call(0, 0, 50, 0) != 1 ||
+        call(0, 0, 50, 1) != 0 ||
+        call(1, 1, 50, 2) != 0 ||
+        call(1, 49152, 50, 7) != 1 ||
+        call(1, 49153, 50, 7) != 0 ||
+        call(1, 1, 50, 4) != -1) {
+      throw StateError('History inbound ABI mismatch');
+    }
+    return call;
+  }
+
+  static bool admits(
+    List rows, {
+    required int limit,
+    required Object? more,
+    required bool? cursor,
+  }) {
+    if (more is! bool) return false;
+    const maxRows = 50;
+    var characters = 0;
+    for (var i = 0; i < rows.length && i < maxRows; i++) {
+      final row = rows[i];
+      if (row is! String || row.isEmpty) return false;
+      characters += row.length;
+    }
+    final native = _native;
+    if (native != null) {
+      final flags =
+          (more ? 1 : 0) |
+          (cursor == null
+              ? 0
+              : cursor
+              ? 6
+              : 2);
+      return native(rows.length, characters, limit, flags) == 1;
+    }
+    return limit > 0 &&
+        limit <= maxRows &&
+        rows.length <= limit &&
+        characters <= HistoryPageBudget.maxCharacters &&
+        (cursor ?? !more);
+  }
+}
+
+/// A partial projection must receive a fresh envelope identity. Only
+/// complete metadata may be handed to the carrier without rebuilding it.
+final class HistoryMetadata {
+  const HistoryMetadata._(this._bits);
+  final int _bits;
+  bool get complete => _bits & 4 != 0;
+  bool get project => !complete && _bits > 0;
+  bool get messages => _bits & 1 != 0;
+  bool get saved => _bits & 2 != 0;
+
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+  static _HistoryRule? _bind() {
+    final call = _loadHistoryRule('conest_history_metadata_v1');
+    if (call == null) return null;
+    if (call(1, 1, 1, 7) != 7 ||
+        call(1, 1, 1, 6) != 2 ||
+        call(1, 1, 1, 2) != 0 ||
+        call(2, 1, 1, 7) != 3 ||
+        call(1, 1, 1, 8) != -1) {
+      throw StateError('History metadata ABI mismatch');
+    }
+    return call;
+  }
+
+  static HistoryMetadata plan({
+    required int chats,
+    required int saved,
+    required int eligible,
+    required bool messages,
+    required bool notes,
+    required bool digest,
+  }) {
+    const hold = HistoryMetadata._(0);
+    final native = _native;
+    if (native != null) {
+      final bits = native(
+        chats,
+        saved,
+        eligible,
+        (messages ? 1 : 0) | (notes ? 2 : 0) | (digest ? 4 : 0),
+      );
+      if (bits < 0 || bits > 7 || bits == 4) return hold;
+      return HistoryMetadata._(bits);
+    }
+    final limit = digest ? 256 : 32;
+    if (chats < 0 ||
+        chats > limit ||
+        saved < 0 ||
+        saved > limit ||
+        eligible < 0 ||
+        eligible > chats) {
+      return hold;
+    }
+    final count = chats + saved;
+    if (count < 1 || count > limit) return hold;
+    final full =
+        (chats == 0 || (messages && eligible == chats)) &&
+        (saved == 0 || notes);
+    if (!full && !digest) return hold;
+    return HistoryMetadata._(
+      (eligible > 0 && messages ? 1 : 0) |
+          (saved > 0 && notes ? 2 : 0) |
+          (full ? 4 : 0),
+    );
+  }
+}
+
 /// One backend per isolate. Commands carry scalars only. All I/O runs on
 /// the asynchronous side of the boundary, with no native lock across await.
 class HistoryCore {

@@ -202,9 +202,12 @@ void main() {
           ..noteExpiry(a, 50)
           ..noteExpiry(a, 200);
     expect(copy.finalExpiry, isNull);
+    expect(copy.finalExpiryWhere((key) => key == a), 50);
     expect(copy.hasCandidate(500), isTrue, reason: 'b is a legacy relay');
     copy.noteExpiry(b, 70);
     expect(copy.finalExpiry, 70);
+    expect(copy.finalExpiryWhere((key) => key == a), 50);
+    expect(copy.finalExpiryWhere((_) => false), isNull);
     expect(copy.hasCandidate(69), isTrue);
     expect(copy.hasCandidate(70), isFalse);
     expect(copy.expiryFor([a]), {a: 50});
@@ -251,6 +254,23 @@ void main() {
       expect(updates, 2);
     },
   );
+
+  test('a held read respects the earlier of grant and provider deadlines', () {
+    const offer = BlobAnnouncement(
+      attachmentId: 'file',
+      relays: ['a', 'b', 'legacy'],
+      blobHashes: [],
+      plainHashes: [],
+      readSecret: 'secret',
+      relayExpiryMs: {'a': 40, 'b': 9007199254740991},
+    );
+    expect(offer.readTimeoutMs('a', 100, 39), 1);
+    expect(offer.readTimeoutMs('a', 100, 40), isNull);
+    expect(offer.readTimeoutMs('a', 100, 41), isNull);
+    expect(offer.readTimeoutMs('b', 100, 40), 60000);
+    expect(offer.readTimeoutMs('legacy', 100, 40), 60000);
+    expect(offer.readTimeoutMs('legacy', 0, 40), isNull);
+  });
 
   test('only an exact replay can keep the active relay reads', () {
     final first = BlobAnnouncement(

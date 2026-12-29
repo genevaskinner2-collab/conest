@@ -24,6 +24,11 @@ abstract final class GroupAdmissionGraph {
     rows: true,
   );
   static final _epoch = _load('conest_group_epoch_v1', epoch: true);
+  static final _missing = _load(
+    'conest_group_missing_checkpoints_v1',
+    checkpoints: true,
+  );
+  static bool get checkpointsNatively => _missing != null;
   static bool get epochsNatively => _epoch != null;
   static bool get filtersWideNatively => _rows != null;
   static bool get isNative => _resolve != null;
@@ -34,6 +39,7 @@ abstract final class GroupAdmissionGraph {
     bool filter = false,
     bool rows = false,
     bool epoch = false,
+    bool checkpoints = false,
   }) {
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
@@ -46,6 +52,13 @@ abstract final class GroupAdmissionGraph {
       final call = library.lookupFunction<_NativeResolve, _Resolve>(symbol);
       final probe = calloc<Uint32>(9);
       try {
+        if (checkpoints) {
+          probe.asTypedList(9).setAll(0, [2, 1, 7, 0, 0, 2, 1, 1, 0]);
+          if (call(probe, 8) != -1 || call(probe, 9) != 4) {
+            throw StateError('Group graph ABI mismatch for $symbol');
+          }
+          return call;
+        }
         if (epoch) {
           final input = probe.asTypedList(9)
             ..setAll(0, [4, 1, 0, 1, 0, 65, 1, 1, 2]);
@@ -81,6 +94,95 @@ abstract final class GroupAdmissionGraph {
       return call;
     }
     return null;
+  }
+
+  /// A repair must be signed only for devices that stayed gone across
+  /// all merged branches and whose departure still lacks a checkpoint.
+  /// Bit 31 is reserved for reachability, even if a row has no devices.
+  static Set<String>? missingCheckpoints<T extends Object>(
+    Map<String, T> records,
+    String head,
+    Set<String> candidates, {
+    required List<String> Function(T record) parents,
+    required Set<String> Function(T record) active,
+    required bool Function(T record, String device) hasCheckpoint,
+  }) {
+    if (!records.containsKey(head)) return null;
+    if (candidates.isEmpty) return const {};
+    final count = records.length;
+    final call = count > _batchLimit ? null : _missing;
+    final offsets = Uint32List(count);
+    final positions = <String, int>{};
+    var length = 2;
+    for (final (i, entry) in records.entries.indexed) {
+      final degree = parents(entry.value).length;
+      if (degree > 16 || (degree == 0) != (i == 0)) return null;
+      offsets[i] = length;
+      positions[entry.key] = i;
+      length += 3 + degree;
+    }
+    final buffer = call == null ? null : calloc<Uint32>(length);
+    try {
+      final words = buffer?.asTypedList(length) ?? Uint32List(length);
+      words[0] = count;
+      words[1] = positions[head]!;
+      for (final (i, row) in records.values.indexed) {
+        final start = offsets[i];
+        final previous = parents(row);
+        words[start + 2] = previous.length;
+        for (final (j, id) in previous.indexed) {
+          final ordinal = positions[id];
+          if (ordinal == null || ordinal >= i || previous.indexOf(id) != j) {
+            return null;
+          }
+          words[start + 3 + j] = ordinal;
+        }
+      }
+      final missing = <String>{};
+      final devices = candidates.toList(growable: false);
+      for (var base = 0; base < devices.length; base += 31) {
+        final end = base + 31 < devices.length ? base + 31 : devices.length;
+        for (final (i, row) in records.values.indexed) {
+          final held = active(row);
+          var members = 0;
+          var signed = 0;
+          for (var j = base; j < end; j++) {
+            final bit = 1 << (j - base);
+            if (held.contains(devices[j])) members |= bit;
+            if (hasCheckpoint(row, devices[j])) signed |= bit;
+          }
+          words[offsets[i]] = members;
+          words[offsets[i] + 1] = signed;
+        }
+        final mask = call == null
+            ? _compatibilityCheckpoints(words, offsets)
+            : call(buffer!, length);
+        if (mask < 0 || mask >> (end - base) != 0) return null;
+        for (var bits = mask; bits != 0; bits &= bits - 1) {
+          missing.add(devices[base + (bits & -bits).bitLength - 1]);
+        }
+      }
+      return missing;
+    } finally {
+      if (buffer != null) calloc.free(buffer);
+    }
+  }
+
+  static int _compatibilityCheckpoints(Uint32List words, Uint32List offsets) {
+    final head = words[1];
+    final covered = Uint32List(words[0])..[head] = 1 << 31;
+    var missing = 0;
+    for (var i = head; i >= 0; i--) {
+      if (covered[i] == 0) continue;
+      final start = offsets[i];
+      final resolved = covered[i] | words[start] | words[start + 1];
+      for (var j = 0; j < words[start + 2]; j++) {
+        final parent = words[start + 3 + j];
+        missing |= words[offsets[parent]] & ~resolved;
+        covered[parent] |= resolved;
+      }
+    }
+    return missing;
   }
 
   /// A readmission on any path interrupts a removal. A change concurrent

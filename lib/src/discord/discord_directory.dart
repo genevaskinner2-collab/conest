@@ -3,11 +3,16 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
+import '../conversation_search.dart';
 import '../native_library.dart';
 
 part 'discord_compat.dart';
 
 enum DiscordRole { owner, administrator, manager, member }
+
+enum DiscordServerOrder { name, newest, members, online }
+
+enum DiscordServerGroup { any, owner, administrator, community, verified }
 
 /// Display-only administrative permissions from a server summary.
 enum DiscordPrivilege {
@@ -49,8 +54,12 @@ final class DiscordGuild {
   DiscordGuild._(Map<String, dynamic> row)
     : id = row['id'] as String,
       name = row['name'] as String,
+      iconPath = DiscordDirectory.features.pictures
+          ? row['iconPath'] as String?
+          : null,
       created = _created(row['created']),
       role = DiscordRole.values.byName(row['role'] as String),
+      _bits = row['bits'] as String?,
       privileges = Set.unmodifiable(
         (row['privileges'] as List? ?? const [])
             .cast<String>()
@@ -64,8 +73,10 @@ final class DiscordGuild {
 
   final String id;
   final String name;
+  final String? iconPath;
   final DateTime? created;
   final DiscordRole role;
+  final String? _bits;
   static final _privileges = DiscordPrivilege.values.asNameMap();
   final Set<DiscordPrivilege> privileges;
   final int? members;
@@ -81,6 +92,7 @@ final class DiscordDirectory {
     : userId = result['id'] as String,
       username = result['username'] as String,
       displayName = result['display'] as String,
+      avatarPath = features.pictures ? result['avatarPath'] as String? : null,
       accent = result['accent'] as int?,
       locale = result['locale'] as String?,
       created = _created(result['created']),
@@ -101,6 +113,7 @@ final class DiscordDirectory {
   final String userId;
   final String username;
   final String displayName;
+  final String? avatarPath;
   final int? accent;
   final String? locale;
   static final _badges = DiscordBadge.values.asNameMap();
@@ -112,6 +125,118 @@ final class DiscordDirectory {
   late final DiscordGuild? taggedGuild = _tagId == null
       ? null
       : guilds.where((guild) => guild.id == _tagId).firstOrNull;
+
+  // Only projects fields used by the local query. No login, CDN path,
+  // online request or individual member information is involved.
+  late final _servers = [
+    for (final guild in guilds)
+      [
+        guild.id,
+        guild.name,
+        guild.role == DiscordRole.owner,
+        guild._bits,
+        guild.members,
+        guild.online,
+        guild.community,
+        guild.verified,
+      ],
+  ];
+
+  Object? _filters;
+  List<DiscordGuild> _filtered = const [];
+
+  List<DiscordGuild> findServers({
+    DiscordFavorites? favorites,
+    String text = '',
+    bool favoritesOnly = false,
+    bool managed = false,
+    DiscordPrivilege? privilege,
+    DiscordServerOrder order = DiscordServerOrder.name,
+    DiscordServerGroup group = DiscordServerGroup.any,
+  }) {
+    if (favorites != null && !identical(favorites.directory, this)) {
+      throw const FormatException();
+    }
+    final query = text.trim();
+    if (query.length > 1024) return const [];
+    if (!features.serverQuery) {
+      if (order != DiscordServerOrder.name || group != DiscordServerGroup.any) {
+        throw UnsupportedError('Update the Discord client to sort servers.');
+      }
+      return _legacyServers(
+        this,
+        favorites,
+        text: query,
+        managed: managed,
+        favoritesOnly: favoritesOnly,
+        privilege: privilege,
+      );
+    }
+    // The full server metadata changes only with a refresh or an explicit
+    // filter. Typing reuses the order and the shared native UTF-16 scanner.
+    final filters = (
+      favorites?.ids,
+      favoritesOnly,
+      managed,
+      privilege,
+      group,
+      order,
+    );
+    if (_filters != filters) {
+      if (!favoritesOnly &&
+          !managed &&
+          privilege == null &&
+          order == DiscordServerOrder.name &&
+          group == DiscordServerGroup.any) {
+        _filtered = favorites?.ordered ?? guilds;
+      } else {
+        final result = _projection({
+          'kind': 'serverQuery',
+          'owner': userId,
+          'expected': favorites?.directory.userId ?? userId,
+          'servers': _servers,
+          'favorites': favorites?.ids ?? const <String>[],
+          'managed': managed,
+          'favoritesOnly': favoritesOnly,
+          'group': group.name,
+          'order': order.name,
+          'privilege': privilege?.name,
+        }, capacity: 2048);
+        _filtered = List<DiscordGuild>.unmodifiable([
+          for (final i in (result['order'] as List).cast<int>()) guilds[i],
+        ]);
+      }
+      _filters = filters;
+    }
+    if (query.isEmpty || _filtered.isEmpty) return _filtered;
+    final search = ConversationSearch([query.toLowerCase()]);
+    final hits = <DiscordGuild>[];
+    try {
+      var start = 0;
+      for (var i = 0; i < _filtered.length; i++) {
+        final guild = _filtered[i];
+        search.add(guild.id == query ? null : guild._folded);
+        if (!search.full && i + 1 < _filtered.length) continue;
+        for (var mask = search.take(); mask != 0; mask >>= 1, start++) {
+          if (mask.isOdd) hits.add(_filtered[start]);
+        }
+        start = i + 1;
+      }
+    } finally {
+      search.dispose();
+    }
+    return hits;
+  }
+
+  static bool acceptsPicture(List<int> bytes) =>
+      features.pictures &&
+      bytes.length >= 24 &&
+      _projection({
+            'kind': 'picture_header',
+            'bytes': bytes.length,
+            'header': bytes.take(24).toList(growable: false),
+          }, capacity: 64)['ok'] ==
+          true;
 
   static final features = DiscordFeatures._read();
   static bool get available =>
@@ -542,9 +667,11 @@ final class DiscordGrant {
     required String edit,
     String? expected,
     Map<String, Object>? next,
+    bool? reviewedConnections,
   }) {
     final result = _projection({
       'kind': 'sessions',
+      'reviewedConnections': ?reviewedConnections,
       'saved': saved,
       'edit': edit,
       'expected': expected,
@@ -614,8 +741,9 @@ final class DiscordLinkedAccount {
 }
 
 final class DiscordMembership {
-  DiscordMembership._(Map<String, dynamic> result)
-    : guildId = result['guild'] as String,
+  DiscordMembership._(this.ownerId, Map<String, dynamic> result)
+    : checkedAt = DateTime.now().toUtc(),
+      guildId = result['guild'] as String,
       nickname = result['nickname'] as String?,
       roleCount = result['roleCount'] as int,
       pending = result['pending'] as bool,
@@ -623,6 +751,8 @@ final class DiscordMembership {
       joined = DateTime.tryParse(result['joined'] as String? ?? ''),
       boosting = DateTime.tryParse(result['boosting'] as String? ?? '');
 
+  final String ownerId;
+  final DateTime checkedAt;
   final String guildId;
   final String? nickname;
   final int roleCount;
@@ -636,6 +766,7 @@ final class DiscordMembership {
     required String expected,
     required String guildId,
   }) => DiscordMembership._(
+    expected,
     _projection({
       'kind': 'membership',
       'expected': expected,
@@ -643,6 +774,44 @@ final class DiscordMembership {
       'member': member,
     }),
   );
+}
+
+/// A short-lived view of the current user's own membership. The native
+/// planner gets only server IDs and sample times, never personal fields.
+final class DiscordMemberViews {
+  DiscordMemberViews(this.directory);
+  final DiscordDirectory directory;
+  List<DiscordMembership> _rows = const [];
+
+  DiscordMembership? lookup(
+    DiscordDirectory current,
+    String guildId, {
+    DiscordMembership? replace,
+  }) {
+    if (!identical(directory, current) ||
+        !current.guilds.any((guild) => guild.id == guildId) ||
+        replace != null &&
+            (replace.ownerId != current.userId || replace.guildId != guildId)) {
+      return null;
+    }
+    final plan = _projection({
+      'kind': 'memberCache',
+      'owner': directory.userId,
+      'expected': replace?.ownerId ?? current.userId,
+      'guild': guildId,
+      'insert': replace != null,
+      'now': (replace?.checkedAt ?? DateTime.now()).millisecondsSinceEpoch,
+      'saved': [
+        for (final row in _rows)
+          [row.guildId, row.checkedAt.millisecondsSinceEpoch],
+      ],
+    }, capacity: 256);
+    _rows = [
+      for (final index in (plan['order'] as List).cast<int?>())
+        index == null ? replace! : _rows[index],
+    ];
+    return _rows.firstOrNull?.guildId == guildId ? _rows.first : null;
+  }
 }
 
 typedef _Native =

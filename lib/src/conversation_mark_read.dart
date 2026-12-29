@@ -1,15 +1,119 @@
 part of 'messenger_controller.dart';
 
 extension _ConversationMarkRead on MessengerController {
+  // A transfer can complete while its bubble is on screen. Delivery state
+  // and transport metadata may change without replacing the shown content.
+  bool _sameReadRevision(ChatMessage shown, ChatMessage held) =>
+      identical(shown, held) ||
+      (!held.outbound &&
+          MessengerController._isRenderableMessage(held) &&
+          held.id == shown.id &&
+          held.senderDeviceId == shown.senderDeviceId &&
+          held.recipientDeviceId == shown.recipientDeviceId &&
+          held.conversationId == shown.conversationId &&
+          held.createdAt == shown.createdAt &&
+          held.arrivedAt == shown.arrivedAt &&
+          held.body == shown.body &&
+          held.editedAt == shown.editedAt &&
+          held.editClock == shown.editClock &&
+          held.attachment?.id == shown.attachment?.id &&
+          identical(held.groupFile, shown.groupFile) &&
+          held.groupHistoryEventId == shown.groupHistoryEventId);
+
+  // The synchronous lookup releases the conversation before a save waits.
+  (ReadBoundary, ChatMessage)? _displayedBoundary(
+    String id,
+    ChatMessage? shown,
+    bool group,
+  ) {
+    final conversation = group ? _groupConversation(id) : _conversationFor(id);
+    final row =
+        shown ??
+        _chatPreviews
+            .ordered(conversation)
+            .reversed
+            .where((m) => !m.outbound)
+            .firstOrNull;
+    if (row == null) return null;
+    final held = _historyMessage(conversation, row.id);
+    final empty = conversation.messages.isEmpty;
+    final action = readBoundary(
+      inbound: !row.outbound,
+      visible: MessengerController._isRenderableMessage(row),
+      held: held != null,
+      sameRevision: held != null && _sameReadRevision(row, held),
+      empty: empty,
+      localNotice:
+          empty &&
+          !group &&
+          row.senderDeviceId == id &&
+          row.recipientDeviceId == identity?.deviceId &&
+          _contactByDeviceId(id) != null,
+    );
+    return (action, held ?? row);
+  }
+
+  Future<void> _markDisplayedRead(
+    String id, {
+    ChatMessage? shown,
+    bool group = false,
+  }) async {
+    final owner = appModeOwner;
+    if (owner == null ||
+        _historyInactive ||
+        identity == null ||
+        (group && (_groupById(id) == null || _groupChatHidden(id)))) {
+      return;
+    }
+    final boundary = _displayedBoundary(id, shown, group);
+    if (boundary == null ||
+        boundary.$1 == ReadBoundary.ignore ||
+        !identical(owner, appModeOwner)) {
+      return;
+    }
+    if (boundary.$1 == ReadBoundary.mark) {
+      final row = boundary.$2;
+      await _markConversationReadWhere(
+        (chat) => group
+            ? chat.kind == ConversationKind.group && chat.id == id
+            : chat.kind == ConversationKind.direct && chat.peerDeviceId == id,
+        readThroughAt: row.createdAt,
+        readThroughMessageId: row.id,
+        displayed: row,
+      );
+      if (_historyInactive || !identical(owner, appModeOwner)) return;
+      final live = group ? _groupConversation(id) : _conversationFor(id);
+      // A newer arrival, withdrawal or profile change must not let an old
+      // save clear a replacement notification.
+      final current = _historyMessage(live, row.id);
+      if (current == null ||
+          !_sameReadRevision(row, current) ||
+          _unreadCountForConversation(live) != 0) {
+        return;
+      }
+    }
+    if (!identical(owner, appModeOwner)) return;
+    unawaited(
+      _platformBridge.dismissMessageNotification(
+        conversationId: group ? id : _crypto.conversationIdFor(id),
+      ),
+    );
+  }
+
   Future<void> _markConversationReadWhere(
     bool Function(ConversationRecord conversation) predicate, {
     DateTime? readThroughAt,
     String? readThroughMessageId,
+    ChatMessage? displayed,
     // Read on another of this account's devices, which told the contact.
     bool fromOwnDevice = false,
   }) async {
     final owner = _directInboxOwner;
-    bool current() => !_disposed && identical(owner, _directInboxOwner);
+    final generation = appModeOwner;
+    bool current() =>
+        !_historyInactive &&
+        identical(owner, _directInboxOwner) &&
+        (displayed == null || identical(generation, appModeOwner));
     if (!current()) return;
     final now = _now();
     if (!current()) return;
@@ -22,6 +126,7 @@ extension _ConversationMarkRead on MessengerController {
       now,
       readThroughAt,
       readThroughMessageId,
+      displayed,
     );
     final mark = selection.mark;
     if (mark == null ||
@@ -58,6 +163,7 @@ extension _ConversationMarkRead on MessengerController {
     DateTime now,
     DateTime? readThroughAt,
     String? readThroughMessageId,
+    ChatMessage? displayed,
   ) {
     final rows = conversation.messages;
     final group = conversation.kind == ConversationKind.group;
@@ -68,6 +174,14 @@ extension _ConversationMarkRead on MessengerController {
             readThroughMessageId,
             immutable: _hasImmutableHistory(conversation),
           );
+    if (displayed != null &&
+        (target < 0 || !identical(displayed, rows[target]))) {
+      return (mark: null, newest: <String, ChatMessage>{}, through: null);
+    }
+    bool unreadable(ChatMessage row) =>
+        row.outbound ||
+        row.legacyTransferControl ||
+        (displayed != null && !MessengerController._isRenderableMessage(row));
     if (target >= 0 ||
         (readThroughMessageId == null && readThroughAt == null)) {
       bool journal(ChatMessage item) =>
@@ -90,7 +204,7 @@ extension _ConversationMarkRead on MessengerController {
           final ordered = journal(message);
           return (
             key: key(message, ordered),
-            arrival: message.outbound || message.legacyTransferControl
+            arrival: unreadable(message)
                 ? null
                 : message.arrivedAt.microsecondsSinceEpoch,
             sender: message.senderDeviceId,
@@ -103,14 +217,21 @@ extension _ConversationMarkRead on MessengerController {
     }
 
     // Older builds and mixed or tied timelines need the full comparator.
-    final ordered = conversation.kind == ConversationKind.group
+    final ordered = displayed != null
+        ? _chatPreviews.ordered(conversation)
+        : conversation.kind == ConversationKind.group
         ? (List<ChatMessage>.from(conversation.messages)
             ..sort(MessengerController._compareGroupTimelineMessages))
         : (List<ChatMessage>.from(conversation.messages)
             ..sort((left, right) => left.createdAt.compareTo(right.createdAt)));
-    final through = readThroughMessageId == null
+    final through = displayed != null
+        ? ordered.indexWhere((message) => identical(displayed, message))
+        : readThroughMessageId == null
         ? -1
         : ordered.indexWhere((message) => message.id == readThroughMessageId);
+    if (displayed != null && through < 0) {
+      return (mark: null, newest: <String, ChatMessage>{}, through: null);
+    }
     final readUpTo = through != -1
         ? ordered.take(through + 1)
         : readThroughAt != null
@@ -121,8 +242,7 @@ extension _ConversationMarkRead on MessengerController {
     ChatMessage? last;
     var at = readThroughMessageId == null && readThroughAt == null ? now : null;
     for (final message in readUpTo) {
-      if (message.outbound ||
-          message.legacyTransferControl ||
+      if (unreadable(message) ||
           (currentReadAt != null &&
               !message.arrivedAt.isAfter(currentReadAt))) {
         continue;

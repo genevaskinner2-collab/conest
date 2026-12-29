@@ -1,0 +1,596 @@
+part of '../messenger_controller.dart';
+
+/// Captured once per request. A profile restored on the same device still
+/// owns a distinct inbox, and a pending lease belongs to its original key.
+final class _MailboxTurn {
+  _MailboxTurn(this.controller, this.me)
+    : owner = controller._relayOwner,
+      inbox = controller._directInboxOwner,
+      runtime = controller._runtimeStart;
+
+  final MessengerController controller;
+  final IdentityRecord me;
+  final Object? owner;
+  final Object inbox;
+  final Object? runtime;
+
+  bool get current =>
+      !controller._disposed &&
+      controller.conestActive &&
+      identical(owner, controller._relayOwner) &&
+      identical(inbox, controller._directInboxOwner) &&
+      identical(runtime, controller._runtimeStart) &&
+      controller.identity?.deviceId == me.deviceId;
+
+  bool permits(PeerEndpoint route) {
+    if (!current) return false;
+    final user = controller.identity!;
+    if (route.kind == PeerRouteKind.lan) {
+      return controller._localRelayNode.isRunning &&
+          route.port == user.localRelayPort;
+    }
+    if (!controller._mailboxRoutes(user).contains(route)) return false;
+    // A configured lease still belongs to that configuration even if
+    // someone else also advertised the same address.
+    if (!identical(user.configuredRelays, me.configuredRelays) &&
+        me.configuredRelays.any((r) => r.routeKey == route.routeKey)) {
+      return user.configuredRelays.any((r) => r.routeKey == route.routeKey);
+    }
+    return true;
+  }
+
+  bool accepts(PeerEndpoint route, String? pin) =>
+      permits(route) &&
+      (route.kind == PeerRouteKind.lan ||
+          controller._pinnedIdentityKeyForRoute(route) == pin);
+}
+
+/// Mailbox traffic uses the user's current relay list and live contact
+/// routes they allow. A health sample only describes a past operation.
+/// Immutable input identities let each batch recheck consent in O(1).
+final class _MailboxRoutes {
+  _MailboxRoutes(
+    IdentityRecord me,
+    this.contacts,
+    bool Function(PeerEndpoint) allowed,
+  ) : configured = me.configuredRelays,
+      automatic = me.autoUseContactRelays,
+      online = me.connectivity.onlineEnabled {
+    if (!online) return;
+    void include(PeerEndpoint route) {
+      if (route.kind == PeerRouteKind.relay &&
+          allowed(route) &&
+          _keys.add(route.routeKey)) {
+        routes.add(route);
+      }
+    }
+
+    configured.forEach(include);
+    if (!automatic) return;
+    for (final contact in contacts) {
+      if (contact.isHiddenDevice ||
+          contact.isArchived ||
+          contact.accountKeysDiffer ||
+          contact.pairingState == ContactPairingState.declined ||
+          contact.pairingState == ContactPairingState.cancelled) {
+        continue;
+      }
+      // A pending invite may still receive its answer through this route.
+      contact.prioritizedRouteHints.forEach(include);
+    }
+  }
+
+  final List<PeerEndpoint> configured;
+  final List<ContactRecord> contacts;
+  final bool automatic;
+  final bool online;
+  final routes = <PeerEndpoint>[];
+  final _keys = <String>{};
+
+  bool contains(PeerEndpoint route) => _keys.contains(route.routeKey);
+
+  bool matches(IdentityRecord me, List<ContactRecord> rows) =>
+      identical(configured, me.configuredRelays) &&
+      identical(contacts, rows) &&
+      automatic == me.autoUseContactRelays &&
+      online == me.connectivity.onlineEnabled;
+}
+
+extension _RelayPollController on MessengerController {
+  _MailboxRoutes _mailboxRoutes(IdentityRecord me) {
+    final contacts = _snapshot.contacts;
+    final cached = _mailboxes;
+    if (cached != null && cached.matches(me, contacts)) return cached;
+    return _mailboxes = _MailboxRoutes(me, contacts, _allowsAdvertisedRoute);
+  }
+
+  void _retireMailboxPolling() {
+    _mailboxes = null;
+    _pollCompleter = null;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _nextScheduledPollAt = null;
+    _pollCadence = null;
+    _stopLongPoll();
+    _relayTiming.clear();
+  }
+
+  PollCadence _cadence({bool polling = false}) {
+    final mode = _runtimeMode;
+    final background = mode == _RuntimeMode.backgroundEnabled;
+    final android = kIsWeb || Platform.isAndroid;
+    final traffic = polling && !_cold.active
+        ? _transferPollTraffic()
+        : PollTraffic.quiet;
+    return pollCadence(
+      foreground: _appInForeground,
+      busy: mode == _RuntimeMode.foregroundActive,
+      android: android,
+      backgroundAllowed: background,
+      cold: _cold.active,
+      receiptDue:
+          polling &&
+          background &&
+          !android &&
+          !_cold.active &&
+          traffic == PollTraffic.quiet &&
+          _hasAwaitingRecipientAck,
+      factor: _appInForeground ? 1 : _backgroundEnergyFactor,
+      traffic: traffic,
+    );
+  }
+
+  Duration? _currentPollInterval() =>
+      hasIdentity ? _cadence(polling: true).poll : null;
+
+  Duration _heartbeatIntervalForCurrentRuntime(IdentityRecord me) =>
+      _cadence().heartbeat;
+
+  /// Polls, long polls and subscriptions share one durable handoff.
+  /// A failed save, a contended batch or a stale owner leaves the lease
+  /// at the relay for replay. Transfer-only telemetry can be replayed.
+  Future<({int processed, bool durable})?> _acceptRelayBatch(
+    _MailboxTurn turn,
+    PeerEndpoint route,
+    String? pin,
+    RelayFetchBatch batch, {
+    RelayPollSlot? slot,
+  }) async {
+    bool current() => (slot?.active ?? true) && turn.accepts(route, pin);
+    if (!current()) return null;
+    final envelopes = batch.envelopes;
+    final outcome = await _processEnvelopeBatch(
+      envelopes,
+      failOnProcessingError: true,
+      callerSavesBeforeAck: true,
+      route: _routeForPolled(route),
+    );
+    if (!current()) return null;
+    final durable = _needsEnvelopeDurability(envelopes);
+    if (durable) {
+      await _saveSnapshotSilently(notify: false);
+      if (!current()) return null;
+    }
+    if (batch.leaseId case final leaseId? when !outcome.contended) {
+      await _relayClient.acknowledgeLease(
+        host: route.host,
+        port: route.port,
+        protocol: route.protocol,
+        recipientDeviceId: turn.me.deviceId,
+        leaseId: leaseId,
+        expectedIdentityPublicKeyBase64: pin,
+      );
+      if (!current()) return null;
+    }
+    return (processed: outcome.processed, durable: durable);
+  }
+
+  void _reschedulePolling() {
+    final enabled = !_disposed && conestActive && hasIdentity;
+    final interval = enabled && _pollCompleter == null
+        ? _currentPollInterval()
+        : null;
+    // Do not slide a pending poll forward on every progress notification.
+    // A changed cadence still takes effect immediately in either direction.
+    if (_pollTimer?.isActive == true &&
+        interval != null &&
+        interval == _pollCadence) {
+      notifyListeners();
+      return;
+    }
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _pollCadence = interval;
+    _nextScheduledPollAt = null;
+    if (_disposed || !conestActive) return;
+    if (interval != null) {
+      _nextScheduledPollAt = _now().add(interval);
+      _pollTimer = Timer(interval, () {
+        _pollTimer = null;
+        _nextScheduledPollAt = null;
+        unawaited(pollNow());
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> _pollMailbox() async {
+    if (_disposed || !hasIdentity || !conestActive) {
+      return;
+    }
+    final activePoll = _pollCompleter;
+    if (activePoll != null) {
+      await activePoll.future;
+      return;
+    }
+    final pollCompleter = Completer<void>();
+    _pollCompleter = pollCompleter;
+    final turn = _MailboxTurn(this, _requireIdentity());
+    bool current() => identical(_pollCompleter, pollCompleter) && turn.current;
+    // An explicit refresh supersedes the pending timer. One follow-up
+    // will be armed in finally using the then-current policy.
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _nextScheduledPollAt = null;
+    notifyListeners();
+    // Plugging a laptop in or out changes what Automatic is (once a minute
+    // at most).
+    unawaited(_energyPolicy.refresh());
+    try {
+      if (!current()) return;
+      _schedulePendingContactPairingRetries();
+      await _ensureLocalRelayRunning();
+      if (!current()) return;
+      await _refreshLanAddresses(persist: false);
+      if (!current()) return;
+      await _ensurePairingBeaconRunning();
+      if (!current()) return;
+      await _sendPairingRouteBeacon();
+      if (!current()) return;
+      unawaited(_announcePairingAvailabilityIfNeeded());
+      final me = _requireIdentity();
+      final pollRoutes = _pollRoutesForIdentity(me);
+      var processed = 0;
+      var displayableProcessed = 0;
+      var attemptedRelay = false;
+      var relaySuccess = false;
+      final routeNotes = <String>[];
+
+      for (final route in pollRoutes) {
+        if (!current()) return;
+        try {
+          if (!turn.permits(route) || _shouldSkipSlowPollRoute(route)) {
+            continue;
+          }
+          if (route.kind == PeerRouteKind.relay) {
+            attemptedRelay = true;
+          }
+          _fetchCallCount++;
+          final expectedRelayKey = await _requireOperationalRelayPin(route);
+          if (!turn.accepts(route, expectedRelayKey)) continue;
+          final stopwatch = Stopwatch()..start();
+          final batch = await _relayClient
+              .fetchLeasedEnvelopes(
+                host: route.host,
+                port: route.port,
+                protocol: route.protocol,
+                recipientDeviceId: me.deviceId,
+                expectedIdentityPublicKeyBase64: expectedRelayKey,
+                timeout: route.kind == PeerRouteKind.lan
+                    ? const Duration(milliseconds: 900)
+                    : _relayFetchTimeout(route),
+                leaseFor: _relayLeaseFor(route),
+              )
+              .catchError((Object error) {
+                if (current() &&
+                    error is TimeoutException &&
+                    route.kind != PeerRouteKind.lan) {
+                  _relayTiming.timedOut(route.routeKey);
+                }
+                throw error;
+              });
+          if (!turn.accepts(route, expectedRelayKey)) continue;
+          final envelopes = batch.envelopes;
+          stopwatch.stop();
+          _relayTiming.elapsed(route.routeKey, stopwatch.elapsed);
+          _routeHealthTracker.recordSuccess(
+            route,
+            fetch: true,
+            latency: stopwatch.elapsed,
+          );
+          if (route.kind == PeerRouteKind.relay) {
+            relaySuccess = true;
+          }
+          final outcome = await _acceptRelayBatch(
+            turn,
+            route,
+            expectedRelayKey,
+            batch,
+          );
+          if (outcome == null) continue;
+          processed += outcome.processed;
+          if (outcome.durable) displayableProcessed += outcome.processed;
+          if (envelopes.isNotEmpty) {
+            routeNotes.add('${route.kind.name}:${route.host}');
+          }
+        } catch (error) {
+          if (!current()) return;
+          if (!turn.permits(route)) continue;
+          _routeHealthTracker.recordFailure(route, error: error.toString());
+          if (route.kind == PeerRouteKind.relay) {
+            attemptedRelay = true;
+            if (_debugBuildId != null) {
+              appendDebugLog('Relay fetch from ${route.host} failed: $error');
+            }
+          }
+        }
+      }
+      if (!current()) return;
+      final lobbyProcessed = await _pollLanLobbyMailbox();
+      if (!current()) return;
+      processed += lobbyProcessed;
+      displayableProcessed += lobbyProcessed;
+      await _retryUnacknowledgedMessages();
+      if (!current()) return;
+      _catchUpGroupsNow();
+      _noticeUnconfirmedOwnDevices();
+      _maybePeriodicRouteRecheck();
+      final heartbeatResult = await _runHeartbeatPass();
+      if (!current()) return;
+
+      _lastRelayStatus = _networkSummary(
+        me,
+        internetRelayHealthy: attemptedRelay ? relaySuccess : null,
+      );
+      if (processed > 0) {
+        if (displayableProcessed > 0) {
+          _markRuntimeActivity();
+          _setTransientStatus(
+            'Received $displayableProcessed item(s) via ${routeNotes.isEmpty ? 'known routes' : routeNotes.join(', ')}.',
+          );
+        }
+      } else if (heartbeatResult.changed) {
+        await _saveSnapshotSilently(debounce: true);
+      } else {
+        notifyListeners();
+      }
+    } catch (error) {
+      if (!current()) return;
+      _lastRelayStatus = 'poll failed';
+      _statusMessage = 'Route poll failed: $error';
+      notifyListeners();
+    } finally {
+      if (!pollCompleter.isCompleted) pollCompleter.complete();
+      if (identical(_pollCompleter, pollCompleter)) {
+        _pollCompleter = null;
+        if (!_disposed && conestActive) _reschedulePolling();
+      }
+    }
+  }
+
+  bool _shouldSkipSlowPollRoute(PeerEndpoint route) {
+    return !_routeHealthTracker.isEligibleNow(route);
+  }
+
+  Future<void> _runLongPollLoop(RelayPollSlot slot) async {
+    var instantEmpty = 0;
+    while (slot.active && !_disposed && conestActive) {
+      final me = identity;
+      if (me == null || !me.connectivity.onlineEnabled) break;
+      if (!_watchAllowed(slot)) {
+        await slot.park();
+        continue;
+      }
+      final route = _pickPrimaryRelayForLongPoll(me, slot: slot.index);
+      if (route == null) {
+        // A missing second host never needs a five-second retry. Different
+        // transports on one host serve the same mailbox.
+        final delay = slot.retryIn(_now(), [
+          for (final relay in me.configuredRelays)
+            if (relay.kind == PeerRouteKind.relay)
+              (relay.host, _routeHealthTracker.runtimeFor(relay)?.backoffUntil),
+        ]);
+        await slot.park(delay);
+        continue;
+      }
+      // A relay with v2 sessions pushes instead (M26): one subscription.
+      if (_relayClient.supportsSubscribe(
+        host: route.host,
+        port: route.port,
+        protocol: route.protocol,
+        expectedIdentityPublicKeyBase64: _pinnedIdentityKeyForRoute(route),
+      )) {
+        await _watchRelaySubscription(route, me, slot);
+        continue;
+      }
+      final turn = _MailboxTurn(this, me);
+      final stopwatch = Stopwatch()..start();
+      String? expectedRelayKey;
+      RelayFetchBatch batch = const RelayFetchBatch(envelopes: []);
+      try {
+        expectedRelayKey = await _requireOperationalRelayPin(route);
+        if (!slot.active) return;
+        final current = identity;
+        if (!turn.accepts(route, expectedRelayKey) ||
+            !_watchAllowed(slot) ||
+            current == null ||
+            _pickPrimaryRelayForLongPoll(current, slot: slot.index)?.routeKey !=
+                route.routeKey) {
+          continue;
+        }
+        batch = await _relayClient
+            .fetchLeasedEnvelopes(
+              host: route.host,
+              port: route.port,
+              protocol: route.protocol,
+              recipientDeviceId: me.deviceId,
+              waitFor: const Duration(seconds: 25),
+              timeout: _relayFetchTimeout(route),
+              leaseFor: _relayLeaseFor(route),
+              expectedIdentityPublicKeyBase64: expectedRelayKey,
+            )
+            .catchError((Object error) {
+              if (slot.active && turn.current && error is TimeoutException) {
+                _relayTiming.timedOut(route.routeKey);
+              }
+              throw error;
+            });
+        stopwatch.stop();
+        if (!slot.active) return;
+        if (!turn.accepts(route, expectedRelayKey)) continue;
+        _routeHealthTracker.recordSuccess(
+          route,
+          fetch: true,
+          latency: stopwatch.elapsed,
+        );
+        _noteRelayFetched(route.host);
+      } catch (error) {
+        stopwatch.stop();
+        if (!slot.active) return;
+        if (!turn.permits(route)) continue;
+        _routeHealthTracker.recordFailure(route, error: error.toString());
+        if (_debugBuildId != null) {
+          appendDebugLog(
+            'Relay long poll to ${route.host} failed after '
+            '${stopwatch.elapsedMilliseconds} ms: $error',
+          );
+        }
+        await slot.backoff(const Duration(seconds: 2));
+        continue;
+      }
+      final envelopes = batch.envelopes;
+      if (envelopes.isNotEmpty) {
+        try {
+          final outcome = await _acceptRelayBatch(
+            turn,
+            route,
+            expectedRelayKey,
+            batch,
+            slot: slot,
+          );
+          if (outcome == null) continue;
+          if (outcome.durable) {
+            _markRuntimeActivity();
+            notifyListeners();
+          }
+        } catch (error) {
+          if (!turn.current) continue;
+          // The lease expires and replays. Message-id deduplication makes
+          // that safe, while preserving at-least-once delivery. This also
+          // covers a failed vault commit or envelope handler.
+          appendDebugLog(
+            'Relay lease retained after processing/save failure: $error',
+          );
+          continue;
+        }
+      } else if (stopwatch.elapsed < const Duration(seconds: 1)) {
+        // Relay returned empty almost instantly: it does not wait (an older
+        // build), or this address already holds its share of waiting polls
+        // (many devices behind one NAT). Each time longer (up to 10 s), so
+        // the polls do not use up the address's budget.
+        instantEmpty++;
+        await slot.backoff(
+          MessengerController.instantEmptyPollWait(instantEmpty),
+        );
+        continue;
+      }
+      instantEmpty = 0;
+    }
+  }
+
+  /// Takes what [route] pushes over a subscription (a relay with v2
+  /// sessions), processing and acknowledging each batch as a long poll
+  /// would, until the subscription ends, the loop stops, or another relay
+  /// should be watched in this slot (checked at least every heartbeat).
+  Future<void> _watchRelaySubscription(
+    PeerEndpoint route,
+    IdentityRecord me,
+    RelayPollSlot slot,
+  ) async {
+    final turn = _MailboxTurn(this, me);
+    bool selected() {
+      final current = identity;
+      return slot.active &&
+          turn.current &&
+          current != null &&
+          _watchAllowed(slot) &&
+          _pickPrimaryRelayForLongPoll(current, slot: slot.index)?.routeKey ==
+              route.routeKey;
+    }
+
+    final stopwatch = Stopwatch()..start();
+    var stoppedOnPurpose = false;
+    try {
+      final expectedRelayKey = await _requireOperationalRelayPin(route);
+      if (!selected()) return;
+      final batches = _relayClient.subscribeEnvelopes(
+        host: route.host,
+        port: route.port,
+        protocol: route.protocol,
+        recipientDeviceId: me.deviceId,
+        leaseFor: _relayLeaseFor(route),
+        expectedIdentityPublicKeyBase64: expectedRelayKey,
+      );
+      await for (final batch in slot.watch(
+        route.host,
+        route.routeKey,
+        batches,
+      )) {
+        if (!slot.active || !turn.accepts(route, expectedRelayKey)) return;
+        _routeHealthTracker.recordSuccess(
+          route,
+          fetch: true,
+          latency: stopwatch.elapsed,
+        );
+        _noteRelayFetched(route.host);
+        stopwatch.reset();
+        final envelopes = batch.envelopes;
+        if (envelopes.isNotEmpty) {
+          try {
+            final outcome = await _acceptRelayBatch(
+              turn,
+              route,
+              expectedRelayKey,
+              batch,
+              slot: slot,
+            );
+            if (outcome == null) return;
+            // A real batch, processed and acknowledged: the slow-consumer
+            // backoff starts over.
+            _subscriptionBackoff.delivered(route.routeKey);
+            if (outcome.durable) {
+              _markRuntimeActivity();
+              notifyListeners();
+            }
+          } catch (error) {
+            if (!turn.current) return;
+            // The lease runs out and the relay pushes the batch again.
+            appendDebugLog('Relay lease retained after a pushed batch: $error');
+          }
+        }
+        if (!selected()) {
+          stoppedOnPurpose = true;
+          break;
+        }
+      }
+      // The relay ended the subscription cleanly: not again at once (a
+      // relay that does so in a loop must not be hammered).
+      if (!stoppedOnPurpose && selected()) {
+        await slot.backoff(const Duration(seconds: 2));
+      }
+    } catch (error) {
+      if (!slot.active || !turn.current) return;
+      if (error is RelayV2Unavailable && error.message.contains('too slow')) {
+        // This device was the slow one: not the relay's fault, and not to
+        // be retried at once. The wait grows each time, up to a minute.
+        await slot.backoff(_subscriptionBackoff.cutOff(route.routeKey));
+        return;
+      }
+      _routeHealthTracker.recordFailure(route, error: error.toString());
+      if (_debugBuildId != null) {
+        appendDebugLog('Relay subscription to ${route.host} ended: $error');
+      }
+      await slot.backoff(const Duration(seconds: 2));
+    }
+  }
+}

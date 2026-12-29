@@ -390,3 +390,100 @@ mod feedback_tests {
         assert!(path.loss <= 1.);
     }
 }
+
+/// New mailboxes start optimistically. The tie index keeps the configured
+/// order, including for different protocols with identical history.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RelayScore {
+    pub attempts: u32,
+    pub successes: u32,
+}
+
+impl RelayScore {
+    fn ratio(self) -> (u64, u64) {
+        if self.attempts == 0 {
+            (1, 1)
+        } else {
+            (self.successes.into(), self.attempts.into())
+        }
+    }
+
+    fn poor(self) -> bool {
+        self.attempts >= 5 && u64::from(self.successes) * 10 < u64::from(self.attempts) * 3
+    }
+}
+
+pub fn relay_preference(scores: &[RelayScore], indices: &mut [u16]) -> bool {
+    if scores.len() > LIMIT
+        || indices.len() != scores.len()
+        || scores.iter().any(|r| r.successes > r.attempts)
+    {
+        return false;
+    }
+    for (i, dst) in indices.iter_mut().enumerate() {
+        *dst = i as u16;
+    }
+    indices.sort_unstable_by(|a, b| {
+        let left = scores[*a as usize];
+        let right = scores[*b as usize];
+        left.poor()
+            .cmp(&right.poor())
+            .then_with(|| {
+                let (n, d) = left.ratio();
+                let (m, k) = right.ratio();
+                (m * d).cmp(&(n * k))
+            })
+            .then_with(|| a.cmp(b))
+    });
+    true
+}
+
+/// A request that started before the last refusal cannot shorten the
+/// shared wait, or count as another refusal for the same attempt window.
+pub fn relay_refusal(previous_seconds: u32, overlapping: bool) -> u32 {
+    if overlapping {
+        return 0;
+    }
+    match previous_seconds {
+        0 => 30,
+        30 => 60,
+        _ => 120,
+    }
+}
+
+#[cfg(test)]
+mod relay_score_tests {
+    use super::*;
+    #[test]
+    fn sample_count_ties_and_cooldown_are_stable() {
+        let mut order = [0; 7];
+        let rows = [
+            (10, 2),
+            (4, 0),
+            (0, 0),
+            (50, 15),
+            (10, 3),
+            (5, 5),
+            (100, 19),
+        ]
+        .map(|(attempts, successes)| RelayScore {
+            attempts,
+            successes,
+        });
+        assert!(relay_preference(&rows, &mut order));
+        assert_eq!(order, [2, 5, 3, 4, 1, 0, 6]);
+        assert!(!relay_preference(
+            &[RelayScore {
+                attempts: 0,
+                successes: 1
+            }],
+            &mut [0]
+        ));
+        assert_eq!(relay_refusal(30, true), 0);
+        assert_eq!(relay_refusal(0, false), 30);
+        assert_eq!(relay_refusal(30, false), 60);
+        assert_eq!(relay_refusal(60, false), 120);
+        assert_eq!(relay_refusal(120, false), 120);
+    }
+}

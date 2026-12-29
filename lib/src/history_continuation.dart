@@ -15,16 +15,22 @@ bool _validHistoryTag(Object? id) =>
     id is String && id.length == 24 && _historyTag.hasMatch(id);
 
 extension _HistoryCorrelation on MessengerController {
-  bool _taggedHistory(String peer) {
+  bool _historyTagsAdvertised(String peer) {
     if (!_historyIdTrial || _historyInactive) return false;
     final device = _contactByDeviceId(peer);
     return device != null &&
         device.featureCapabilityVersion >= 1 &&
         device.featureCapabilities.contains(
           ApplicationCapability.ownHistoryRequestV1,
-        ) &&
-        _historyOwner(peer, account: identity?.accountId) != null;
+        );
   }
+
+  _HistoryOwner? _taggedHistoryOwner(String peer) =>
+      _historyTagsAdvertised(peer)
+          ? _historyOwner(peer, account: identity?.accountId)
+          : null;
+
+  bool _taggedHistory(String peer) => _taggedHistoryOwner(peer) != null;
 
   // Called only for a separately authenticated, tagged sibling.
   bool _historyWindowPeer(String peer) =>
@@ -696,6 +702,21 @@ extension _HistoryContinuation on MessengerController {
     final directNext = cursor is Map
         ? _olderHistoryCursor(cursor, requested)
         : null;
+    // A negotiated frame must fit what its producer can actually send.
+    // Charge received bytes even on refusal. A malformed frame cannot
+    // import a valid prefix, spend a row slot, or finish a request.
+    final tagged = event.containsKey('rid');
+    if (tagged && !HistoryInbound.admits(
+      raw,
+      limit: MessengerController.historyPageMessages,
+      more: event['more'],
+      cursor: !event.containsKey('cursor')
+          ? null
+          : directNext != null && cursor is Map &&
+              (!cursor.containsKey('id') || cursor['id'] is String),
+    )) {
+      return false;
+    }
     var crossed =
         before != null &&
         ((cursor != null && directNext == null) ||
@@ -723,6 +744,7 @@ extension _HistoryContinuation on MessengerController {
         final json = jsonDecode(item) as Map<String, dynamic>;
         // No time from another device's clock lies ahead of this one's.
         final created = DateTime.tryParse(json['createdAt'] as String? ?? '');
+        if (tagged && (created == null || json['id'] is! String)) return false;
         // Compare the original wire timestamp, before clamping future
         // messages or ignoring duplicates. The upper bound is exclusive.
         if (before != null &&
@@ -738,7 +760,7 @@ extension _HistoryContinuation on MessengerController {
         }
         message = ChatMessage.fromJson(json, forSync: true);
       } catch (_) {
-        if (deferred != null) return false;
+        if (deferred != null || tagged) return false;
         continue;
       }
       if (deferred != null &&
@@ -780,7 +802,10 @@ extension _HistoryContinuation on MessengerController {
     // preference after parsing the entire page, immediately before admission.
     {
       if (!identical(subject, _historySubject(chat))) return false;
-      if (crossed) imported.clear();
+      if (crossed) {
+        if (tagged) return false;
+        imported.clear();
+      }
       // Even an empty page can change the pending request or ask again.
       // No rows means no current history scan is needed for an append.
       final admissionTime = imported.isEmpty ? now : _now().toUtc();

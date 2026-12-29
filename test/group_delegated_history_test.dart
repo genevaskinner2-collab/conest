@@ -1228,6 +1228,11 @@ void main() {
               await history.import(record),
               GroupMembershipImport.accepted,
             );
+            if (record == removed) {
+              final first = history.departuresMissingCheckpoints();
+              expect(first, contains(phone.id));
+              expect(history.departuresMissingCheckpoints(), same(first));
+            }
           }
           expect(
             history.departuresMissingCheckpoints(),

@@ -220,3 +220,46 @@ pub extern "C" fn conest_cold_route_v1(bits: u32, age: i64, cap: i64, step: i64)
         ColdAction::Recheck(delay) => delay,
     }
 }
+
+/// Milliseconds, heartbeat in the high word and optional poll in the low word.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_poll_cadence_v1(bits: u32, factor: u32) -> i64 {
+    use conest_core::adaptation::{PollState, PollTraffic};
+    if bits > 255 || !(1..=8).contains(&factor) {
+        return -1;
+    }
+    let traffic = match bits >> 6 {
+        0 => PollTraffic::Quiet,
+        1 => PollTraffic::Pushed,
+        2 => PollTraffic::Relayed,
+        _ => return -1,
+    };
+    let (poll, heartbeat) = PollState {
+        foreground: bits & 1 != 0,
+        busy: bits & 2 != 0,
+        android: bits & 4 != 0,
+        background_allowed: bits & 8 != 0,
+        cold: bits & 16 != 0,
+        receipt_due: bits & 32 != 0,
+        factor,
+        traffic,
+    }
+    .cadence();
+    (i64::from(heartbeat) << 32) | i64::from(poll.unwrap_or(0))
+}
+
+/// -2 asks for the deadline, -1 records a timeout, nonnegative samples
+/// update the per-route estimate. A zero estimate means no reply yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_relay_timing_v1(previous: i64, sample: i64) -> i64 {
+    use conest_core::adaptation::{fetch_timeout, relay_estimate};
+    if previous < 0 || sample < -2 {
+        return -1;
+    }
+    let value = match sample {
+        -2 => fetch_timeout(previous as u64),
+        -1 => relay_estimate(previous as u64, None),
+        n => relay_estimate(previous as u64, Some(n as u64)),
+    };
+    value.min(i64::MAX as u64) as i64
+}

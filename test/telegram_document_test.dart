@@ -79,6 +79,70 @@ void main() {
       grant: grant ?? (token, bytes) async => grants.add((token, bytes)),
     );
 
+    test(
+      'desktop viewers require a local file with its own supported suffix',
+      () async {
+        final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+        if (mode != null) expect(TelegramDocument.nativeSuffix, mode == '1');
+        final local = await original.copy(p.join(root.path, 'report 2.PDF'));
+        final foreign = await original.copy(p.join(cache.path, 'other.pdf'));
+        final uri = await TelegramDocument.desktopUri(
+          root.path,
+          local.path,
+          payload.length,
+        );
+        expect(uri, Uri.file(await local.resolveSymbolicLinks()));
+        for (final suffix in [
+          'lnk',
+          'desktop',
+          'exe',
+          'apk',
+          'bat',
+          'jar',
+          'url',
+          'hta',
+        ]) {
+          final wrong = await original.copy(
+            p.join(root.path, 'report.pdf.$suffix'),
+          );
+          expect(
+            await TelegramDocument.desktopUri(
+              root.path,
+              wrong.path,
+              payload.length,
+            ),
+            isNull,
+            reason: suffix,
+          );
+        }
+        expect(
+          await TelegramDocument.desktopUri(
+            root.path,
+            foreign.path,
+            payload.length,
+          ),
+          isNull,
+        );
+        expect(
+          await TelegramDocument.desktopUri(root.path, local.path, 7),
+          isNull,
+        );
+        if (!Platform.isWindows) {
+          final link = await Link(
+            p.join(root.path, 'copy.pdf'),
+          ).create(foreign.path);
+          expect(
+            await TelegramDocument.desktopUri(
+              root.path,
+              link.path,
+              payload.length,
+            ),
+            isNull,
+          );
+        }
+      },
+    );
+
     test('only a new opaque token and verified length reach Android', () async {
       expect(await open(), isTrue);
       final (token, size) = grants.single;

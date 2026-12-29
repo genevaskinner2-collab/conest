@@ -6519,6 +6519,9 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramDownloads => 'Unduhan';
 
   @override
+  String get telegramComments => 'Komentar';
+
+  @override
   String get telegramUnreadMentions => 'Sebutan dan balasan yang belum dibaca';
 
   @override

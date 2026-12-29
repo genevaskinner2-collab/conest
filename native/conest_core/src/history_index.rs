@@ -854,3 +854,169 @@ fn historical_controls_require_a_seen_matching_legacy_transfer() {
     row.seen = false;
     assert!(!row.suppress());
 }
+
+/// The caller has verified the account statement and all device signatures.
+/// A statement can refresh its own roster. Absorbing a separate contact and
+/// its private timeline additionally requires the exact pair of device keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Join {
+    Ignore,
+    Add,
+    Refresh,
+    Absorb,
+}
+
+pub fn join_device(flags: u16) -> Option<Join> {
+    const PRESENT: u16 = 1;
+    const OUR_ANCHOR: u16 = 2;
+    const RESERVED: u16 = 4;
+    const AMBIGUOUS: u16 = 8;
+    const UNAVAILABLE: u16 = 16;
+    const OTHER_ANCHOR: u16 = 32;
+    const ACCOUNT_CONFLICT: u16 = 64;
+    const CHILDREN: u16 = 128;
+    const KEY_MATCH: u16 = 256;
+    if flags >= 512 {
+        return None;
+    }
+    Some(
+        if flags & (RESERVED | AMBIGUOUS | UNAVAILABLE | OTHER_ANCHOR | ACCOUNT_CONFLICT | CHILDREN)
+            != 0
+        {
+            Join::Ignore
+        } else if flags & PRESENT == 0 {
+            if flags == 0 { Join::Add } else { Join::Ignore }
+        } else if flags & OUR_ANCHOR != 0 {
+            Join::Refresh
+        } else if flags & KEY_MATCH != 0 {
+            Join::Absorb
+        } else {
+            Join::Ignore
+        },
+    )
+}
+
+#[test]
+fn signed_roster_never_consumes_an_unrelated_or_pending_chat() {
+    use Join::*;
+    assert_eq!(join_device(0), Some(Add));
+    assert_eq!(join_device(1), Some(Ignore));
+    assert_eq!(join_device(3), Some(Refresh));
+    assert_eq!(join_device(257), Some(Absorb));
+    for veto in [4, 8, 16, 32, 64, 128] {
+        assert_eq!(join_device(257 | veto), Some(Ignore));
+        assert_eq!(join_device(3 | veto), Some(Ignore));
+    }
+    assert_eq!(join_device(512), None);
+}
+
+/// Visible timeline ordinals, in ascending display order. The host still
+/// compares complete journal identities for ties and mixed legacy rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Timeline {
+    Ordered(usize),
+    Compare,
+}
+
+pub fn timeline(rows: &[[i64; 2]], ordinals: &mut [u32]) -> Option<Timeline> {
+    if rows.len() > MAX_ROWS || ordinals.len() < rows.len() {
+        return None;
+    }
+    let mut mode = 0;
+    let mut count = 0;
+    let mut previous = None;
+    let mut sorted = true;
+    for (index, &[kind, key]) in rows.iter().enumerate() {
+        if kind == 0 {
+            continue;
+        }
+        if !(1..=3).contains(&kind) {
+            return None;
+        }
+        if mode != 0 && mode != kind {
+            return Some(Timeline::Compare);
+        }
+        mode = kind;
+        if previous == Some(key) {
+            return Some(Timeline::Compare);
+        }
+        sorted &= previous.is_none_or(|last| key > last);
+        previous = Some(key);
+        ordinals[count] = index as u32;
+        count += 1;
+    }
+    if !sorted {
+        let visible = &mut ordinals[..count];
+        visible.sort_unstable_by_key(|&row| rows[row as usize][1]);
+        if visible
+            .windows(2)
+            .any(|pair| rows[pair[0] as usize][1] == rows[pair[1] as usize][1])
+        {
+            return Some(Timeline::Compare);
+        }
+    }
+    Some(Timeline::Ordered(count))
+}
+
+#[test]
+fn timeline_filters_before_checking_order_and_never_resolves_ties_by_ordinal() {
+    use Timeline::*;
+    let mut out = [0; 5];
+    assert_eq!(
+        timeline(&[[3, 5], [0, 5], [3, -3], [3, i64::MAX], [3, 0]], &mut out),
+        Some(Ordered(4))
+    );
+    assert_eq!(&out[..4], &[2, 4, 0, 3]);
+    assert_eq!(timeline(&[[1, 0], [1, 2], [1, 0]], &mut out), Some(Compare));
+    assert_eq!(timeline(&[[3, 0], [2, 1]], &mut out), Some(Compare));
+    assert_eq!(timeline(&[[3, 0], [3, 0]], &mut out), Some(Compare));
+    assert_eq!(timeline(&[[0, 1], [0, 2]], &mut out), Some(Ordered(0)));
+    assert_eq!(timeline(&[[1, 5]], &mut []), None);
+    assert_eq!(timeline(&[[4, 5]], &mut out), None);
+}
+
+/// A panel can only advance to a currently held, visible inbound revision.
+/// A platform action can also dismiss an empty contact notification before
+/// the first message has been indexed. It must not synthesize a read mark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadBoundary {
+    Ignore,
+    Dismiss,
+    Mark,
+}
+
+pub fn read_boundary(flags: u8) -> Option<ReadBoundary> {
+    const INBOUND: u8 = 1;
+    const VISIBLE: u8 = 2;
+    const HELD: u8 = 4;
+    const SAME_REVISION: u8 = 8;
+    const EMPTY: u8 = 16;
+    const LOCAL_NOTICE: u8 = 32;
+    if flags >= 64 {
+        return None;
+    }
+    Some(if flags & (INBOUND | VISIBLE) != INBOUND | VISIBLE {
+        ReadBoundary::Ignore
+    } else if flags & EMPTY != 0 && flags & (HELD | SAME_REVISION) == 0 && flags & LOCAL_NOTICE != 0
+    {
+        ReadBoundary::Dismiss
+    } else if flags & (EMPTY | HELD | SAME_REVISION) == HELD | SAME_REVISION {
+        ReadBoundary::Mark
+    } else {
+        ReadBoundary::Ignore
+    })
+}
+
+#[test]
+fn only_visible_current_rows_can_advance_a_read_boundary() {
+    use ReadBoundary::*;
+    for flags in 0..64 {
+        let expected = match flags {
+            15 | 47 => Mark,
+            51 => Dismiss,
+            _ => Ignore,
+        };
+        assert_eq!(read_boundary(flags), Some(expected));
+    }
+    assert_eq!(read_boundary(64), None);
+}

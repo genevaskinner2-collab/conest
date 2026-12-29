@@ -34,6 +34,7 @@ class _ForwardBroker {
   // A retired profile owns its own cursor. Never retain a cancelled row
   // or its sealed payload solely to remember where the next drain starts.
   int nextDue = 0;
+  int nextReturn = 0;
 
   bool get full => active.length >= MessengerController._maxPendingForwards;
 }
@@ -350,7 +351,7 @@ extension _ForwardRequests on MessengerController {
           pin != null &&
           identical(pin.registration, pair.registration) &&
           pin.connection != null &&
-          pin.connection == pair.connection;
+          sameHolderConnection(pin.connection, pair.connection);
       pin?.cancel();
       if (!active) {
         _carriedPairs.remove(key);

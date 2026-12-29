@@ -6650,6 +6650,9 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramDownloads => 'التنزيلات';
 
   @override
+  String get telegramComments => 'التعليقات';
+
+  @override
   String get telegramUnreadMentions => 'الإشارات والردود غير المقروءة';
 
   @override

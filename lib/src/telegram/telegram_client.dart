@@ -20,8 +20,10 @@ import 'telegram_unread.dart';
 import 'telegram_video.dart';
 import 'telegram_voice.dart';
 
+part 'telegram_comment_reply.dart';
 part 'telegram_creation.dart';
 part 'telegram_directory.dart';
+part 'telegram_discussion.dart';
 part 'telegram_retry.dart';
 
 /// Where sign-in stands, following TDLib's authorization states.
@@ -402,11 +404,26 @@ class TelegramClient extends ChangeNotifier {
       historyWindowFull(chat.id) &&
       !historyComplete(chat.id) &&
       _messages[chat.id]!.first.id > 0 &&
-      const {
-        TgChatKind.private,
-        TgChatKind.saved,
-        TgChatKind.group,
-      }.contains(chat.kind);
+      switch (chat.kind) {
+        TgChatKind.private || TgChatKind.saved || TgChatKind.group => true,
+        TgChatKind.channel => chat.channelMember,
+        TgChatKind.secret || TgChatKind.other => false,
+      };
+
+  TelegramEarlierHistory? comments(TgChat chat, TgMessage post) {
+    if (_earlier != null || !identical(chats[chat.id], chat)) return null;
+    final discussion = _TelegramDiscussion(post);
+    if (!discussion.valid(this, chat)) return null;
+    final page = _earlier = TelegramEarlierHistory._(
+      this,
+      chat,
+      0,
+      discussion: discussion,
+    );
+    // Live window eviction can remove the source without a delete update.
+    addListener(page._checkSource);
+    return page;
+  }
 
   TelegramEarlierHistory? earlierHistory(TgChat chat) {
     if (_earlier != null || !canBrowseEarlier(chat)) return null;
@@ -893,7 +910,11 @@ class TelegramClient extends ChangeNotifier {
         _changeMessage(
           tdInt(update['chat_id']),
           tdInt(update['message_id']),
-          (message) => message.copyWith(reactions: counts, myReactions: mine),
+          (message) => message.copyWith(
+            reactions: counts,
+            myReactions: mine,
+            replyCount: TgMessage.parseReplyCount(update['interaction_info']),
+          ),
         );
       case 'updateDeleteMessages':
         _onDeleted(update);
@@ -1364,6 +1385,11 @@ class TelegramClient extends ChangeNotifier {
             (tdDecimalInt(actual['upgraded_to_supergroup_id']) ?? 0) > 0);
     final status = valid && !inactive ? actual['status'] : null;
     final role = TelegramRole.parse(status);
+    final member = channel && role != TelegramRole.absent;
+    if (chat.channelMember && !member && identical(_earlier?.chat, chat)) {
+      // Retire both the visible page and any in-flight history request.
+      _earlier?.close();
+    }
     final administrator = channel && role.administratorOrOwner;
     if (channel && !administrator && identical(_memberDirectory?.group, chat)) {
       _memberDirectory?.close();
@@ -1390,7 +1416,12 @@ class TelegramClient extends ChangeNotifier {
       status is Map ? status['permissions'] : null,
       publisher: publisher,
     );
-    if (!changed && chat.channelAdministrator == administrator) return;
+    if (!changed &&
+        chat.channelMember == member &&
+        chat.channelAdministrator == administrator) {
+      return;
+    }
+    chat.channelMember = member;
     chat.channelAdministrator = administrator;
     _uploads.checkCurrent();
     notifyListeners();
@@ -2663,6 +2694,12 @@ class TelegramClient extends ChangeNotifier {
   Future<void> photoOpened(TgMessage target) =>
       _opened(target, TgContentKind.photo);
 
+  Future<void> videoOpened(TgMessage target) =>
+      _opened(target, TgContentKind.video);
+
+  Future<void> audioListened(TgMessage target) =>
+      _opened(target, TgContentKind.audio);
+
   Future<void> voiceListened(TgMessage target) async {
     if (target.outgoing ||
         target.content.listened != false ||
@@ -2951,13 +2988,34 @@ class TelegramEarlierHistory {
     this._boundary, {
     this.searching = false,
     this.filter,
-  }) : _actor = client.selfUserId,
+    _TelegramDiscussion? discussion,
+  }) : _discussion = discussion,
+       _actor = client.selfUserId,
        _before = _boundary;
 
   final TelegramClient client;
   final TgChat chat;
   final bool searching;
   final TelegramHistoryFilter? filter;
+  final _TelegramDiscussion? _discussion;
+  bool get comments => _discussion != null;
+  bool get showCommentComposer => _discussion?._ready == true && current;
+  bool get canComposeComment =>
+      _discussion?._ready == true &&
+      current &&
+      !_busy &&
+      _discussion?._submitting == null &&
+      _discussion?._uncertain == false;
+
+  Future<TelegramCommentReply?> reviewComment(
+    String input, {
+    required bool Function() stillCurrent,
+  }) => TelegramCommentReply._prepare(this, input, stillCurrent);
+
+  void _checkSource() {
+    if (!current) close();
+  }
+
   final int _actor;
   final int _boundary;
   int _before;
@@ -2970,9 +3028,11 @@ class TelegramEarlierHistory {
       identical(client._earlier, this) &&
       client.bridgeLogin != null &&
       client.selfUserId == _actor &&
-      identical(client.chats[chat.id], chat);
+      identical(client.chats[chat.id], chat) &&
+      (_discussion?.valid(client, chat) ?? true);
 
-  bool get canContinue => current && !_busy && !_stopped;
+  bool get canContinue =>
+      current && !_busy && !_stopped && _discussion?._submitting == null;
 
   List<TgMessage> get visibleRows => [
     if (current)
@@ -3026,6 +3086,10 @@ class TelegramEarlierHistory {
   void close() {
     if (!identical(client._earlier, this)) return;
     client._earlier = null;
+    if (comments) {
+      client.removeListener(_checkSource);
+      _discussion?._submitting?._finish(TelegramDelivery.invalid);
+    }
     _page = const [];
     final notify = onRetired;
     onRetired = null;
@@ -3034,6 +3098,10 @@ class TelegramEarlierHistory {
 
   // This includes edits and removals outside the latest-message cache.
   void _observe(Map<String, dynamic> update) {
+    if (_discussion?.invalidated(chat, update) == true) {
+      close();
+      return;
+    }
     switch (update['@type']) {
       case 'updateAuthorizationState':
         close();
@@ -3078,6 +3146,8 @@ class TelegramEarlierHistory {
     client._earlierPending = true;
     try {
       if (!stillCurrent() || !current) return false;
+      final discussion = _discussion;
+      if (discussion != null) return await discussion.load(this, stillCurrent);
       const limit = 50;
       final scope = filter;
       final answer = await client.engine.send({

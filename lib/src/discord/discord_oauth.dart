@@ -122,8 +122,16 @@ abstract interface class DiscordAccessReader {
   Future<DiscordAccess> readAccess(String userId);
 }
 
+abstract interface class DiscordMembershipHistory {
+  DiscordMembership? recentMembership(DiscordDirectory current, String guildId);
+  void clearMemberships();
+}
+
 final class _OAuthConnection
-    implements DiscordPersistentConnection, DiscordAccessReader {
+    implements
+        DiscordPersistentConnection,
+        DiscordAccessReader,
+        DiscordMembershipHistory {
   _OAuthConnection({bool Function()? allowed}) : _allowed = allowed;
 
   final bool Function()? _allowed;
@@ -143,6 +151,26 @@ final class _OAuthConnection
   Duration? _renewAt;
   Duration? _retryAt;
   DiscordDirectory? _directory;
+  DiscordMemberViews? _recent;
+
+  @override
+  void clearMemberships() => _recent = null;
+
+  @override
+  DiscordMembership? recentMembership(
+    DiscordDirectory current,
+    String guildId,
+  ) {
+    final renewAt = _renewAt;
+    if (_closed ||
+        _allowed?.call() == false ||
+        !identical(current, _directory) ||
+        renewAt == null ||
+        _clock.elapsed >= renewAt) {
+      return null;
+    }
+    return _recent?.lookup(current, guildId);
+  }
 
   void _check() {
     if (_closed) throw DiscordSignInError.cancelled;
@@ -163,6 +191,7 @@ final class _OAuthConnection
     _refresh = null;
     _grant = null;
     _directory = null;
+    clearMemberships();
     onVerified = null;
     final waiting = _waiting;
     if (waiting != null && !waiting.isCompleted) {
@@ -366,6 +395,7 @@ final class _OAuthConnection
       seconds: duration,
       includeConnections: _requestedConnections,
     );
+    clearMemberships();
     _grant = grant;
     _access = token;
     // An issuer may keep the existing refresh grant instead of rotating it.
@@ -443,6 +473,7 @@ final class _OAuthConnection
     // A new sign-in is cancellable without saving anything until the
     // initial directory has been retrieved and validated.
     if (expected == null) await _saveVerified(verified);
+    clearMemberships();
     return _directory = verified;
   }
 
@@ -469,11 +500,18 @@ final class _OAuthConnection
   @override
   Future<DiscordMembership> membership(String userId, String guildId) async {
     final member = await _read(DiscordRead.member, userId, guildId: guildId);
-    return DiscordMembership.fromResponse(
+    final details = DiscordMembership.fromResponse(
       member.data,
       expected: userId,
       guildId: guildId,
     );
+    final directory = _directory;
+    if (DiscordDirectory.features.memberCache && directory != null) {
+      (_recent ??= DiscordMemberViews(
+        directory,
+      )).lookup(directory, guildId, replace: details);
+    }
+    return details;
   }
 
   Future<Object?> _request(

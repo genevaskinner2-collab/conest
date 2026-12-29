@@ -116,3 +116,29 @@ pub unsafe extern "C" fn conest_path_feedback_v1(
     };
     seconds as i32
 }
+
+/// # Safety
+/// Caller provides count aligned score pairs and a disjoint array
+/// for count u16 indices. No pointers are retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_relay_preference_v1(
+    rows: *const conest_core::delivery_routes::RelayScore,
+    count: usize,
+    out: *mut u16,
+) -> i32 {
+    if count > LIMIT || rows.is_null() || out.is_null() || !rows.is_aligned() || !out.is_aligned() {
+        return -1;
+    }
+    let input = unsafe { std::slice::from_raw_parts(rows, count) };
+    let output = unsafe { std::slice::from_raw_parts_mut(out, count) };
+    if conest_core::delivery_routes::relay_preference(input, output) {
+        count as i32
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_relay_refusal_v1(previous_seconds: u32, overlapping: u8) -> u32 {
+    conest_core::delivery_routes::relay_refusal(previous_seconds, overlapping != 0)
+}

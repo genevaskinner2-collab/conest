@@ -9392,6 +9392,10 @@
   "@telegramDownloads": {
     "description": "Telegram client: active downloads."
   },
+  "telegramComments": "Comments",
+  "@telegramComments": {
+    "description": "Open the discussion of a Telegram channel post."
+  },
   "telegramUnreadMentions": "Unread mentions and replies",
   "@telegramUnreadMentions": {
     "description": "Open Telegram messages with unread mentions or replies."

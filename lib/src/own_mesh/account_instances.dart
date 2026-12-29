@@ -453,6 +453,16 @@ final class PrivateHolderReview {
 
 extension PrivateHolderChoices on MessengerController {
   @visibleForTesting
+  Future<bool> handleForwardedForTesting(TransportInboundEnvelope incoming) =>
+      _handleForwardedIroh(incoming);
+
+  @visibleForTesting
+  String? forwardReturnForTesting(String device) {
+    final route = _forwardReturnPaths[device];
+    return route != null && _returnLinkCurrent(route) ? route.$1 : null;
+  }
+
+  @visibleForTesting
   bool Function()? prepareForwardReturnForTesting(
     ContactRecord sender,
     String endpoint,

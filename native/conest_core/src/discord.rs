@@ -29,6 +29,11 @@ pub enum SessionEdit<'a> {
     Open,
     Forget(&'a str),
     Authorize(Session<'a>),
+    Reauthorize {
+        expected: &'a str,
+        connections: bool,
+        next: Session<'a>,
+    },
     Renew {
         expected: &'a str,
         next: Session<'a>,
@@ -64,13 +69,19 @@ pub fn session_plan(saved: &[Session<'_>], edit: SessionEdit<'_>) -> Option<Vec<
             }
             plan.insert(0, None);
         }
-        SessionEdit::Renew { expected, next } => {
+        SessionEdit::Renew { expected, next } | SessionEdit::Reauthorize { expected, next, .. } => {
             let index = find(expected)?;
             let previous = saved[index];
+            // Only a new browser consent may change access to linked profiles.
+            // A regular token rotation always keeps the existing choice.
+            let reviewed = match edit {
+                SessionEdit::Reauthorize { connections, .. } => connections,
+                _ => previous.connections,
+            };
             if !next.valid()
                 || next.id != expected
                 || next.application != previous.application
-                || next.connections != previous.connections
+                || next.connections != reviewed
             {
                 return None;
             }
@@ -379,8 +390,46 @@ const PRIVILEGES: &[(u32, &str)] = &[
     (2, "banMembers"),
 ];
 
+pub enum Picture {
+    Avatar,
+    GuildIcon,
+}
+
+/// Use a fixed static rendition. Unknown hash formats leave a placeholder,
+/// never a caller-controlled URL or a reason to reject the whole directory.
+pub fn picture_path(kind: Picture, id: &str, hash: Option<&str>) -> Option<String> {
+    snowflake(id)?;
+    let hash = hash?;
+    let hex = hash.strip_prefix("a_").unwrap_or(hash);
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let folder = match kind {
+        Picture::Avatar => "avatars",
+        Picture::GuildIcon => "icons",
+    };
+    Some(format!("/{folder}/{id}/{hash}.png"))
+}
+
+/// Bound both transferred bytes and declared image dimensions before
+/// handing the data to a platform decoder. Never send the full image here.
+pub fn picture_header(bytes: u64, header: &[u8; 24]) -> bool {
+    if !(33..=131072).contains(&bytes) || &header[..16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+    {
+        return false;
+    }
+    header[16..]
+        .chunks_exact(4)
+        .all(|d| (1..=128).contains(&u32::from_be_bytes([d[0], d[1], d[2], d[3]])))
+}
+
 pub struct Guild<'a> {
     pub id: &'a str,
+    pub icon: Option<&'a str>,
     pub name: &'a str,
     pub owner: bool,
     pub permissions: u64,
@@ -516,6 +565,86 @@ pub fn favorite_servers(
     Some(FavoriteServers { order, count })
 }
 
+#[derive(Clone, Copy)]
+pub enum ServerOrder {
+    Name,
+    Newest,
+    Members,
+    Online,
+}
+
+pub enum ServerGroup {
+    Any,
+    Owner,
+    Administrator,
+    Community,
+    Verified,
+}
+
+pub struct ServerQuery<'a> {
+    pub group: ServerGroup,
+    pub order: ServerOrder,
+    pub managed: bool,
+    pub favorites_only: bool,
+    pub privilege: Option<&'a str>,
+}
+
+/// Name order comes from directory(). Stable secondary sorts keep this
+/// tie-breaker, with unknown counts always below known counts. Favorites
+/// remain together even when sorting by population or server creation.
+pub fn find_servers(
+    expected: &str,
+    owner: &str,
+    guilds: &[Guild<'_>],
+    favorites: &[&str],
+    query: ServerQuery<'_>,
+) -> Option<Vec<usize>> {
+    if guilds.len() > MAX_GUILDS
+        || query
+            .privilege
+            .is_some_and(|p| !PRIVILEGES.iter().any(|&(_, key)| key == p))
+    {
+        return None;
+    }
+    let ids = guilds.iter().map(|g| g.id).collect::<Vec<_>>();
+    let FavoriteServers { mut order, count } =
+        favorite_servers(expected, owner, &ids, favorites, FavoriteEdit::Open)?;
+    if query.favorites_only {
+        order.truncate(count);
+    }
+    let (pinned, ordinary) = order.split_at_mut(count);
+    if !matches!(query.order, ServerOrder::Name) {
+        for rows in [pinned, ordinary] {
+            rows.sort_by_cached_key(|&i| {
+                use std::cmp::Reverse;
+                let guild = &guilds[i];
+                Reverse(match query.order {
+                    ServerOrder::Name => None,
+                    ServerOrder::Newest => snowflake(guild.id),
+                    ServerOrder::Members => guild.members.map(u64::from),
+                    ServerOrder::Online => guild.online.map(u64::from),
+                })
+            });
+        }
+    }
+    order.retain(|&i| {
+        let guild = &guilds[i];
+        let group = match query.group {
+            ServerGroup::Any => true,
+            ServerGroup::Owner => guild.owner,
+            ServerGroup::Administrator => matches!(guild.role(), Role::Administrator | Role::Owner),
+            ServerGroup::Community => guild.community,
+            ServerGroup::Verified => guild.verified,
+        };
+        group
+            && (!query.managed || guild.role() != Role::Member)
+            && query
+                .privilege
+                .is_none_or(|key| guild.privileges().any(|p| p == key))
+    });
+    Some(order)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ServerChanges {
     pub added: Vec<usize>,
@@ -630,6 +759,54 @@ impl Directory<'_> {
         (enabled && tag.chars().count() <= 4 && self.guilds.iter().any(|g| g.id == id))
             .then_some((id, tag))
     }
+}
+
+/// Member details are transient, personal, and strictly scoped to one
+/// authorized directory. Only list indexes leave the policy, never names.
+pub const MAX_MEMBER_VIEWS: usize = 32;
+const MAX_MEMBER_AGE_MS: u64 = 120_000;
+
+pub fn member_views(
+    expected: &str,
+    owner: &str,
+    guild: &str,
+    now_ms: u64,
+    saved: &[(&str, u64)],
+    insert: bool,
+) -> Option<Vec<Option<usize>>> {
+    snowflake(expected)?;
+    snowflake(guild)?;
+    if expected != owner || saved.len() > MAX_MEMBER_VIEWS {
+        return None;
+    }
+    let mut seen = HashSet::with_capacity(saved.len());
+    let mut order = Vec::with_capacity(saved.len() + 1);
+    let mut hit = None;
+    for (index, &(id, sampled)) in saved.iter().enumerate() {
+        if !seen.insert(snowflake(id)?) {
+            return None;
+        }
+        // Never extend a sample's age on lookup. Discard entries in
+        // the future if the system clock moved backwards.
+        if now_ms
+            .checked_sub(sampled)
+            .is_none_or(|age| age >= MAX_MEMBER_AGE_MS)
+        {
+            continue;
+        }
+        if guild == id {
+            hit = Some(index);
+        } else {
+            order.push(Some(index));
+        }
+    }
+    if insert {
+        order.insert(0, None);
+    } else if hit.is_some() {
+        order.insert(0, hit);
+    }
+    order.truncate(MAX_MEMBER_VIEWS);
+    Some(order)
 }
 
 pub struct Membership<'a> {
@@ -876,6 +1053,7 @@ mod tests {
         Guild {
             id,
             name,
+            icon: None,
             owner: false,
             permissions: 0,
             members: None,
@@ -883,6 +1061,82 @@ mod tests {
             verified: false,
             community: false,
         }
+    }
+
+    #[test]
+    fn a_new_consent_matches_the_saved_user_app_and_reviewed_scope() {
+        let user = Session {
+            id: "1",
+            username: "one",
+            application: "100000000000000001",
+            connections: false,
+        };
+        let second = Session { id: "2", ..user };
+        let next = Session {
+            username: "renamed",
+            connections: true,
+            ..user
+        };
+        let save = |connections, next| {
+            session_plan(
+                &[second, user],
+                SessionEdit::Reauthorize {
+                    expected: "1",
+                    next,
+                    connections,
+                },
+            )
+        };
+        assert_eq!(save(true, next), Some(vec![Some(0), None]));
+        assert!(save(false, next).is_none());
+        assert!(save(true, Session { id: "2", ..next }).is_none());
+        assert!(
+            save(
+                true,
+                Session {
+                    application: "100000000000000002",
+                    ..next
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            session_plan(
+                &[user],
+                SessionEdit::Renew {
+                    expected: "1",
+                    next
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_images_are_static_and_bounded() {
+        let hash = "a_0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            picture_path(Picture::Avatar, "1", Some(hash)),
+            Some(format!("/avatars/1/{hash}.png"))
+        );
+        assert!(picture_path(Picture::GuildIcon, "1", None).is_none());
+        assert!(picture_path(Picture::GuildIcon, "../1", Some(hash)).is_none());
+        for raw in [
+            "../icons",
+            "https://example.test",
+            "abc",
+            "0123456789abcdef0123456789abcde/",
+        ] {
+            assert!(picture_path(Picture::Avatar, "1", Some(raw)).is_none());
+        }
+        let mut header = *b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\0\0\0\x80\0\0\0\x80";
+        assert!(picture_header(131072, &header));
+        assert!(!picture_header(131073, &header));
+        header[23] = 129;
+        assert!(!picture_header(1024, &header));
+        header[23] = 64;
+        header[19] = 0;
+        assert!(!picture_header(1024, &header));
     }
 
     #[test]
@@ -1023,6 +1277,81 @@ mod tests {
         assert!(saved_servers("2", "3", 100, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 0, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 100, vec![row(), row()]).is_none());
+    }
+
+    #[test]
+    fn server_queries_preserve_favorites_and_distinguish_unknown_population() {
+        let mut rows = [
+            guild("21", "Birch"),
+            guild("35", "Elm"),
+            guild("42", "Maple"),
+            guild("8", "Ёж"),
+        ];
+        rows[0].members = Some(0);
+        rows[1].members = Some(2);
+        rows[3].members = Some(100);
+        rows[1].permissions = 1 << 4;
+        rows[2].owner = true;
+        rows[3].community = true;
+        let query = || ServerQuery {
+            group: ServerGroup::Any,
+            order: ServerOrder::Name,
+            managed: false,
+            favorites_only: false,
+            privilege: None,
+        };
+        let run = |q| find_servers("1", "1", &rows, &["21"], q).unwrap();
+        assert_eq!(
+            run(ServerQuery {
+                order: ServerOrder::Members,
+                ..query()
+            }),
+            [0, 3, 1, 2]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                order: ServerOrder::Newest,
+                ..query()
+            }),
+            [0, 2, 1, 3]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                group: ServerGroup::Community,
+                ..query()
+            }),
+            [3]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                group: ServerGroup::Owner,
+                ..query()
+            }),
+            [2]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                privilege: Some("manageChannels"),
+                ..query()
+            }),
+            [1, 2]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                managed: true,
+                ..query()
+            }),
+            [2]
+        );
+        assert_eq!(
+            run(ServerQuery {
+                favorites_only: true,
+                ..query()
+            }),
+            [0]
+        );
+        assert!(find_servers("1", "2", &rows, &[], query()).is_none());
+        assert!(find_servers("1", "1", &rows, &["9"], query()).is_none());
     }
 
     #[test]
@@ -1180,6 +1509,32 @@ mod tests {
         for malformed in ["", "+8", "-1", "1.5", " 4", "0x4", &"8".repeat(81)] {
             assert!(permission_bits(malformed).is_none());
         }
+    }
+
+    #[test]
+    fn member_views_bound_recency_age_and_owner() {
+        let saved = [("3", 1), ("4", 2), ("5", 120_002)];
+        let view = |owner, guild, insert| member_views("1", owner, guild, 120_001, &saved, insert);
+        assert!(view("2", "4", false).is_none());
+        assert!(view("1", "invalid", true).is_none());
+        assert_eq!(view("1", "4", false), Some(vec![Some(1)]));
+        assert_eq!(view("1", "4", true), Some(vec![None]));
+        assert_eq!(view("1", "3", true), Some(vec![None, Some(1)]));
+        let ids = (1..=MAX_MEMBER_VIEWS + 1)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
+        let mut rows = ids.iter().map(|id| (id.as_str(), 2)).collect::<Vec<_>>();
+        let lookup = |rows, guild, insert| member_views("1", "1", guild, 3, rows, insert);
+        assert!(lookup(&rows, "2", false).is_none());
+        let touched = lookup(&rows[..32], "32", false).unwrap();
+        assert_eq!(touched[0], Some(31));
+        assert_eq!(touched[1], Some(0));
+        let replaced = lookup(&rows[..32], "33", true).unwrap();
+        assert_eq!(replaced[0], None);
+        assert_eq!(replaced.len(), MAX_MEMBER_VIEWS);
+        assert!(!replaced.contains(&Some(31)));
+        rows[0] = rows[1];
+        assert!(member_views("1", "1", "2", 3, &rows[..32], true).is_none());
     }
 
     #[test]

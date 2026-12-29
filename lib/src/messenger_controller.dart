@@ -90,6 +90,7 @@ import 'net/iroh_hint_book.dart';
 import 'net/link_interfaces.dart';
 import 'net/link_table.dart';
 import 'net/link_watcher.dart';
+import 'net/poll_policy.dart';
 import 'net/relay_poll_slot.dart';
 import 'matrix_carrier.dart';
 import 'matrix_client.dart';
@@ -188,6 +189,8 @@ import 'storage.dart';
 import 'storage_capacity.dart';
 import 'tor_carrier.dart';
 import 'transport.dart';
+import 'transfer/attachment_block_header.dart';
+import 'transfer/attachment_policy.dart';
 import 'transfer/attachment_checkpoints.dart';
 import 'transfer/block_sources.dart';
 import 'transfer/cache_inventory.dart';
@@ -221,6 +224,8 @@ import 'group_accounts.dart';
 
 part 'beam_note_peer.dart';
 part 'chat_list_index.dart';
+part 'net/relay_poll_controller.dart';
+part 'net/scoring_relay_client.dart';
 part 'conversation_actions.dart';
 part 'conversation_schedule.dart';
 part 'conversation_membership.dart';
@@ -230,6 +235,7 @@ part 'conversation_mark_read.dart';
 part 'conversation_history_write.dart';
 part 'conversation_restore.dart';
 part 'conversation_parked.dart';
+part 'conversation_join.dart';
 part 'conversation_incoming.dart';
 part 'conversation_group_incoming.dart';
 part 'conversation_outgoing.dart';
@@ -290,32 +296,6 @@ const Duration _unreferencedAttachmentGrace = Duration(days: 7);
 
 const int _maxInviteRouteHints = 8;
 const int _maxInviteLanHosts = 3;
-
-List<int> _attachmentChunkAssociatedData(
-  AttachmentDescriptor descriptor,
-  int index,
-  int plaintextLength,
-) => utf8.encode(
-  jsonEncode(<String, Object>{
-    'version': 2,
-    'attachmentId': descriptor.id,
-    'fileHashBase64': descriptor.fileHashBase64,
-    'sizeBytes': descriptor.sizeBytes,
-    'blockSize': descriptor.chunkSize,
-    'index': index,
-    'plaintextLength': plaintextLength,
-  }),
-);
-
-List<int> _attachmentBlockNonce(AttachmentDescriptor descriptor, int index) {
-  final prefix = base64Decode(descriptor.noncePrefixBase64);
-  if (prefix.length != 16 || index < 0) {
-    throw const FormatException('Attachment v2 nonce geometry is invalid.');
-  }
-  final nonce = Uint8List(24)..setRange(0, 16, prefix);
-  ByteData.sublistView(nonce).setUint64(16, index, Endian.big);
-  return nonce;
-}
 
 String? _irohSocketAddressForRoute(PeerEndpoint route) {
   final address = InternetAddress.tryParse(route.host);
@@ -427,9 +407,6 @@ const Duration _runtimeActiveWindow = Duration(seconds: 20);
 const Duration _pairingSessionDuration = Duration(minutes: 2);
 const Duration _pairingRelayAnnouncementInterval = Duration(seconds: 15);
 const Duration _saveDebounceWindow = Duration(seconds: 2);
-const Duration _heartbeatInterval = Duration(seconds: 60);
-const Duration _foregroundIdleHeartbeatInterval = Duration(minutes: 3);
-const Duration _backgroundHeartbeatInterval = Duration(minutes: 10);
 const Duration _resumeHeartbeatThreshold = Duration(seconds: 90);
 const Duration _pendingMessageRetryDelay = Duration(seconds: 5);
 const Duration _acceptedMessageRetryDelay = Duration(seconds: 15);
@@ -800,6 +777,7 @@ class MessengerController extends ChangeNotifier {
     _relayClient = _ScoringRelayClient(
       inner: relayClient,
       onAttempt: _recordRelayAttemptFromShim,
+      owner: () => _disposed ? null : _relayOwner,
       nowProvider: () => (nowProvider ?? DateTime.now)(),
     );
     _energyPolicy =
@@ -983,6 +961,7 @@ class MessengerController extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(appMode: mode);
     if (!_matrixNoticesVisible) _matrixClient?.retireNotifications();
     if (wasActive != conestActive) {
+      _retireMailboxPolling();
       _listenerIntent = Object();
       _retireLanRefresh();
     }
@@ -1101,6 +1080,7 @@ class MessengerController extends ChangeNotifier {
   CableLinks? get cableLinks => _cable;
   final _longPollSlots = <RelayPollSlot>[];
   List<PeerEndpoint>? _watchedRelayConfig;
+  _MailboxRoutes? _mailboxes;
   bool get _longPollRunning => _longPollSlots.isNotEmpty;
 
   // Reference count: while > 0, `notifyListeners` defers and sets the
@@ -1287,6 +1267,7 @@ class MessengerController extends ChangeNotifier {
   Timer? _scheduledMessageTimer;
   bool _ready = false;
   Completer<void>? _pollCompleter;
+  final _relayTiming = RelayTiming();
   bool _appInForeground = true;
 
   /// Desktops: whether Conest's window has the focus. A window that is
@@ -1438,7 +1419,6 @@ class MessengerController extends ChangeNotifier {
     _forwards.active.clear();
     _forwards = _ForwardBroker();
     _carriedPairs.clear();
-    _forwardQuota.clear();
     _forwardedIngressByEndpoint.clear();
     _forwardedIngressCount = 0;
     _groupFileFrameParts.clear();
@@ -1483,7 +1463,7 @@ class MessengerController extends ChangeNotifier {
 
   // Weak keys belong to a single profile. Old indexes retain only the
   // cache they started with when a controller is reset or reinitialized.
-  Expando<_ChatPreview> _chatPreviews = Expando<_ChatPreview>();
+  _ChatPreviews _chatPreviews = _ChatPreviews();
   Expando<List<ChatMessage>> _textRetryRows = Expando<List<ChatMessage>>();
   final _historyIds = HistoryIndex<ChatMessage>((row) => row.id);
   final _deliveryCounts = HistoryDeliveryCounts<ChatMessage>(
@@ -2703,34 +2683,6 @@ class MessengerController extends ChangeNotifier {
     return _RuntimeMode.foregroundIdle;
   }
 
-  Duration? _currentPollInterval() {
-    final me = identity;
-    if (me == null) {
-      return null;
-    }
-    // While a transfer is in flight, poll fast only when its blocks move
-    // through a relay that must be polled and no long-poll is listening:
-    // without this the idle 15 s cadence stretched every relayed chunk
-    // into a 15 s wait (nightly.6 battle tests). Blocks pushed over LAN or
-    // Iroh need no polling, and polling every 250 ms for them only drained
-    // the battery.
-    // Cold: the timer, a refresh and a send do the looking.
-    if (_cold.active) return null;
-    final active = _transferPollInterval();
-    if (active != null) return active;
-    return switch (_runtimeMode) {
-      _RuntimeMode.foregroundActive => _foregroundActivePollInterval,
-      _RuntimeMode.foregroundIdle => _foregroundIdlePollInterval,
-      _RuntimeMode.backgroundEnabled =>
-        !kIsWeb && !Platform.isAndroid
-            ? (_hasAwaitingRecipientAck
-                  ? _foregroundActivePollInterval
-                  : _desktopBackgroundPollInterval * _backgroundEnergyFactor)
-            : _backgroundEnabledPollInterval * _backgroundEnergyFactor,
-      _RuntimeMode.backgroundDisabledAndroid => null,
-    };
-  }
-
   @visibleForTesting
   Duration? get pollIntervalForTesting => _currentPollInterval();
 
@@ -2791,8 +2743,8 @@ class MessengerController extends ChangeNotifier {
 
   /// A pending user decision, held partial or paused file needs no active
   /// polling budget. The debug transfer count still includes these rows.
-  Duration? _transferPollInterval() {
-    if (!hasActiveTransfer) return null;
+  PollTraffic _transferPollTraffic() {
+    if (!hasActiveTransfer) return PollTraffic.quiet;
     final now = _now();
     var moving = false;
     for (final id in _activeOutboundByContact.values.followedBy(
@@ -2800,8 +2752,8 @@ class MessengerController extends ChangeNotifier {
     )) {
       final state = _outboundAttachments[id];
       if (state == null || state.paused) continue;
-      if (_longPollRunning) return _foregroundActivePollInterval;
-      if (_recentRelayTraffic(state, now)) return _activeTransferPollInterval;
+      if (_longPollRunning) return PollTraffic.pushed;
+      if (_recentRelayTraffic(state, now)) return PollTraffic.relayed;
       moving = true;
     }
     for (final state in _inboundAttachments.values) {
@@ -2816,66 +2768,22 @@ class MessengerController extends ChangeNotifier {
           (state.fromOwnDevice && !_ownTransferAllowed(state))) {
         continue;
       }
-      if (_longPollRunning) return _foregroundActivePollInterval;
-      if (_recentRelayTraffic(state, now)) return _activeTransferPollInterval;
+      if (_longPollRunning) return PollTraffic.pushed;
+      if (_recentRelayTraffic(state, now)) return PollTraffic.relayed;
       moving = true;
     }
-    return moving ? _foregroundActivePollInterval : null;
+    return moving ? PollTraffic.pushed : PollTraffic.quiet;
   }
 
   @visibleForTesting
   bool get relayTransferPollBoosted =>
-      !_cold.active && _transferPollInterval() == _activeTransferPollInterval;
+      !_cold.active && _transferPollTraffic() == PollTraffic.relayed;
 
   /// Active or retained transfers, including offers still awaiting a choice.
   bool get hasActiveTransfer =>
       _inboundAttachments.isNotEmpty ||
       _activeOutboundByContact.isNotEmpty ||
       _fastOutboundByContact.isNotEmpty;
-
-  Duration _heartbeatIntervalForCurrentRuntime(IdentityRecord me) {
-    if (!_appInForeground) {
-      if (!kIsWeb && Platform.isAndroid) {
-        return _backgroundHeartbeatInterval * _backgroundEnergyFactor;
-      }
-      return _foregroundIdleHeartbeatInterval * _backgroundEnergyFactor;
-    }
-    return switch (_runtimeMode) {
-      _RuntimeMode.foregroundActive => _heartbeatInterval,
-      _RuntimeMode.foregroundIdle => _foregroundIdleHeartbeatInterval,
-      _RuntimeMode.backgroundEnabled => _backgroundHeartbeatInterval,
-      _RuntimeMode.backgroundDisabledAndroid => _backgroundHeartbeatInterval,
-    };
-  }
-
-  void _reschedulePolling() {
-    final enabled = !_disposed && conestActive && hasIdentity;
-    final interval = enabled && _pollCompleter == null
-        ? _currentPollInterval()
-        : null;
-    // Do not slide a pending poll forward on every progress notification.
-    // A changed cadence still takes effect immediately in either direction.
-    if (_pollTimer?.isActive == true &&
-        interval != null &&
-        interval == _pollCadence) {
-      notifyListeners();
-      return;
-    }
-    _pollTimer?.cancel();
-    _pollTimer = null;
-    _pollCadence = interval;
-    _nextScheduledPollAt = null;
-    if (_disposed || !conestActive) return;
-    if (interval != null) {
-      _nextScheduledPollAt = _now().add(interval);
-      _pollTimer = Timer(interval, () {
-        _pollTimer = null;
-        _nextScheduledPollAt = null;
-        unawaited(pollNow());
-      });
-    }
-    notifyListeners();
-  }
 
   bool _isPairingSessionActive() {
     final activeUntil = _pairingSessionActiveUntil;
@@ -5854,7 +5762,7 @@ class MessengerController extends ChangeNotifier {
     _cancelContactWakes();
     _invalidateProfileScope();
     _pausedSavedIntents = null;
-    _chatPreviews = Expando<_ChatPreview>();
+    _chatPreviews = _ChatPreviews();
     _textRetryRows = Expando<List<ChatMessage>>();
     _historyIds.clear();
     _historyTimes.clear();
@@ -5899,6 +5807,7 @@ class MessengerController extends ChangeNotifier {
           return;
         }
       }
+      _retireMailboxPolling();
       _snapshot = restored;
       _rebuildSeenEnvelopeIdSet();
       if (!_syncContactsAllowed) _withdrawContactReports();
@@ -14753,7 +14662,7 @@ class MessengerController extends ChangeNotifier {
     _limiters.close();
     _invalidateProfileScope();
     _pausedSavedIntents = null;
-    _chatPreviews = Expando<_ChatPreview>();
+    _chatPreviews = _ChatPreviews();
     _textRetryRows = Expando<List<ChatMessage>>();
     _historyIds.clear();
     _historyTimes.clear();
@@ -14931,7 +14840,7 @@ class MessengerController extends ChangeNotifier {
     if (identity != null) _limiters.close();
     _invalidateProfileScope();
     _pausedSavedIntents = null;
-    _chatPreviews = Expando<_ChatPreview>();
+    _chatPreviews = _ChatPreviews();
     _textRetryRows = Expando<List<ChatMessage>>();
     _historyIds.clear();
     _historyTimes.clear();
@@ -16269,11 +16178,6 @@ class MessengerController extends ChangeNotifier {
   /// resume, corruption recovery, and bounded-memory random access.
   static const int _lanAttachmentChunkSize = 4 * 1024 * 1024;
 
-  /// Iroh-only transfers to receivers that take them use 1 MiB blocks: on
-  /// a slow Iroh path a 4 MiB block made progress jump and each retry
-  /// costly.
-  static const int _irohAttachmentChunkSize = 1024 * 1024;
-
   /// A failed binary PUT must release quickly so the receiver can re-request
   /// the same verified block and the route-health logic can try an alternate
   /// host. A healthy 4 MiB LAN block completes well below this bound even on
@@ -16356,49 +16260,8 @@ class MessengerController extends ChangeNotifier {
     return maxLanAttachmentSizeBytes;
   }
 
-  /// Use large binary blocks for capable LAN/Iroh peers, including ordinary
-  /// manual sends. Legacy mailbox envelopes retain their smaller block cap.
-  int _effectiveChunkSizeFor(ContactRecord contact) {
-    final effective = _effectiveTransports(contact);
-    final endpoint = _peerLanDirect[contact.deviceId];
-    if ((effective.lan && !effective.online) ||
-        (effective.lan &&
-            endpoint != null &&
-            endpoint.binaryBlockVersion >= 1 &&
-            _lanDirectEndpointUsable(endpoint)) ||
-        _canUseIrohForContact(contact)) {
-      return _directChunkSizeFor(contact);
-    }
-    return _attachmentChunkSize;
-  }
-
-  /// Direct blocks: 4 MiB over a working local network, 1 MiB over Iroh
-  /// alone when the receiver takes them.
-  int _directChunkSizeFor(ContactRecord contact) {
-    final endpoint = _peerLanDirect[contact.deviceId];
-    final lanWorks =
-        _effectiveTransports(contact).lan &&
-        (_lanPathWorksFor(contact) ||
-            (endpoint != null &&
-                endpoint.binaryBlockVersion >= 1 &&
-                _lanDirectEndpointUsable(endpoint)));
-    if (!lanWorks &&
-        _canUseIrohForContact(contact) &&
-        contact.featureCapabilities.contains(
-          ApplicationCapability.irohBlock1MiBV1,
-        )) {
-      return _irohAttachmentChunkSize;
-    }
-    return _lanAttachmentChunkSize;
-  }
-
-  /// Blocks requested at once: fewer for bigger blocks.
   static int _inboundWindowFor(int chunkSize) =>
-      chunkSize >= _lanAttachmentChunkSize
-      ? _largeDirectInboundChunkWindow
-      : chunkSize > _attachmentChunkSize
-      ? 6
-      : _inboundChunkWindow;
+      AttachmentPolicy.windowFor(chunkSize);
 
   /// Maximum number of attachments accepted in one user-triggered batch
   /// (multi-file picker, drag-and-drop, mobile gallery multi-select). Each
@@ -16612,9 +16475,7 @@ class MessengerController extends ChangeNotifier {
     final attachmentId = _randomId('att');
     final requiresLan =
         forceLanOnly || source.sizeBytes > maxAttachmentSizeBytes;
-    final chunkSize = requiresLan
-        ? _directChunkSizeFor(contact)
-        : _effectiveChunkSizeFor(contact);
+    final chunkSize = _outboundBlockSize(contact, directOnly: requiresLan);
     final chunkCount = (source.sizeBytes + chunkSize - 1) ~/ chunkSize;
     final recipientBinding = _transferRecipientBinding(contact);
     final attachmentKey = SecretKeyData.random(length: 32);
@@ -17478,7 +17339,7 @@ class MessengerController extends ChangeNotifier {
       _pumpOutboundQueue(contact);
       return;
     }
-    final wasIdle = _transferPollInterval() == null;
+    final wasIdle = _transferPollTraffic() == PollTraffic.quiet;
     _activeOutboundByContact[contact.deviceId] = next;
     state.activatedAt = DateTime.now().toUtc();
     state.lastChunkAt = state.activatedAt;
@@ -21352,6 +21213,8 @@ class MessengerController extends ChangeNotifier {
       return const _HeartbeatPassResult(sentCount: 0, changed: false);
     }
     final me = _requireIdentity();
+    final owner = _relayOwner;
+    final runtime = _runtimeStart;
     if (!force && !_shouldRunAutomaticHeartbeats(me)) {
       return const _HeartbeatPassResult(sentCount: 0, changed: false);
     }
@@ -21410,6 +21273,11 @@ class MessengerController extends ChangeNotifier {
         requestReply: true,
         reason: 'heartbeat',
       );
+      if (_disposed || !conestActive ||
+          !identical(owner, _relayOwner) ||
+          !identical(runtime, _runtimeStart)) {
+        return const _HeartbeatPassResult(sentCount: 0, changed: false);
+      }
       if (sentHeartbeat) {
         _reachability.noteAvailablePath(contact.deviceId);
         sent++;
@@ -21418,163 +21286,7 @@ class MessengerController extends ChangeNotifier {
     return _HeartbeatPassResult(sentCount: sent, changed: changed);
   }
 
-  Future<void> pollNow() async {
-    if (_disposed || !hasIdentity || !conestActive) {
-      return;
-    }
-    final activePoll = _pollCompleter;
-    if (activePoll != null) {
-      await activePoll.future;
-      return;
-    }
-    final pollCompleter = Completer<void>();
-    _pollCompleter = pollCompleter;
-    // An explicit refresh supersedes the pending timer. One follow-up
-    // will be armed in finally using the then-current policy.
-    _pollTimer?.cancel();
-    _pollTimer = null;
-    _nextScheduledPollAt = null;
-    notifyListeners();
-    // Plugging a laptop in or out changes what Automatic is (once a minute
-    // at most).
-    unawaited(_energyPolicy.refresh());
-    try {
-      _schedulePendingContactPairingRetries();
-      await _ensureLocalRelayRunning();
-      await _refreshLanAddresses(persist: false);
-      await _ensurePairingBeaconRunning();
-      await _sendPairingRouteBeacon();
-      unawaited(_announcePairingAvailabilityIfNeeded());
-      final me = _requireIdentity();
-      final pollRoutes = _pollRoutesForIdentity(me);
-      var processed = 0;
-      var displayableProcessed = 0;
-      var attemptedRelay = false;
-      var relaySuccess = false;
-      final routeNotes = <String>[];
-
-      for (final route in pollRoutes) {
-        try {
-          if (_shouldSkipSlowPollRoute(route)) {
-            continue;
-          }
-          if (route.kind == PeerRouteKind.relay) {
-            attemptedRelay = true;
-          }
-          _fetchCallCount++;
-          final expectedRelayKey = await _requireOperationalRelayPin(route);
-          final stopwatch = Stopwatch()..start();
-          final batch = await _relayClient
-              .fetchLeasedEnvelopes(
-                host: route.host,
-                port: route.port,
-                protocol: route.protocol,
-                recipientDeviceId: me.deviceId,
-                expectedIdentityPublicKeyBase64: expectedRelayKey,
-                timeout: route.kind == PeerRouteKind.lan
-                    ? const Duration(milliseconds: 900)
-                    : _relayFetchTimeout(route),
-                leaseFor: _relayLeaseFor(route),
-              )
-              .catchError((Object error) {
-                if (error is TimeoutException &&
-                    route.kind != PeerRouteKind.lan) {
-                  _noteRelayFetchTimedOut(route);
-                }
-                throw error;
-              });
-          final envelopes = batch.envelopes;
-          stopwatch.stop();
-          _noteRelayFetchTime(route, stopwatch.elapsed);
-          _routeHealthTracker.recordSuccess(
-            route,
-            fetch: true,
-            latency: stopwatch.elapsed,
-          );
-          if (route.kind == PeerRouteKind.relay) {
-            relaySuccess = true;
-          }
-          final outcome = await _processEnvelopeBatch(
-            envelopes,
-            failOnProcessingError: true,
-            callerSavesBeforeAck: true,
-            route: _routeForPolled(route),
-          );
-          final routeProcessed = outcome.processed;
-          processed += routeProcessed;
-          // The lease is the relay's durability boundary. Persist message,
-          // range-journal and dedupe mutations before deleting its rows. Pure
-          // transfer telemetry is idempotent and may safely replay if the
-          // process stops before a later durable snapshot.
-          if (_needsEnvelopeDurability(envelopes)) {
-            displayableProcessed += routeProcessed;
-            await _saveSnapshotSilently(notify: false);
-          }
-          if (batch.leaseId case final leaseId? when !outcome.contended) {
-            await _relayClient.acknowledgeLease(
-              host: route.host,
-              port: route.port,
-              protocol: route.protocol,
-              recipientDeviceId: me.deviceId,
-              leaseId: leaseId,
-              expectedIdentityPublicKeyBase64: expectedRelayKey,
-            );
-          }
-          if (envelopes.isNotEmpty) {
-            routeNotes.add('${route.kind.name}:${route.host}');
-          }
-        } catch (error) {
-          _routeHealthTracker.recordFailure(route, error: error.toString());
-          if (route.kind == PeerRouteKind.relay) {
-            attemptedRelay = true;
-            if (_debugBuildId != null) {
-              appendDebugLog('Relay fetch from ${route.host} failed: $error');
-            }
-          }
-        }
-      }
-      final lobbyProcessed = await _pollLanLobbyMailbox();
-      processed += lobbyProcessed;
-      displayableProcessed += lobbyProcessed;
-      await _retryUnacknowledgedMessages();
-      _catchUpGroupsNow();
-      _noticeUnconfirmedOwnDevices();
-      _maybePeriodicRouteRecheck();
-      final heartbeatResult = await _runHeartbeatPass();
-
-      _lastRelayStatus = _networkSummary(
-        me,
-        internetRelayHealthy: attemptedRelay ? relaySuccess : null,
-      );
-      if (processed > 0) {
-        if (displayableProcessed > 0) {
-          _markRuntimeActivity();
-          _setTransientStatus(
-            'Received $displayableProcessed item(s) via ${routeNotes.isEmpty ? 'known routes' : routeNotes.join(', ')}.',
-          );
-        }
-      } else if (heartbeatResult.changed) {
-        await _saveSnapshotSilently(debounce: true);
-      } else {
-        notifyListeners();
-      }
-    } catch (error) {
-      _lastRelayStatus = 'poll failed';
-      _statusMessage = 'Route poll failed: $error';
-      notifyListeners();
-    } finally {
-      if (identical(_pollCompleter, pollCompleter)) {
-        _pollCompleter = null;
-      }
-      if (!pollCompleter.isCompleted) pollCompleter.complete();
-      _reschedulePolling();
-      notifyListeners();
-    }
-  }
-
-  bool _shouldSkipSlowPollRoute(PeerEndpoint route) {
-    return !_routeHealthTracker.isEligibleNow(route);
-  }
+  Future<void> pollNow() => _pollMailbox();
 
   /// Picks the highest-priority remote relay route for the long-poll
   /// loop. The local-relay loopback is deliberately excluded — the
@@ -21663,41 +21375,8 @@ class MessengerController extends ChangeNotifier {
   Duration _relayLeaseFor(PeerEndpoint route) =>
       _relayFetchTimeout(route) + const Duration(seconds: 15);
 
-  /// Round trips of relay fetches that do not wait, per route (a long
-  /// poll's time is mostly its wait).
-  final Map<String, Duration> _relayFetchTimes = {};
-
-  void _noteRelayFetchTime(PeerEndpoint route, Duration elapsed) {
-    final previous = _relayFetchTimes[route.routeKey];
-    _relayFetchTimes[route.routeKey] = previous == null
-        ? elapsed
-        : previous * 0.5 + elapsed * 0.5;
-  }
-
-  /// A fetch from [route] ran out of time: its round trip is at least what
-  /// it was given, so the next one gets more (otherwise a link slower than
-  /// the first limit would never be measured).
-  void _noteRelayFetchTimedOut(PeerEndpoint route) {
-    final given = _relayFetchTimeout(route);
-    final previous = _relayFetchTimes[route.routeKey];
-    if (previous == null || previous < given) {
-      _relayFetchTimes[route.routeKey] = given;
-    }
-  }
-
-  /// How long a relay fetch may take: three of its recent round trips,
-  /// between 4 and 15 s, so a slow link gets its reply instead of losing
-  /// the envelopes to a lease.
-  Duration _relayFetchTimeout(PeerEndpoint route) {
-    final time = _relayFetchTimes[route.routeKey];
-    if (time == null) return const Duration(seconds: 4);
-    final scaled = time * 3;
-    if (scaled < const Duration(seconds: 4)) return const Duration(seconds: 4);
-    if (scaled > const Duration(seconds: 15)) {
-      return const Duration(seconds: 15);
-    }
-    return scaled;
-  }
+  Duration _relayFetchTimeout(PeerEndpoint route) =>
+      _relayTiming.timeout(route.routeKey);
 
   void _stopLongPoll() {
     for (final slot in _longPollSlots) {
@@ -21720,239 +21399,6 @@ class MessengerController extends ChangeNotifier {
   @visibleForTesting
   static Duration instantEmptyPollWait(int count) =>
       Duration(seconds: min(10, 1 << min(max(count, 1) - 1, 4)));
-
-  Future<void> _runLongPollLoop(RelayPollSlot slot) async {
-    var instantEmpty = 0;
-    while (slot.active && !_disposed && conestActive) {
-      final me = identity;
-      if (me == null || !me.connectivity.onlineEnabled) break;
-      if (!_watchAllowed(slot)) {
-        await slot.park();
-        continue;
-      }
-      final route = _pickPrimaryRelayForLongPoll(me, slot: slot.index);
-      if (route == null) {
-        // A missing second host never needs a five-second retry. Different
-        // transports on one host serve the same mailbox.
-        final delay = slot.retryIn(_now(), [
-          for (final relay in me.configuredRelays)
-            if (relay.kind == PeerRouteKind.relay)
-              (relay.host, _routeHealthTracker.runtimeFor(relay)?.backoffUntil),
-        ]);
-        await slot.park(delay);
-        continue;
-      }
-      // A relay with v2 sessions pushes instead (M26): one subscription.
-      if (_relayClient.supportsSubscribe(
-        host: route.host,
-        port: route.port,
-        protocol: route.protocol,
-        expectedIdentityPublicKeyBase64: _pinnedIdentityKeyForRoute(route),
-      )) {
-        await _watchRelaySubscription(route, me, slot);
-        continue;
-      }
-      final stopwatch = Stopwatch()..start();
-      RelayFetchBatch batch = const RelayFetchBatch(envelopes: []);
-      try {
-        final expectedRelayKey = await _requireOperationalRelayPin(route);
-        if (!slot.active) return;
-        final current = identity;
-        if (!_watchAllowed(slot) || current == null ||
-            _pickPrimaryRelayForLongPoll(current, slot: slot.index)?.routeKey !=
-                route.routeKey) {
-          continue;
-        }
-        batch = await _relayClient
-            .fetchLeasedEnvelopes(
-              host: route.host,
-              port: route.port,
-              protocol: route.protocol,
-              recipientDeviceId: me.deviceId,
-              waitFor: const Duration(seconds: 25),
-              timeout: _relayFetchTimeout(route),
-              leaseFor: _relayLeaseFor(route),
-              expectedIdentityPublicKeyBase64: expectedRelayKey,
-            )
-            .catchError((Object error) {
-              if (slot.active && error is TimeoutException) {
-                _noteRelayFetchTimedOut(route);
-              }
-              throw error;
-            });
-        stopwatch.stop();
-        if (!slot.active) return;
-        _routeHealthTracker.recordSuccess(
-          route,
-          fetch: true,
-          latency: stopwatch.elapsed,
-        );
-        _noteRelayFetched(route.host);
-      } catch (error) {
-        stopwatch.stop();
-        if (!slot.active) return;
-        _routeHealthTracker.recordFailure(route, error: error.toString());
-        if (_debugBuildId != null) {
-          appendDebugLog(
-            'Relay long poll to ${route.host} failed after '
-            '${stopwatch.elapsedMilliseconds} ms: $error',
-          );
-        }
-        await slot.backoff(const Duration(seconds: 2));
-        continue;
-      }
-      final envelopes = batch.envelopes;
-      if (envelopes.isNotEmpty) {
-        try {
-          final outcome = await _processEnvelopeBatch(
-            envelopes,
-            failOnProcessingError: true,
-            callerSavesBeforeAck: true,
-            route: _routeForPolled(route),
-          );
-          if (!slot.active) return;
-          final needsDurability = _needsEnvelopeDurability(envelopes);
-          if (needsDurability) {
-            await _saveSnapshotSilently(notify: false);
-          }
-          if (!slot.active) return;
-          if (batch.leaseId case final leaseId? when !outcome.contended) {
-            await _relayClient.acknowledgeLease(
-              host: route.host,
-              port: route.port,
-              protocol: route.protocol,
-              recipientDeviceId: me.deviceId,
-              leaseId: leaseId,
-              expectedIdentityPublicKeyBase64:
-                  await _requireOperationalRelayPin(route),
-            );
-          }
-        } catch (error) {
-          // The lease expires and replays. Message-id deduplication makes
-          // that safe, while preserving at-least-once delivery. This also
-          // covers a failed vault commit or envelope handler.
-          appendDebugLog(
-            'Relay lease retained after processing/save failure: $error',
-          );
-          continue;
-        }
-        if (_needsEnvelopeDurability(envelopes)) {
-          _markRuntimeActivity();
-          notifyListeners();
-        }
-      } else if (stopwatch.elapsed < const Duration(seconds: 1)) {
-        // Relay returned empty almost instantly: it does not wait (an older
-        // build), or this address already holds its share of waiting polls
-        // (many devices behind one NAT). Each time longer (up to 10 s), so
-        // the polls do not use up the address's budget.
-        instantEmpty++;
-        await slot.backoff(instantEmptyPollWait(instantEmpty));
-        continue;
-      }
-      instantEmpty = 0;
-    }
-  }
-
-  /// Takes what [route] pushes over a subscription (a relay with v2
-  /// sessions), processing and acknowledging each batch as a long poll
-  /// would, until the subscription ends, the loop stops, or another relay
-  /// should be watched in this slot (checked at least every heartbeat).
-  Future<void> _watchRelaySubscription(
-    PeerEndpoint route,
-    IdentityRecord me,
-    RelayPollSlot slot,
-  ) async {
-    bool selected() {
-      final current = identity;
-      return slot.active && current != null &&
-          _watchAllowed(slot) &&
-          _pickPrimaryRelayForLongPoll(current, slot: slot.index)?.routeKey ==
-              route.routeKey;
-    }
-
-    final stopwatch = Stopwatch()..start();
-    var stoppedOnPurpose = false;
-    try {
-      final expectedRelayKey = await _requireOperationalRelayPin(route);
-      if (!selected()) return;
-      final batches = _relayClient.subscribeEnvelopes(
-        host: route.host,
-        port: route.port,
-        protocol: route.protocol,
-        recipientDeviceId: me.deviceId,
-        leaseFor: _relayLeaseFor(route),
-        expectedIdentityPublicKeyBase64: expectedRelayKey,
-      );
-      await for (final batch in slot.watch(route.host, route.routeKey, batches)) {
-        if (!slot.active) return;
-        _routeHealthTracker.recordSuccess(
-          route,
-          fetch: true,
-          latency: stopwatch.elapsed,
-        );
-        _noteRelayFetched(route.host);
-        stopwatch.reset();
-        final envelopes = batch.envelopes;
-        if (envelopes.isNotEmpty) {
-          try {
-            final outcome = await _processEnvelopeBatch(
-              envelopes,
-              failOnProcessingError: true,
-              callerSavesBeforeAck: true,
-              route: _routeForPolled(route),
-            );
-            if (!slot.active) return;
-            if (_needsEnvelopeDurability(envelopes)) {
-              await _saveSnapshotSilently(notify: false);
-            }
-            if (!slot.active) return;
-            if (batch.leaseId case final leaseId? when !outcome.contended) {
-              await _relayClient.acknowledgeLease(
-                host: route.host,
-                port: route.port,
-                protocol: route.protocol,
-                recipientDeviceId: me.deviceId,
-                leaseId: leaseId,
-                expectedIdentityPublicKeyBase64: expectedRelayKey,
-              );
-            }
-            // A real batch, processed and acknowledged: the slow-consumer
-            // backoff starts over.
-            _subscriptionBackoff.delivered(route.routeKey);
-            if (_needsEnvelopeDurability(envelopes)) {
-              _markRuntimeActivity();
-              notifyListeners();
-            }
-          } catch (error) {
-            // The lease runs out and the relay pushes the batch again.
-            appendDebugLog('Relay lease retained after a pushed batch: $error');
-          }
-        }
-        if (!selected()) {
-          stoppedOnPurpose = true;
-          break;
-        }
-      }
-      // The relay ended the subscription cleanly: not again at once (a
-      // relay that does so in a loop must not be hammered).
-      if (!stoppedOnPurpose && selected()) {
-        await slot.backoff(const Duration(seconds: 2));
-      }
-    } catch (error) {
-      if (!slot.active) return;
-      if (error is RelayV2Unavailable && error.message.contains('too slow')) {
-        // This device was the slow one: not the relay's fault, and not to
-        // be retried at once. The wait grows each time, up to a minute.
-        await slot.backoff(_subscriptionBackoff.cutOff(route.routeKey));
-        return;
-      }
-      _routeHealthTracker.recordFailure(route, error: error.toString());
-      if (_debugBuildId != null) {
-        appendDebugLog('Relay subscription to ${route.host} ended: $error');
-      }
-      await slot.backoff(const Duration(seconds: 2));
-    }
-  }
 
   /// How often a subscription was cut off for being slow, by route.
   final SubscriptionBackoff _subscriptionBackoff = SubscriptionBackoff();
@@ -22329,10 +21775,10 @@ class MessengerController extends ChangeNotifier {
   ) => _updateConversation(kind, id, draft: text);
 
   List<ChatMessage> messagesFor(String peerDeviceId) =>
-      _orderedMessages(_conversationFor(peerDeviceId));
+      _chatPreviews.ordered(_conversationFor(peerDeviceId), copy: true);
 
   List<ChatMessage> messagesForGroup(String groupId) =>
-      _orderedMessages(_groupConversation(groupId));
+      _chatPreviews.ordered(_groupConversation(groupId), copy: true);
 
   static List<ChatMessage> _orderedMessages(ConversationRecord conversation) {
     return conversation.messages
@@ -22405,7 +21851,7 @@ class MessengerController extends ChangeNotifier {
     final chat = _groupConversation(groupId);
     final ready = _chatPreviews[chat]?.readyForTimeline == true;
     return searchTimeline(
-      ready ? chat.messages : _orderedMessages(chat),
+      ready ? chat.messages : _chatPreviews.ordered(chat),
       query,
       limit: limit,
       body: (message) => message.body,
@@ -22494,72 +21940,18 @@ class MessengerController extends ChangeNotifier {
     return _isUnreadMessageInConversation(_lanLobbyConversation(), message);
   }
 
-  Future<void> markConversationRead(String peerDeviceId) async {
-    final conversation = _conversationFor(peerDeviceId);
-    ChatMessage? latestInbound;
-    for (final message in conversation.messages) {
-      if (message.outbound) {
-        continue;
-      }
-      if (latestInbound == null ||
-          message.createdAt.isAfter(latestInbound.createdAt)) {
-        latestInbound = message;
-      }
-    }
-    if (latestInbound != null) {
-      await markConversationReadThroughMessage(peerDeviceId, latestInbound);
-      return;
-    }
-    await _markConversationReadWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
-    );
-  }
+  Future<void> markConversationRead(String peerDeviceId) =>
+      _markDisplayedRead(peerDeviceId);
 
   Future<void> markConversationReadThroughMessage(
     String peerDeviceId,
     ChatMessage message,
-  ) async {
-    if (message.outbound) {
-      return;
-    }
-    final owner = _directInboxOwner;
-    await _markConversationReadWhere(
-      (conversation) => conversation.peerDeviceId == peerDeviceId,
-      readThroughAt: message.createdAt,
-      readThroughMessageId: message.id,
-    );
-    if (_disposed || !identical(owner, _directInboxOwner)) return;
-    unawaited(
-      _platformBridge.dismissMessageNotification(
-        conversationId: _crypto.conversationIdFor(peerDeviceId),
-      ),
-    );
-  }
+  ) => _markDisplayedRead(peerDeviceId, shown: message);
 
   Future<void> markGroupReadThroughMessage(
     String groupId,
     ChatMessage message,
-  ) async {
-    if (message.outbound) {
-      return;
-    }
-    final group = _groupById(groupId);
-    if (group == null) {
-      return;
-    }
-    final owner = _directInboxOwner;
-    await _markConversationReadWhere(
-      (conversation) =>
-          conversation.kind == ConversationKind.group &&
-          conversation.id == groupId,
-      readThroughAt: message.createdAt,
-      readThroughMessageId: message.id,
-    );
-    if (_disposed || !identical(owner, _directInboxOwner)) return;
-    unawaited(
-      _platformBridge.dismissMessageNotification(conversationId: groupId),
-    );
-  }
+  ) => _markDisplayedRead(groupId, shown: message, group: true);
 
   Future<void> markLanLobbyRead() async {
     await _markConversationReadWhere(
@@ -24677,7 +24069,7 @@ class MessengerController extends ChangeNotifier {
     if (posterBytes != null) {
       _videoPosters[descriptor.id] = posterBytes;
     }
-    final wasIdle = _transferPollInterval() == null;
+    final wasIdle = _transferPollTraffic() == PollTraffic.quiet;
     final requiresLan = descriptor.sizeBytes > maxAttachmentSizeBytes;
     final directAvailable = _hasUsableLargeDirectTransport(sender);
     final grant = isolatedLabFiles;
@@ -24816,84 +24208,6 @@ class MessengerController extends ChangeNotifier {
         ),
       );
     }
-  }
-
-  AttachmentDescriptor _validateIncomingAttachmentDescriptor(
-    AttachmentDescriptor descriptor, {
-    ContactRecord? offerSender,
-    bool allowOld = false,
-  }) {
-    final now = _now().toUtc();
-    final createdAt = descriptor.createdAt.toUtc();
-    final safeFileName = sanitizeAttachmentFileName(descriptor.fileName);
-    if (descriptor.id.isEmpty ||
-        descriptor.id.length > 160 ||
-        RegExp(r'[\x00-\x1f\x7f]').hasMatch(descriptor.id) ||
-        descriptor.sizeBytes <= 0 ||
-        (descriptor.sizeBytes > maxLanAttachmentSizeBytes &&
-            !(descriptor.chunkSize == _lanAttachmentChunkSize &&
-                _isLargeLanFixture(
-                  offerSender,
-                  descriptor.sizeBytes,
-                  descriptor.fileName,
-                  descriptor.mimeType,
-                ))) ||
-        descriptor.chunkCount <= 0 ||
-        descriptor.protocolVersion != 2 ||
-        descriptor.chunkHashes.isNotEmpty ||
-        (descriptor.chunkSize != _attachmentChunkSize &&
-            descriptor.chunkSize != _irohAttachmentChunkSize &&
-            descriptor.chunkSize != _lanAttachmentChunkSize) ||
-        descriptor.effectiveChunkCount <= 0 ||
-        descriptor.effectiveChunkCount > 16384 ||
-        descriptor.effectiveChunkCount !=
-            (descriptor.sizeBytes + descriptor.chunkSize - 1) ~/
-                descriptor.chunkSize ||
-        descriptor.fileHashBase64.isEmpty ||
-        descriptor.fileName != safeFileName ||
-        !isValidAttachmentMimeType(descriptor.mimeType) ||
-        createdAt.isAfter(now.add(const Duration(days: 1))) ||
-        (!allowOld &&
-            createdAt.isBefore(now.subtract(const Duration(days: 30))))) {
-      throw const FormatException('Attachment descriptor is out of range.');
-    }
-    if (descriptor.sizeBytes > maxAttachmentSizeBytes &&
-        descriptor.chunkSize == _attachmentChunkSize) {
-      throw const FormatException('Large attachments require LAN chunks.');
-    }
-    if (base64Decode(descriptor.fileHashBase64).length != 32 ||
-        base64Decode(descriptor.encryptionKeyBase64).length != 32 ||
-        base64Decode(descriptor.noncePrefixBase64).length != 16 ||
-        (descriptor.thumbnailBase64 != null &&
-            base64Decode(descriptor.thumbnailBase64!).length > 32 * 1024)) {
-      throw const FormatException('Attachment descriptor keys are invalid.');
-    }
-    final voice = descriptor.voiceMetadata;
-    if (voice != null &&
-        (voice.durationMs <= 0 ||
-            voice.durationMs > 10 * 60 * 1000 ||
-            voice.codec != 'opus' ||
-            voice.container != 'ogg' ||
-            voice.waveform.length > 256)) {
-      throw const FormatException('Voice metadata is invalid.');
-    }
-    return AttachmentDescriptor(
-      id: descriptor.id,
-      fileName: safeFileName,
-      mimeType: descriptor.mimeType,
-      sizeBytes: descriptor.sizeBytes,
-      chunkSize: descriptor.chunkSize,
-      chunkHashes: const <ChunkHash>[],
-      chunkCount: descriptor.effectiveChunkCount,
-      fileHashBase64: descriptor.fileHashBase64,
-      encryptionKeyBase64: descriptor.encryptionKeyBase64,
-      protocolVersion: descriptor.protocolVersion,
-      noncePrefixBase64: descriptor.noncePrefixBase64,
-      presentation: descriptor.presentation,
-      thumbnailBase64: descriptor.thumbnailBase64,
-      voiceMetadata: descriptor.voiceMetadata,
-      createdAt: createdAt,
-    );
   }
 
   Future<({String? path, String? error, bool reserveBlocked, bool refused})>
@@ -25646,87 +24960,23 @@ class MessengerController extends ChangeNotifier {
     ).allow;
     var relayWithheld = false;
 
-    LanDirectEndpoint? currentBinaryLanEndpoint() {
-      final endpoint = _peerLanDirect[requester.deviceId];
-      if (_disposed ||
-          !conestActive ||
-          lanChannel?.isRunning != true ||
-          endpoint == null ||
-          endpoint.binaryBlockVersion < 1 ||
-          !_lanDirectEndpointUsable(endpoint)) {
-        return null;
-      }
-      final peer = _indexedContactByDeviceId(requester.deviceId);
-      if (peer == null ||
-          !peer.canComposeOutbound ||
-          peer.accountId != requester.accountId ||
-          !_sameKeys(peer, requester) ||
-          !_effectiveTransports(peer).lan ||
-          !_fileBlocksAllowed(
-            peer,
-            TransportKind.lan,
-            state.descriptor.sizeBytes,
-          )) {
-        return null;
-      }
-      return endpoint;
-    }
-
     Future<bool> sendOnLan() async {
-      var endpoint = currentBinaryLanEndpoint();
-      if (endpoint == null) {
-        throw const TransportSendCancelled('LAN file endpoint unavailable.');
-      }
-      final block = LanAttachmentBlock(
-        attachmentId: attachmentId,
-        index: index,
-        hash: digestBytes,
-        ciphertext: packedChunk,
+      final ok = await _deliverBinaryLanBlock(
+        requester: requester,
+        channel: binaryLanChannel!,
+        sizeBytes: state.descriptor.sizeBytes,
+        block: LanAttachmentBlock(
+          attachmentId: attachmentId,
+          index: index,
+          hash: digestBytes,
+          ciphertext: packedChunk,
+        ),
+        stillActive: () => !delivered && stillActive(),
+        beforeHandoff: beforeBlockHandoff,
       );
-      beforeBlockHandoff();
-      var ok = await binaryLanChannel!.putAttachmentBlock(
-        host: endpoint.host,
-        port: endpoint.port,
-        block: block,
-        timeout: _binaryLanBlockTimeout,
-      );
-      if (!stillActive()) return false;
-      if (!ok) {
-        // The block is immutable, independently authenticated, and
-        // idempotent by attachment/index. One quick retry absorbs Wi-Fi
-        // handoff/socket churn without forcing the receiver to wait for its
-        // conservative 30-second durable-range timer.
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-        final retryEndpoint = currentBinaryLanEndpoint();
-        if (retryEndpoint == null) {
-          throw const TransportSendCancelled('LAN file endpoint unavailable.');
-        }
-        beforeBlockHandoff();
-        endpoint = retryEndpoint;
-        ok = await binaryLanChannel.putAttachmentBlock(
-          host: endpoint.host,
-          port: endpoint.port,
-          block: block,
-          timeout: _binaryLanBlockTimeout,
-        );
-        if (!stillActive()) return false;
-        appendDebugLog(
-          'LAN-binary immediate retry chunk[$index] to ${requester.alias} '
-          'result=${ok ? "ok" : "fail"}',
-        );
-      }
-      _recordLanDirectPutOutcome(requester.deviceId, endpoint, ok);
-      appendDebugLog(
-        'LAN-binary PUT chunk[$index] to ${requester.alias} '
-        '${endpoint.host}:${endpoint.port} '
-        'result=${ok ? "ok" : "fail"}',
-      );
-      if (ok) {
+      if (ok && !delivered && stillActive()) {
         deliveredOn(OutboundDeliveryRoute.lanDirect, MessageRoute.lanDirect);
         return true;
-      }
-      if (!identical(_peerLanDirect[requester.deviceId], endpoint)) {
-        throw const TransportSendCancelled('LAN file endpoint changed.');
       }
       return false;
     }
@@ -26056,71 +25306,6 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  Future<EncryptedAttachmentBlock> _readOutboundAttachmentBlock(
-    _OutboundAttachmentState state,
-    int index,
-  ) async {
-    final descriptor = state.descriptor;
-    // User-selected originals retain their modification-time check.
-    // Only private spools may be registered for native worker reads.
-    if (state.sourceKind == TransferSourceKind.originalPath) {
-      final stat = await File(state.sourcePath).stat();
-      if (stat.type != FileSystemEntityType.file ||
-          stat.size != state.descriptor.sizeBytes) {
-        throw const FormatException('Attachment source is missing or changed.');
-      }
-      final session = _transferSessionById(state.descriptor.id);
-      final expectedModified = session?.sourceModifiedAt;
-      if (expectedModified != null && stat.modified != expectedModified) {
-        throw const FormatException('Original attachment source was modified.');
-      }
-    }
-    final offset = index * state.descriptor.chunkSize;
-    final expectedLength = min(
-      state.descriptor.chunkSize,
-      state.descriptor.sizeBytes - offset,
-    );
-    if (offset < 0 || expectedLength <= 0) {
-      throw const FormatException('Attachment chunk offset is invalid.');
-    }
-    final key = base64Decode(descriptor.encryptionKeyBase64);
-    final nonce = Uint8List.fromList(_attachmentBlockNonce(descriptor, index));
-    final aad = Uint8List.fromList(
-      _attachmentChunkAssociatedData(descriptor, index, expectedLength),
-    );
-    if (!state.servesOwnDevice &&
-        !state.promoted &&
-        state.sourceKind == TransferSourceKind.privateSpool &&
-        p.isAbsolute(state.sourcePath) &&
-        descriptor.sizeBytes <= maxLanAttachmentSizeBytes) {
-      final source = state.nativeSource ??= _nativeAttachmentCrypto?.reservePrivateSource(
-        path: state.sourcePath,
-        sizeBytes: descriptor.sizeBytes,
-        blockSize: descriptor.chunkSize,
-      );
-      if (source != null) {
-        return _attachmentBlockWorker.encryptSource(
-          source: source,
-          key: key,
-          nonce: nonce,
-          aad: aad,
-          index: index,
-          length: expectedLength,
-        );
-      }
-    }
-    final bytes = await state.readChunk(offset, expectedLength);
-    if (bytes.length != expectedLength) {
-      throw const FormatException('Attachment source ended unexpectedly.');
-    }
-    return _attachmentBlockWorker.encrypt(
-      key: key,
-      nonce: nonce,
-      aad: aad,
-      plaintext: bytes,
-    );
-  }
-
   Future<void> _handleAttachmentChunk(
     ContactRecord sender,
     Map<String, dynamic> payload,
@@ -26287,12 +25472,8 @@ class MessengerController extends ChangeNotifier {
     final Uint8List bytes;
     try {
       final key = base64Decode(state.descriptor.encryptionKeyBase64);
-      final nonce = Uint8List.fromList(
-        _attachmentBlockNonce(state.descriptor, index),
-      );
-      final aad = Uint8List.fromList(
-        _attachmentChunkAssociatedData(state.descriptor, index, expectedLength),
-      );
+      final nonce = state.blockHeader.nonce(index);
+      final aad = state.blockHeader.associatedData(index, expectedLength);
       if (via?.route != SourceRoute.relayBlob) {
         bytes = await _attachmentBlockWorker.decrypt(
           key: key,
@@ -26422,7 +25603,7 @@ class MessengerController extends ChangeNotifier {
       // resume re-arms the retry timer and re-issues the next request.
     } else {
       _scheduleAttachmentRetry(attachmentId);
-      // Pipelined refill: keep up to _inboundChunkWindow requests in
+      // Pipelined refill: keep the policy window of requests in
       // flight so a slow path doesn't serialize on per-chunk RTT.
       _startInboundRequestWindow(state, primary);
     }
@@ -26778,12 +25959,6 @@ class MessengerController extends ChangeNotifier {
     }
   }
 
-  /// How many block requests the receiver keeps outstanding. Relay-sized
-  /// transfers stay conservatively bounded while direct-only large files use
-  /// a bounded 16 MiB window and rely on LAN/QUIC backpressure.
-  static const int _inboundChunkWindow = 8;
-  static const int _largeDirectInboundChunkWindow = 4;
-
   void _startInboundRequestWindow(
     _InboundAttachmentState state,
     ContactRecord sender,
@@ -26801,7 +25976,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   /// Tops up the inbound chunk-request window for [state] so up to
-  /// [_inboundChunkWindow] requests are in flight. Idempotent — call after
+  /// [AttachmentPolicy.windowFor] requests are in flight. Idempotent — call after
   /// every chunk arrival, on offer accept, and on resume.
   Future<void> _topUpInboundWindow(
     _InboundAttachmentState state,
@@ -27805,120 +26980,6 @@ class MessengerController extends ChangeNotifier {
         debugTest: state.debugTest,
       ),
     );
-  }
-
-  // A diagnostic's receiver must use the same path for progress,
-  // completion and verification as it used for the block requests.
-  Future<void> _deliverFileFeedback(
-    ContactRecord peer,
-    Future<RelayEnvelope> encrypted,
-    DebugAttachmentTestSpec? test, {
-    int? fileSizeBytes,
-  }) async {
-    final check = _receiptGuard(peer, _crypto.conversationIdFor(peer.deviceId));
-    final envelope = await encrypted;
-    check();
-    final irohOnly = test?.irohOnly == true;
-    await _deliverToContact(
-      contact: peer,
-      recipientDeviceId: peer.deviceId,
-      envelope: envelope,
-      fileSizeBytes: fileSizeBytes,
-      allowRelayedPaths: !irohOnly || test!.allowIrohRelay,
-      allowLegacyRoutes: !irohOnly,
-      allowedUnifiedKinds: irohOnly ? const {TransportKind.iroh} : null,
-      beforeHandoff: check,
-    );
-  }
-
-  Future<void> _sendAttachmentProgress(
-    ContactRecord peer, {
-    DebugAttachmentTestSpec? debugTest,
-    required String attachmentId,
-    required int received,
-    required int total,
-    required int receivedBytes,
-    required int totalBytes,
-    bool verifying = false,
-  }) async {
-    if (!hasIdentity) return;
-    final me = _requireIdentity();
-    try {
-      final envelope = _crypto.encryptPayloadEnvelope(
-        kind: 'attachment_progress',
-        messageId: _randomId('aprog'),
-        conversationId: _crypto.conversationIdFor(peer.deviceId),
-        senderAccountId: me.accountId,
-        senderDeviceId: me.deviceId,
-        recipientDeviceId: peer.deviceId,
-        contact: peer,
-        plaintext: jsonEncode({
-          'attachmentId': attachmentId,
-          'received': received,
-          'total': total,
-          'receivedBytes': receivedBytes,
-          'totalBytes': totalBytes,
-          'verifying': verifying,
-        }),
-      );
-      await _deliverFileFeedback(
-        peer,
-        envelope,
-        debugTest,
-        fileSizeBytes: totalBytes,
-      );
-    } catch (_) {
-      // Progress envelopes are advisory — losing one just means the
-      // sender's UI lags briefly. The next chunk arrival will trigger
-      // another emit.
-    }
-  }
-
-  void _handleAttachmentProgress(
-    ContactRecord sender,
-    Map<String, dynamic> payload,
-  ) {
-    final attachmentId = payload['attachmentId'] as String?;
-    final received = payload['received'] as int?;
-    if (attachmentId == null || received == null) return;
-    final state = _outboundAttachments[attachmentId];
-    if (state == null || state.peerDeviceId != sender.deviceId) return;
-    if (received < 0 || received > state.descriptor.effectiveChunkCount) {
-      return;
-    }
-    if (received < (state.peerReceivedCount ?? 0)) return;
-    final exactBytes = (payload['receivedBytes'] as num?)?.toInt();
-    if (exactBytes != null &&
-        (exactBytes < 0 || exactBytes > state.descriptor.sizeBytes)) {
-      return;
-    }
-    if (exactBytes != null && exactBytes < (state.peerReceivedBytes ?? 0)) {
-      return;
-    }
-    state.peerReceivedCount = received;
-    state.peerVerifying = received == state.descriptor.effectiveChunkCount;
-    if (_isActiveOutbound(sender.deviceId, attachmentId)) {
-      _armOutboundStallTimer(sender, attachmentId: attachmentId);
-      // Byte acknowledgements are rendered through the throttled transfer
-      // notifier below. Only persist a changed transfer state; rewriting the
-      // encrypted vault for every progress envelope stalls busy desktops.
-      final session = _transferSessionById(attachmentId);
-      if (session != null &&
-          (session.state != TransferState.transferring ||
-              session.lastError != null)) {
-        _setTransferSessionState(
-          attachmentId,
-          TransferState.transferring,
-          notify: false,
-        );
-      }
-    }
-    state.recordPeerProgress(
-      exactBytes ??
-          min(received * state.descriptor.chunkSize, state.descriptor.sizeBytes),
-      DateTime.now().toUtc(),
-    );
-    _notifyTransferProgress();
   }
 
   Future<void> _handleAttachmentComplete(
@@ -34159,10 +33220,7 @@ class MessengerController extends ChangeNotifier {
     'message_reaction',
   };
   static const int _maxForwardEnvelopeBytes = 64 * 1024;
-  static const int _maxForwardRequestBytes = 96 * 1024;
-  static const int _maxForwardsPerSenderPerDay = 500;
-  static const int _maxForwardBytesPerSenderPerDay = 8 * 1024 * 1024;
-  static const int _maxPendingForwardsPerSender = 50;
+  static const int _maxForwardsPerSenderPerDay = MeshOwner.maxForwardCount;
   static const int _maxPendingForwards = 500;
   static const int _maxForwardAttempts = 40;
   static const Duration _forwardLifetime = Duration(days: 7);
@@ -34177,8 +33235,6 @@ class MessengerController extends ChangeNotifier {
     '{"conestForwarded":1,',
   );
 
-  /// Today's forwards per sender: (UTC day, count, bytes).
-  final Map<String, (int, int, int)> _forwardQuota = {};
   var _forwards = _ForwardBroker();
 
   /// Forwarded frames received this minute, overall and per Iroh endpoint.
@@ -34271,121 +33327,6 @@ class MessengerController extends ChangeNotifier {
     };
   }
 
-  /// A contact asks this device to pass a message on. Only contacts this
-  /// device carries for, only their own envelopes, within quotas. Returns
-  /// whether the request is settled (accepted or malformed); a request
-  /// refused for now is not, so its retry can succeed later.
-  Future<bool> _handleForwardRequest(RelayEnvelope envelope) async {
-    final sender = _contactByDeviceId(envelope.senderDeviceId);
-    if (sender == null || sender.isArchived || !sender.canSendOutbound) {
-      return true;
-    }
-    // Contacts the user agreed to carry for, and this account's own
-    // (confirmed) devices: a mesh of one's own devices.
-    final permitted = _forwardRequestPermission(sender);
-    if (permitted == null) {
-      appendDebugLog('Not carrying for ${sender.alias}: not allowed.');
-      return false;
-    }
-    final Object? decoded;
-    try {
-      final plaintext = await _crypto.decryptMessage(
-        contact: sender,
-        envelope: envelope,
-      );
-      if (!permitted()) return false;
-      if (plaintext.length > _maxForwardRequestBytes) return true;
-      decoded = jsonDecode(plaintext);
-    } on FormatException {
-      return true;
-    }
-    if (decoded is! Map<String, dynamic> || decoded['v'] != 1) return true;
-    final to = decoded['to'];
-    final innerJson = decoded['envelope'];
-    final rawHints = decoded['hints'];
-    if (to is! String ||
-        innerJson is! Map<String, dynamic> ||
-        rawHints is! Map<String, dynamic>) {
-      return true;
-    }
-    if (!_validForwardHintShape(rawHints)) return true;
-    final RelayEnvelope inner;
-    try {
-      inner = RelayEnvelope.fromJson(innerJson);
-    } catch (_) {
-      return true;
-    }
-    final size = utf8.encode(jsonEncode(innerJson)).length;
-    final me = _requireIdentity();
-    // A contact may only have its own messages carried, and only messages.
-    if (inner.senderDeviceId != sender.deviceId ||
-        inner.senderAccountId != sender.accountId ||
-        inner.recipientDeviceId != to ||
-        to == sender.deviceId ||
-        !_forwardableKinds.contains(inner.kind) ||
-        size > _maxForwardEnvelopeBytes) {
-      appendDebugLog('Refused a malformed forward from ${sender.alias}.');
-      return true;
-    }
-    if (to == me.deviceId) {
-      // It was for this device after all.
-      await _processEnvelopes([inner], route: MessageRoute.viaContact);
-      return true;
-    }
-    if (!_forwardDestinationAllowed(to)) return true;
-    if (_forwardPending(inner)) {
-      return true;
-    }
-    final day = _now().toUtc().millisecondsSinceEpoch ~/ 86400000;
-    final (quotaDay, count, bytes) =
-        _forwardQuota[sender.deviceId] ?? (day, 0, 0);
-    final (usedCount, usedBytes) = quotaDay == day ? (count, bytes) : (0, 0);
-    final pendingFromSender = _snapshot.pendingForwards
-        .where((entry) => entry.fromDeviceId == sender.deviceId)
-        .length;
-    if (_forwards.full ||
-        usedCount >= _maxForwardsPerSenderPerDay ||
-        usedBytes + size > _maxForwardBytesPerSenderPerDay ||
-        pendingFromSender >= _maxPendingForwardsPerSender ||
-        _snapshot.pendingForwards.length >= _maxPendingForwards) {
-      appendDebugLog('Not carrying for ${sender.alias}: over quota.');
-      return false;
-    }
-    _forwardQuota[sender.deviceId] = (day, usedCount + 1, usedBytes + size);
-    final entry = PendingForward(
-      fromDeviceId: sender.deviceId,
-      toDeviceId: to,
-      envelope: inner,
-      ownerBinding: _forwardBinding(inner),
-      hints: _sanitizedForwardHints(rawHints),
-      receivedAt: _now(),
-    );
-    await _queueForward(entry);
-    return true;
-  }
-
-  /// Queues [entry] and tries it once right away.
-  Future<void> _queueForward(PendingForward entry) async {
-    _snapshot = _snapshot.copyWith(
-      pendingForwards: [..._snapshot.pendingForwards, entry],
-    );
-    final owner = _forwards;
-    final run = _reserveForward(entry);
-    try {
-      await _saveSnapshotSilently(notify: false);
-    } catch (_) {
-      owner.active.remove(entry);
-      rethrow;
-    }
-    if (run != null) {
-      unawaited(() async {
-        if (await run() && identical(owner, _forwards)) {
-          await _saveSnapshotSilently(notify: false, debounce: true);
-        }
-      }());
-    }
-  }
-
   /// Records the outcome of one attempt at [entry].
   void _settleForward(PendingForward entry, {required bool delivered}) {
     _snapshot = _snapshot.copyWith(
@@ -34453,64 +33394,6 @@ class MessengerController extends ChangeNotifier {
     } catch (_) {
       return null;
     }
-  }
-
-  /// A forwarded envelope over Iroh. For this device: accepted when sealed
-  /// by one of its contacts. For one of our contacts we carry for: a reply
-  /// or receipt coming back from someone we carried for them, queued on.
-  Future<bool> _handleForwardedIroh(TransportInboundEnvelope inbound) async {
-    final bytes = inbound.bytes;
-    if (bytes.length <= _forwardedIrohPrefix.length ||
-        bytes.length > _maxForwardEnvelopeBytes + 4096) {
-      return false;
-    }
-    for (var index = 0; index < _forwardedIrohPrefix.length; index++) {
-      if (bytes[index] != _forwardedIrohPrefix[index]) return false;
-    }
-    final from = inbound.senderTransportIdentity;
-    final minute = _now().millisecondsSinceEpoch ~/ 60000;
-    if (minute != _forwardedIngressMinute) {
-      _forwardedIngressMinute = minute;
-      _forwardedIngressCount = 0;
-      _forwardedIngressByEndpoint.clear();
-    }
-    final fromEndpoint = (_forwardedIngressByEndpoint[from] ?? 0) + 1;
-    if (fromEndpoint > _maxForwardedIngressPerEndpointPerMinute ||
-        _forwardedIngressCount >= _maxForwardedIngressPerMinute) {
-      return true;
-    }
-    _forwardedIngressByEndpoint[from] = fromEndpoint;
-    _forwardedIngressCount++;
-    try {
-      final decoded = jsonDecode(utf8.decode(bytes));
-      final innerJson = decoded is Map<String, dynamic>
-          ? decoded['envelope']
-          : null;
-      if (innerJson is! Map<String, dynamic>) return true;
-      final inner = RelayEnvelope.fromJson(innerJson);
-      if (!_forwardableKinds.contains(inner.kind)) return true;
-      final me = _snapshot.identity?.deviceId;
-      if (inner.recipientDeviceId != me) {
-        await _carryBack(inner, fromEndpoint: from);
-        return true;
-      }
-      final sender = _contactByDeviceId(inner.senderDeviceId);
-      if (sender == null || sender.isArchived) return true;
-      final remember = _prepareForwardReturn(sender, inner.senderAccountId, from);
-      await _processEnvelopes(
-        [inner],
-        ingressKind: PeerRouteKind.relay,
-        route: MessageRoute.viaContact,
-      );
-      // Replies and receipts can go back the same way for a while.
-      remember?.call();
-    } catch (error) {
-      appendDebugLog(
-        'Dropped a forwarded envelope: '
-        '${_boundedLogValue(error.toString(), 160)}',
-      );
-    }
-    return true;
   }
 
   /// A reply or receipt for a contact we carried a message for, from the
@@ -35105,7 +33988,7 @@ class MessengerController extends ChangeNotifier {
       return const <PeerEndpoint>[];
     }
     final existingKeys = existingRoutes.map((route) => route.routeKey).toSet();
-    final candidates = _diagnosticRelayRoutesForIdentity(identity!)
+    final candidates = _mailboxRoutes(identity!).routes
         .where(
           (route) =>
               route.kind == PeerRouteKind.relay &&
@@ -35937,9 +34820,22 @@ class MessengerController extends ChangeNotifier {
     required String mailboxId,
     Duration lanTimeout = const Duration(milliseconds: 800),
   }) async {
+    final current = _lanLifetime();
+    bool allowed() {
+      if (!current()) return false;
+      final me = identity;
+      return route.kind != PeerRouteKind.relay ||
+          (me != null && _mailboxRoutes(me).contains(route));
+    }
+
     try {
-      _fetchCallCount++;
+      if (!allowed()) return null;
       final expectedRelayKey = await _requireOperationalRelayPin(route);
+      if (!allowed() ||
+          _pinnedIdentityKeyForRoute(route) != expectedRelayKey) {
+        return null;
+      }
+      _fetchCallCount++;
       final envelopes = await _relayClient.fetchEnvelopes(
         host: route.host,
         port: route.port,
@@ -35951,6 +34847,10 @@ class MessengerController extends ChangeNotifier {
             ? lanTimeout
             : const Duration(seconds: 2),
       );
+      if (!allowed() ||
+          _pinnedIdentityKeyForRoute(route) != expectedRelayKey) {
+        return null;
+      }
       for (final envelope in envelopes) {
         if (envelope.kind != 'pairing_announcement' ||
             envelope.payloadBase64 == null) {
@@ -35969,7 +34869,7 @@ class MessengerController extends ChangeNotifier {
   }
 
   List<PeerEndpoint> _internetPairingRoutesForIdentity(IdentityRecord me) {
-    return _diagnosticRelayRoutesForIdentity(me);
+    return _mailboxRoutes(me).routes;
   }
 
   List<PeerEndpoint> _candidateRoutesForContact(ContactRecord contact) {
@@ -36002,32 +34902,10 @@ class MessengerController extends ChangeNotifier {
     if (relay.length <= 1) {
       return routes;
     }
-    bool isPoor(PeerEndpoint endpoint) {
-      final score =
-          _snapshot.relayHealthScores[relayHealthEndpointKey(endpoint)];
-      return score != null &&
-          score.recentAttempts >= 5 &&
-          score.successRate < 0.3;
-    }
-
-    double rate(PeerEndpoint endpoint) {
-      final score =
-          _snapshot.relayHealthScores[relayHealthEndpointKey(endpoint)];
-      if (score == null || score.recentAttempts == 0) {
-        return 1.0; // optimistic for fresh endpoints
-      }
-      return score.successRate;
-    }
-
-    relay.sort((a, b) {
-      final aPoor = isPoor(a);
-      final bPoor = isPoor(b);
-      if (aPoor != bPoor) {
-        return aPoor ? 1 : -1;
-      }
-      return rate(b).compareTo(rate(a));
-    });
-    return [...nonRelay, ...relay];
+    return [
+      ...nonRelay,
+      ...DeliveryRoutes.rankRelays(relay, _snapshot.relayHealthScores),
+    ];
   }
 
   List<PeerEndpoint> _contactRelayRoutes() {
@@ -36685,6 +35563,9 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final previous = _peerLanDirect[peerDeviceId];
+    if (previous != null && _preferRecoveredCable(peerDeviceId, previous)) {
+      return;
+    }
     final hosts = addresses.cast<String>();
     final repeatedHost =
         previous != null &&
@@ -36811,6 +35692,7 @@ class MessengerController extends ChangeNotifier {
       // a successful authenticated PUT resets the failure streak.
       return;
     }
+    if (_switchFailedLanToCable(peerDeviceId, ep)) return;
     for (final host in ep.alternateHosts) {
       final available = await channel.probeReachable(host: host, port: ep.port);
       if (!current()) return;
@@ -36923,7 +35805,7 @@ class MessengerController extends ChangeNotifier {
         ),
       );
     }
-    routes.addAll(_diagnosticRelayRoutesForIdentity(me));
+    routes.addAll(_mailboxRoutes(me).routes);
     return dedupePeerEndpoints(routes);
   }
 
@@ -37433,6 +36315,10 @@ class MessengerController extends ChangeNotifier {
 
     final stores = <Future<void>>[];
     for (final route in _announcementRoutesForIdentity(me)) {
+      bool allowed() => route.kind != PeerRouteKind.relay ||
+          _mailboxRoutes(me).contains(route);
+      if (!current()) break;
+      if (!allowed()) continue;
       String? expectedRelayKey;
       try {
         expectedRelayKey = await _requireOperationalRelayPin(route);
@@ -37442,6 +36328,7 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (!current()) break;
+      if (!allowed()) continue;
       for (final mailboxId in mailboxIds) {
         _storeCallCount++;
         final announcement = RelayEnvelope(
@@ -37516,7 +36403,7 @@ class MessengerController extends ChangeNotifier {
         ),
       );
     }
-    routes.addAll(_diagnosticRelayRoutesForIdentity(me));
+    routes.addAll(_mailboxRoutes(me).routes);
     return dedupePeerEndpoints(routes);
   }
 
@@ -37529,7 +36416,7 @@ class MessengerController extends ChangeNotifier {
     if (me.lanAddresses.isNotEmpty) {
       parts.add('LAN ${me.lanAddresses.take(2).join(', ')}');
     }
-    final relayRoutes = _diagnosticRelayRoutesForIdentity(me);
+    final relayRoutes = _mailboxRoutes(me).routes;
     if (relayRoutes.isNotEmpty) {
       final relaySummary = relayRoutes
           .take(2)
@@ -41728,6 +40615,7 @@ class MessengerController extends ChangeNotifier {
 
   // Unsent settings from before an opt-out stay withdrawn after re-enabling.
   int _settingsShareEpoch = 0;
+  int _settingsConsentEpoch = 0;
   String? _lastSharedSettingsNotice;
 
   @visibleForTesting
@@ -42116,7 +41004,9 @@ class MessengerController extends ChangeNotifier {
     if (!_syncContactsAllowed) return _receivedSyncDelay;
     final report = _ownReach[device.deviceId];
     final now = _now().toUtc();
-    if (report == null || now.difference(report.$1) > RouteScore.reachWindow) {
+    if (report == null ||
+        report.$1.isAfter(now) ||
+        now.difference(report.$1) > RouteScore.reachWindow) {
       return _receivedSyncDelay;
     }
     final theirs = report.$2[contactId];
@@ -42131,11 +41021,12 @@ class MessengerController extends ChangeNotifier {
     final scores = <String, RouteScore>{
       me.deviceId: const RouteScore(heardAgo: Duration.zero),
       for (final other in ownDevices)
-        if (other.deviceId != device.deviceId)
+        if (other.deviceId != device.deviceId && other.deviceId != me.deviceId)
           if (_ownReach[other.deviceId] case final r?)
             if (r.$2[contactId] case final seconds?)
-              if (now.difference(r.$1) + Duration(seconds: seconds) <=
-                  RouteScore.reachWindow)
+              if (!r.$1.isAfter(now) &&
+                  now.difference(r.$1) + Duration(seconds: seconds) <=
+                      RouteScore.reachWindow)
                 other.deviceId: RouteScore(
                   heardAgo: now.difference(r.$1) + Duration(seconds: seconds),
                 ),
@@ -42267,6 +41158,7 @@ class MessengerController extends ChangeNotifier {
   // of the same identity keep the batch for the remaining linked devices.
   void _retireInboxAndSyncBatches() {
     _cold.retire();
+    _relayTiming.clear();
     _scheduledDispatches.clear();
     _scheduledPump = null;
     _plainMatrixInFlight.clear();
@@ -43561,6 +42453,7 @@ class MessengerController extends ChangeNotifier {
       return;
     }
     final epoch = _captureHistoryPeer(cert);
+    final settingsConsentEpoch = _settingsConsentEpoch;
     final historyGeneration = _historyCore.generation;
     final plaintext = await _crypto.decryptMessage(contact: sender, envelope: envelope);
     final decoded = jsonDecode(plaintext);
@@ -43619,7 +42512,12 @@ class MessengerController extends ChangeNotifier {
         continue;
       }
       if (event['type'] == 'settings') {
-        await _takeSharedSettings(sender, event, currentLink);
+        await _takeSharedSettings(
+          sender,
+          event,
+          currentLink,
+          settingsConsentEpoch,
+        );
         continue;
       }
       if (event['type'] == 'reach') {
@@ -44010,178 +42908,9 @@ class MessengerController extends ChangeNotifier {
       await _saveSnapshotSilently(notify: true);
       return;
     }
-    final me = identity;
-    // Revocations only ever add up: a device revoked here stays revoked
-    // whatever a later list says.
-    final revoked = merged;
-    final updatedAnchor = current.copyWith(
-      accountKeyBase64: update.accountKeyBase64,
-      accountDeviceListVersion: list.version,
-      accountRevokedDeviceIds: revoked.toList(),
-      deviceName: list.deviceFor(current.deviceId)?.name,
+    await _installLinkedDevices(
+      generation, current, update.accountKeyBase64, list, merged,
     );
-    final contacts = <ContactRecord>[
-      for (final contact in _snapshot.contacts)
-        if (contact.deviceId == current.deviceId)
-          updatedAnchor
-        // A device no longer in the list (revoked) goes.
-        else if (contact.accountAnchorDeviceId != current.deviceId ||
-            (list.deviceFor(contact.deviceId) != null &&
-                !revoked.contains(contact.deviceId)))
-          contact,
-    ];
-    final added = <DeviceCert>[];
-    final joinedChats = <String>[];
-    final mine = accountDevices;
-    for (final cert in list.devices) {
-      if (cert.deviceId == current.deviceId ||
-          cert.deviceId == me?.deviceId ||
-          // One of this account's own devices is never someone else's.
-          mine?.deviceFor(cert.deviceId) != null ||
-          revoked.contains(cert.deviceId)) {
-        continue;
-      }
-      final index = contacts.indexWhere((c) => c.deviceId == cert.deviceId);
-      // A separate contact with that device id is left alone, unless it
-      // has the very keys the device proved with its own signature in the
-      // list: then it is the same device, now known as this person's
-      // (chats join below).
-      var absorbed = false;
-      if (index >= 0 &&
-          contacts[index].accountAnchorDeviceId != current.deviceId) {
-        final other = contacts[index];
-        // Only a live, accepted contact that is not known as part of any
-        // other account (a device's proof never expires, so an account it
-        // left must not be able to take it back).
-        if (other.ownDevice ||
-            other.isLinkedDevice ||
-            other.isArchived ||
-            other.pairingState != ContactPairingState.accepted ||
-            (other.accountKeyBase64 != null &&
-                other.accountKeyBase64 != update.accountKeyBase64) ||
-            linkedDevicesOf(other.deviceId).isNotEmpty ||
-            other.publicKeyBase64 != cert.encryptionKeyBase64 ||
-            other.signingPublicKeyBase64 != cert.signingKeyBase64) {
-          continue;
-        }
-        absorbed = true;
-      }
-      final record = _linkedDeviceRecord(
-        updatedAnchor,
-        cert,
-        existing: index >= 0 ? contacts[index] : null,
-      );
-      if (record == null) continue;
-      if (index >= 0) {
-        contacts[index] = record;
-      } else {
-        contacts.add(record);
-        added.add(cert);
-      }
-      if (absorbed) joinedChats.add(cert.deviceId);
-    }
-    _snapshot = _snapshot.copyWith(contacts: contacts);
-    for (final device in joinedChats) {
-      _joinChats(device, into: current.deviceId);
-      setStatus(
-        '${current.alias} now shows one chat for their devices; one of '
-        'them was a separate contact.',
-      );
-    }
-    await _saveSnapshotSilently(notify: true);
-    for (final cert in added) {
-      setStatus('${current.alias} added a device: ${cert.name}.');
-    }
-  }
-
-  /// Moves the direct chat with [fromPeer] into the one with [into]: every
-  /// message once, in time order, with the newer read mark kept.
-  void _joinChats(String fromPeer, {required String into}) {
-    final from = _snapshot.conversations
-        .where(
-          (c) =>
-              c.kind == ConversationKind.direct && c.peerDeviceId == fromPeer,
-        )
-        .firstOrNull;
-    if (from == null) return;
-    final target = _conversationFor(into);
-    final known = {for (final m in target.messages) m.id};
-    final messages = [
-      ...target.messages,
-      for (final m in from.messages)
-        if (known.add(m.id)) m,
-    ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
-    final read = [target.lastReadAt, from.lastReadAt].nonNulls.fold<DateTime?>(
-      null,
-      (a, b) => a == null || b.isAfter(a) ? b : a,
-    );
-    final joined = target.copyWith(messages: messages, lastReadAt: read);
-    _snapshot = _snapshot.copyWith(
-      conversations: [
-        for (final c in _snapshot.conversations)
-          if (c.kind == ConversationKind.direct && c.peerDeviceId == fromPeer)
-            ...const <ConversationRecord>[]
-          else if (c.kind == ConversationKind.direct && c.peerDeviceId == into)
-            joined
-          else
-            c,
-        if (!_snapshot.conversations.any(
-          (c) => c.kind == ConversationKind.direct && c.peerDeviceId == into,
-        ))
-          joined,
-      ],
-    );
-    _markConversationMutationForBatch();
-  }
-
-  /// A hidden record for [cert], another device of [anchor]'s account: the
-  /// contact's settings, with the device's own keys and nothing yet known
-  /// about how to reach it.
-  ContactRecord? _linkedDeviceRecord(
-    ContactRecord anchor,
-    DeviceCert cert, {
-    ContactRecord? existing,
-  }) {
-    // Only what is the person's, plus the device's own keys; nothing about
-    // trust, verification, pairing or reachability is carried over.
-    final anchorJson = anchor.toJson();
-    final json = <String, dynamic>{
-      'accountId': anchor.accountId,
-      'deviceId': cert.deviceId,
-      'alias': anchor.alias,
-      'displayName': anchor.displayName,
-      'bio': anchor.bio,
-      'relayCapable': false,
-      'publicKeyBase64': cert.encryptionKeyBase64,
-      'signingPublicKeyBase64': cert.signingKeyBase64,
-      if (cert.irohEndpointId != null) 'irohEndpointId': cert.irohEndpointId,
-      'routeHints': existing?.toJson()['routeHints'] ?? const <Object>[],
-      'safetyNumber': '',
-      'trustedAt':
-          existing?.trustedAt.toUtc().toIso8601String() ??
-          _now().toUtc().toIso8601String(),
-      'pairingState': ContactPairingState.accepted.name,
-      if (anchorJson['routing'] != null) 'routing': anchorJson['routing'],
-      'accountAnchorDeviceId': anchor.deviceId,
-      'accountKey': anchor.accountKeyBase64,
-      'deviceName': cert.name,
-      if (existing != null) ...{
-        if (existing.toJson()['capabilities'] != null)
-          'capabilities': existing.toJson()['capabilities'],
-        if (existing.toJson()['featureCapabilities'] != null)
-          'featureCapabilities': existing.toJson()['featureCapabilities'],
-        'featureCapabilityVersion': existing.featureCapabilityVersion,
-        if (existing.toJson()['carrierAddresses'] != null)
-          'carrierAddresses': existing.toJson()['carrierAddresses'],
-        if (existing.toJson()['siblingsHeardAt'] != null)
-          'siblingsHeardAt': existing.toJson()['siblingsHeardAt'],
-      },
-    };
-    try {
-      return ContactRecord.fromJson(json);
-    } catch (_) {
-      return null;
-    }
   }
 
   void _advertiseProfileToContacts({bool withdrawing = false}) {
@@ -45206,11 +43935,8 @@ class MessengerController extends ChangeNotifier {
     return 'Waiting for $total member(s)';
   }
 
-  int _unreadCountForConversation(ConversationRecord conversation) {
-    return conversation.messages.where((message) {
-      return _isUnreadMessageInConversation(conversation, message);
-    }).length;
-  }
+  int _unreadCountForConversation(ConversationRecord conversation) =>
+      _chatPreviews.unread(this, conversation);
 
   bool _isUnreadMessageInConversation(
     ConversationRecord conversation,
@@ -45766,7 +44492,7 @@ class MessengerController extends ChangeNotifier {
     _profileScope?.dispose();
     _profileScope = null;
     _pausedSavedIntents = null;
-    _chatPreviews = Expando<_ChatPreview>();
+    _chatPreviews = _ChatPreviews();
     _textRetryRows = Expando<List<ChatMessage>>();
     _historyIds.clear();
     _historyTimes.clear();
@@ -46095,6 +44821,7 @@ class _OutboundAttachmentState with _AttachmentPause {
   final String sourcePath;
   final TransferSourceKind sourceKind;
   final AttachmentDescriptor descriptor;
+  late final blockHeader = AttachmentBlockHeader(descriptor);
   final bool requiresLan;
   final bool lanOnly;
   final bool promoted;
@@ -46476,6 +45203,7 @@ class _InboundAttachmentState with _AttachmentPause {
   String get chatId => _chatDeviceId ?? peerDeviceId;
   bool get fromOwnDevice => _chatDeviceId != null;
   final AttachmentDescriptor descriptor;
+  late final blockHeader = AttachmentBlockHeader(descriptor);
   final AttachmentCheckpoints checkpoints;
   VerifiedBlocks get received => checkpoints.received;
   String? partialPath;
@@ -46591,7 +45319,7 @@ class _InboundAttachmentState with _AttachmentPause {
   DateTime? nextRetryAt;
 
   /// Indices we've asked the sender for and not yet received. Used to keep
-  /// up to `MessengerController._inboundChunkWindow` requests outstanding
+  /// up to [AttachmentPolicy.windowFor] requests outstanding
   /// so a slow path doesn't serialize on per-chunk RTT.
   final Set<int> requestedInFlight = <int>{};
 
@@ -46649,515 +45377,6 @@ class _RelayProtocolRefreshResult {
   final int checkedRoutes;
   final int availableRoutes;
   final List<PeerEndpoint> addedRoutes;
-}
-
-typedef _RelayAttemptCallback =
-    void Function({
-      required String host,
-      required int port,
-      required PeerRouteProtocol protocol,
-      required bool success,
-      Duration? latency,
-      required DateTime at,
-    });
-
-/// Wraps a [RelayClient] and records the outcome of every call so the
-/// controller can maintain a [RelayHealthScore] per endpoint without
-/// touching the eight individual call sites.
-/// The relay client wrapper that waits out rate limits, for tests: the
-/// client, and until when a relay is left alone.
-@visibleForTesting
-({RelayClient client, DateTime? Function(String, int, [String?]) pausedUntil})
-scoringRelayClientForTesting(RelayClient inner, DateTime Function() now) {
-  final client = _ScoringRelayClient(
-    inner: inner,
-    onAttempt:
-        ({
-          required String host,
-          required int port,
-          required PeerRouteProtocol protocol,
-          required bool success,
-          Duration? latency,
-          required DateTime at,
-        }) {},
-    nowProvider: now,
-  );
-  return (client: client, pausedUntil: client.rateLimitedUntil);
-}
-
-class _ScoringRelayClient implements RelayClient {
-  _ScoringRelayClient({
-    required this.inner,
-    required this.onAttempt,
-    required this.nowProvider,
-  });
-
-  @override
-  Future<String> register({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String expectedIdentityPublicKeyBase64,
-    required List<int> accountSecret,
-    String? invite,
-    String? password,
-    bool Function()? stillAllowed,
-    Duration timeout = const Duration(seconds: 8),
-  }) => inner.register(
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-    accountSecret: accountSecret,
-    invite: invite,
-    password: password,
-    timeout: timeout,
-  );
-
-  @override
-  bool supportsSubscribe({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    String? expectedIdentityPublicKeyBase64,
-  }) => inner.supportsSubscribe(
-    host: host,
-    port: port,
-    protocol: protocol,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Stream<RelayFetchBatch> subscribeEnvelopes({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String recipientDeviceId,
-    int limit = 64,
-    Duration leaseFor = const Duration(seconds: 60),
-    Duration timeout = const Duration(seconds: 8),
-    Duration heartbeat = const Duration(seconds: 30),
-    String? expectedIdentityPublicKeyBase64,
-  }) => inner.subscribeEnvelopes(
-    host: host,
-    port: port,
-    protocol: protocol,
-    recipientDeviceId: recipientDeviceId,
-    limit: limit,
-    leaseFor: leaseFor,
-    timeout: timeout,
-    heartbeat: heartbeat,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  final RelayClient inner;
-  final _RelayAttemptCallback onAttempt;
-  final DateTime Function() nowProvider;
-
-  /// Relays that answered "rate limit exceeded" (by their pinned identity,
-  /// so every address of one relay pauses together; by host and port when
-  /// none is pinned, so unrelated relays behind one tunnel host do not):
-  /// until when nothing more is sent to them, and how long the last wait
-  /// was. Asking again at once would only count more violations (and a
-  /// relay bans a peer after a few); many users share one address behind
-  /// a carrier's NAT.
-  final Map<String, ({DateTime until, Duration wait})> _rateLimited = {};
-
-  static const _firstRateLimitWait = Duration(seconds: 30);
-  static const _longestRateLimitWait = Duration(minutes: 2);
-
-  /// The key each address was last used under (its relay's identity).
-  final Map<String, String> _pauseKeys = {};
-
-  String _pauseKey(String host, int port, String? identity) {
-    final address = '$host:$port';
-    if (identity == null || identity.isEmpty) {
-      return _pauseKeys[address] ?? address;
-    }
-    if (_pauseKeys.length >= 256 && !_pauseKeys.containsKey(address)) {
-      _pauseKeys.remove(_pauseKeys.keys.first);
-    }
-    return _pauseKeys[address] = 'id:$identity';
-  }
-
-  /// Until when the relay at [host]:[port] is left alone, or null. A wait
-  /// longer than the longest one means the clock went back: it is over.
-  DateTime? rateLimitedUntil(String host, int port, [String? identity]) {
-    return _limitedUntil(_pauseKey(host, port, identity));
-  }
-
-  DateTime? _limitedUntil(String key) {
-    final limited = _rateLimited[key];
-    if (limited == null) return null;
-    final now = nowProvider();
-    if (!now.isBefore(limited.until)) return null;
-    if (limited.until.difference(now) > _longestRateLimitWait) {
-      _rateLimited.remove(key);
-      return null;
-    }
-    return limited.until;
-  }
-
-  Future<T> _track<T>({
-    required String host,
-    required int port,
-    required PeerRouteProtocol protocol,
-    required Future<T> Function() action,
-    String? identity,
-    bool provisionalHealth = false,
-  }) async {
-    // An installer candidate cannot replace the address's known identity
-    // or bypass its pause. Its own identity may already be paused elsewhere.
-    final key = provisionalHealth && identity != null
-        ? 'id:$identity'
-        : _pauseKey(host, port, identity);
-    final until =
-        _limitedUntil(key) ??
-        (provisionalHealth ? rateLimitedUntil(host, port) : null);
-    if (until != null) {
-      throw StateError(
-        'Relay $host waits out its rate limit (until '
-        '${until.toUtc().toIso8601String()}).',
-      );
-    }
-    final stopwatch = Stopwatch()..start();
-    try {
-      final result = await action();
-      stopwatch.stop();
-      if (provisionalHealth) return result;
-      _rateLimited.remove(key);
-      onAttempt(
-        host: host,
-        port: port,
-        protocol: protocol,
-        success: true,
-        latency: stopwatch.elapsed,
-        at: nowProvider(),
-      );
-      return result;
-    } catch (error) {
-      stopwatch.stop();
-      final last = _rateLimited[key];
-      // Each time again, twice as long (up to two minutes); requests that
-      // were already on their way when the first refusal came do not
-      // count again.
-      if ('$error'.contains('rate limit exceeded') &&
-          (last == null || !nowProvider().isBefore(last.until))) {
-        final wait = last == null
-            ? _firstRateLimitWait
-            : (last.wait * 2 > _longestRateLimitWait
-                  ? _longestRateLimitWait
-                  : last.wait * 2);
-        _rateLimited[key] = (until: nowProvider().add(wait), wait: wait);
-      }
-      if (provisionalHealth) rethrow;
-      onAttempt(
-        host: host,
-        port: port,
-        protocol: protocol,
-        success: false,
-        latency: null,
-        at: nowProvider(),
-      );
-      rethrow;
-    }
-  }
-
-  @override
-  Future<Duration> probe({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    Duration timeout = const Duration(seconds: 4),
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.probe(
-        host: host,
-        port: port,
-        protocol: protocol,
-        timeout: timeout,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<Set<String>> hasBlobs({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required List<String> hashes,
-    required String secret,
-    Duration timeout = const Duration(seconds: 6),
-    String? expectedIdentityPublicKeyBase64,
-    bool Function()? stillAllowed,
-  }) => inner.hasBlobs(
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hashes: hashes,
-    secret: secret,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Future<Set<String>> deleteBlobs({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required List<String> hashes,
-    Duration timeout = const Duration(seconds: 6),
-    String? expectedIdentityPublicKeyBase64,
-    bool Function()? stillAllowed,
-  }) => inner.deleteBlobs(
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hashes: hashes,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Future<bool> putBlob({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String hash,
-    required Uint8List bytes,
-    required String secret,
-    void Function(int)? onExpiry,
-    Duration ttl = const Duration(hours: 24),
-    Duration timeout = const Duration(seconds: 10),
-    String? expectedIdentityPublicKeyBase64,
-    bool Function()? stillAllowed,
-  }) => inner.putBlob(
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hash: hash,
-    bytes: bytes,
-    secret: secret,
-    onExpiry: onExpiry,
-    ttl: ttl,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Future<Uint8List> getBlob({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String hash,
-    required int size,
-    required String secret,
-    Duration timeout = const Duration(seconds: 10),
-    String? expectedIdentityPublicKeyBase64,
-    Future<void>? cancelled,
-    bool Function()? stillAllowed,
-  }) => inner.getBlob(
-    cancelled: cancelled,
-    stillAllowed: stillAllowed,
-    host: host,
-    port: port,
-    protocol: protocol,
-    hash: hash,
-    size: size,
-    secret: secret,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Future<bool> storeEnvelope({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String recipientDeviceId,
-    required RelayEnvelope envelope,
-    Duration timeout = const Duration(seconds: 4),
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.storeEnvelope(
-        host: host,
-        port: port,
-        protocol: protocol,
-        recipientDeviceId: recipientDeviceId,
-        envelope: envelope,
-        timeout: timeout,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<List<RelayEnvelope>> fetchEnvelopes({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String recipientDeviceId,
-    int limit = 64,
-    Duration timeout = const Duration(seconds: 4),
-    Duration waitFor = Duration.zero,
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.fetchEnvelopes(
-        host: host,
-        port: port,
-        protocol: protocol,
-        recipientDeviceId: recipientDeviceId,
-        limit: limit,
-        timeout: timeout,
-        waitFor: waitFor,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<RelayFetchBatch> fetchLeasedEnvelopes({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String recipientDeviceId,
-    int limit = 64,
-    Duration timeout = const Duration(seconds: 4),
-    Duration waitFor = Duration.zero,
-    Duration leaseFor = const Duration(seconds: 60),
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.fetchLeasedEnvelopes(
-        host: host,
-        port: port,
-        protocol: protocol,
-        recipientDeviceId: recipientDeviceId,
-        limit: limit,
-        timeout: timeout,
-        waitFor: waitFor,
-        leaseFor: leaseFor,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<String?> mailboxVouch({
-    required String host,
-    required int port,
-    required String recipientDeviceId,
-    required String expectedSigningKeyBase64,
-    Duration timeout = const Duration(seconds: 4),
-    required String expectedIdentityPublicKeyBase64,
-  }) => inner.mailboxVouch(
-    host: host,
-    port: port,
-    recipientDeviceId: recipientDeviceId,
-    expectedSigningKeyBase64: expectedSigningKeyBase64,
-    timeout: timeout,
-    expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-  );
-
-  @override
-  Future<void> acknowledgeLease({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    required String recipientDeviceId,
-    required String leaseId,
-    Duration timeout = const Duration(seconds: 4),
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.acknowledgeLease(
-        host: host,
-        port: port,
-        protocol: protocol,
-        recipientDeviceId: recipientDeviceId,
-        leaseId: leaseId,
-        timeout: timeout,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<bool> health({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    Duration timeout = const Duration(seconds: 4),
-    String? expectedIdentityPublicKeyBase64,
-  }) {
-    return _track(
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.health(
-        host: host,
-        port: port,
-        protocol: protocol,
-        timeout: timeout,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
-
-  @override
-  Future<RelayHealthInfo> inspectHealth({
-    required String host,
-    required int port,
-    PeerRouteProtocol protocol = PeerRouteProtocol.tcp,
-    Duration timeout = const Duration(seconds: 4),
-    String? expectedIdentityPublicKeyBase64,
-    void Function(void Function())? stageHealth,
-  }) {
-    return _track(
-      provisionalHealth: stageHealth != null,
-      identity: expectedIdentityPublicKeyBase64,
-      host: host,
-      port: port,
-      protocol: protocol,
-      action: () => inner.inspectHealth(
-        stageHealth: stageHealth,
-        host: host,
-        port: port,
-        protocol: protocol,
-        timeout: timeout,
-        expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
-      ),
-    );
-  }
 }
 
 /// Sliding anti-replay window for lossy call audio. It accepts a small amount

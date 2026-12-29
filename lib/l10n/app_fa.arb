@@ -1729,6 +1729,7 @@
   "telegramPermEditOutgoing": "تغییر آنچه می‌فرستید",
   "telegramPermCommands": "افزودن دستورها",
   "telegramDownloads": "دانلودها",
+  "telegramComments": "دیدگاه‌ها",
   "telegramUnreadMentions": "اشاره‌ها و پاسخ‌های خوانده‌نشده",
   "telegramUnreadReactions": "واکنش‌های خوانده‌نشده",
   "telegramMarkUnread": "علامت‌گذاری به‌عنوان خوانده‌نشده",

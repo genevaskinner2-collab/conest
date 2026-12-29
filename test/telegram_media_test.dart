@@ -321,6 +321,76 @@ void main() {
       expect(target.copyWith(content: content).content.file, isNull);
     });
 
+    test(
+      'M30 videos require a valid MP4 in the active files directory',
+      () async {
+        final file = await _video([..._ftyp, ..._mdat, ..._movie()]);
+        final foreign = await _video([..._ftyp, ..._mdat, ..._movie()]);
+        final root = file.parent.path;
+        expect(
+          await TelegramVideo.download(root, file.path, () => true),
+          await file.resolveSymbolicLinks(),
+        );
+        expect(
+          await TelegramVideo.download(root, foreign.path, () => true),
+          isNull,
+        );
+        var turns = 0;
+        expect(
+          await TelegramVideo.download(root, file.path, () => ++turns < 3),
+          isNull,
+        );
+        expect(turns, 3);
+        await file.writeAsBytes(_ftyp);
+        expect(
+          await TelegramVideo.download(root, file.path, () => true),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'M30 protected video has a local-only path with an internal viewer',
+      () async {
+        engine.emit({
+          '@type': 'updateMessageContent',
+          'chat_id': 2,
+          'message_id': 8,
+          'new_content': {
+            '@type': 'messageVideo',
+            'video': {
+              'file_name': 'clip.mp4',
+              'video': {
+                'id': 42,
+                'size': 3000,
+                'local': {
+                  'is_downloading_completed': true,
+                  'path': '/fixtures/clip.mp4',
+                },
+              },
+            },
+          },
+        });
+        await Future<void>.delayed(Duration.zero);
+        final chat = client.chats[2]!..hasProtectedContent = true;
+        final row = client.messagesOf(2).single;
+        expect(chat.access(row).fetch, isFalse);
+        final internal = chat.access(row, videoViewer: true);
+        expect(internal.fetch, isTrue);
+        expect(internal.external, isFalse);
+        expect(internal.forward, isFalse);
+        expect(internal.copy, isFalse);
+        await client.videoOpened(row);
+        final opened = engine.requests.where(
+          (r) => r['@type'] == 'openMessageContent',
+        );
+        expect(opened.single['message_id'], 8);
+        await client.logOut();
+        await client.videoOpened(row);
+        expect(opened.length, 1);
+      },
+    );
+
     test('photo open receipts require a current downloaded message', () async {
       Iterable<Map<String, Object?>> opened() =>
           engine.requests.where((r) => r['@type'] == 'openMessageContent');

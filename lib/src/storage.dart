@@ -360,12 +360,14 @@ class VaultStore {
     this.enableSavedDeletionTrial = false,
     this.enrollFreshSavedProfiles = false,
     this.requiredSavedReceipt,
+    SavedRecoverySession? savedRecovery,
     this.enableProviderReservationTrial = false,
     this.requiredProviderReceipt,
     FlutterSecureStorage? secureStorage,
     Future<File> Function()? vaultFileProvider,
     VaultKeyProvider? keyProvider,
   }) : _vaultFileProvider = vaultFileProvider,
+       _savedRecovery = savedRecovery ?? SavedRecoverySession(),
        _keyProvider =
            keyProvider ??
            SecureStorageVaultKeyProvider(secureStorage: secureStorage);
@@ -386,7 +388,7 @@ class VaultStore {
   _SavedIndex? _savedIndex;
   _SavedIndex? _storedSavedIndex;
   _SavedIndex? _joiningSavedFrom;
-  Set<String>? _unmatchedSavedMarkers;
+  final SavedRecoverySession _savedRecovery;
   bool _savedLocked = false;
   int? _savedProfile;
   String? _checkedVaultPath;
@@ -1047,7 +1049,7 @@ class VaultStore {
     await _deleteTree(Directory('${file.path}.saved-bound'));
     await _keyProvider.clear();
     _savedIndex = _storedSavedIndex = _joiningSavedFrom = null;
-    _unmatchedSavedMarkers = null;
+    _savedRecovery._reset(file);
     _savedLocked = false;
     _savedProfile = null;
     _checkedVaultPath = null;

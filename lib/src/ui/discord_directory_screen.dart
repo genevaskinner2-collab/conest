@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import 'network_chat_sources.dart' show NetworkChat;
 import 'route_visibility.dart';
 
 part 'discord_offline_servers.dart';
+part 'discord_picture.dart';
 
 /// An ordinary Discord-only session opens on its server list. The account
 /// key retires search state and nested views on every selection, even A→B→A.
@@ -167,6 +169,7 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
     DiscordAccount account,
     Object selection, [
     DiscordSavedLogin? saved,
+    bool? replacementLinks,
   ]) async {
     if (_reviewing ||
         !widget.visible() ||
@@ -189,8 +192,28 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
           !identical(widget.controller.discord.oauth, account)) {
         return;
       }
+      Future<void> open(Uri uri) async {
+        if (!mounted ||
+            !widget.visible() ||
+            !account.canConnect() ||
+            !identical(widget.controller.discord.oauth, account)) {
+          throw DiscordSignInError.cancelled;
+        }
+        await widget.controller.openExternalUrl(uri);
+      }
+
       if (saved != null) {
-        await account.resume(selection, saved, acceptedRisk: consent);
+        if (replacementLinks == null) {
+          await account.resume(selection, saved, acceptedRisk: consent);
+        } else {
+          await account.reauthorize(
+            selection,
+            saved,
+            acceptedRisk: consent,
+            includeConnections: replacementLinks,
+            open: open,
+          );
+        }
         return;
       }
       await account.connect(
@@ -199,12 +222,7 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
         owner: selection,
         acceptedRisk: consent,
         includeConnections: links,
-        open: (uri) async {
-          if (!mounted || !widget.visible() || !account.canConnect()) {
-            throw DiscordSignInError.cancelled;
-          }
-          await widget.controller.openExternalUrl(uri);
-        },
+        open: open,
       );
     } finally {
       if (mounted) {
@@ -230,6 +248,13 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
     }
 
     final switching = account.busy || _reviewing || !account.canConnect();
+    Widget replacement(DiscordSavedLogin saved) => _ReplaceLogin(
+      key: ValueKey((selection, saved)),
+      saved: saved,
+      request: switching
+          ? null
+          : (links) => _connect(account, selection, saved, links),
+    );
     void changeAccount(DiscordDirectory? target) {
       if (switching ||
           !widget.visible() ||
@@ -280,7 +305,22 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
           ],
           if (!DiscordDirectory.available)
             const Text('Update the app to use Discord account sign-in.')
-          else if (directory != null) ...[
+          else if (account.replacementOwner case final attempt?) ...[
+            const LinearProgressIndicator(),
+            if (account.committing)
+              const Text('Updating saved sign-in…')
+            else ...[
+              const Text(
+                'Finish sign-in in your browser and return to Conest.',
+              ),
+              TextButton(
+                onPressed: () {
+                  if (widget.visible()) account.cancelReplacement(attempt);
+                },
+                child: Text(l10n.actionCancel),
+              ),
+            ],
+          ] else if (directory != null) ...[
             Text(l10n.discordSignedInAs(directory.displayName)),
             Text('@${directory.username}'),
             if (account.remembered)
@@ -334,6 +374,9 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
                 ),
               ],
             ),
+            if (DiscordDirectory.features.reauthorize &&
+                account.savedLogin != null)
+              replacement(account.savedLogin!),
             Text(
               'To revoke the grant, remove the application in Discord’s Authorized Apps.',
               style: theme.textTheme.bodySmall,
@@ -382,6 +425,7 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
                         },
                 ),
               ),
+              if (DiscordDirectory.features.reauthorize) replacement(saved),
               if (saved.hasServers)
                 _OfflineActions(
                   controller: widget.controller,
@@ -475,6 +519,58 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
   }
 }
 
+class _ReplaceLogin extends StatefulWidget {
+  const _ReplaceLogin({
+    required super.key,
+    required this.saved,
+    required this.request,
+  });
+  final DiscordSavedLogin saved;
+  final ValueChanged<bool>? request;
+
+  @override
+  State<_ReplaceLogin> createState() => _ReplaceLoginState();
+}
+
+class _ReplaceLoginState extends State<_ReplaceLogin> {
+  late bool _links = widget.saved.connections;
+
+  @override
+  Widget build(BuildContext context) {
+    final saved = widget.saved;
+    final request = widget.request;
+    return ExpansionTile(
+      key: ValueKey('discord-replace-${saved.userId}'),
+      tilePadding: EdgeInsets.zero,
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      title: const Text('Sign in again or change access'),
+      children: [
+        Text(
+          'Use @${saved.username} with application ${saved.applicationId}. This replaces the saved sign-in for that Discord account and keeps your offline list.',
+        ),
+        CheckboxListTile(
+          key: ValueKey('discord-replace-links-${saved.userId}'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Allow viewing linked accounts'),
+          subtitle: const Text(
+            'Includes hidden accounts, activity sharing and friend sync settings.',
+          ),
+          value: _links,
+          onChanged: request == null
+              ? null
+              : (value) => setState(() => _links = value ?? false),
+        ),
+        FilledButton.tonalIcon(
+          key: ValueKey('discord-replace-browser-${saved.userId}'),
+          icon: const Icon(Icons.open_in_browser),
+          label: const Text('Continue in browser'),
+          onPressed: request == null ? null : () => request(_links),
+        ),
+      ],
+    );
+  }
+}
+
 class _DirectoryScreen extends StatefulWidget {
   const _DirectoryScreen(
     this.controller,
@@ -526,6 +622,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   String _search = '';
   bool _managed = false;
   bool _favoritesOnly = false;
+  DiscordServerOrder _order = DiscordServerOrder.name;
+  DiscordServerGroup _group = DiscordServerGroup.any;
+  Object? _lastQuery;
+  List<DiscordGuild> _rows = const [];
   DiscordPrivilege? _privilege;
   bool _switching = false;
   DiscordGuild? _selected;
@@ -678,7 +778,11 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     }
   }
 
-  Future<void> _details(DiscordDirectory directory, DiscordGuild guild) async {
+  Future<void> _details(
+    DiscordDirectory directory,
+    DiscordGuild guild, {
+    bool refresh = false,
+  }) async {
     if (!_visible ||
         !identical(directory, widget.account.directory) ||
         widget.account.busy) {
@@ -689,8 +793,15 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
       _membership = null;
       _openFailed = false;
     });
-    final result = await widget.account.membership(directory, guild);
-    if (_current && identical(guild, _selected) && result != null) {
+    final result = await widget.account.membership(
+      directory,
+      guild,
+      refresh: refresh,
+    );
+    if (_current &&
+        identical(directory, widget.account.directory) &&
+        identical(guild, _selected) &&
+        result != null) {
       setState(() => _membership = result);
     }
   }
@@ -784,7 +895,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                         } else if (guild == null) {
                           account.refresh(data);
                         } else {
-                          _details(data, guild);
+                          _details(data, guild, refresh: true);
                         }
                       },
               ),
@@ -817,17 +928,74 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     },
   );
 
+  String _orderLabel(DiscordServerOrder value) => switch (value) {
+    DiscordServerOrder.name => 'Server name',
+    DiscordServerOrder.newest => 'Newest servers',
+    DiscordServerOrder.members => 'Most members',
+    DiscordServerOrder.online => 'Most online',
+  };
+
+  String _groupLabel(DiscordServerGroup value) => switch (value) {
+    DiscordServerGroup.any => 'All servers',
+    DiscordServerGroup.owner => 'Servers I own',
+    DiscordServerGroup.administrator => 'Administrator or owner',
+    DiscordServerGroup.community => 'Community servers',
+    DiscordServerGroup.verified => 'Verified servers',
+  };
+
+  Widget _serverOptions(DiscordDirectory data) => PopupMenuButton<Object>(
+    key: const ValueKey('discord-server-options'),
+    tooltip: 'Sort and filter servers',
+    icon: const Icon(Icons.sort),
+    onSelected: (value) {
+      if (!_visible || !identical(widget.account.directory, data)) return;
+      setState(() {
+        if (value is DiscordServerOrder) _order = value;
+        if (value is DiscordServerGroup) _group = value;
+      });
+    },
+    itemBuilder: (_) => [
+      for (final value in DiscordServerOrder.values)
+        CheckedPopupMenuItem<Object>(
+          value: value,
+          checked: value == _order,
+          child: Text(_orderLabel(value)),
+        ),
+      const PopupMenuDivider(),
+      for (final value in DiscordServerGroup.values)
+        CheckedPopupMenuItem<Object>(
+          value: value,
+          checked: value == _group,
+          child: Text(_groupLabel(value)),
+        ),
+    ],
+  );
+
   Widget _list(DiscordDirectory data) {
     final favorites = widget.account.favorites;
-    final rows = (favorites?.ordered ?? data.guilds)
-        .where(
-          (g) =>
-              (!_favoritesOnly || favorites?.contains(g) == true) &&
-              (!_managed || g.role != DiscordRole.member) &&
-              (_privilege == null || g.privileges.contains(_privilege)) &&
-              g.matches(_search),
-        )
-        .toList(growable: false);
+    final query = (
+      data,
+      favorites,
+      _managed,
+      _favoritesOnly,
+      _order,
+      _group,
+      _search,
+      _privilege,
+    );
+    if (_lastQuery != query) {
+      _rows = data.findServers(
+        favorites: favorites,
+        text: _search,
+        managed: _managed,
+        favoritesOnly: _favoritesOnly,
+        privilege: _privilege,
+        group: _group,
+        order: _order,
+      );
+      _lastQuery = query;
+    }
+    final rows = _rows;
     return ListView.builder(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       itemCount: rows.isEmpty ? 2 : rows.length + 1,
@@ -849,18 +1017,34 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
               const SizedBox(height: 14),
               TextField(
                 key: const ValueKey('discord-oauth-search'),
+                enableSuggestions: false,
+                autocorrect: false,
                 controller: _query,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Find a server by name or ID',
-                  prefixIcon: Icon(Icons.search),
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: DiscordDirectory.features.serverQuery
+                      ? _serverOptions(data)
+                      : null,
                 ),
-                onChanged: (s) =>
-                    setState(() => _search = s.trim().toLowerCase()),
+                onChanged: (s) => setState(() => _search = s),
               ),
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
+                  if (_order != DiscordServerOrder.name)
+                    InputChip(
+                      label: Text(_orderLabel(_order)),
+                      onDeleted: () =>
+                          setState(() => _order = DiscordServerOrder.name),
+                    ),
+                  if (_group != DiscordServerGroup.any)
+                    InputChip(
+                      label: Text(_groupLabel(_group)),
+                      onDeleted: () =>
+                          setState(() => _group = DiscordServerGroup.any),
+                    ),
                   if (favorites != null &&
                       (favorites.ids.isNotEmpty || _favoritesOnly))
                     FilterChip(
@@ -992,6 +1176,17 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           'User ID · ${data.userId}',
           key: PageStorageKey((widget.owner, 'discord-oauth-profile-id')),
         ),
+        if (data.avatarPath != null)
+          _Picture(
+            key: ObjectKey(data),
+            account: widget.account,
+            owner: widget.owner,
+            directory: data,
+            visible: () =>
+                _visible &&
+                _selected == null &&
+                _page == _DirectoryPage.servers,
+          ),
         if (widget.account.canReviewAccess)
           TextButton.icon(
             key: const ValueKey('discord-oauth-access'),
@@ -1239,6 +1434,15 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         Text(guild.name, style: Theme.of(context).textTheme.titleLarge),
         SelectableText(guild.id),
         Text(_caption(guild)),
+        if (guild.iconPath != null)
+          _Picture(
+            key: ObjectKey(guild),
+            account: widget.account,
+            owner: widget.owner,
+            directory: widget.account.directory!,
+            guild: guild,
+            visible: () => _visible && identical(guild, _selected),
+          ),
         if (guild.created case final created?)
           Text('Created · ${date(created.toLocal())}'),
         if (guild.verified) const Text('Verified server'),
@@ -1259,6 +1463,9 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         if (membership != null) ...[
           const Divider(height: 32),
           Text('My membership', style: Theme.of(context).textTheme.titleMedium),
+          Text(
+            'Checked · ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(membership.checkedAt.toLocal()))}',
+          ),
           if (membership.nickname case final nick?) Text('Nickname · $nick'),
           Text('Roles · ${membership.roleCount}'),
           if (membership.joined case final join?)

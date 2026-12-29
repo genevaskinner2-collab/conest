@@ -17,6 +17,47 @@ HistorySlot slot(
 );
 
 void main() {
+  test('negotiated history accepts a full singleton and bounds the frame', () {
+    final expected = Platform.environment['CONEST_HISTORY_INBOUND_NATIVE'];
+    if (expected != null) expect(HistoryInbound.isNative, expected == '1');
+    bool admits(List rows, {Object? more = false, bool? cursor}) =>
+        HistoryInbound.admits(rows, limit: 50, more: more, cursor: cursor);
+    final full = 'Я' * HistoryPageBudget.maxCharacters;
+    expect(admits([full]), isTrue);
+    expect(admits([full, 'x']), isFalse);
+    expect(admits(List.filled(50, 'x')), isTrue);
+    expect(admits(List.filled(51, 'x')), isFalse);
+    expect(admits(['a', null]), isFalse);
+    expect(admits(['a', '']), isFalse);
+    expect(admits([], more: true, cursor: true), isTrue);
+    expect(admits([], more: true), isFalse);
+    expect(admits([], more: null), isFalse);
+    expect(admits([], cursor: false), isFalse);
+  });
+
+  test('only authorized summaries can be reissued on a mixed retry', () {
+    final expected = Platform.environment['CONEST_HISTORY_METADATA_NATIVE'];
+    if (expected != null) expect(HistoryMetadata.isNative, expected == '1');
+    HistoryMetadata plan(int chats, int eligible, {bool digest = true}) =>
+        HistoryMetadata.plan(
+          chats: chats,
+          saved: 1,
+          eligible: eligible,
+          messages: true,
+          notes: false,
+          digest: digest,
+        );
+    final some = plan(2, 1);
+    expect(some.complete, isFalse);
+    expect(some.project, isTrue);
+    expect(some.messages, isTrue);
+    expect(some.saved, isFalse);
+    expect(plan(2, 0).messages, isFalse);
+    expect(plan(2, 2, digest: false).project, isFalse);
+    expect(plan(2, 3).project, isFalse);
+    expect(plan(256, 1).project, isFalse);
+  });
+
   test('outbound history tracks escaped bytes separately from text', () {
     final expected = Platform.environment['CONEST_HISTORY_ROW_NATIVE'];
     if (expected != null) expect(HistoryPageBudget.isNative, expected == '1');

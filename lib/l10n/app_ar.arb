@@ -1729,6 +1729,7 @@
   "telegramPermEditOutgoing": "تغيير ما ترسله",
   "telegramPermCommands": "إضافة أوامر",
   "telegramDownloads": "التنزيلات",
+  "telegramComments": "التعليقات",
   "telegramUnreadMentions": "الإشارات والردود غير المقروءة",
   "telegramUnreadReactions": "التفاعلات غير المقروءة",
   "telegramMarkUnread": "تحديد كغير مقروء",

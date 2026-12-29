@@ -151,3 +151,60 @@ ReadSelection<T>? selectRead<T extends Object>(
     calloc.free(state);
   }
 }
+
+enum ReadBoundary { ignore, dismiss, mark }
+
+typedef _BoundaryNative = Int32 Function(Uint8);
+typedef _Boundary = int Function(int);
+final _boundary = _loadBoundary();
+
+_Boundary? _loadBoundary() {
+  const name = 'conest_history_read_boundary_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final call = library.lookupFunction<_BoundaryNative, _Boundary>(
+      name,
+      isLeaf: true,
+    );
+    if (call(7) != 0 || call(51) != 1 || call(15) != 2 || call(64) != -1) {
+      throw StateError('History read boundary ABI mismatch.');
+    }
+    return call;
+  }
+  return null;
+}
+
+bool get nativeReadBoundaryAvailable => _boundary != null;
+
+ReadBoundary readBoundary({
+  required bool inbound,
+  required bool visible,
+  required bool held,
+  required bool sameRevision,
+  required bool empty,
+  required bool localNotice,
+}) {
+  final call = _boundary;
+  if (call != null) {
+    final flags =
+        (inbound ? 1 : 0) |
+        (visible ? 2 : 0) |
+        (held ? 4 : 0) |
+        (sameRevision ? 8 : 0) |
+        (empty ? 16 : 0) |
+        (localNotice ? 32 : 0);
+    return ReadBoundary.values[call(flags)];
+  }
+  if (!inbound || !visible) return ReadBoundary.ignore;
+  if (empty && !held && !sameRevision && localNotice) {
+    return ReadBoundary.dismiss;
+  }
+  if (!empty && held && sameRevision) return ReadBoundary.mark;
+  return ReadBoundary.ignore;
+}

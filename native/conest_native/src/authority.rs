@@ -171,6 +171,22 @@ pub unsafe extern "C" fn conest_group_effective_heads_v1(input: *const u32, len:
         .map_or(-1, |mask| mask as i32)
 }
 
+/// Return the mask of missing device checkpoints, or -1 on invalid input.
+///
+/// # Safety
+/// Caller lends exactly `len` initialized, aligned u32 values until this
+/// call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_missing_checkpoints_v1(input: *const u32, len: usize) -> i32 {
+    use conest_core::authority::{CHECKPOINT_WORDS, missing_checkpoints};
+    if input.is_null() || !input.is_aligned() || !(5..=CHECKPOINT_WORDS).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller supplies the initialized slice described above.
+    let words = unsafe { std::slice::from_raw_parts(input, len) };
+    missing_checkpoints(words).map_or(-1, |bits| bits as i32)
+}
+
 /// Replace the input prefix with one phase per signed record, or return
 /// -1 without mutation for an invalid graph.
 ///
@@ -269,6 +285,19 @@ mod tests {
             assert_eq!(select(words.as_mut_ptr(), words.len()), 2);
             assert_eq!(words, [1, 2, 65536]);
         }
+    }
+
+    #[test]
+    fn checkpoint_mask_keeps_all_31_device_bits() {
+        use super::conest_group_missing_checkpoints_v1;
+        let words = [2, 1, i32::MAX as u32, 0, 0, 0, 0, 1, 0];
+        let call = |len| unsafe { conest_group_missing_checkpoints_v1(words.as_ptr(), len) };
+        assert_eq!(call(9), i32::MAX);
+        assert_eq!(call(8), -1);
+        assert_eq!(
+            unsafe { conest_group_missing_checkpoints_v1(std::ptr::null(), 5) },
+            -1
+        );
     }
 
     #[test]

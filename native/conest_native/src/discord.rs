@@ -19,6 +19,7 @@ fn guild(data: &Value) -> Option<Guild<'_>> {
     };
     Some(Guild {
         id: data["id"].as_str()?,
+        icon: data["icon"].as_str(),
         name: data["name"].as_str()?,
         owner: data["owner"].as_bool()?,
         permissions,
@@ -115,6 +116,69 @@ fn servers(value: &Value) -> Option<Vec<discord::SavedServer<'_>>> {
         .collect()
 }
 
+fn server_query(data: &Value, expected: &str) -> Option<Value> {
+    use discord::{ServerGroup, ServerOrder, ServerQuery};
+    let rows = data["servers"].as_array()?;
+    let ids = data["favorites"].as_array()?;
+    if rows.len() > discord::MAX_GUILDS || ids.len() > discord::MAX_GUILDS {
+        return None;
+    }
+    let favorites = ids.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    let guilds = rows
+        .iter()
+        .map(|row| {
+            let [id, name, owner, bits, members, online, community, verified] =
+                row.as_array()?.as_slice()
+            else {
+                return None;
+            };
+            let name = name.as_str()?;
+            Some(Guild {
+                id: id.as_str()?,
+                name: discord::label(name)?,
+                owner: owner.as_bool()?,
+                permissions: discord::permission_bits(bits.as_str()?)?,
+                members: count(members),
+                online: count(online),
+                community: community.as_bool()?,
+                verified: verified.as_bool()?,
+                icon: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let query = ServerQuery {
+        group: match data["group"].as_str()? {
+            "any" => ServerGroup::Any,
+            "owner" => ServerGroup::Owner,
+            "administrator" => ServerGroup::Administrator,
+            "community" => ServerGroup::Community,
+            "verified" => ServerGroup::Verified,
+            _ => return None,
+        },
+        order: match data["order"].as_str()? {
+            "name" => ServerOrder::Name,
+            "newest" => ServerOrder::Newest,
+            "members" => ServerOrder::Members,
+            "online" => ServerOrder::Online,
+            _ => return None,
+        },
+        managed: data["managed"].as_bool()?,
+        favorites_only: data["favoritesOnly"].as_bool()?,
+        privilege: match data.get("privilege") {
+            None | Some(Value::Null) => None,
+            Some(key) => Some(key.as_str()?),
+        },
+    };
+    let order = discord::find_servers(
+        expected,
+        data["owner"].as_str()?,
+        &guilds,
+        &favorites,
+        query,
+    )?;
+    Some(json!({"order":order}))
+}
+
 fn project(data: &Value) -> Option<Value> {
     let expected = match data.get("expected") {
         None | Some(Value::Null) => None,
@@ -123,7 +187,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","changes","authorization","browser","privileges"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges"]
         })),
         "browser" => {
             let application = data["application"].as_str()?;
@@ -173,6 +237,11 @@ fn project(data: &Value) -> Option<Value> {
                 "open" => SessionEdit::Open,
                 "forget" => SessionEdit::Forget(expected?),
                 "authorize" => SessionEdit::Authorize(session(&data["next"])?),
+                "reauthorize" => SessionEdit::Reauthorize {
+                    expected: expected?,
+                    connections: data["reviewedConnections"].as_bool()?,
+                    next: session(&data["next"])?,
+                },
                 "renew" => SessionEdit::Renew {
                     expected: expected?,
                     next: session(&data["next"])?,
@@ -240,6 +309,37 @@ fn project(data: &Value) -> Option<Value> {
                 Failure::Limited(delay) => json!({"error":"rateLimited","seconds":delay}),
                 Failure::Unavailable => json!({"error":"unavailable"}),
             })
+        }
+        "serverQuery" => server_query(data, expected?),
+        "memberCache" => {
+            let saved = data["saved"].as_array()?;
+            if saved.len() > discord::MAX_MEMBER_VIEWS {
+                return None;
+            }
+            let rows = saved
+                .iter()
+                .map(|row| Some((row[0].as_str()?, row[1].as_u64()?)))
+                .collect::<Option<Vec<_>>>()?;
+            let order = discord::member_views(
+                expected?,
+                data["owner"].as_str()?,
+                data["guild"].as_str()?,
+                data["now"].as_u64()?,
+                &rows,
+                data["insert"].as_bool()?,
+            )?;
+            Some(json!({"order":order}))
+        }
+        "picture_header" => {
+            let input = data["header"].as_array()?;
+            let mut header = [0u8; 24];
+            if input.len() != header.len() {
+                return None;
+            }
+            for (dest, src) in header.iter_mut().zip(input) {
+                *dest = u8::try_from(src.as_u64()?).ok()?;
+            }
+            Some(json!({"ok":discord::picture_header(data["bytes"].as_u64()?,&header)}))
         }
         "favorites" => {
             fn ids(value: &Value) -> Option<Vec<&str>> {
@@ -328,6 +428,8 @@ fn project(data: &Value) -> Option<Value> {
                         "id":g.id, "name":g.name, "role":role, "members":g.members,
                         "online":g.online, "verified":g.verified, "community":g.community,
                         "created":discord::created_at_ms(g.id),
+                        "bits":g.permissions.to_string(),
+                        "iconPath":discord::picture_path(discord::Picture::GuildIcon,g.id,g.icon),
                         "privileges":g.privileges().collect::<Vec<_>>(),
                     })
                 })
@@ -336,6 +438,7 @@ fn project(data: &Value) -> Option<Value> {
                 "id":result.id, "username":result.username, "display":result.display,
                 "guilds":guilds, "created":discord::created_at_ms(result.id),
                 "badges":badges,
+                "avatarPath":discord::picture_path(discord::Picture::Avatar,result.id,profile["avatar"].as_str()),
                 "accent":profile["accent_color"].as_u64().filter(|v|*v<=0xff_ffff),
                 "locale":profile["locale"].as_str().and_then(discord::locale),
                 "tag":server_tag.map(|(id, tag)| json!({"id":id,"text":tag})),
@@ -483,6 +586,65 @@ mod tests {
     }
 
     #[test]
+    fn membership_views_never_cross_accounts() {
+        let mut data = json!({"kind":"memberCache","expected":"1","owner":"1","guild":"4","saved":[["3",1],["4",2]],"now":5,"insert":false});
+        assert_eq!(project(&data), Some(json!({"order":[1,0]})));
+        data["insert"] = json!(true);
+        assert_eq!(project(&data), Some(json!({"order":[null,0]})));
+        data["expected"] = json!("2");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
+    fn directory_search_refuses_invalid_filters_and_preserves_known_counts() {
+        let mut data = json!({"kind":"serverQuery","expected":"1","owner":"1",
+            "servers":[["2","Elm",false,"16",3,2,true,false],["3","Maple",true,"0",55,29,false,true]],
+            "favorites":[],"group":"any","order":"online","managed":false,"favoritesOnly":false});
+        assert_eq!(project(&data), Some(json!({"order":[1,0]})));
+        data["group"] = json!("community");
+        assert_eq!(project(&data), Some(json!({"order":[0]})));
+        data["privilege"] = json!("unknown");
+        assert!(project(&data).is_none());
+        data["privilege"] = json!("manageChannels");
+        data["owner"] = json!("3");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
+    fn replacing_consent_requires_an_explicit_scope_choice() {
+        let user =
+            json!({"id":"1","username":"u","application":"100000000000000001","connections":false});
+        let mut data = json!({"kind":"sessions","edit":"reauthorize","saved":[user],"expected":"1","next":user});
+        data["next"]["connections"] = json!(true);
+        assert!(project(&data).is_none());
+        data["reviewedConnections"] = json!(false);
+        assert!(project(&data).is_none());
+        data["reviewedConnections"] = json!(true);
+        assert_eq!(project(&data), Some(json!({"plan":[null]})));
+    }
+
+    #[test]
+    fn profile_and_icons_follow_the_sorted_id_without_saving_urls() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let data = json!({"kind":"directory","user":{"id":"1","username":"u","avatar":hash},
+        "guilds":[
+            {"id":"3","name":"Oak","owner":false,"permissions":"0","icon":hash},
+            {"id":"2","name":"Elm","owner":false,"permissions":"0","icon":"../other"},
+        ]});
+        let result = project(&data).unwrap();
+        assert_eq!(result["avatarPath"], format!("/avatars/1/{hash}.png"));
+        assert_eq!(
+            result["guilds"][1]["iconPath"],
+            format!("/icons/3/{hash}.png")
+        );
+        assert_eq!(result["guilds"][0]["iconPath"], Value::Null);
+        let mut header = json!({"kind":"picture_header","bytes":1024,"header":vec![0;24]});
+        assert_eq!(project(&header), Some(json!({"ok":false})));
+        header["header"][0] = json!(256);
+        assert!(project(&header).is_none());
+    }
+
+    #[test]
     fn announce_supported_v1_operations() {
         let data = project(&json!({"kind":"capabilities"})).unwrap();
         assert_eq!(data["version"], 1);
@@ -498,7 +660,11 @@ mod tests {
             "sharing",
             "offline",
             "favorites",
+            "serverQuery",
+            "memberCache",
             "changes",
+            "pictures",
+            "reauthorize",
             "authorization",
             "browser",
             "privileges",

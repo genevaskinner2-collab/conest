@@ -1,5 +1,8 @@
 import 'conversation_receipts.dart';
 
+export 'conversation_timeline.dart' show HistoryTimeline;
+export 'conversation_join_plan.dart'
+    show JoinDevice, joinDevice, deletionOriginBinding, retainDeletionOrigin;
 export 'conversation_clock.dart'
     show ReadClock, adjustReadClock, LegacyTransfer, legacyControl, suppressLegacyControl;
 export 'conversation_deletion_plan.dart' show DirectDeletion, planDirectDeletion;
@@ -7,7 +10,8 @@ export 'conversation_group_projection.dart'
     show LiveGroupAction, planLiveGroupCopy, VerifiedGroupOrder;
 export 'conversation_mutation.dart' show HistoryMutation, HistoryChange, HistoryArrival, SeenLedger;
 export 'conversation_plain_matrix.dart' show PlainMatrixAction, PlainMatrixStage, plainMatrixAction;
-export 'conversation_read.dart' show ReadSelection, selectRead;
+export 'conversation_read.dart'
+    show ReadSelection, selectRead, ReadBoundary, readBoundary;
 export 'conversation_reaction.dart'
     show ReactionAction, reactionChange, PendingReactions;
 export 'conversation_revision.dart' show BodyRevision;
@@ -15,7 +19,8 @@ export 'conversation_admission.dart'
     show ReceiptAction, admitReceipt, receiptTargets;
 export 'conversation_receipts.dart'
     show ReceiptState, conversationTransition, aggregateConversation;
-export 'conversation_preview.dart' show ConversationOrder, projectConversation;
+export 'conversation_preview.dart'
+    show ConversationFact, ConversationOrder, projectConversation, advanceConversation;
 
 /// An index over the controller's immutable lists. Lookups return ordinals
 /// into the supplied list, never a message retained from an older snapshot.

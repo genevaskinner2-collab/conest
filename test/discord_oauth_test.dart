@@ -15,6 +15,8 @@ const _server = '100000000000000003';
 class _LocalHeaders implements HttpHeaders {
   final fields = <String, String>{};
   @override
+  ContentType? contentType;
+  @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) =>
       fields[name] = value.toString();
   @override
@@ -28,6 +30,8 @@ class _LocalResponse extends Stream<List<int>> implements HttpClientResponse {
   _LocalResponse(this.statusCode, this.data);
   final Object data;
   @override
+  int contentLength = -1;
+  @override
   final int statusCode;
   @override
   final _LocalHeaders headers = _LocalHeaders();
@@ -37,12 +41,15 @@ class _LocalResponse extends Stream<List<int>> implements HttpClientResponse {
     Function? onError,
     void Function()? onDone,
     bool? cancelOnError,
-  }) => Stream<List<int>>.value(utf8.encode(jsonEncode(data))).listen(
-    onData,
-    onError: onError,
-    onDone: onDone,
-    cancelOnError: cancelOnError,
-  );
+  }) =>
+      Stream<List<int>>.value(
+        data is Uint8List ? data as Uint8List : utf8.encode(jsonEncode(data)),
+      ).listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -235,6 +242,363 @@ void main() {
   ];
 
   test(
+    'reviewed browser renewal keeps the chosen login, application and offline copy',
+    () async {
+      final vault = _Vault()..data = _stored(_user);
+      final stored = (vault.data!['accounts'] as List).single as Map;
+      final offline = stored['offline'] = {
+        'owner': _user,
+        'savedAt': 123,
+        'servers': [
+          {'id': '42', 'name': 'Oak'},
+        ],
+      };
+      final added = _Resuming(_user, rotation: 'grant-two', links: true);
+      final removed = _Resuming(_user, rotation: 'grant-three');
+      final clients = [added, removed];
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients.removeAt(0),
+        store: vault.open(),
+      );
+      final current = accounts.current;
+      final saved = accounts.saved.single;
+      final owner = current.selection;
+      Future<void> renew(
+        Object id,
+        DiscordSavedLogin entry,
+        bool links, {
+        bool accepted = true,
+      }) => current.reauthorize(
+        id,
+        entry,
+        acceptedRisk: accepted,
+        includeConnections: links,
+        open: (_) async => throw StateError('unexpected browser launch'),
+      );
+      await renew(owner, saved, true, accepted: false);
+      expect(clients, hasLength(2));
+      added.login.complete(_userDirectory(_user));
+      await renew(owner, saved, true);
+      if (!DiscordDirectory.features.reauthorize) {
+        expect(clients, hasLength(2));
+        expect(current.directory, isNull);
+        expect(vault.writes, 0);
+        accounts.dispose();
+        return;
+      }
+      expect(added.resumed, isNull);
+      expect(current.canReadConnections, isTrue);
+      expect(vault.writes, 1);
+      expect(current.savedLogin!.connections, isTrue);
+      expect(current.savedLogin!.openServers()!.servers.single.name, 'Oak');
+      final first = current.selection;
+      expect(first, isNot(same(owner)));
+      await renew(owner, current.savedLogin!, false);
+      await renew(first, saved, false);
+      expect(clients, hasLength(1));
+      final pending = renew(first, current.savedLogin!, false);
+      expect(current.canReadConnections, isTrue);
+      expect(current.replacementOwner, isNotNull);
+      removed.login.complete(_userDirectory(_user));
+      await pending;
+      expect(added.closed, isTrue);
+      expect(current.selection, isNot(same(first)));
+      expect(current.canReadConnections, isFalse);
+      expect(current.savedLogin!.connections, isFalse);
+      final updated = (vault.data!['accounts'] as List).single as Map;
+      expect(updated['refresh'], 'grant-three');
+      expect(updated['offline'], same(offline));
+      expect(vault.writes, 2);
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'a failed, cancelled or stale replacement leaves the old session usable',
+    () async {
+      if (!DiscordDirectory.features.reauthorize) {
+        expect(DiscordDirectory.features.sessions, isTrue);
+        return;
+      }
+      for (final reason in [
+        'user',
+        'application',
+        'scope',
+        'directory',
+        'cancel',
+        'denied',
+        'write',
+        'stale',
+      ]) {
+        final vault = _Vault();
+        final first = _Resuming(_user)..login.complete(_userDirectory(_user));
+        final alternate = _Resuming(
+          reason == 'user' ? _server : _user,
+          client: reason == 'application' ? _server : _app,
+          rotation: 'grant-two',
+          links: reason != 'scope',
+        );
+        final clients = [first, alternate];
+        final account = DiscordAccount(
+          canConnect: () => true,
+          changed: () {},
+          connection: () => clients.removeAt(0),
+          store: vault.open(),
+        );
+        await _signIn(account, remember: true);
+        final current = account.directory;
+        final owner = account.selection;
+        final entry = account.savedLogin!;
+        final prior = vault.data;
+        vault.fail = reason == 'write';
+        if (reason == 'stale') vault.hold = Completer<void>();
+        final pending = account.reauthorize(
+          owner,
+          entry,
+          acceptedRisk: true,
+          includeConnections: true,
+          open: (_) async => throw StateError('unexpected browser launch'),
+        );
+        final turn = account.replacementOwner!;
+        if (reason == 'cancel') account.cancelReplacement(turn);
+        if (reason == 'denied') {
+          alternate.login.completeError(DiscordSignInError.denied);
+        } else {
+          alternate.login.complete(
+            _userDirectory(reason == 'directory' ? _server : _user),
+          );
+        }
+        if (reason == 'stale') {
+          await Future<void>.delayed(Duration.zero);
+          expect(account.committing, isTrue);
+          account.cancelReplacement(turn);
+          expect(account.replacementOwner, same(turn));
+          vault.data = _stored(_user, rotation: 'newer');
+          vault.hold!.complete();
+        }
+        await pending;
+        expect(account.selection, same(owner));
+        expect(account.directory, same(current));
+        expect(account.savedLogin, same(entry));
+        expect(account.canReadConnections, isFalse);
+        expect(account.busy, isFalse);
+        expect(account.replacementOwner, isNull);
+        expect(first.closed, isFalse);
+        expect(alternate.closed, isTrue);
+        expect(vault.writes, 1);
+        if (reason == 'stale') {
+          expect(vault.data, _stored(_user, rotation: 'newer'));
+        } else {
+          expect(vault.data, same(prior));
+        }
+        account.dispose();
+      }
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'picture requests are explicit and use an isolated credential-free CDN connection',
+    () async {
+      const hash = '0123456789abcdef0123456789abcdef';
+      DiscordDirectory directory() => DiscordDirectory.fromResponses(
+        {'id': _user, 'username': 'User', 'avatar': 'a_$hash'},
+        [
+          {
+            'id': '11',
+            'name': 'Maple',
+            'owner': false,
+            'permissions': '0',
+            'icon': hash,
+          },
+          {
+            'id': '22',
+            'name': 'Oak',
+            'owner': false,
+            'permissions': '0',
+            'icon': '../foreign',
+          },
+        ],
+      );
+      final data = directory();
+      final client = _Connection()..login.complete(data);
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => client,
+      );
+      final current = accounts.current;
+      await _signIn(current);
+      final owner = current.selection;
+      if (!DiscordDirectory.features.pictures) {
+        expect(current.picture(owner, data), isNull);
+        expect(current.directory, same(data));
+        accounts.dispose();
+        return;
+      }
+      final bytes = Uint8List(33)
+        ..setAll(0, [
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10,
+          0,
+          0,
+          0,
+          13,
+          73,
+          72,
+          68,
+          82,
+          0,
+          0,
+          0,
+          128,
+          0,
+          0,
+          0,
+          128,
+        ]);
+      final connections = <_LocalHttp>[];
+      Future<Uint8List?> get(
+        DiscordPictureRequest request, {
+        bool stop = false,
+      }) async {
+        final response = _LocalResponse(200, bytes);
+        response.headers.contentType = ContentType('image', 'png');
+        final http = _LocalHttp([response]);
+        if (stop) http.onOpen = (_) => accounts.add(owner);
+        connections.add(http);
+        return HttpOverrides.runZoned(
+          request.load,
+          createHttpClient: (_) => http,
+        );
+      }
+
+      expect(current.picture(owner, data, guild: data.guilds.last), isNull);
+      expect(
+        current.picture(owner, data, guild: directory().guilds.first),
+        isNull,
+      );
+      expect(current.picture(owner, directory()), isNull);
+      final avatar = current.picture(owner, data)!;
+      expect(current.picture(owner, data), isNull);
+      expect(await get(avatar), bytes);
+      expect(await avatar.load(), isNull);
+      final icon = current.picture(owner, data, guild: data.guilds.first)!;
+      expect(await get(icon), bytes);
+      expect(connections.map((http) => http.requests.single.uri.toString()), [
+        'https://cdn.discordapp.com/avatars/$_user/a_$hash.png?size=128',
+        'https://cdn.discordapp.com/icons/11/$hash.png?size=128',
+      ]);
+      for (final http in connections) {
+        final request = http.requests.single;
+        expect(request.method, 'GET');
+        expect(request.followRedirects, isFalse);
+        expect(request.headers.fields, {HttpHeaders.acceptHeader: 'image/png'});
+        expect(request.body.length, 0);
+        expect(http.closed, isTrue);
+      }
+      final pending = current.picture(owner, data)!;
+      expect(await get(pending, stop: true), isNull);
+      expect(connections.last.closed, isTrue);
+      expect(connections.last.requests.single.headers.fields, isEmpty);
+      accounts.select(accounts.current.selection, accounts.others.single);
+      expect(current.picture(owner, data), isNull);
+      expect(client.loads, 0);
+      if (DiscordDirectory.features.offline) {
+        expect(
+          jsonEncode(DiscordOfflineDirectory.capture(data)),
+          isNot(contains(hash)),
+        );
+      }
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'CDN failures never replace a login or bypass the response size limit',
+    () async {
+      final data = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'User',
+        'avatar': '0123456789abcdef0123456789abcdef',
+      }, []);
+      final client = _Connection()..login.complete(data);
+      final account = DiscordAccount(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => client,
+      );
+      await _signIn(account);
+      if (!DiscordDirectory.features.pictures) {
+        expect(data.avatarPath, isNull);
+        account.dispose();
+        return;
+      }
+      final header = Uint8List(33)
+        ..setAll(0, [
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10,
+          0,
+          0,
+          0,
+          13,
+          73,
+          72,
+          68,
+          82,
+          0,
+          0,
+          0,
+          128,
+          0,
+          0,
+          0,
+          129,
+        ]);
+      for (final response in [
+        _LocalResponse(302, header),
+        _LocalResponse(200, header),
+        _LocalResponse(200, Uint8List(128 * 1024 + 1)),
+        _LocalResponse(200, header)..contentLength = 128 * 1024 + 1,
+        _LocalResponse(429, header),
+      ]) {
+        response.headers.contentType = ContentType('image', 'png');
+        final http = _LocalHttp([response]);
+        final request = account.picture(account.selection, data)!;
+        expect(
+          await HttpOverrides.runZoned(
+            request.load,
+            createHttpClient: (_) => http,
+          ),
+          isNull,
+        );
+        expect(http.closed, isTrue);
+        expect(account.directory, same(data));
+      }
+      expect(account.picture(account.selection, data), isNull);
+      expect(account.error, isNull);
+      account.dispose();
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
     'going offline while a request opens prevents the credential write and later reads',
     () async {
       final vault = _Vault()..data = _stored(_user);
@@ -258,6 +622,72 @@ void main() {
       expect(http.requests, hasLength(1));
       expect(http.requests.first.body.length, 0);
       expect(http.requests.first.headers.fields, isEmpty);
+      expect(http.closed, isTrue);
+      expect(vault.writes, 0);
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'recent Discord membership stays with one active browser grant and server list',
+    () async {
+      final vault = _Vault()..data = _stored(_user);
+      final cached = DiscordDirectory.features.memberCache;
+      _LocalResponse member(String name) => _LocalResponse(200, {
+        'roles': [],
+        'nick': name,
+        'user': {'id': _user},
+      });
+      final http = _LocalHttp([
+        ...syntheticLogin(),
+        member('first'),
+        if (!cached) member('first'),
+        member('updated'),
+        _LocalResponse(403, {}),
+        member('restored'),
+        member('returned'),
+        ...syntheticLogin().skip(1),
+        member('refreshed'),
+      ]);
+      await HttpOverrides.runZoned(() async {
+        final accounts = DiscordAccounts(
+          canConnect: () => true,
+          changed: () {},
+          store: vault.open(),
+        );
+        final current = accounts.current;
+        await current.resume(
+          current.selection,
+          accounts.saved.single,
+          acceptedRisk: true,
+        );
+        final first = current.directory!;
+        final server = first.guilds.single;
+        Future<DiscordMembership?> read({bool refresh = false}) =>
+            current.membership(first, server, refresh: refresh);
+        final sample = await read();
+        expect(sample?.nickname, 'first');
+        expect(identical(sample, await read()), cached);
+        expect(http.requests.length, cached ? 4 : 5);
+        expect((await read(refresh: true))?.nickname, 'updated');
+        expect(await read(refresh: true), isNull);
+        expect(current.error, DiscordSignInError.denied);
+        expect((await read())?.nickname, 'restored');
+        accounts.add(current.selection);
+        expect(await read(), isNull);
+        accounts.select(accounts.current.selection, first);
+        expect((await read())?.nickname, 'returned');
+        await current.refresh(first);
+        final next = current.directory!;
+        expect(await read(), isNull);
+        expect(await current.membership(next, server), isNull);
+        final result = await current.membership(next, next.guilds.single);
+        expect(result?.nickname, 'refreshed');
+        expect(result?.ownerId, _user);
+        accounts.dispose();
+        expect(await current.membership(next, next.guilds.single), isNull);
+      }, createHttpClient: (_) => http);
+      expect(http.replies, isEmpty);
       expect(http.closed, isTrue);
       expect(vault.writes, 0);
     },
@@ -500,6 +930,173 @@ void main() {
       accounts.dispose();
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'server browsing combines permissions, exact IDs, categories and approximate counts',
+    () {
+      final directory = DiscordDirectory.fromResponses(
+        {'id': _user, 'username': 'person'},
+        [
+          {
+            'id': '53',
+            'name': 'Birch',
+            'owner': false,
+            'permissions': '16',
+            'features': ['COMMUNITY'],
+            'approximate_member_count': 0,
+          },
+          {
+            'id': '92',
+            'name': 'Elm',
+            'owner': true,
+            'permissions': '0',
+            'features': ['VERIFIED'],
+            'approximate_member_count': 2,
+            'approximate_presence_count': 2,
+          },
+          {'id': '13', 'name': 'Maple', 'owner': false, 'permissions': '0'},
+          {
+            'id': '19',
+            'name': 'Ёж',
+            'owner': false,
+            'permissions': '8',
+            'approximate_member_count': 20,
+            'approximate_presence_count': 1,
+          },
+        ],
+      );
+      Iterable<String> ids(List<DiscordGuild> rows) => rows.map((g) => g.id);
+      expect(ids(directory.findServers(text: '  ё ')), ['19']);
+      expect(ids(directory.findServers(text: '13')), ['13']);
+      expect(directory.findServers(text: '9'), isEmpty);
+      expect(ids(directory.findServers(managed: true)), ['92', '19']);
+      expect(
+        ids(directory.findServers(privilege: DiscordPrivilege.manageChannels)),
+        DiscordDirectory.features.privileges ? ['53', '92', '19'] : isEmpty,
+      );
+      if (!DiscordDirectory.features.serverQuery) return;
+      expect(ids(directory.findServers(order: DiscordServerOrder.members)), [
+        '19',
+        '92',
+        '53',
+        '13',
+      ]);
+      expect(ids(directory.findServers(order: DiscordServerOrder.online)), [
+        '92',
+        '19',
+        '53',
+        '13',
+      ]);
+      expect(ids(directory.findServers(order: DiscordServerOrder.newest)), [
+        '92',
+        '53',
+        '19',
+        '13',
+      ]);
+      expect(
+        ids(directory.findServers(group: DiscordServerGroup.administrator)),
+        ['92', '19'],
+      );
+      expect(
+        ids(
+          directory.findServers(
+            group: DiscordServerGroup.verified,
+            managed: true,
+          ),
+        ),
+        ['92'],
+      );
+      expect(
+        directory.findServers(
+          group: DiscordServerGroup.community,
+          managed: true,
+        ),
+        isEmpty,
+      );
+      final favorites = DiscordFavorites.open(
+        directory,
+      ).change(directory.guilds.first, true);
+      expect(
+        ids(
+          directory.findServers(
+            order: DiscordServerOrder.members,
+            favorites: favorites,
+          ),
+        ),
+        ['53', '19', '92', '13'],
+      );
+      expect(
+        ids(
+          directory.findServers(
+            text: 'birch',
+            order: DiscordServerOrder.members,
+            favorites: favorites,
+          ),
+        ),
+        ['53'],
+      );
+      expect(
+        ids(
+          directory.findServers(
+            text: '13',
+            order: DiscordServerOrder.members,
+            favorites: favorites,
+          ),
+        ),
+        ['13'],
+      );
+      expect(
+        directory.findServers(
+          text: '13',
+          favoritesOnly: true,
+          favorites: favorites,
+        ),
+        isEmpty,
+      );
+      expect(
+        () => _userDirectory(_app).findServers(favorites: favorites),
+        throwsFormatException,
+      );
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  test(
+    'server search keeps ordinal positions across every native batch',
+    () {
+      final directory = DiscordDirectory.fromResponses(
+        {'id': _user, 'username': 'person'},
+        [
+          for (var i = 1; i <= 200; i++)
+            {
+              'id': '${1000 + i}',
+              'name': 'Office ${i.toString().padLeft(3, "0")} · Ёж',
+              'owner': false,
+              'permissions': '0',
+            },
+        ],
+      );
+      expect(
+        directory.findServers(text: 'ЁЖ'),
+        orderedEquals(directory.guilds),
+      );
+      expect(
+        directory.findServers(text: '1200').single,
+        same(directory.guilds.last),
+      );
+      expect(
+        directory.findServers(text: 'office 064').single,
+        same(directory.guilds[63]),
+      );
+      expect(
+        directory.findServers(text: 'office 127').single,
+        same(directory.guilds[126]),
+      );
+      expect(directory.findServers(text: 'z' * 5000), isEmpty);
+      expect(directory.findServers(text: 'private'), isEmpty);
+    },
+    skip: !DiscordDirectory.available,
   );
 
   test(

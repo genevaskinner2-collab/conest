@@ -259,6 +259,62 @@ void registerMessengerControllerShard05() {
   );
 
   group('Read marks', () {
+    test('a direct read requires a visible current row in that exact chat', () async {
+      final vault = _MemoryVaultStore();
+      final recorder = _RecordingPlatformBridge();
+      final now = DateTime.utc(2026, 1, 2);
+      final owner = await _createController(
+        relayClient: _FakeRelayClient(),
+        displayName: 'Owner',
+        vaultStore: vault,
+        platformBridge: recorder,
+        nowProvider: () => now,
+      );
+      addTearDown(owner.dispose);
+      await owner.flushPendingChanges();
+      ChatMessage row(String chat, String id, int minute) => ChatMessage(
+        id: id,
+        conversationId: chat,
+        senderDeviceId: 'peer',
+        recipientDeviceId: owner.identity!.deviceId,
+        body: 'visible',
+        outbound: false,
+        state: DeliveryState.delivered,
+        createdAt: now.subtract(Duration(minutes: minute)),
+      );
+      final other = row('peer', 'a', 2);
+      final first = row('direct', 'a', 2);
+      final next = row('direct', 'b', 1);
+      await vault.save(vault._snapshot.copyWith(conversations: [
+        ConversationRecord(
+          id: 'peer', peerDeviceId: 'peer', kind: ConversationKind.group,
+          messages: [other],
+        ),
+        ConversationRecord(
+          id: 'direct', peerDeviceId: 'peer', kind: ConversationKind.direct,
+          messages: [first, next],
+        ),
+      ]));
+      await owner.initialize();
+      recorder.dismissed.clear();
+      for (final stale in [
+        other, first.copyWith(body: 'old revision'), row('direct', 'gone', 0),
+      ]) {
+        await owner.markConversationReadThroughMessage('peer', stale);
+      }
+      expect(owner.unreadCountFor('peer'), 2);
+      expect(owner.unreadGroupCountFor('peer'), 1);
+      expect(recorder.dismissed, isEmpty);
+      await owner.markConversationReadThroughMessage('peer', first);
+      expect(owner.unreadCountFor('peer'), 1);
+      expect(owner.unreadGroupCountFor('peer'), 1);
+      expect(recorder.dismissed, isEmpty);
+      await owner.markConversationRead('peer');
+      expect(owner.unreadCountFor('peer'), 0);
+      expect(owner.unreadGroupCountFor('peer'), 1);
+      expect(recorder.dismissed, hasLength(1));
+    });
+
     test(
       'a contact whose clock was ahead cannot hide new messages as read',
       () async {

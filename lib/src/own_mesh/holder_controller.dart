@@ -5,6 +5,7 @@ part of '../messenger_controller.dart';
 typedef _ForwardReturnPath = (
   String,
   DateTime, {
+  int order,
   String recipient,
   WeakReference<_HistoryLink>? link,
   WeakReference<PrivateHolderSettings>? choice,
@@ -182,6 +183,277 @@ extension _PrivateHolderRouting on MessengerController {
     contact.ownDevice,
   ]);
 
+  /// A contact asks this device to pass a message on. Only contacts this
+  /// device carries for, only their own envelopes, within quotas. Returns
+  /// whether the request is settled (accepted or malformed); a request
+  /// refused for now is not, so its retry can succeed later.
+  Future<bool> _handleForwardRequest(RelayEnvelope envelope) async {
+    final sender = _contactByDeviceId(envelope.senderDeviceId);
+    if (sender == null || sender.isArchived || !sender.canSendOutbound) {
+      return true;
+    }
+    // Contacts the user agreed to carry for, and this account's own
+    // (confirmed) devices: a mesh of one's own devices.
+    final permitted = _forwardRequestPermission(sender);
+    if (permitted == null) {
+      appendDebugLog('Not carrying for ${sender.alias}: not allowed.');
+      return false;
+    }
+    final Object? decoded;
+    try {
+      final plaintext = await _crypto.decryptMessage(
+        contact: sender,
+        envelope: envelope,
+      );
+      if (!permitted()) return false;
+      if (plaintext.length > 96 * 1024) return true;
+      decoded = jsonDecode(plaintext);
+    } on FormatException {
+      return true;
+    }
+    if (decoded is! Map<String, dynamic> || decoded['v'] != 1) return true;
+    final to = decoded['to'];
+    final innerJson = decoded['envelope'];
+    final rawHints = decoded['hints'];
+    if (to is! String ||
+        innerJson is! Map<String, dynamic> ||
+        rawHints is! Map<String, dynamic>) {
+      return true;
+    }
+    if (!_validForwardHintShape(rawHints)) return true;
+    final RelayEnvelope inner;
+    try {
+      inner = RelayEnvelope.fromJson(innerJson);
+    } catch (_) {
+      return true;
+    }
+    final size = utf8.encode(jsonEncode(innerJson)).length;
+    final me = _requireIdentity();
+    // A contact may only have its own messages carried, and only messages.
+    if (inner.senderDeviceId != sender.deviceId ||
+        inner.senderAccountId != sender.accountId ||
+        inner.recipientDeviceId != to ||
+        to == sender.deviceId ||
+        !MessengerController._forwardableKinds.contains(inner.kind) ||
+        size > MessengerController._maxForwardEnvelopeBytes) {
+      appendDebugLog('Refused a malformed forward from ${sender.alias}.');
+      return true;
+    }
+    if (to == me.deviceId) {
+      // It was for this device after all.
+      await _processEnvelopes([inner], route: MessageRoute.viaContact);
+      return true;
+    }
+    if (!_forwardDestinationAllowed(to)) return true;
+    if (_forwardPending(inner)) {
+      return true;
+    }
+    return _queueForward(
+      PendingForward(
+        fromDeviceId: sender.deviceId,
+        toDeviceId: to,
+        envelope: inner,
+        ownerBinding: _forwardBinding(inner),
+        hints: _sanitizedForwardHints(rawHints),
+        receivedAt: _now(),
+      ),
+      size: size,
+      permit: permitted,
+    );
+  }
+
+  /// Publish the new envelope and its charge atomically. Neither the drain
+  /// nor unrelated saves can observe an uncommitted row. A retry already in
+  /// the queue consumes no new allowance, even after profile restoration.
+  Future<bool> _queueForward(
+    PendingForward entry, {
+    int? size,
+    bool Function()? permit,
+  }) async {
+    final owner = _forwards;
+    final session = _contactApprovalOwner;
+    if (session == null) return false;
+    final reply = _forwardReply(entry);
+    final sender = _contactByDeviceId(
+      reply ? entry.toDeviceId : entry.fromDeviceId,
+    );
+    if (sender == null || reply != (size == null)) return false;
+    final allowed = permit ?? _forwardPermission(sender, reply: reply);
+    if (allowed == null) return false;
+    final pair = reply ? _carriedAtForReply(entry.envelope) : null;
+    bool current() =>
+        !_disposed &&
+        identical(session, _contactApprovalOwner) &&
+        identical(owner, _forwards);
+    bool eligible() =>
+        current() &&
+        allowed() &&
+        _bindingCurrent(entry) &&
+        _forwardDestinationAllowed(entry.toDeviceId) &&
+        (!reply ||
+            (pair != null &&
+                pair == _carriedAtForReply(entry.envelope) &&
+                _now().difference(pair) <=
+                    MessengerController._forwardLifetime));
+
+    var duplicate = false;
+    ForwardUsage? debit;
+    bool admissible() {
+      if (!eligible()) return false;
+      if (_forwardPending(entry.envelope)) {
+        duplicate = true;
+        return false;
+      }
+      final pending = _snapshot.pendingForwards;
+      if (owner.full ||
+          pending.length >= MessengerController._maxPendingForwards) {
+        return false;
+      }
+      final now = _now();
+      if (now.isBefore(entry.receivedAt) ||
+          now.difference(entry.receivedAt) >
+              MessengerController._forwardLifetime) {
+        return false;
+      }
+      if (reply) return true;
+      if (ForwardUsage.dayOf(now) != ForwardUsage.dayOf(entry.receivedAt)) {
+        return false;
+      }
+      debit ??= ForwardUsage.reserve(
+        previous: _snapshot.forwardUsage,
+        sender: entry.fromDeviceId,
+        at: entry.receivedAt,
+        size: size!,
+        senderPending: pending
+            .where((row) => row.fromDeviceId == entry.fromDeviceId)
+            .length,
+        totalPending: pending.length,
+      );
+      return debit != null;
+    }
+
+    var staged = false;
+    var withdrawn = false;
+    VaultSnapshot apply(VaultSnapshot source) {
+      // Rebase over edits made while storage was completing. A withdrawal
+      // after publication suppresses dispatch but never refunds the write.
+      if (staged && !eligible()) withdrawn = true;
+      staged = true;
+      return source.copyWith(
+        pendingForwards: [...source.pendingForwards, if (!withdrawn) entry],
+        forwardUsage: debit,
+      );
+    }
+
+    var rejected = false;
+    try {
+      await _publishVaultDecision(
+        current: current,
+        withinWindow: () {
+          if (!admissible()) rejected = true;
+          return !rejected;
+        },
+        apply: apply,
+      );
+    } on StateError {
+      if (!current()) return false;
+      if (rejected) return duplicate;
+      rethrow;
+    }
+    if (!current()) return false;
+    if (withdrawn) {
+      await _saveSnapshotSilently(notify: false);
+      return true;
+    }
+    if (!_snapshot.pendingForwards.contains(entry)) return true;
+    final run = _reserveForward(entry);
+    if (run != null) {
+      unawaited(() async {
+        if (await run() && current()) {
+          await _saveSnapshotSilently(notify: false, debounce: true);
+        }
+      }());
+    }
+    return true;
+  }
+
+  /// A forwarded envelope over Iroh. For this device: accepted when sealed
+  /// by one of its contacts. For one of our contacts we carry for: a reply
+  /// or receipt coming back from someone we carried for them, queued on.
+  Future<bool> _handleForwardedIroh(TransportInboundEnvelope inbound) async {
+    final bytes = inbound.bytes;
+    final prefix = MessengerController._forwardedIrohPrefix;
+    if (bytes.length <= prefix.length ||
+        bytes.length > MessengerController._maxForwardEnvelopeBytes + 4096) {
+      return false;
+    }
+    for (var index = 0; index < prefix.length; index++) {
+      if (bytes[index] != prefix[index]) return false;
+    }
+    final from = inbound.senderTransportIdentity;
+    final minute = _now().millisecondsSinceEpoch ~/ 60000;
+    if (minute != _forwardedIngressMinute) {
+      _forwardedIngressMinute = minute;
+      _forwardedIngressCount = 0;
+      _forwardedIngressByEndpoint.clear();
+    }
+    final fromEndpoint = (_forwardedIngressByEndpoint[from] ?? 0) + 1;
+    if (fromEndpoint >
+            MessengerController._maxForwardedIngressPerEndpointPerMinute ||
+        _forwardedIngressCount >=
+            MessengerController._maxForwardedIngressPerMinute) {
+      return true;
+    }
+    _forwardedIngressByEndpoint[from] = fromEndpoint;
+    _forwardedIngressCount++;
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      final innerJson = decoded is Map<String, dynamic>
+          ? decoded['envelope']
+          : null;
+      if (innerJson is! Map<String, dynamic>) return true;
+      final inner = RelayEnvelope.fromJson(innerJson);
+      if (!MessengerController._forwardableKinds.contains(inner.kind)) {
+        return true;
+      }
+      final me = _snapshot.identity?.deviceId;
+      if (inner.recipientDeviceId != me) {
+        await _carryBack(inner, fromEndpoint: from);
+        return true;
+      }
+      final sender = _contactByDeviceId(inner.senderDeviceId);
+      if (sender == null || sender.isArchived) return true;
+      final remember =
+          _directSenderCurrent(sender, PeerRouteKind.relay) &&
+              inner.conversationId == _crypto.conversationIdFor(sender.deviceId)
+          ? _prepareForwardReturn(sender, inner.senderAccountId, from)
+          : null;
+      final outcome = await _processEnvelopeBatch(
+        [inner],
+        ingressKind: PeerRouteKind.relay,
+        failOnProcessingError: false,
+        route: MessageRoute.viaContact,
+      );
+      // Duplicates may still be acknowledged, but they cannot teach a
+      // new route. Failed, deferred or concurrently processed copies must
+      // leave any previous reply path untouched.
+      if (outcome.processed == 1 &&
+          outcome.failed == 0 &&
+          outcome.parked == 0 &&
+          !outcome.contended &&
+          _seenEnvelopeIdSet.contains(inner.messageId) &&
+          _directSenderCurrent(sender, PeerRouteKind.relay)) {
+        remember?.call();
+      }
+    } catch (error) {
+      appendDebugLog(
+        'Dropped a forwarded envelope: '
+        '${_boundedLogValue(error.toString(), 160)}',
+      );
+    }
+    return true;
+  }
+
   /// The inner recipient is authenticated separately from the Iroh hop.
   /// If the hop was a sibling, losing its certificate or withdrawing its
   /// choice must not turn it into an unrestricted external endpoint.
@@ -209,8 +481,14 @@ extension _PrivateHolderRouting on MessengerController {
       return null;
     }
     final recipient = _returnRecipient(sender);
+    final expires = _now().add(MessengerController._forwardLifetime);
+    final order = ++owner.nextReturn;
+    var completed = false;
     return () {
+      if (completed) return false;
+      completed = true;
       if (_disposed ||
+          (_forwardReturnPaths[sender.deviceId]?.order ?? 0) > order ||
           !identical(session, _contactApprovalOwner) ||
           !identical(owner, _forwards) ||
           !_sameForwardContact(sender) ||
@@ -219,7 +497,8 @@ extension _PrivateHolderRouting on MessengerController {
       }
       final path = (
         endpoint,
-        _now().add(MessengerController._forwardLifetime),
+        expires,
+        order: order,
         recipient: recipient,
         link: epoch == null ? null : WeakReference(epoch),
         choice: choice == null ? null : WeakReference(choice),
@@ -231,6 +510,11 @@ extension _PrivateHolderRouting on MessengerController {
   }
 
   bool _returnLinkCurrent(_ForwardReturnPath path) {
+    final remaining = path.$2.difference(_now());
+    if (remaining <= Duration.zero ||
+        remaining > MessengerController._forwardLifetime) {
+      return false;
+    }
     ContactRecord? sibling;
     for (final peer in ownDevices) {
       if (peer.irohEndpointId != path.$1) continue;
@@ -475,8 +759,7 @@ extension _PrivateHolderRouting on MessengerController {
       return null;
     }
     if (!_returnLinkCurrent(back) ||
-        back.recipient != _returnRecipient(recipient) ||
-        !_now().isBefore(back.$2)) {
+        back.recipient != _returnRecipient(recipient)) {
       _forwardReturnPaths.remove(recipient.deviceId);
       return null;
     }
@@ -494,8 +777,7 @@ extension _PrivateHolderRouting on MessengerController {
         requireTarget();
         return _forwardReturnPaths[recipient.deviceId] == back &&
             _returnLinkCurrent(back) &&
-            (permitted?.call() ?? true) &&
-            _now().isBefore(back.$2);
+            (permitted?.call() ?? true);
       },
     );
     if (turn == null) return null;

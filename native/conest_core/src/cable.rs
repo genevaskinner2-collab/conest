@@ -166,9 +166,70 @@ pub fn file_plan(
     }
 }
 
+/// A failed contact PUT may use another proven IPv4 interface. Preserve
+/// binary framing and never borrow a group-only authorization.
+pub fn contact_file_plan(
+    candidate: FileCandidate,
+    age_us: i64,
+    best_us: Option<i64>,
+    require_binary: bool,
+) -> bool {
+    candidate.ipv4
+        && !candidate.group
+        && !candidate.cooling
+        && (!require_binary || candidate.binary)
+        && file_plan(candidate, age_us, best_us, false).select
+}
+
 #[cfg(test)]
 mod proof_tests {
     use super::*;
+
+    #[test]
+    fn contact_failover_keeps_the_protocol_and_binding() {
+        let link = FileCandidate {
+            listed: true,
+            has_port: true,
+            ipv4: true,
+            binary: true,
+            ..Default::default()
+        };
+        assert!(contact_file_plan(link, 0, None, true));
+        assert!(contact_file_plan(link, 4, Some(5), true));
+        assert!(!contact_file_plan(link, 4, Some(4), true));
+        assert!(!contact_file_plan(link, -1, None, true));
+        assert!(!contact_file_plan(link, FRESH_US + 1, None, true));
+        let legacy = FileCandidate {
+            binary: false,
+            ..link
+        };
+        assert!(contact_file_plan(legacy, 0, None, false));
+        assert!(!contact_file_plan(legacy, 0, None, true));
+        for invalid in [
+            FileCandidate {
+                group: true,
+                ..link
+            },
+            FileCandidate {
+                ipv4: false,
+                ..link
+            },
+            FileCandidate {
+                listed: false,
+                ..link
+            },
+            FileCandidate {
+                has_port: false,
+                ..link
+            },
+            FileCandidate {
+                cooling: true,
+                ..link
+            },
+        ] {
+            assert!(!contact_file_plan(invalid, 0, None, false));
+        }
+    }
 
     #[test]
     fn binary_failover_requires_a_live_proof_and_ignores_beacon_order() {

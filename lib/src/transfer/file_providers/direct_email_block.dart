@@ -92,11 +92,11 @@ final class DirectProviderBlockRead {
     }
     final Uint8List key;
     final Uint8List hash;
-    final Uint8List nonce;
+    final AttachmentBlockHeader header;
     try {
       key = base64Decode(_file.encryptionKeyBase64);
       hash = base64Decode(_file.fileHashBase64);
-      nonce = Uint8List.fromList(_attachmentBlockNonce(_file, 0));
+      header = AttachmentBlockHeader(_file);
       if (key.length != 32 || hash.length != 32) return null;
     } on FormatException {
       return null;
@@ -107,14 +107,13 @@ final class DirectProviderBlockRead {
     try {
       final sealed = await _session.fetch();
       if (sealed == null || !_current) return null;
-      final aad = _attachmentChunkAssociatedData(_file, 0, _file.sizeBytes);
       final Uint8List? bytes;
       try {
         bytes = await Future.any<Uint8List?>([
           _worker.decrypt(
             key: key,
-            nonce: nonce,
-            aad: Uint8List.fromList(aad),
+            nonce: header.nonce(0),
+            aad: header.associatedData(0, _file.sizeBytes),
             ciphertext: sealed,
             expectedHash: hash,
           ),

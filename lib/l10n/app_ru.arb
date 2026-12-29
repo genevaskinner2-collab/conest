@@ -1729,6 +1729,7 @@
   "telegramPermEditOutgoing": "менять отправляемое",
   "telegramPermCommands": "добавлять команды",
   "telegramDownloads": "Загрузки",
+  "telegramComments": "Комментарии",
   "telegramUnreadMentions": "Непрочитанные упоминания и ответы",
   "telegramUnreadReactions": "Непрочитанные реакции",
   "telegramMarkUnread": "Отметить как непрочитанное",

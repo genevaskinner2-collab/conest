@@ -3,23 +3,27 @@ part of 'messenger_controller.dart';
 extension _ConversationDeletion on MessengerController {
   // A deletion on a linked sender's wire conversation also applies when
   // its message arrives through this account's mirrored contact chat.
-  String _directDeletionKey(String chat, ContactRecord sender, String target) =>
-      base64Encode(
-        dart_crypto.sha256
-            .convert(
-              utf8.encode(
-                jsonEncode([
-                  'direct-deletion-v1',
-                  chat,
-                  sender.deviceId,
-                  sender.accountId,
-                  sender.publicKeyBase64,
-                  target,
-                ]),
-              ),
-            )
-            .bytes,
-      );
+  String _directDeletionKey(
+    String chat,
+    ContactRecord sender,
+    String target, {
+    String? account,
+  }) => base64Encode(
+    dart_crypto.sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([
+              'direct-deletion-v1',
+              chat,
+              sender.deviceId,
+              account ?? sender.accountId,
+              sender.publicKeyBase64,
+              target,
+            ]),
+          ),
+        )
+        .bytes,
+  );
 
   bool _directDeleted(String chat, String device, String target) {
     final marks = _snapshot.directDeletionKeys;
@@ -27,10 +31,35 @@ extension _ConversationDeletion on MessengerController {
       return false;
     }
     final sender = _indexedContactByDeviceId(device);
-    return sender != null &&
-        !sender.ownDevice &&
-        _chatIdFor(sender) == chat &&
-        marks.contains(_directDeletionKey(chat, sender, target));
+    if (sender == null || sender.ownDevice || _chatIdFor(sender) != chat) {
+      return false;
+    }
+    if (marks.contains(_directDeletionKey(chat, sender, target))) return true;
+    final origins = _snapshot.directDeletionOrigins;
+    if (origins.isEmpty || !sender.isLinkedDevice) return false;
+    final binding = _originBinding(sender);
+    if (binding == null) return false;
+    final old = origins[binding];
+    if (old == null ||
+        old.isEmpty ||
+        !marks.contains(
+          _directDeletionKey(device, sender, target, account: old),
+        )) {
+      return false;
+    }
+    final anchor = _indexedContactByDeviceId(chat);
+    return anchor != null &&
+        !anchor.isHiddenDevice &&
+        anchor.canSendOutbound &&
+        !anchor.accountKeysDiffer &&
+        anchor.accountId == sender.accountId &&
+        anchor.accountKeyBase64 == sender.accountKeyBase64 &&
+        !anchor.accountRevokedDeviceIds.contains(device) &&
+        !_snapshot.contacts.any(
+          (row) =>
+              (row.deviceId == device && !identical(row, sender)) ||
+              (row.deviceId == chat && !identical(row, anchor)),
+        );
   }
 
   void _rememberDirectDeletion(

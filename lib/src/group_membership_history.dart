@@ -187,11 +187,6 @@ typedef _AccountDeparture = ({
   bool Function(String device) applies,
 });
 
-typedef _DepartureEpoch = ({
-  GroupHistoryCheckpoint? cutoff,
-  bool stillDeparted,
-});
-
 typedef _GrantPlan = ({
   bool account,
   GroupDepartureVerdict verdict,
@@ -248,7 +243,10 @@ class GroupMembershipHistory {
   final _departureCache = <String, Map<String, List<String>>>{};
   final _accountDepartures = <String, Map<String, List<_AccountDeparture>>>{};
   final _activeCache = <String, Set<String>>{};
-  final _departureEpochs = <(String, String, String), _DepartureEpoch>{};
+  final _departureEpochs =
+      <(String, String, String), GroupHistoryCheckpoint?>{};
+  String? _repairHead;
+  Set<String> _missingRepairs = const {};
   // Keep one signed head and bound both the keys and retained checkpoint
   // references. An event's signature, chain and live cutoff are never cached.
   String? _grantHead;
@@ -1920,21 +1918,20 @@ class GroupMembershipHistory {
     String headId,
   ) {
     return _records[removalId]!.checkpoints[author] ??
-        _departureEpoch(removalId, author, headId).cutoff;
+        _departureEpoch(removalId, author, headId);
   }
 
   /// Legacy removal without a signed checkpoint. Preserve traversal order
   /// for tied sequences and ignore attestations after *any* readmission
   /// descending from this removal, even when another branch stayed clear.
-  _DepartureEpoch _departureEpoch(
+  GroupHistoryCheckpoint? _departureEpoch(
     String removalId,
     String author,
     String headId,
   ) {
-    if (removalId == headId) return (cutoff: null, stillDeparted: true);
+    if (removalId == headId) return null;
     final key = (headId, removalId, author);
-    final cached = _departureEpochs[key];
-    if (cached != null) return cached;
+    if (_departureEpochs.containsKey(key)) return _departureEpochs[key];
     final phases = _epoch(
       removalId,
       (record) => _active(record.id).contains(author),
@@ -1953,10 +1950,7 @@ class GroupMembershipHistory {
     if (_departureEpochs.length >= 4096) {
       _departureEpochs.remove(_departureEpochs.keys.first);
     }
-    return _departureEpochs[key] = (
-      cutoff: earliest,
-      stillDeparted: phases[headId] == GroupGrantPhase.uninterrupted,
-    );
+    return _departureEpochs[key] = earliest;
   }
 
   /// Departed authors whose removal has no signed cutoff from the current
@@ -1966,18 +1960,30 @@ class GroupMembershipHistory {
   Set<String> departuresMissingCheckpoints() {
     final head = current;
     if (head == null) return const <String>{};
-    final missing = <String>{};
+    if (_repairHead == head.id) return _missingRepairs;
+    final candidates = <String>{};
+    final active = _active(head.id);
     for (final recordId in _ancestors(head.id)) {
       for (final author in _departures(recordId).keys) {
-        if (_records[recordId]!.checkpoints.containsKey(author) ||
-            _active(head.id).contains(author)) {
-          continue;
+        if (!_records[recordId]!.checkpoints.containsKey(author) &&
+            !active.contains(author)) {
+          candidates.add(author);
         }
-        final epoch = _departureEpoch(recordId, author, head.id);
-        if (epoch.stillDeparted && epoch.cutoff == null) missing.add(author);
       }
     }
-    return missing;
+    final missing = GroupAdmissionGraph.missingCheckpoints(
+      _records,
+      head.id,
+      candidates,
+      parents: (record) => record.parents,
+      active: (record) => _active(record.id),
+      hasCheckpoint: (record, author) => record.checkpoints.containsKey(author),
+    );
+    if (missing == null) {
+      throw const FormatException('Invalid signed membership graph.');
+    }
+    _repairHead = head.id;
+    return _missingRepairs = Set.unmodifiable(missing);
   }
 
   _GrantPlan _grantPlan(

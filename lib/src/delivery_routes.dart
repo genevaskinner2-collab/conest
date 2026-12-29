@@ -6,6 +6,9 @@ import 'models.dart';
 import 'native_library.dart';
 import 'route_health_tracker.dart';
 
+typedef _RelayRank = int Function(Pointer<Uint32>, int, Pointer<Uint16>);
+typedef _RelayRefusal = int Function(int, int);
+
 typedef _RankNative =
     Int32 Function(Pointer<Int64>, UintPtr, Int64, Uint8, Pointer<Uint16>);
 typedef _Rank = int Function(Pointer<Int64>, int, int, int, Pointer<Uint16>);
@@ -21,7 +24,10 @@ final class _DeliveryBuffer implements Finalizable {
   final Pointer<Uint16> result = malloc<Uint16>(capacity);
   final _Rank rank;
 
-  _DeliveryBuffer(this.rank) {
+  final _RelayRank? relayRank;
+  final _RelayRefusal? refusal;
+
+  _DeliveryBuffer(this.rank, this.relayRank, this.refusal) {
     _release.attach(this, rows.cast());
     _release.attach(this, result.cast());
   }
@@ -40,7 +46,23 @@ final class _DeliveryBuffer implements Finalizable {
         symbol,
         isLeaf: true,
       );
-      final buffer = _DeliveryBuffer(call);
+      const relay = 'conest_relay_preference_v1';
+      const refusal = 'conest_relay_refusal_v1';
+      final buffer = _DeliveryBuffer(
+        call,
+        library.providesSymbol(relay)
+            ? library.lookupFunction<
+                Int32 Function(Pointer<Uint32>, UintPtr, Pointer<Uint16>),
+                _RelayRank
+              >(relay, isLeaf: true)
+            : null,
+        library.providesSymbol(refusal)
+            ? library.lookupFunction<
+                Uint32 Function(Uint32, Uint8),
+                _RelayRefusal
+              >(refusal, isLeaf: true)
+            : null,
+      );
       for (var i = 0; i < 2 * stride; i++) {
         buffer.rows[i] = absent;
       }
@@ -104,6 +126,64 @@ final class _DeliveryBuffer implements Finalizable {
 abstract final class DeliveryRoutes {
   static final _native = _DeliveryBuffer.load();
   static bool get isNative => _native != null;
+  static bool get nativeRelayPolicy =>
+      _native?.relayRank != null && _native?.refusal != null;
+
+  static Duration? refusal(Duration? previous, {required bool overlapping}) {
+    final prior = previous?.inSeconds ?? 0;
+    final seconds =
+        _native?.refusal?.call(prior, overlapping ? 1 : 0) ??
+        (overlapping
+            ? 0
+            : prior == 0
+            ? 30
+            : prior == 30
+            ? 60
+            : 120);
+    return seconds == 0 ? null : Duration(seconds: seconds);
+  }
+
+  /// Only the relay tier participates. Each immutable history is examined
+  /// at most once and earlier discovery wins an exact tie.
+  static List<PeerEndpoint> rankRelays(
+    List<PeerEndpoint> routes,
+    Map<String, RelayHealthScore> scores,
+  ) {
+    if (routes.length < 2 || scores.isEmpty) return routes;
+    RelayHealthScore? score(int i) => scores[relayHealthEndpointKey(routes[i])];
+    final native = _native;
+    final rank = native?.relayRank;
+    if (native != null &&
+        rank != null &&
+        routes.length <= _DeliveryBuffer.capacity) {
+      final rows = native.rows.cast<Uint32>();
+      for (var i = 0; i < routes.length; i++) {
+        final history = score(i);
+        rows[i * 2] = history?.recentAttempts ?? 0;
+        rows[i * 2 + 1] = history?.recentSuccesses ?? 0;
+      }
+      if (rank(rows, routes.length, native.result) != routes.length) {
+        throw StateError('Invalid relay ranking');
+      }
+      return List.generate(
+        routes.length,
+        (i) => routes[native.result[i]],
+        growable: false,
+      );
+    }
+    final rows = List.generate(routes.length, (index) {
+      final history = score(index);
+      final count = history?.recentAttempts ?? 0;
+      final rate = count == 0 ? 1.0 : history!.successRate;
+      return (index: index, rate: rate, poor: count >= 5 && rate < 0.3);
+    }, growable: false);
+    rows.sort((a, b) {
+      if (a.poor != b.poor) return a.poor ? 1 : -1;
+      final order = b.rate.compareTo(a.rate);
+      return order == 0 ? a.index.compareTo(b.index) : order;
+    });
+    return [for (final row in rows) routes[row.index]];
+  }
 
   static List<PeerEndpoint> preferred(
     List<PeerEndpoint> routes,

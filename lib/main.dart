@@ -385,9 +385,14 @@ Future<void> _main(
     storageResolution.profile?.dataRoot ??
         await getApplicationSupportDirectory(),
   );
+  final savedRecovery = SavedRecoverySession();
   if (storageResolution.status == AppStorageResolutionStatus.ready) {
     try {
-      await _runConestWithProfile(storageResolution.profile!, startup: startup);
+      await _runConestWithProfile(
+        storageResolution.profile!,
+        startup: startup,
+        savedRecovery: savedRecovery,
+      );
       return;
     } on SavedRecoveryRequired {
       // The lock has been released. Show recovery for this same profile,
@@ -405,6 +410,7 @@ Future<void> _main(
       resolver: storageResolver,
       initialResolution: storageResolution,
       themeController: bootstrapThemeController,
+      savedRecovery: savedRecovery,
     ),
   );
 }
@@ -422,8 +428,10 @@ Future<void> _runConestWithProfile(
   DebugStartupMetrics? startup,
   String? passphrase,
   File? requiredSavedReceipt,
+  required SavedRecoverySession savedRecovery,
 }) async {
   final vaultStore = VaultStore(
+    savedRecovery: savedRecovery,
     enrollFreshSavedProfiles: const bool.fromEnvironment('CONEST_RAW_CANARY'),
     requiredSavedReceipt: requiredSavedReceipt,
     vaultFileProvider: () async => profile.vaultFile,
@@ -783,7 +791,10 @@ class ConestBootstrapApp extends StatefulWidget {
     required this.initialResolution,
     required this.themeController,
     this.chooseSavedReceipt = _chooseSavedReceipt,
+    this.savedRecovery,
   });
+
+  final SavedRecoverySession? savedRecovery;
 
   final Future<File?> Function() chooseSavedReceipt;
   final AppStorageResolver resolver;
@@ -795,6 +806,7 @@ class ConestBootstrapApp extends StatefulWidget {
 }
 
 class _ConestBootstrapAppState extends State<ConestBootstrapApp> {
+  late final _savedRecovery = widget.savedRecovery ?? SavedRecoverySession();
   bool _starting = false;
   String? _error;
   late AppStorageProfile? _recoveryProfile =
@@ -828,6 +840,7 @@ class _ConestBootstrapAppState extends State<ConestBootstrapApp> {
         selection.profile,
         passphrase: selection.passphrase,
         requiredSavedReceipt: receipt,
+        savedRecovery: _savedRecovery,
       );
     } catch (error) {
       if (!mounted) return;

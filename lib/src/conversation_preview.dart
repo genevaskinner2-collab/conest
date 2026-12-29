@@ -118,3 +118,71 @@ ConversationPreview? projectConversation<T>(
     calloc.free(state);
   }
 }
+
+typedef _AppendNative =
+    Int32 Function(Int64, Int64, Int64, Int64, Int64, Int64);
+typedef _Append = int Function(int, int, int, int, int, int);
+final _append = _loadAppend();
+
+_Append? _loadAppend() {
+  const name = 'conest_conversation_append_v1';
+  for (final path in conestNativeLibraryCandidates()) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(path);
+    } on ArgumentError {
+      continue;
+    }
+    if (!library.providesSymbol(name)) return null;
+    final step = library.lookupFunction<_AppendNative, _Append>(
+      name,
+      isLeaf: true,
+    );
+    if (step(0, 0, 0, 0, 9, 0) != 1 ||
+        step(1, 1, 1, 2, 5, 5) != 3 ||
+        step(1, 2, 1, 1, 6, 5) != 5 ||
+        step(1, 2, 1, 3, 6, 5) != 7 ||
+        step(1, 1, 1, 1, 0, 0) != 0 ||
+        step(2, 1, 3, 2, 0, 0) != 0 ||
+        step(4, 0, 1, 1, 1, 0) != -1) {
+      throw StateError('Conversation append ABI mismatch.');
+    }
+    return step;
+  }
+  return null;
+}
+
+bool get nativePreviewAppendAvailable => _append != null;
+
+/// Only a proven immutable prefix with a unique maximum can be extended.
+/// A null step asks for the original full comparison on the next read.
+({bool latest, bool unread})? advanceConversation(
+  ConversationFact? last,
+  ConversationFact? next, {
+  required int? readThrough,
+}) {
+  final append = _append;
+  if (append != null) {
+    final code = append(
+      last == null ? 0 : last.order.index + 1,
+      last?.key ?? 0,
+      next == null ? 0 : next.order.index + 1,
+      next?.key ?? 0,
+      next?.arrived ?? _missing,
+      readThrough ?? _missing,
+    );
+    if (code == 0) return null;
+    if (code < 1 || code > 7 || code.isEven) {
+      throw StateError('Invalid native conversation append.');
+    }
+    return (latest: code & 2 != 0, unread: code & 4 != 0);
+  }
+  if (next == null) return (latest: false, unread: false);
+  if (last != null && (last.order != next.order || last.key == next.key)) {
+    return null;
+  }
+  return (
+    latest: last == null || next.key > last.key,
+    unread: (next.arrived ?? _missing) > (readThrough ?? _missing),
+  );
+}

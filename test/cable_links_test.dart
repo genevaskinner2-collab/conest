@@ -882,6 +882,68 @@ void main() {
       rig.links.dispose();
     });
 
+    testWidgets('direct cable failover honors port, framing and cooldown', (
+      tester,
+    ) async {
+      final mode = Platform.environment['CONEST_CABLE_CONTACT_FILE_NATIVE'];
+      if (mode != null) expect(CablePolicy.hasNativeContactFile, mode == '1');
+      const peer = 'dev-peer';
+      const first = '169.254.20.2';
+      const second = '169.254.20.3';
+      const legacy = '169.254.20.4';
+      rig.payloadReady = false;
+      rig.interfaces.interfaces.add(
+        RawInterface(name: 'usb0', index: 8, addresses: ['169.254.10.3']),
+      );
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      void prove(String host, int index, int port, {int binary = 1}) {
+        rig.now = rig.now.add(const Duration(seconds: 1));
+        expect(
+          rig.links.observeBeacon(
+            deviceId: peer,
+            address: host,
+            relayPort: 7667,
+            ifIndex: index,
+          ),
+          isTrue,
+        );
+        expect(
+          rig.links.onProbeReply(
+            rig.probes.last.$3,
+            peer,
+            replyPorts: LinkPorts(direct: port, binary: binary),
+          ),
+          isTrue,
+        );
+      }
+
+      LinkEntry? fail(String host, int port, {bool binary = true}) =>
+          rig.links.afterDirectFailure(
+            peer,
+            host,
+            port,
+            binary: binary,
+            cooldown: const Duration(seconds: 10),
+          );
+      prove(first, 7, 6767);
+      prove(second, 8, 6868);
+      prove(legacy, 8, 6969, binary: 0);
+      rig.links.notePorts(peer, {'direct': 7070, 'binary': 1});
+      final retry = fail(first, 6767)!;
+      expect(retry.address, second);
+      expect(rig.links.filePortsFor(retry)?.direct, 6868);
+      expect(fail(second, 6868), isNull);
+      expect(fail(second, 6868, binary: false)?.address, legacy);
+      expect(rig.links.isConfirmedAddress(peer, first), isTrue);
+      rig.now = rig.now.add(const Duration(seconds: 11));
+      expect(fail(second, 6868)?.address, first);
+      rig.knownDevices.clear();
+      rig.groupProofs[peer] = Object();
+      expect(fail(second, 6868), isNull);
+      rig.links.dispose();
+    });
+
     testWidgets('group files can retry a second proven binary cable', (
       tester,
     ) async {

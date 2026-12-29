@@ -773,6 +773,105 @@ mod journal_tests {
     }
 }
 
+/// Validate an entire negotiated frame before importing its first row.
+/// Empty pages may advance past rows skipped by the sender. The character
+/// budget is UTF-16, independent of the encrypted envelope's byte debit.
+pub fn admit_tagged(
+    rows: u64,
+    characters: u64,
+    limit: u64,
+    more: bool,
+    cursor: Option<bool>,
+) -> bool {
+    (1..=PAGE_ROWS as u64).contains(&limit)
+        && rows <= limit
+        && (rows == 0) == (characters == 0)
+        && rows <= characters
+        && characters <= PAGE_CHARS
+        && cursor.unwrap_or(!more)
+}
+
+#[test]
+fn negotiated_frames_respect_the_producer_budget_before_import() {
+    let n = PAGE_ROWS as u64;
+    assert!(admit_tagged(0, 0, n, false, None));
+    assert!(admit_tagged(0, 0, n, true, Some(true)));
+    assert!(admit_tagged(1, PAGE_CHARS, n, false, Some(true)));
+    assert!(admit_tagged(n, PAGE_CHARS, n, true, Some(true)));
+    assert!(!admit_tagged(n, PAGE_CHARS + 1, n, false, None));
+    assert!(!admit_tagged(n + 1, n + 1, n, false, None));
+    assert!(!admit_tagged(2, 2, 1, false, None));
+    assert!(!admit_tagged(1, 0, n, false, None));
+    assert!(!admit_tagged(0, 1, n, false, None));
+    assert!(!admit_tagged(1, 1, n, true, None));
+    assert!(!admit_tagged(1, 1, n, false, Some(false)));
+    assert!(!admit_tagged(1, u64::MAX, n, false, None));
+    assert!(!admit_tagged(1, 1, u64::MAX, false, None));
+}
+
+/// A request or refusal belongs to its exact authenticated turn. Only a
+/// digest may be reissued with fewer subjects and a fresh envelope id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Metadata {
+    pub messages: bool,
+    pub saved: bool,
+    pub complete: bool,
+}
+
+impl Metadata {
+    pub fn plan(
+        chats: u16,
+        saved: u16,
+        eligible: u16,
+        messages: bool,
+        notes: bool,
+        digest: bool,
+    ) -> Option<Self> {
+        let count = usize::from(chats) + usize::from(saved);
+        let limit = if digest { CHATS } else { 32 };
+        if count == 0 || count > limit || eligible > chats {
+            return None;
+        }
+        let complete = (chats == 0 || (messages && eligible == chats)) && (saved == 0 || notes);
+        let send = complete || digest;
+        Some(Self {
+            messages: send && eligible != 0 && messages,
+            saved: send && saved != 0 && notes,
+            complete,
+        })
+    }
+}
+
+#[test]
+fn partial_metadata_does_not_authorize_an_indivisible_request() {
+    let run = |eligible, digest| Metadata::plan(2, 1, eligible, true, false, digest);
+    assert_eq!(
+        run(1, true),
+        Some(Metadata {
+            messages: true,
+            saved: false,
+            complete: false
+        })
+    );
+    assert_eq!(
+        run(2, false),
+        Some(Metadata {
+            messages: false,
+            saved: false,
+            complete: false
+        })
+    );
+    assert_eq!(run(3, true), None);
+    assert_eq!(Metadata::plan(0, 0, 0, true, true, true), None);
+    assert_eq!(Metadata::plan(u16::MAX, 1, 1, true, true, true), None);
+    assert_eq!(Metadata::plan(32, 1, 32, true, true, false), None);
+    assert!(
+        Metadata::plan(255, 1, 255, true, true, true)
+            .unwrap()
+            .complete
+    );
+}
+
 /// Outbound history retains the deployed UTF-16 limit. The independent
 /// byte reservation covers an escaped JSON array and its current cursor.
 pub const PAGE_CHARS: u64 = 48 * 1024;

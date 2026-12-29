@@ -13,6 +13,9 @@ typedef _Directory =
     int Function(int, int, Pointer<Int64>, int, Pointer<Uint32>);
 typedef _CursorNative = Int64 Function(Int64, Int64, Pointer<Int64>, Size);
 typedef _Cursor = int Function(int, int, Pointer<Int64>, int);
+typedef _DiscussionNative =
+    Int64 Function(Int64, Int64, Int64, Pointer<Int64>, Size);
+typedef _Discussion = int Function(int, int, int, Pointer<Int64>, int);
 typedef TelegramSelection = ({List<int> positions, bool more});
 
 /// TDLib owns the full data. The core selects rows using only numeric IDs.
@@ -152,6 +155,65 @@ abstract final class TelegramPolicy {
     }
     final skip = rows.firstOrNull?.id == before;
     return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
+  }
+
+  static final _discussion = _loadDiscussion();
+  static bool get nativeDiscussion => _discussion != null;
+  static _Discussion? _loadDiscussion() {
+    const symbol = 'conest_telegram_discussion_v1';
+    final library = telegramNativeLibrary;
+    if (library == null || !library.providesSymbol(symbol)) return null;
+    return library.lookupFunction<_DiscussionNative, _Discussion>(
+      symbol,
+      isLeaf: true,
+    );
+  }
+
+  /// Each entry carries the response's chat, message and topic IDs.
+  static ({bool skip, int next})? discussion(
+    int chat,
+    int root,
+    int before,
+    List<(int, int, int)> rows,
+  ) {
+    if (rows.length > 50) return null;
+    final native = _discussion;
+    if (native != null) {
+      final result = using((arena) {
+        final input = rows.isEmpty
+            ? nullptr.cast<Int64>()
+            : arena<Int64>(3 * rows.length);
+        for (final (i, row) in rows.indexed) {
+          input[3 * i] = row.$1;
+          input[3 * i + 1] = row.$2;
+          input[3 * i + 2] = row.$3;
+        }
+        return native(chat, root, before, input, rows.length);
+      });
+      if (result < 0 || result >= 1 << 54) return null;
+      return (skip: result > maxUser, next: result & maxUser);
+    }
+    if (chat >= 0 ||
+        chat < -maxUser ||
+        root <= 0 ||
+        root > maxUser ||
+        before != 0 && (before <= root || before > maxUser)) {
+      return null;
+    }
+    var previous = maxUser + 1;
+    for (final (peer, id, topic) in rows) {
+      if (peer != chat ||
+          id < root ||
+          id >= previous ||
+          before > 0 && id > before ||
+          topic != root && !(id == root && topic == 0)) {
+        return null;
+      }
+      previous = id;
+    }
+    final skip = rows.firstOrNull?.$2 == before;
+    final end = rows.length == (skip ? 1 : 0) || previous == root;
+    return (skip: skip, next: end ? 0 : previous);
   }
 
   static TelegramSelection history(List<int> ids) {

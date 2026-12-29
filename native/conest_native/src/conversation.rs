@@ -75,6 +75,27 @@ pub unsafe extern "C" fn conest_conversation_preview_v1(
     }
 }
 
+/// 0 needs the full comparator. Otherwise bit 0 means accepted, bit 1
+/// replaces the maximum and bit 2 increments the unread badge.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_conversation_append_v1(
+    last_kind: i64,
+    last_key: i64,
+    kind: i64,
+    key: i64,
+    arrived: i64,
+    read_through: i64,
+) -> i32 {
+    use conest_core::conversation::{PreviewStep, advance_preview};
+    match advance_preview(last_kind, last_key, [kind, key, arrived], read_through) {
+        None => -1,
+        Some(PreviewStep::Compare) => 0,
+        Some(PreviewStep::Append { latest, unread }) => {
+            1 | (i32::from(latest) << 1) | (i32::from(unread) << 2)
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_conversation_transition_v1(current: u8, requested: u8, flags: u8) -> i32 {
     conest_core::conversation::transition(current, requested, flags).map_or(-1, i32::from)

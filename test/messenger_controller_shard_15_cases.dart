@@ -1232,6 +1232,47 @@ void registerMessengerControllerShard15() {
     expect(relay.fetchAttempts.length, greaterThan(fetches));
   });
 
+  test('an older successful fetch preserves a newer relay refusal', () async {
+    final now = DateTime.utc(2026, 10, 22, 12);
+    final inner = _BlockingFetchRelayClient();
+    final scoring = scoringRelayClientForTesting(inner, () => now);
+    final entered = inner.blockNextFetch();
+    addTearDown(inner.releaseBlockedFetch);
+    final pending = scoring.client.fetchEnvelopes(
+      host: 'tunnel.example',
+      port: 7667,
+      recipientDeviceId: 'dev-b',
+      expectedIdentityPublicKeyBase64: 'relay-a',
+    );
+    await entered.timeout(const Duration(seconds: 3));
+    inner.storeErrorFor = (_) => StateError('rate limit exceeded');
+    await expectLater(
+      scoring.client.storeEnvelope(
+        host: 'tunnel.example',
+        port: 7667,
+        recipientDeviceId: 'dev-b',
+        envelope: RelayEnvelope(
+          kind: 'direct_message',
+          messageId: 'msg-1',
+          conversationId: 'conv',
+          senderAccountId: 'acc-a',
+          senderDeviceId: 'dev-a',
+          recipientDeviceId: 'dev-b',
+          createdAt: now,
+          payloadBase64: 'aGVsbG8=',
+        ),
+        expectedIdentityPublicKeyBase64: 'relay-a',
+      ),
+      throwsStateError,
+    );
+    inner.releaseBlockedFetch();
+    await pending;
+    expect(
+      scoring.pausedUntil('tunnel.example', 7667, 'relay-a'),
+      now.add(const Duration(seconds: 30)),
+    );
+  });
+
   test('a rate-limit pause covers one relay\'s addresses, not other relays '
       'on the same host', () async {
     final now = DateTime.utc(2026, 10, 22, 12);

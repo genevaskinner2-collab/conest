@@ -1516,13 +1516,10 @@ extension GroupAccountsController on MessengerController {
 
   RouteScore _routeScoreFor(String deviceId, DateTime now) {
     final record = _reachability.recordByDeviceId(deviceId);
-    final heard = record?.lastAnySignalAt;
-    final twoWay = record?.lastTwoWaySuccessAt;
-    return RouteScore(
-      heardAgo: heard == null ? null : now.difference(heard.toUtc()),
-      direct:
-          twoWay != null &&
-          now.difference(twoWay.toUtc()) < const Duration(minutes: 2),
+    return RouteScore.local(
+      now,
+      record?.lastAnySignalAt,
+      record?.lastTwoWaySuccessAt,
     );
   }
 
@@ -1713,9 +1710,8 @@ extension GroupAccountsController on MessengerController {
     ];
     if (devices.length < 2) return false;
     final now = _now().toUtc();
-    if (now.difference(message.createdAt.toUtc()) >= _gatewayGrace) {
-      return false;
-    }
+    final age = now.difference(message.createdAt.toUtc());
+    if (age.isNegative || age >= _gatewayGrace) return false;
     final score = _routeScoreFor(contact.deviceId, now);
     if (score.direct && !_assumeSlowRoutes) return false;
     final gateway = electGateway('${group.groupId}|${entry.accountId}', {

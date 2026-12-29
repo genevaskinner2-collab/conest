@@ -124,6 +124,68 @@ void main() {
     }
   });
 
+  test('M29 checkpoint repairs exclude interrupted and attested removals', () {
+    final native = Platform.environment['CONEST_GROUP_CHECKPOINTS_NATIVE'];
+    if (native != null) {
+      expect(GroupAdmissionGraph.checkpointsNatively, native == '1');
+    }
+    final random = Random(296);
+    for (var sample = 0; sample < 128; sample++) {
+      final graph = <String, _Node>{};
+      final ancestors = <String, Set<String>>{};
+      final active = <String, Set<String>>{};
+      final signed = <String, Set<String>>{};
+      final authors = {for (var i = 0; i <= sample % 97; i++) 'author-$i'};
+      for (var i = 0; i < 2 + sample % 38; i++) {
+        final parents = <String>{
+          if (i > 0) random.nextInt(i).toString(),
+          if (i > 2 && random.nextBool()) random.nextInt(i).toString(),
+        };
+        final id = i.toString();
+        graph[id] = (id: id, parents: parents.toList());
+        ancestors[id] = {
+          id,
+          for (final parent in parents) ...ancestors[parent]!,
+        };
+        active[id] = {
+          for (final author in authors)
+            if (random.nextInt(3) == 0) author,
+        };
+        signed[id] = {
+          for (final author in authors)
+            if (random.nextInt(5) == 0) author,
+        };
+      }
+      final head = random.nextInt(graph.length).toString();
+      final chain = ancestors[head]!;
+      final expected = <String>{};
+      for (final id in chain) {
+        for (final parent in graph[id]!.parents) {
+          for (final author in active[parent]!) {
+            final answered = chain.any(
+              (later) =>
+                  ancestors[later]!.contains(id) &&
+                  (active[later]!.contains(author) ||
+                      signed[later]!.contains(author)),
+            );
+            if (!answered) expected.add(author);
+          }
+        }
+      }
+      expect(
+        GroupAdmissionGraph.missingCheckpoints(
+          graph,
+          head,
+          authors,
+          parents: (node) => node.parents,
+          active: (node) => active[node.id]!,
+          hasCheckpoint: (node, author) => signed[node.id]!.contains(author),
+        ),
+        expected,
+      );
+    }
+  });
+
   test('M29 wide head filters retain shared ancestry across batches', () {
     final native = Platform.environment['CONEST_GROUP_EFFECTIVE_ROWS_NATIVE'];
     if (native != null) {

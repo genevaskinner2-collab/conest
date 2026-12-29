@@ -1277,6 +1277,7 @@ class _FakeRelayClient extends RelayClient {
 
 class _LeasedFakeRelayClient extends _FakeRelayClient {
   int acknowledgementCount = 0;
+  Future<void> Function(String)? beforeDelivery;
 
   @override
   Future<RelayFetchBatch> fetchLeasedEnvelopes({
@@ -1300,6 +1301,7 @@ class _LeasedFakeRelayClient extends _FakeRelayClient {
       waitFor: waitFor,
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
+    if (envelopes.isNotEmpty) await beforeDelivery?.call(recipientDeviceId);
     return RelayFetchBatch(
       envelopes: envelopes,
       leaseId: envelopes.isEmpty ? null : 'lease-0123456789abcdef',

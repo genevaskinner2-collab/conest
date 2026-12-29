@@ -22,6 +22,7 @@ extension OwnDeviceSettingsController on MessengerController {
 
   void _withdrawQueuedSettings() {
     _settingsShareEpoch++;
+    _settingsConsentEpoch++;
     // A session reset can replay accepted controls for 30 minutes. Never
     // restore an earlier opt-in after settings sharing has been turned off.
     _withdrawSyncControls(_isQueuedSettingsBundle);
@@ -133,7 +134,20 @@ extension OwnDeviceSettingsController on MessengerController {
     ContactRecord sender,
     Map<String, dynamic> event,
     bool Function() currentLink,
-  ) async {
+    int consentEpoch, {
+    bool retry = true,
+  }) async {
+    // Another authenticated write may be publishing new per-field clocks.
+    // Read the winners from the committed snapshot after that turn.
+    while (_publishingDecision != null) {
+      await _publishingDecision!.future;
+    }
+    final owner = _contactApprovalOwner;
+    if (owner == null ||
+        consentEpoch != _settingsConsentEpoch ||
+        !currentLink()) {
+      return;
+    }
     final me = identity;
     final current = _contactByDeviceId(sender.deviceId);
     final values = event['values'];
@@ -202,18 +216,51 @@ extension OwnDeviceSettingsController on MessengerController {
     final changed = downloadsChanged ||
         before.storageReserveEnabled != next.storageReserveEnabled ||
         before.irohTransferLimitEnabled != next.irohTransferLimitEnabled;
-    // The three shared values cannot change listener or transport policy.
-    // Even an identical value with a newer author needs a durable clock.
-    _snapshot = _snapshot.copyWith(
-      identity: me.copyWith(
-        connectivity: next.copyWith(
-          settingsChangedAt: last == null || when.isAfter(last) ? when : last,
-          settingsClocks: clocks,
-        ),
-      ),
+    // Publish values and clocks together. A failed write must leave the
+    // old revision eligible for a retry of the same authenticated envelope.
+    final committed = next.copyWith(
+      settingsChangedAt: last == null || when.isAfter(last) ? when : last,
+      settingsClocks: clocks,
     );
+    var stale = false;
+    bool sameView() =>
+        identical(owner, _contactApprovalOwner) &&
+        consentEpoch == _settingsConsentEpoch;
+    bool unchanged() {
+      if (sameView() && identical(identity?.connectivity, before)) return true;
+      stale = true;
+      return false;
+    }
+
+    bool authorized() {
+      if (currentLink() && unchanged()) return true;
+      stale = true;
+      return false;
+    }
+
+    try {
+      await _publishVaultDecision(
+        current: unchanged,
+        // A revocation before publication vetoes the write. A subsequent
+        // revocation must still preserve an already committed preference.
+        withinWindow: authorized,
+        apply: (source) => source.copyWith(
+          identity: source.identity!.copyWith(connectivity: committed),
+        ),
+      );
+    } on StateError {
+      if (!stale) rethrow;
+      if (!sameView() || !currentLink()) return;
+      // A concurrent local setting changed. Compare revisions once more
+      // over the new choices, preserving unrelated device-local values.
+      if (!retry) rethrow;
+      return _takeSharedSettings(
+        sender, event, currentLink, consentEpoch, retry: false,
+      );
+    }
+    if (!sameView() || !identical(identity?.connectivity, committed)) return;
     if (downloadsChanged) _refreshAutomaticDownloads();
-    await _saveSnapshotSilently(notify: changed);
+    if (changed) notifyListeners();
     if (!currentLink()) return;
     if (limitLifted &&
         identity?.connectivity.irohTransferLimitEnabled == false) {

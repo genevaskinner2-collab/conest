@@ -108,6 +108,13 @@ extension _RelayProvider on MessengerController {
   /// destination cannot retire an independent GET or PUT on another one.
   void _reviewRelayBindings() {
     if (!_fileRoutesActive) return;
+    // Removing a legacy or longer-lived route can expose an earlier
+    // deadline on the only advertised copy that is still registered.
+    for (final entry in _leftBlobs.entries) {
+      if (entry.value.announcement != null) {
+        _watchRelayExpiry(entry.key, entry.value);
+      }
+    }
     for (final id in _leavingBlobs) {
       final left = _leftBlobs[id];
       final state = _outboundAttachments[id];
@@ -303,7 +310,9 @@ extension _RelayProvider on MessengerController {
   }
 
   void _watchRelayExpiry(String id, LeftBlobs left) {
-    final deadline = left.finalExpiry;
+    final deadline = left.finalExpiryWhere(
+      (route) => _registeredRelayRoute(left, route),
+    );
     if (deadline == null) {
       _forgetRelayExpiry(id);
       return;
@@ -716,6 +725,12 @@ extension _RelayProvider on MessengerController {
             descriptor.sizeBytes - index * descriptor.chunkSize,
           ) +
           16;
+      final timeout = blobs.readTimeoutMs(
+        source.id,
+        size,
+        _now().millisecondsSinceEpoch,
+      );
+      if (timeout == null) return;
       awaitingRelay = true;
       _registerHiddenRoute(relay);
       final bytes = await lease.wait(
@@ -732,6 +747,7 @@ extension _RelayProvider on MessengerController {
             expectedIdentityPublicKeyBase64: pin,
           ),
         ),
+        timeoutMs: timeout,
       );
       awaitingRelay = false;
       if (bytes == null || !current()) return;
@@ -1139,8 +1155,12 @@ extension _RelayProvider on MessengerController {
         if (working.isEmpty || !permitted()) {
           return;
         }
-        final block = await _readOutboundAttachmentBlock(state, index);
-        final name = blobHashOf(block.ciphertext);
+        late final String name;
+        final block = await _readOutboundAttachmentBlock(
+          state,
+          index,
+          onBlobHash: (hash) => name = hash,
+        );
         blobHashes.add(name);
         plainHashes.add(block.hash);
         Future<bool> put(PeerEndpoint relay, {bool overlapping = false}) async {

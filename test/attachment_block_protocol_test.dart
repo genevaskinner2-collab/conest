@@ -5,7 +5,9 @@ import 'dart:typed_data';
 
 import 'package:conest/src/attachment_block_worker.dart';
 import 'package:conest/src/attachment_file_io.dart';
+import 'package:conest/src/models.dart' show AttachmentDescriptor;
 import 'package:conest/src/native_attachment_crypto.dart';
+import 'package:conest/src/transfer/attachment_block_header.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -69,6 +71,36 @@ Future<Uint8List> _open(
 }
 
 void main() {
+  test('active transfer headers match deployed v2 bytes without aliasing', () {
+    AttachmentBlockHeader header({int prefixBytes = 16}) =>
+        AttachmentBlockHeader(
+          AttachmentDescriptor(
+            id: 'att-猫-"📎"\\',
+            fileName: 'file.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: _size,
+            chunkSize: _blockSize,
+            chunkHashes: const [],
+            encryptionKeyBase64: base64Encode(_key),
+            createdAt: DateTime.utc(2026),
+            fileHashBase64: _fileHash,
+            noncePrefixBase64: base64Encode(_nonce(0).sublist(0, prefixBytes)),
+          ),
+        );
+    final block = header();
+    for (final index in [0, 1, 2, 9, 10, 99, 100, 1024, 16383]) {
+      final nonce = block.nonce(index);
+      final aad = block.associatedData(index, index == 2 ? 23 : _blockSize);
+      expect(nonce, _nonce(index));
+      expect(aad, _aad(index));
+      nonce.fillRange(0, nonce.length, 0);
+      aad.fillRange(0, aad.length, 0);
+    }
+    expect(() => block.nonce(-1), throwsFormatException);
+    expect(() => header(prefixBytes: 15), throwsFormatException);
+    expect(() => header(prefixBytes: 17), throwsFormatException);
+  });
+
   final native = NativeAttachmentCrypto.tryCreate();
   if (Platform.environment['CONEST_REQUIRE_ATTACHMENT_OWNED_OUTPUT'] == '1') {
     test('candidate exports bounded private-spool output', () {
@@ -81,6 +113,34 @@ void main() {
       expect(native?.supportsPrivateSources, isTrue);
     });
   }
+
+  test('the relay name hashes the exact wire block and its tag', () async {
+    final worker = AttachmentBlockWorker();
+    addTearDown(worker.close);
+    final names = <String>[];
+    final block = await worker.encrypt(
+      key: _key,
+      nonce: _nonce(2),
+      aad: _aad(2),
+      plaintext: _tail,
+      onBlobHash: names.add,
+    );
+    expect(base64Encode(block.ciphertext), _sealed);
+    expect(base64Encode(block.hash), _digest);
+    expect(names, [crypto.sha256.convert(base64Decode(_sealed)).toString()]);
+    expect(await _open(worker, blob: names.single), _tail);
+    await expectLater(
+      worker.encrypt(
+        key: _key,
+        nonce: Uint8List(23),
+        aad: _aad(2),
+        plaintext: _tail,
+        onBlobHash: names.add,
+      ),
+      throwsStateError,
+    );
+    expect(names, hasLength(1));
+  });
 
   test('deployed JSON bytes and short final block match the pinned vector', () async {
     final worker = AttachmentBlockWorker();
@@ -239,6 +299,7 @@ void main() {
     int index, {
     int? length,
     int? nonceIndex,
+    void Function(String)? onBlobHash,
   }) => worker.encryptSource(
     source: source,
     key: _key,
@@ -246,6 +307,30 @@ void main() {
     aad: _aad(index),
     index: index,
     length: length ?? (index == 2 ? 23 : _blockSize),
+    onBlobHash: onBlobHash,
+  );
+
+  test(
+    'private spool names remain attached to their own worker response',
+    () async {
+      final worker = AttachmentBlockWorker(useOwnedOutput: true);
+      addTearDown(worker.close);
+      final source = reserve(await fixture());
+      await Future.wait([
+        for (final index in [2, 0, 1, 0, 2])
+          () async {
+            final names = <String>[];
+            final block = await read(
+              worker,
+              source,
+              index,
+              onBlobHash: names.add,
+            );
+            expect(names, [crypto.sha256.convert(block.ciphertext).toString()]);
+          }(),
+      ]);
+      expect(worker.ownedOutputBlocks, 0);
+    },
   );
 
   if (native.supportsOwnedOutput) {

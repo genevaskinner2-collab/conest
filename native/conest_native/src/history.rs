@@ -2,6 +2,95 @@
 //! Each command is bounded and non-blocking, suitable for a Dart leaf call.
 use conest_core::history::{Action, Page, Queue, Request, before};
 
+/// Bit 0 requests continuation. Bits 1 and 2 mean cursor present and
+/// cursor validated respectively. One leaf call per negotiated page.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_inbound_v1(
+    rows: i64,
+    characters: i64,
+    limit: i64,
+    flags: i64,
+) -> i64 {
+    let (Ok(rows), Ok(characters), Ok(limit), 0..=7) = (
+        u64::try_from(rows),
+        u64::try_from(characters),
+        u64::try_from(limit),
+        flags,
+    ) else {
+        return -1;
+    };
+    let cursor = match flags & 6 {
+        0 => None,
+        2 => Some(false),
+        6 => Some(true),
+        _ => return -1,
+    };
+    i64::from(conest_core::history::admit_tagged(
+        rows,
+        characters,
+        limit,
+        flags & 1 != 0,
+        cursor,
+    ))
+}
+
+#[test]
+fn tagged_frames_never_treat_an_invalid_cursor_as_absent() {
+    let frame = conest_history_inbound_v1;
+    assert_eq!(frame(0, 0, 50, 0), 1);
+    assert_eq!(frame(0, 0, 50, 1), 0);
+    assert_eq!(frame(1, 1, 50, 2), 0);
+    assert_eq!(frame(1, 1, 50, 4), -1);
+    assert_eq!(frame(1, 1, 50, 8), -1);
+    assert_eq!(frame(1, -1, 50, 0), -1);
+    assert_eq!(frame(1, 49152, 50, 7), 1);
+    assert_eq!(frame(1, 49153, 50, 7), 0);
+    assert_eq!(frame(65537, 1, 50, 7), 0);
+}
+
+/// Bits 0..1 identify admissible subjects. Bit 2 permits the complete
+/// envelope. Without it only a fresh digest may carry any selected rows.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_metadata_v1(
+    chats: i64,
+    saved: i64,
+    eligible: i64,
+    flags: i64,
+) -> i64 {
+    let (Ok(chats), Ok(saved), Ok(eligible), 0..=7) = (
+        u16::try_from(chats),
+        u16::try_from(saved),
+        u16::try_from(eligible),
+        flags,
+    ) else {
+        return -1;
+    };
+    let Some(plan) = conest_core::history::Metadata::plan(
+        chats,
+        saved,
+        eligible,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+    ) else {
+        return -1;
+    };
+    i64::from(plan.messages) | i64::from(plan.saved) << 1 | i64::from(plan.complete) << 2
+}
+
+#[test]
+fn metadata_keeps_only_permitted_parts_of_a_digest() {
+    let plan = conest_history_metadata_v1;
+    assert_eq!(plan(1, 1, 1, 7), 7);
+    assert_eq!(plan(1, 1, 1, 6), 2);
+    assert_eq!(plan(1, 1, 1, 2), 0);
+    assert_eq!(plan(1, 1, 0, 7), 2);
+    assert_eq!(plan(2, 1, 1, 7), 3);
+    assert_eq!(plan(1, 1, -1, 7), -1);
+    assert_eq!(plan(65537, 1, 1, 7), -1);
+    assert_eq!(plan(1, 1, 1, 8), -1);
+}
+
 fn encode(action: Action) -> i64 {
     match action {
         Action::Ignore => 0,

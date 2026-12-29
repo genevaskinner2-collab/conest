@@ -1194,6 +1194,67 @@ void registerMessengerControllerShard06() {
     },
   );
 
+  test('a removed mailbox stays retired after a successful health check',
+      () async {
+    final relay = _BlockingFetchRelayClient();
+    final controller = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    addTearDown(controller.dispose);
+    await controller.pollNow();
+    bool fetched() => relay.fetchAttempts.any(
+      (address) => address.startsWith('relay.example:'),
+    );
+    expect(fetched(), isTrue);
+    relay.fetchAttempts.clear();
+
+    // While the loopback fetch is pending, retire all transports for
+    // this host. Neither the old route list nor the next poll can use it.
+    final entered = relay.blockNextFetch();
+    addTearDown(relay.releaseBlockedFetch);
+    final oldPoll = controller.pollNow();
+    await entered.timeout(const Duration(seconds: 2));
+    for (final route in controller.configuredRelays.toList()) {
+      await controller.removeRelay(route);
+    }
+    relay.releaseBlockedFetch();
+    await oldPoll;
+    expect(fetched(), isFalse);
+    await controller.pollNow();
+    expect(fetched(), isFalse);
+    await controller.addRelay(host: 'tcp://relay.example', port: 7667);
+    await controller.pollNow();
+    expect(fetched(), isTrue);
+  });
+
+  test('contact mailbox polling follows the current automatic relay choice',
+      () async {
+    final relay = _FakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    expect(alice.configuredRelays, isEmpty);
+    for (final allowed in [true, false, true]) {
+      await alice.updateAutoUseContactRelays(allowed);
+      relay.fetchAttempts.clear();
+      await alice.pollNow();
+      expect(
+        relay.fetchAttempts.any((address) => address.startsWith('relay.example:')),
+        allowed,
+      );
+    }
+  });
+
   test('overlapping pollNow callers await the active mailbox pass', () async {
     final relayClient = _BlockingFetchRelayClient();
     final controller = await _createController(
@@ -1220,6 +1281,46 @@ void registerMessengerControllerShard06() {
     relayClient.releaseBlockedFetch();
     await Future.wait([firstPoll, secondPoll]);
     expect(secondCompleted, isTrue);
+  });
+
+  test('a late mailbox lease cannot cross a client mode switch', () async {
+    final relay = _LeasedFakeRelayClient();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+    );
+    final bob = await _createController(
+      relayClient: relay,
+      displayName: 'Bob',
+      matrixCarrierEnabled: true,
+      matrixNativeApi: FakeMatrixNative(FakeMatrixHub()),
+    );
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await _pairControllers(alice, bob);
+    await bob.pollNow();
+    final target = bob.identity!.deviceId;
+    final peer = alice.identity!.deviceId;
+    final entered = Completer<void>();
+    final resume = Completer<void>();
+    addTearDown(() {
+      if (!resume.isCompleted) resume.complete();
+    });
+    relay.beforeDelivery = (device) async {
+      if (device != target || entered.isCompleted) return;
+      entered.complete();
+      await resume.future;
+    };
+    await alice.sendMessage(contact: alice.contacts.single, body: 'late lease');
+    final poll = bob.pollNow();
+    await entered.future.timeout(const Duration(seconds: 5));
+    await bob.setAppMode(AppMode.matrixOnly);
+    relay.acknowledgementCount = 0;
+    resume.complete();
+    await poll;
+    expect(bob.messagesFor(peer).where((m) => m.body == 'late lease'), isEmpty);
+    expect(relay.acknowledgementCount, 0);
+    expect(bob.conestActive, isFalse);
   });
 
   test(

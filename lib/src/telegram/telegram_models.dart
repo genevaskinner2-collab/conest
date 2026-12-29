@@ -298,6 +298,7 @@ class TgMessage {
     this.editedAt,
     this.reactions = const {},
     this.myReactions = const {},
+    this.replyCount = -1,
     this.sendState = TgSendState.sent,
     this.scheduled = false,
     this.selfDestruct = false,
@@ -317,6 +318,9 @@ class TgMessage {
   /// Emoji to how many people reacted with it, and which ones the user did.
   final Map<String, int> reactions;
   final Set<String> myReactions;
+
+  /// A negative value means that TDLib did not advertise a discussion.
+  final int replyCount;
   final TgSendState sendState;
   final bool scheduled;
   final bool selfDestruct;
@@ -328,6 +332,7 @@ class TgMessage {
     DateTime? editedAt,
     Map<String, int>? reactions,
     Set<String>? myReactions,
+    int? replyCount,
     TgSendState? sendState,
     String? senderName,
   }) => TgMessage(
@@ -344,11 +349,19 @@ class TgMessage {
     editedAt: editedAt ?? this.editedAt,
     reactions: reactions ?? this.reactions,
     myReactions: myReactions ?? this.myReactions,
+    replyCount: replyCount ?? this.replyCount,
     sendState: sendState ?? this.sendState,
     scheduled: scheduled,
     selfDestruct: selfDestruct,
     canBeSaved: canBeSaved,
   );
+
+  static int parseReplyCount(Object? info) {
+    final replies = info is Map ? info['reply_info'] : null;
+    if (replies is! Map || replies['@type'] != 'messageReplyInfo') return -1;
+    final count = tdDecimalInt(replies['reply_count']);
+    return count != null && count >= 0 && count <= 0x7fffffff ? count : -1;
+  }
 
   static (Map<String, int>, Set<String>) parseReactions(Object? info) {
     final counts = <String, int>{};
@@ -426,6 +439,7 @@ class TgMessage {
       editedAt: editedAt,
       reactions: counts,
       myReactions: mine,
+      replyCount: parseReplyCount(json['interaction_info']),
       sendState: state is Map
           ? (state['@type'] == 'messageSendingStateFailed'
                 ? TgSendState.failed
@@ -463,6 +477,7 @@ class TgChat {
   final int userId;
   final int supergroupId;
   final int basicGroupId;
+  bool channelMember = false;
   bool channelAdministrator = false;
   bool hasProtectedContent;
   bool supportsEdit(TgMessage row) =>
@@ -508,7 +523,11 @@ class TgChat {
       !hasProtectedContent &&
       kind != TgChatKind.secret &&
       kind != TgChatKind.other;
-  TelegramContentAccess access(TgMessage row) => TelegramContentAccess.decide(
+  TelegramContentAccess access(
+    TgMessage row, {
+    bool videoViewer = false,
+    bool audioViewer = false,
+  }) => TelegramContentAccess.decide(
     protectedChat: hasProtectedContent,
     protectedMessage: !row.canBeSaved || row.content.secret,
     selfDestruct: row.selfDestruct,
@@ -518,7 +537,9 @@ class TgChat {
     deleted: row.chatId != id || row.content.kind == TgContentKind.deleted,
     internalViewer:
         row.content.kind == TgContentKind.photo ||
-        row.content.kind == TgContentKind.voice,
+        row.content.kind == TgContentKind.voice ||
+        audioViewer && row.content.kind == TgContentKind.audio ||
+        videoViewer && row.content.kind == TgContentKind.video,
   );
   int unread;
   TelegramActivity _activity = TelegramActivity.empty;
@@ -619,6 +640,7 @@ class TgChat {
       _defaults,
       channel: kind == TgChatKind.channel,
     );
+    channelMember = false;
     channelAdministrator = false;
   }
 

@@ -168,7 +168,14 @@ final class DiscordSessionStore {
     DiscordSavedLogin? next,
     bool Function() current, {
     bool keepServers = true,
+    bool? reviewedConnections,
   }) async {
+    if (reviewedConnections != null &&
+        (before == null ||
+            next == null ||
+            !DiscordDirectory.features.reauthorize)) {
+      throw DiscordSignInError.invalid;
+    }
     final entries = saved;
     if (_damaged ||
         (before != null && !entries.contains(before)) ||
@@ -182,20 +189,24 @@ final class DiscordSessionStore {
           before ?? entries.where((entry) => entry.userId == owner).firstOrNull;
       if (prior != null) next = next._withServers(prior._offline);
     }
-    if (before != null && next != null && before._matches(next)) return;
     final plan = DiscordGrant.sessionPlan(
       saved: [for (final entry in entries) entry._profile],
       edit: next == null
           ? 'forget'
           : before == null
           ? 'authorize'
+          : reviewedConnections != null
+          ? 'reauthorize'
           : 'renew',
       expected: before?.userId,
       next: next?._profile,
+      reviewedConnections: reviewedConnections,
     );
+    if (before != null && next != null && before._matches(next)) return;
     final ordered = [
       for (final source in plan) source == null ? next! : entries[source],
     ];
+    final beforeWrite = _source;
     await write(
       ordered.isEmpty
           ? null
@@ -210,7 +221,7 @@ final class DiscordSessionStore {
                   },
               ],
             },
-      current,
+      () => current() && identical(read(), beforeWrite),
     );
     if (!current()) return;
     _load();

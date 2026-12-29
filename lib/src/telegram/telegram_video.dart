@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'telegram_download.dart';
 import 'telegram_native.dart';
 import 'telegram_photo.dart';
 
@@ -34,6 +35,29 @@ final class TelegramVideo {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_Native, _Inspect>(symbol, isLeaf: true);
+  }
+
+  /// Reuse the bounded container inspection for the local player. The
+  /// original TDLib path must still identify the same file after inspection.
+  static Future<String?> download(
+    String root,
+    String path,
+    bool Function() current,
+  ) async {
+    if (!current()) return null;
+    final local = await TelegramDownload.localPath(root, path);
+    if (local == null || !current()) return null;
+    try {
+      await inspect(local);
+    } on FormatException {
+      return null;
+    } on FileSystemException {
+      return null;
+    }
+    if (!current() || await TelegramDownload.localPath(root, path) != local) {
+      return null;
+    }
+    return current() ? local : null;
   }
 
   /// Accept an unfragmented MP4 with one enabled video track. Other

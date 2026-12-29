@@ -557,6 +557,7 @@ extension OwnContactRepair on MessengerController {
           live['responseBinding'] == expected['responseBinding'];
     }
     return live['ticket'] == expected['ticket'] &&
+        live['replacement'] == expected['replacement'] &&
         live['requestAt'] == expected['requestAt'] &&
         live['receivedAt'] == expected['receivedAt'] &&
         live['offset'] == expected['offset'] &&
@@ -616,6 +617,7 @@ extension OwnContactRepair on MessengerController {
     final state = _snapshot.contactRepair[peer];
     final offset = state?['offset'];
     if (state == null || offset is! int || offset <= 0 ||
+        state.containsKey('replacement') ||
         !conestActive || !_repairAllowed(peer)) {
       return null;
     }
@@ -655,21 +657,21 @@ extension OwnContactRepair on MessengerController {
     }
     for (final peer in _snapshot.contactRepair.keys.take(maxAccountDevices)) {
       if (!_contactWakes.containsKey(peer)) {
-        _armContactWake(peer, restored: restored);
+        _armContactWake(peer, allowPending: restored);
       }
     }
   }
 
-  void _armContactWake(String peer, {bool restored = false, int? sampled}) {
+  void _armContactWake(String peer, {bool allowPending = false, int? sampled}) {
     final profile = _contactApprovalOwner;
     if (profile == null || _contactWakes.length >= maxAccountDevices ||
         _contactWakes.containsKey(peer)) {
       return;
     }
     final page = _partialRepair(peer);
-    // Live unanswered turns already have the normal outbox retry path.
-    // After reopening, allow one replacement once that ticket expired.
-    if (page == null || (page.ticket != null && !restored)) return;
+    // A successful outbox handoff does not guarantee a reply. Only the
+    // issuing turn or its restored journal may arm a replacement.
+    if (page == null || (page.ticket != null && !allowPending)) return;
     Duration? delay(int now) => ContactCore.wake(
       now: now,
       request: page.request,
@@ -693,9 +695,9 @@ extension OwnContactRepair on MessengerController {
       if (remaining == Duration.zero) {
         // The normal pull path rechecks permissions and persists a new
         // ticket before sending. The timer only decides when to try.
-        unawaited(_pullContacts(peer).catchError((Object _) {}));
+        unawaited(_pullContacts(peer, due: current).catchError((Object _) {}));
       } else if (remaining != null) {
-        _armContactWake(peer, restored: true, sampled: now);
+        _armContactWake(peer, allowPending: true, sampled: now);
       }
     });
     if (!current() || _contactWakes.containsKey(peer)) {
@@ -705,13 +707,13 @@ extension OwnContactRepair on MessengerController {
     _contactWakes[peer] = timer;
   }
 
-  Future<void> _pullContacts(String peer) async {
+  Future<void> _pullContacts(String peer, {bool Function()? due}) async {
     if (!conestActive || !_repairAllowed(peer)) return;
     final scope = _historyScope(peer);
     if (scope == null) return;
     final owner = _contactApprovalOwner;
     final now = _now().millisecondsSinceEpoch;
-    if (!identical(owner, _contactApprovalOwner)) return;
+    if (!identical(owner, _contactApprovalOwner) || due?.call() == false) return;
     final state = _repairState(peer, scope);
     final binding = _mutationBinding(peer);
     final offset = ContactCore.cursor(
@@ -726,6 +728,9 @@ extension OwnContactRepair on MessengerController {
     final ticket = _randomId('pull');
     final next = {
       ...state,
+      // Once per partial page, including across restart. A new status
+      // event can still request a normal turn after the existing debit.
+      if (offset > 0 && state['ticket'] != null) 'replacement': true,
       'requestAt': now,
       'ticket': ticket,
       'offset': offset,
@@ -743,6 +748,11 @@ extension OwnContactRepair on MessengerController {
       'offset': offset,
       'scope': scope,
     }, only: peer);
+    if (offset > 0 &&
+        identical(owner, _contactApprovalOwner) &&
+        _sameRepairTurn(_snapshot.contactRepair[peer], next)) {
+      _armContactWake(peer, allowPending: true, sampled: now);
+    }
   }
 
   // A legacy contact may contain fields the wire format does not admit.
@@ -1218,7 +1228,9 @@ extension OwnContactRepair on MessengerController {
       },
       apply: (source) {
         // Preserve a sibling response reserved during the local commit.
-        final next = {...source.contactRepair[peer]!, ...updates}..remove('ticket');
+        final next = {...source.contactRepair[peer]!, ...updates}
+          ..remove('ticket')
+          ..remove('replacement');
         final states = _repairStates(source, peer, next);
         if (states.length > maxAccountDevices) {
           throw StateError('Too many contact repair sources.');

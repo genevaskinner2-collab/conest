@@ -5,8 +5,167 @@ pub const ATTACHMENT_BLOCK_SIZE: u32 = 128 * 1024;
 pub const ATTACHMENT_IROH_BLOCK_SIZE: u32 = 1024 * 1024;
 pub const ATTACHMENT_LAN_BLOCK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAILBOX_LIMIT: u64 = 30 * 1024 * 1024;
 pub const CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 pub const CHECKPOINT_US: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Default)]
+pub struct SendRoutes {
+    pub direct_only: bool,
+    pub lan: bool,
+    pub online: bool,
+    pub lan_binary: bool,
+    pub lan_working: bool,
+    pub iroh: bool,
+    pub iroh_small: bool,
+}
+
+/// Choose once before announcing the file. Later transport switches must
+/// keep the original authenticated offsets and block sizes.
+pub fn send_block(routes: SendRoutes) -> u32 {
+    let binary = routes.lan && routes.lan_binary;
+    if !(routes.direct_only || routes.iroh || binary || routes.lan && !routes.online) {
+        return ATTACHMENT_BLOCK_SIZE;
+    }
+    if routes.iroh && routes.iroh_small && !binary && !(routes.lan && routes.lan_working) {
+        ATTACHMENT_IROH_BLOCK_SIZE
+    } else {
+        ATTACHMENT_LAN_BLOCK_SIZE
+    }
+}
+
+pub fn inbound_window(block: u32) -> u8 {
+    if block >= ATTACHMENT_LAN_BLOCK_SIZE {
+        4
+    } else if block > ATTACHMENT_BLOCK_SIZE {
+        6
+    } else {
+        8
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[repr(i64)]
+pub enum Offer {
+    Invalid = 0,
+    RequiresDirect = 1,
+    Admit = 2,
+}
+
+/// The caller checks the protocol, names, key material, authenticated
+/// sender and explicit lab permission. A fixture cannot raise general caps.
+pub fn offer(
+    size: u64,
+    block: u32,
+    count: u32,
+    age_us: i64,
+    old_allowed: bool,
+    fixture: bool,
+) -> Offer {
+    const DAY_US: i64 = 86_400_000_000;
+    if age_us < -DAY_US || (!old_allowed && age_us > 30 * DAY_US) {
+        return Offer::Invalid;
+    }
+    let expected = if let Some(layout) = BlockLayout::new(size, block) {
+        layout.count()
+    } else if fixture
+        && matches!(size, 4_000_000_000 | 4_294_967_296)
+        && block == ATTACHMENT_LAN_BLOCK_SIZE
+    {
+        size.div_ceil(u64::from(block)) as u32
+    } else {
+        return Offer::Invalid;
+    };
+    if count != expected {
+        Offer::Invalid
+    } else if size > MAILBOX_LIMIT && block == ATTACHMENT_BLOCK_SIZE {
+        Offer::RequiresDirect
+    } else {
+        Offer::Admit
+    }
+}
+
+#[cfg(test)]
+mod deployed_tests {
+    use super::*;
+    #[test]
+    fn a_legacy_or_disabled_route_never_negotiates_small_iroh_blocks() {
+        let mut routes = SendRoutes {
+            online: true,
+            lan: true,
+            ..SendRoutes::default()
+        };
+        assert_eq!(send_block(routes), ATTACHMENT_BLOCK_SIZE);
+        routes.iroh = true;
+        assert_eq!(send_block(routes), ATTACHMENT_LAN_BLOCK_SIZE);
+        routes.iroh_small = true;
+        assert_eq!(send_block(routes), ATTACHMENT_IROH_BLOCK_SIZE);
+        routes.lan_working = true;
+        assert_eq!(send_block(routes), ATTACHMENT_LAN_BLOCK_SIZE);
+        routes.lan = false;
+        assert_eq!(send_block(routes), ATTACHMENT_IROH_BLOCK_SIZE);
+        routes.iroh = false;
+        assert_eq!(send_block(routes), ATTACHMENT_BLOCK_SIZE);
+        routes.direct_only = true;
+        assert_eq!(send_block(routes), ATTACHMENT_LAN_BLOCK_SIZE);
+        assert_eq!(inbound_window(ATTACHMENT_BLOCK_SIZE), 8);
+        assert_eq!(inbound_window(ATTACHMENT_IROH_BLOCK_SIZE), 6);
+        assert_eq!(inbound_window(ATTACHMENT_LAN_BLOCK_SIZE), 4);
+    }
+
+    #[test]
+    fn exact_layout_time_and_fixture_boundaries() {
+        use Offer::*;
+        let check = |age, old| offer(1, ATTACHMENT_BLOCK_SIZE, 1, age, old, false);
+        assert_eq!(check(-86_400_000_000, false), Admit);
+        assert_eq!(check(-86_400_000_001, true), Invalid);
+        assert_eq!(check(2_592_000_000_000, false), Admit);
+        assert_eq!(check(2_592_000_000_001, false), Invalid);
+        assert_eq!(check(i64::MAX, true), Admit);
+        assert_eq!(
+            offer(MAILBOX_LIMIT, ATTACHMENT_BLOCK_SIZE, 240, 0, false, false),
+            Admit
+        );
+        assert_eq!(
+            offer(
+                MAILBOX_LIMIT + 1,
+                ATTACHMENT_BLOCK_SIZE,
+                241,
+                0,
+                false,
+                false
+            ),
+            RequiresDirect
+        );
+        assert_eq!(
+            offer(1 << 32, ATTACHMENT_LAN_BLOCK_SIZE, 1024, 0, false, false),
+            Invalid
+        );
+        assert_eq!(
+            offer(1 << 32, ATTACHMENT_LAN_BLOCK_SIZE, 1024, 0, false, true),
+            Admit
+        );
+        assert_eq!(
+            offer(
+                4_000_000_000,
+                ATTACHMENT_LAN_BLOCK_SIZE,
+                954,
+                0,
+                false,
+                true
+            ),
+            Admit
+        );
+        assert_eq!(
+            offer(1 << 32, ATTACHMENT_IROH_BLOCK_SIZE, 4096, 0, false, true),
+            Invalid
+        );
+        assert_eq!(
+            offer(1 << 32, ATTACHMENT_LAN_BLOCK_SIZE, 1023, 0, false, true),
+            Invalid
+        );
+    }
+}
 
 /// Count a verified bitmap without scanning it. This is progress accounting,
 /// not descriptor admission. The controller also admits larger LAN fixtures
@@ -35,6 +194,37 @@ pub fn covered_bytes(
         0
     };
     Some((covered - u64::from(has_tail)) * block_size + tail)
+}
+
+/// A v2 progress receipt may count the short final block before any
+/// earlier block. Its bytes must match one of those two bitmap shapes.
+/// Legacy count-only heartbeats preserve an earlier exact observation.
+pub fn progress_bytes(
+    size: u64,
+    block_size: u64,
+    count: u64,
+    received: u64,
+    exact: Option<u64>,
+    previous: u64,
+    previous_bytes: u64,
+) -> Option<u64> {
+    if received < previous {
+        return None;
+    }
+    let upper = covered_bytes(size, block_size, count, received, received == count)?;
+    let valid = |blocks, bytes| {
+        let tail = blocks == count || bytes < blocks * block_size;
+        covered_bytes(size, block_size, count, blocks, tail) == Some(bytes)
+    };
+    if !valid(previous, previous_bytes) {
+        return None;
+    }
+    let bytes = exact.unwrap_or(if received == previous {
+        previous_bytes
+    } else {
+        upper
+    });
+    (bytes >= previous_bytes && valid(received, bytes)).then_some(bytes)
 }
 
 /// Only a durable vault publication pays down the file's dirty byte count.
@@ -117,6 +307,29 @@ mod tests {
         );
         assert_eq!(covered_bytes(u64::MAX, 1 << 22, 16384, 0, false), None);
         assert_eq!(covered_bytes(1, 0, 1, 1, true), None);
+    }
+
+    #[test]
+    fn receipts_preserve_sparse_progress_and_full_verification_heartbeats() {
+        for block in [1 << 17, 1 << 20, 1 << 22] {
+            let size = block * 3 + 9;
+            let progress =
+                |n, bytes, old, done| progress_bytes(size, block, 4, n, bytes, old, done);
+            assert_eq!(progress(0, None, 0, 0), Some(0));
+            assert_eq!(progress(1, Some(9), 0, 0), Some(9));
+            assert_eq!(progress(1, None, 1, 9), Some(9));
+            assert_eq!(progress(2, None, 1, 9), Some(2 * block));
+            assert_eq!(progress(2, Some(block + 9), 1, 9), Some(block + 9));
+            assert_eq!(progress(1, Some(block), 2, block + 9), None);
+            assert_eq!(progress(2, Some(block + 9), 2, 2 * block), None);
+            assert_eq!(progress(1, Some(10), 0, 0), None);
+            assert_eq!(progress(3, Some(size), 0, 0), None);
+            assert_eq!(progress(4, Some(size - 1), 0, 0), None);
+            assert_eq!(progress(4, Some(size), 4, size), Some(size));
+            assert_eq!(progress(4, None, 4, size), Some(size));
+            assert_eq!(progress(4, None, 0, 1), None);
+            assert_eq!(progress(u64::MAX, None, u64::MAX, u64::MAX), None);
+        }
     }
 
     #[test]

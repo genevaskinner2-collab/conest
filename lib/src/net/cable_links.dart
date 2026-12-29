@@ -206,6 +206,7 @@ class CableLinks {
   final Object? Function(String deviceId)? groupAuthority;
   final _groupProofs = Expando<Object>();
   final _groupFiles = Expando<GroupCableFileEndpoint>();
+  final _directCooldown = Expando<DateTime>();
 
   bool _eligible(String id) =>
       _isKnownDevice(id) || groupAuthority?.call(id) != null;
@@ -678,20 +679,30 @@ class CableLinks {
     return _linkProofs[entry] ?? hints.portsFor(entry.deviceId);
   }
 
-  LinkEntry? _fileEntry(String deviceId, {required bool groupBinary}) {
+  LinkEntry? _fileEntry(
+    String deviceId, {
+    required bool groupBinary,
+    bool? directBinary,
+    String? excludeHost,
+  }) {
     if (_disposed || !_enabled() || table.isEmpty) return null;
     final candidates = table.confirmedFor(deviceId);
     if (candidates.isEmpty) return null;
     // The synchronous snapshot has one authority and one timestamp.
     // Avoid re-reading the group roster for every candidate address.
     final contact = _isKnownDevice(deviceId);
+    if (directBinary != null && !contact) return null;
     final proof = contact ? null : groupAuthority?.call(deviceId);
     if (!contact && proof == null) return null;
     final now = _now();
     LinkEntry? best;
     var bestUs = -1;
     for (final entry in candidates) {
-      if (_groupProofs[entry] != proof) continue;
+      if (_groupProofs[entry] != proof || entry.address == excludeHost) {
+        continue;
+      }
+      final resting = _directCooldown[entry]?.isAfter(now) == true;
+      if (directBinary == null && !groupBinary && resting) continue;
       final link = _links[entry.ifIndex];
       final ports = _linkProofs[entry];
       final ageUs = now.difference(entry.confirmedAt!).inMicroseconds;
@@ -703,8 +714,11 @@ class CableLinks {
         group: proof != null,
         ipv4: !entry.address.contains(':'),
         binary: ports?.binary == 1,
-        cooling: _groupFiles[entry]?.demotedUntil?.isAfter(now) == true,
+        cooling: groupBinary
+            ? _groupFiles[entry]?.demotedUntil?.isAfter(now) == true
+            : resting,
         groupBinary: groupBinary,
+        directBinary: directBinary,
       );
       if (plan.renew) _requestRenewal(entry, now);
       if (plan.select) {
@@ -719,6 +733,33 @@ class CableLinks {
   /// endpoint. A later unauthenticated beacon cannot affect this ordering.
   LinkEntry? replacementFileEntry(String deviceId) =>
       _fileEntry(deviceId, groupBinary: false);
+
+  /// Local PUT failure says nothing about messaging, Iroh or another
+  /// interface. A group-only grant never supplies a direct file route.
+  LinkEntry? afterDirectFailure(
+    String deviceId,
+    String host,
+    int port, {
+    required bool binary,
+    required Duration cooldown,
+    bool onlyIfAlternate = false,
+  }) {
+    if (_disposed || !_enabled() || !_isKnownDevice(deviceId)) return null;
+    final alternate = _fileEntry(
+      deviceId,
+      groupBinary: false,
+      directBinary: binary,
+      excludeHost: host,
+    );
+    if (alternate == null && onlyIfAlternate) return null;
+    final prior = table.confirmedAddress(deviceId, host);
+    if (prior != null &&
+        !isGroupEntry(prior) &&
+        _linkProofs[prior]?.direct == port) {
+      _directCooldown[prior] = _now().add(cooldown);
+    }
+    return alternate;
+  }
 
   GroupCableFileEndpoint? groupFileEndpoint(String deviceId) {
     final entry = _fileEntry(deviceId, groupBinary: true);
@@ -1009,6 +1050,7 @@ class CableLinks {
     if (entry == null) return false;
     _groupProofs[entry] = groupProof;
     _groupFiles[entry] = null;
+    _directCooldown[entry] = null;
     final oldPort = _linkProofs[entry]?.direct;
     _linkProofs[entry] = replyPorts;
     if (dropped.isNotEmpty) _retireRoutes(dropped);

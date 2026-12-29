@@ -1081,12 +1081,163 @@ extension OwnDeviceSyncController on MessengerController {
   static final _directHistoryId = RegExp(r'^dev-[0-9a-f]{20}$');
   static final _digestHash = RegExp(r'^[0-9a-f]{16}$');
 
-  bool Function()? _historyMetadataGuard(
+  // Negotiated siblings can bind each request to a specific range. Treat
+  // an old mixed digest as a set of subjects, never a grant for the entire
+  // envelope when only one category remains enabled.
+  HistoryMetadata? Function()? _metadataPlan(
     Map<String, dynamic> event,
     String peer,
   ) {
     final type = event['type'];
-    if (type != 'digest' && type != 'history_req') return null;
+    final digest = type == 'digest';
+    final chats = event['chats'];
+    final profile = _contactApprovalOwner;
+    final link = _taggedHistoryOwner(peer);
+    if (link == null ||
+        profile == null ||
+        event.length != (type == 'history_wait' ? 3 : 2)) {
+      return null;
+    }
+    var saved = 0;
+    final subjects = <String>[];
+    bool admit(Object? name) {
+      if (name is! String || name.isEmpty || name.length > 170) return false;
+      if (name == 'saved' || name == link.device) {
+        saved++;
+      } else {
+        if (!name.startsWith('group:') && !_directHistoryId.hasMatch(name)) {
+          return false;
+        }
+        subjects.add(name);
+      }
+      return true;
+    }
+
+    if (digest) {
+      if (chats is! Map || chats.isEmpty ||
+          chats.length > MessengerController._maxHistoryChats) {
+        return null;
+      }
+      for (final row in chats.entries) {
+        final summary = ChatDigest.fromJson(row.value);
+        if (summary == null || summary.count < 1 || summary.count > 200 ||
+            !_digestHash.hasMatch(summary.hash) || !admit(row.key)) {
+          return null;
+        }
+      }
+    } else {
+      if (chats is! List || chats.isEmpty || chats.length > 32) return null;
+      for (final item in chats) {
+        if (item is! Map || !admit(item['chat'])) return null;
+      }
+    }
+
+    return () {
+      if (!identical(profile, _contactApprovalOwner) ||
+          !_historyWindowPeer(peer) ||
+          _taggedHistoryOwner(peer) != link ||
+          !identical(profile, _contactApprovalOwner)) {
+        return null;
+      }
+      final me = identity;
+      if (me == null || me.deviceId != link.device) return null;
+      final prefs = _effectiveHistoryLimits(me);
+      final messages = prefs.allows(SyncCategory.messages);
+      return HistoryMetadata.plan(
+        chats: subjects.length,
+        saved: saved,
+        eligible: messages
+            ? subjects.where((chat) => _canRequestHistory(chat, peer)).length
+            : 0,
+        messages: messages,
+        notes: prefs.allows(SyncCategory.saved),
+        digest: digest,
+      );
+    };
+  }
+
+  // This is a new summary, not an edit to a signed envelope. Replace the
+  // exact pending row in place, keeping its age, retries and position.
+  // Never reuse an envelope ID with a different body, allocate a second
+  // queue slot, or turn a request or a multi-event bundle into a digest.
+  ({PendingAckDelivery entry, Map<String, dynamic> event, bool Function() current})?
+  _narrowQueuedDigest(
+    PendingAckDelivery previous,
+    Map<String, dynamic> event,
+    HistoryMetadata allowed,
+  ) {
+    final payload = previous.payload;
+    final peer = previous.targetDeviceId;
+    final owner = identity?.deviceId;
+    final profile = _contactApprovalOwner;
+    final rows = event['chats'];
+    if (owner == null || profile == null || rows is! Map ||
+        event['type'] != 'digest' || !allowed.project ||
+        payload == null || payload.kind != 'account_sync' ||
+        payload.acknowledgedMessageId != null ||
+        payload.messageId != previous.acknowledgedMessageId ||
+        payload.conversationId != previous.conversationId ||
+        previous.envelopeJson != null || _sendingSync.contains(previous)) {
+      return null;
+    }
+    final kept = <String, Object>{};
+    for (final row in rows.entries) {
+      final chat = row.key as String;
+      final saved = chat == 'saved' || chat == owner;
+      final keep = saved ? allowed.saved : allowed.messages;
+      if (!keep || !_canRequestHistory(saved ? 'saved' : chat, peer)) continue;
+      kept[chat] = row.value as Object;
+    }
+    if (kept.isEmpty || kept.length >= rows.length) return null;
+    final fresh = <String, dynamic>{'type': 'digest', 'chats': kept};
+    final plan = _metadataPlan(fresh, peer);
+    bool current() => plan?.call()?.complete == true;
+    if (!current() || !identical(profile, _contactApprovalOwner) ||
+        !_activeSyncRetryEntries.contains(previous)) {
+      return null;
+    }
+    final pending = _snapshot.pendingAckDeliveries;
+    final at = pending.indexWhere((row) => identical(row, previous));
+    if (at < 0) return null;
+    final id = _randomId('sync');
+    final replacement = PendingAckDelivery(
+      kind: previous.kind,
+      targetDeviceId: peer,
+      acknowledgedMessageId: id,
+      conversationId: previous.conversationId,
+      lastAttemptedAt: previous.lastAttemptedAt,
+      attempts: previous.attempts,
+      payload: QueuedEnvelopePayload(
+        kind: payload.kind,
+        messageId: id,
+        conversationId: payload.conversationId,
+        createdAt: payload.createdAt,
+        plaintext: jsonEncode({'events': [fresh]}),
+      ),
+    );
+    final next = List.of(pending, growable: false)..[at] = replacement;
+    _invalidateSyncEntry(previous);
+    _snapshot = _snapshot.copyWith(pendingAckDeliveries: next);
+    _activeSyncRetryEntries.add(replacement);
+    return (entry: replacement, event: fresh, current: current);
+  }
+
+  bool Function()? _historyMetadataGuard(
+    Map<String, dynamic> event,
+    String peer, {
+    void Function(HistoryMetadata? Function())? onScopedDigest,
+  }) {
+    final type = event['type'];
+    if (type != 'digest' && type != 'history_req' && type != 'history_wait') {
+      return null;
+    }
+    if (_historyWindowPeer(peer) && _historyTagsAdvertised(peer)) {
+      final plan = _metadataPlan(event, peer);
+      if (plan == null) return _denyHistory;
+      if (type == 'digest') onScopedDigest?.call(plan);
+      return () => plan()?.complete == true;
+    }
+    if (type == 'history_wait') return null;
     final owner = identity?.deviceId;
     if (owner == null || event.length != 2) return null;
     final chats = event['chats'];
@@ -1165,7 +1316,8 @@ extension OwnDeviceSyncController on MessengerController {
           profile == null ||
           !identical(profile, _contactApprovalOwner) ||
           current == null ||
-          current.deviceId != owner) {
+          current.deviceId != owner ||
+          (_historyWindowPeer(peer) && _historyTagsAdvertised(peer))) {
         return false;
       }
       if (groups != null) {

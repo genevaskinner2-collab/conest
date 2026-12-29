@@ -378,6 +378,39 @@ final class HistoryOrder<T extends Object> {
     }
   }
 
+  /// One chronological join for distinct timestamps. Equal-key sort is
+  /// unstable on the host. Reproduce the deployed order for each successive
+  /// absorbed chat when a tie exists, including a duplicate-only addition.
+  List<T> join(List<T> rows, List<int> cuts) {
+    if (cuts.isEmpty || cuts.last != rows.length) {
+      throw ArgumentError.value(cuts, 'cuts');
+    }
+    if (enabled &&
+        rows.length >= _minRows &&
+        rows.length <= _maxRows &&
+        isNative) {
+      final result = _build(rows, null);
+      if (result.order.length != rows.length) {
+        throw StateError('A conversation join cannot exclude rows.');
+      }
+      if (result.ties == null) {
+        return List<T>.generate(
+          rows.length,
+          (i) => rows[result.order[rows.length - 1 - i]],
+          growable: false,
+        );
+      }
+    }
+    int compare(T a, T b) => timestamp(a)!.compareTo(timestamp(b)!);
+    if (cuts.length == 1) return rows..sort(compare);
+    final joined = <T>[];
+    for (final end in cuts) {
+      joined.addAll(rows.getRange(joined.length, end));
+      joined.sort(compare);
+    }
+    return joined;
+  }
+
   /// Newest eligible rows strictly older than the cursor and strictly
   /// newer than [oldest]. The page caller requests one extra row to decide
   /// whether to continue. Digests truncate before deduplicating ids.

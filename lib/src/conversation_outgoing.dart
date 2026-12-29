@@ -53,7 +53,7 @@ extension _ConversationOutgoing on MessengerController {
       pending.where((entry) => entry.kind == PendingAckKind.accountSync),
     );
     try {
-      for (final entry in pending) {
+      for (var entry in pending) {
         if (!current()) return;
         final key = MessengerController._receiptKey(entry);
         if (entry.requiresPeerUpdate ||
@@ -69,6 +69,7 @@ extension _ConversationOutgoing on MessengerController {
         }
         Map<String, dynamic>? syncEvent;
         bool Function()? historyCurrent;
+        HistoryMetadata? Function()? scopedDigest;
         if (sync) {
           final hook = beforeOwnSyncRetryForTesting;
           if (hook != null) {
@@ -80,8 +81,11 @@ extension _ConversationOutgoing on MessengerController {
           if (_liveSyncHeld) continue;
           syncEvent = MessengerController._queuedSyncEvent(
             entry,
-            onSingle: (single) =>
-                historyCurrent = _historyMetadataGuard(single, peer),
+            onSingle: (single) => historyCurrent = _historyMetadataGuard(
+              single,
+              peer,
+              onScopedDigest: (plan) => scopedDigest = plan,
+            ),
           );
           if (!_syncTrafficAllowed(syncEvent?['type'])) continue;
           final target = _contactByDeviceId(peer);
@@ -120,6 +124,7 @@ extension _ConversationOutgoing on MessengerController {
             : MessengerController._receiptFailureRest -
                   now.difference(failure.restedAt);
         final expired = syncPlan?.expired ?? false;
+        final digest = expired ? null : scopedDigest?.call();
         final action = planRetry(
           kind,
           attempts: entry.attempts,
@@ -131,7 +136,9 @@ extension _ConversationOutgoing on MessengerController {
               sync &&
               !expired &&
               (!_syncContentAllowed(syncEvent, peer: peer) ||
-                  historyCurrent?.call() == false),
+                  (scopedDigest == null
+                      ? historyCurrent?.call() == false
+                      : digest?.complete != true && digest?.project != true)),
           resting: rest > Duration.zero,
         );
         if (action == RetryAction.discard) {
@@ -168,6 +175,13 @@ extension _ConversationOutgoing on MessengerController {
 
         // Controls are encrypted afresh. Older queues can still contain
         // ciphertext, which must be pushed without rewriting the payload.
+        if (digest != null && digest.project) {
+          final next = _narrowQueuedDigest(entry, syncEvent!, digest);
+          if (next == null) continue;
+          entry = next.entry;
+          syncEvent = next.event;
+          historyCurrent = next.current;
+        }
         if (syncEvent?['type'] == 'history_page') {
           historyCurrent = _queuedHistoryGuard(syncEvent, historyIndex, peer);
         }

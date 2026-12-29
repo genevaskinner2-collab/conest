@@ -22,7 +22,7 @@ class ChatTimeline {
   late final _preview = _controller._chatPreviews[_chat];
   late final messages = _preview?.readyForTimeline == true
       ? _chat.messages
-      : MessengerController._orderedMessages(_chat);
+      : _controller._chatPreviews.ordered(_chat);
   late final unreadCount = _preview?.unread ?? messages.where(isUnread).length;
   late final firstUnreadId = _preview?.readyForTimeline == true
       ? _preview!.firstUnreadId
@@ -52,28 +52,141 @@ class ChatTimeline {
       _controller._isUnreadMessageInConversation(_chat, message);
 }
 
+ConversationFact _previewFact(ChatMessage message, bool group) {
+  final journal =
+      group &&
+      message.groupHistoryLamport != null &&
+      message.groupHistoryAuthorDeviceId != null &&
+      message.groupHistorySequence != null &&
+      message.groupHistoryEventId != null;
+  return (
+    order: journal
+        ? ConversationOrder.journal
+        : group
+        ? ConversationOrder.legacy
+        : ConversationOrder.direct,
+    key: journal
+        ? message.groupHistoryLamport!
+        : message.createdAt.microsecondsSinceEpoch,
+    arrived: message.outbound ? null : message.arrivedAt.microsecondsSinceEpoch,
+  );
+}
+
+// Each profile owns its two weak indexes. Badge-only surfaces never need
+// timeline sorting, even for mixed group journals and timestamp ties.
+class _ChatPreviews {
+  final _full = Expando<_ChatPreview>();
+  final _badges = Expando<int>();
+  final _timeline = HistoryTimeline<ChatMessage>();
+
+  List<ChatMessage> ordered(ConversationRecord chat, {bool copy = false}) {
+    final group = chat.kind == ConversationKind.group;
+    final result = _full[chat]?.readyForTimeline == true
+        ? chat.messages
+        : _timeline.view(
+            chat.messages,
+            immutable: _hasImmutableHistory(chat),
+            group: group,
+            facts: (message) =>
+                MessengerController._isRenderableMessage(message)
+                ? _previewFact(message, group)
+                : null,
+            compare: group
+                ? MessengerController._compareGroupTimelineMessages
+                : (a, b) => a.createdAt.compareTo(b.createdAt),
+          );
+    if (result == null) return MessengerController._orderedMessages(chat);
+    return copy ? List<ChatMessage>.of(result, growable: false) : result;
+  }
+
+  _ChatPreview? operator [](ConversationRecord chat) => _full[chat];
+  void operator []=(ConversationRecord chat, _ChatPreview value) {
+    _full[chat] = value;
+    _badges[chat] = null;
+  }
+
+  int unread(MessengerController controller, ConversationRecord chat) {
+    if (chat.messages.isEmpty) return 0;
+    final cacheable = _hasImmutableHistory(chat);
+    if (cacheable) {
+      final hit = _full[chat]?.unread ?? _badges[chat];
+      if (hit != null) return hit;
+    }
+    ActivityCounters.instance.noteRebuild('unreadBadgeScan');
+    var count = 0;
+    for (final row in chat.messages) {
+      if (controller._isUnreadMessageInConversation(chat, row)) count++;
+    }
+    if (cacheable) _badges[chat] = count;
+    return count;
+  }
+
+  // Called exclusively for a known append to the exact immutable prefix.
+  // Never move the old entry: an open index still reads its old snapshot.
+  void appended(
+    MessengerController controller,
+    ConversationRecord chat,
+    ConversationRecord next,
+    ChatMessage row,
+  ) {
+    final prior = _full[chat];
+    if (prior == null) {
+      final count = _badges[chat];
+      if (count != null) {
+        _badges[next] =
+            count +
+            (controller._isUnreadMessageInConversation(next, row) ? 1 : 0);
+      }
+      return;
+    }
+    if (!prior.extendable) return;
+    final group = chat.kind == ConversationKind.group;
+    final last = prior.last;
+    final step = advanceConversation(
+      last == null ? null : _previewFact(last, group),
+      MessengerController._isRenderableMessage(row)
+          ? _previewFact(row, group)
+          : null,
+      readThrough: next.lastReadAt?.microsecondsSinceEpoch,
+    );
+    if (step == null) return;
+    final ready = prior.readyForTimeline && step.latest;
+    _full[next] = _ChatPreview(
+      last: step.latest ? row : last,
+      unread: prior.unread + (step.unread ? 1 : 0),
+      readyForTimeline: ready,
+      firstUnreadId: ready
+          ? prior.firstUnreadId ?? (step.unread ? row.id : null)
+          : null,
+      extendable: true,
+    );
+  }
+}
+
 class _ChatPreview {
   _ChatPreview({
     required this.last,
     required this.unread,
     required this.readyForTimeline,
     required this.firstUnreadId,
+    required this.extendable,
   });
 
   final ChatMessage? last;
   final int unread;
   final bool readyForTimeline;
   final String? firstUnreadId;
+  final bool extendable;
   bool? _chronological;
 }
 
 /// Retained only by an open search. Never hold a vault snapshot or create a
 /// second copy of the message bodies. The weak key changes on edits and reads.
 final class ChatListSearch {
-  Expando<_ChatPreview>? _owner;
+  _ChatPreviews? _owner;
   Expando<_ChatSearchResult> _results = Expando();
 
-  void _bind(Expando<_ChatPreview> owner) {
+  void _bind(_ChatPreviews owner) {
     if (identical(_owner, owner)) return;
     if (_owner != null) _results = Expando();
     _owner = owner;
@@ -111,7 +224,7 @@ class ChatListIndex {
 
   final MessengerController _controller;
   final ChatListSearch? _search;
-  final Expando<_ChatPreview> _previews;
+  final _ChatPreviews _previews;
   final _direct = <String, ConversationRecord>{};
   ConversationRecord? _lobby;
   final _groups = <String, ConversationRecord>{};
@@ -162,7 +275,7 @@ class ChatListIndex {
   // Key by the whole conversation so even a read-mark-only change
   // invalidates the count. Mutable caller-supplied histories always rescan.
   static _ChatPreview _summary(
-    Expando<_ChatPreview> previews,
+    _ChatPreviews previews,
     ConversationRecord chat, {
     bool countUnread = true,
   }) {
@@ -192,28 +305,9 @@ class ChatListIndex {
     final result = projectConversation(
       rows,
       readThrough: chat.lastReadAt?.microsecondsSinceEpoch,
-      facts: (message) {
-        if (!MessengerController._isRenderableMessage(message)) return null;
-        final journal =
-            group &&
-            message.groupHistoryLamport != null &&
-            message.groupHistoryAuthorDeviceId != null &&
-            message.groupHistorySequence != null &&
-            message.groupHistoryEventId != null;
-        return (
-          order: journal
-              ? ConversationOrder.journal
-              : group
-              ? ConversationOrder.legacy
-              : ConversationOrder.direct,
-          key: journal
-              ? message.groupHistoryLamport!
-              : message.createdAt.microsecondsSinceEpoch,
-          arrived: !message.outbound
-              ? message.arrivedAt.microsecondsSinceEpoch
-              : null,
-        );
-      },
+      facts: (message) => MessengerController._isRenderableMessage(message)
+          ? _previewFact(message, group)
+          : null,
     );
     if (result == null) return null;
     final last = result.last;
@@ -227,6 +321,7 @@ class ChatListIndex {
       unread: result.unread,
       readyForTimeline: result.ready,
       firstUnreadId: result.ready && first != null ? rows[first].id : null,
+      extendable: !result.tied,
     );
   }
 
@@ -269,6 +364,7 @@ class ChatListIndex {
       unread: unread,
       readyForTimeline: ready,
       firstUnreadId: ready ? firstUnreadId : null,
+      extendable: !tied,
     );
   }
 
@@ -322,6 +418,7 @@ class ChatListIndex {
       unread: unread,
       readyForTimeline: ready,
       firstUnreadId: ready ? firstUnreadId : null,
+      extendable: !needsSort,
     );
   }
 

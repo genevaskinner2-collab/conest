@@ -10,6 +10,7 @@ import 'automatic_downloads.dart';
 import 'circumvention/circumvention.dart';
 import 'links/link_preview_data.dart';
 import 'net/link_scope.dart';
+import 'own_mesh/forward_usage.dart';
 import 'own_mesh/mesh_owner.dart';
 import 'transport_models.dart';
 import 'group_file_manifest.dart';
@@ -25,6 +26,7 @@ import 'voice_settings.dart';
 import 'notification_rules.dart';
 
 export 'feature_models.dart';
+export 'own_mesh/forward_usage.dart' show ForwardUsage;
 export 'group_call/group_call_models.dart' show GroupCallSummary;
 
 export 'transport_models.dart';
@@ -5899,8 +5901,10 @@ class VaultSnapshot {
     this.pinnedDeviceLists = const <Map<String, dynamic>>[],
     this.groupDeviceFirstSeen = const <String, String>{},
     this.pendingForwards = const <PendingForward>[],
+    this.forwardUsage,
     this.seenMessageDigests = const <String, String>{},
     this.directDeletionKeys = const <String>{},
+    this.directDeletionOrigins = const <String, String>{},
     this.savedDeletionMarker,
     this.historyRecovery = const [],
     this.historyDigestOffsets = const {},
@@ -5996,6 +6000,7 @@ class VaultSnapshot {
   /// could not reach. Persisted so they survive restarts; dropped after a
   /// week or once delivered.
   final List<PendingForward> pendingForwards;
+  final ForwardUsage? forwardUsage;
 
   /// Digest of each message envelope received (by message id, oldest
   /// first, capped), so an identical copy arriving later over another route
@@ -6006,6 +6011,11 @@ class VaultSnapshot {
   /// Ordinary envelope traffic cannot evict this independent window.
   static const directDeletionLimit = 8192;
   final Set<String> directDeletionKeys;
+
+  /// Encrypted local-only prior account IDs for proven contact joins.
+  /// Indexed by an owner, anchor and device key binding. An empty value
+  /// records ambiguity and authorizes no deletion.
+  final Map<String, String> directDeletionOrigins;
 
   /// Minimum authenticated Saved companion generation for an enrolled profile.
   final String? savedDeletionMarker;
@@ -6198,8 +6208,10 @@ class VaultSnapshot {
     List<Map<String, dynamic>>? pinnedDeviceLists,
     Map<String, String>? groupDeviceFirstSeen,
     List<PendingForward>? pendingForwards,
+    ForwardUsage? forwardUsage,
     Map<String, String>? seenMessageDigests,
     Set<String>? directDeletionKeys,
+    Map<String, String>? directDeletionOrigins,
     List<Map<String, dynamic>>? historyRecovery,
     Map<String, int>? historyDigestOffsets,
     Map<String, Map<String, dynamic>>? contactRepair,
@@ -6272,10 +6284,14 @@ class VaultSnapshot {
       pinnedDeviceLists: pinnedDeviceLists ?? this.pinnedDeviceLists,
       groupDeviceFirstSeen: groupDeviceFirstSeen ?? this.groupDeviceFirstSeen,
       pendingForwards: pendingForwards ?? this.pendingForwards,
+      forwardUsage: forwardUsage ?? this.forwardUsage,
       seenMessageDigests: seenMessageDigests ?? this.seenMessageDigests,
       directDeletionKeys: newOwner
           ? const <String>{}
           : directDeletionKeys ?? this.directDeletionKeys,
+      directDeletionOrigins: newOwner
+          ? const <String, String>{}
+          : directDeletionOrigins ?? this.directDeletionOrigins,
       savedDeletionMarker: clearIdentity ? null : savedDeletionMarker,
       historyRecovery: historyRecovery ?? this.historyRecovery,
       historyDigestOffsets: newOwner
@@ -6397,6 +6413,7 @@ class VaultSnapshot {
       if (pinnedDeviceLists.isNotEmpty) 'pinnedDeviceLists': pinnedDeviceLists,
       if (groupDeviceFirstSeen.isNotEmpty)
         'groupDeviceFirstSeen': groupDeviceFirstSeen,
+      'forwardUsageV1': ?forwardUsage?.toJson(),
       if (pendingForwards.isNotEmpty)
         'pendingForwards': pendingForwards
             .map((entry) => entry.toJson())
@@ -6405,6 +6422,8 @@ class VaultSnapshot {
         'seenMessageDigests': seenMessageDigests,
       if (directDeletionKeys.isNotEmpty)
         'directDeletionKeysV1': directDeletionKeys.toList(growable: false),
+      if (directDeletionOrigins.isNotEmpty)
+        'directDeletionOriginsV1': Map<String, String>.of(directDeletionOrigins),
       if (savedDeletionMarker != null) 'savedDeletionV2': savedDeletionMarker,
       if (historyRecovery.isNotEmpty) 'historyRecoveryV1': historyRecovery,
       if (historyDigestOffsets.isNotEmpty) 'historyDigestOffsetsV1': historyDigestOffsets,
@@ -6484,6 +6503,23 @@ class VaultSnapshot {
   }
 
   factory VaultSnapshot.fromJson(Map<String, dynamic> json) {
+    final pending = [
+      for (final entry in json['pendingForwards'] as List<dynamic>? ?? const [])
+        if (entry is Map<String, dynamic>) ?PendingForward.tryFromJson(entry),
+    ];
+    final usage = json.containsKey('forwardUsageV1')
+        ? ForwardUsage.fromJson(json['forwardUsageV1'])
+        : ForwardUsage.migrate(
+            pending
+                .where((row) => row.fromDeviceId == row.envelope.senderDeviceId)
+                .map(
+                  (row) => (
+                    sender: row.fromDeviceId,
+                    at: row.receivedAt,
+                    size: utf8.encode(jsonEncode(row.envelope.toJson())).length,
+                  ),
+                ),
+          );
     final relayHealthRaw =
         json['relayHealthScores'] as Map<String, dynamic>? ?? const {};
     final relayHealthScores = <String, RelayHealthScore>{};
@@ -6631,11 +6667,8 @@ class VaultSnapshot {
             if (entry.key is String && entry.value is String)
               entry.key as String: entry.value as String,
       },
-      pendingForwards: [
-        for (final entry
-            in json['pendingForwards'] as List<dynamic>? ?? const [])
-          if (entry is Map<String, dynamic>) ?PendingForward.tryFromJson(entry),
-      ],
+      pendingForwards: pending,
+      forwardUsage: usage,
       syncQuota: json.containsKey('syncQuotaV1') ? json['syncQuotaV1'] ?? false : null,
       historyService: json.containsKey('historyServiceV1')
           ? json['historyServiceV1'] ?? false : null,
@@ -6670,6 +6703,13 @@ class VaultSnapshot {
           for (final MapEntry(:key, :value) in map.entries)
             if (value is String) key: value,
       },
+      directDeletionOrigins: Map<String, String>.unmodifiable({
+        if (json['directDeletionOriginsV1'] case final Map records)
+          for (final item in records.entries.take(directDeletionLimit))
+            if (item.key is String && (item.key as String).length == 44 &&
+                item.value is String && (item.value as String).length <= 128)
+              item.key as String: item.value as String,
+      }),
       directDeletionKeys: Set<String>.unmodifiable({
         if (json['directDeletionKeysV1'] case final List records)
           for (final key in records.skip(records.length > directDeletionLimit

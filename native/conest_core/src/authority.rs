@@ -233,6 +233,59 @@ fn read_row(id: usize, tail: &[u32], filter: bool) -> Option<(u32, &[u32], &[u32
     Some((header, parents, next))
 }
 
+pub const CHECKPOINT_WORDS: usize = 2 + RESOLUTION_LIMIT * 19;
+
+/// The owner may supply a missing cutoff only for a removal after which
+/// that device stayed absent on *all* paths to the signed head. A later
+/// checkpoint on any of those paths already supplies the needed evidence.
+/// A concurrent branch outside the head's ancestry has no bearing on it.
+///
+/// Input: count, head ordinal, then active and checkpoint masks followed
+/// by each record's parent count and ordinals. Bit 31 is traversal state.
+pub fn missing_checkpoints(input: &[u32]) -> Option<u32> {
+    const REACHED: u32 = 1 << 31;
+    let (&count, tail) = input.split_first()?;
+    let (&head, mut tail) = tail.split_first()?;
+    let count = count as usize;
+    if !(1..=RESOLUTION_LIMIT).contains(&count)
+        || head as usize >= count
+        || tail.len() < count * 3
+        || input.len() > CHECKPOINT_WORDS
+    {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count);
+    for id in 0..count {
+        let (&active, rest) = tail.split_first()?;
+        let (&checkpoint, rest) = rest.split_first()?;
+        let (degree, parents, next) = read_row(id, rest, false)?;
+        if degree > 16 || (active | checkpoint) & REACHED != 0 {
+            return None;
+        }
+        rows.push((active, checkpoint, parents));
+        tail = next;
+    }
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut missing = 0;
+    let mut covered = vec![0_u32; count];
+    covered[head as usize] = REACHED;
+    for id in (0..=head as usize).rev() {
+        if covered[id] == 0 {
+            continue;
+        }
+        let (active, checkpoint, parents) = rows[id];
+        let resolved = covered[id] | active | checkpoint;
+        for &parent in parents {
+            let parent = parent as usize;
+            missing |= rows[parent].0 & !resolved;
+            covered[parent] |= resolved;
+        }
+    }
+    Some(missing)
+}
+
 /// Classify every row relative to one admission or removal. Each row is
 /// parent-first, with bit 6 marking a signed change (a revocation pin or
 /// readmission). A change belongs to this epoch only if it follows the
@@ -501,6 +554,35 @@ mod tests {
         assert_eq!(pending_envelopes(&[full + 1]), None);
         assert_eq!(pending_envelopes(&[(1 << 17) | 1]), None);
         assert_eq!(pending_envelopes(&vec![1; PENDING_LIMIT + 1]), None);
+    }
+
+    #[test]
+    fn checkpoint_repairs_follow_every_merged_path_and_only_that_head() {
+        // Root devices A, B, C leave at row 1. Row 2 restores A.
+        // Row 3 supplies B's cutoff. The merge removes A with a cutoff.
+        let mut words = [
+            5, 4, 7, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 2, 1, 1, 0, 1, 2, 2, 3,
+        ];
+        assert_eq!(missing_checkpoints(&words), Some(4));
+        for (head, expected) in [(0, 0), (1, 7), (2, 6), (3, 5)] {
+            words[1] = head;
+            assert_eq!(missing_checkpoints(&words), Some(expected));
+        }
+        words[1] = 4;
+        words[18] = 0; // A's second departure needs a new cutoff.
+        assert_eq!(missing_checkpoints(&words), Some(5));
+        assert_eq!(missing_checkpoints(&words[..21]), None);
+        words[21] = 2;
+        assert_eq!(missing_checkpoints(&words), None);
+        for invalid in [
+            &[1, 0, 1 << 31, 0, 0][..],
+            &[1, 0, 0, 1 << 31, 0],
+            &[1, 1, 0, 0, 0],
+            &[1, 0, 0, 0, 32],
+            &[1, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(missing_checkpoints(invalid), None);
+        }
     }
 
     #[test]

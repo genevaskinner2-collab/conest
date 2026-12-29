@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'discord_directory.dart';
 import 'discord_oauth.dart';
+
+part 'discord_picture.dart';
 
 /// Discord browser grants owned by one open Conest profile. A parked
 /// account keeps its own in-memory directory and client, but cannot make
@@ -77,6 +81,8 @@ final class DiscordAccounts {
 
   void _activate(DiscordAccount next) {
     final previous = _current;
+    previous._picture?.cancel();
+    previous._clearMemberships();
     final id = previous.directory?.userId;
     if (id == null) {
       previous.dispose();
@@ -153,10 +159,15 @@ final class DiscordAccount {
 
   Object _selection = Object();
   DiscordConnection? _active;
+  ({Object owner, DiscordPersistentConnection client})? _replacement;
+  Object? get replacementOwner => _replacement?.owner;
   DiscordDirectory? _directory;
   DiscordFavorites? _favorites;
   DiscordFavorites? get favorites => _favorites;
   DiscordSignInError? _error;
+  DiscordPictureRequest? _picture;
+  final _clock = Stopwatch()..start();
+  Duration _pictureRetry = Duration.zero;
   bool _readConnections = false;
   bool _busy = false;
   bool _disposed = false;
@@ -170,6 +181,10 @@ final class DiscordAccount {
   bool get canReadConnections => _directory != null && _readConnections;
 
   void retire() {
+    _picture?.cancel();
+    final pending = _replacement;
+    _replacement = null;
+    pending?.client.close();
     _selection = Object();
     final retired = _active;
     _active = null;
@@ -214,6 +229,27 @@ final class DiscordAccount {
       return;
     }
     await _forget(entry);
+  }
+
+  DiscordPictureRequest? picture(
+    Object owner,
+    DiscordDirectory current, {
+    DiscordGuild? guild,
+  }) {
+    if (_disposed ||
+        _busy ||
+        _picture != null ||
+        _clock.elapsed < _pictureRetry ||
+        !identical(owner, incarnation) ||
+        !identical(current, _directory) ||
+        !canConnect() ||
+        (guild != null && !current.guilds.contains(guild))) {
+      return null;
+    }
+    final path = guild == null ? current.avatarPath : guild.iconPath;
+    return path == null
+        ? null
+        : (_picture = DiscordPictureRequest._(this, owner, current, path));
   }
 
   void setFavorite(
@@ -355,6 +391,133 @@ final class DiscordAccount {
     );
   }
 
+  void cancelReplacement(Object owner) {
+    final pending = _replacement;
+    if (_disposed ||
+        _committing ||
+        pending == null ||
+        !identical(pending.owner, owner)) {
+      return;
+    }
+    _replacement = null;
+    _busy = false;
+    pending.client.close();
+    changed();
+  }
+
+  /// A fresh browser grant for a saved account can change linked-account
+  /// access. Retain the previous login until the replacement is verified
+  /// and the encrypted vault has committed it.
+  Future<void> reauthorize(
+    Object owner,
+    DiscordSavedLogin saved, {
+    required bool acceptedRisk,
+    required bool includeConnections,
+    required DiscordBrowser open,
+  }) async {
+    final store = _store;
+    if (!acceptedRisk ||
+        _disposed ||
+        _busy ||
+        !DiscordDirectory.features.reauthorize ||
+        includeConnections && !DiscordDirectory.features.connections ||
+        !identical(owner, _selection) ||
+        !canConnect() ||
+        store == null ||
+        !store.saved.contains(saved) ||
+        _active != null && !identical(_saved, saved)) {
+      return;
+    }
+    final candidate = _connection();
+    if (identical(candidate, _active)) return;
+    if (candidate is! DiscordPersistentConnection) {
+      candidate.close();
+      _error = DiscordSignInError.storage;
+      changed();
+      return;
+    }
+    final attempt = Object();
+    _replacement = (owner: attempt, client: candidate);
+    bool current() =>
+        !_disposed &&
+        identical(_selection, owner) &&
+        identical(replacementOwner, attempt) &&
+        canConnect();
+    _busy = true;
+    _error = null;
+    DiscordSavedLogin? issued;
+    candidate.onVerified = (grant) async {
+      if (!current()) throw DiscordSignInError.cancelled;
+      if (issued != null ||
+          grant.userId != saved.userId ||
+          grant.applicationId != saved.applicationId ||
+          grant.connections != includeConnections) {
+        throw DiscordSignInError.invalid;
+      }
+      issued = grant;
+    };
+    try {
+      changed();
+      if (!current()) return;
+      final data = await candidate.authorize(
+        saved.applicationId,
+        open,
+        includeConnections: includeConnections,
+      );
+      if (!current()) return;
+      final grant = issued;
+      if (grant == null || data.userId != saved.userId) {
+        throw DiscordSignInError.invalid;
+      }
+      final favorites = DiscordDirectory.features.favorites
+          ? DiscordFavorites.open(
+              data,
+              previous: _favorites,
+              saved: _favorites == null ? saved.openServers() : null,
+            )
+          : null;
+      _committing = true;
+      changed();
+      if (!current()) return;
+      try {
+        await store.replace(
+          saved,
+          grant,
+          current,
+          reviewedConnections: includeConnections,
+        );
+      } catch (_) {
+        throw DiscordSignInError.storage;
+      }
+      if (!current()) return;
+      final replacement = store.saved.singleWhere(
+        (s) => s.userId == saved.userId,
+      );
+      _picture?.cancel();
+      final previous = _active;
+      _selection = Object();
+      _active = candidate;
+      _saved = replacement;
+      _remember = true;
+      _readConnections = includeConnections;
+      _directory = data;
+      _favorites = favorites;
+      previous?.close();
+    } catch (error) {
+      if (current()) _error = _reason(error);
+    } finally {
+      candidate.onVerified = null;
+      if (!identical(candidate, _active)) candidate.close();
+      if (identical(replacementOwner, attempt)) {
+        _replacement = null;
+        _busy = false;
+        _committing = false;
+        if (!canConnect()) retire();
+        changed();
+      }
+    }
+  }
+
   Future<void> refresh(DiscordDirectory current) async {
     if (!identical(_directory, current)) return;
     await _run((client) => client.refresh(current.userId));
@@ -381,17 +544,43 @@ final class DiscordAccount {
     return identical(current, _directory) ? result : null;
   }
 
+  void _clearMemberships() {
+    if (_active case DiscordMembershipHistory history) {
+      history.clearMemberships();
+    }
+  }
+
   Future<DiscordMembership?> membership(
     DiscordDirectory current,
-    DiscordGuild guild,
-  ) async {
-    if (!identical(_directory, current) || !current.guilds.contains(guild)) {
+    DiscordGuild guild, {
+    bool refresh = false,
+  }) async {
+    if (_disposed ||
+        _busy ||
+        !identical(_directory, current) ||
+        !current.guilds.contains(guild) ||
+        !canConnect()) {
       return null;
     }
+    if (_active case DiscordMembershipHistory history
+        when !refresh && _error == null) {
+      final recent = history.recentMembership(current, guild.id);
+      if (recent != null &&
+          recent.ownerId == current.userId &&
+          recent.guildId == guild.id) {
+        return recent;
+      }
+    }
+    final owner = _selection;
     final result = await _run(
       (client) => client.membership(current.userId, guild.id),
     );
-    if (!identical(_directory, current) || result?.guildId != guild.id) {
+    if (!identical(owner, _selection) ||
+        !identical(_directory, current) ||
+        result == null ||
+        result.guildId != guild.id ||
+        result.ownerId != current.userId ||
+        !canConnect()) {
       return null;
     }
     return result;
@@ -424,6 +613,13 @@ final class DiscordAccount {
     }
   }
 
+  static DiscordSignInError _reason(Object error) => switch (error) {
+    DiscordSignInError e => e,
+    TimeoutException() => DiscordSignInError.timeout,
+    FormatException() => DiscordSignInError.invalid,
+    _ => DiscordSignInError.unavailable,
+  };
+
   Future<T?> _run<T>(
     Future<T> Function(DiscordConnection client) action,
   ) async {
@@ -452,6 +648,7 @@ final class DiscordAccount {
       }
       if (_remember && _saved == null) throw DiscordSignInError.storage;
       if (value is DiscordDirectory) {
+        _picture?.cancel();
         if (DiscordDirectory.features.favorites) {
           _favorites = DiscordFavorites.open(
             value,
@@ -464,12 +661,8 @@ final class DiscordAccount {
       return value;
     } catch (error) {
       if (!current()) return null;
-      final reason = switch (error) {
-        DiscordSignInError e => e,
-        TimeoutException() => DiscordSignInError.timeout,
-        FormatException() => DiscordSignInError.invalid,
-        _ => DiscordSignInError.unavailable,
-      };
+      _clearMemberships();
+      final reason = _reason(error);
       if (_directory == null ||
           reason == DiscordSignInError.offline ||
           reason == DiscordSignInError.expired ||

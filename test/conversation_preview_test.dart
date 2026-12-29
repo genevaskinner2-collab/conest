@@ -29,6 +29,38 @@ void main() {
     expect(reads, available ? 1 : 0);
     expect(result?.unread, available ? 1 : isNull);
   });
+  test('preview extension preserves hidden, late, tied and mixed rows', () {
+    final expected = Platform.environment['CONEST_CONVERSATION_APPEND_NATIVE'];
+    if (expected != null) expect(nativePreviewAppendAvailable, expected == '1');
+    final facts = <ConversationFact?>[
+      null,
+      for (final order in ConversationOrder.values)
+        for (final key in [-2, 0, 3])
+          for (final arrival in [null, 5, 6]) row(key, arrival, order),
+    ];
+    for (final prior in facts) {
+      for (final next in facts) {
+        final step = advanceConversation(prior, next, readThrough: 5);
+        if (prior != null &&
+            next != null &&
+            (prior.order != next.order || prior.key == next.key)) {
+          expect(step, isNull);
+          continue;
+        }
+        expect(step, (
+          latest: next != null && (prior == null || next.key > prior.key),
+          unread: (next?.arrived ?? 5) > 5,
+        ));
+        if (!available) continue;
+        final full = project([prior, next], 5)!;
+        expect(full.last == 1, step!.latest);
+        expect(
+          full.unread,
+          ((prior?.arrived ?? 5) > 5 ? 1 : 0) + (step.unread ? 1 : 0),
+        );
+      }
+    }
+  });
   if (!available) return;
 
   test('a tied maximum and an unread mark cross the batch boundary', () {

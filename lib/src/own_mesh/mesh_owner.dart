@@ -41,6 +41,10 @@ typedef _WindowNative =
 typedef _Window =
     int Function(Pointer<Int64>, int, int, int, int, double, int, int, int);
 
+typedef _ForwardNative =
+    Int64 Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64);
+typedef _Forward = int Function(int, int, int, int, int, int, int);
+
 enum SessionCarrier { xmpp, matrix, email }
 
 /// Per-network account slots are opaque LRU ordinals. No address, login,
@@ -64,6 +68,7 @@ abstract final class MeshOwner {
   static bool get isSessionNative => _native?.session != null;
 
   static bool get isWindowNative => _native?.window != null;
+  static bool get isForwardNative => _native?.forward != null;
 
   static ({
     _Budget budget,
@@ -73,6 +78,7 @@ abstract final class MeshOwner {
     _Burst? burst,
     _Owner? session,
     _Window? window,
+    _Forward? forward,
   })?
   _load() {
     const budgetName = 'conest_mesh_budget_v1';
@@ -177,6 +183,21 @@ abstract final class MeshOwner {
           calloc.free(slots);
         }
       }
+      const forwardName = 'conest_mesh_forward_v1';
+      final forward = library.providesSymbol(forwardName)
+          ? library.lookupFunction<_ForwardNative, _Forward>(
+              forwardName,
+              isLeaf: true,
+            )
+          : null;
+      if (forward != null &&
+          (forward(2, 1, 0, 0, 1, 0, 0) != 0 ||
+              forward(2, 2, 500, 500, 1, 0, 0) != 0 ||
+              forward(2, 2, 3, 200, 40, 1, 2) != ((4 << 32) | 240) ||
+              forward(2, 3, 500, 500, 40, 1, 2) !=
+                  ((1 << 48) | (1 << 32) | 40))) {
+        throw StateError('Forward quota ABI mismatch');
+      }
       return (
         budget: budget,
         owner: owner,
@@ -185,6 +206,7 @@ abstract final class MeshOwner {
         burst: burst,
         session: session,
         window: window,
+        forward: forward,
       );
     }
     return null;
@@ -219,6 +241,62 @@ abstract final class MeshOwner {
         (sameServer ? 8 : 0) |
         (sdkOwned ? 16 : 0);
     return session(bit, facts) == 1;
+  }
+
+  static const maxForwardCount = 500;
+  static const maxForwardBytes = 8 * 1024 * 1024;
+  static const maxEnvelopeBytes = 64 * 1024;
+
+  /// A committed envelope and its account usage share a vault write.
+  /// Only a newer UTC day can open another allowance.
+  static ({int count, int bytes, bool rollover})? forward({
+    required int priorDay,
+    required int day,
+    required int count,
+    required int bytes,
+    required int size,
+    required int senderPending,
+    required int totalPending,
+  }) {
+    final plan = _native?.forward;
+    if (plan != null) {
+      final result = plan(
+        priorDay,
+        day,
+        count,
+        bytes,
+        size,
+        senderPending,
+        totalPending,
+      );
+      if (result <= 0 || result >> 49 != 0) return null;
+      return (
+        count: (result >> 32) & 0xffff,
+        bytes: result & 0xffffffff,
+        rollover: result >> 48 != 0,
+      );
+    }
+    if (day > 100000000 ||
+        priorDay < 0 ||
+        priorDay > day ||
+        count < 0 ||
+        count > maxForwardCount ||
+        bytes < count ||
+        bytes > maxForwardBytes ||
+        bytes > count * maxEnvelopeBytes ||
+        size < 1 ||
+        size > maxEnvelopeBytes ||
+        senderPending < 0 ||
+        senderPending >= 50 ||
+        totalPending >= 500 ||
+        senderPending > totalPending) {
+      return null;
+    }
+    final fresh = day != priorDay;
+    final nextCount = fresh ? 1 : count + 1;
+    final nextBytes = fresh ? size : bytes + size;
+    if (nextCount > maxForwardCount || nextBytes > maxForwardBytes) return null;
+    return (count: nextCount, bytes: nextBytes, rollover: fresh);
   }
 
   static const maxDelay = 0x7fffffffffffffff;

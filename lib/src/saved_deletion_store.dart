@@ -7,6 +7,52 @@ class SavedRecoveryRequired extends StateError {
   SavedRecoveryRequired() : super('A matching Saved recovery set is required.');
 }
 
+/// A new file picker attempt rebuilds the key provider and vault store.
+/// Keep verified lower bounds for this unlock only, without retaining keys,
+/// receipt files, message IDs or an application-wide profile registry.
+final class SavedRecoverySession {
+  String? _path;
+  int? _profile;
+  bool _needsReceipt = false;
+  Set<String>? _markers;
+  // Include generation one, before the first deletion.
+  static const _limit = _SavedIndex.maxIds + 1;
+
+  void _check(File vault, int? profile, {required bool receipt}) {
+    if (_path != null &&
+        (_path != vault.absolute.path ||
+            _profile != profile ||
+            (_needsReceipt && !receipt))) {
+      throw SavedRecoveryRequired();
+    }
+  }
+
+  void _remember(File vault, int profile, String marker, {required bool receipt}) {
+    _check(vault, profile, receipt: receipt);
+    _path = vault.absolute.path;
+    _profile = profile;
+    _needsReceipt |= receipt;
+    // Each advance adds at least one id. One extra slot detects an
+    // impossible history without an unbounded allocation on failed opens.
+    final pending = _markers ??= {};
+    if (pending.length <= _limit) pending.add(marker);
+  }
+
+  void _verified(_SavedIndex? loaded) {
+    // Primary recovery or controller startup may still fail after the
+    // evidence check. The verified set now covers every previous marker.
+    if (_markers != null && loaded != null) _markers = {loaded.marker};
+  }
+
+  void _reset(File vault) {
+    if (_path != vault.absolute.path) return;
+    _path = null;
+    _profile = null;
+    _needsReceipt = false;
+    _markers = null;
+  }
+}
+
 class _SavedIndex {
   _SavedIndex(this.owner, this.lineage, this.generation, this.ids, this.bytes);
 
@@ -269,8 +315,8 @@ class _SavedIndex {
 // encrypted vault contain a minimum generation and exact-set commitment.
 // A legacy vault rewrite can drop only the latter. No clock decides order.
 class _SavedFiles {
-  _SavedFiles(this.file, this.owner, this.profile, this.key, {this.onAhead});
-  final void Function(String)? onAhead;
+  _SavedFiles(this.file, this.owner, this.profile, this.key, {this.onMarker});
+  final void Function(String)? onMarker;
   final File file;
   final String owner;
   final int profile;
@@ -422,7 +468,10 @@ class _SavedFiles {
         allowV1: false,
         recovery: true,
       );
-      index.requireMarker(expected, onAhead: onAhead);
+      index.requireMarker(expected, onAhead: onMarker);
+      // The local receipt or replica repair can still fail below. An
+      // already matched independent proof remains binding on the retry.
+      onMarker?.call(expected as String);
     }
     var current = false;
     var pending = false;
@@ -439,7 +488,7 @@ class _SavedFiles {
           allowV1: false,
           recovery: true,
         );
-        index.requireMarker(sealed, onAhead: onAhead);
+        index.requireMarker(sealed, onAhead: onMarker);
         if (suffix.isEmpty && sealed == index.marker) current = true;
       } on SecretBoxAuthenticationError {
         // A crash between publishing the upgraded vault and retiring the
@@ -563,7 +612,7 @@ class _SavedFiles {
             : SavedEvidence.older;
       }
       for (final entry in markers.entries) {
-        newest.requireMarker(entry.value, onAhead: onAhead);
+        newest.requireMarker(entry.value, onAhead: onMarker);
         slots[entry.key] = entry.value == newest.marker
             ? SavedEvidence.current
             : SavedEvidence.older;
@@ -685,20 +734,22 @@ extension SavedDeletionStore on VaultStore {
     if (!validateOnly) _savedIndex = next;
   }
 
-  Future<_SavedFiles> _savedFiles(IdentityRecord me, String owner) async =>
-      _SavedFiles(
-        await _vaultFile(),
-        owner,
-        me.createdAt.microsecondsSinceEpoch,
-        SecretKey(await _readOrCreateVaultKey()),
-        onAhead: _rememberSavedMarker,
-      );
-
-  void _rememberSavedMarker(String marker) {
-    // Each advance adds at least one id. Keep one extra slot to detect
-    // impossible histories without an unbounded allocation on failed opens.
-    final pending = _unmatchedSavedMarkers ??= {};
-    if (pending.length <= _SavedIndex.maxIds) pending.add(marker);
+  Future<_SavedFiles> _savedFiles(IdentityRecord me, String owner) async {
+    final vault = await _vaultFile();
+    final profile = me.createdAt.microsecondsSinceEpoch;
+    _savedRecovery._check(vault, profile, receipt: _protectedRestore);
+    return _SavedFiles(
+      vault,
+      owner,
+      profile,
+      SecretKey(await _readOrCreateVaultKey()),
+      onMarker: (marker) => _savedRecovery._remember(
+        vault,
+        profile,
+        marker,
+        receipt: _protectedRestore,
+      ),
+    );
   }
 
   Future<bool> _hasSavedReceipt(File file) async {
@@ -711,10 +762,15 @@ extension SavedDeletionStore on VaultStore {
   }
 
   Future<VaultSnapshot> _loadSavedIndex(VaultSnapshot snapshot) async {
-    final unverified = _savedLocked;
+    final unverified = _savedLocked || _savedRecovery._markers != null;
     _savedLocked = true;
     final me = snapshot.identity;
     final file = await _vaultFile();
+    _savedRecovery._check(
+      file,
+      me?.createdAt.microsecondsSinceEpoch,
+      receipt: _protectedRestore,
+    );
     final marker = snapshot.savedDeletionMarker;
     final found =
         unverified ||
@@ -824,9 +880,10 @@ extension SavedDeletionStore on VaultStore {
           : me.createdAt.microsecondsSinceEpoch;
       _checkedVaultPath = file.absolute.path;
       _storedSavedIndex = loaded;
-      _unmatchedSavedMarkers = null;
+      final filtered = index?.filter(snapshot) ?? snapshot;
+      _savedRecovery._verified(loaded);
       _savedLocked = false;
-      return index?.filter(snapshot) ?? snapshot;
+      return filtered;
     } catch (e) {
       _savedLocked = true;
       if (e is FileSystemException || e is SavedRecoveryRequired) rethrow;
@@ -902,9 +959,9 @@ extension SavedDeletionStore on VaultStore {
     }
     // A live retry must also cover markers authenticated before a failed
     // open or write. Apply the same one-way scope change as for disk records.
-    final missing = _unmatchedSavedMarkers;
+    final missing = _savedRecovery._markers;
     if (missing != null) {
-      if (missing.length > _SavedIndex.maxIds) throw SavedRecoveryRequired();
+      if (missing.length > SavedRecoverySession._limit) throw SavedRecoveryRequired();
       for (final marker in missing) {
         final fromFounder =
             covered != null && jsonDecode(marker)[1] == covered.owner;

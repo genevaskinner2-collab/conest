@@ -329,3 +329,85 @@ pub extern "C" fn conest_history_control_v1(
     };
     i32::from(row.suppress())
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_join_v1(flags: u16) -> i32 {
+    use conest_core::history_index::{Join, join_device};
+    match join_device(flags) {
+        Some(Join::Ignore) => 0,
+        Some(Join::Add) => 1,
+        Some(Join::Refresh) => 2,
+        Some(Join::Absorb) => 3,
+        None => -1,
+    }
+}
+
+/// Nonnegative visible count, -2 for a full host comparison, -1 for
+/// malformed input. No partial result may be used on either negative code.
+///
+/// # Safety
+/// Caller supplies count initialized pairs of signed 64-bit facts and a
+/// separate exclusive buffer of count initialized u32 output positions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_history_timeline_v1(
+    facts: *const i64,
+    positions: *mut u32,
+    count: usize,
+) -> i32 {
+    use conest_core::history_index::{Timeline, timeline};
+    if !(1..=MAX_ROWS).contains(&count)
+        || facts.is_null()
+        || !facts.is_aligned()
+        || positions.is_null()
+        || !positions.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: checked count and alignment. The caller owns disjoint
+    // buffers for this synchronous projection.
+    let (rows, out) = unsafe {
+        (
+            std::slice::from_raw_parts(facts.cast::<[i64; 2]>(), count),
+            std::slice::from_raw_parts_mut(positions, count),
+        )
+    };
+    match timeline(rows, out) {
+        Some(Timeline::Ordered(count)) => count as i32,
+        Some(Timeline::Compare) => -2,
+        None => -1,
+    }
+}
+
+#[test]
+fn timeline_ffi_does_not_read_an_oversized_buffer() {
+    let rows = [1, 10, 0, 3, 1, 2];
+    let mut out = [0; 3];
+    // SAFETY: these are disjoint initialized buffers for the first call.
+    // The remaining invalid counts are rejected before creating slices.
+    unsafe {
+        assert_eq!(
+            conest_history_timeline_v1(rows.as_ptr(), out.as_mut_ptr(), 3),
+            2
+        );
+        assert_eq!(&out[..2], &[2, 0]);
+        assert_eq!(
+            conest_history_timeline_v1(rows.as_ptr(), out.as_mut_ptr(), MAX_ROWS + 1),
+            -1
+        );
+        assert_eq!(
+            conest_history_timeline_v1(rows.as_ptr(), out.as_mut_ptr(), 0),
+            -1
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_read_boundary_v1(flags: u8) -> i32 {
+    use conest_core::history_index::{ReadBoundary, read_boundary};
+    match read_boundary(flags) {
+        Some(ReadBoundary::Ignore) => 0,
+        Some(ReadBoundary::Dismiss) => 1,
+        Some(ReadBoundary::Mark) => 2,
+        None => -1,
+    }
+}

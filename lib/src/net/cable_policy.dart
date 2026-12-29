@@ -31,6 +31,7 @@ final class CablePolicy {
     this._outcome,
     this._proof,
     this._file,
+    this._contactFile,
   );
 
   final _Probe _probe;
@@ -38,11 +39,13 @@ final class CablePolicy {
   final _Outcome _outcome;
   final _Proof? _proof;
   final _Proof? _file;
+  final _Proof? _contactFile;
 
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get hasNativeProof => _native?._proof != null;
   static bool get hasNativeFile => _native?._file != null;
+  static bool get hasNativeContactFile => _native?._contactFile != null;
 
   static CablePolicy? _load() {
     const probe = 'conest_cable_probe_v1';
@@ -50,6 +53,7 @@ final class CablePolicy {
     const outcome = 'conest_cable_outcome_v1';
     const proof = 'conest_cable_proof_v1';
     const file = 'conest_cable_file_v1';
+    const contactFile = 'conest_cable_contact_file_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary lib;
       try {
@@ -87,7 +91,22 @@ final class CablePolicy {
                 isLeaf: true,
               )
             : null,
+        lib.providesSymbol(contactFile)
+            ? lib.lookupFunction<Int32 Function(Int64, Int64, Int32), _Proof>(
+                contactFile,
+                isLeaf: true,
+              )
+            : null,
       );
+      final checkContact = policy._contactFile;
+      if (checkContact != null &&
+          (checkContact(0, -1, 11) != 1 ||
+              checkContact(0, -1, 75) != 0 ||
+              checkContact(0, -1, 91) != 1 ||
+              checkContact(0, -1, 95) != 0 ||
+              checkContact(0, -1, 123) != 0)) {
+        throw StateError('Cable contact file ABI mismatch');
+      }
       final checkFile = policy._file;
       if (checkFile != null &&
           (checkFile(0, -1, 3) != 1 ||
@@ -161,8 +180,11 @@ final class CablePolicy {
     required bool binary,
     required bool cooling,
     required bool groupBinary,
+    bool? directBinary,
   }) {
-    final native = _native?._file;
+    final native = directBinary == null
+        ? _native?._file
+        : _native?._contactFile;
     if (native != null) {
       final bits = native(
         ageUs,
@@ -173,10 +195,14 @@ final class CablePolicy {
             (ipv4 ? 8 : 0) |
             (binary ? 16 : 0) |
             (cooling ? 32 : 0) |
-            (groupBinary ? 64 : 0),
+            ((directBinary ?? groupBinary) ? 64 : 0),
       );
       if (bits < 0 || bits > 3) throw StateError('Invalid cable file plan');
       return CableFilePlan._(bits);
+    }
+    if (directBinary != null &&
+        (group || !ipv4 || cooling || directBinary && !binary)) {
+      return const CableFilePlan._(0);
     }
     if (!listed || !hasPort || (groupBinary && !(group && ipv4 && binary))) {
       return const CableFilePlan._(0);

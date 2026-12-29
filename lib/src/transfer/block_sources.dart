@@ -740,10 +740,14 @@ final class ProviderLease {
     if (current) _stop.complete();
   }
 
-  Future<T?> wait<T>(Future<T> read) => Future.any<T?>([
-    read,
-    _stop.future.then<T?>((_) => null),
-  ]).timeout(Duration(milliseconds: _timeoutMs));
+  Future<T?> wait<T>(Future<T> read, {int? timeoutMs}) =>
+      Future.any<T?>([read, _stop.future.then<T?>((_) => null)]).timeout(
+        Duration(
+          milliseconds: timeoutMs != null && timeoutMs < _timeoutMs
+              ? timeoutMs
+              : _timeoutMs,
+        ),
+      );
 }
 
 /// Which of the account's other devices said they hold which file (bounded:

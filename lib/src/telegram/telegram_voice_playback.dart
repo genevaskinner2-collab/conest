@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../voice_message_service.dart';
+import 'telegram_audio.dart';
 import 'telegram_download.dart';
 
 /// Own only playback started from this bubble. Some platform players keep
@@ -42,6 +43,7 @@ final class TelegramVoicePlayback {
     required VoiceMessageService Function() service,
     required bool Function() current,
     required Future<void> Function() opened,
+    bool music = false,
   }) async {
     if (_busy || !current()) return;
     final turn = _turn = Object();
@@ -49,7 +51,9 @@ final class TelegramVoicePlayback {
     _busy = true;
     _changed();
     try {
-      final local = await TelegramDownload.localPath(root, path);
+      final local = music
+          ? await TelegramAudio.localPath(root, path)
+          : await TelegramDownload.localPath(root, path);
       if (_turn != turn || !current()) return;
       if (local == null) throw StateError('Attachment unavailable.');
       final player = _player = service();

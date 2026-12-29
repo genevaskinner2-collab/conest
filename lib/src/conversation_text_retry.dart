@@ -37,13 +37,49 @@ extension _ConversationTextRetry on MessengerController {
           rows.every((m) => stamps.add(m.createdAt.microsecondsSinceEpoch))) {
         rows.sort((a, b) => a.createdAt.compareTo(b.createdAt));
       } else {
-        rows = MessengerController._orderedMessages(
-          chat,
-        ).where(waiting).toList(growable: false);
+        rows = _chatPreviews
+            .ordered(chat)
+            .where(waiting)
+            .toList(growable: false);
       }
     }
     if (cacheable) _textRetryRows[chat] = rows;
     return rows;
+  }
+
+  // The full conversation index is scoped to this synchronous scan.
+  // Transport waits retain only the due messages, never their histories.
+  void _collectDueTextRows(
+    IdentityRecord me,
+    bool force,
+    Map<String, List<ChatMessage>> direct,
+    Map<String, List<(String, ChatMessage)>> grouped,
+  ) {
+    final chats = ChatListIndex(this);
+    for (final contact in _snapshot.contacts) {
+      if (contact.isHiddenDevice || !contact.canSendOutbound) continue;
+      final device = contact.deviceId;
+      for (final message in _waitingTextRows(chats._direct[device])) {
+        if (_textDue(device, message, message.state, force)) {
+          (direct[device] ??= []).add(message);
+        }
+      }
+    }
+    for (final group in _snapshot.groups) {
+      final waiting = _waitingTextRows(chats._groups[group.groupId]);
+      if (waiting.isEmpty) continue;
+      final members = group.activeMemberDeviceIds.toSet();
+      if (!members.contains(me.deviceId)) continue;
+      for (final message in waiting) {
+        for (final entry in message.recipientStates.entries) {
+          if (entry.value.awaitsRecipientAck &&
+              members.contains(entry.key) &&
+              _textDue(entry.key, message, entry.value, force)) {
+            (grouped[entry.key] ??= []).add((group.groupId, message));
+          }
+        }
+      }
+    }
   }
 
   Future<void> _retryUnacknowledgedMessages({bool force = false}) async {
@@ -75,33 +111,9 @@ extension _ConversationTextRetry on MessengerController {
     final direct = <String, List<ChatMessage>>{};
     final grouped = <String, List<(String, ChatMessage)>>{};
 
-    final chats = ChatListIndex(this);
-    for (final contact in _snapshot.contacts) {
-      if (contact.isHiddenDevice || !contact.canSendOutbound) continue;
-      final device = contact.deviceId;
-      for (final message in _waitingTextRows(chats._direct[device])) {
-        if (_textDue(device, message, message.state, force)) {
-          (direct[device] ??= []).add(message);
-        }
-      }
-    }
     final me = identity;
     if (me == null) return;
-    for (final group in _snapshot.groups) {
-      final waiting = _waitingTextRows(chats._groups[group.groupId]);
-      if (waiting.isEmpty) continue;
-      final members = group.activeMemberDeviceIds.toSet();
-      if (!members.contains(me.deviceId)) continue;
-      for (final message in waiting) {
-        for (final entry in message.recipientStates.entries) {
-          if (entry.value.awaitsRecipientAck &&
-              members.contains(entry.key) &&
-              _textDue(entry.key, message, entry.value, force)) {
-            (grouped[entry.key] ??= []).add((group.groupId, message));
-          }
-        }
-      }
-    }
+    _collectDueTextRows(me, force, direct, grouped);
     if (direct.isEmpty && grouped.isEmpty) return;
 
     // Cache positions only for this pass. Read the current record after

@@ -33,11 +33,22 @@ class _Connection extends Fake
     required bool includeConnections,
   }) async => DiscordDirectory.fromResponses(
     applicationId.endsWith('2')
-        ? {'id': '43', 'username': 'other'}
+        ? {
+            'id': '43',
+            'username': 'other',
+            'avatar': '0123456789abcdef0123456789abcdef',
+          }
         : {'id': '42', 'username': 'person'},
     [
       {'id': '53', 'name': 'Acacia', 'owner': false, 'permissions': '16'},
-      {'id': '54', 'name': 'Maple', 'owner': false, 'permissions': '0'},
+      {
+        'id': '54',
+        'name': 'Maple',
+        'owner': false,
+        'permissions': '0',
+        if (applicationId.endsWith('2'))
+          'icon': 'a_0123456789abcdef0123456789abcdef',
+      },
     ],
   );
   @override
@@ -136,6 +147,74 @@ class _Notifications extends ChangeNotifier {
 
 void main() {
   testWidgets(
+    'changing saved Discord permissions still requires the risk acknowledgement',
+    (tester) async {
+      final saved = <String, Object?>{
+        'version': 1,
+        'accounts': [
+          {
+            'id': '42',
+            'application': '100000000000000001',
+            'username': 'person',
+            'connections': false,
+            'refresh': 'synthetic-grant',
+          },
+        ],
+      };
+      final controller = _Controller(
+        DiscordSessionStore(
+          read: () => saved,
+          write: (_, _) async => throw StateError('unexpected write'),
+        ),
+      );
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      var reviews = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DiscordOAuthPanel(
+                controller: controller,
+                visible: () => true,
+                review: () async {
+                  reviews++;
+                  return false;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final panel = find.byKey(const ValueKey('discord-replace-42'));
+      if (!DiscordDirectory.features.reauthorize) {
+        expect(panel, findsNothing);
+        expect(find.text('Resume @person'), findsOneWidget);
+        return;
+      }
+      await tester.tap(panel);
+      await tester.pumpAndSettle();
+      final links = find.byKey(const ValueKey('discord-replace-links-42'));
+      expect(tester.widget<CheckboxListTile>(links).value, isFalse);
+      await tester.tap(links);
+      await tester.pumpAndSettle();
+      expect(tester.widget<CheckboxListTile>(links).value, isTrue);
+      final submit = find.byKey(const ValueKey('discord-replace-browser-42'));
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(reviews, 1);
+      expect(accounts.current.directory, isNull);
+      expect(accounts.saved.single.connections, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  testWidgets(
     'Discord server comparison searches old names and closes on account change',
     (tester) async {
       final saved = <String, Object?>{
@@ -218,6 +297,101 @@ void main() {
       expect(find.text('Renamed from Oak'), findsNothing);
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.offline,
+  );
+
+  testWidgets(
+    'Discord photos are opt-in and old controls disappear on account switch',
+    (tester) async {
+      final controller = _Controller();
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000002',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final context = tester.element(find.text('Landing'));
+      DiscordChatSource(controller).chats().single.open(context);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('other'));
+      await tester.pumpAndSettle();
+      final avatar = find.byKey(const ValueKey('discord-avatar'));
+      if (!DiscordDirectory.features.pictures) {
+        expect(avatar, findsNothing);
+        return;
+      }
+      final stale = tester.widget<TextButton>(avatar).onPressed!;
+      final maple = find.text('Maple');
+      await tester.ensureVisible(maple);
+      await tester.pumpAndSettle();
+      await tester.tap(maple);
+      await tester.pumpAndSettle();
+      expect(find.text('Load server icon'), findsOneWidget);
+      final icon = tester
+          .widget<TextButton>(find.byKey(const ValueKey('discord-server-icon')))
+          .onPressed!;
+      accounts.add(account.selection);
+      stale();
+      icon();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Load server icon'), findsNothing);
+      expect(find.text('Load profile photo'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'server sorting changes the visible order and can be combined with search',
+    (tester) async {
+      final controller = _Controller();
+      final account = controller.discord.oauth;
+      addTearDown(account.dispose);
+      addTearDown(controller.changes.dispose);
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final context = tester.element(find.text('Landing'));
+      DiscordChatSource(controller).chats().single.open(context);
+      await tester.pumpAndSettle();
+      final menu = find.byKey(const ValueKey('discord-server-options'));
+      final first = find.widgetWithText(ListTile, 'Acacia');
+      final last = find.widgetWithText(ListTile, 'Maple');
+      expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(last).dy));
+      if (!DiscordDirectory.features.serverQuery) {
+        expect(menu, findsNothing);
+        return;
+      }
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<Object>, 'Newest servers'),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(last).dy, lessThan(tester.getTopLeft(first).dy));
+      await tester.enterText(
+        find.byKey(const ValueKey('discord-oauth-search')),
+        'Acacia',
+      );
+      await tester.pumpAndSettle();
+      expect(first, findsOneWidget);
+      expect(last, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
   );
 
   testWidgets(

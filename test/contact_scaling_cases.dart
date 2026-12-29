@@ -2749,6 +2749,13 @@ void _registerContactScaling() {
       expect(panel().firstUnreadId, isNull);
       check(decoded([row(512), row(511), row(3)]));
       expect(panel().firstUnreadId, 'm511');
+      final copy = group
+          ? owner.messagesForGroup('chat')
+          : owner.messagesFor('chat');
+      expect(copy.map((message) => message.id), ['m3', 'm511', 'm512']);
+      copy[0] = row(10);
+      expect(panel().messages.first.id, 'm3');
+      expect(() => panel().messages[0] = row(10), throwsUnsupportedError);
       check(decoded([row(1), row(511).copyWith(deleted: true), row(512)]));
       expect(panel().firstUnreadId, 'm512');
       check(decoded([row(1), row(2).copyWith(body: '   '), row(3)]));
@@ -2763,7 +2770,14 @@ void _registerContactScaling() {
       final mutable = [row(1), row(2)];
       final external = chat(UnmodifiableListView(mutable));
       check(external);
+      int badge() => group
+          ? owner.unreadGroupCountFor('chat')
+          : owner.unreadCountFor('chat');
+      expect(badge(), 0);
+      mutable[0] = row(512);
+      expect(badge(), 1);
       mutable[0] = row(3);
+      expect(badge(), 0);
       check(external);
       expect(panel().messages.last.id, 'm3');
     }
@@ -2920,6 +2934,52 @@ void _registerContactScaling() {
     expect(find('river')?.body, 'river bank');
     await owner.resetIdentity();
     expect(find('river'), isNull);
+  });
+
+  test('immutable appends carry unread badges and unique chat maxima', () async {
+    final wasEnabled = ActivityCounters.enabled;
+    ActivityCounters.enabled = true;
+    addTearDown(() => ActivityCounters.enabled = wasEnabled);
+    int scans(String name) => ActivityCounters.instance.snapshot().rebuilds[name] ?? 0;
+    var now = DateTime.utc(2026, 1, 1);
+    final owner = await _createController(
+      relayClient: _FakeRelayClient(),
+      displayName: 'Owner',
+      nowProvider: () => now,
+    );
+    addTearDown(owner.dispose);
+    final saved = owner.savedMessagesContact!;
+    final id = saved.deviceId;
+    Future<void> post(String body, int second) async {
+      now = DateTime.utc(2026, 1, 1, 0, 0, second);
+      await owner.sendMessage(contact: saved, body: body);
+    }
+
+    await post('original', 1);
+    final badges = scans('unreadBadgeScan');
+    expect(owner.unreadCountFor(id), 0);
+    await post('second', 2);
+    expect(owner.unreadCountFor(id), 0);
+    expect(scans('unreadBadgeScan') - badges, 1);
+    final old = ChatListIndex(owner);
+    expect(old.summary(id).last?.body, 'second');
+    final before = scans('directChatSummary');
+    await post('third', 3);
+    expect(ChatListIndex(owner).summary(id).last?.body, 'third');
+    expect(ChatTimeline(owner, id).firstUnreadId, isNull);
+    await post('late', 0);
+    expect(owner.lastMessageFor(id)?.body, 'third');
+    expect(ChatTimeline(owner, id).messages.first.body, 'late');
+    expect(scans('directChatSummary'), before);
+    expect(old.summary(id).last?.body, 'second');
+    await post('tied', 3);
+    expect(owner.lastMessageFor(id), same(owner.messagesFor(id).last));
+    expect(scans('directChatSummary'), before + 1);
+    await owner.resetIdentity();
+    final reset = ChatListIndex(owner).summary(id);
+    expect(reset.unread, 0);
+    expect(reset.last, isNull);
+    expect(old.summary(id).last?.body, 'second');
   });
 
   test('correcting only a future read mark preserves decoded history reuse', () async {

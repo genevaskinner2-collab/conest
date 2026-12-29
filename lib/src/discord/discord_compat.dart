@@ -14,6 +14,10 @@ final class DiscordFeatures {
   bool get offline => _features.contains('offline');
   bool get changes => offline && _features.contains('changes');
   bool get favorites => _features.contains('favorites');
+  bool get serverQuery => _features.contains('serverQuery');
+  bool get memberCache => _features.contains('memberCache');
+  bool get pictures => _features.contains('pictures');
+  bool get reauthorize => sessions && _features.contains('reauthorize');
   bool get browser => _features.contains('browser');
   bool get authorization => _features.contains('authorization');
   bool get appearance => _features.contains('appearance');
@@ -101,6 +105,28 @@ final class DiscordFeatures {
         'request',
     }, false);
   }
+}
+
+/// The original name, ID, management and permission filters remain
+/// available on older binaries. Additional sort options require Rust.
+List<DiscordGuild> _legacyServers(
+  DiscordDirectory directory,
+  DiscordFavorites? favorites, {
+  required String text,
+  required bool managed,
+  required bool favoritesOnly,
+  required DiscordPrivilege? privilege,
+}) {
+  final needle = text.trim().toLowerCase();
+  return (favorites?.ordered ?? directory.guilds)
+      .where(
+        (g) =>
+            (!favoritesOnly || favorites?.contains(g) == true) &&
+            (!managed || g.role != DiscordRole.member) &&
+            (privilege == null || g.privileges.contains(privilege)) &&
+            g.matches(needle),
+      )
+      .toList(growable: false);
 }
 
 /// Compatibility for libraries predating native request plans. Keep the

@@ -41,6 +41,68 @@ mod checkpoint_api {
     use conest_core::transfer::{checkpoint_delay_us, covered_bytes};
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_block_bytes_v1(flags: i64) -> i64 {
+        use conest_core::transfer::{SendRoutes, send_block};
+        if !(0..=127).contains(&flags) {
+            return -1;
+        }
+        i64::from(send_block(SendRoutes {
+            direct_only: flags & 1 != 0,
+            lan: flags & 2 != 0,
+            online: flags & 4 != 0,
+            lan_binary: flags & 8 != 0,
+            lan_working: flags & 16 != 0,
+            iroh: flags & 32 != 0,
+            iroh_small: flags & 64 != 0,
+        }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_window_v1(block: i64) -> i64 {
+        match u32::try_from(block) {
+            Ok(block) => i64::from(conest_core::transfer::inbound_window(block)),
+            Err(_) => -1,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_offer_v1(
+        size: i64,
+        block: i64,
+        count: i64,
+        age_us: i64,
+        flags: i64,
+    ) -> i64 {
+        let (Ok(size), Ok(block), Ok(count)) = (
+            u64::try_from(size),
+            u32::try_from(block),
+            u32::try_from(count),
+        ) else {
+            return 0;
+        };
+        if !(0..=3).contains(&flags) {
+            return 0;
+        }
+        conest_core::transfer::offer(size, block, count, age_us, flags & 1 != 0, flags & 2 != 0)
+            as i64
+    }
+
+    #[test]
+    fn admission_rejects_truncation_and_invalid_flags() {
+        use conest_transfer_offer_v1 as admit;
+        assert_eq!(admit(1, 131072, 1, 0, 0), 2);
+        assert_eq!(admit(-1, 131072, 1, 0, 0), 0);
+        assert_eq!(admit(1, (1 << 32) + 131072, 1, 0, 0), 0);
+        assert_eq!(admit(1, 131072, (1 << 32) + 1, 0, 0), 0);
+        assert_eq!(admit(1, 131072, 1, 0, 4), 0);
+        assert_eq!(conest_transfer_block_bytes_v1(0), 131072);
+        assert_eq!(conest_transfer_block_bytes_v1(96), 1048576);
+        assert_eq!(conest_transfer_block_bytes_v1(128), -1);
+        assert_eq!(conest_transfer_window_v1(1048576), 6);
+        assert_eq!(conest_transfer_window_v1(i64::MAX), -1);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn conest_transfer_coverage_v1(
         size: i64,
         block_size: i64,
@@ -59,6 +121,51 @@ mod checkpoint_api {
             tail == 1,
         )
         .map_or(-1, |bytes| bytes as i64)
+    }
+
+    /// -1 in exact marks an old count-only frame. A negative return
+    /// retires stale or inconsistent feedback before renewing timers.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn conest_transfer_progress_v1(
+        size: i64,
+        block_size: i64,
+        count: i64,
+        received: i64,
+        exact: i64,
+        previous: i64,
+        previous_bytes: i64,
+    ) -> i64 {
+        if size <= 0
+            || block_size <= 0
+            || count <= 0
+            || received < 0
+            || exact < -1
+            || previous < 0
+            || previous_bytes < 0
+        {
+            return -1;
+        }
+        conest_core::transfer::progress_bytes(
+            size as u64,
+            block_size as u64,
+            count as u64,
+            received as u64,
+            u64::try_from(exact).ok(),
+            previous as u64,
+            previous_bytes as u64,
+        )
+        .map_or(-1, |bytes| bytes as i64)
+    }
+
+    #[test]
+    fn progress_negative_values_are_never_widened_to_unsigned_counts() {
+        use conest_transfer_progress_v1 as report;
+        assert_eq!(report(131081, 131072, 2, 1, -1, 0, 0), 131072);
+        assert_eq!(report(131081, 131072, 2, 1, 9, 0, 0), 9);
+        assert_eq!(report(131081, 131072, 2, 1, -2, 0, 0), -1);
+        assert_eq!(report(131081, 131072, 2, -1, -1, 0, 0), -1);
+        assert_eq!(report(131081, 131072, 2, 1, -1, -1, 0), -1);
+        assert_eq!(report(131081, 131072, 2, 1, -1, 0, -1), -1);
     }
 
     /// -1 is a clean journal, -2 is invalid, zero means flush now.
