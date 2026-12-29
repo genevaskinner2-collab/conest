@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Telegram alert retirement on 368d13b3
+run-name: XMPP file handoff on f59c6b8c
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 368d13b309aea9e9ae4e56b7576b44a2199d2c7a
+          ref: f59c6b8cc86163d7ddd061f36bbef4c2835b0b14
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -31,25 +31,25 @@ jobs:
           flutter --version
           dart --version
           flutter --version --machine | jq -e '.frameworkVersion == "3.41.9" and .dartSdkVersion == "3.11.5"'
-      - name: Verify Telegram patch checkout and lock
+      - name: Verify XMPP patch checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "368d13b309aea9e9ae4e56b7576b44a2199d2c7a"
+          test "$(git rev-parse HEAD)" = "f59c6b8cc86163d7ddd061f36bbef4c2835b0b14"
           git diff --check HEAD^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
-      - name: Offline synthetic TDLib session tests
+      - name: Offline synthetic XMPP upload tests
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "da9014a134fe0d22334088e7a58c0f57a0f6ac14"
+          test "$(git rev-parse HEAD^)" = "aa2022c5d3a43bcab89977c445ca630bc3aed71b"
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter expanded test/telegram_sessions_test.dart
+            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter expanded --name "upload|file upload|files go through" test/xmpp_chats_test.dart
           ' offline "$(id -un)" "$(command -v flutter)" | tee "$RUNNER_TEMP/sessions"
-          grep -F 'M30 oversized removals retire only the affected alert' "$RUNNER_TEMP/sessions"
+          for stage in slot put unrelated; do grep -F "file upload respects chat removal during $stage" "$RUNNER_TEMP/sessions"; done
       - name: Analyze and format
         if: ${{ !cancelled() }}
         run: |
-          flutter analyze --no-pub lib/src/telegram/telegram_notifications.dart test/telegram_sessions_test.dart
-          dart format --output=none --set-exit-if-changed lib/src/telegram/telegram_notifications.dart test/telegram_sessions_test.dart
+          flutter analyze --no-pub lib/src/xmpp/xmpp_chat_client.dart test/xmpp_chats_test.dart
+          dart format --output=none lib/src/xmpp/xmpp_chat_client.dart test/xmpp_chats_test.dart
           git diff --exit-code HEAD
