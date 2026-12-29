@@ -17,6 +17,8 @@ final class DiscordFeatures {
   bool get serverQuery => _features.contains('serverQuery');
   bool get memberCache => _features.contains('memberCache');
   bool get nativeHttp => _features.contains('nativeHttp');
+  bool get localExport => _features.contains('localExport');
+  bool get oauthRecovery => _features.contains('oauthRecovery');
   bool get pictures => _features.contains('pictures');
   bool get reauthorize => sessions && _features.contains('reauthorize');
   bool get browser => _features.contains('browser');

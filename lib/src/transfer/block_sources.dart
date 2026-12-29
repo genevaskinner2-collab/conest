@@ -647,8 +647,10 @@ class BlockSourceSet {
       final source = request.source;
       if (blocked?.contains(source) == true) continue;
       final wait = striper.hedgeDelay(source) - now.difference(request.at);
-      if (wait <= Duration.zero && striper.isLate(source)) {
-        // The slow source has already been marked. The next delivery,
+      if (wait <= Duration.zero &&
+          (request.deadlineReached || striper.isLate(source))) {
+        // This block may be late even when a newer one has proved that
+        // the route is healthy. The next delivery,
         // retry, route change or cooldown expiry can make room. Rechecking
         // the same full window once a second cannot.
         if (_backup(entry.key, source, paths) == null) {
@@ -707,8 +709,10 @@ class BlockSourceSet {
     if (due.isNotEmpty) _revision++;
     final taken = <(int, BlockSource)>[];
     for (final index in due) {
-      final primary = _requests[index]!.single.source;
-      striper.noteLate(primary);
+      final request = _requests[index]!.single;
+      final primary = request.source;
+      request.deadlineReached = true;
+      striper.noteLate(primary, lease: request.lease);
       final backup = _backup(index, primary, paths);
       if (backup == null || admit?.call(index, backup) == false) continue;
       begin(index, backup, hedge: true);
@@ -720,6 +724,7 @@ class BlockSourceSet {
 
 class _Request {
   _Request(this.source, this.lease, this.at, this.hedge);
+  bool deadlineReached = false;
   ProviderLease? provider;
   final BlockSource source;
   final StripeLease<BlockSource> lease;

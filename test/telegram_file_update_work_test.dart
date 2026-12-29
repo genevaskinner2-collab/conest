@@ -1,4 +1,6 @@
+import 'dart:io';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_file_index.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -63,6 +65,130 @@ void main() {
 
   TgFile? row(int chat, int id) =>
       client.visibleMessage(chat, id)?.content.file;
+
+  test(
+    'M30 an uncached file skips unrelated windows and exact checks reject collisions',
+    () async {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramFileIndex.native, mode == '1');
+      for (var i = 1; i <= 128; i++) {
+        add(10, i, 77);
+        add(11, i, 99);
+      }
+      progress(88, 10);
+      await drain();
+      final indexed = TelegramFileIndex.native;
+      expect(client.allocatedFileIndexForTesting, indexed);
+      expect(client.fileRowsScannedForTesting, indexed ? 0 : 256);
+      progress(77, 20);
+      await drain();
+      expect(client.fileRowsScannedForTesting, indexed ? 128 : 256);
+      expect(row(10, 1)?.downloadedBytes, 20);
+      expect(row(10, 128)?.downloadedBytes, 20);
+      expect(row(11, 1)?.downloadedBytes, 0);
+      progress(77, 30);
+      await drain();
+      expect(client.fileRowsScannedForTesting, 0);
+      progress(77 + (1 << 32), 40);
+      await drain();
+      expect(row(10, 128)?.downloadedBytes, 30);
+      expect(client.cachedFileRowsForTesting(77 + (1 << 32)), 0);
+      client.retireSession();
+      expect(client.allocatedFileIndexForTesting, isFalse);
+    },
+  );
+
+  test(
+    'M30 replacing a history window updates native file membership',
+    () async {
+      engine.history[10]!.add(
+        FakeTdEngine.message(
+          chatId: 10,
+          id: 100,
+          content: document(51, 'from-history.pdf'),
+        ),
+      );
+      await client.loadOlder(10);
+      progress(51, 25);
+      await drain();
+      expect(row(10, 100)?.downloadedBytes, 25);
+      edit(10, 100, 52);
+      progress(51, 35);
+      progress(52, 45);
+      await drain();
+      expect(row(10, 100)?.id, 52);
+      expect(row(10, 100)?.downloadedBytes, 45);
+      expect(client.cachedFileRowsForTesting(51), 0);
+      expect(client.cachedFileRowsForTesting(52), 1);
+      expect(client.allocatedFileIndexForTesting, TelegramFileIndex.native);
+      await client.close();
+      expect(client.allocatedFileIndexForTesting, isFalse);
+    },
+  );
+
+  test(
+    'M30 same-account sign-in cannot reuse earlier file IDs or paths',
+    () async {
+      add(10, 1, 77);
+      add(11, 1);
+      engine.emit({
+        '@type': 'updateFile',
+        'file': {
+          'id': 77,
+          'size': 100,
+          'local': {
+            'is_downloading_completed': true,
+            'path': '/fixture/old.pdf',
+          },
+        },
+      });
+      await drain();
+      expect(row(10, 1)?.path, '/fixture/old.pdf');
+      final first = client.bridgeLogin;
+      for (final type in [
+        'authorizationStateWaitPhoneNumber',
+        'authorizationStateReady',
+      ]) {
+        engine.emit({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': {'@type': type},
+        });
+        await drain();
+        expect(client.files, isEmpty);
+        expect(client.allocatedFileIndexForTesting, isFalse);
+      }
+      expect(client.bridgeLogin, isNotNull);
+      expect(client.bridgeLogin, isNot(same(first)));
+      expect(client.visibleMessage(10, 1), isNull);
+      expect(client.chats[10]!.lastMessage?.content.file, isNull);
+      expect(client.visibleMessage(11, 1), isNotNull);
+      add(11, 2, 77);
+      progress(77, 65);
+      await drain();
+      expect(row(11, 2)?.downloadedBytes, 65);
+      expect(row(11, 2)?.path, isNull);
+      expect(client.cachedFileRowsForTesting(77), 1);
+    },
+  );
+
+  test(
+    'M30 a rejected index mutation forces full scans until login retirement',
+    () {
+      final index = TelegramFileIndex();
+      addTearDown(index.clear);
+      index.change(10, null, 77);
+      if (TelegramFileIndex.native) expect(index.lookup(77), [10]);
+      index.change(10, 88, null);
+      expect(index.lookup(77), isNull);
+      expect(index.allocated, isFalse);
+      index.clear();
+      index.change(20, null, 77);
+      if (TelegramFileIndex.native) expect(index.lookup(77), [20]);
+      index.clear();
+      index.clear();
+      expect(index.allocated, isFalse);
+    },
+  );
 
   test('M30 live traffic preserves file lookups and progress order', () async {
     add(10, 4, 77);

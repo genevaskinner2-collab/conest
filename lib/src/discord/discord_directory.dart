@@ -495,6 +495,22 @@ abstract final class DiscordBrowserPolicy {
     }, capacity: 512).cast<String, String>();
   }
 
+  static String? issue(Object? code, {required bool exchange}) {
+    if (!DiscordDirectory.features.oauthRecovery ||
+        code is! String ||
+        code.isEmpty ||
+        code.length > 64 ||
+        code.contains(RegExp('[^a-z_]'))) {
+      return null;
+    }
+    return _projection({
+          'kind': 'oauthIssue',
+          'code': code,
+          'exchange': exchange,
+        }, capacity: 64)['issue']
+        as String?;
+  }
+
   static DiscordAdmission admit({
     required String issued,
     required String state,

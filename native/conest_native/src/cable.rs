@@ -1,5 +1,39 @@
 use conest_core::cable::{self, Endpoint, Probe};
 
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_change_v1(flags: u32) -> i32 {
+    if flags > 1023 {
+        return -1;
+    }
+    let change = cable::link_change(cable::LinkObservation {
+        prior: flags & 1 != 0,
+        old_pingable: flags & 2 != 0,
+        pingable: flags & 4 != 0,
+        ipv4: flags & 8 != 0,
+        ipv6: flags & 16 != 0,
+        enable_ipv6: flags & 32 != 0,
+        same_adapter: flags & 64 != 0,
+        same_v4: flags & 128 != 0,
+        same_v6: flags & 256 != 0,
+        initial: flags & 512 != 0,
+    });
+    i32::from(change.include)
+        | i32::from(change.retain) << 1
+        | i32::from(change.arrived) << 2
+        | i32::from(change.departed) << 3
+}
+
+#[test]
+fn address_changes_only_matter_on_enabled_families() {
+    let change = conest_cable_change_v1;
+    assert_eq!(change(12), 5);
+    assert_eq!(change(524), 1);
+    assert_eq!(change(31 + 64 + 128), 3);
+    assert_eq!(change(31 + 64 + 128 + 32), 13);
+    assert_eq!(change(3), 8);
+    assert_eq!(change(1024), -1);
+}
+
 fn file_candidate(flags: i32) -> cable::FileCandidate {
     cable::FileCandidate {
         listed: flags & 1 != 0,

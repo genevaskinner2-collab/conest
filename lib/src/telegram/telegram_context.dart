@@ -1,16 +1,26 @@
 part of 'telegram_client.dart';
 
-/// The surrounding messages for one local result or reply, separate from
+/// Surrounding messages for a result, reply or inbox marker, separate from
 /// the live read cursor. Going back retains the original query and page.
 final class TelegramMessageContext {
-  TelegramMessageContext._(this.history, this._source, this._reply) {
+  TelegramMessageContext._(
+    this.history,
+    this._source,
+    this._standalone, {
+    int? marker,
+  }) : _marker = marker,
+       _login = history.client.bridgeLogin! {
     history._context = this;
-    if (_reply) client.addListener(_checkSource);
+    if (_standalone) client.addListener(_checkSource);
   }
 
   final TelegramEarlierHistory history;
-  final TgMessage _source;
-  final bool _reply;
+  // A page lends this view its history. A reply or inbox marker owns it.
+  final bool _standalone;
+  final TelegramBridgeLogin _login;
+  final TgMessage? _source;
+  final int? _marker;
+  bool get _inbox => _marker != null;
   TelegramClient get client => history.client;
   TgChat get chat => history.chat;
   VoidCallback? onRetired;
@@ -80,11 +90,56 @@ final class TelegramMessageContext {
     return TelegramMessageContext._(history, source, true);
   }
 
+  static int? unreadMarker(TgChat chat) {
+    final marker = chat.currentInboxMarker;
+    if (!_supported(chat) ||
+        chat.kind == TgChatKind.saved ||
+        chat.unread <= 0 ||
+        marker == null ||
+        marker <= 0 ||
+        marker > TelegramPolicy.maxUser) {
+      return null;
+    }
+    return marker;
+  }
+
+  /// An explicit read-only jump. It may be arbitrarily far outside the
+  /// opening pages. Never extend the live read window with marker history.
+  static TelegramMessageContext? fromUnread(
+    TelegramClient client,
+    TgChat chat,
+    int marker,
+  ) {
+    if (client._earlier != null ||
+        client.bridgeLogin == null ||
+        !identical(client.chats[chat.id], chat) ||
+        unreadMarker(chat) != marker) {
+      return null;
+    }
+    // An out-of-order delivery into this interval can move the first
+    // unread message. Invalidate this lookup like any other old page.
+    final latest = chat.lastMessage?.id;
+    final boundary =
+        latest != null && latest > marker && latest <= TelegramPolicy.maxUser
+        ? latest + 1
+        : TelegramPolicy.maxUser + 1;
+    final history = client._earlier = TelegramEarlierHistory._(
+      client,
+      chat,
+      boundary,
+    );
+    return TelegramMessageContext._(history, null, true, marker: marker);
+  }
+
   bool get current =>
       identical(history._context, this) &&
+      identical(client.bridgeLogin, _login) &&
       history.current &&
       _supported(chat) &&
-      (!_reply || client.hasCurrentTarget(_source));
+      (!_standalone ||
+          (_inbox
+              ? unreadMarker(chat) == _marker
+              : client.hasCurrentTarget(_source!)));
 
   void _checkSource() {
     if (!current) close();
@@ -93,7 +148,7 @@ final class TelegramMessageContext {
   void close() {
     if (!identical(history._context, this)) return;
     history._context = null;
-    if (_reply) {
+    if (_standalone) {
       client.removeListener(_checkSource);
       history.close();
     }
@@ -114,11 +169,14 @@ final class TelegramMessageContext {
     final expected = switch (towardsOlder) {
       true when older => _rows.last,
       false when newer => _rows.first,
-      null when !_reply => _source,
+      null when !_standalone => _source,
       _ => null,
     };
-    if (expected == null && (towardsOlder != null || !_reply)) return false;
-    final anchor = expected?.id ?? _source.replyToId!;
+    if (expected == null && (towardsOlder != null || !_standalone)) {
+      return false;
+    }
+    final firstUnread = _inbox && towardsOlder == null;
+    final anchor = expected?.id ?? _source?.replyToId ?? _marker!;
     client._earlierPending = true;
     try {
       final result = await client.engine.send({
@@ -143,7 +201,8 @@ final class TelegramMessageContext {
         keys.add((
           row.chatId,
           row.id,
-          (client.mods.hidden(row) ? 1 : 0) |
+          (firstUnread && row.outgoing ? 8 : 0) |
+              (client.mods.hidden(row) ? 1 : 0) |
               (row.selfDestruct || row.content.secret ? 2 : 0) |
               (row.sendState != TgSendState.sent ||
                       row.content.kind == TgContentKind.deleted
@@ -151,7 +210,12 @@ final class TelegramMessageContext {
                   : 0),
         ));
       }
-      final plan = TelegramPolicy.context(chat.id, anchor, keys);
+      final plan = TelegramPolicy.context(
+        chat.id,
+        anchor,
+        keys,
+        firstUnread: firstUnread,
+      );
       if (plan == null || !active()) return false;
       final target = items[plan.at];
       if (expected != null &&
@@ -160,7 +224,7 @@ final class TelegramMessageContext {
               expected.editedAt != target.editedAt ||
               expected.date != target.date ||
               expected.content.kind != target.content.kind ||
-              expected.content.text != target.content.text)) {
+              !expected.content.sameText(target.content))) {
         return false;
       }
       final next = <TgMessage>[

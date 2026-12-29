@@ -1841,36 +1841,288 @@ extension OwnDeviceSyncController on MessengerController {
   bool get _syncMessagesAllowed =>
       identity?.connectivity.ownDeviceSync.allows(SyncCategory.messages) == true;
 
-  /// The queue stores one event per envelope. Direct and Saved content
-  /// includes captions and attachment details. Controls retain their own rules.
+  SyncQueueSlot _deliverySlot(PendingAckDelivery entry) {
+    final text = entry.payload?.plaintext;
+    // Sent and received message bodies can be large. They already have
+    // the same priority and unique slot as opaque historical deliveries.
+    if (text == null ||
+        text.startsWith('{"events":[{"type":"sent",') ||
+        text.startsWith('{"events":[{"type":"rx",')) {
+      return SyncOutbox.slot(null);
+    }
+    Map<String, dynamic>? single;
+    MessengerController._queuedSyncEvent(entry, onSingle: (row) => single = row);
+    return SyncOutbox.slot(single);
+  }
+
+  void _makeSyncRoom(String peer, SyncQueueKey? key, {bool enforceLimit = true}) {
+    // Current writers always start with the event type. Avoid decoding
+    // unrelated bodies, but still inspect older noncanonical wrappers.
+    const head = '{"events":[{"type":"';
+    final prefix = key == null ? null : '$head${key.type}"';
+    bool candidate(PendingAckDelivery row) {
+      final text = row.payload?.plaintext;
+      return prefix != null &&
+          text != null &&
+          (!text.startsWith(head) || text.startsWith(prefix));
+    }
+
+    if (key != null) {
+      // A session reset can replay controls after a successful handoff.
+      _recentControls[peer]?.removeWhere((item) =>
+          item.$1.kind == PendingAckKind.accountSync &&
+          candidate(item.$1) &&
+          _deliverySlot(item.$1).key == key);
+    }
+    final original = _snapshot.pendingAckDeliveries;
+    const capacity = MessengerController._maxQueuedSyncEvents;
+    final full = enforceLimit && original.length >= capacity;
+    if (!full && key == null) return;
+    final order = <({int priority, int time, int index})>[];
+    Set<PendingAckDelivery>? retired;
+    void retire(PendingAckDelivery entry) {
+      (retired ??= Set.identity()).add(entry);
+      _invalidateSyncEntry(entry);
+    }
+
+    for (var i = 0; i < original.length; i++) {
+      final row = original[i];
+      if (row.targetDeviceId != peer || row.kind != PendingAckKind.accountSync) {
+        continue;
+      }
+      if (!full && !candidate(row)) continue;
+      final slot = _deliverySlot(row);
+      if (key != null && slot.key == key) {
+        retire(row);
+      } else if (full) {
+        order.add((
+          priority: slot.priority,
+          time: (row.payload?.createdAt ?? row.lastAttemptedAt).microsecondsSinceEpoch,
+          index: i,
+        ));
+      }
+    }
+    final excess = order.length - capacity + 1;
+    if (excess > 0) {
+      order.sort((a, b) {
+        final rank = a.priority.compareTo(b.priority);
+        if (rank != 0) return rank;
+        final age = a.time.compareTo(b.time);
+        return age != 0 ? age : a.index.compareTo(b.index);
+      });
+      for (final item in order.take(excess)) {
+        retire(original[item.index]);
+      }
+    }
+    final dropped = retired;
+    if (dropped == null) return;
+    _snapshot = _snapshot.copyWith(
+      pendingAckDeliveries: [
+        for (final row in original)
+          if (!dropped.contains(row)) row,
+      ],
+    );
+  }
+
+  /// Tells this account's other devices [event] (queued until each gets
+  /// it). A newer read position or receipt replaces a queued one for the
+  /// same chat or message.
+  void _syncToOwnDevices(
+    Map<String, Object?> event, {
+    ChatMessage? pausedNote,
+    _SettingsPublication? publication,
+    _DeferredReply? deferred,
+    SavedHistoryRequest? manual,
+    String? only,
+    bool Function(ContactRecord device)? to,
+  }) {
+    if (!conestActive || !_syncContentAllowed(event, peer: only)) return;
+    // Unconfirmed devices get theirs queued, not sent (until confirmed).
+    final owner = _directInboxOwner;
+    final devices = ownDevices.where(
+      (device) =>
+          device.canSendOutbound &&
+          (only == null || device.deviceId == only) &&
+          (to == null || to(device)),
+    );
+    if (devices.isEmpty) return;
+    // A history refusal lets a peer stop asking while we are paused.
+    final held = publication != null ||
+        (_liveSyncHeld && event['type'] != 'history_wait');
+    if (manual != null && (held || !manual._inScope)) return;
+    final plaintext = jsonEncode({
+      'events': [event],
+    });
+    final key = SyncOutbox.slot(event).key;
+    final outbox = SyncOutbox.plan(event['type']);
+    for (final device in devices) {
+      if (!identical(owner, _directInboxOwner) ||
+          (publication != null && !_currentPublication(publication))) {
+        return;
+      }
+      final peer = device.deviceId;
+      // Supersede stale work now. Evict unrelated rows only when the
+      // new entry actually joins the queue, after successful encryption.
+      if (key != null) _makeSyncRoom(peer, key, enforceLimit: false);
+      // A newer event can race the first encryption, before a queued row
+      // exists to invalidate. Keep a distinct turn through final handoff.
+      final flights = key == null ? null : _coalescingSync.putIfAbsent(peer, () => {});
+      final full = flights != null &&
+          flights.length >= MessengerController._maxQueuedSyncEvents &&
+          !flights.containsKey(key);
+      final token = key != null && !full ? Object() : null;
+      if (token != null) flights![key!] = token;
+      final certificate = token == null ? null : accountDevices?.deviceFor(peer);
+      final link = certificate == null ? null : _HistoryLink(certificate);
+      bool current() => identical(owner, _directInboxOwner) &&
+          (token == null ||
+              (identical(_coalescingSync[peer]?[key], token) &&
+                  (link == null || link.matches(accountDevices?.deviceFor(peer)))));
+      void release() {
+        if (token == null || !identical(_coalescingSync[peer]?[key], token)) return;
+        flights!.remove(key);
+        if (flights.isEmpty) _coalescingSync.remove(peer);
+      }
+
+      final payload = QueuedEnvelopePayload(
+        kind: 'account_sync',
+        messageId: _randomId('sync'),
+        conversationId: _crypto.conversationIdFor(peer),
+        plaintext: plaintext,
+        createdAt: _now().toUtc(),
+      );
+      final unconfirmed = isOwnDeviceUnconfirmed(device);
+      if (!current()) {
+        release();
+        continue;
+      }
+      if (manual != null && (unconfirmed || !manual._inScope)) {
+        release();
+        return;
+      }
+      // When all encryption slots are busy, leave this row to the
+      // regular retry pass. A paused or unconfirmed link keeps its policy.
+      if (held || full || unconfirmed) {
+        release();
+        if (unconfirmed ? outbox.dropUnconfirmed : held && outbox.dropPaused) {
+          continue;
+        }
+        final entry = PendingAckDelivery(
+          targetDeviceId: peer,
+          acknowledgedMessageId: payload.messageId,
+          conversationId: payload.conversationId,
+          kind: PendingAckKind.accountSync,
+          lastAttemptedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          attempts: 0,
+          payload: payload,
+        );
+        if (publication != null) {
+          if (!_currentPublication(publication)) return;
+          publication.ids.add(payload.messageId);
+        }
+        if (_snapshot.pendingAckDeliveries.length >= MessengerController._maxQueuedSyncEvents) {
+          _makeSyncRoom(peer, null);
+        }
+        _enqueuePendingAckDelivery(entry);
+        if (held && !unconfirmed && pausedNote != null) {
+          _trackPausedSaved(entry, pausedNote);
+        }
+        continue;
+      }
+      final request = event['type'] == 'history_req';
+      if (request) _outgoingHistoryRequests++;
+      final delivery = _enqueueAndDeliverEnvelope(
+        contact: device,
+        payload: payload,
+        kind: PendingAckKind.accountSync,
+        syncSent: event['type'] == 'sent',
+        editCurrent: token == null ? null : current,
+        telegramTurn: event['type'] == 'tgx' ? _telegramBridgeTurn : null,
+        deferred: deferred,
+        manual: manual,
+      ).catchError((Object _) {});
+      if (request || token != null) {
+        unawaited(delivery.whenComplete(() {
+          if (request) _outgoingHistoryRequests--;
+          release();
+        }));
+      } else {
+        unawaited(delivery);
+      }
+    }
+  }
+
+  /// Current writers use one event. Older plaintext batches stay intact,
+  /// including their original delivery id. Never send just because the
+  /// first event is allowed, even during a ratchet replay. A grant, debit,
+  /// consent epoch or expiring reply belongs to a single typed row and
+  /// cannot be applied to an entire batch.
+  bool Function() _mixedSyncGuard(List<dynamic> events, String peer) {
+    if (events.isEmpty || events.length > MessengerController._maxSyncEvents) {
+      return _denyHistory;
+    }
+    final checks = <bool Function()>[];
+    final owner = _directInboxOwner;
+    for (final event in events) {
+      if (event is! Map<String, dynamic>) return _denyHistory;
+      switch (event['type']) {
+        case 'read':
+        case 'seen':
+        case 'state':
+        case 'sent':
+        case 'rx':
+        case 'group_state':
+        case 'group_message':
+        case 'have':
+        case 'have_q':
+        case 'history_req':
+        case 'digest':
+          final metadata = _historyMetadataGuard(event, peer);
+          checks.add(() =>
+              _syncRetryAllowed(event, peer) && metadata?.call() != false);
+        default:
+          return _denyHistory;
+      }
+    }
+    return () {
+      for (final current in checks) {
+        if (!current()) return false;
+      }
+      return !_disposed && identical(owner, _directInboxOwner);
+    };
+  }
+
+  /// Direct and Saved content includes captions and attachment details.
+  /// Controls retain their own rules.
   bool _syncContentAllowed(Map<String, Object?>? event, {String? peer}) {
-    if (event != null && !_currentHistoryIds(peer, event)) return false;
-    if (event != null && (event['type'] == _contactPull || event['type'] == _contactPage)) {
+    if (event == null) return _vaultStore.canReplayOpaqueSync;
+    if (!_currentHistoryIds(peer, event)) return false;
+    if (event['type'] == _contactPull || event['type'] == _contactPage) {
       return peer != null && event['to'] == peer && _currentRepair(event);
     }
-    final kind = event?['type'];
+    final kind = event['type'];
     if (kind == 'reach') return _syncContactsAllowed;
     if (kind == 'tgx') return conestActive && telegram.bridgeAvailable;
     if (kind == 'have' || kind == 'have_q') {
-      final id = event?['id'];
+      final id = event['id'];
       if (id is! String) return false;
       if (kind == 'have') return _ownFileAdvertisementAllowed(id);
       final active = _inboundAttachments[id];
       return active != null && _ownTransferAllowed(active);
     }
-    final chat = event?['chat'];
+    final chat = event['chat'];
     if (kind == 'sent') {
       final me = identity;
-      final id = event?['id'];
+      final id = event['id'];
       if (me != null && id is String &&
-          (chat == 'saved' || chat == me.deviceId) &&
+          (chat == 'saved' || chat == me.deviceId || (peer != null && chat == peer)) &&
           _vaultStore.suppressSaved(me, id)) {
         return false;
       }
     }
     if (chat is! String) return true;
     if (peer != null) {
-      final type = event?['type'];
+      final type = event['type'];
       if (type == 'group_message' || type == 'group_state' || type == 'gtx') {
         final group = _groupById(chat);
         final me = identity;
@@ -1885,9 +2137,11 @@ extension OwnDeviceSyncController on MessengerController {
         }
       }
     }
-    return switch (event?['type']) {
+    return switch (event['type']) {
+      // A raw destination id is interpreted as Saved by the receiver.
+      'sent' when chat == peer => _ownSyncAllowsChat('saved'),
       'sent' || 'rx' => _ownSyncAllowsChat(chat),
-      'state' when event?['attachmentComplete'] != null => _ownSyncAllowsChat(
+      'state' when event['attachmentComplete'] != null => _ownSyncAllowsChat(
         chat,
       ),
       'history_page' => _ownSyncAllowsHistory(chat, peer: peer),

@@ -10,6 +10,16 @@ import 'models.dart';
 
 export 'group_inventory.dart';
 
+/// The current bounded pull stopped at a checkpoint. Only an advancing
+/// checkpoint can schedule another turn without a new peer notice.
+final class GroupHistoryWorkBudget extends StateError {
+  GroupHistoryWorkBudget({required this.canResume, this.imported = 0})
+    : super('History exchange work budget reached; resume later.');
+
+  final bool canResume;
+  final int imported;
+}
+
 typedef _TextProof = ({
   GroupHistoryEvent event,
   bool Function(String recipient) allows,
@@ -716,10 +726,11 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
     void Function() check,
   ) async {
     var pages = 0;
+    final initial = _restoreAfter;
     while (behind) {
       check();
       if (++pages > budget) {
-        throw StateError('History exchange work budget reached; resume later.');
+        throw GroupHistoryWorkBudget(canResume: _restoreAfter != initial);
       }
       final start = _restoreAfter;
       final page = await journal.readMembershipPage(afterEventId: start);
@@ -805,11 +816,13 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       'sequence': cursor?.afterSequence,
     });
     final beforeHead = _membership.current?.id;
+    var advanced = pages > 0;
+    var ordered = true;
     while (!membershipComplete) {
-      if (++pages > maxPages) {
-        throw StateError('History exchange work budget reached; resume later.');
-      }
       check();
+      if (++pages > maxPages) {
+        throw GroupHistoryWorkBudget(canResume: advanced && ordered);
+      }
       final page = await peer.membershipPage(
         localDeviceId,
         afterEventId: membershipCursor,
@@ -819,8 +832,20 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
         throw const FormatException('Oversized membership page.');
       }
       if (page.isEmpty) {
+        // The next turn can start inventory even if the last membership
+        // page was empty and exhausted this turn's allowance.
         membershipComplete = true;
+        advanced = true;
         break;
+      }
+      if (membershipCursor != null) {
+        final previous = _membership.record(membershipCursor)?.proof;
+        if (previous == null ||
+            GroupHistoryEvent.compare(previous, page.last) >= 0) {
+          // A legacy provider can still finish this pull, but an
+          // alternating cursor must never keep background work alive.
+          ordered = false;
+        }
       }
       for (final proof in page) {
         Future<GroupMembershipImport> accept() => _importMembership(
@@ -846,6 +871,7 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       membershipCursor = page.last.eventId;
       if (beforeHead != _membership.current?.id) cursor = null;
       await saveProgress();
+      advanced = true;
     }
     check();
     membershipCursor = null;
@@ -876,10 +902,13 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       checkPage,
     );
     do {
-      if (++pages > maxPages) {
-        throw StateError('History exchange work budget reached; resume later.');
-      }
       checkPage();
+      if (++pages > maxPages) {
+        throw GroupHistoryWorkBudget(
+          canResume: advanced || imported > 0,
+          imported: imported,
+        );
+      }
       final page = await peer.inventory(localDeviceId, cursor: cursor);
       checkPage();
       final advertisedById = page.checkedEntries();
@@ -928,7 +957,12 @@ class GroupHistoryReplica implements GroupHistoryExchange, DeviceListExchange {
       cursor = page.next;
       // A retry can recover a partially received page from durable IDs.
       // Only a fully imported page can advance this peer's cursor.
-      if (cursor != null) await saveProgress();
+      if (cursor != null) {
+        await saveProgress();
+        // Empty filtered ranges can advance a peer cursor, but repeating
+        // them alone is insufficient reason for automatic polling.
+        if (page.entries.isNotEmpty) advanced = true;
+      }
     } while (cursor != null);
     checkPage();
     await journal.saveSyncProgress(carrierDeviceId, {});

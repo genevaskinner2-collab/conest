@@ -11,6 +11,15 @@ typedef _RouteNative = Int64 Function(Int64, Double, Int64, Double, Int64);
 typedef _Route = int Function(int, double, int, double, int);
 typedef _RelayNative = Int64 Function(Int64, Int64);
 typedef _Relay = int Function(int, int);
+typedef _FeedbackNative = Int64 Function(Int64, Int64, Int64);
+typedef _Feedback = int Function(int, int, int);
+
+extension type const BlockFeedback._(int code) {
+  bool get rest => code == -1;
+  bool get probeFailed => code == -2;
+  Duration? get late => code > 0 ? Duration(milliseconds: code) : null;
+}
+
 typedef _Planner = ({
   _Plan refill,
   _Plan? choice,
@@ -19,6 +28,7 @@ typedef _Planner = ({
   _Route? timedRoute,
   _Relay? relay,
   _Relay? backup,
+  _Feedback? feedback,
 });
 
 /// Receive-window and send-route decisions. No native state, transfer
@@ -37,6 +47,7 @@ abstract final class BlockSchedule {
   static bool get hasNativeTimedRoute => _native?.timedRoute != null;
   static bool get hasNativeRelay => _native?.relay != null;
   static bool get hasNativeBackup => _native?.backup != null;
+  static bool get hasNativeFeedback => _native?.feedback != null;
 
   static _Planner? _load() {
     const symbol = 'conest_block_schedule_v1';
@@ -46,6 +57,7 @@ abstract final class BlockSchedule {
     const timedRouteName = 'conest_block_route_v2';
     const relayName = 'conest_block_relay_v1';
     const backupName = 'conest_block_backup_v1';
+    const feedbackName = 'conest_block_feedback_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -139,6 +151,21 @@ abstract final class BlockSchedule {
               backup(13, 0) != 0)) {
         throw StateError('Attachment backup ABI mismatch.');
       }
+      final feedback = library.providesSymbol(feedbackName)
+          ? library.lookupFunction<_FeedbackNative, _Feedback>(
+              feedbackName,
+              isLeaf: true,
+            )
+          : null;
+      if (feedback != null &&
+          (feedback(1, 0, 3) != 120000 ||
+              feedback(2, 3, 3) != 0 ||
+              feedback(2, 0, 6) != 0 ||
+              feedback(2, 0, 1) != -1 ||
+              feedback(2, 0, 5) != -2 ||
+              feedback(2, 0, 8) != -3)) {
+        throw StateError('Attachment feedback ABI mismatch.');
+      }
       return (
         refill: call,
         choice: choice,
@@ -147,9 +174,36 @@ abstract final class BlockSchedule {
         timedRoute: timedRoute,
         relay: relay,
         backup: backup,
+        feedback: feedback,
       );
     }
     return null;
+  }
+
+  /// Older completions can finish their own request without replacing a
+  /// later route proof. A failed probe cannot restart the cooldown.
+  static BlockFeedback feedback({
+    required int sequence,
+    required int lastSuccess,
+    required bool sameRound,
+    required bool deadline,
+    required bool cooling,
+  }) {
+    final native = _native?.feedback;
+    if (native != null) {
+      final code = native(
+        sequence,
+        lastSuccess,
+        (sameRound ? 1 : 0) | (deadline ? 2 : 0) | (cooling ? 4 : 0),
+      );
+      if (code < -2 || code > 120000 || (deadline ? code < 0 : code > 0)) {
+        throw StateError('Invalid attachment feedback.');
+      }
+      return BlockFeedback._(code);
+    }
+    if (!sameRound || sequence <= lastSuccess) return const BlockFeedback._(0);
+    if (deadline) return BlockFeedback._(cooling ? 0 : 120000);
+    return BlockFeedback._(cooling ? -2 : -1);
   }
 
   /// Null waits for the primary, zero starts a backup. A positive duration

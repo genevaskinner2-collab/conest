@@ -286,6 +286,76 @@ void main() {
   }
 
   group('cable discovery lifetime', () {
+    testWidgets('disabled IPv6 changes preserve the live USB file proof', (
+      tester,
+    ) async {
+      final mode = Platform.environment['CONEST_CABLE_CHANGE_NATIVE'];
+      if (mode != null) expect(CablePolicy.hasNativeChange, mode == '1');
+      await rig.links.onLinksChanged();
+      await settle(tester);
+      final probe = rig.probes.single;
+      expect(
+        rig.links.onProbeReply(
+          probe.$3,
+          probe.$1,
+          replyPorts: const LinkPorts(direct: 6767, binary: 1),
+        ),
+        isTrue,
+      );
+      final before = rig.links.revision.value;
+      final adapter = rig.links.links.single;
+      for (final address in ['fe80::2', 'fe80::3%7']) {
+        rig.interfaces.interfaces = [
+          RawInterface(
+            name: adapter.name,
+            index: 7,
+            addresses: [rig.me.address, address],
+          ),
+        ];
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        expect(rig.links.links.single, same(adapter));
+        expect(rig.links.links.single.v6, isEmpty);
+        expect(rig.links.revision.value, before);
+        expect(rig.links.isFreshFileEndpoint(probe.$1, probe.$2, 6767), isTrue);
+      }
+      expect(rig.pingSocketsOpened, 1);
+      expect(rig.networkChanges, 0);
+      expect(rig.dropped, isEmpty);
+      rig.interfaces.interfaces = [
+        RawInterface(name: adapter.name, index: 7, addresses: ['fe80::3%7']),
+      ];
+      await rig.links.onLinksChanged();
+      expect(rig.links.links, isEmpty);
+      expect(rig.links.isFreshFileEndpoint(probe.$1, probe.$2, 6767), isFalse);
+      expect(rig.dropped, hasLength(1));
+      expect(rig.networkChanges, 1);
+      rig.links.dispose();
+    });
+
+    testWidgets(
+      'default network refresh during listing covers one cable change',
+      (tester) async {
+        await rig.links.onLinksChanged();
+        await settle(tester);
+        final cable = rig.interfaces.interfaces;
+        final held = rig.heldList = Completer<List<RawInterface>>();
+        final listing = rig.links.onLinksChanged();
+        rig.links.note(LinkEventSource.connectivity, networkNotified: true);
+        rig.interfaces.interfaces = [];
+        rig.heldList = null;
+        held.complete([]);
+        await listing;
+        await settle(tester);
+        expect(rig.networkChanges, 0);
+        expect(rig.links.links, isEmpty);
+        rig.interfaces.interfaces = cable;
+        await rig.links.onLinksChanged();
+        expect(rig.networkChanges, 1);
+        rig.links.dispose();
+      },
+    );
+
     testWidgets('a repeated listing publishes an unplug only once', (
       tester,
     ) async {

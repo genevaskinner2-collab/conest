@@ -360,6 +360,44 @@ void main() {
       }
     });
 
+    test('M45 carrier withdrawal retains only independently bound routes', () {
+      final link = 'a' * 64;
+      final digest = 'b' * 64;
+      final reviewed = const PrivateHolderSettings.off().reviewed(
+        link: link,
+        kind: TransportKind.matrix,
+        mode: PrivateHolderMode.merge,
+        owner: digest,
+      );
+      final keep = reviewed.retainOtherRoutes(link, TransportKind.xmpp);
+      expect(keep('matrix:$digest'), isTrue);
+      for (final proof in [
+        null,
+        digest,
+        'matrix:',
+        'matrix:${'z' * 64}',
+        'matrix:${digest}a',
+        'xmpp:$digest',
+        'deltaChat:$digest',
+        'nostr:$digest',
+      ]) {
+        expect(keep(proof), isFalse);
+      }
+      final replaced = reviewed.retainOtherRoutes('c' * 64, TransportKind.xmpp);
+      expect(replaced('matrix:$digest'), isFalse);
+      final previous = const PrivateHolderSettings.legacy().reviewed(
+        link: link,
+        kind: TransportKind.deltaChat,
+        mode: PrivateHolderMode.off,
+        owner: null,
+      );
+      final inherited = previous.retainOtherRoutes(link, TransportKind.xmpp);
+      expect(inherited(digest), isTrue);
+      expect(inherited('matrix:$digest'), isTrue);
+      expect(inherited('xmpp:$digest'), isFalse);
+      expect(inherited('deltaChat:$digest'), isFalse);
+    });
+
     test('reviewing one account never restores other withdrawn routes', () {
       final link = 'a' * 64;
       final owner = 'b' * 64;

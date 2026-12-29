@@ -38,6 +38,7 @@ import 'telegram_photo.dart';
 import 'telegram_poll_dialog.dart';
 import 'telegram_profile.dart';
 import 'telegram_schedule.dart';
+import 'telegram_spoiler_screen.dart';
 import 'telegram_video_screen.dart';
 import 'telegram_voice.dart';
 
@@ -1573,6 +1574,38 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
   }
 
+  Future<void> _showSpoilers(
+    TelegramClient client,
+    TgChat chat,
+    TgMessage message, {
+    bool editing = false,
+  }) async {
+    bool current() =>
+        _current() &&
+        identical(client, _client) &&
+        _service.ownsClient(client) &&
+        identical(client.chats[widget.chatId], chat) &&
+        client.hasCurrentTarget(message) &&
+        !message.selfDestruct &&
+        !message.content.secret &&
+        !message.scheduled &&
+        message.content.spoilers != null &&
+        (!editing || chat.supportsEdit(message));
+    if (!_visible || !current()) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        allowSnapshotting: false,
+        builder: (_) => TelegramSpoilerScreen(
+          client: client,
+          message: message,
+          session: _service,
+          current: current,
+          editing: editing,
+        ),
+      ),
+    );
+  }
+
   Future<void> _menu(TgMessage message) async {
     final client = _client;
     if (client == null || !mounted || !_visible) return;
@@ -1667,7 +1700,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
                 ListTile(
                   key: const ValueKey('telegram-edit'),
                   leading: const Icon(Icons.edit_outlined),
-                  title: Text(l10n.xmppEdit),
+                  title: Text(
+                    message.content.spoilers != null
+                        ? l10n.telegramEditSpoiler
+                        : l10n.xmppEdit,
+                  ),
                   onTap: () => Navigator.pop(context, 'edit'),
                 ),
               if (chat?.supportsDeletion(message, forEveryone: false) == true)
@@ -1855,6 +1892,10 @@ class _TelegramChatScreenState extends State<_ChatSession>
             chat?.supportsEdit(message) != true) {
           return;
         }
+        if (message.content.spoilers != null) {
+          await _showSpoilers(client, chat!, message, editing: true);
+          return;
+        }
         setState(() {
           _editing = message;
           _replyTo = null;
@@ -2039,17 +2080,21 @@ class _TelegramChatScreenState extends State<_ChatSession>
     TelegramHistoryFilter? filter,
     TgMessage? post,
     TgMessage? reply,
+    int? unreadMarker,
   }) async {
     bool current() =>
         mounted &&
+        (unreadMarker == null || _service.ownsClient(client)) &&
         (!search || widget.canaryFeatures) &&
         identical(client, _client) &&
         identical(chat, client.chats[widget.chatId]);
     if (!current() || !_visible || !_ready || _busy) return;
-    final view = reply == null
+    final view = unreadMarker != null
+        ? TelegramMessageContext.fromUnread(client, chat, unreadMarker)
+        : reply == null
         ? null
         : TelegramMessageContext.fromReply(client, chat, reply);
-    final history = reply != null
+    final history = reply != null || unreadMarker != null
         ? view?.history
         : post != null
         ? client.comments(chat, post)
@@ -2448,6 +2493,15 @@ class _TelegramChatScreenState extends State<_ChatSession>
             ),
           ),
         if (content.text.isNotEmpty) Text(content.text),
+        if (content.spoilers != null &&
+            !message.selfDestruct &&
+            !message.scheduled &&
+            !content.secret)
+          TextButton(
+            key: ValueKey('telegram-reveal-${message.id}'),
+            onPressed: () => _showSpoilers(client, chat, message),
+            child: Text(l10n.telegramShowSpoiler),
+          ),
         if (_translated[content.revision] case final translation?
             when translation.editedAt == message.editedAt &&
                 chat.access(message).copy)
@@ -2725,6 +2779,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
               final bridge = _service.bridge;
               final revision = bridge.chatRevision;
               final on = bridge.chats.contains(chat.id);
+              final unreadMarker = TelegramMessageContext.unreadMarker(chat);
               bool current() =>
                   mounted &&
                   identical(client, _client) &&
@@ -2744,6 +2799,22 @@ class _TelegramChatScreenState extends State<_ChatSession>
                       }
                     },
                     child: Text(l10n.uiSearchMessagesABEA65),
+                  ),
+                if (_ready && unreadMarker != null)
+                  PopupMenuItem(
+                    key: const ValueKey('telegram-first-unread'),
+                    value: () {
+                      if (current()) {
+                        unawaited(
+                          _browseEarlier(
+                            client,
+                            chat,
+                            unreadMarker: unreadMarker,
+                          ),
+                        );
+                      }
+                    },
+                    child: Text(l10n.telegramFirstUnread),
                   ),
                 if (_ready &&
                     chat.kind != TgChatKind.secret &&

@@ -1,6 +1,7 @@
 //! Bounded projection of the OAuth user's own profile and server directory.
 //! Access decisions use status and non-secret metadata only.
 
+mod export;
 mod http;
 
 use conest_core::discord::{self, Failure, Guild, Role};
@@ -189,7 +190,10 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","serverQuery","memberCache","changes","pictures","reauthorize","authorization","browser","privileges","nativeHttp","localExport","oauthRecovery"]
+        })),
+        "oauthIssue" => Some(json!({
+            "issue": discord::oauth_issue(data["code"].as_str()?,data["exchange"].as_bool()?)
         })),
         "browser" => {
             let application = data["application"].as_str()?;
@@ -522,6 +526,36 @@ pub unsafe extern "C" fn conest_discord_directory_v1(
     output: *mut u8,
     capacity: usize,
 ) -> i32 {
+    // SAFETY: caller provides disjoint buffers as documented above.
+    unsafe { write_reply(input, len, output, capacity, project) }
+}
+
+/// Read one page from a selected local data package. Worker isolate only.
+///
+/// # Safety
+/// Caller provides a readable input of `len` bytes and disjoint writable
+/// output of `capacity` bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_discord_export_v1(
+    input: *const u8,
+    len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if len > 32 * 1024 {
+        return -1;
+    }
+    // SAFETY: caller provides disjoint buffers as documented above.
+    unsafe { write_reply(input, len, output, capacity, export::project) }
+}
+
+unsafe fn write_reply(
+    input: *const u8,
+    len: usize,
+    output: *mut u8,
+    capacity: usize,
+    project: fn(&Value) -> Option<Value>,
+) -> i32 {
     if input.is_null()
         || output.is_null()
         || !(1..=MAX_INPUT).contains(&len)
@@ -671,9 +705,20 @@ mod tests {
             "browser",
             "privileges",
             "nativeHttp",
+            "localExport",
+            "oauthRecovery",
         ] {
             assert!(features.iter().any(|entry| entry == kind));
         }
+    }
+
+    #[test]
+    fn oauth_issue_output_is_bounded_even_for_unrecognized_codes() {
+        let issue =
+            |code| project(&json!({"kind":"oauthIssue","code":code,"exchange":false})).unwrap();
+        assert_eq!(issue("invalid_scope"), json!({"issue":"scope"}));
+        assert_eq!(issue("server_error"), json!({"issue":"unavailable"}));
+        assert_eq!(issue("personal text"), json!({"issue":null}));
     }
 
     #[test]

@@ -25,6 +25,29 @@ void main() {
       tracker = RouteHealthTracker(nowProvider: () => now);
     });
 
+    test('learning a failed store identity never rewinds newer results', () {
+      tracker.recordFailure(relayRoute, error: 'store refused');
+      final failed = tracker.healthFor(relayRoute)!;
+      final until = tracker.runtimeFor(relayRoute)!.backoffUntil;
+      now = now.add(const Duration(seconds: 1));
+      tracker.identifyFailure(failed, 'relay');
+      final identified = tracker.healthFor(relayRoute)!;
+      expect(identified.available, isFalse);
+      expect(identified.relayInstanceId, 'relay');
+      expect(identified.checkedAt, failed.checkedAt);
+      expect(identified.error, failed.error);
+      expect(tracker.runtimeFor(relayRoute)!.backoffUntil, until);
+      tracker.recordFailure(relayRoute, error: 'second attempt');
+      final second = tracker.healthFor(relayRoute);
+      tracker.identifyFailure(failed, 'late');
+      expect(tracker.healthFor(relayRoute), same(second));
+      tracker.recordSuccess(relayRoute, fetch: false);
+      final current = tracker.healthFor(relayRoute);
+      tracker.identifyFailure(failed, 'late');
+      expect(tracker.healthFor(relayRoute), same(current));
+      expect(tracker.runtimeFor(relayRoute)!.backoffUntil, isNull);
+    });
+
     test('a fresh route is eligible and has no health entry', () {
       expect(tracker.isEligibleNow(lanRoute), isTrue);
       expect(tracker.healthFor(lanRoute), isNull);

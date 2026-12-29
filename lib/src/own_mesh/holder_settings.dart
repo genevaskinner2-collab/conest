@@ -73,6 +73,46 @@ final class PrivateHolderSettings {
   static bool _valid(Object? raw) =>
       raw is String && raw.length == 64 && _digest.hasMatch(raw);
 
+  /// Scope a carrier withdrawal to the route that originally accepted
+  /// each forward or reply. Older rows without a binding cannot prove
+  /// independence. A later dispatch still requires live authorization.
+  bool Function(String?) retainOtherRoutes(String link, TransportKind kind) {
+    int bit(TransportKind route) => switch (route) {
+      TransportKind.xmpp => 1,
+      TransportKind.matrix => 2,
+      TransportKind.deltaChat => 4,
+      _ => 0,
+    };
+    var enabled = 0;
+    var disabled = 0;
+    for (final entry in _routes.entries) {
+      if (entry.value.$1 == PrivateHolderMode.off) {
+        disabled |= bit(entry.key);
+      } else {
+        enabled |= bit(entry.key);
+      }
+    }
+    final keep = MeshOwner.retainedGrants(
+      enabled: enabled,
+      disabled: disabled,
+      keepLegacy: _keepLegacyRoutes,
+      sameLink: _valid(link) && (isLegacy || binding == link),
+      withdrawn: bit(kind),
+    );
+    return (proof) {
+      if (proof == null || keep == 0) return false;
+      if (proof.length == 64) return keep & 8 != 0 && _valid(proof);
+      for (final route in supported) {
+        if (keep & bit(route) != 0 &&
+            proof.length == route.name.length + 65 &&
+            proof.startsWith('${route.name}:')) {
+          return _valid(proof.substring(route.name.length + 1));
+        }
+      }
+      return false;
+    };
+  }
+
   /// A new pairing never inherits remembered rights. Turning off one
   /// carrier cannot lift an earlier withdrawal of the entire link.
   PrivateHolderSettings reviewed({

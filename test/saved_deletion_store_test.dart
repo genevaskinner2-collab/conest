@@ -1323,7 +1323,35 @@ void main() {
     },
   );
 
-  for (final first in ['picker ahead', 'local ahead', 'damaged local']) {
+  test('Saved revisions distinguish cumulative coverage and unknown bodies', () {
+    final expected = Platform.environment['CONEST_SAVED_REVISION_NATIVE'];
+    if (expected != null) expect(SavedRevision.isNative, expected == '1');
+    final compare = SavedRevision.compare;
+    expect(compare(0, 0, 1, 0), SavedRevision.ahead);
+    expect(compare(0, 0, 1, 2048), SavedRevision.ahead);
+    expect(compare(0, 1, 1, 0), SavedRevision.conflict);
+    expect(compare(1, 10, 1, 10), SavedRevision.exact);
+    expect(compare(1, 10, 1, 8), SavedRevision.conflict);
+    expect(compare(3, 12, 1, 10), SavedRevision.prefix);
+    expect(compare(3, 11, 1, 10), SavedRevision.conflict);
+    expect(compare(2, 11, 3, 10), SavedRevision.ahead);
+    for (final invalid in [-1, 0, 1 << 53]) {
+      expect(compare(0, 0, invalid, 1), SavedRevision.conflict);
+    }
+    for (final invalid in [-1, 2049]) {
+      expect(compare(0, 0, 1, invalid), SavedRevision.conflict);
+    }
+  });
+
+  for (final first in [
+    'picker ahead',
+    'local ahead',
+    'damaged local',
+    'vault alone',
+    'floor alone',
+    'receipt alone',
+    'verified body',
+  ]) {
     test('Saved picker retries preserve a verified floor after $first', () async {
       final earlierFloor = await floor.readAsBytes();
       final earlierReceipt = await receipt.readAsBytes();
@@ -1349,7 +1377,25 @@ void main() {
         await put(mirror, oldSet);
       }
 
-      if (first == 'damaged local') {
+      if (first.endsWith(' alone')) {
+        // A missing set fails before the ordinary receipt verification.
+        // Leave exactly one authenticated local witness of the new deletion.
+        await primary.delete();
+        await mirror.delete();
+        if (first != 'vault alone') await legacySave(original);
+        if (first != 'floor alone') await floor.delete();
+        if (first != 'receipt alone') await receipt.delete();
+        await expectLater(attempt(prior).load(), blocked);
+        await staleSet();
+      } else if (first == 'verified body') {
+        // Both replicas cover an older vault and proof. The damaged local
+        // receipt prevents publication. A later retry cannot unsee the set.
+        await legacySave(original);
+        await put(floor, earlierFloor);
+        await put(receipt, [1, 2, 3]);
+        await expectLater(attempt(prior).load(), blocked);
+        await staleSet();
+      } else if (first == 'damaged local') {
         // The selected proof agrees, then the active receipt fails.
         await put(receipt, [1, 2, 3]);
         await expectLater(attempt(retained).load(), blocked);
@@ -1446,6 +1492,7 @@ void main() {
     ]));
     final current = open();
     final filtered = await current.load();
+    expect(current.canReplayOpaqueSync, isFalse);
     expect(filtered.pendingAckDeliveries.map((e) => e.acknowledgedMessageId), ['b', 'd']);
     await current.save(filtered);
     expect((await open().load()).pendingAckDeliveries.map((e) => e.acknowledgedMessageId), ['b', 'd']);
@@ -1467,6 +1514,7 @@ void main() {
       final fresh = sandbox(path);
       expect((await fresh.load()).identity, isNull);
       await fresh.save(original);
+      expect(fresh.canReplayOpaqueSync, isTrue);
       expect(await File('${path.path}.saved-opening').exists(), isFalse);
       expect(await File('${path.path}.saved-recovery').exists(), isTrue);
       fresh.stageSavedDeletion(me, ['forgotten']);
@@ -1482,6 +1530,7 @@ void main() {
       ).save(original);
       final old = sandbox(existing);
       final unmarked = await old.load();
+      expect(old.canReplayOpaqueSync, isTrue);
       expect(unmarked.savedDeletionMarker, isNull);
       await old.save(unmarked.copyWith(localeCode: 'ru'));
       expect((await sandbox(existing).load()).localeCode, 'ru');

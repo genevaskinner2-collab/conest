@@ -111,6 +111,7 @@ void main() {
         [edit, deletion, laterEdit],
         [laterEdit, deletion, edit, deletion, laterEdit],
         [deletion, laterEdit, edit],
+        [deletion, ...List.filled(31, edit), laterEdit, edit],
       ]) {
         final result = GroupMessageProjection.reduce(original, events)!;
         expect(result.deleted, isTrue);
@@ -194,7 +195,7 @@ void main() {
       final projection = GroupMessageProjection.reduce(original, [
         aliceOn,
         bobOff,
-        bobOn,
+        ...List.filled(32, bobOn),
       ])!;
       expect(projection.reactions, {
         '👍': {'alice'},

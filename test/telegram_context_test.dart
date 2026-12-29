@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:conest/l10n/app_localizations.dart';
 import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/telegram/telegram_api_keys.dart';
+import 'package:conest/src/telegram/telegram_bridge.dart';
 import 'package:conest/src/telegram/telegram_client.dart';
 import 'package:conest/src/telegram/telegram_models.dart';
 import 'package:conest/src/telegram/telegram_policy.dart';
@@ -74,6 +75,9 @@ class _Engine extends FakeTdEngine {
         if (i > 0 && i <= 500) _row(i),
     ];
     switch (change) {
+      case 'own':
+        rows[14]['is_outgoing'] = true;
+        rows[14]['sender_id'] = {'@type': 'messageSenderUser', 'user_id': 1};
       case 'missing':
         rows.removeAt(15);
       case 'foreign':
@@ -96,6 +100,13 @@ class _Service extends Fake implements TelegramService {
   @override
   final TelegramClient client;
   @override
+  final bridge = TelegramBridgeSettings();
+  @override
+  bool get bridgeAvailable => false;
+  @override
+  bool ownsClient(TelegramClient value) =>
+      identical(value, client) && client.bridgeLogin != null;
+  @override
   void addListener(VoidCallback listener) => client.addListener(listener);
   @override
   void removeListener(VoidCallback listener) => client.removeListener(listener);
@@ -105,6 +116,8 @@ class _Owner extends Fake implements MessengerController {
   _Owner(TelegramClient client) : telegram = _Service(client);
   @override
   final _Service telegram;
+  @override
+  Null get identity => null;
 }
 
 void main() {
@@ -129,6 +142,42 @@ void main() {
       ]) {
         expect(
           TelegramPolicy.context(10, 40, [...rows]..[15] = invalid),
+          isNull,
+        );
+      }
+    },
+  );
+
+  test(
+    'M30 unread context requires an exact incoming row and exact marker',
+    () {
+      final mode = Platform.environment['CONEST_TELEGRAM_NATIVE'];
+      if (mode != null) expect(TelegramPolicy.nativeUnreadContext, mode == '1');
+      const rows = [
+        (10, 125, 1),
+        (10, 95, 0),
+        (10, 90, 0),
+        (10, 68, 8),
+        (10, 40, 0),
+      ];
+      expect(TelegramPolicy.context(10, 40, rows, firstUnread: true), (
+        visible: 30,
+        at: 2,
+      ));
+      expect(TelegramPolicy.context(10, 68, rows, firstUnread: true), (
+        visible: 30,
+        at: 2,
+      ));
+      expect(TelegramPolicy.context(10, 40, rows), isNull);
+      expect(TelegramPolicy.context(10, 45, rows, firstUnread: true), isNull);
+      expect(
+        TelegramPolicy.context(10, 40, rows.sublist(3), firstUnread: true),
+        isNull,
+      );
+      for (final flags in [-1, 1, 2, 4, 16]) {
+        final changed = [...rows]..[2] = (10, 90, flags);
+        expect(
+          TelegramPolicy.context(10, 40, changed, firstUnread: true),
           isNull,
         );
       }
@@ -161,6 +210,130 @@ void main() {
       await client.loadOlder(10);
       chat = client.chats[10]!;
     });
+
+    Map<String, dynamic> inbox(int marker, {int count = 450}) => {
+      '@type': 'updateChatReadInbox',
+      'chat_id': 10,
+      'last_read_inbox_message_id': marker,
+      'unread_count': count,
+    };
+
+    test(
+      'a distant first unread skips own rows without filling the live window',
+      () async {
+        engine.change = 'own';
+        final before = client.messagesOf(10);
+        expect(TelegramMessageContext.unreadMarker(chat), isNull);
+        expect(chat.applyInbox(inbox(50)), isTrue);
+        expect(TelegramMessageContext.fromUnread(client, chat, 49), isNull);
+        final view = TelegramMessageContext.fromUnread(client, chat, 50)!;
+        expect(await view.load(stillCurrent: active), isTrue);
+        expect(view.rows[view.focus].id, 52);
+        expect(engine.contexts.single['from_message_id'], 50);
+        expect(client.messagesOf(10), before);
+        expect(client.visibleMessage(10, 52), isNull);
+        expect(client.firstUnreadAnchor(10), isNull);
+        engine.change = '';
+        expect(
+          await view.load(towardsOlder: true, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.rows[view.focus].id, 35);
+        expect(
+          await view.load(towardsOlder: false, stillCurrent: active),
+          isTrue,
+        );
+        expect(view.rows[view.focus].id, 50);
+        engine.emit(inbox(52, count: 448));
+        await Future<void>.delayed(Duration.zero);
+        expect(view.current, isFalse);
+        expect(view.rows, isEmpty);
+        expect(engine.count('viewMessages'), 0);
+      },
+    );
+
+    for (final marker in [38, 40, 41]) {
+      test(
+        'hidden or expiring marker or incoming row near $marker has no substitute',
+        () async {
+          chat.applyInbox(inbox(marker));
+          final view = TelegramMessageContext.fromUnread(client, chat, marker)!;
+          expect(await view.load(stillCurrent: active), isFalse);
+          expect(view.rows, isEmpty);
+          expect(engine.count('viewMessages'), 0);
+        },
+      );
+    }
+
+    for (final change in [
+      'logout',
+      'read',
+      'advance',
+      'replace',
+      'outOfOrder',
+    ]) {
+      test('late first unread lookup is retired by $change', () async {
+        chat.applyInbox(inbox(50));
+        engine.release = Completer<void>();
+        final view = TelegramMessageContext.fromUnread(client, chat, 50)!;
+        final pending = view.load(stillCurrent: active);
+        await engine.started.future;
+        switch (change) {
+          case 'logout':
+            client.retireSession();
+          case 'read':
+            engine.emit(inbox(50, count: 0));
+          case 'advance':
+            engine.emit(inbox(100, count: 400));
+          case 'replace':
+            engine.emit({
+              '@type': 'updateNewChat',
+              'chat': engine.addChat(10, 'New', userId: 8),
+            });
+          case 'outOfOrder':
+            engine.emit({'@type': 'updateNewMessage', 'message': _row(55)});
+        }
+        await Future<void>.delayed(Duration.zero);
+        engine.release!.complete();
+        expect(await pending, isFalse);
+        expect(view.rows, isEmpty);
+        expect(engine.count('viewMessages'), 0);
+      });
+    }
+
+    testWidgets(
+      'long unread history opens from the chat menu without a receipt',
+      (tester) async {
+        chat.applyInbox(inbox(50));
+        client.saveDraft(client.bridgeLogin!, 10, 'Pending here');
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: TelegramChatScreen(
+              controller: _Owner(client),
+              chatId: 10,
+              canaryFeatures: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Finder key(String id) => find.byKey(ValueKey('telegram-$id'));
+        expect(engine.contexts, isEmpty);
+        expect(client.firstUnreadAnchor(10), isNull);
+        await tester.tap(key('chat-menu'));
+        await tester.pumpAndSettle();
+        await tester.tap(key('first-unread'));
+        await tester.pumpAndSettle();
+        expect(tester.widget<ListTile>(key('context-51')).selected, isTrue);
+        expect(engine.contexts.single['from_message_id'], 50);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.text('Pending here'), findsOneWidget);
+        expect(engine.count('viewMessages'), 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     test(
       'a distant reply loads and pages both ways without modifying live rows',

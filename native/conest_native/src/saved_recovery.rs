@@ -81,3 +81,32 @@ fn creation_never_enrolls_a_declared_restore() {
     assert_eq!(select(60), 4);
     assert_eq!(select(128), -1);
 }
+
+/// Compare bounded metadata only. An invalid counter always fails closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_saved_revision_v1(
+    generation: i64,
+    count: i64,
+    witness_generation: i64,
+    witness_count: i64,
+) -> i32 {
+    use conest_core::saved_recovery::{Revision::*, compare_revision};
+    match compare_revision(generation, count, witness_generation, witness_count) {
+        Conflict => 0,
+        Exact => 1,
+        Prefix => 2,
+        Ahead => 3,
+    }
+}
+
+#[test]
+fn revision_distinguishes_an_advance_from_a_matching_prefix() {
+    let check = conest_saved_revision_v1;
+    assert_eq!(check(0, 0, 2, 4), 3);
+    assert_eq!(check(2, 4, 2, 4), 1);
+    assert_eq!(check(2, 4, 2, 5), 0);
+    assert_eq!(check(2, 4, 1, 0), 2);
+    assert_eq!(check(3, 5, 1, 4), 0);
+    assert_eq!(check(1, 0, 1 << 53, 2), 0);
+    assert_eq!(check(2, 4, 3, 2049), 0);
+}

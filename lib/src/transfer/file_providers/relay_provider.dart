@@ -24,6 +24,26 @@ extension RelayCopyProgress on MessengerController {
   }
 }
 
+/// An in-flight operation belongs to one profile and one relay endpoint.
+/// A registration with a password or invitation is never interchangeable
+/// with another caller's request. Keep neither credential in the registry.
+final class _RelayRegistrationTurn {
+  _RelayRegistrationTurn({
+    required this.owner,
+    required this.relay,
+    required this.configured,
+    required this.withCredentials,
+    required this.pin,
+  });
+
+  final Object owner;
+  final PeerEndpoint relay;
+  final bool configured;
+  final bool withCredentials;
+  String? pin;
+  final done = Completer<void>();
+}
+
 /// Relay blobs share the request window, authenticated decrypt, partial
 /// journal and recipient completion path with ordinary attachment blocks.
 extension _RelayProvider on MessengerController {
@@ -31,6 +51,62 @@ extension _RelayProvider on MessengerController {
   static final _suspended = Expando<bool>();
   static final _relayPermissions = Expando<Object>();
   static final _withdrawnUploads = Expando<Set<String>>();
+  static final _registering = Expando<Map<String, _RelayRegistrationTurn>>();
+
+  bool _relayIsConfigured(PeerEndpoint relay) =>
+      identity?.configuredRelays.any(
+        (r) => r.routeKey == relay.routeKey && r.path == relay.path,
+      ) ==
+      true;
+
+  bool _currentRegistration(_RelayRegistrationTurn turn) =>
+      _fileRoutesActive &&
+      identical(turn.owner, appModeOwner) &&
+      identical(_registering[this]?[turn.relay.routeKey], turn) &&
+      (!turn.configured || _relayIsConfigured(turn.relay)) &&
+      (turn.pin == null || _pinnedIdentityKeyForRoute(turn.relay) == turn.pin);
+
+  _RelayRegistrationTurn? _pendingRegistration(
+    PeerEndpoint relay,
+    String? pin,
+  ) {
+    final active = _registering[this];
+    if (active == null || active.isEmpty) return null;
+    final sameRoute = active[relay.routeKey];
+    if (sameRoute != null && _currentRegistration(sameRoute)) return sameRoute;
+    if (pin != null) {
+      for (final other in active.values) {
+        if (other.pin == pin && _currentRegistration(other)) return other;
+      }
+    }
+    return null;
+  }
+
+  /// A previously registered and still configured relay may renew its
+  /// existing token. Do not register an unknown relay during discovery.
+  void _refreshRelayTokenIfDue(PeerEndpoint route) {
+    if (!_fileRoutesActive || !_relayIsConfigured(route)) return;
+    final key = _pinnedIdentityKeyForRoute(route);
+    final token = key == null ? null : _snapshot.relayTokens[key];
+    final expiry = token == null ? null : RelayClient.tokenExpiry(token);
+    if (key == null || expiry == null) return;
+    final now = _now().toUtc();
+    final last = _relayTokenRefreshes[key];
+    final step = ProviderCoordinator.registration(
+      remaining: expiry.difference(now),
+      sinceAttempt: last == null ? null : now.difference(last),
+      pending: _pendingRegistration(route, key) != null,
+    );
+    if (step != RelayRegistrationStep.start) return;
+    _relayTokenRefreshes[key] = now;
+    unawaited(
+      registerWithRelay(route).catchError((Object error) {
+        if (!_disposed) {
+          appendDebugLog('Relay token refresh failed: ${error.runtimeType}');
+        }
+      }),
+    );
+  }
 
   /// Registration belongs to the initiating profile and exact pinned
   /// route. A token must reach durable storage before stores or file
@@ -41,25 +117,64 @@ extension _RelayProvider on MessengerController {
     String? password,
   }) async {
     final owner = appModeOwner;
+    if (owner == null || !_fileRoutesActive) {
+      throw StateError('Relay registration cancelled.');
+    }
+    final pin = _pinnedIdentityKeyForRoute(relay);
+    final pending = _pendingRegistration(relay, pin);
+    final withCredentials = invite != null || password != null;
+    final step = ProviderCoordinator.registration(
+      pending: pending != null,
+      sameRequest:
+          pending != null &&
+          !pending.withCredentials &&
+          !withCredentials &&
+          pending.relay.routeKey == relay.routeKey &&
+          pending.relay.path == relay.path,
+    );
+    if (step == RelayRegistrationStep.join) return pending!.done.future;
+    if (step != RelayRegistrationStep.start) {
+      throw StateError('Relay registration already in progress.');
+    }
+    final turn = _RelayRegistrationTurn(
+      owner: owner,
+      relay: relay,
+      configured: _relayIsConfigured(relay),
+      withCredentials: withCredentials,
+      pin: pin,
+    );
+    final active = _registering[this] ??= {};
+    active[relay.routeKey] = turn;
+    turn.done.complete(
+      _performRelayRegistration(
+        turn,
+        invite: invite,
+        password: password,
+      ).whenComplete(() {
+        if (identical(active[relay.routeKey], turn)) {
+          active.remove(relay.routeKey);
+        }
+      }),
+    );
+    return turn.done.future;
+  }
+
+  Future<void> _performRelayRegistration(
+    _RelayRegistrationTurn turn, {
+    String? invite,
+    String? password,
+  }) async {
+    final relay = turn.relay;
     final me = _requireIdentity();
-    bool configured() =>
-        identity?.configuredRelays.any(
-          (r) => r.routeKey == relay.routeKey && r.path == relay.path,
-        ) ==
-        true;
-    final wasConfigured = configured();
     bool live() =>
-        _fileRoutesActive &&
-        owner != null &&
-        identical(owner, appModeOwner) &&
+        _currentRegistration(turn) &&
         me.deviceId == identity?.deviceId &&
         me.accountId == identity?.accountId &&
-        me.signingPublicKeyBase64 == identity?.signingPublicKeyBase64 &&
-        (!wasConfigured || configured());
+        me.signingPublicKeyBase64 == identity?.signingPublicKeyBase64;
     if (!live()) throw StateError('Relay registration cancelled.');
     final hidden = isHiddenRouteProtocol(relay.protocol);
     if (hidden) {
-      if (!wasConfigured || relay.path?.isNotEmpty != true) {
+      if (!turn.configured || relay.path?.isNotEmpty != true) {
         throw StateError('Hidden relay address is not configured.');
       }
       _registerHiddenRoute(relay);
@@ -69,11 +184,23 @@ extension _RelayProvider on MessengerController {
       refreshRegistration: false,
     );
     if (key == null) throw StateError('Relay identity is not known yet.');
+    if (!live() || _pinnedIdentityKeyForRoute(relay) != key) {
+      throw StateError('Relay registration cancelled.');
+    }
+    // Two aliases can learn the same server identity during discovery.
+    // Only the first may submit credentials and publish a token.
+    final active = _registering[this]!;
+    if (active.values.any(
+      (other) =>
+          !identical(other, turn) &&
+          other.pin == key &&
+          _currentRegistration(other),
+    )) {
+      throw StateError('Relay registration already in progress.');
+    }
+    turn.pin = key;
     final previous = _snapshot.relayTokens[key];
-    bool current() =>
-        live() &&
-        _pinnedIdentityKeyForRoute(relay) == key &&
-        _snapshot.relayTokens[key] == previous;
+    bool current() => live() && _snapshot.relayTokens[key] == previous;
     if (!current()) throw StateError('Relay registration cancelled.');
     final token = await _relayClient.register(
       host: relay.host,
@@ -110,6 +237,7 @@ extension _RelayProvider on MessengerController {
   /// Apply a relay configuration change synchronously. Removing one
   /// destination cannot retire an independent GET or PUT on another one.
   void _reviewRelayBindings() {
+    _registering[this]?.removeWhere((_, turn) => !_currentRegistration(turn));
     if (!_fileRoutesActive) return;
     // Removing a legacy or longer-lived route can expose an earlier
     // deadline on the only advertised copy that is still registered.
@@ -211,6 +339,7 @@ extension _RelayProvider on MessengerController {
   void _suspendFileRoutes() {
     if (_suspended[this] == true) return;
     _suspended[this] = true;
+    _registering[this]?.clear();
     _resetBlockRoutes();
     _barriers[this]?.retireAll();
     for (final state in _inboundAttachments.values) {
@@ -300,6 +429,7 @@ extension _RelayProvider on MessengerController {
     _blobWaiters.clear();
     _blobAttempts.clear();
     _relayTokenRefreshes.clear();
+    _registering[this] = null;
     _clearRelayExpiry();
     _barriers[this]?.retireAll();
     _leavingBlobs.clear();
@@ -540,16 +670,53 @@ extension _RelayProvider on MessengerController {
         policy == TransportPolicy.preferred;
   }
 
+  // Keep the relationship digest in the local journal only. A trust
+  // change can reuse both keys. A pairing request id, by contrast, may
+  // converge during normal approval without changing local trust.
+  static final _issuers =
+      Expando<
+        ({String binding, Object owner, WeakReference<ContactRecord> peer})
+      >();
+
+  bool _issuerMatches(ContactRecord sender, Object? binding) =>
+      binding is String &&
+      hasIdentity &&
+      binding ==
+          _transferRecipientBinding(
+            sender,
+            account: binding.startsWith('account:'),
+          );
+
+  bool _currentIssuer(_InboundAttachmentState state, ContactRecord sender) {
+    final issuer = _issuers[state];
+    if (issuer == null ||
+        !identical(issuer.owner, _contactApprovalGeneration)) {
+      return false;
+    }
+    // Contact rows are immutable. Recheck a replaced row once, without
+    // retaining a retired contact or hashing it on each block callback.
+    if (identical(issuer.peer.target, sender)) return true;
+    if (!_issuerMatches(sender, issuer.binding)) return false;
+    _issuers[state] = (
+      binding: issuer.binding,
+      owner: issuer.owner,
+      peer: WeakReference(sender),
+    );
+    return true;
+  }
+
   // Older saved offers have only relay pins. Once the sender was pinned,
   // both fetching and publishing the finished checkpoint need that sender.
   bool _savedBlobPeerMatches(
     ContactRecord sender,
     Map<String, dynamic> offer,
   ) =>
-      (!offer.containsKey('peerSigningKey') &&
-          !offer.containsKey('peerPublicKey')) ||
-      (offer['peerSigningKey'] == sender.signingPublicKeyBase64 &&
-          offer['peerPublicKey'] == sender.publicKeyBase64);
+      (!offer.containsKey('peerBinding') ||
+          _issuerMatches(sender, offer['peerBinding'])) &&
+      ((!offer.containsKey('peerSigningKey') &&
+              !offer.containsKey('peerPublicKey')) ||
+          (offer['peerSigningKey'] == sender.signingPublicKeyBase64 &&
+              offer['peerPublicKey'] == sender.publicKeyBase64));
 
   /// The sender left [payload]'s blocks on relays: they become a source of
   /// the file when this device has the same relays configured (a sender
@@ -565,6 +732,7 @@ extension _RelayProvider on MessengerController {
     final me = identity;
     if (me == null ||
         (restoring && !_savedBlobPeerMatches(sender, payload)) ||
+        (state.blobs != null && !_currentIssuer(state, sender)) ||
         !sender.canSendOutbound ||
         state.peerDeviceId != sender.deviceId ||
         state.fromOwnDevice ||
@@ -627,6 +795,11 @@ extension _RelayProvider on MessengerController {
       reading |= state.sources.inFlightOn(source) > 0;
     }
     if (!restoring && !changed && reading) return false;
+    _issuers[state] = (
+      binding: _transferRecipientBinding(sender),
+      owner: _contactApprovalGeneration,
+      peer: WeakReference(sender),
+    );
     state.blobPeerKey = sender.publicKeyBase64;
     state.blobPeerSigningKey = sender.signingPublicKeyBase64;
     state.blobs = announcement;
@@ -656,13 +829,16 @@ extension _RelayProvider on MessengerController {
     if (session == null &&
         !_outboundAttachments.containsKey(id) &&
         (state == null || state.peerDeviceId == sender.deviceId)) {
-      _earlyBlobs.stage(this, sender, payload);
+      _earlyBlobs.stage(this, current, payload);
       return;
     }
     if (state == null ||
         session == null ||
         session.direction != TransferDirection.inbound ||
-        !_attachRelaySources(sender, state, payload, restoring: false)) {
+        (state.blobs == null &&
+            session.relayBlobOffer != null &&
+            !_savedBlobPeerMatches(current, session.relayBlobOffer!)) ||
+        !_attachRelaySources(current, state, payload, restoring: false)) {
       return;
     }
     // Store only bounded, parsed fields. Never trust pins from the wire.
@@ -671,8 +847,9 @@ extension _RelayProvider on MessengerController {
       session.copyWith(
         relayBlobOffer: {
           ...saved.toJson(),
-          'peerSigningKey': sender.signingPublicKeyBase64,
-          'peerPublicKey': sender.publicKeyBase64,
+          'peerSigningKey': current.signingPublicKeyBase64,
+          'peerPublicKey': current.publicKeyBase64,
+          'peerBinding': _issuers[state]!.binding,
           ...saved.localBindings({
             for (final relay in state.blobRelays.values)
               relay.endpoint: relay.pin,
@@ -686,7 +863,7 @@ extension _RelayProvider on MessengerController {
         !identical(_inboundAttachments[id], state) ||
         !identical(saved, state.blobs) ||
         live == null ||
-        !sender.sameRecipientAs(live)) {
+        !_currentIssuer(state, live)) {
       return;
     }
     appendDebugLog('Blocks of ${state.descriptor.id} are also on a relay.');
@@ -755,6 +932,7 @@ extension _RelayProvider on MessengerController {
         peer.deviceId == state.peerDeviceId &&
         peer.publicKeyBase64 == state.blobPeerKey &&
         peer.signingPublicKeyBase64 == state.blobPeerSigningKey &&
+        _currentIssuer(state, peer) &&
         _relayPolicyAllows(peer, state.descriptor.sizeBytes);
   }
 
@@ -881,9 +1059,7 @@ extension _RelayProvider on MessengerController {
       }
       final contact = _relayContact(state.peerDeviceId);
       return contact != null &&
-          contact.deviceId == primary.deviceId &&
-          contact.accountId == primary.accountId &&
-          contact.pairingRequestId == primary.pairingRequestId &&
+          primary.sameRecipientAs(contact) &&
           _relayReadAllowed(state, source.id, contact);
     }
 

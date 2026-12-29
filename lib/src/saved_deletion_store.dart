@@ -111,32 +111,49 @@ class _SavedIndex {
     ids.length,
   ]);
 
-  void requireMarker(Object? raw, {void Function(String)? onAhead}) {
+  static final _hash = RegExp(r'^[a-f0-9]{64}$');
+
+  static ({String lineage, int generation, String digest, int count}) _witness(
+    String owner,
+    Object? raw,
+  ) {
     if (raw is! String || raw.length > 256) throw SavedRecoveryRequired();
     final data = jsonDecode(raw);
     if (data is! List ||
         data.length != 6 ||
         data.first != 2 ||
         data[1] != owner ||
-        data[2] != lineage ||
+        data[2] is! String ||
+        !_id.hasMatch(data[2]) ||
         data[3] is! int ||
-        data[3] < 1 ||
-        data[3] > maxGeneration ||
         data[4] is! String ||
-        data[5] is! int ||
-        data[5] < 0 ||
-        data[5] > maxIds) {
+        !_hash.hasMatch(data[4]) ||
+        data[5] is! int) {
       throw SavedRecoveryRequired();
     }
-    if (data[3] > generation) {
-      // Only authenticated records can supply a live lower bound.
-      onAhead?.call(raw);
-      throw SavedRecoveryRequired();
-    }
-    if (data[5] > ids.length ||
-        (data[3] < generation && data[4] != digest(data[5])) ||
-        (data[3] == generation && raw != marker)) {
-      throw SavedRecoveryRequired();
+    return (
+      lineage: data[2] as String,
+      generation: data[3] as int,
+      digest: data[4] as String,
+      count: data[5] as int,
+    );
+  }
+
+  void requireMarker(Object? raw, {void Function(String)? onAhead}) {
+    final witness = _witness(owner, raw);
+    if (witness.lineage != lineage) throw SavedRecoveryRequired();
+    switch (SavedRevision.compare(
+      generation, ids.length, witness.generation, witness.count,
+    )) {
+      case SavedRevision.conflict:
+        throw SavedRecoveryRequired();
+      case SavedRevision.ahead:
+        onAhead?.call(raw as String);
+        throw SavedRecoveryRequired();
+      case SavedRevision.exact:
+        if (raw != marker) throw SavedRecoveryRequired();
+      case SavedRevision.prefix:
+        if (witness.digest != digest(witness.count)) throw SavedRecoveryRequired();
     }
   }
 
@@ -209,11 +226,11 @@ class _SavedIndex {
 
   bool covers(_SavedIndex older) {
     if (identical(this, older)) return true;
-    if (owner != older.owner ||
-        lineage != older.lineage ||
-        generation < older.generation ||
-        ids.length < older.ids.length ||
-        (generation == older.generation && ids.length != older.ids.length)) {
+    if (owner != older.owner || lineage != older.lineage) return false;
+    final relation = SavedRevision.compare(
+      generation, ids.length, older.generation, older.ids.length,
+    );
+    if (relation != SavedRevision.exact && relation != SavedRevision.prefix) {
       return false;
     }
     // Both authenticated bodies are available. Compare the ordered prefix
@@ -529,11 +546,59 @@ class _SavedFiles {
     if (await rollback.exists()) await rollback.delete();
   }
 
+  // An unsuccessful picker attempt can fail before both replicas or
+  // even a receipt can be read. Remember only authenticated evidence for
+  // this profile. Do not repair anything, follow a picker path, or treat
+  // an unreadable record as proof. Preserve the original open error.
+  Future<void> rememberFailedOpen(List<String> observed) async {
+    String? lineage;
+    void remember(Object? raw) {
+      final witness = _SavedIndex._witness(owner, raw);
+      if (SavedRevision.compare(0, 0, witness.generation, witness.count) !=
+          SavedRevision.ahead) {
+        return;
+      }
+      lineage ??= witness.lineage;
+      if (lineage == witness.lineage) onMarker?.call(raw as String);
+    }
+
+    for (final raw in observed) {
+      try {
+        remember(raw);
+      } on SavedRecoveryRequired {
+        continue;
+      } on FormatException {
+        continue;
+      }
+    }
+    // A broken primary can prevent even the floor from being visited.
+    // These six small local slots have distinct, owner-bound authentication.
+    for (final recovery in [false, true]) {
+      final target = recovery ? receipt : floor;
+      for (final suffix in ['', '.tmp', '.replace-old']) {
+        final source = File('${target.path}$suffix');
+        try {
+          if (!await source.exists()) continue;
+          final (raw, _) = await read(
+            source,
+            bound: true,
+            allowV1: false,
+            recovery: recovery,
+          );
+          remember(raw);
+        } catch (_) {
+          continue;
+        }
+      }
+    }
+  }
+
   // Include a completely flushed intent even if rename never ran.
   // Never publish an older floor after a partial replacement.
   Future<(_SavedIndex?, bool)> resolve(
     String? marker, {
     _SavedIndex? committed,
+    List<String>? observed,
   }) async {
     final slots = List.filled(10, SavedEvidence.missing);
     final sets = <int, _SavedIndex>{};
@@ -566,6 +631,7 @@ class _SavedFiles {
             final value = jsonDecode(utf8.decode(clear));
             if (value is! String) throw SavedRecoveryRequired();
             markers[slot] = value;
+            observed?.add(value);
           } else {
             final parsed = !old &&
                     committed != null &&
@@ -633,6 +699,9 @@ class _SavedFiles {
       case SavedRecovery.primaryFirst:
       case SavedRecovery.mirrorFirst:
         if (newest == null) throw SavedRecoveryRequired();
+        // Only a verified cumulative V2 body is a durable witness. A V1
+        // migration's provisional lineage can still change after a crash.
+        observed?.add(newest.marker);
         return (newest, plan != SavedRecovery.intact);
     }
   }
@@ -707,6 +776,11 @@ extension SavedDeletionStore on VaultStore {
       _SavedIndex.scope(me), current.lineage, 1, const {}, 2,
     );
   }
+
+  /// Old queued ciphertext cannot identify which Saved rows it carries.
+  /// Preserve it, but only replay when no deletion needs enforcement.
+  bool get canReplayOpaqueSync =>
+      !_savedLocked && (_savedIndex?.ids.isEmpty ?? true);
 
   bool suppressSaved(IdentityRecord me, String id) {
     final index = _savedIndex;
@@ -816,10 +890,12 @@ extension SavedDeletionStore on VaultStore {
     // deletion history. Enrollment starts only with a new empty profile.
     final pending = _savedIndex;
     _canEnrollSaved = false;
+    _SavedFiles? files;
+    final observed = <String>[?marker];
     try {
-      final files = found ? await _savedFiles(me, owner) : null;
+      files = found ? await _savedFiles(me, owner) : null;
       final (loaded, repair) = files != null
-          ? await files.resolve(marker)
+          ? await files.resolve(marker, observed: observed)
           : (null, false);
       if (loaded == null &&
           (found || enableSavedDeletionTrial || pending != null)) {
@@ -886,6 +962,7 @@ extension SavedDeletionStore on VaultStore {
       return filtered;
     } catch (e) {
       _savedLocked = true;
+      await files?.rememberFailedOpen(observed);
       if (e is FileSystemException || e is SavedRecoveryRequired) rethrow;
       throw SavedRecoveryRequired();
     }

@@ -30,7 +30,7 @@ final class TelegramScheduledMessage {
       fresh.message.date == message.date &&
       fresh.message.editedAt == message.editedAt &&
       fresh.message.replyToId == message.replyToId &&
-      fresh.message.content.text == message.content.text;
+      fresh.message.content.sameText(message.content);
 }
 
 /// TDLib remains authoritative. No local send timer, message copies in the
@@ -114,7 +114,7 @@ final class TelegramSchedule {
     final plain =
         row.content.kind == TgContentKind.text &&
         row.content.text.isNotEmpty &&
-        row.content.text.length <= 4096;
+        row.content.originalText.length <= 4096;
     final flags =
         (own ? 1 : 0) |
         (plain ? 2 : 0) |

@@ -6248,6 +6248,21 @@ class AppLocalizationsZh extends AppLocalizations {
   String get telegramPollReadOnly => '仅供查看';
 
   @override
+  String get telegramFirstUnread => '第一条未读消息';
+
+  @override
+  String get telegramShowSpoiler => '显示隐藏文字';
+
+  @override
+  String get telegramEditSpoiler => '编辑含隐藏文字的消息';
+
+  @override
+  String get telegramVisibleText => '可见文字';
+
+  @override
+  String get telegramHiddenText => '隐藏文字';
+
+  @override
   String get telegramComments => '评论';
 
   @override

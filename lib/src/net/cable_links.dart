@@ -311,17 +311,6 @@ class CableLinks {
   Object? _networkNotified;
   Map<int, LinkInterface> _links = {};
 
-  LinkInterface _reuseUnchangedLink(LinkInterface next) {
-    final prior = _links[next.index];
-    return prior != null &&
-            prior.name == next.name &&
-            prior.kind == next.kind &&
-            listEquals(prior.v4, next.v4) &&
-            listEquals(prior.v6, next.v6)
-        ? prior
-        : next;
-  }
-
   final Map<int, String> _pingedAddresses = {};
   final Map<int, LinkInterface> _binding = {};
   final Map<int, PingSocket> _openPings = {};
@@ -383,32 +372,65 @@ class CableLinks {
     if (!current()) return;
     final initial = !_listed;
     _listed = true;
-    if (identical(notified, _networkNotified)) _networkNotified = null;
     final previous = _links;
-    _links = {
-      for (final link in listed)
-        if (link.v4.isNotEmpty || ipv6 != null)
-          link.index: _reuseUnchangedLink(link),
-    };
+    final observed = {for (final link in listed) link.index: link};
+    final next = <int, LinkInterface>{};
+    final retained = <int>{};
+    var vanished = false;
+    var appeared = false;
+    // The OS may reuse a device index. Compare both the adapter and the
+    // addresses of every enabled family before keeping a live proof.
+    for (final index in {...observed.keys, ...previous.keys}) {
+      final prior = previous[index];
+      final link = observed[index];
+      final plan = CablePolicy.change(
+        prior: prior != null,
+        oldPingable: prior?.pingable == true,
+        pingable: link?.pingable == true,
+        ipv4: link?.v4.isNotEmpty == true,
+        ipv6: link?.v6.isNotEmpty == true,
+        enableIpv6: ipv6 != null,
+        sameAdapter:
+            prior != null &&
+            link != null &&
+            prior.name == link.name &&
+            prior.kind == link.kind,
+        sameV4: listEquals(prior?.v4, link?.v4),
+        sameV6: listEquals(prior?.v6, link?.v6),
+        initial: initial,
+      );
+      vanished |= plan.departed;
+      appeared |= plan.arrived;
+      if (!plan.include || link == null) continue;
+      if (plan.retain && prior != null) {
+        retained.add(index);
+        next[index] = prior;
+      } else {
+        next[index] = ipv6 != null || link.v6.isEmpty
+            ? link
+            : LinkInterface(
+                name: link.name,
+                index: index,
+                kind: link.kind,
+                v4: link.v4,
+                adapter: link.adapter,
+              );
+      }
+    }
+    _links = next;
     ipv6?.reconcile(_links.values);
     for (final index in _openPings.keys.toList()) {
       if (!identical(previous[index], _links[index])) _closePing(index);
     }
-    // The OS can reuse an index even before a listing sees the old link
-    // disappear. Only the exact same interface keeps its route proofs.
-    final retained = {
-      for (final link in previous.values)
-        if (identical(link, _links[link.index])) link.index,
-    };
-    final vanished = previous.values.any(
-      (link) => link.pingable && !retained.contains(link.index),
-    );
-    final appeared =
-        !initial &&
-        _links.values.any(
-          (link) => link.pingable && !retained.contains(link.index),
-        );
     final removed = table.dropMissingLinks(retained);
+    // A default-network notification can arrive during an asynchronous
+    // listing. Consume it if this listing observes the change, otherwise
+    // leave the newer notification for the already scheduled follow-up.
+    final refresh = appeared || vanished || removed.isNotEmpty;
+    final covered = _networkNotified != null;
+    if (refresh || identical(notified, _networkNotified)) {
+      _networkNotified = null;
+    }
     // A newer identical listing can supersede this one while the network
     // callback is pending. The newest listing publishes the change once.
     _listingChanged |=
@@ -435,7 +457,7 @@ class CableLinks {
     if (vanished || removed.isNotEmpty) {
       log?.call('A cable link went; its contacts are no longer reached there.');
     }
-    if (notified == null && (appeared || vanished || removed.isNotEmpty)) {
+    if (!covered && refresh) {
       try {
         await networkChanged?.call();
       } catch (error) {

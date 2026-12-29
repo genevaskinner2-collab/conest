@@ -6669,6 +6669,21 @@ class AppLocalizationsAr extends AppLocalizations {
   String get telegramPollReadOnly => 'للعرض فقط';
 
   @override
+  String get telegramFirstUnread => 'أول رسالة غير مقروءة';
+
+  @override
+  String get telegramShowSpoiler => 'إظهار النص المخفي';
+
+  @override
+  String get telegramEditSpoiler => 'تعديل رسالة تحتوي على نص مخفي';
+
+  @override
+  String get telegramVisibleText => 'نص ظاهر';
+
+  @override
+  String get telegramHiddenText => 'نص مخفي';
+
+  @override
   String get telegramComments => 'التعليقات';
 
   @override

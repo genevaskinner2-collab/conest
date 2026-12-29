@@ -213,6 +213,11 @@ void main() {
       expect(tester.widget<CheckboxListTile>(remember).value, isFalse);
       await _tap(tester, saved);
       expect(accept, findsOneWidget);
+      expect(find.text('Discord account 123'), findsOneWidget);
+      expect(find.text('Application 100000000000000001'), findsOneWidget);
+      expect(find.textContaining('even those hidden'), findsOneWidget);
+      expect(find.textContaining('Keep a refresh grant'), findsOneWidget);
+      expect(find.textContaining('synthetic-grant'), findsNothing);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(owner.discord.oauth.busy, isFalse);
@@ -258,6 +263,9 @@ void main() {
       await tester.ensureVisible(login);
       await _tap(tester, login);
       expect(accept, findsOneWidget);
+      expect(find.text('Application $id'), findsOneWidget);
+      expect(find.textContaining('even those hidden'), findsOneWidget);
+      expect(find.textContaining('this session only'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(value(), id);

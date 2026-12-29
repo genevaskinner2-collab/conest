@@ -530,7 +530,31 @@ void main() {
             await journal.close();
             journal = await open();
           }
+          final start = await journal.readMutationPage(
+            original.eventId,
+            author: original,
+            limit: 1,
+          );
+          expect(start.next, start.events.single.eventId);
+          final next = await journal.readMutationPage(
+            original.eventId,
+            author: original,
+            afterEventId: start.next,
+            limit: 2,
+          );
+          expect(next.next, isNull);
           final rows = await journal.messageMutations(original);
+          expect(
+            [...start.events, ...next.events].map((e) => e.eventId),
+            rows.map((e) => e.eventId),
+          );
+          await expectLater(
+            journal.readMutationPage(
+              original.eventId,
+              afterEventId: original.eventId,
+            ),
+            throwsStateError,
+          );
           expect(
             rows.map((row) => row.eventId),
             unorderedEquals([mine.eventId, second.eventId, last.eventId]),
@@ -754,7 +778,13 @@ void main() {
           final next = await event(
             sequence: sequence,
             previous: previous,
-            payload: {'text': 'x' * (110 * 1024)},
+            kind: sequence == 1
+                ? GroupEventKind.attachment
+                : GroupEventKind.message,
+            payload: {
+              (sequence == 1 ? 'caption' : 'text'): 'x' * (110 * 1024),
+              'scheduledOperationId': 'retry',
+            },
           );
           await journal.append(next);
           previous = next;
@@ -768,6 +798,15 @@ void main() {
           ),
           lessThanOrEqualTo(1024 * 1024),
         );
+        final hits = await journal.searchIds('xxx', limit: 128);
+        expect(hits, hasLength(12));
+        expect(hits.first, page.first.eventId);
+        expect(page.map((row) => row.eventId), isNot(contains(hits.last)));
+        final file = await journal.scheduledAttachment('alice', 'retry');
+        expect(file?.eventId, hits.last);
+        expect(await journal.scheduledAttachment('bob', 'retry'), isNull);
+        expect(await journal.scheduledAttachment('alice', 'other'), isNull);
+        expect(await journal.searchIds('xxx', limit: 2), hits.take(2));
         final conversation = await journal.readConversationPage(limit: 128);
         expect(conversation.next, page.last.eventId);
         final more = await journal.readConversationPage(
@@ -801,6 +840,18 @@ void main() {
       );
       await journal.append(first);
       await journal.append(second);
+      final file = await event(
+        sequence: 3,
+        previous: second,
+        kind: GroupEventKind.attachment,
+        payload: {
+          'fileName': 'title.bin',
+          'caption': 'Winter expedition',
+          'scheduledOperationId': 'retry',
+        },
+      );
+      await journal.append(file);
+      expect(await journal.searchIds('winter'), [file.eventId]);
       expect((await journal.search('river')).single.eventId, first.eventId);
       expect((await journal.search('mount')).single.eventId, second.eventId);
       await journal.close();
@@ -809,6 +860,9 @@ void main() {
       try {
         expect((await journal.search('lantern')).single.eventId, first.eventId);
         expect(await journal.search('missing'), isEmpty);
+        expect(await journal.searchIds('expedition'), [file.eventId]);
+        final original = await journal.scheduledAttachment('alice', 'retry');
+        expect(original?.eventId, file.eventId);
       } finally {
         await journal.close();
       }

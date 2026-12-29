@@ -180,6 +180,11 @@ class GroupHistoryJournal {
   }) async => (await _request('search', [query, limit]) as List)
       .cast<GroupHistoryEvent>();
 
+  /// Search once and hydrate the resulting IDs in byte-bounded reads.
+  /// Large file descriptions and bodies must not hide later results.
+  Future<List<String>> searchIds(String query, {int limit = 50}) async =>
+      (await _request('searchIds', [query, limit]) as List).cast<String>();
+
   /// Fetch only sequence metadata for the whole notice in one worker
   /// turn. The journal already maintains each author's contiguous runs.
   Future<Map<String, GroupAuthorWindow>> authorWindows(
@@ -194,6 +199,14 @@ class GroupHistoryJournal {
   Future<GroupHistoryEvent?> authorHead(String author) async =>
       await _request('authorHead', [author]) as GroupHistoryEvent?;
 
+  /// A retry must find the original even beyond the first byte-limited page.
+  Future<GroupHistoryEvent?> scheduledAttachment(
+    String author,
+    String operationId,
+  ) async =>
+      await _request('scheduledAttachment', [author, operationId])
+          as GroupHistoryEvent?;
+
   /// A bounded page in (author, sequence) order across author boundaries.
   /// The cursor tracks raw rows, including ones hidden by membership rules.
   Future<({List<GroupHistoryEvent> events, bool more})> readInventoryPage({
@@ -204,26 +217,48 @@ class GroupHistoryJournal {
       await _request('inventoryPage', [author, afterSequence, limit])
           as ({List<GroupHistoryEvent> events, bool more});
 
-  /// Returns the original author's latest edit/deletion and every actor's
-  /// latest reaction per emoji. Callers still check membership/history
-  /// visibility before projection.
+  /// Read the latest mutation per device, kind and emoji in signed order.
+  /// Only account-backed originals can be edited by a sibling device.
+  Future<({List<GroupHistoryEvent> events, String? next})> readMutationPage(
+    String target, {
+    GroupHistoryEvent? author,
+    String? afterEventId,
+    int limit = 32,
+  }) async =>
+      await _request('mutations', [
+            target,
+            author?.authorAccountId,
+            author?.authorDeviceId,
+            author?.signingPublicKeyBase64,
+            afterEventId,
+            limit,
+          ])
+          as ({List<GroupHistoryEvent> events, String? next});
+
   Future<List<GroupHistoryEvent>> messageMutations(
     GroupHistoryEvent original,
-  ) async =>
-      (await _request('messageMutations', [
-                original.eventId,
-                original.authorAccountId,
-                original.authorDeviceId,
-                original.signingPublicKeyBase64,
-              ])
-              as List)
-          .cast<GroupHistoryEvent>();
+  ) => _mutations(original.eventId, original);
 
-  /// The latest mutation of each author (and kind, and emoji) of [target]:
-  /// for messages of member accounts, whose devices may all change them.
-  Future<List<GroupHistoryEvent>> targetMutations(String target) async =>
-      (await _request('targetMutations', [target]) as List)
-          .cast<GroupHistoryEvent>();
+  Future<List<GroupHistoryEvent>> targetMutations(String target) =>
+      _mutations(target, null);
+
+  Future<List<GroupHistoryEvent>> _mutations(
+    String target,
+    GroupHistoryEvent? author,
+  ) async {
+    final result = <GroupHistoryEvent>[];
+    String? after;
+    do {
+      final page = await readMutationPage(
+        target,
+        author: author,
+        afterEventId: after,
+      );
+      result.addAll(page.events);
+      after = page.next;
+    } while (after != null);
+    return result;
+  }
 
   /// Use the same signed source identity as [sourceMessage]. A digest is
   /// only a fallback for legacy collisions, and still requires the author.
@@ -362,6 +397,21 @@ typedef _MutationKey = ({
   String? emoji,
 });
 
+class _MutationIndex {
+  final latest = <_MutationKey, _JournalEntry>{};
+  final ordered = SplayTreeMap<_JournalEntry, _MutationKey>();
+
+  void put(_MutationKey key, _JournalEntry entry) {
+    final previous = latest[key];
+    if (previous != null) {
+      if (previous.compareTo(entry) >= 0) return;
+      ordered.remove(previous);
+    }
+    latest[key] = entry;
+    ordered[entry] = key;
+  }
+}
+
 class _JournalWorker {
   _JournalWorker(this.file, this.key, this.groupId);
 
@@ -385,7 +435,8 @@ class _JournalWorker {
   final _conversation = <_JournalEntry>[];
   final _authorHeads = <String, _JournalEntry>{};
   final _sourceMessages = <(String, String), _JournalEntry>{};
-  final _messageMutations = <String, Map<_MutationKey, _JournalEntry>>{};
+  final _scheduledAttachments = <(String, String), _JournalEntry>{};
+  final _messageMutations = <String, _MutationIndex>{};
   final _searchIndex = <String, Set<String>>{};
   RandomAccessFile? _handle;
   int _end = 0;
@@ -587,8 +638,21 @@ class _JournalWorker {
     if (source is String) {
       _sourceMessages[(event.authorDeviceId, source)] = entry;
     }
+    if (event.kind == GroupEventKind.attachment) {
+      final operation = event.payload['scheduledOperationId'];
+      if (operation is String &&
+          operation.isNotEmpty &&
+          operation.length <= 160) {
+        final key = (entry.author, operation);
+        final prior = _scheduledAttachments[key];
+        // Preserve the newest-first lookup even for reordered imports.
+        if (prior == null || prior.compareTo(entry) < 0) {
+          _scheduledAttachments[key] = entry;
+        }
+      }
+    }
     if (target != null) {
-      final mutations = _messageMutations[target] ??= {};
+      final mutations = _messageMutations[target] ??= _MutationIndex();
       final key = (
         account: event.authorAccountId,
         device: event.authorDeviceId,
@@ -598,10 +662,7 @@ class _JournalWorker {
             ? event.payload['emoji'] as String
             : null,
       );
-      final previous = mutations[key];
-      if (previous == null || previous.compareTo(entry) < 0) {
-        mutations[key] = entry;
-      }
+      mutations.put(key, entry);
     }
     _indexSearchTerms(event);
     _insert(_ordered, entry);
@@ -692,6 +753,7 @@ class _JournalWorker {
         'body',
         'text',
         'fileName',
+        'caption',
         'mimeType',
         'senderDisplayName',
       ])
@@ -784,20 +846,37 @@ class _JournalWorker {
           }
         }
         return matches.toList();
-      case 'messageMutations':
-      case 'targetMutations':
-        final candidates = _messageMutations[args[0]];
-        if (candidates == null) return <GroupHistoryEvent>[];
-        final entries = [
-          for (final entry in candidates.entries)
-            if (operation == 'targetMutations' ||
-                entry.key.kind == GroupEventKind.reaction ||
-                (entry.key.account == args[1] &&
-                    entry.key.device == args[2] &&
-                    entry.key.signer == args[3]))
-              entry.value,
-        ]..sort();
-        return _read(entries, 128);
+      case 'mutations':
+        final target = args[0] as String;
+        final anchor = _entries[args[4]];
+        final limit = args[5] as int;
+        _checkLimit(limit, 128);
+        if (args[4] != null && anchor?.target != target) {
+          throw ArgumentError('Invalid mutation cursor.');
+        }
+        final rows = _messageMutations[target]?.ordered;
+        final candidates = <_JournalEntry>[];
+        if (rows != null) {
+          var row = anchor == null
+              ? rows.firstKey()
+              : rows.firstKeyAfter(anchor);
+          while (row != null && candidates.length <= limit) {
+            final key = rows[row]!;
+            if (args[1] == null ||
+                key.kind == GroupEventKind.reaction ||
+                (key.account == args[1] &&
+                    key.device == args[2] &&
+                    key.signer == args[3])) {
+              candidates.add(row);
+            }
+            row = rows.firstKeyAfter(row);
+          }
+        }
+        final events = await _read(candidates, limit);
+        return (
+          events: events,
+          next: events.length < candidates.length ? events.last.eventId : null,
+        );
       case 'inventoryPage':
         String? author = args[0] as String? ?? _authors.firstKey();
         var after = args[1] as int;
@@ -838,10 +917,14 @@ class _JournalWorker {
         }
         return windows;
       case 'authorHead':
+      case 'scheduledAttachment':
       case 'sourceMessage':
-        final entry = operation == 'authorHead'
-            ? _authorHeads[args[0]]
-            : _sourceMessages[(args[0] as String, args[1] as String)];
+        final entry = switch (operation) {
+          'authorHead' => _authorHeads[args[0]],
+          'scheduledAttachment' =>
+            _scheduledAttachments[(args[0] as String, args[1] as String)],
+          _ => _sourceMessages[(args[0] as String, args[1] as String)],
+        };
         return entry == null ? null : (await _read([entry], 1)).single;
       case 'syncProgress':
         return (await _loadSyncProgress())[args[0]] ?? <String, Object?>{};
@@ -864,12 +947,17 @@ class _JournalWorker {
               .whereType<_JournalEntry>(),
           128,
         );
+      case 'searchIds':
       case 'search':
         final query = args[0] as String;
         final limit = args[1] as int;
         _checkLimit(limit, 128);
         final terms = _searchTerms(query);
-        if (terms.isEmpty) return const <GroupHistoryEvent>[];
+        if (terms.isEmpty) {
+          return operation == 'searchIds'
+              ? const <String>[]
+              : const <GroupHistoryEvent>[];
+        }
         Set<String>? matches;
         for (final term in terms) {
           final termMatches = <String>{};
@@ -881,12 +969,21 @@ class _JournalWorker {
               : matches.intersection(termMatches);
           if (matches.isEmpty) break;
         }
-        final entries =
-            (matches ?? const <String>{})
-                .map((id) => _entries[id])
-                .whereType<_JournalEntry>()
-                .toList()
-              ..sort((a, b) => b.compareTo(a));
+        // Keep only the newest candidates. A common word can match most
+        // of a long journal, but only one result window crosses the isolate.
+        final entries = SplayTreeSet<_JournalEntry>((a, b) => b.compareTo(a));
+        for (final id in matches ?? const <String>{}) {
+          final entry = _entries[id];
+          if (entry == null ||
+              (entries.length == limit && entry.compareTo(entries.last) <= 0)) {
+            continue;
+          }
+          entries.add(entry);
+          if (entries.length > limit) entries.remove(entries.last);
+        }
+        if (operation == 'searchIds') {
+          return [for (final entry in entries) entry.id];
+        }
         return _read(entries, limit);
       case 'memberships':
         final afterId = args[0] as String?;

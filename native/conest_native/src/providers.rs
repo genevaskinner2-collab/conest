@@ -1,5 +1,67 @@
 use conest_core::providers::{Submission, plan};
 
+/// Bounded by two authenticated replicas. The common per-offer window
+/// further limits this result by the largest sealed piece.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_recovery_v1(available: i64, ready: i64, flags: i64) -> i64 {
+    if !(1..=2).contains(&available)
+        || !(0..=available).contains(&ready)
+        || !(0..=3).contains(&flags)
+    {
+        return 0;
+    }
+    i64::from(conest_core::providers::recovery_slots(
+        available as u8,
+        ready as u8,
+        flags & 1 != 0,
+        flags & 2 != 0,
+    ))
+}
+
+#[test]
+fn overlapping_reads_require_a_fresh_replica_and_energy() {
+    let plan = conest_provider_recovery_v1;
+    assert_eq!(plan(1, 1, 3), 2);
+    assert_eq!(plan(1, 1, 2), 1);
+    assert_eq!(plan(2, 2, 1), 1);
+    assert_eq!(plan(2, 2, 2), 2);
+    for (available, ready, flags) in [(0, 0, 0), (1, 2, 3), (2, 0, 3), (2, 2, 4), (257, 1, 3)] {
+        assert_eq!(plan(available, ready, flags), 0);
+    }
+}
+
+/// Only timing and operation state cross this boundary. Host, pin and
+/// registration credentials stay with the initiating profile.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_registration_v1(
+    flags: i64,
+    remaining_us: i64,
+    elapsed_us: i64,
+) -> i64 {
+    if !(0..=15).contains(&flags) || flags & 3 == 2 || flags & 12 == 8 {
+        return -1;
+    }
+    conest_core::providers::registration(
+        (flags & 1 != 0).then_some(remaining_us),
+        (flags & 2 != 0).then_some(elapsed_us),
+        flags & 4 != 0,
+        flags & 8 != 0,
+    ) as i64
+}
+
+#[test]
+fn registration_rejects_bad_flags_without_starting_work() {
+    use conest_provider_registration_v1 as plan;
+    assert_eq!(plan(0, 0, 0), 1);
+    assert_eq!(plan(12, 0, 0), 2);
+    assert_eq!(plan(4, 0, 0), 3);
+    assert_eq!(plan(5, 0, 0), 0);
+    assert_eq!(plan(3, -1, 0), 0);
+    for flags in [-1, 2, 8, 9, 16, i64::MAX] {
+        assert_eq!(plan(flags, 0, 0), -1);
+    }
+}
+
 fn pack_pair(pair: Option<(u32, Option<u32>)>) -> i64 {
     pair.map_or(0, |(first, second)| {
         i64::from(first + 1) | (second.map_or(0, |i| i64::from(i + 1)) << 32)
@@ -36,10 +98,45 @@ pub extern "C" fn conest_provider_pair_v2(count: i64, shared: i64, failures: i64
     ))
 }
 
+/// Server masks contain only authenticated, locally enabled candidates.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_destinations_v1(
+    count: i64,
+    shared: i64,
+    aliases: i64,
+    failures: i64,
+) -> i64 {
+    if !(1..=63).contains(&count) || shared < 0 || aliases < 0 || failures < 0 {
+        return 0;
+    }
+    pack_pair(conest_core::providers::relay_destinations(
+        count as u32,
+        shared as u64,
+        aliases as u64,
+        failures as u64,
+    ))
+}
+
 #[cfg(test)]
 mod pair_tests {
     use super::conest_provider_pair_v1 as pair;
 
+    #[test]
+    fn retry_masks_must_describe_only_supplied_servers() {
+        use super::conest_provider_destinations_v1 as select;
+        assert_eq!(select(5, 0, 0, 1), (4 << 32) | 3);
+        assert_eq!(select(5, 0, 2, 1), (2 << 32) | 1);
+        assert_eq!(select(5, 4, 0, 1), (3 << 32) | 2);
+        for args in [
+            (0, 0, 0, 0),
+            (1, 0, 2, 0),
+            (2, 4, 1, 0),
+            (63, 1, -1, 1),
+            (4, 0, 1, -1),
+        ] {
+            assert_eq!(select(args.0, args.1, args.2, args.3), 0);
+        }
+    }
     #[test]
     fn shared_route_masks_do_not_create_candidates() {
         use super::conest_provider_pair_v2 as select;

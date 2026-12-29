@@ -29,6 +29,10 @@ enum DiscordSignInError {
   storage,
   timeout,
   readTimeout,
+  application,
+  scope,
+  browser,
+  callback,
 }
 
 bool validDiscordApplicationId(String value) =>
@@ -103,7 +107,13 @@ final class DiscordAuthorization {
     );
     if (admission == DiscordAdmission.ignore) return null;
     _completed = true;
-    if (admission == DiscordAdmission.denied) throw DiscordSignInError.denied;
+    if (admission == DiscordAdmission.denied) {
+      final issue = DiscordBrowserPolicy.issue(
+        params['error']?.single,
+        exchange: false,
+      );
+      throw DiscordSignInError.values.byName(issue ?? 'denied');
+    }
     return code;
   }
 }
@@ -127,6 +137,12 @@ abstract interface class DiscordAccessReader {
   Future<DiscordAccess> readAccess(String userId);
 }
 
+/// The delay already selected by the request planner. Never retries
+/// anything itself, including when a parked account becomes current.
+abstract interface class DiscordRetryInfo implements DiscordConnection {
+  Duration? get retryIn;
+}
+
 abstract interface class DiscordMembershipHistory {
   DiscordMembership? recentMembership(DiscordDirectory current, String guildId);
   void clearMemberships();
@@ -136,6 +152,7 @@ final class _OAuthConnection
     implements
         DiscordPersistentConnection,
         DiscordAccessReader,
+        DiscordRetryInfo,
         DiscordMembershipHistory {
   _OAuthConnection({bool Function()? allowed}) : _allowed = allowed;
 
@@ -157,6 +174,15 @@ final class _OAuthConnection
   String? _refresh;
   Duration? _renewAt;
   Duration? _retryAt;
+
+  @override
+  Duration? get retryIn {
+    final until = _retryAt;
+    if (_closed || until == null) return null;
+    final remaining = until - _clock.elapsed;
+    return remaining > Duration.zero ? remaining : null;
+  }
+
   DiscordDirectory? _directory;
   DiscordMemberViews? _recent;
 
@@ -300,10 +326,15 @@ final class _OAuthConnection
     DiscordBrowser open,
   ) async {
     final redirect = DiscordAuthorization.callback;
-    final server = await HttpServer.bind(
-      InternetAddress.loopbackIPv4,
-      redirect.port,
-    );
+    final HttpServer server;
+    try {
+      server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        redirect.port,
+      );
+    } on SocketException {
+      throw DiscordSignInError.callback;
+    }
     if (_closed) {
       await server.close(force: true);
       throw DiscordSignInError.cancelled;
@@ -319,7 +350,7 @@ final class _OAuthConnection
           final response = request.response;
           try {
             String? code;
-            var denied = false;
+            DiscordSignInError? refusal;
             if (!done.isCompleted &&
                 request.method == 'GET' &&
                 request.headers.host == redirect.host &&
@@ -330,11 +361,11 @@ final class _OAuthConnection
                 request.uri.query.length <= 4096) {
               try {
                 code = flow.receive(redirect.replace(query: request.uri.query));
-              } on DiscordSignInError {
-                denied = true;
+              } on DiscordSignInError catch (error) {
+                refusal = error;
               }
             }
-            final accepted = code != null || denied;
+            final accepted = code != null || refusal != null;
             response.statusCode = accepted
                 ? HttpStatus.ok
                 : HttpStatus.notFound;
@@ -349,7 +380,7 @@ final class _OAuthConnection
               await response.close().timeout(const Duration(seconds: 3));
             } finally {
               if (!done.isCompleted) {
-                if (denied) done.completeError(DiscordSignInError.denied);
+                if (refusal != null) done.completeError(refusal);
                 if (code != null) done.complete(code);
               }
             }
@@ -366,7 +397,14 @@ final class _OAuthConnection
           }
         },
       );
-      await open(flow.url).timeout(const Duration(seconds: 15));
+      final uri = flow.url;
+      try {
+        await open(uri).timeout(const Duration(seconds: 15));
+      } on DiscordSignInError {
+        rethrow;
+      } catch (_) {
+        throw DiscordSignInError.browser;
+      }
       return await done.future.timeout(const Duration(minutes: 3));
     } finally {
       _waiting = null;
@@ -563,7 +601,13 @@ final class _OAuthConnection
       }
       _check();
       if (response['error'] case final String error) {
-        final reason = DiscordSignInError.values.byName(error);
+        final issue =
+            error == 'expired' &&
+                form != null &&
+                DiscordDirectory.features.oauthRecovery
+            ? response['issue'] as String?
+            : null;
+        final reason = DiscordSignInError.values.byName(issue ?? error);
         if (reason == DiscordSignInError.rateLimited) {
           _retryAt =
               _clock.elapsed + Duration(seconds: response['seconds'] as int);
@@ -616,6 +660,20 @@ final class _OAuthConnection
       current();
       if (response.statusCode != HttpStatus.ok) {
         double? retry;
+        if (form != null &&
+            DiscordDirectory.features.oauthRecovery &&
+            (response.statusCode == 400 || response.statusCode == 401)) {
+          try {
+            final row = jsonDecode(utf8.decode(bytes.takeBytes()));
+            final issue = DiscordBrowserPolicy.issue(
+              row is Map ? row['error'] : null,
+              exchange: true,
+            );
+            if (issue != null) throw DiscordSignInError.values.byName(issue);
+          } on FormatException {
+            // Keep the generic refusal, including for non-JSON responses.
+          }
+        }
         if (response.statusCode == HttpStatus.tooManyRequests) {
           try {
             final row = jsonDecode(utf8.decode(bytes.takeBytes()));

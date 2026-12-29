@@ -9,6 +9,7 @@ import 'telegram_api_keys.dart';
 import 'telegram_delivery.dart';
 import 'telegram_dialogs.dart';
 import 'telegram_eviction.dart';
+import 'telegram_file_index.dart';
 import 'telegram_invites.dart';
 import 'telegram_members.dart';
 import 'telegram_models.dart';
@@ -17,6 +18,7 @@ import 'telegram_policy.dart';
 import 'telegram_poll.dart';
 import 'telegram_reactions.dart';
 import 'telegram_search.dart';
+import 'telegram_spoilers.dart';
 import 'telegram_unread.dart';
 import 'telegram_video.dart';
 import 'telegram_voice.dart';
@@ -301,6 +303,12 @@ class TelegramClient extends ChangeNotifier {
   static const _trackedFiles = 8;
   static const _locationsPerFile = 256;
   final _fileLocations = <int, List<_FileLocation>>{};
+  final _fileIndex = TelegramFileIndex();
+  int _fileRowsScanned = 0;
+  @visibleForTesting
+  int get fileRowsScannedForTesting => _fileRowsScanned;
+  @visibleForTesting
+  bool get allocatedFileIndexForTesting => _fileIndex.allocated;
   final Map<int, String> userNames = {};
 
   /// Users that are bots (their chats get no plugin command expansion).
@@ -1086,7 +1094,13 @@ class TelegramClient extends ChangeNotifier {
     // A superseded first getMe never established who owned early rows,
     // even those already joined by updateNewChat. Confirmed caches still
     // follow the usual actor check in _afterReady.
-    if (auth == TgAuth.ready && _cachedActor == 0) _clear();
+    if (auth == TgAuth.ready) {
+      if (_cachedActor == 0) {
+        _clear();
+      } else {
+        _retireFileWindows();
+      }
+    }
     _drafts.clear();
     _resetListPages();
     _retryChats = null;
@@ -1164,6 +1178,7 @@ class TelegramClient extends ChangeNotifier {
     _supergroups.clear();
     _basicGroups.clear();
     _fileLocations.clear();
+    _fileIndex.clear();
     _orphanChats.clear();
     _messages.clear();
     _pendingPreview.clear();
@@ -1552,11 +1567,35 @@ class TelegramClient extends ChangeNotifier {
     notifyListeners();
   }
 
+  // File IDs and local paths do not survive a fresh authorization, even
+  // for the same actor. Reload affected windows from TDLib on next open.
+  void _retireFileWindows() {
+    _fileLocations.clear();
+    final affected =
+        _fileIndex.lookup(null) ??
+        [
+          for (final entry in _messages.entries)
+            if (entry.value.any((row) => row.content.file != null)) entry.key,
+        ];
+    _fileIndex.clear();
+    for (final id in affected) {
+      _discardHistory(id);
+    }
+    for (final chat in chats.values) {
+      final last = chat.lastMessage;
+      if (last != null && last.content.file != null) {
+        chat.lastMessage = last.copyWith(content: last.content.withFile(null));
+      }
+    }
+    files.clear();
+  }
+
   void _discardHistory(int id) {
     for (final row in _messages[id] ?? const <TgMessage>[]) {
       if (_fileLocations.isEmpty) break;
-      _fileChanged(row, null);
+      _fileLocations.remove(row.content.file?.id);
     }
+    _fileIndex.replace(id, const []);
     _messages.remove(id);
     _pendingPreview.remove(id);
     _fullyLoaded.remove(id);
@@ -1764,6 +1803,7 @@ class TelegramClient extends ChangeNotifier {
     final oldId = before?.content.file?.id;
     final newId = after?.content.file?.id;
     if (oldId == newId) return;
+    _fileIndex.change(before?.chatId ?? after!.chatId, oldId, newId);
     if (oldId != null) _fileLocations.remove(oldId);
     if (newId != null) _fileLocations.remove(newId);
   }
@@ -1809,6 +1849,7 @@ class TelegramClient extends ChangeNotifier {
       );
     }
 
+    _fileRowsScanned = 0;
     final cached = _fileLocations[id];
     if (cached != null) {
       if (_locateFileRows(id, cached)) {
@@ -1822,7 +1863,12 @@ class TelegramClient extends ChangeNotifier {
 
     final locations = <_FileLocation>[];
     var overflow = false;
-    for (final rows in _messages.values) {
+    final candidates = _fileIndex.lookup(id);
+    final windows = candidates == null
+        ? _messages.values
+        : candidates.map((chat) => _messages[chat]).nonNulls;
+    for (final rows in windows) {
+      _fileRowsScanned += rows.length;
       for (var i = 0; i < rows.length; i++) {
         final row = rows[i];
         if (row.content.file?.id != id) continue;
@@ -2092,6 +2138,7 @@ class TelegramClient extends ChangeNotifier {
     if (!valid || (latest ? !hasTail : _needsLatest(id))) {
       _partialHistory[merged] = true;
     }
+    _fileIndex.replace(id, merged);
     _messages[id] = merged;
     for (final row in rows) {
       if (row.id >= (chat.lastMessage?.id ?? 0)) chat.lastMessage = row;
@@ -2553,11 +2600,16 @@ class TelegramClient extends ChangeNotifier {
     int chatId,
     int messageId,
     String text, {
+    TelegramSpoilerEdit? spoilerEdit,
     bool Function()? stillCurrent,
   }) async {
     final chat = chats[chatId];
     final message = visibleMessage(chatId, messageId);
-    if (chat == null || message == null || !chat.supportsEdit(message)) {
+    if (chat == null ||
+        message == null ||
+        !chat.supportsEdit(message) ||
+        !identical(message.content.spoilers, spoilerEdit?.source) ||
+        spoilerEdit != null && spoilerEdit.text != text) {
       throw StateError('Telegram edit unavailable.');
     }
     final caption = message.content.supportsCaption;
@@ -2573,7 +2625,8 @@ class TelegramClient extends ChangeNotifier {
           hasCurrentTarget(message) &&
           (stillCurrent?.call() ?? true),
       submit: () async {
-        final formatted = {'@type': 'formattedText', 'text': text};
+        final formatted =
+            spoilerEdit?.formatted ?? {'@type': 'formattedText', 'text': text};
         final result = await engine.send({
           '@type': caption ? 'editMessageCaption' : 'editMessageText',
           'chat_id': chatId,
@@ -2594,7 +2647,9 @@ class TelegramClient extends ChangeNotifier {
             updated.senderId != message.senderId ||
             updated.scheduled ||
             updated.content.kind != message.content.kind ||
-            updated.content.text != text) {
+            updated.content.originalText != text ||
+            !(spoilerEdit?.updated?.same(updated.content.spoilers) ??
+                updated.content.spoilers == null)) {
           throw StateError('Unexpected Telegram edit result.');
         }
       },
@@ -2931,7 +2986,9 @@ class TelegramClient extends ChangeNotifier {
     if (!identical(login, bridgeLogin)) {
       throw StateError('Telegram login changed.');
     }
-    return tdText(answer['text'], maxTelegramTextChars);
+    final translated = tdText(answer['text'], maxTelegramTextChars);
+    return TelegramSpoilers.parse(translated, answer['entities'])?.masked ??
+        translated;
   }
 
   /// The loaded history of [chatId] as JSON, for the user's own export.
@@ -2969,6 +3026,7 @@ class TelegramClient extends ChangeNotifier {
     unawaited(_draftChanges.close());
     _resetListPages();
     _fileLocations.clear();
+    _fileIndex.clear();
     _closed = true;
     _earlier?.close();
     _historyTurns.clear();
@@ -3133,7 +3191,7 @@ class TelegramEarlierHistory {
         characters = 0;
       }
       final content = row.content;
-      characters += content.text.length;
+      characters += content.originalText.length;
       if (row.id <= 0 ||
           row.scheduled ||
           row.sendState != TgSendState.sent ||

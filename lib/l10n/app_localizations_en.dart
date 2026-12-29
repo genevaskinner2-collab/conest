@@ -6543,6 +6543,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get telegramPollReadOnly => 'View only';
 
   @override
+  String get telegramFirstUnread => 'First unread message';
+
+  @override
+  String get telegramShowSpoiler => 'Show hidden text';
+
+  @override
+  String get telegramEditSpoiler => 'Edit message with spoilers';
+
+  @override
+  String get telegramVisibleText => 'Visible text';
+
+  @override
+  String get telegramHiddenText => 'Hidden text';
+
+  @override
   String get telegramComments => 'Comments';
 
   @override

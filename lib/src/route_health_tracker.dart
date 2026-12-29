@@ -205,6 +205,25 @@ class RouteHealthTracker {
     required int failureStreak,
   }) => PathStats.cooldownFor(_backoff(route), failureStreak);
 
+  /// Record a signed identity learned after a failed store without
+  /// reporting a success, replacing a newer result or moving its deadline.
+  void identifyFailure(PeerRouteHealth? prior, String instance) {
+    if (prior == null ||
+        prior.available ||
+        prior.relayInstanceId != null ||
+        !identical(prior, healthFor(prior.route))) {
+      return;
+    }
+    _health[prior.route.routeKey] = PeerRouteHealth(
+      route: prior.route,
+      available: false,
+      latency: prior.latency,
+      checkedAt: prior.checkedAt,
+      error: prior.error,
+      relayInstanceId: instance,
+    );
+  }
+
   void recordSuccess(
     PeerEndpoint route, {
     bool? fetch,

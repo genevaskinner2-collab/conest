@@ -28,7 +28,6 @@ class RouteStriper<R> {
   final int maxHedgesInFlight;
 
   static const _defaultPrior = 1024.0 * 1024; // 1 MB/s until measured.
-  static const _lateFor = Duration(minutes: 2);
   static const _minHedgeDelay = Duration(seconds: 3);
 
   final Map<R, _RouteState> _routes = {};
@@ -171,8 +170,23 @@ class RouteStriper<R> {
 
   /// A block on [route] was late, so it is not to be counted on for a
   /// while (it may have lost its path).
-  void noteLate(R route) {
-    _state(route).lateUntil = _now().add(_lateFor);
+  void noteLate(R route, {StripeLease<R>? lease}) {
+    if (lease != null &&
+        (lease._ended ||
+            !identical(lease._turn, _turn) ||
+            lease.route != route)) {
+      return;
+    }
+    final state = _state(route);
+    final now = _now();
+    final duration = BlockSchedule.feedback(
+      sequence: lease?._sequence ?? state.sequence + 1,
+      lastSuccess: state.lastSuccess,
+      sameRound: lease == null || lease._failureRound == state.failureRound,
+      deadline: true,
+      cooling: state.stats.coolingAt(now),
+    ).late;
+    if (duration != null) state.lateUntil = now.add(duration);
   }
 
   bool isLate(R route) => _state(route).lateUntil?.isAfter(_now()) == true;
@@ -289,17 +303,18 @@ class RouteStriper<R> {
     // make it rest longer.
     // A newer block may already have succeeded on this route while an
     // older timed-out send was draining. Keep the more recent proof.
-    if (lease._failureRound != state.failureRound ||
-        lease._sequence < state.lastSuccess) {
-      return;
-    }
     final now = _now();
-    if (state.stats.coolingAt(now)) {
-      // The round check above excludes the rest of the original window.
-      // This is a new request made after the failure had been observed.
+    final plan = BlockSchedule.feedback(
+      sequence: lease._sequence,
+      lastSuccess: state.lastSuccess,
+      sameRound: lease._failureRound == state.failureRound,
+      deadline: false,
+      cooling: state.stats.coolingAt(now),
+    );
+    if (plan.probeFailed) {
       state.failedProbeUntil = state.restingUntil;
-      return;
     }
+    if (!plan.rest) return;
     state.failureRound++;
     state.stats.recordFailure(
       now,
@@ -318,6 +333,7 @@ class RouteStriper<R> {
   void heardFrom(R route) {
     final state = _state(route);
     state.lateUntil = null;
+    state.lastSuccess = ++state.sequence;
     // Ends the rest and the failure streak, with no speed sample.
     state.stats.recordSuccess(_now());
   }
@@ -423,14 +439,9 @@ class RouteStriper<R> {
   }) async {
     final turn = _turn;
     bool current() => identical(turn, _turn) && stillActive();
-    Future<bool> attempt(
-      R route, {
-      bool hedge = false,
-      bool probe = false,
-    }) async {
-      final lease = begin(route, bytes, hedge: hedge, probing: probe);
+    Future<bool> attempt(StripeLease<R> lease) async {
       try {
-        final ok = await send(route);
+        final ok = await send(lease.route);
         if (!current()) {
           cancelled(lease);
         } else if (ok) {
@@ -454,14 +465,15 @@ class RouteStriper<R> {
       if (!current()) return false;
       final route = routes[i];
       final probing = unmeasured(route);
-      final primary = attempt(route);
+      final lease = begin(route, bytes);
+      final primary = attempt(lease);
       if (i + 1 == routes.length || !current()) return primary;
       final outcome = await _waitForPrimary(primary, hedgeDelay(route));
       if (outcome == true) return true;
       if (outcome == false) continue;
       if (!current()) return primary;
       // Even if hedging is disabled, a late LAN may release relay fallback.
-      noteLate(route);
+      noteLate(route, lease: lease);
       final backup = routes[i + 1];
       var probe = probing || unmeasured(backup);
       Duration? plan({required bool rechecked}) {
@@ -493,7 +505,7 @@ class RouteStriper<R> {
         if (await primary) return true;
         continue;
       }
-      final hedge = attempt(backup, hedge: true, probe: probe);
+      final hedge = attempt(begin(backup, bytes, hedge: true, probing: probe));
       final winner = Completer<bool>();
       var left = 2;
       void finished(bool ok) {

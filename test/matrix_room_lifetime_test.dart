@@ -51,6 +51,9 @@ class _Native extends FakeMatrixNative {
   bool reviewedLeave = false;
   bool roomMembers = false;
   bool recentHistory = false;
+  bool roomAlerts = false;
+  String alertMode = 'matrix';
+  int revision = 0;
   final memberSearches = <String>[];
   bool localDrafts = false;
   final draftWrites = <Map<String, Object?>>[];
@@ -85,6 +88,7 @@ class _Native extends FakeMatrixNative {
             localDrafts ||
             reviewedLeave ||
             recentHistory ||
+            roomAlerts ||
             roomMembers)) {
       ops.add(op);
       return {
@@ -95,6 +99,22 @@ class _Native extends FakeMatrixNative {
         if (reviewedLeave) 'reviewedLeave': 1,
         if (roomMembers) 'roomMembers': 1,
         if (recentHistory) 'recentHistory': 1,
+        if (roomAlerts) 'notifications': 1,
+        if (roomAlerts) 'roomAlerts': 1,
+      };
+    }
+    if (op == 'room_alerts' || op == 'set_room_alerts') {
+      ops.add(op);
+      if (op == 'set_room_alerts') {
+        alertMode = parameters['choice'] as String;
+        revision++;
+      }
+      return {
+        'owner': '@alice:fake.test',
+        'roomId': parameters['roomId'],
+        'membership': r'$join',
+        'mode': alertMode,
+        'revision': revision,
       };
     }
     if (op == 'recent_history') {
@@ -173,6 +193,9 @@ Future<MatrixClientService> _client(_Native native) async {
     api: native,
     store: () async => (path: '/store', passphrase: 'fixture'),
     onSession: (_) async {},
+    notificationsAllowed: native.roomAlerts ? () => true : null,
+    showNotification: native.roomAlerts ? (_, _, _) async {} : null,
+    dismissNotification: native.roomAlerts ? (_) async {} : null,
   );
   addTearDown(client.dispose);
   await _login(client);
@@ -361,6 +384,51 @@ void main() {
         findsOneWidget,
       );
       expect(native.reads, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Matrix room alert changes require a current membership and explicit save',
+    (tester) async {
+      final native = _Native()..roomAlerts = true;
+      final client = await _client(native);
+      await _show(tester, client);
+      Finder key(String value) => find.byKey(ValueKey(value));
+      Future<void> open() async {
+        await tester.tap(key('matrix-room-details'));
+        await tester.pumpAndSettle();
+        await tester.tap(key('matrix-alerts'));
+        await tester.pumpAndSettle();
+      }
+
+      await open();
+      expect(find.textContaining('Matrix alerts are off'), findsOneWidget);
+      await tester.tap(key('matrix-alert-muted'));
+      await tester.pumpAndSettle();
+      expect(native.alertMode, 'matrix');
+      await tester.tap(key('matrix-alert-save'));
+      await tester.pumpAndSettle();
+      expect(native.alertMode, 'muted');
+      expect(native.revision, 1);
+      expect(client.notificationsEnabled, isFalse);
+      await open();
+      expect(
+        tester.widget<ChoiceChip>(key('matrix-alert-muted')).selected,
+        isTrue,
+      );
+      await tester.tap(key('matrix-alert-matrix'));
+      await tester.pumpAndSettle();
+      final stale = tester
+          .widget<FilledButton>(key('matrix-alert-save'))
+          .onPressed!;
+      native.rooms = [_other];
+      await client.refreshRooms();
+      await tester.pumpAndSettle();
+      stale();
+      await tester.pumpAndSettle();
+      expect(native.revision, 1);
+      expect(key('matrix-alert-save'), findsNothing);
+      expect(tester.takeException(), isNull);
     },
   );
 

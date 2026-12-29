@@ -1,15 +1,16 @@
+import 'dart:collection';
+
+import 'conversation_heartbeat_plan.dart';
 import 'models.dart';
 
-/// Length of time `lastTwoWaySuccessAt` keeps a contact in the
-/// [ContactReachabilityState.online] band.
-const Duration kOnlineReachabilityWindow = Duration(minutes: 2);
-
-/// `lastAnySignalAt` keeps a contact in the [seenRecently] band for this long.
-const Duration kSeenRecentlyReachabilityWindow = Duration(minutes: 10);
-
-/// `lastTwoWaySuccessAt` keeps a contact in the [known] band for this long
-/// (the fallback below `online`/`seenRecently`).
-const Duration kKnownReachabilityWindow = Duration(hours: 24);
+export 'conversation_heartbeat_plan.dart'
+    show
+        HeartbeatPlan,
+        ProfileRefresh,
+        profileRefresh,
+        kOnlineReachabilityWindow,
+        kSeenRecentlyReachabilityWindow,
+        kKnownReachabilityWindow;
 
 /// Per-contact reachability state machine. Reads and writes go through the
 /// snapshot callbacks the controller supplies, so the source of truth still
@@ -28,13 +29,34 @@ class ReachabilityTracker {
   final void Function(List<ContactReachabilityRecord>) _recordsUpdater;
   final DateTime Function() _nowProvider;
 
+  // A restored, staged or caller-owned list may change under us. Cache
+  // positions only for immutable pages produced by this tracker.
+  final _indexes = Expando<Map<String, int>>();
+  Map<String, int> _positions(_ReachabilityPages rows) => _indexes[rows] ??= {
+    for (var i = rows.length - 1; i >= 0; i--) rows[i].deviceId: i,
+  };
   ContactReachabilityRecord? recordByDeviceId(String deviceId) {
-    for (final record in _recordsProvider()) {
-      if (record.deviceId == deviceId) {
-        return record;
-      }
+    final rows = _recordsProvider();
+    if (rows is _ReachabilityPages) {
+      final position = _positions(rows)[deviceId];
+      return position == null ? null : rows[position];
+    }
+    for (final record in rows) {
+      if (record.deviceId == deviceId) return record;
     }
     return null;
+  }
+
+  /// A synchronous pass can share a single index for caller-owned input.
+  /// The caller must drop it before waiting for a send or updating a row.
+  ContactReachabilityRecord? Function(String) synchronousLookup() {
+    final rows = _recordsProvider();
+    if (rows is _ReachabilityPages || rows.length <= 8) return recordByDeviceId;
+    final byId = <String, ContactReachabilityRecord>{};
+    for (final row in rows) {
+      byId.putIfAbsent(row.deviceId, () => row);
+    }
+    return (id) => byId[id];
   }
 
   ContactReachabilityState stateFor(String deviceId, {DateTime? now}) =>
@@ -47,29 +69,19 @@ class ReachabilityTracker {
     if (record == null) {
       return ContactReachabilityState.unknown;
     }
-    final currentTime = (now ?? _nowProvider()).toUtc();
-    final lastTwoWaySuccessAt = record.lastTwoWaySuccessAt;
-    if (lastTwoWaySuccessAt != null &&
-        currentTime.difference(lastTwoWaySuccessAt) <=
-            kOnlineReachabilityWindow) {
-      return ContactReachabilityState.online;
-    }
-    // "Seen recently" must reflect a real encrypted exchange, not just a
-    // successful route probe. lastAvailablePathAt is still recorded for
-    // diagnostics and contributes to the "known" fallback below, but it does
-    // not by itself promote the visible chip.
-    final recentObservation = record.lastAnySignalAt;
-    if (recentObservation != null &&
-        currentTime.difference(recentObservation) <=
-            kSeenRecentlyReachabilityWindow) {
-      return ContactReachabilityState.seenRecently;
-    }
-    if (lastTwoWaySuccessAt != null &&
-        currentTime.difference(lastTwoWaySuccessAt) <=
-            kKnownReachabilityWindow) {
-      return ContactReachabilityState.known;
-    }
-    return ContactReachabilityState.unknown;
+    final at = (now ?? _nowProvider()).microsecondsSinceEpoch;
+    final success = record.lastTwoWaySuccessAt;
+    final signal = record.lastAnySignalAt;
+    // A successful network path alone never promotes a visible contact.
+    return switch (peerPresence(
+      success: success == null ? null : at - success.microsecondsSinceEpoch,
+      signal: signal == null ? null : at - signal.microsecondsSinceEpoch,
+    )) {
+      PeerPresence.online => ContactReachabilityState.online,
+      PeerPresence.seenRecently => ContactReachabilityState.seenRecently,
+      PeerPresence.known => ContactReachabilityState.known,
+      PeerPresence.unknown => ContactReachabilityState.unknown,
+    };
   }
 
   void noteAnySignal(String deviceId, {DateTime? at}) {
@@ -120,39 +132,114 @@ class ReachabilityTracker {
     _upsert(deviceId, (current) => current.copyWith(lastFailureAt: timestamp));
   }
 
-  /// Ensures a record exists for [deviceId] without modifying any timestamps.
-  /// Used when adding/repairing a contact to avoid a later state lookup
-  /// returning [ContactReachabilityState.unknown] just because no record
-  /// has been written.
-  void ensure(String deviceId) {
-    final records = _recordsProvider();
-    if (records.any((record) => record.deviceId == deviceId)) return;
-    _recordsUpdater([...records, ContactReachabilityRecord(deviceId: deviceId)]);
+  void noteProbeReply(
+    String deviceId, {
+    required bool heartbeat,
+    required DateTime at,
+  }) {
+    final timestamp = at.toUtc();
+    _upsert(
+      deviceId,
+      (row) => row.copyWith(
+        lastTwoWaySuccessAt: timestamp,
+        lastAnySignalAt: timestamp,
+        lastHeartbeatReplyAt: heartbeat ? timestamp : null,
+      ),
+    );
   }
 
+  /// Ensure a record exists without changing timestamps or list identity
+  /// for a device already present.
+  void ensure(String deviceId) => _upsert(deviceId, null);
+
   void remove(String deviceId) {
-    final records = _recordsProvider()
-        .where((record) => record.deviceId != deviceId)
+    final rows = _recordsProvider();
+    final retained = rows
+        .where((row) => row.deviceId != deviceId)
         .toList(growable: false);
-    _recordsUpdater(records);
+    if (retained.length != rows.length) _recordsUpdater(retained);
   }
 
   void _upsert(
     String deviceId,
-    ContactReachabilityRecord Function(ContactReachabilityRecord current)
+    ContactReachabilityRecord Function(ContactReachabilityRecord current)?
     update,
   ) {
-    final current =
-        recordByDeviceId(deviceId) ??
-        ContactReachabilityRecord(deviceId: deviceId);
-    final updated = update(current);
-    final records = List<ContactReachabilityRecord>.from(_recordsProvider());
-    final index = records.indexWhere((record) => record.deviceId == deviceId);
-    if (index == -1) {
-      records.add(updated);
-    } else {
-      records[index] = updated;
+    final previous = _recordsProvider();
+    if (previous is! _ReachabilityPages &&
+        previous.length < _ReachabilityPages.width) {
+      final index = previous.indexWhere((row) => row.deviceId == deviceId);
+      if (index >= 0 && update == null) return;
+      final rows = List<ContactReachabilityRecord>.of(previous);
+      if (index < 0) {
+        final row = ContactReachabilityRecord(deviceId: deviceId);
+        rows.add(update?.call(row) ?? row);
+      } else {
+        rows[index] = update!(rows[index]);
+      }
+      _recordsUpdater(rows);
+      return;
     }
-    _recordsUpdater(records);
+    final rows = previous is _ReachabilityPages
+        ? previous
+        : _ReachabilityPages.copy(previous);
+    final positions = _positions(rows);
+    final index = positions[deviceId];
+    if (index != null && update == null) return;
+    final row = index == null
+        ? ContactReachabilityRecord(deviceId: deviceId)
+        : rows[index];
+    final next = rows.patch(index ?? rows.length, update?.call(row) ?? row);
+    // Transfer the index to the successor. A rollback to old pages will
+    // rebuild their index. No page or prior snapshot holds this mutable map.
+    _indexes[rows] = null;
+    if (index == null) positions[deviceId] = rows.length;
+    _indexes[next] = positions;
+    _recordsUpdater(next);
   }
+}
+
+typedef _Page = List<ContactReachabilityRecord>;
+
+final class _ReachabilityPages extends ListBase<ContactReachabilityRecord> {
+  static const width = 64;
+  final List<_Page> _pages;
+  @override
+  final int length;
+
+  _ReachabilityPages._(this._pages, this.length);
+  factory _ReachabilityPages.copy(_Page input) {
+    final pages = <_Page>[];
+    for (var i = 0; i < input.length; i += width) {
+      final n = input.length - i < width ? input.length - i : width;
+      pages.add(List.generate(n, (j) => input[i + j], growable: false));
+    }
+    return _ReachabilityPages._(pages, input.length);
+  }
+
+  _ReachabilityPages patch(int index, ContactReachabilityRecord row) {
+    final pages = List<_Page>.of(_pages);
+    final i = index ~/ width;
+    if (i == pages.length) {
+      pages.add([row]);
+    } else if (index == length) {
+      pages[i] = [...pages[i], row];
+    } else {
+      pages[i] = List.of(pages[i], growable: false)..[index % width] = row;
+    }
+    return _ReachabilityPages._(pages, index == length ? length + 1 : length);
+  }
+
+  @override
+  ContactReachabilityRecord operator [](int index) {
+    RangeError.checkValidIndex(index, this);
+    return _pages[index ~/ width][index % width];
+  }
+
+  @override
+  set length(int value) =>
+      throw UnsupportedError('Immutable reachability records.');
+  @override
+  void operator []=(int index, ContactReachabilityRecord row) =>
+      throw UnsupportedError('Immutable reachability records.');
 }

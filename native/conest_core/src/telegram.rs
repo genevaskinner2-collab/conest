@@ -1,6 +1,6 @@
 //! Selection and literal filter policies for one TDLib login. Inputs are
-//! borrowed per call. No message content or account data is retained.
-use std::collections::BTreeSet;
+//! borrowed per call. The file lookup holds numeric hints for one login.
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_CONTACTS: usize = 256;
 pub const CONTACT_PAGE: usize = 24;
@@ -107,6 +107,22 @@ pub fn cursor(before: i64, continuation: Option<i64>, ids: &[i64]) -> Option<(bo
 /// chat, message, and hidden/expiring/non-final flags. No adjacent message
 /// may stand in for a missing or hidden anchor. The mask indexes raw slots.
 pub fn context(chat: i64, anchor: i64, rows: &[[i64; 3]]) -> Option<(u32, usize)> {
+    context_window(chat, anchor, rows, false)
+}
+
+/// Focus the first incoming row after the confirmed, visible inbox marker.
+/// In this mode bit 3 indicates an outgoing row. Never skip a concealed
+/// first incoming message and present a later message as the boundary.
+pub fn unread_context(chat: i64, marker: i64, rows: &[[i64; 3]]) -> Option<(u32, usize)> {
+    context_window(chat, marker, rows, true)
+}
+
+fn context_window(
+    chat: i64,
+    anchor: i64,
+    rows: &[[i64; 3]],
+    first_unread: bool,
+) -> Option<(u32, usize)> {
     if chat == 0
         || !(-MAX_USER..=MAX_USER).contains(&chat)
         || !(1..=MAX_USER).contains(&anchor)
@@ -117,22 +133,136 @@ pub fn context(chat: i64, anchor: i64, rows: &[[i64; 3]]) -> Option<(u32, usize)
     let mut previous = MAX_USER + 1;
     let mut found = None;
     let mut visible = 0u32;
+    let allowed = if first_unread { 15 } else { 7 };
     for (i, &[peer, id, flags]) in rows.iter().enumerate() {
-        if peer != chat || id <= 0 || id >= previous || !(0..=7).contains(&flags) {
+        if peer != chat || id <= 0 || id >= previous || !(0..=allowed).contains(&flags) {
             return None;
         }
         previous = id;
-        if flags == 0 {
+        if flags & 7 == 0 {
             visible |= 1 << i;
             if id == anchor && i <= 15 {
                 found = Some(i);
             }
         }
     }
-    Some((visible, found?))
+    let boundary = found?;
+    let focus = if first_unread {
+        rows[..boundary].iter().rposition(|row| row[2] & 8 == 0)?
+    } else {
+        boundary
+    };
+    (visible & (1 << focus) != 0).then_some((visible, focus))
 }
 
 pub const MAX_CHATS: usize = 3000;
+pub const FILE_CHATS: usize = MAX_CHATS + 8;
+
+/// TDLib offsets and lengths count UTF-16 code units. Validate every span
+/// before merging overlaps and touching runs. The caller conceals the
+/// whole message if any span is malformed, never a partial result.
+pub fn spoilers(text: &[u16], ranges: &mut [[u32; 2]]) -> Option<usize> {
+    if !(1..=20_000).contains(&text.len()) || !(1..=256).contains(&ranges.len()) {
+        return None;
+    }
+    let boundary = |at: usize| {
+        at == 0
+            || at == text.len()
+            || !((0xd800..=0xdbff).contains(&text[at - 1]) && (0xdc00..=0xdfff).contains(&text[at]))
+    };
+    for &[start, length] in ranges.iter() {
+        let end = start.checked_add(length)? as usize;
+        if length == 0 || end > text.len() || !boundary(start as usize) || !boundary(end) {
+            return None;
+        }
+    }
+    ranges.sort_unstable();
+    let mut count = 0;
+    for i in 0..ranges.len() {
+        let [start, length] = ranges[i];
+        if count > 0 {
+            let previous: &mut [u32; 2] = &mut ranges[count - 1];
+            if start <= previous[0] + previous[1] {
+                previous[1] = previous[1].max(start + length - previous[0]);
+                continue;
+            }
+        }
+        ranges[count] = [start, length];
+        count += 1;
+    }
+    Some(count)
+}
+
+/// File IDs in TDLib are 32-bit. A compact sorted window per chat retains
+/// duplicate references, including rows which have not yet joined a chat.
+/// Dart rechecks the full ID in every selected window, so a malformed legacy
+/// ID sharing low bits costs an extra candidate, never an incorrect update.
+#[derive(Default)]
+pub struct FileWindows(BTreeMap<i64, Vec<u32>>);
+
+impl FileWindows {
+    pub fn replace(&mut self, chat: i64, files: &[i64]) -> bool {
+        if files.is_empty() {
+            self.0.remove(&chat);
+            return true;
+        }
+        if files.len() > HISTORY_WINDOW
+            || (self.0.len() >= FILE_CHATS && !self.0.contains_key(&chat))
+        {
+            return false;
+        }
+        let mut ids = Vec::with_capacity(files.len().next_power_of_two());
+        ids.extend(files.iter().map(|&id| id as u32));
+        ids.sort_unstable();
+        self.0.insert(chat, ids);
+        true
+    }
+
+    pub fn change(&mut self, chat: i64, old: Option<i64>, new: Option<i64>) -> bool {
+        if let Some(old) = old {
+            let Some(ids) = self.0.get_mut(&chat) else {
+                return false;
+            };
+            let Ok(at) = ids.binary_search(&(old as u32)) else {
+                return false;
+            };
+            ids.remove(at);
+            if ids.is_empty() && new.is_none() {
+                self.0.remove(&chat);
+            }
+        }
+        if let Some(new) = new {
+            if self.0.len() >= FILE_CHATS && !self.0.contains_key(&chat) {
+                return false;
+            }
+            let ids = self.0.entry(chat).or_default();
+            // The live insertion precedes eviction of one oldest row.
+            if ids.len() > HISTORY_WINDOW {
+                return false;
+            }
+            let id = new as u32;
+            let at = ids.partition_point(|&v| v < id);
+            ids.insert(at, id);
+        }
+        true
+    }
+
+    /// None selects every file-bearing chat for login retirement. Reject a
+    /// short output before writing a partial list that could miss a transfer.
+    pub fn lookup(&self, file: Option<i64>, out: &mut [i64]) -> Option<usize> {
+        if out.len() < self.0.len() {
+            return None;
+        }
+        let mut count = 0;
+        for (&chat, ids) in &self.0 {
+            if file.is_none_or(|id| ids.binary_search(&(id as u32)).is_ok()) {
+                out[count] = chat;
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct DialogOrder {
@@ -1818,6 +1948,59 @@ mod dialog_tests {
     }
 
     #[test]
+    fn spoiler_ranges_merge_in_utf16_and_reject_split_emoji() {
+        let text: Vec<u16> = "a🪶b cdef".encode_utf16().collect();
+        let mut spans = [[6, 2], [3, 1], [5, 2], [1, 2], [6, 1]];
+        assert_eq!(spoilers(&text, &mut spans), Some(2));
+        assert_eq!(&spans[..2], &[[1, 3], [5, 3]]);
+        for invalid in [[1, 1], [2, 1], [3, 0], [8, 2], [u32::MAX, 1]] {
+            assert_eq!(spoilers(&text, &mut [[5, 2], invalid]), None);
+        }
+        assert_eq!(spoilers(&text, &mut [[1, 2]; 257]), None);
+    }
+
+    #[test]
+    fn file_hints_follow_duplicates_replacements_and_trim() {
+        let mut files = FileWindows::default();
+        let mut out = [0; 3];
+        assert!(files.replace(10, &[4, 1, 4, 3]));
+        assert!(files.change(-4, None, Some(4)));
+        assert!(files.change(10, Some(4), Some(7)));
+        assert_eq!(files.lookup(Some(4), &mut out), Some(2));
+        assert_eq!(&out[..2], &[-4, 10]);
+        assert_eq!(files.lookup(Some(4), &mut out[..1]), None);
+        assert!(files.change(10, Some(4), None));
+        assert_eq!(files.lookup(Some(4), &mut out), Some(1));
+        assert_eq!(out[0], -4);
+        assert!(files.change(-4, Some(4), None));
+        assert_eq!(files.lookup(None, &mut out), Some(1));
+        assert_eq!(out[0], 10);
+        assert!(!files.change(10, Some(4), None));
+        assert!(files.replace(10, &[38; HISTORY_WINDOW]));
+        assert!(files.change(10, None, Some(56)));
+        assert!(!files.change(10, None, Some(57)));
+        assert!(files.change(10, Some(38), None));
+        assert_eq!(files.lookup(Some(56), &mut out), Some(1));
+        assert!(files.replace(10, &[]));
+        assert_eq!(files.lookup(None, &mut out), Some(0));
+    }
+
+    #[test]
+    fn file_hints_bound_loaded_windows_and_never_omit_a_collision() {
+        let mut files = FileWindows::default();
+        let mut out = [0; FILE_CHATS];
+        for i in 0..FILE_CHATS {
+            assert!(files.replace(i as i64, &[i as i64, -1]));
+        }
+        assert!(!files.replace(-1, &[1]));
+        assert!(files.replace(10, &[1_i64 << 32 | 3]));
+        assert_eq!(files.lookup(Some(3), &mut out), Some(2));
+        assert_eq!(&out[..2], &[3, 10]);
+        assert_eq!(files.lookup(Some(7000), &mut out), Some(0));
+        assert_eq!(files.lookup(Some(-1), &mut out), Some(FILE_CHATS - 1));
+    }
+
+    #[test]
     fn context_never_substitutes_a_neighbor_for_a_missing_or_hidden_message() {
         let rows: [[i64; 3]; 31] = std::array::from_fn(|i| [-5, 50 - i as i64, 0]);
         assert_eq!(context(-5, 35, &rows), Some((0x7fff_ffff, 15)));
@@ -1839,6 +2022,30 @@ mod dialog_tests {
         hidden[0][2] = 2;
         hidden[30][2] = 5;
         assert_eq!(context(-5, 35, &hidden), Some((0x3fff_fffe, 15)));
+    }
+
+    #[test]
+    fn first_unread_context_validates_both_marker_and_incoming_message() {
+        let mut rows = [
+            [-5, 65, 1],
+            [-5, 59, 0],
+            [-5, 56, 0],
+            [-5, 50, 8],
+            [-5, 42, 0],
+            [-5, 36, 0],
+        ];
+        assert_eq!(unread_context(-5, 42, &rows), Some((62, 2)));
+        assert_eq!(unread_context(-5, 43, &rows), None);
+        assert_eq!(unread_context(-5, 50, &rows), Some((62, 2)));
+        assert_eq!(unread_context(-5, 42, &rows[3..]), None);
+        assert_eq!(context(-5, 42, &rows), None);
+        for bad in [1, 2, 4, 16, -1] {
+            rows[2][2] = bad;
+            assert_eq!(unread_context(-5, 42, &rows), None);
+        }
+        rows[2][2] = 0;
+        rows[4][2] = 1;
+        assert_eq!(unread_context(-5, 42, &rows), None);
     }
 
     #[test]

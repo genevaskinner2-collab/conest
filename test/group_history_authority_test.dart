@@ -22,14 +22,42 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
   final GroupHistoryJournal source;
   final attempts = <String>[];
   int eventReads = 0;
+  int? readLimit;
+  final eventPageSizes = <int>[];
+
+  @override
+  Future<bool> hasMutations() => source.hasMutations();
+
+  @override
+  Future<List<String>> mutatedSourceIds(List<(String, String)> sources) =>
+      source.mutatedSourceIds(sources);
+
   void Function()? afterEvents;
+
+  @override
+  Future<List<String>> searchIds(String query, {int limit = 50}) =>
+      source.searchIds(query, limit: limit);
 
   @override
   Future<List<GroupHistoryEvent>> readEvents(List<String> ids) async {
     eventReads++;
-    final events = await source.readEvents(ids);
+    eventPageSizes.add(ids.length);
+    final events = await source.readEvents(
+      ids.take(readLimit ?? ids.length).toList(),
+    );
     afterEvents?.call();
     return events;
+  }
+
+  void Function()? afterScheduledLookup;
+  @override
+  Future<GroupHistoryEvent?> scheduledAttachment(
+    String author,
+    String operationId,
+  ) async {
+    final result = await source.scheduledAttachment(author, operationId);
+    afterScheduledLookup?.call();
+    return result;
   }
 
   void Function(int)? afterPage;
@@ -62,14 +90,25 @@ class _FileJournal extends Fake implements GroupHistoryJournal {
   Future<GroupHistoryEvent?> sourceMessage(String author, String id) =>
       source.sourceMessage(author, id);
 
-  @override
-  Future<List<GroupHistoryEvent>> messageMutations(
-    GroupHistoryEvent original,
-  ) => source.messageMutations(original);
+  int? mutationLimit;
+  void Function()? afterMutationPage;
 
   @override
-  Future<List<GroupHistoryEvent>> targetMutations(String target) =>
-      source.targetMutations(target);
+  Future<({List<GroupHistoryEvent> events, String? next})> readMutationPage(
+    String target, {
+    GroupHistoryEvent? author,
+    String? afterEventId,
+    int limit = 32,
+  }) async {
+    final page = await source.readMutationPage(
+      target,
+      author: author,
+      afterEventId: afterEventId,
+      limit: mutationLimit ?? limit,
+    );
+    afterMutationPage?.call();
+    return page;
+  }
 
   @override
   Future<List<GroupHistoryEvent>> readPage({
@@ -341,13 +380,11 @@ void main() {
         final sent = await publish();
         expect(journal.attempts, [sent.eventId]);
 
-        journal.afterPage = (limit) {
-          if (limit == 128) active = false;
-        };
+        journal.afterScheduledLookup = () => active = false;
         await expectLater(publish(), throwsStateError);
         expect(active, isFalse);
         active = true;
-        journal.afterPage = null;
+        journal.afterScheduledLookup = null;
         expect((await publish()).eventId, sent.eventId);
         expect(journal.attempts, [sent.eventId]);
       },
@@ -578,6 +615,56 @@ void main() {
     }
 
     test(
+      'M29 mutation pages keep later deletion and stop on a changed view',
+      () async {
+        final message = outgoing();
+        await coordinator.recordOutgoing(groupRecord, message);
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        )..mutationLimit = 1;
+        final shown = <String>[];
+        final restored = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, row) => shown.add(row.deleted ? 'deleted' : row.body),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(restored.close);
+        await restored.mutateMessage(
+          groupRecord,
+          message,
+          delete: false,
+          body: 'revised',
+        );
+        await restored.mutateMessage(groupRecord, message, delete: true);
+        shown.clear();
+        var reads = 0;
+        journal.afterMutationPage = () => reads++;
+        await restored.searchAndProject(fx.groupId, 'revised');
+        expect(reads, 2);
+        expect(shown, ['deleted']);
+        await expectLater(
+          restored.toggleReaction(groupRecord, message, emoji: '👍'),
+          throwsStateError,
+        );
+        expect(reads, 4);
+        expect(journal.attempts, hasLength(2));
+        shown.clear();
+        journal.afterMutationPage = () {
+          reads++;
+          liveView = _View(groupId: fx.groupId);
+        };
+        await restored.searchAndProject(fx.groupId, 'revised');
+        expect(reads, 5);
+        expect(shown, isEmpty);
+      },
+    );
+
+    test(
       'a stale message cannot receive a reaction after signed deletion',
       () async {
         final message = outgoing();
@@ -751,10 +838,80 @@ void main() {
     );
 
     test(
+      'M29 local restore repairs retained edits beyond a short head exactly once',
+      () async {
+        final journal =
+            _FileJournal(await coordinator.vault.openGroupHistory(fx.groupId))
+              ..readLimit = 2
+              ..conversationLimit = 1;
+        final retained = <ChatMessage>[];
+        for (var i = 0; i < 4; i++) {
+          final row = await fx.sign(
+            author: carol,
+            membershipId: joined.id,
+            kind: GroupEventKind.message,
+            payload: {
+              'messageId': 'original-$i',
+              'body': 'old',
+              'createdAt': fixtureEpoch.toIso8601String(),
+            },
+          );
+          await journal.source.append(row);
+          retained.add(
+            ChatMessage(
+              id: 'original-$i',
+              conversationId: fx.groupId,
+              senderDeviceId: carol.id,
+              recipientDeviceId: fx.groupId,
+              body: 'old',
+              outbound: false,
+              state: DeliveryState.delivered,
+              createdAt: fixtureEpoch,
+            ),
+          );
+          await journal.source.append(
+            await fx.sign(
+              author: carol,
+              membershipId: joined.id,
+              kind: i == 2 ? GroupEventKind.deletion : GroupEventKind.edit,
+              payload: {
+                if (i != 2) 'body': 'edited-$i',
+                'changedAt': fixtureEpoch.toUtc().toIso8601String(),
+                'targetEventId': row.eventId,
+              },
+            ),
+          );
+        }
+        final shown = <String>[];
+        final restored = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, row) => shown.add(row.deleted ? 'deleted' : row.body),
+          retainedMessages: (_) => retained,
+        );
+        addTearDown(restored.close);
+        await restored.restoreCurrentProjection(fx.groupId);
+        expect(shown, ['edited-3', 'edited-0', 'edited-1', 'deleted']);
+        expect(journal.eventPageSizes, [3, 1]);
+        shown.clear();
+        journal.afterEvents = () => liveView = _View(groupId: fx.groupId);
+        await restored.restoreCurrentProjection(fx.groupId);
+        expect(shown, ['edited-3']);
+        expect(journal.eventPageSizes, [3, 1, 3]);
+      },
+    );
+
+    test(
       'M29 reconnect retires a pull before its first network request',
       () async {
+        final connection = coordinator.connectionRevision;
         final old = coordinator.synchronize(fx.groupId, carol.id);
         coordinator.onConnectivityChanged();
+        expect(coordinator.connectionRevision, isNot(same(connection)));
         await expectLater(old, throwsStateError);
         expect(coordinator.activePull(fx.groupId, carol.id), isNull);
         final journal = await coordinator.vault.openGroupHistory(fx.groupId);
@@ -870,6 +1027,55 @@ void main() {
           await coordinator.hasNewerThanHeld(fx.groupId, {carol.id: 0}),
           isTrue,
         );
+      },
+    );
+
+    test(
+      'M29 group search resumes short reads and retires a superseded query',
+      () async {
+        final journal = _FileJournal(
+          await coordinator.vault.openGroupHistory(fx.groupId),
+        )..readLimit = 1;
+        final rows = <GroupHistoryEvent>[];
+        for (var i = 1; i <= 3; i++) {
+          final message = await fx.sign(
+            author: carol,
+            membershipId: joined.id,
+            kind: GroupEventKind.message,
+            payload: {
+              'body': 'meeting place $i',
+              'messageId': 'meeting-$i',
+              'createdAt': fixtureEpoch.toIso8601String(),
+            },
+          );
+          await journal.source.append(message);
+          rows.add(message);
+        }
+        final shown = <String>[];
+        final restored = GroupHistoryCoordinator(
+          vault: _FileVault(journal),
+          identity: () => me,
+          group: (_) => groupRecord,
+          lists: fx.lists,
+          viewFor: (_) => liveView,
+          send: (_, _, _) async => fail('Unexpected network'),
+          onMessage: (_, projection) => shown.add(projection.original.eventId),
+          onAttachment: (_, event, _) => shown.add(event.eventId),
+          retainedMessages: (_) => const [],
+        );
+        addTearDown(restored.close);
+        await restored.searchAndProject(fx.groupId, 'meeting');
+        expect(shown, rows.reversed.map((row) => row.eventId));
+        expect(journal.eventReads, 3);
+        shown.clear();
+        Future<void>? next;
+        journal.afterEvents = () {
+          journal.afterEvents = null;
+          next = restored.searchAndProject(fx.groupId, 'photo');
+        };
+        await restored.searchAndProject(fx.groupId, 'meeting');
+        await next;
+        expect(shown, [attachment.eventId]);
       },
     );
 

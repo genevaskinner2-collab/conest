@@ -6537,6 +6537,21 @@ class AppLocalizationsId extends AppLocalizations {
   String get telegramPollReadOnly => 'Hanya lihat';
 
   @override
+  String get telegramFirstUnread => 'Pesan pertama yang belum dibaca';
+
+  @override
+  String get telegramShowSpoiler => 'Tampilkan teks tersembunyi';
+
+  @override
+  String get telegramEditSpoiler => 'Edit pesan dengan spoiler';
+
+  @override
+  String get telegramVisibleText => 'Teks yang terlihat';
+
+  @override
+  String get telegramHiddenText => 'Teks tersembunyi';
+
+  @override
   String get telegramComments => 'Komentar';
 
   @override

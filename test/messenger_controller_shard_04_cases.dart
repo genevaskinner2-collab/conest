@@ -5961,8 +5961,13 @@ void registerMessengerControllerShard04() {
       );
 
       final contact = controller.contacts.single;
+      relayClient.inspectHealthAttempts.clear();
       relayClient.storeAttempts.clear();
       await controller.sendMessage(contact: contact, body: 'same relay alias');
+      final aliasProbes = relayClient.inspectHealthAttempts.where(
+        (key) => key.endsWith('://192.168.3.9:7667'),
+      );
+      expect(aliasProbes.toSet(), hasLength(aliasProbes.length));
 
       expect(
         relayClient.storeAttempts,
@@ -6675,6 +6680,95 @@ void registerMessengerControllerShard04() {
       expect(blackholedAckCount, 1);
     },
   );
+
+  test('a late or mismatched echo cannot consume a heartbeat', () async {
+    var now = DateTime.utc(2026, 7, 13, 12);
+    String? capture;
+    final held = <RelayEnvelope>[];
+    final relay = _FakeRelayClient(
+      shouldBlackholeStore: (_, _, _, _, packet) {
+        if (packet.senderDeviceId != capture || packet.kind != 'route_update') {
+          return false;
+        }
+        held.add(packet);
+        return true;
+      },
+    );
+    Future<MessengerController> member(String name) async {
+      final member = await _createController(
+        relayClient: relay,
+        displayName: name,
+        nowProvider: () => now,
+      );
+      addTearDown(member.dispose);
+      return member;
+    }
+
+    final alice = await member('Alice');
+    final bob = await member('Bob');
+    await _pairControllers(alice, bob);
+    final id = bob.identity!.deviceId;
+    final target = bob.contacts.single;
+    final peer = CryptoService(identityProvider: () => bob.identity!);
+    final invite = (await bob.buildInvite()).encodePayload();
+    DateTime? lastReply() =>
+        alice.reachabilityRecordFor(id)?.lastHeartbeatReplyAt;
+    final before = lastReply();
+    now = now.add(const Duration(hours: 1));
+    capture = alice.identity!.deviceId;
+    await alice.runHeartbeatPassNow();
+    capture = null;
+    final requests = <Map<String, dynamic>>[];
+    for (final envelope in held) {
+      final body =
+          jsonDecode(
+                await peer.decryptMessage(contact: target, envelope: envelope),
+              )
+              as Map<String, dynamic>;
+      if (body['reason'] == 'heartbeat' && body['requestReply'] == true) {
+        requests.add(body);
+      }
+    }
+    final probe = requests.last;
+    var serial = 0;
+    Future<void> reply(String reason, Object? sentAt) async {
+      final answer = await peer.encryptPayloadEnvelope(
+        kind: 'route_update',
+        messageId: 'test-route-${serial++}',
+        conversationId: 'route-update-${target.deviceId}',
+        senderAccountId: bob.identity!.accountId,
+        senderDeviceId: id,
+        recipientDeviceId: target.deviceId,
+        contact: target,
+        plaintext: jsonEncode({
+          'invitePayload': invite,
+          'reason': reason,
+          'probeId': probe['probeId'],
+          'sentAt': sentAt,
+        }),
+        createdAt: now,
+      );
+      await alice.processEnvelopesForTesting([
+        answer,
+      ], failOnProcessingError: true);
+    }
+
+    await reply('chat_resume', probe['sentAt']);
+    await reply(
+      'heartbeat',
+      now.subtract(const Duration(minutes: 1)).toIso8601String(),
+    );
+    await reply('heartbeat', 'bad-date');
+    expect(lastReply(), before);
+    await reply('heartbeat', probe['sentAt']);
+    expect(lastReply(), now);
+    now = now.add(const Duration(seconds: 1));
+    await reply('heartbeat', probe['sentAt']);
+    expect(lastReply(), now.subtract(const Duration(seconds: 1)));
+    await alice.removeContact(id, notifyPeer: false);
+    await reply('heartbeat', probe['sentAt']);
+    expect(alice.contacts, isEmpty);
+  });
 
   test('heartbeat round-trip marks a contact online', () async {
     var now = DateTime.utc(2026, 7, 13, 12);

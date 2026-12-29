@@ -1302,3 +1302,307 @@ fn invitations_do_not_confer_approval_through_a_group_or_name_match() {
     assert_eq!(invitation(5, 1), None);
     assert_eq!(invitation(0, 1024), None);
 }
+
+/// Opening a v1 invitation is distinct from an authenticated profile.
+/// An explicit response belongs to its request. Ordinary authenticated
+/// traffic may still prove acceptance when simultaneous requests cross.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exchange {
+    Ignore,
+    Request,
+    Answer,
+    Profile,
+    Implied,
+    Accepted,
+    Declined,
+}
+
+pub fn exchange(response: u8, bits: u16) -> Option<Exchange> {
+    use Exchange::*;
+    if bits > 2047 || response > 2 {
+        return None;
+    }
+    let current = bits & 1 != 0;
+    let encrypted = bits & 2 != 0;
+    let known = bits & 4 != 0;
+    let pinned = bits & 8 != 0;
+    let blocked = bits & 16 != 0;
+    let waiting = bits & 32 != 0;
+    let closed = bits & 64 != 0;
+    let matched = bits & 128 != 0;
+    let retired = bits & 256 != 0;
+    let after_revival = bits & 512 != 0;
+    let replaced = bits & 1024 != 0;
+    Some(
+        if !current || blocked || retired || replaced || known && !pinned {
+            Ignore
+        } else if !encrypted {
+            if response != 0 {
+                Ignore
+            } else if !known || closed {
+                Request
+            } else {
+                Answer
+            }
+        } else if !known || response != 0 && !matched {
+            Ignore
+        } else if closed || !waiting || !after_revival {
+            Profile
+        } else {
+            match response {
+                1 => Accepted,
+                2 => Declined,
+                _ => Implied,
+            }
+        },
+    )
+}
+
+/// A decline must be encrypted but does not authorize disclosing the
+/// sender's account device list, addresses or private capabilities.
+pub fn exchange_fields(response: u8, known: bool, own: bool) -> Option<u8> {
+    if response > 2 || !known && response != 0 {
+        return None;
+    }
+    let private = known && response != 2;
+    let bare = response == 0;
+    let capabilities = private || (!own && bare);
+    Some(u8::from(private) | (u8::from(bare) << 1) | (u8::from(capabilities) << 2))
+}
+
+/// Compact pending requests in arrival order. Only another row from
+/// the same device may reuse an unexpired request id. The oldest request
+/// is displaced only when the live inbox is already full.
+pub fn pending_requests(count: u8, facts: u64) -> Option<u32> {
+    if count > 20 || facts >> (3 * count) != 0 {
+        return None;
+    }
+    let mut keep = 0u32;
+    for i in 0..count {
+        let row = (facts >> (3 * i)) & 7;
+        if row & 1 != 0 || row & 2 != 0 {
+            continue;
+        }
+        if row & 4 != 0 {
+            return None;
+        }
+        keep |= 1 << i;
+    }
+    if keep.count_ones() == 20 {
+        keep &= keep - 1;
+    }
+    Some(keep)
+}
+
+#[test]
+fn explicit_responses_cannot_retire_a_new_request_or_share_private_profiles() {
+    use Exchange::*;
+    let live = 1 | 2 | 4 | 8 | 32 | 128 | 512;
+    assert_eq!(exchange(1, live), Some(Accepted));
+    assert_eq!(exchange(2, live), Some(Declined));
+    assert_eq!(exchange(1, live ^ 128), Some(Ignore));
+    assert_eq!(exchange(2, live ^ 128), Some(Ignore));
+    assert_eq!(exchange(0, live ^ 128), Some(Implied));
+    assert_eq!(exchange(0, live ^ 2), Some(Answer));
+    assert_eq!(exchange(0, 1), Some(Request));
+    assert_eq!(exchange(0, 1 | 4 | 8 | 64), Some(Request));
+    assert_eq!(exchange(1, live | 256), Some(Ignore));
+    assert_eq!(exchange(1, live | 64), Some(Profile));
+    assert_eq!(exchange_fields(2, true, false), Some(0));
+    assert_eq!(exchange_fields(1, true, false), Some(5));
+    assert_eq!(exchange_fields(0, false, true), Some(2));
+    assert_eq!(exchange_fields(0, true, true), Some(7));
+    assert_eq!(exchange_fields(1, false, true), None);
+    assert_eq!(pending_requests(20, 0), Some(0x000f_fffe));
+    assert_eq!(pending_requests(3, 1 | (6 << 3)), Some(4));
+    assert_eq!(pending_requests(1, 4), None);
+    assert_eq!(pending_requests(21, 0), None);
+}
+
+/// A route update may refresh an authenticated profile without proving a
+/// round trip. A cable reply is stronger, requiring the original live probe
+/// and explicit confirmation of the probed address before learning ports.
+pub fn route_update(flags: u16) -> Option<u8> {
+    if flags > 2047 {
+        return None;
+    }
+    let current = flags & 1 != 0;
+    let request = flags & 2 != 0;
+    let tagged = flags & 4 != 0;
+    let pending = flags & 8 != 0;
+    let matched = flags & 16 != 0;
+    let cable = flags & 32 != 0;
+    let awaiting = flags & 64 != 0;
+    let proved = flags & 128 != 0;
+    let live = flags & 256 != 0;
+    let heartbeat = flags & 512 != 0;
+    let cable_pending = flags & 1024 != 0;
+    let echo = tagged && !request;
+    let correlated = echo && pending && matched;
+    if !current
+        || echo && pending && !matched
+        || !request
+            && (cable || cable_pending)
+            && !(cable && cable_pending && correlated && awaiting)
+    {
+        return Some(0);
+    }
+    let proof = correlated && cable && proved;
+    Some(
+        1 | (u8::from(request) << 1)
+            | (u8::from(live && !echo) << 2)
+            | (u8::from(correlated) << 3)
+            | (u8::from(proof) << 4)
+            | (u8::from(correlated && heartbeat) << 5)
+            | (u8::from(!cable || request || proof) << 6),
+    )
+}
+
+/// Resolve a verified invite against pinned keys and the highest accepted
+/// feature version. A compatible copy cannot withdraw newer capabilities.
+pub fn profile_update(flags: u16, current: i64, incoming: i64) -> Option<u8> {
+    if flags > 511 {
+        return None;
+    }
+    let allowed = flags & 1 != 0;
+    let identity = flags & 2 != 0;
+    let pinned = flags & 4 != 0;
+    let signed = flags & 8 != 0;
+    let verified = flags & 16 != 0;
+    let advertised = flags & 32 != 0;
+    let changed = flags & 64 != 0;
+    let features_changed = flags & 128 != 0;
+    let bio = flags & 256 != 0;
+    if !allowed || !identity {
+        return Some(0);
+    }
+    if !pinned {
+        return Some(1);
+    }
+    let verify = signed && !verified;
+    let take = advertised && incoming >= current;
+    if !(changed || verify || take && (features_changed || current != incoming)) {
+        return Some(2);
+    }
+    Some(3 | (u8::from(take) << 2) | (u8::from(verify) << 3) | (u8::from(bio) << 4))
+}
+
+#[test]
+fn route_acknowledgement_and_profile_refresh_have_independent_authority() {
+    // An unsolicited echo carries no clock sample or route confirmation.
+    assert_eq!(route_update(1 | 4 | 256), Some(65));
+    assert_eq!(route_update(1 | 2 | 4 | 256), Some(71));
+    let echo = 1 | 4 | 8 | 16;
+    assert_eq!(route_update(echo | 512), Some(105));
+    let cable = echo | 32 | 64 | 128 | 1024;
+    assert_eq!(route_update(cable), Some(89));
+    assert_eq!(route_update(cable ^ 128), Some(9));
+    for bit in [1, 4, 8, 16, 32, 64, 1024] {
+        assert_eq!(route_update(cable ^ bit), Some(0));
+    }
+    assert_eq!(profile_update(3, 0, 0), Some(1));
+    assert_eq!(profile_update(7 | 8, 0, 0), Some(11));
+    assert_eq!(profile_update(7 | 32 | 128, 2, 1), Some(2));
+    assert_eq!(profile_update(7 | 32 | 128 | 256, 2, 2), Some(23));
+    assert_eq!(profile_update(7 | 32, 1, 2), Some(7));
+}
+
+/// Automatic polls, explicit diagnostics and a resumed chat have distinct
+/// boundaries. A forced diagnostic still cannot send to a retired peer or
+/// start a second probe while a send is waiting for its route.
+pub fn heartbeat(flags: u16, interval: i64, success: i64, attempt: i64) -> Option<u8> {
+    if flags > 2047 || interval < 0 {
+        return None;
+    }
+    let cold = flags & 1 != 0;
+    let android = flags & 2 != 0;
+    let foreground = flags & 4 != 0;
+    let runtime = flags & 8 != 0;
+    let calls = flags & 16 != 0;
+    let sendable = flags & 32 != 0;
+    let busy = flags & 64 != 0;
+    let force = flags & 128 != 0;
+    let resume = flags & 256 != 0;
+    let automatic = !cold && (!android || foreground || runtime || calls);
+    let recent = flags & 512 != 0 && (success < interval || (resume && success == interval))
+        || flags & 1024 != 0 && attempt < interval;
+    let due = sendable && !busy && (force || (automatic && !recent));
+    Some(u8::from(automatic) | (u8::from(due) << 1))
+}
+
+/// A path by itself is not a two-way conversation. The caller reports
+/// only authenticated contact traffic and round trips, in microseconds.
+pub fn presence(flags: u8, success: i64, signal: i64) -> Option<u8> {
+    if flags > 3 {
+        return None;
+    }
+    const MINUTE: i64 = 60_000_000;
+    Some(if flags & 1 != 0 && success <= 2 * MINUTE {
+        0
+    } else if flags & 2 != 0 && signal <= 10 * MINUTE {
+        1
+    } else if flags & 1 != 0 && success <= 1440 * MINUTE {
+        2
+    } else {
+        3
+    })
+}
+
+/// A recently superseded carrier digest cannot suppress a capabilities
+/// refresh. The same unknown digest gets a longer cooldown.
+pub fn refresh(flags: u8, age: i64) -> Option<u8> {
+    if flags > 63 {
+        return None;
+    }
+    let sendable = flags & 1 != 0;
+    let carrier = flags & 2 != 0;
+    let superseded = flags & 4 != 0;
+    let capabilities = flags & 8 != 0;
+    let asked = flags & 16 != 0;
+    let repeated = flags & 32 != 0;
+    let minutes = if repeated { 360 } else { 10 };
+    Some(if !sendable || (asked && age < minutes * 60_000_000) {
+        0
+    } else if capabilities {
+        2
+    } else {
+        u8::from(carrier && !superseded)
+    })
+}
+
+#[test]
+fn periodic_heartbeat_and_resume_have_distinct_traffic_boundaries() {
+    let ready = 32 | 512 | 1024;
+    assert_eq!(heartbeat(ready, 90, 90, 90), Some(3));
+    assert_eq!(heartbeat(ready | 256, 90, 90, 90), Some(1));
+    assert_eq!(heartbeat(ready | 256, 90, 91, 90), Some(3));
+    assert_eq!(heartbeat(ready | 2, 90, 91, 90), Some(0));
+    for allowed in [4, 8, 16] {
+        assert_eq!(heartbeat(ready | 2 | allowed, 90, 91, 90), Some(3));
+        assert_eq!(heartbeat(ready | 3 | allowed, 90, 91, 90), Some(0));
+    }
+    assert_eq!(heartbeat(ready | 1 | 128, 90, 0, 0), Some(2));
+    assert_eq!(heartbeat(ready | 1 | 128 | 64, 90, 0, 0), Some(0));
+    assert_eq!(heartbeat(128, 0, 0, 0), Some(1));
+    assert_eq!(heartbeat(2048, 0, 0, 0), None);
+    assert_eq!(heartbeat(0, -1, 0, 0), None);
+}
+
+#[test]
+fn recent_traffic_and_profile_refresh_boundaries() {
+    const MINUTE: i64 = 60_000_000;
+    assert_eq!(presence(0, 0, 0), Some(3));
+    assert_eq!(presence(3, 2 * MINUTE, 0), Some(0));
+    assert_eq!(presence(3, 2 * MINUTE + 1, 10 * MINUTE), Some(1));
+    assert_eq!(presence(3, 1440 * MINUTE, 10 * MINUTE + 1), Some(2));
+    assert_eq!(presence(3, 1440 * MINUTE + 1, 10 * MINUTE + 1), Some(3));
+    assert_eq!(presence(4, 0, 0), None);
+    assert_eq!(refresh(3, 0), Some(1));
+    assert_eq!(refresh(7, 0), Some(0));
+    assert_eq!(refresh(15, 0), Some(2));
+    assert_eq!(refresh(19, 10 * MINUTE - 1), Some(0));
+    assert_eq!(refresh(19, 10 * MINUTE), Some(1));
+    assert_eq!(refresh(51, 360 * MINUTE - 1), Some(0));
+    assert_eq!(refresh(51, 360 * MINUTE), Some(1));
+    assert_eq!(refresh(64, 0), None);
+}

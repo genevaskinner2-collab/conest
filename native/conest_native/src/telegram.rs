@@ -1,4 +1,6 @@
-use conest_core::telegram::{MAX_CONTACTS, MAX_ROWS, Selection, directory, history};
+use conest_core::telegram::{
+    FILE_CHATS, FileWindows, HISTORY_WINDOW, MAX_CONTACTS, MAX_ROWS, Selection, directory, history,
+};
 
 fn packed(plan: Option<Selection>) -> i32 {
     plan.map_or(-1, |s| s.count as i32 | (i32::from(s.more) << 16))
@@ -92,6 +94,122 @@ pub unsafe extern "C" fn conest_telegram_cursor_v1(
         .map_or(-1, |(skip, next)| next | (i64::from(skip) << 53))
 }
 
+/// Validate and coalesce spoiler ranges in place. A negative result means
+/// the caller must conceal the entire text.
+///
+/// # Safety
+/// Caller provides a separate readable UTF-16 input and exclusive aligned
+/// range buffer of two initialized u32 values per span through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_spoilers_v1(
+    text: *const u16,
+    units: usize,
+    ranges: *mut u32,
+    count: usize,
+) -> i32 {
+    if !(1..=20_000).contains(&units)
+        || !(1..=256).contains(&count)
+        || text.is_null()
+        || !text.is_aligned()
+        || ranges.is_null()
+        || !ranges.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: bounded and aligned, disjoint buffers guaranteed by caller.
+    let text = unsafe { std::slice::from_raw_parts(text, units) };
+    let spans = unsafe { std::slice::from_raw_parts_mut(ranges.cast::<[u32; 2]>(), count) };
+    conest_core::telegram::spoilers(text, spans).map_or(-1, |n| n as i32)
+}
+
+/// Allocate one isolate-owned, login-local index.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_telegram_files_new_v1() -> *mut FileWindows {
+    Box::into_raw(Box::default())
+}
+
+/// # Safety
+/// Caller owns the only live handle, created by conest_telegram_files_new_v1.
+/// Never use the handle again after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_files_free_v1(handle: *mut FileWindows) {
+    if !handle.is_null() {
+        // SAFETY: sole owner surrenders the allocation.
+        unsafe { drop(Box::from_raw(handle)) };
+    }
+}
+
+/// A zero mode replaces all file IDs in one chat. Bits 0 and 1 designate
+/// an individual old and new ID, respectively. Unknown modes are rejected.
+///
+/// # Safety
+/// Caller holds the live index exclusively, with a separate readable
+/// aligned input of length rows for whole-window replacements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_files_replace_v1(
+    handle: *mut FileWindows,
+    chat: i64,
+    mode: u8,
+    old: i64,
+    new: i64,
+    input: *const i64,
+    rows: usize,
+) -> u8 {
+    if handle.is_null() || !handle.is_aligned() || mode > 3 || rows > HISTORY_WINDOW {
+        return 0;
+    }
+    // SAFETY: caller provides one live, exclusively borrowed index.
+    let index = unsafe { &mut *handle };
+    if mode != 0 {
+        return u8::from(
+            rows == 0
+                && index.change(
+                    chat,
+                    (mode & 1 != 0).then_some(old),
+                    (mode & 2 != 0).then_some(new),
+                ),
+        );
+    }
+    if rows == 0 {
+        return u8::from(index.replace(chat, &[]));
+    }
+    if input.is_null() || !input.is_aligned() {
+        return 0;
+    }
+    // SAFETY: checked count and alignment, caller guarantees readable input.
+    u8::from(index.replace(chat, unsafe { std::slice::from_raw_parts(input, rows) }))
+}
+
+/// Query a file ID, or select all file-bearing chats on login retirement.
+///
+/// # Safety
+/// Caller exclusively owns the index and a separate aligned output buffer
+/// of capacity i64 values throughout this synchronous lookup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_files_lookup_v1(
+    handle: *const FileWindows,
+    file: i64,
+    all: u8,
+    out: *mut i64,
+    capacity: usize,
+) -> i32 {
+    if handle.is_null()
+        || !handle.is_aligned()
+        || all > 1
+        || out.is_null()
+        || !out.is_aligned()
+        || !(1..=FILE_CHATS).contains(&capacity)
+    {
+        return -1;
+    }
+    // SAFETY: validated count and alignment, buffers disjoint by contract.
+    let index = unsafe { &*handle };
+    let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+    index
+        .lookup((all == 0).then_some(file), output)
+        .map_or(-1, |n| n as i32)
+}
+
 /// Return visible slots in the low word and the exact anchor in the high word.
 ///
 /// # Safety
@@ -109,6 +227,27 @@ pub unsafe extern "C" fn conest_telegram_context_v1(
     // SAFETY: bounded length and caller's valid triple array.
     let items = unsafe { std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows) };
     conest_core::telegram::context(chat, anchor, items)
+        .map_or(-1, |(visible, at)| i64::from(visible) | ((at as i64) << 32))
+}
+
+/// Return visible slots and the first incoming slot after the read marker.
+/// Each row is chat, message and suppression flags, with bit 3 for outgoing.
+///
+/// # Safety
+/// Caller provides an aligned array of three i64 values per row through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_unread_context_v1(
+    chat: i64,
+    marker: i64,
+    input: *const i64,
+    rows: usize,
+) -> i64 {
+    if !(1..=31).contains(&rows) || input.is_null() || !input.is_aligned() {
+        return -1;
+    }
+    // SAFETY: bounded length and caller's valid triple array.
+    let items = unsafe { std::slice::from_raw_parts(input.cast::<[i64; 3]>(), rows) };
+    conest_core::telegram::unread_context(chat, marker, items)
         .map_or(-1, |(visible, at)| i64::from(visible) | ((at as i64) << 32))
 }
 
@@ -819,6 +958,78 @@ mod tests {
     }
 
     #[test]
+    fn spoiler_normalization_checks_lengths_and_merges_in_place() {
+        let text = [65u16, 66, 67, 68];
+        let mut ranges = [2u32, 2, 1, 1];
+        // SAFETY: both arrays are valid or the size is rejected before use.
+        unsafe {
+            assert_eq!(
+                conest_telegram_spoilers_v1(text.as_ptr(), 4, ranges.as_mut_ptr(), 2),
+                1
+            );
+            assert_eq!(&ranges[..2], &[1, 3]);
+            assert_eq!(
+                conest_telegram_spoilers_v1(text.as_ptr(), 4, ranges.as_mut_ptr(), 257),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_spoilers_v1(text.as_ptr(), 20_001, ranges.as_mut_ptr(), 1),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn file_index_has_one_owner_and_checks_each_replacement() {
+        let handle = conest_telegram_files_new_v1();
+        let data = [1i64, 3, 7];
+        let none = std::ptr::null();
+        let mut out = [0i64; 2];
+        // SAFETY: exclusively owned during this test and released once.
+        unsafe {
+            assert_eq!(
+                conest_telegram_files_replace_v1(handle, 8, 0, 0, 0, data.as_ptr(), 3),
+                1
+            );
+            assert_eq!(
+                conest_telegram_files_replace_v1(handle, 9, 2, 0, 7, none, 0),
+                1
+            );
+            assert_eq!(
+                conest_telegram_files_lookup_v1(handle, 7, 0, out.as_mut_ptr(), 2),
+                2
+            );
+            assert_eq!(out, [8, 9]);
+            assert_eq!(
+                conest_telegram_files_replace_v1(handle, 8, 3, 7, 5, none, 0),
+                1
+            );
+            assert_eq!(
+                conest_telegram_files_lookup_v1(handle, 7, 0, out.as_mut_ptr(), 2),
+                1
+            );
+            assert_eq!(out[0], 9);
+            assert_eq!(
+                conest_telegram_files_lookup_v1(handle, 0, 1, out.as_mut_ptr(), 2),
+                2
+            );
+            assert_eq!(
+                conest_telegram_files_replace_v1(handle, 8, 0, 0, 0, none, 401),
+                0
+            );
+            assert_eq!(
+                conest_telegram_files_replace_v1(handle, 8, 0, 0, 0, none, 1),
+                0
+            );
+            assert_eq!(
+                conest_telegram_files_lookup_v1(handle, 7, 0, out.as_mut_ptr(), 1),
+                -1
+            );
+            conest_telegram_files_free_v1(handle);
+        }
+    }
+
+    #[test]
     fn context_requires_checked_triples_and_exact_center() {
         let rows = [-5, 11, 1, -5, 10, 0, -5, 9, 0];
         // SAFETY: valid triples or arguments rejected before dereference.
@@ -829,6 +1040,30 @@ mod tests {
             );
             assert_eq!(conest_telegram_context_v1(-5, 10, rows.as_ptr(), 32), -1);
             assert_eq!(conest_telegram_context_v1(-5, 10, std::ptr::null(), 3), -1);
+        }
+    }
+
+    #[test]
+    fn unread_context_targets_the_incoming_row_not_the_read_marker() {
+        let rows = [-5, 15, 2, -5, 13, 0, -5, 11, 8, -5, 10, 0];
+        // SAFETY: valid triples or arguments rejected before dereference.
+        unsafe {
+            assert_eq!(
+                conest_telegram_unread_context_v1(-5, 10, rows.as_ptr(), 4),
+                (1i64 << 32) | 14
+            );
+            assert_eq!(
+                conest_telegram_unread_context_v1(-5, 10, rows.as_ptr(), 3),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_unread_context_v1(-5, 10, rows.as_ptr(), 32),
+                -1
+            );
+            assert_eq!(
+                conest_telegram_unread_context_v1(-5, 10, std::ptr::null(), 3),
+                -1
+            );
         }
     }
 

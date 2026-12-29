@@ -199,6 +199,110 @@ impl Pace {
     }
 }
 
+/// These operations have different replacement scopes even when their
+/// transport class is the same. A batch or opaque legacy delivery cannot
+/// be replaced by an event that happens to match its first member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueOperation {
+    Control,
+    Sent,
+    Received,
+    Seen,
+    FileInventory,
+    FileQuery,
+    ContactPull,
+    ContactPage,
+    Read,
+    GroupState,
+    Digest,
+    Reach,
+    Settings,
+    State,
+    GroupMessage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuePriority {
+    Hint,
+    Control,
+    Message,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueSlot {
+    pub priority: QueuePriority,
+    /// Required fields in addition to the sibling and operation itself.
+    /// No key means this row always gets its own slot.
+    pub key: Option<u8>,
+}
+
+impl QueueOperation {
+    pub fn slot(self, fields: u8, single: bool) -> QueueSlot {
+        use QueueOperation::*;
+        const CHAT: u8 = 1;
+        const ITEM: u8 = 2;
+        const TARGET: u8 = 4;
+        if !single {
+            return QueueSlot {
+                priority: QueuePriority::Message,
+                key: None,
+            };
+        }
+        let priority = match self {
+            Seen | FileInventory | FileQuery => QueuePriority::Hint,
+            Sent | Received => QueuePriority::Message,
+            _ => QueuePriority::Control,
+        };
+        let required = match self {
+            Read | GroupState => Some(CHAT),
+            State | GroupMessage => Some(CHAT | ITEM),
+            _ if fields & CHAT != 0 => None,
+            ContactPull | ContactPage => Some(TARGET),
+            Digest | Reach | Settings => Some(0),
+            FileInventory | FileQuery => Some(ITEM),
+            _ => None,
+        };
+        QueueSlot {
+            priority,
+            key: required.filter(|mask| fields & mask == *mask),
+        }
+    }
+}
+
+#[test]
+fn one_queue_slot_never_claims_an_unrelated_delivery() {
+    use QueueOperation::*;
+    for (operation, key) in [
+        (Read, 1),
+        (GroupState, 1),
+        (State, 3),
+        (GroupMessage, 3),
+        (FileInventory, 2),
+        (FileQuery, 2),
+        (ContactPull, 4),
+        (ContactPage, 4),
+        (Settings, 0),
+        (Reach, 0),
+        (Digest, 0),
+    ] {
+        assert_eq!(operation.slot(key, true).key, Some(key));
+        assert_eq!(operation.slot(key, false).key, None);
+        for bit in [1, 2, 4] {
+            if key & bit != 0 {
+                assert_eq!(operation.slot(key ^ bit, true).key, None);
+            }
+        }
+    }
+    for operation in [Control, Sent, Received, Seen] {
+        assert_eq!(operation.slot(7, true).key, None);
+    }
+    assert_eq!(Read.slot(3, true).key, Some(1));
+    assert_eq!(FileInventory.slot(3, true).key, None);
+    assert_eq!(Seen.slot(0, true).priority, QueuePriority::Hint);
+    assert_eq!(Read.slot(1, true).priority, QueuePriority::Control);
+    assert_eq!(Seen.slot(0, false).priority, QueuePriority::Message);
+}
+
 /// Only account sync events use this outbox. Receipts for other users have
 /// their own retry limits and never have their creation time refreshed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

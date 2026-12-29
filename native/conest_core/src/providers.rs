@@ -6,6 +6,54 @@ const MAX_SEALED_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: u64 = 8;
 const MAX_ATTEMPT_MS: u64 = 60_000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum Registration {
+    Skip,
+    Start,
+    Join,
+    Busy,
+}
+
+/// A renewal is possible only for an existing, dated registration.
+/// The UI may join identical credential-free work but can never infer
+/// acceptance of a different invite, password, route or account.
+pub fn registration(
+    remaining_us: Option<i64>,
+    last_attempt_us: Option<i64>,
+    pending: bool,
+    same_request: bool,
+) -> Registration {
+    const HOUR_US: i64 = 3_600_000_000;
+    if let Some(remaining) = remaining_us
+        && (pending || remaining > 72 * HOUR_US || last_attempt_us.is_some_and(|age| age < HOUR_US))
+    {
+        return Registration::Skip;
+    }
+    if !pending {
+        Registration::Start
+    } else if same_request {
+        Registration::Join
+    } else {
+        Registration::Busy
+    }
+}
+
+#[test]
+fn registration_never_repeats_a_pending_or_early_renewal() {
+    use Registration::*;
+    const HOUR: i64 = 3_600_000_000;
+    assert_eq!(registration(None, None, false, false), Start);
+    assert_eq!(registration(None, None, true, true), Join);
+    assert_eq!(registration(None, None, true, false), Busy);
+    assert_eq!(registration(Some(HOUR * 72 + 1), None, false, false), Skip);
+    assert_eq!(registration(Some(HOUR * 72), None, false, false), Start);
+    assert_eq!(registration(Some(0), Some(HOUR - 1), false, false), Skip);
+    assert_eq!(registration(Some(-1), Some(HOUR), false, false), Start);
+    assert_eq!(registration(Some(-1), Some(-1), false, false), Skip);
+    assert_eq!(registration(Some(-1), None, true, true), Skip);
+}
+
 /// Choose at most two locally authorized destinations. Put a mutually
 /// known destination first, preserving configured order for the others.
 /// A fresh attempt rotates the primary and keeps the original as fallback.
@@ -54,9 +102,79 @@ pub fn shared_pair(count: u32, shared: u64, failures: u64) -> Option<(u32, Optio
     })
 }
 
+/// A usable alias on one original server gets one whole-file retry
+/// before rotating. Otherwise avoid repeating two failed addresses.
+/// Keep one mutual server in each pair whenever possible.
+pub fn relay_destinations(
+    count: u32,
+    shared: u64,
+    aliases: u64,
+    failures: u64,
+) -> Option<(u32, Option<u32>)> {
+    let initial = shared_pair(count, shared, 0)?;
+    if aliases >> count != 0 {
+        return None;
+    }
+    if count <= 2 || failures == 0 {
+        return Some(initial);
+    }
+    let original = (1_u64 << initial.0) | (1_u64 << initial.1?);
+    let round = failures - u64::from(aliases & original != 0);
+    if round == 0 {
+        return Some(initial);
+    }
+    let n = u64::from(count);
+    let known = u64::from(shared.count_ones());
+    if known == 0 || known == n {
+        // All have equal priority. Try two new servers.
+        let at = (round % n) * 2 % n;
+        return Some((at as u32, Some(((at + 1) % n) as u32)));
+    }
+    let candidate = 1 + round % (n - 1);
+    let retained = (round - 1) % known;
+    let ranked = |rank: u64| {
+        (0..count)
+            .filter(|&i| shared & (1 << i) != 0)
+            .chain((0..count).filter(|&i| shared & (1 << i) == 0))
+            .nth(rank as usize)
+    };
+    Some((
+        ranked(candidate)?,
+        Some(ranked(if retained == candidate { 0 } else { retained })?),
+    ))
+}
+
 #[cfg(test)]
 mod pair_tests {
-    use super::{relay_pair, shared_pair};
+    use super::{relay_destinations, relay_pair, shared_pair};
+
+    #[test]
+    fn failed_servers_rotate_but_an_available_alias_has_one_retry() {
+        let pick = relay_destinations;
+        assert_eq!(pick(5, 0, 0, 1), Some((2, Some(3))));
+        assert_eq!(pick(5, 31, 0, 2), Some((4, Some(0))));
+        assert_eq!(pick(5, 0, 2, 1), Some((0, Some(1))));
+        assert_eq!(pick(5, 0, 2, 2), Some((2, Some(3))));
+        assert_eq!(pick(5, 0, 4, 1), Some((2, Some(3))));
+        for n in 1..=8 {
+            for shared in 0..1_u64 << n {
+                for aliases in [0, 1, (1 << n) - 1] {
+                    let mut reached = 0;
+                    for turn in (0..=u64::from(n)).chain([u64::MAX]) {
+                        let (a, b) = pick(n, shared, aliases, turn).unwrap();
+                        assert_ne!(Some(a), b);
+                        assert_eq!(b.is_some(), n > 1);
+                        let chosen = (1 << a) | b.map_or(0, |i| 1 << i);
+                        assert!(shared == 0 || chosen & shared != 0);
+                        if turn != u64::MAX {
+                            reached |= chosen;
+                        }
+                    }
+                    assert_eq!(reached, (1 << n) - 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn shared_routes_are_tried_before_unshared_routes() {
@@ -237,6 +355,36 @@ mod dispatch_tests {
 pub struct Window {
     pub pieces: u8,
     pub timeout_ms: u32,
+}
+
+/// One initial request per eligible replica. A sole replica may overlap
+/// adjacent blocks only once authenticated bytes from it were written.
+/// A cooling route remains a last resort, never a parallelism bonus.
+pub fn recovery_slots(available: u8, ready: u8, proven: bool, parallel: bool) -> u8 {
+    if available == 0 || available > 2 || ready > available || proven && ready == 0 {
+        return 0;
+    }
+    if parallel && (ready == 2 || proven) {
+        2
+    } else {
+        1
+    }
+}
+
+#[test]
+fn a_single_warmed_replica_can_fill_the_two_read_window() {
+    for parallel in [false, true] {
+        for proven in [false, true] {
+            let plan = |available, ready| recovery_slots(available, ready, proven, parallel);
+            assert_eq!(plan(0, 0), 0);
+            assert_eq!(plan(3, 1), 0);
+            assert_eq!(plan(1, 2), 0);
+            assert_eq!(plan(1, 0), u8::from(!proven));
+            assert_eq!(plan(1, 1), 1 + u8::from(proven && parallel));
+            assert_eq!(plan(2, 1), plan(1, 1));
+            assert_eq!(plan(2, 2), 1 + u8::from(parallel));
+        }
+    }
 }
 
 /// Plan once per offer using the largest sealed piece. Bound the total

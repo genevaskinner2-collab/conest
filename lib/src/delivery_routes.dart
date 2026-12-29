@@ -29,8 +29,15 @@ final class _DeliveryBuffer implements Finalizable {
   final _RelayRefusal? refusal;
 
   final _ProbeRank? probe;
+  final _ProbeRank? aliases;
 
-  _DeliveryBuffer(this.rank, this.relayRank, this.refusal, this.probe) {
+  _DeliveryBuffer(
+    this.rank,
+    this.relayRank,
+    this.refusal,
+    this.probe,
+    this.aliases,
+  ) {
     _release.attach(this, rows.cast());
     _release.attach(this, result.cast());
   }
@@ -52,6 +59,7 @@ final class _DeliveryBuffer implements Finalizable {
       const relay = 'conest_relay_preference_v1';
       const refusal = 'conest_relay_refusal_v1';
       const probe = 'conest_probe_order_v1';
+      const aliases = 'conest_relay_aliases_v1';
       final buffer = _DeliveryBuffer(
         call,
         library.providesSymbol(relay)
@@ -71,6 +79,17 @@ final class _DeliveryBuffer implements Finalizable {
                 Int32 Function(Pointer<Int64>, UintPtr, Uint8, Pointer<Uint16>),
                 _ProbeRank
               >(probe, isLeaf: true)
+            : null,
+        library.providesSymbol(aliases)
+            ? library.lookupFunction<
+                Int32 Function(
+                  Pointer<Int64>,
+                  UintPtr,
+                  UintPtr,
+                  Pointer<Uint16>,
+                ),
+                _ProbeRank
+              >(aliases, isLeaf: true)
             : null,
       );
       for (var i = 0; i < 2 * stride; i++) {
@@ -140,6 +159,75 @@ abstract final class DeliveryRoutes {
       _native?.relayRank != null && _native?.refusal != null;
 
   static bool get nativeProbeOrder => _native?.probe != null;
+  static bool get nativeAliases => _native?.aliases != null;
+
+  /// Sources are authenticated relay identities. A known source may be
+  /// cooling down, but candidates must still be usable on this network.
+  /// Candidates come from the user's current permitted routes only.
+  static List<PeerRouteHealth> aliases(
+    List<PeerRouteHealth> sources,
+    List<PeerRouteHealth> candidates,
+    RouteHealthTracker tracker,
+    String? Function(PeerEndpoint) pin,
+  ) {
+    if (sources.isEmpty || candidates.isEmpty) return const [];
+    final count = sources.length + candidates.length;
+    bool ready(PeerRouteHealth check) =>
+        check.available && tracker.isEligibleNow(check.route);
+    final native = _native;
+    final rank = native?.aliases;
+    if (native != null && rank != null && count <= _DeliveryBuffer.capacity) {
+      final keys = <String, int>{};
+      final ids = <String, int>{};
+      int token(String? value, Map<String, int> table) =>
+          value == null || value.isEmpty
+          ? 0
+          : table[value] ??= table.length + 1;
+      final rows = native.rows;
+      var at = 0;
+      void put(PeerRouteHealth check, bool source) {
+        rows[at++] = token(check.relayInstanceId, ids);
+        rows[at++] = token(pin(check.route), keys);
+        rows[at++] = source ? 0 : tracker.probeMicros(check);
+        rows[at++] = !source && ready(check) ? 1 : 0;
+      }
+
+      for (final check in sources) {
+        put(check, true);
+      }
+      for (final check in candidates) {
+        put(check, false);
+      }
+      final n = rank(rows, count, sources.length, native.result);
+      if (n < 0 || n > candidates.length) {
+        throw StateError('Invalid relay alternatives');
+      }
+      return [for (var i = 0; i < n; i++) candidates[native.result[i]]];
+    }
+    final keys = <String, String>{};
+    for (final check in sources) {
+      final id = check.relayInstanceId;
+      final key = pin(check.route);
+      if (id == null || id.isEmpty || key == null || key.isEmpty) continue;
+      keys[id] = (keys[id] ?? key) == key ? key : '';
+    }
+    final indices = <int>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final check = candidates[i];
+      final key = keys[check.relayInstanceId];
+      if (key != null &&
+          key.isNotEmpty &&
+          ready(check) &&
+          key == pin(check.route)) {
+        indices.add(i);
+      }
+    }
+    indices.sort((a, b) {
+      final cmp = tracker.compareHealth(candidates[a], candidates[b]);
+      return cmp == 0 ? a.compareTo(b) : cmp;
+    });
+    return [for (final i in indices) candidates[i]];
+  }
 
   static List<int>? _probes(
     int count, {

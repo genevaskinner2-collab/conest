@@ -34,6 +34,9 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
   MatrixLeaveReview? _leaving;
   MatrixRoster? _roster;
   bool _recent = false;
+  MatrixRoomAlerts? _alerts;
+  MatrixRoomAlertMode? _alertChoice;
+  bool _alertFailure = false;
   late final _original = _room?.priority;
 
   MatrixRoom? get _room =>
@@ -54,8 +57,146 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
       (WidgetsBinding.instance.lifecycleState == null ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
 
+  Future<void> _reviewAlerts() async {
+    if (!_visible ||
+        _room?.invited != false ||
+        _leaving != null ||
+        _recent ||
+        _roster != null ||
+        _alerts != null ||
+        !widget.client.supportsRoomAlerts) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _alertFailure = false;
+    });
+    try {
+      final result = await widget.client.reviewRoomAlerts(
+        widget.roomId,
+        widget.membership,
+      );
+      if (mounted && _room != null && allContainingRoutesCurrent(context)) {
+        _alerts = result;
+        _alertChoice = result.mode;
+      }
+    } catch (_) {
+      if (mounted) _alertFailure = true;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _saveAlerts(
+    MatrixRoomAlerts reviewed,
+    MatrixRoomAlertMode next,
+  ) async {
+    if (!_visible ||
+        _room?.invited != false ||
+        !identical(_alerts, reviewed) ||
+        _alertChoice != next ||
+        reviewed.mode == next) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await reviewed.save(next);
+      if (mounted && _room != null && allContainingRoutesCurrent(context)) {
+        Navigator.of(context).pop();
+      }
+    } catch (_) {
+      if (mounted) _alertFailure = true;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _alerts = null;
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Widget _alertReview(MatrixRoom room, MatrixRoomAlerts reviewed) {
+    final choice = _alertChoice ?? reviewed.mode;
+    return AlertDialog(
+      title: const Text('Room alerts on this device'),
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(room.name, style: Theme.of(context).textTheme.titleMedium),
+          Text(room.roomId, textDirection: TextDirection.ltr),
+          const SizedBox(height: 12),
+          const Text(
+            'Filter alerts for this Matrix login in Conest. Your Matrix push rules and other devices stay unchanged.',
+          ),
+          if (!widget.client.notificationsEnabled)
+            const Text(
+              'Matrix alerts are off for this login. Your filter applies when you enable them.',
+            ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final mode in MatrixRoomAlertMode.values)
+                ChoiceChip(
+                  key: ValueKey('matrix-alert-${mode.name}'),
+                  selected: choice == mode,
+                  label: Text(switch (mode) {
+                    MatrixRoomAlertMode.matrix => 'Follow Matrix',
+                    MatrixRoomAlertMode.highlights => 'Highlights only',
+                    MatrixRoomAlertMode.silent => 'Silent',
+                    MatrixRoomAlertMode.muted => 'Mute',
+                  }),
+                  onSelected: _busy
+                      ? null
+                      : (selected) {
+                          if (!_visible ||
+                              !selected ||
+                              !identical(_alerts, reviewed)) {
+                            return;
+                          }
+                          setState(() => _alertChoice = mode);
+                        },
+                ),
+            ],
+          ),
+          if (choice == MatrixRoomAlertMode.highlights)
+            const Text(
+              'Only alerts Matrix marks as highlighted, such as mentions and keywords.',
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  if (_visible && identical(_alerts, reviewed)) {
+                    setState(() => _alerts = null);
+                  }
+                },
+          child: Text(l10nOf(context).actionCancel),
+        ),
+        FilledButton(
+          key: const ValueKey('matrix-alert-save'),
+          onPressed: _busy || choice == reviewed.mode
+              ? null
+              : () => _saveAlerts(reviewed, choice),
+          child: Text(l10nOf(context).actionSave),
+        ),
+      ],
+    );
+  }
+
   Future<void> _reviewLeave() async {
-    if (!_visible || _room?.invited != false || _leaving != null) return;
+    if (!_visible ||
+        _room?.invited != false ||
+        _leaving != null ||
+        _alerts != null) {
+      return;
+    }
     setState(() {
       _busy = true;
       _reviewFailed = false;
@@ -128,6 +269,7 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
     MatrixRoomPriority next,
   ) async {
     if (!_visible ||
+        _alerts != null ||
         _room?.priority != expected ||
         _choice != next ||
         next == expected) {
@@ -163,6 +305,7 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
       final labels = l10nOf(context);
       if (room == null) return const SizedBox.shrink();
       if (_leaving case final plan?) return _leaveReview(room, plan);
+      if (_alerts case final alerts?) return _alertReview(room, alerts);
       if (_recent) {
         return MatrixRecentHistoryDialog(
           client: widget.client,
@@ -213,6 +356,7 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
                             _leaving != null ||
                             _roster != null ||
                             _recent ||
+                            _alerts != null ||
                             !widget.client.supportsRoomMembers) {
                           return;
                         }
@@ -238,12 +382,25 @@ class _MatrixRoomDetailsState extends State<MatrixRoomDetails> {
                             _room?.invited != false ||
                             _leaving != null ||
                             _roster != null ||
+                            _alerts != null ||
                             !widget.client.supportsRecentHistory) {
                           return;
                         }
                         setState(() => _recent = true);
                       },
               ),
+            if (widget.client.supportsRoomAlerts && !room.invited) ...[
+              TextButton.icon(
+                key: const ValueKey('matrix-alerts'),
+                icon: const Icon(Icons.notifications_outlined),
+                label: const Text('Alerts on this device'),
+                onPressed: _busy ? null : _reviewAlerts,
+              ),
+              if (_alertFailure)
+                const Text(
+                  'Could not confirm the alert setting. Reopen it to check before trying again.',
+                ),
+            ],
             if (room.public == true) const Text('Anyone can join'),
             if (room.public == false) const Text('Joining is restricted'),
             Text(

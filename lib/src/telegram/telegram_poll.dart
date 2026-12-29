@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 
 import 'telegram_native.dart';
+import 'telegram_spoilers.dart';
 
 typedef _Native = Int32 Function(Pointer<Uint8>, Size, Uint8, Int64, Int64);
 typedef _Projection = int Function(Pointer<Uint8>, int, int, int, int);
@@ -139,7 +140,8 @@ final class TelegramPoll {
       if (entities != null && (entities is! List || entities.isNotEmpty)) {
         plain = false;
       }
-      return value is String && value.length <= limit ? value : null;
+      if (value is! String || value.length > limit) return null;
+      return TelegramSpoilers.parse(value, entities)?.masked ?? value;
     }
 
     final question = text(poll['question'], 600);

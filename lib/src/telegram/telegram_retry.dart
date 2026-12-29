@@ -77,7 +77,7 @@ extension TelegramRetry on TelegramClient {
         row.editedAt == shown.editedAt &&
         row.replyToId == shown.replyToId &&
         row.content.kind == shown.content.kind &&
-        row.content.text == shown.content.text &&
+        row.content.sameText(shown.content) &&
         row.content.file?.id == shown.content.file?.id;
   }
 }

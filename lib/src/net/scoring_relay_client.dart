@@ -156,6 +156,7 @@ class _ScoringRelayClient implements RelayClient {
     required Future<T> Function() action,
     String? identity,
     bool provisionalHealth = false,
+    bool Function(T)? accepted,
   }) async {
     // An installer candidate cannot replace the address's known identity
     // or bypass its pause. Its own identity may already be paused elsewhere.
@@ -183,13 +184,14 @@ class _ScoringRelayClient implements RelayClient {
       if (!mayRecord()) return result;
       // A late success from an earlier request cannot cancel a refusal
       // already observed by another request to the same relay.
-      if (_rateLimited[key] == startedWith) _rateLimited.remove(key);
+      final success = accepted?.call(result) ?? true;
+      if (success && _rateLimited[key] == startedWith) _rateLimited.remove(key);
       onAttempt(
         host: host,
         port: port,
         protocol: protocol,
-        success: true,
-        latency: stopwatch.elapsed,
+        success: success,
+        latency: success ? stopwatch.elapsed : null,
         at: nowProvider(),
       );
       return result;
@@ -501,9 +503,13 @@ class _ScoringRelayClient implements RelayClient {
     Duration timeout = const Duration(seconds: 4),
     String? expectedIdentityPublicKeyBase64,
     void Function(void Function())? stageHealth,
+    bool Function(RelayHealthInfo)? accepted,
   }) {
+    // Deferring session hints is independent of performance sampling.
+    // Installer discovery and identity-only checks have no score policy.
     return _track(
-      provisionalHealth: stageHealth != null,
+      accepted: accepted,
+      provisionalHealth: stageHealth != null && accepted == null,
       identity: expectedIdentityPublicKeyBase64,
       host: host,
       port: port,

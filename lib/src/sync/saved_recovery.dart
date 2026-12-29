@@ -171,3 +171,71 @@ abstract final class SavedCreationPlan {
         : SavedCreation.ordinary;
   }
 }
+
+typedef _CompareRevision = int Function(int, int, int, int);
+
+/// A verified prefix still requires the vault to compare every id or
+/// its committed digest. A newer witness can only raise a recovery floor.
+enum SavedRevision {
+  conflict,
+  exact,
+  prefix,
+  ahead;
+
+  static final _native = _bind();
+  static bool get isNative => _native != null;
+
+  static _CompareRevision? _bind() {
+    const symbol = 'conest_saved_revision_v1';
+    for (final path in conestNativeLibraryCandidates()) {
+      final DynamicLibrary library;
+      try {
+        library = DynamicLibrary.open(path);
+      } on ArgumentError {
+        continue;
+      }
+      if (!library.providesSymbol(symbol)) return null;
+      final call = library
+          .lookupFunction<
+            Int32 Function(Int64, Int64, Int64, Int64),
+            _CompareRevision
+          >(symbol, isLeaf: true);
+      if (call(0, 0, 2, 4) != 3 ||
+          call(2, 4, 2, 4) != 1 ||
+          call(2, 4, 2, 5) != 0 ||
+          call(2, 4, 1, 0) != 2 ||
+          call(3, 5, 1, 4) != 0 ||
+          call(1, 0, 1 << 53, 2) != 0 ||
+          call(2, 4, 3, 2049) != 0) {
+        throw StateError('Saved revision ABI mismatch');
+      }
+      return call;
+    }
+    return null;
+  }
+
+  static SavedRevision compare(
+    int generation,
+    int count,
+    int witnessGeneration,
+    int witnessCount,
+  ) {
+    final native = _native;
+    if (native != null) {
+      final code = native(generation, count, witnessGeneration, witnessCount);
+      return code >= 0 && code < values.length ? values[code] : conflict;
+    }
+    // Older native libraries use the same cumulative contract.
+    bool valid(int g, int n) => g > 0 && g < 1 << 53 && n >= 0 && n <= 2048;
+    if (!valid(witnessGeneration, witnessCount)) return conflict;
+    if (generation == 0 && count == 0) return ahead;
+    if (!valid(generation, count)) return conflict;
+    if (generation == witnessGeneration) {
+      return count == witnessCount ? exact : conflict;
+    }
+    if (generation < witnessGeneration) return ahead;
+    return count - witnessCount >= generation - witnessGeneration
+        ? prefix
+        : conflict;
+  }
+}

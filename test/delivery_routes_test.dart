@@ -7,6 +7,47 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final now = DateTime.utc(2026, 12, 1);
+  test('relay alternatives require one stable identity and matching pins', () {
+    final mode = Platform.environment['CONEST_RELAY_ALIASES_NATIVE'];
+    if (mode != null) expect(DeliveryRoutes.nativeAliases, mode == '1');
+    final tracker = RouteHealthTracker(nowProvider: () => now);
+    PeerRouteHealth sample(int port, String? id, int us, {bool ok = true}) =>
+        PeerRouteHealth(
+          route: PeerEndpoint(
+            kind: PeerRouteKind.relay,
+            host: 'alias.test',
+            port: port,
+          ),
+          checkedAt: now,
+          available: ok,
+          latency: Duration(microseconds: us),
+          relayInstanceId: id,
+        );
+    final source = sample(1, 'instance', 10, ok: false);
+    final wrong = sample(2, 'instance', 1);
+    final good = sample(3, 'instance', 9);
+    final faster = sample(4, 'instance', 4);
+    final unknown = sample(5, null, 2);
+    final missing = sample(6, 'instance', 1);
+    final down = sample(7, 'instance', 3, ok: false);
+    final tied = sample(8, 'instance', 4);
+    final other = sample(9, 'other', 2);
+    String? pin(PeerEndpoint route) => switch (route.port) {
+      2 => 'alternate',
+      6 => null,
+      _ => 'known',
+    };
+    final targets = [wrong, good, faster, unknown, missing, down, tied, other];
+    List<PeerRouteHealth> choose(List<PeerRouteHealth> input) =>
+        DeliveryRoutes.aliases(input, targets, tracker, pin);
+    expect(choose([source]), [faster, tied, good]);
+    expect(choose([source, wrong]), isEmpty);
+    tracker.recordFailure(faster.route);
+    expect(choose([source]), [tied, good]);
+    expect(choose(List.filled(256, source)), [tied, good]);
+    expect(choose([unknown]), isEmpty);
+  });
+
   test('relay history keeps discovery ties and respects sample size', () {
     final mode = Platform.environment['CONEST_RELAY_PREFERENCE_NATIVE'];
     if (mode != null) expect(DeliveryRoutes.nativeRelayPolicy, mode == '1');

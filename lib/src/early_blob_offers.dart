@@ -15,6 +15,7 @@ class _EarlyBlobOffers {
           String account,
           String signingKey,
           String publicKey,
+          String peerBinding,
           BlobAnnouncement announcement,
           Map<String, dynamic> bindings,
         })
@@ -56,6 +57,7 @@ class _EarlyBlobOffers {
       account: sender.accountId,
       signingKey: signing,
       publicKey: sender.publicKeyBase64,
+      peerBinding: owner._transferRecipientBinding(sender),
       announcement: announcement,
       bindings: announcement.localBindings(pins),
     );
@@ -91,6 +93,7 @@ class _EarlyBlobOffers {
         live == null ||
         live.ownDevice ||
         !live.canSendOutbound ||
+        !sender.sameRecipientAs(live) ||
         entry.account != sender.accountId ||
         entry.account != live.accountId ||
         entry.signingKey != sender.signingPublicKeyBase64 ||
@@ -112,6 +115,7 @@ class _EarlyBlobOffers {
       ...entry.bindings,
       'peerSigningKey': entry.signingKey,
       'peerPublicKey': entry.publicKey,
+      'peerBinding': entry.peerBinding,
     };
     return owner._attachRelaySources(live, state, saved, restoring: true)
         ? saved

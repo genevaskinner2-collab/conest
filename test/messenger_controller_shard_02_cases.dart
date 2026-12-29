@@ -852,6 +852,66 @@ void registerMessengerControllerShard02() {
       },
     );
 
+    test('a bare first contact keeps its review id local across restart', () async {
+      dropAliceToBob = (envelope) =>
+          envelope.kind == 'contact_exchange' &&
+          envelope.protocolVersion == 1 &&
+          utf8.decode(base64Decode(envelope.payloadBase64!)).startsWith('{');
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      expect(request.untagged, isTrue);
+      final stored = PendingContactRequest.fromJson(request.toJson());
+      expect(stored.id, request.id);
+      expect(stored.pairingId, isNull);
+      await bob.initialize();
+      expect(bob.pendingContactRequests.single.pairingId, isNull);
+      await bob.approvePendingContactRequest(stored.id);
+      expect(contactOf(bob, alice)!.pairingRequestId, isNull);
+      await until(() => contactOf(alice, bob)!.canSendOutbound);
+      expect(contactOf(alice, bob)!.canSendOutbound, isTrue);
+    });
+
+    test('a different pairing id cannot answer a pending request', () async {
+      dropBobToAlice = (_) => true;
+      await add(alice, bob);
+      final request = await requestAt(bob, alice);
+      final approval = await bob.approvePendingContactRequest(request.id);
+      final sender = CryptoService(identityProvider: () => bob.identity!);
+      final payload = (await bob.buildInvite()).encodePayload();
+      Future<void> respond(String? replyId) async {
+        final envelope = await sender.encryptPayloadEnvelope(
+          kind: 'contact_exchange',
+          messageId: 'reply-$replyId',
+          conversationId: 'contact-exchange-${id(alice)}',
+          senderAccountId: bob.identity!.accountId,
+          senderDeviceId: id(bob),
+          recipientDeviceId: id(alice),
+          contact: approval.contact,
+          plaintext: jsonEncode({
+            'exchangeVersion': 2,
+            'invitePayload': payload,
+            'pairingRequestId': ?replyId,
+            'pairingResponse': 'accepted',
+          }),
+          createdAt: DateTime.now().toUtc(),
+        );
+        await alice.processEnvelopesForTesting([envelope]);
+      }
+
+      await respond('stale-pairing');
+      expect(contactOf(alice, bob)!.canSendOutbound, isFalse);
+      final old = contactOf(alice, bob)!.pairingRequestId!;
+      await alice.cancelContactPairing(id(bob));
+      await alice.retryContactPairingNow(id(bob));
+      final live = contactOf(alice, bob)!.pairingRequestId!;
+      expect(live, isNot(old));
+      await respond(old);
+      await respond(null);
+      expect(contactOf(alice, bob)!.canSendOutbound, isFalse);
+      await respond(live);
+      expect(contactOf(alice, bob)!.canSendOutbound, isTrue);
+    });
+
     test('a replayed invite does not accept a waiting request', () async {
       await add(alice, bob);
       await until(

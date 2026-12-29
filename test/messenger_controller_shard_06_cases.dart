@@ -568,6 +568,43 @@ void registerMessengerControllerShard06() {
     alice.forgetMailboxVouchingForTesting();
     await alice.sendMessage(contact: contact, body: 'hello again');
     expect(relay.storeAttempts, isNotEmpty);
+
+    // The device id and relay stayed the same, but the mailbox owner
+    // changed. A response for either earlier owner cannot authorize a store.
+    final asked = relay.asked;
+    relay.storeAttempts.clear();
+    relay.vouchGate = Completer<void>();
+    await alice.setContactSigningKeyForTesting(
+      'dev-bob',
+      base64Encode(List<int>.filled(32, 6)),
+    );
+    final held = alice.sendMessage(
+      contact: alice.contacts.single,
+      body: 'wait for the owner',
+    ).then<void>((_) {}, onError: (Object _) {});
+    try {
+      await _waitForIroh(
+        () => relay.asked > asked,
+        reason: 'cached the mailbox answer across a signing key change',
+      );
+      await alice.setContactSigningKeyForTesting(
+        'dev-bob',
+        base64Encode(List<int>.filled(32, 7)),
+      );
+      relay.vouch = 'other';
+    } finally {
+      relay.vouchGate!.complete();
+    }
+    await held;
+    expect(relay.storeAttempts, isEmpty);
+    final afterChange = relay.asked;
+    try {
+      await alice.sendMessage(contact: alice.contacts.single, body: 'new owner');
+    } on Object {
+      // A refused store may remain queued.
+    }
+    expect(relay.asked, greaterThan(afterChange));
+    expect(relay.storeAttempts, isEmpty);
   });
 
   test('what a network cuts is remembered, judged blocked there, and kept '
@@ -880,6 +917,27 @@ void registerMessengerControllerShard06() {
       'second.test',
       'installer.test',
     });
+  });
+
+  test('a conflicting signed relay probe cannot publish session hints', () async {
+    final relay = _InstallerRelay();
+    final alice = await _createController(
+      relayClient: relay,
+      displayName: 'Alice',
+      internetRelayHost: null,
+    );
+    addTearDown(alice.dispose);
+    await alice.addRelayFromLink(relay.link());
+    final pins = alice.pinnedRelayIdentityKeys;
+    final published = relay.published.toList();
+    relay.mode = 'key';
+    await expectLater(
+      alice.addRelay(host: 'installer.test', port: 7667),
+      throwsArgumentError,
+    );
+    expect(alice.pinnedRelayIdentityKeys, pins);
+    expect(alice.announcedRelayIdentityKeys['relay-1'], relay.other);
+    expect(relay.published, published);
   });
 
   test('delayed relay addition cannot replace a new profile', () async {

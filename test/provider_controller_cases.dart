@@ -364,6 +364,88 @@ class _TrialOutbox implements AccountSmtp, ProviderAccess {
 }
 
 void registerProviderControllerCases() {
+  test(
+    'a parked relay grant expiring during its reminder rearms upload',
+    () async {
+      var now = DateTime.now().toUtc();
+      final relay =
+          _FakeRelayClient(
+              shouldBlackholeStore: (_, _, _, _, envelope) =>
+                  envelope.kind == 'attachment_offer' ||
+                  envelope.kind == 'attachment_blobs',
+            )
+            ..blobExpiryMs = now
+                .add(const Duration(minutes: 2))
+                .millisecondsSinceEpoch;
+      Future<MessengerController> make(String name) async {
+        final controller = await _createController(
+          relayClient: relay,
+          displayName: name,
+          lanAddresses: const [],
+          nowProvider: () => now,
+          energyPolicy: EnergyPolicy.fixed(EnergyMode.unconstrained),
+        );
+        addTearDown(controller.dispose);
+        return controller;
+      }
+
+      final sender = await make('Sender');
+      final receiver = await make('Receiver');
+      await _pairControllers(sender, receiver);
+      await sender.registerWithRelay(sender.identity!.configuredRelays.first);
+      await _waitForIroh(() {
+        unawaited(sender.pollNow());
+        unawaited(receiver.pollNow());
+        return sender.contacts.single.featureCapabilities.contains(
+          ApplicationCapability.relayBlobAttachmentsV1,
+        );
+      });
+      sender.setAppForegroundState(false);
+      await sender.sendAttachment(
+        contact: sender.contacts.single,
+        bytes: Uint8List(400 * 1024),
+        fileName: 'expired-reminder.bin',
+      );
+      final id = sender
+          .messagesFor(receiver.identity!.deviceId)
+          .singleWhere((m) => m.hasAttachment)
+          .attachment!
+          .id;
+      await _waitForIroh(
+        () => sender.relayCopyAnnounced(id) && !sender.hasActiveTransfer,
+      );
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      relay.storeGateFor = (envelope) {
+        if (envelope.kind != 'attachment_blobs') return null;
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      var puts = 0;
+      relay.afterBlobPut = () async {
+        puts++;
+      };
+      sender.retryAttachment(id);
+      await entered.future.timeout(const Duration(seconds: 5));
+      now = now.add(const Duration(minutes: 3));
+      expect(sender.relayCopyAnnounced(id), isFalse);
+      expect(puts, 0);
+      relay.blobExpiryMs = now
+          .add(const Duration(hours: 1))
+          .millisecondsSinceEpoch;
+      release.complete();
+      await _waitForIroh(
+        () => sender.relayCopyAnnounced(id) && !sender.hasActiveTransfer,
+        reason: 'expired reminder left the upload slot without a retry',
+      );
+      expect(puts, 4);
+      expect(relay.blobDeletes, isEmpty);
+    },
+  );
+
   group('M53 retained provider controller', () {
     const source = BlockSource.retained('matrix');
 

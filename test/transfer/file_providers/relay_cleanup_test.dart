@@ -522,6 +522,29 @@ void main() {
     },
   );
 
+  test('failed relay uploads rotate independent pins before retrying', () {
+    final relays = List.generate(
+      5,
+      (i) => PeerEndpoint(kind: PeerRouteKind.relay, host: 'r$i', port: 1),
+    );
+    Set<PeerEndpoint> select(int attempt, List<PeerEndpoint> shared) =>
+        RelayUploadPlan(
+          relays,
+          (route) => route.host,
+          peerHints: shared,
+          priorFailures: attempt,
+        ).primaries;
+    expect(select(0, const []), {relays[0], relays[1]});
+    expect(select(1, const []), {relays[2], relays[3]});
+    expect(select(2, relays), {relays[4], relays[0]});
+    expect(select(1, [relays[2]]), {relays[1], relays[2]});
+    final mixed = [relays[2], relays[4]];
+    expect(select(0, mixed), {relays[2], relays[4]});
+    expect(select(1, mixed), {relays[0], relays[2]});
+    expect(select(2, mixed), {relays[1], relays[4]});
+    expect(select(3, mixed), {relays[3], relays[2]});
+  });
+
   test(
     'cleanup by a second address cannot delete the advertised relay copy',
     () {

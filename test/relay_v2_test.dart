@@ -16,6 +16,35 @@ import 'package:cryptography/cryptography.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _CredentialPool extends RelayV2Pool {
+  final observed = _CredentialSession();
+
+  @override
+  Future<RelayV2Session> session(
+    String key,
+    Future<RelayV2Session> Function() connect,
+  ) async => observed;
+}
+
+class _CredentialSession extends Fake implements RelayV2Session {
+  final requests = <Map<String, dynamic>>[];
+  void Function()? beforeWrite;
+
+  @override
+  Future<Map<String, dynamic>> request(
+    Map<String, dynamic> body, {
+    Duration? timeout,
+    int? maxResponseBytes,
+    bool Function()? stillAllowed,
+    Future<void>? cancelled,
+  }) async {
+    beforeWrite?.call();
+    if (stillAllowed?.call() == false) throw StateError('Withdrawn');
+    requests.add(body);
+    return {'ok': true, 'stored': true};
+  }
+}
+
 class _ObservedRelayChannel extends SocketRelayChannel {
   _ObservedRelayChannel(super.socket);
   int writes = 0;
@@ -568,6 +597,58 @@ void main() {
         throwsA(anything),
       );
       expect(node.v1RequestsSeen, before);
+    });
+
+    test('pooled stores and health keep the initiating registration', () async {
+      final (node, port, identity) = await _startRelay();
+      const client = RelayClient();
+      Future<RelayHealthInfo> health() => client.inspectHealth(
+        host: '127.0.0.1',
+        port: port,
+        expectedIdentityPublicKeyBase64: identity,
+      );
+      Future<bool> store(String id) => client.storeEnvelope(
+        host: '127.0.0.1',
+        port: port,
+        recipientDeviceId: 'dev-b',
+        envelope: _envelope(id),
+        expectedIdentityPublicKeyBase64: identity,
+      );
+      await health();
+      final clear = node.v1RequestsSeen;
+      final original = RelayClient.v2Pool;
+      final pool = _CredentialPool();
+      RelayClient.v2Pool = pool;
+      addTearDown(() => RelayClient.v2Pool = original);
+      void select(String? token) =>
+          RelayClient.setRelayTokens({identity: ?token});
+      final anonymous = store('anonymous');
+      select('initial');
+      expect(await anonymous, isTrue);
+      expect(pool.observed.requests.single.containsKey('token'), isFalse);
+      final withdrawn = store('withdrawn');
+      final oldHealth = health();
+      select('renewed');
+      await Future.wait([
+        expectLater(withdrawn, throwsStateError),
+        expectLater(oldHealth, throwsStateError),
+      ]);
+      pool.observed.beforeWrite = () {
+        select(null);
+        select('renewed');
+      };
+      await expectLater(store('removed'), throwsStateError);
+      expect(pool.observed.requests, hasLength(1));
+      pool.observed.beforeWrite = () => select('renewed');
+      expect(await store('fresh'), isTrue);
+      expect(pool.observed.requests.last['token'], 'renewed');
+      pool.observed.beforeWrite = null;
+      await health();
+      expect(pool.observed.requests.last['token'], 'renewed');
+      select('v1.account.7.1024.1.tag');
+      await health();
+      expect(pool.observed.requests.last.containsKey('token'), isFalse);
+      expect(node.v1RequestsSeen, clear);
     });
 
     test('a broken session is replaced on the next request', () async {

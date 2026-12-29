@@ -6,6 +6,52 @@ pub const MAX_SOURCES: usize = 4;
 pub const MAX_LOAD: u8 = 8;
 pub const MAX_PICKS: usize = MAX_SOURCES * MAX_LOAD as usize;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feedback {
+    Ignore,
+    Late { millis: u32 },
+    ProbeFailed,
+    Rest,
+}
+
+/// A missed deadline can still hedge that block, but it cannot demote
+/// the route if a later request has already proved it works. Failures
+/// from the original window share one rest. A subsequent probe consumes
+/// the probe allowance without extending the existing cooldown.
+pub fn feedback(
+    sequence: u64,
+    last_success: u64,
+    same_round: bool,
+    deadline: bool,
+    cooling: bool,
+) -> Feedback {
+    if !same_round || sequence <= last_success {
+        return Feedback::Ignore;
+    }
+    match (deadline, cooling) {
+        (true, true) => Feedback::Ignore,
+        (true, false) => Feedback::Late { millis: 120_000 },
+        (false, true) => Feedback::ProbeFailed,
+        (false, false) => Feedback::Rest,
+    }
+}
+
+#[test]
+fn an_older_lease_cannot_overrule_newer_proof() {
+    use Feedback::*;
+    for deadline in [false, true] {
+        for cooling in [false, true] {
+            assert_eq!(feedback(1, 2, true, deadline, cooling), Ignore);
+            assert_eq!(feedback(2, 2, true, deadline, cooling), Ignore);
+            assert_eq!(feedback(3, 2, false, deadline, cooling), Ignore);
+        }
+    }
+    assert_eq!(feedback(3, 2, true, true, true), Ignore);
+    assert_eq!(feedback(3, 2, true, true, false), Late { millis: 120_000 });
+    assert_eq!(feedback(3, 2, true, false, true), ProbeFailed);
+    assert_eq!(feedback(3, 2, true, false, false), Rest);
+}
+
 /// An Iroh handoff may share the direct route even when a relay is
 /// withheld. The caller must separately enforce the user's permissions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -102,6 +102,25 @@ class _HeldFileCheckpoint extends _MemoryVaultStore {
   }
 }
 
+class _HeldRelayRegistration extends _MemoryVaultStore {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  int attempts = 0;
+
+  @override
+  Future<void> saveContactDecision(
+    VaultSnapshot snapshot,
+    bool Function() current,
+  ) async {
+    if (snapshot.relayTokens.isNotEmpty) {
+      attempts++;
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    }
+    await super.saveContactDecision(snapshot, current);
+  }
+}
+
 class _HeldRelayOwnership extends _MemoryVaultStore {
   final entered = Completer<VaultSnapshot>();
   final release = Completer<void>();
@@ -9054,7 +9073,7 @@ void registerMessengerControllerShard10() {
               vaultStore:store,createIdentity:false,transportRegistryFactory:_InProcessIrohNetwork().registry);
           addTearDown(() async { fresh.dispose(); await fresh.flushPendingChanges(); });
           expect(fresh.messagesFor(me.deviceId).where((m)=>m.id==row.id),isEmpty);
-          for (final chat in ['saved', me.deviceId, 'direct']) {
+          for (final chat in ['saved', me.deviceId, peer.deviceId, 'direct']) {
             final allowed = fresh.contactRetryAllowedForTesting(peer.deviceId, {
               'type': 'sent', 'chat': chat, 'id': row.id, 'payload': 'local deletion',
             });
@@ -9094,6 +9113,7 @@ void registerMessengerControllerShard10() {
             final damaged=_HistoryDisk(root);
             await expectLater(damaged.load(),throwsA(isA<SavedRecoveryRequired>()));
             expect(damaged.suppressSaved(me,'anything'),isTrue);
+            expect(damaged.canReplayOpaqueSync, isFalse);
             expect(()=>damaged.stageSavedDeletion(me,['anything']),throwsStateError);
           }
         });
@@ -13714,6 +13734,195 @@ void registerMessengerControllerShard10() {
         expect(alice.ownDeviceSyncPolicy.fastConfirmed, isFalse);
       });
 
+      test('linked outbox retires superseded file hints during encryption', () async {
+        final (alice, bob, phone, network, relay, _) = await linkedPair();
+        await idleHistory(alice, phone);
+        final id = phone.identity!.deviceId;
+        final chat = bob.identity!.deviceId;
+        await alice.sendAttachment(
+          contact: alice.contacts.singleWhere((c) => c.deviceId == chat),
+          bytes: Uint8List(1234),
+          fileName: 'inventory.bin',
+        );
+        final file = alice.messagesFor(chat).singleWhere((m) => m.hasAttachment).attachment!;
+        network.blockedPairs.add((
+          alice.identity!.irohEndpointId!,
+          phone.identity!.irohEndpointId!,
+        ));
+        relay.shouldFailStore = (_, _, _, target, _) => target == id;
+        void offer(int turn) => alice.queueOwnSyncForTesting(id, {
+          'type': 'have', 'id': file.id, 'turn': turn,
+        });
+        List<Object?> queued() => [
+          for (final event in alice.queuedSyncEventsForTesting('have', id))
+            if (event['id'] == file.id) event['turn'],
+        ];
+        offer(1);
+        await _waitForIroh(() => queued().contains(1));
+        offer(2);
+        offer(3);
+        await _waitForIroh(() => queued().contains(3));
+        await alice.flushPendingChanges();
+        expect(queued(), [3]);
+      });
+
+      test('M33 Saved recovery rechecks every queued event on retry', () async {
+        final root = await Directory.systemTemp.createTemp('m33-saved-retry-');
+        addTearDown(() => root.delete(recursive: true));
+        var stopped = false;
+        final disk = _HistoryDisk(root, fresh: true);
+        final (alice, _, phone, network, relay, _) = await linkedPair(
+          aliceVault: disk,
+          aliceStopped: () => stopped,
+        );
+        await idleHistory(alice, phone);
+        final target = phone.identity!.deviceId;
+        final saved = alice.savedMessagesContact!;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        await alice.sendMessage(contact: saved, body: 'old');
+        final removed = alice.messagesFor(saved.deviceId).single.id;
+        await alice.deleteMessage(contact: saved, messageId: removed);
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
+        await alice.flushPendingChanges();
+
+        final prior = await disk.load();
+        final now = DateTime.now().toUtc();
+        final conversation = CryptoService(identityProvider: () => prior.identity!)
+            .conversationIdFor(target);
+        Map<String, String> note(String id) =>
+            {'type': 'sent', 'chat': 'saved', 'id': id, 'payload': id};
+        PendingAckDelivery batch(String key, List<Object?>? events) =>
+            PendingAckDelivery(
+              targetDeviceId: target,
+              acknowledgedMessageId: 'mixed-$key',
+              conversationId: conversation,
+              kind: PendingAckKind.accountSync,
+              attempts: 0,
+              lastAttemptedAt: now,
+              envelopeJson: events == null ? {'preserve': 'opaque'} : null,
+              payload: events == null ? null : QueuedEnvelopePayload(
+                kind: 'account_sync',
+                messageId: 'mixed-$key',
+                conversationId: conversation,
+                createdAt: now,
+                plaintext: jsonEncode({'events': events}),
+              ),
+            );
+        Map<String, String> read(String key) =>
+            {'type': 'read', 'chat': 'saved', 'key': key};
+        final retained = [
+          batch('opaque', null),
+          batch('old', [read('old'), note(removed)]),
+          batch('bad', [null, note(removed)]),
+          batch('page', [read('page'), {'type': 'history_page', 'chat': 'saved'}]),
+          batch('settings', [{'type': 'settings'}, read('settings')]),
+          batch('wait', [{'type': 'history_wait'}, read('wait')]),
+          batch('during', [read('during'), note('during')]),
+        ];
+        await disk.save(prior.copyWith(pendingAckDeliveries: [
+          ...retained,
+          batch('allowed', [read('allowed'), note('allowed')]),
+        ]));
+        final store = _HistoryDisk(root);
+        final sender = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: store,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+        );
+        addTearDown(() async {
+          sender.dispose();
+          await sender.flushPendingChanges();
+        });
+        expect(store.suppressSaved(sender.identity!, removed), isTrue);
+        final attempted = <String>[];
+        sender.onOwnSyncRetrySendForTesting = (event) {
+          if (event?['key'] case String key) {
+            attempted.add(key);
+            if (key == 'during') {
+              store.stageSavedDeletion(sender.identity!, ['during']);
+            }
+          }
+        };
+        await sender.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        await sender.retryPendingAckDeliveriesForTesting();
+        await _waitForIroh(() {
+          unawaited(phone.pollNow());
+          return phone.messagesFor(target).any((m) => m.id == 'allowed');
+        });
+        await sender.retryPendingAckDeliveriesForTesting();
+        await sender.flushPendingChanges();
+        expect(attempted, containsAll(['during', 'allowed']));
+        expect(attempted, isNot(contains('old')));
+        expect(attempted, isNot(contains('page')));
+        expect(phone.messagesFor(target).map((m) => m.id), ['allowed']);
+        final restored = await _HistoryDisk(root).load();
+        for (final entry in retained) {
+          final row = restored.pendingAckDeliveries.singleWhere((e) =>
+              e.acknowledgedMessageId == entry.acknowledgedMessageId);
+          expect(row.payload?.plaintext, entry.payload?.plaintext);
+          expect(row.envelopeJson, entry.envelopeJson);
+          if (!row.acknowledgedMessageId.endsWith('during')) {
+            expect(row.attempts, 0);
+          }
+        }
+      });
+
+      test('linked outbox preserves a mixed legacy envelope under pressure', () async {
+        final vault = _MemoryVaultStore();
+        final (alice, _, phone, _, _, _) = await linkedPair(aliceVault: vault);
+        await idleHistory(alice, phone);
+        final id = phone.identity!.deviceId;
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        Map<String, Object> position(int turn) =>
+            {'type': 'read', 'chat': 'example', 'turn': turn};
+        await alice.flushPendingChanges();
+        final now = DateTime.now().toUtc();
+        final conversation = 'sync-$id';
+        final seeded = vault._snapshot.copyWith(
+          pendingAckDeliveries: [
+            for (var i = 0; i < 500; i++)
+              PendingAckDelivery(
+                targetDeviceId: id,
+                acknowledgedMessageId: 'mixed-$i',
+                conversationId: conversation,
+                kind: PendingAckKind.accountSync,
+                attempts: 0,
+                lastAttemptedAt: now,
+                payload: QueuedEnvelopePayload(
+                  kind: 'account_sync',
+                  messageId: 'mixed-$i',
+                  conversationId: conversation,
+                  createdAt: now,
+                  plaintext: jsonEncode({
+                    'events': [
+                      if (i < 2) position(i),
+                      if (i == 0) {'type': 'sent', 'chat': 'saved', 'id': 'note'},
+                      if (i == 2) {'type': 'have_q', 'id': 'file'},
+                      if (i > 2) {'type': 'state', 'chat': 'saved', 'id': 'row-$i'},
+                    ],
+                  }),
+                ),
+              ),
+          ],
+        );
+        vault._snapshot = VaultSnapshot.fromJson(seeded.toJson());
+        await alice.initialize();
+        expect(alice.queuedSyncForTesting('read', id), 2);
+        alice.queueOwnSyncForTesting(id, position(2));
+        expect(alice.queuedSyncForTesting('have_q', id), 1);
+        alice.queueOwnSyncForTesting(id, {'type': 'read', 'chat': 'unrelated'});
+        expect(alice.queuedSyncForTesting('have_q', id), 0);
+        expect(alice.queuedSyncForTesting('state', id), 497);
+        expect(
+          alice.queuedSyncEventsForTesting('read', id).map((e) => e['turn']),
+          [0, 2, null],
+        );
+      });
+
       test('failed local settings wait for a committed retry', () async {
         final vault = _LocalSettingsWrite();
         final (alice, _, phone, _, _, advance) = await linkedPair(aliceVault: vault);
@@ -16672,6 +16881,38 @@ void registerMessengerControllerShard10() {
     }
 
     test(
+      'missing spool restoration overlaps only after verifying a relay block',
+      () async {
+        final s = await missingSpool();
+        final release = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        var firstBatch = 0;
+        s.relay.tamperBlobs = (bytes) {
+          if (firstBatch == 0) {
+            firstBatch = s.relay.blobGets;
+            s.relay.blobReadGate = release.future;
+          }
+          return bytes;
+        };
+        s.sender.retryAttachment(s.id);
+        await _waitForIroh(
+          () => s.relay.blobGets >= 3,
+          reason: 'the two verified-source slots were never filled',
+        );
+        expect(firstBatch, 1);
+        expect(s.relay.blobGets, 3);
+        expect(s.sender.relayRecoveryVerifiedBytes(s.id), 128 * 1024);
+        expect(await s.spool.exists(), isFalse);
+        release.complete();
+        await _waitForIroh(() => s.sender.attachmentAvailableLocally(s.id));
+        expect(s.relay.blobGets, 4);
+        expect(await s.spool.readAsBytes(), Uint8List(400 * 1024));
+      },
+    );
+
+    test(
       'missing spool retry restores one verified copy with recipient offline',
       () async {
         final s = await missingSpool();
@@ -17555,6 +17796,60 @@ void registerMessengerControllerShard10() {
     );
 
     test(
+      'saved relay reads distinguish a renewed pairing from a revived contact',
+      () async {
+        final vault = _MemoryVaultStore();
+        final s = await offlineSender(accept: false, restartVault: vault);
+        await s.alice.flushPendingChanges();
+        s.bob.dispose();
+        s.alice.dispose();
+        final saved = await vault.load();
+        final peer = saved.contacts.single;
+        final session = saved.transferSessions.single;
+        final offer = session.relayBlobOffer!;
+        expect(offer['peerBinding'], isNotEmpty);
+        for (final change in ['revived', 'pairing', 'legacy', 'malformed']) {
+          final contact = switch (change) {
+            'revived' => peer.copyWith(
+              revivedAt: peer.trustedAt.add(const Duration(seconds: 1)),
+            ),
+            'pairing' => peer.copyWith(pairingRequestId: 'approved-update'),
+            _ => peer,
+          };
+          final grant = {...offer};
+          if (change == 'legacy') grant.remove('peerBinding');
+          if (change == 'malformed') grant['peerBinding'] = null;
+          final restored = _MemoryVaultStore();
+          final snapshot = saved.copyWith(
+            contacts: [contact],
+            transferSessions: [session.copyWith(relayBlobOffer: grant)],
+          );
+          await restored.save(
+            VaultSnapshot.fromJson(jsonDecode(jsonEncode(snapshot.toJson()))),
+          );
+          final receiver = await _createController(
+            relayClient: s.relay,
+            displayName: 'unused',
+            createIdentity: false,
+            vaultStore: restored,
+          );
+          try {
+            expect(
+              receiver.blockSourcesForTesting(s.id)?.sources.length,
+              change == 'revived' || change == 'malformed'
+                  ? equals(1)
+                  : greaterThan(1),
+              reason: change,
+            );
+            expect(s.relay.blobGets, 0);
+          } finally {
+            receiver.dispose();
+          }
+        }
+      },
+    );
+
+    test(
       'a manual download survives restart with the sender offline',
       () async {
         final vault = _MemoryVaultStore();
@@ -18121,6 +18416,64 @@ void registerMessengerControllerShard10() {
         timeout: const Duration(seconds: 30),
       );
     }, timeout: const Timeout(Duration(seconds: 90)));
+
+    for (final replace in [false, true]) {
+      test('relay registration held during publication (replace $replace)', () async {
+        final vault = _HeldRelayRegistration();
+        final controller = await _createController(
+          relayClient: _FakeRelayClient(),
+          displayName: 'Owner',
+          internetRelayHost: 'tcp://relay.example',
+          vaultStore: vault,
+        );
+        addTearDown(controller.dispose);
+        addTearDown(() {
+          if (!vault.release.isCompleted) vault.release.complete();
+        });
+        final route = controller.identity!.configuredRelays.first;
+        final first = controller.registerWithRelay(route);
+        await vault.entered.future.timeout(const Duration(seconds: 5));
+        expect(controller.relayRegisteredUntil(route), isNull);
+        expect((await vault.load()).relayTokens, isEmpty);
+        final joined = controller.registerWithRelay(route);
+        await expectLater(
+          controller.registerWithRelay(route, password: 'different'),
+          throwsStateError,
+        );
+        await expectLater(
+          controller.registerWithRelay(route, invite: 'another'),
+          throwsStateError,
+        );
+        if (replace) {
+          final failed = Future.wait([
+            expectLater(first, throwsStateError),
+            expectLater(joined, throwsStateError),
+          ]);
+          final remove = controller.removeRelay(route);
+          bool configured() => controller.identity!.configuredRelays.any(
+            (r) => r.routeKey == route.routeKey,
+          );
+          expect(configured(), isFalse);
+          final restore = controller.addRelay(
+            host: 'tcp://${route.host}',
+            port: route.port,
+          );
+          await _waitForIroh(configured, reason: 'relay was not added back');
+          vault.release.complete();
+          await failed;
+          await Future.wait([remove, restore]);
+          expect(controller.relayRegisteredUntil(route), isNull);
+          expect((await vault.load()).relayTokens, isEmpty);
+          await controller.registerWithRelay(route);
+        } else {
+          vault.release.complete();
+          await Future.wait([first, joined]);
+        }
+        expect(vault.attempts, replace ? 2 : 1);
+        expect(controller.relayRegisteredUntil(route), isNotNull);
+        expect((await vault.load()).relayTokens, hasLength(1));
+      });
+    }
 
     test(
       'without a registered relay no timer keeps running for blobs',

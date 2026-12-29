@@ -187,6 +187,58 @@ pub extern "C" fn conest_sync_pace_v1(busy: i64, bytes: i64, rate: i64, max_wait
         .map_or(-1, |remaining| remaining as i64)
 }
 
+/// Bits 0..2 identify key fields (chat, item, target). Bit 3 allows
+/// replacement by key. Bits 4..5 preserve controls ahead of file hints
+/// and messages ahead of controls. No IDs cross this boundary.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_sync_queue_slot_v1(kind: i64, fields: i64, single: i64) -> i64 {
+    use conest_core::sync_policy::{QueueOperation::*, QueuePriority};
+    if !(0..=7).contains(&fields) || !(0..=1).contains(&single) {
+        return -1;
+    }
+    let operation = match kind {
+        0 => Control,
+        1 => Sent,
+        2 => Received,
+        3 => Seen,
+        4 => FileInventory,
+        5 => FileQuery,
+        6 => ContactPull,
+        7 => ContactPage,
+        8 => Read,
+        9 => GroupState,
+        10 => Digest,
+        11 => Reach,
+        12 => Settings,
+        13 => State,
+        14 => GroupMessage,
+        _ => return -1,
+    };
+    let slot = operation.slot(fields as u8, single == 1);
+    let rank = match slot.priority {
+        QueuePriority::Hint => 0,
+        QueuePriority::Control => 16,
+        QueuePriority::Message => 32,
+    };
+    rank | slot.key.map_or(0, |key| 8 | i64::from(key))
+}
+
+#[test]
+fn slot_needs_a_complete_single_event() {
+    let slot = conest_sync_queue_slot_v1;
+    assert_eq!(slot(4, 2, 1), 10);
+    assert_eq!(slot(5, 0, 1), 0);
+    assert_eq!(slot(6, 4, 1), 28);
+    assert_eq!(slot(12, 0, 1), 24);
+    assert_eq!(slot(14, 3, 1), 27);
+    for kind in 0..15 {
+        assert_eq!(slot(kind, 7, 0), 32);
+    }
+    assert_eq!(slot(15, 0, 1), -1);
+    assert_eq!(slot(3, 8, 1), -1);
+    assert_eq!(slot(0, 0, 2), -1);
+}
+
 /// Bits 0..1 select traffic, 2..3 are hold policies, 4..5 select resume,
 /// 6 marks expiry and the remaining bits give the retry delay in seconds.
 #[unsafe(no_mangle)]

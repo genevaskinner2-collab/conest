@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_locales.dart';
 import '../discord/discord_account.dart';
 import '../discord/discord_directory.dart';
+import '../discord/discord_export.dart';
 import '../discord/discord_oauth.dart';
 import '../messenger_controller.dart';
 import 'network_chat_sources.dart' show NetworkChat;
 import 'route_visibility.dart';
 
+part 'discord_export.dart';
 part 'discord_offline_servers.dart';
 part 'discord_picture.dart';
 
@@ -120,6 +123,14 @@ List<NetworkChat> discordDirectoryEntries(
 
 String _errorText(DiscordSignInError error) => switch (error) {
   DiscordSignInError.denied => 'Discord did not grant access.',
+  DiscordSignInError.application =>
+    'Discord did not accept the app. Ask its owner to check the Application ID and registered redirect. Refreshing a saved login requires Public Client.',
+  DiscordSignInError.scope =>
+    'Discord did not accept the requested permissions. You can try again without optional linked accounts.',
+  DiscordSignInError.browser =>
+    'Could not open your browser. Check the default browser and try again.',
+  DiscordSignInError.callback =>
+    'Could not open the local sign-in callback. Close any other Conest sign-in and try again.',
   DiscordSignInError.expired => 'Access expired. Sign in again.',
   DiscordSignInError.invalid => 'Discord returned unexpected account details.',
   DiscordSignInError.rateLimited =>
@@ -135,6 +146,28 @@ String _errorText(DiscordSignInError error) => switch (error) {
     'Discord is unavailable. Check your connection and application setup.',
 };
 
+String _waitText(BuildContext context, DateTime deadline) {
+  final at = deadline.add(const Duration(microseconds: 999999));
+  String two(int value) => value.toString().padLeft(2, '0');
+  final day = DateUtils.isSameDay(at, DateTime.now())
+      ? ''
+      : '${MaterialLocalizations.of(context).formatShortDate(at)} ';
+  return 'Discord asked us to wait. Try again after $day${two(at.hour)}:${two(at.minute)}:${two(at.second)}.';
+}
+
+enum DiscordConsentAction { signIn, resume, replace }
+
+/// Public metadata only. The dialog never receives a stored login grant,
+/// a callback or browser proof.
+typedef DiscordConsentReview = ({
+  DiscordConsentAction action,
+  String applicationId,
+  String? userId,
+  String? username,
+  bool connections,
+  bool remember,
+});
+
 class DiscordOAuthPanel extends StatefulWidget {
   const DiscordOAuthPanel({
     super.key,
@@ -143,7 +176,7 @@ class DiscordOAuthPanel extends StatefulWidget {
     required this.visible,
   });
   final MessengerController controller;
-  final Future<bool> Function() review;
+  final Future<bool> Function(DiscordConsentReview) review;
   final bool Function() visible;
 
   @override
@@ -182,13 +215,25 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
     final remember = _remember;
     setState(() => _reviewing = true);
     try {
-      final consent = await widget.review();
+      final consent = await widget.review((
+        action: saved == null
+            ? DiscordConsentAction.signIn
+            : replacementLinks == null
+            ? DiscordConsentAction.resume
+            : DiscordConsentAction.replace,
+        applicationId: saved?.applicationId ?? id,
+        userId: saved?.userId,
+        username: saved?.username,
+        connections: replacementLinks ?? saved?.connections ?? links,
+        remember: saved != null || remember,
+      ));
       if (!mounted ||
           !consent ||
           _app.text != id ||
           _includeConnections != links ||
           _remember != remember ||
           !widget.visible() ||
+          !identical(selection, account.selection) ||
           !identical(widget.controller.discord.oauth, account)) {
         return;
       }
@@ -402,16 +447,27 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
               ListTile(
                 key: ValueKey('discord-oauth-saved-${saved.userId}'),
                 contentPadding: EdgeInsets.zero,
-                title: Text('Resume @${saved.username}'),
+                title: Text(
+                  account.needsSignIn(saved)
+                      ? 'Sign in again as @${saved.username}'
+                      : 'Resume @${saved.username}',
+                ),
                 subtitle: Text(
                   [
                     'Application ${saved.applicationId}',
                     if (saved.connections) 'Includes linked accounts',
+                    if (account.needsSignIn(saved))
+                      'Reopen in browser with the same permissions',
                   ].join(' · '),
                 ),
                 onTap: switching
                     ? null
-                    : () => _connect(account, selection, saved),
+                    : () => _connect(
+                        account,
+                        selection,
+                        saved,
+                        account.needsSignIn(saved) ? saved.connections : null,
+                      ),
                 trailing: IconButton(
                   key: ValueKey('discord-oauth-forget-${saved.userId}'),
                   tooltip: 'Forget saved sign-in',
@@ -436,7 +492,7 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
                 ),
             ],
             const Text(
-              'Sign in with Discord to view your profile, servers and membership details. Personal messages stay in Discord.',
+              'Sign in with Discord to view your profile, servers and membership details. Live messages stay in Discord.',
             ),
             if (!DiscordAccount.configured) ...[
               const SizedBox(height: 8),
@@ -508,7 +564,11 @@ class _DiscordOAuthPanelState extends State<DiscordOAuthPanel> {
               label: const Text('Sign in with Discord'),
             ),
           ],
-          if (account.error case final error?)
+          if (account.retryAt case final until?)
+            Text(_waitText(context, until)),
+          if (account.error case final error?
+              when error != DiscordSignInError.rateLimited ||
+                  account.retryAt == null)
             Text(
               _errorText(error),
               style: TextStyle(color: theme.colorScheme.error),
@@ -628,6 +688,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   List<DiscordGuild> _rows = const [];
   DiscordPrivilege? _privilege;
   bool _switching = false;
+  bool _export = false;
   DiscordGuild? _selected;
   DiscordMembership? _membership;
   _DirectoryPage _page = _DirectoryPage.servers;
@@ -749,6 +810,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         widget.account.busy ||
         _selected != null ||
         _page == _DirectoryPage.links ||
+        widget.account.retryAt != null ||
         !widget.account.canReviewAccess) {
       return;
     }
@@ -765,7 +827,8 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   Future<void> _connections(DiscordDirectory directory) async {
     if (!_visible ||
         !identical(directory, widget.account.directory) ||
-        widget.account.busy) {
+        widget.account.busy ||
+        widget.account.retryAt != null) {
       return;
     }
     setState(() {
@@ -838,6 +901,18 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           ),
         );
       }
+      if (_export) {
+        return _ExportScreen(
+          key: ObjectKey(data),
+          account: account,
+          owner: widget.owner,
+          current: () =>
+              _current && _export && identical(account.directory, data),
+          close: () {
+            if (_visible && _export) setState(() => _export = false);
+          },
+        );
+      }
       final guild = _selected;
       final root = guild == null && _page == _DirectoryPage.servers;
       return PopScope(
@@ -882,10 +957,12 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
               IconButton(
                 tooltip: 'Refresh',
                 icon: const Icon(Icons.refresh),
-                onPressed: account.busy
+                onPressed: account.busy || account.retryAt != null
                     ? null
                     : () {
-                        if (!_visible || !identical(data, account.directory)) {
+                        if (!_visible ||
+                            account.retryAt != null ||
+                            !identical(data, account.directory)) {
                           return;
                         }
                         if (_page == _DirectoryPage.access) {
@@ -907,14 +984,22 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                 if (root && _switching && widget.settings != null)
                   _switchAccounts(),
                 if (account.busy) const LinearProgressIndicator(),
-                if (account.error case final error?)
+                if (account.retryAt case final until?)
+                  Padding(
+                    key: const ValueKey('discord-oauth-wait'),
+                    padding: const EdgeInsets.all(12),
+                    child: Text(_waitText(context, until)),
+                  ),
+                if (account.error case final error?
+                    when error != DiscordSignInError.rateLimited ||
+                        account.retryAt == null)
                   Padding(
                     padding: const EdgeInsets.all(12),
                     child: Text(_errorText(error)),
                   ),
                 Expanded(
                   child: switch (_page) {
-                    _DirectoryPage.links => _links(),
+                    _DirectoryPage.links => _links(data),
                     _DirectoryPage.access => _accessInfo(data),
                     _DirectoryPage.servers =>
                       guild == null ? _list(data) : _server(guild),
@@ -1008,7 +1093,8 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
               if (widget.account.canReadConnections)
                 TextButton.icon(
                   key: const ValueKey('discord-oauth-links'),
-                  onPressed: widget.account.busy
+                  onPressed:
+                      widget.account.busy || widget.account.retryAt != null
                       ? null
                       : () => _connections(data),
                   icon: const Icon(Icons.link),
@@ -1190,9 +1276,27 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
         if (widget.account.canReviewAccess)
           TextButton.icon(
             key: const ValueKey('discord-oauth-access'),
-            onPressed: widget.account.busy ? null : () => _review(data),
+            onPressed: widget.account.busy || widget.account.retryAt != null
+                ? null
+                : () => _review(data),
             icon: const Icon(Icons.verified_user_outlined),
             label: const Text('Review authorized app'),
+          ),
+        if (DiscordDirectory.features.localExport)
+          TextButton.icon(
+            key: const ValueKey('discord-export'),
+            onPressed: widget.account.busy
+                ? null
+                : () {
+                    if (_visible &&
+                        _selected == null &&
+                        _page == _DirectoryPage.servers &&
+                        identical(data, widget.account.directory)) {
+                      setState(() => _export = true);
+                    }
+                  },
+            icon: const Icon(Icons.folder_open_outlined),
+            label: const Text('Browse my exported messages'),
           ),
         if (data.locale case final locale?) Text('Discord language · $locale'),
         if (data.created case final created?)
@@ -1272,7 +1376,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
 
   Widget _accessInfo(DiscordDirectory directory) {
     final details = _access;
-    if (details == null) return const SizedBox.shrink();
+    if (details == null) return _retry(directory, _DirectoryPage.access);
     final expires = details.expires.toLocal();
     final format = MaterialLocalizations.of(context);
     return ListView(
@@ -1303,9 +1407,33 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
     );
   }
 
-  Widget _links() {
+  Widget _retry(DiscordDirectory data, _DirectoryPage page) {
+    final account = widget.account;
+    if (account.busy || account.retryAt != null) return const SizedBox.shrink();
+    return Center(
+      child: OutlinedButton.icon(
+        key: const ValueKey('discord-oauth-retry'),
+        icon: const Icon(Icons.refresh),
+        label: Text(
+          page == _DirectoryPage.links
+              ? 'Retry linked accounts'
+              : 'Retry app details',
+        ),
+        onPressed: () {
+          if (_page != page || !_visible) return;
+          if (page == _DirectoryPage.links) {
+            _connections(data);
+          } else {
+            _review(data);
+          }
+        },
+      ),
+    );
+  }
+
+  Widget _links(DiscordDirectory data) {
     final links = _accounts;
-    if (links == null) return const SizedBox.shrink();
+    if (links == null) return _retry(data, _DirectoryPage.links);
     if (links.isEmpty) return const Center(child: Text('No linked accounts.'));
     final rows = links
         .where(
@@ -1447,10 +1575,10 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           Text('Created · ${date(created.toLocal())}'),
         if (guild.verified) const Text('Verified server'),
         if (guild.community) const Text('Community server'),
-        if (membership == null && widget.initial != null)
+        if (membership == null && !widget.account.busy)
           OutlinedButton(
             key: const ValueKey('discord-load-membership'),
-            onPressed: widget.account.busy
+            onPressed: widget.account.retryAt != null
                 ? null
                 : () {
                     final current = widget.account.directory;

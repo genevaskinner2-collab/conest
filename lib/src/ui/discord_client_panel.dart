@@ -22,6 +22,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
   Object? _profile;
   Object _view = Object();
   DialogRoute<bool>? _warning;
+  Object? _warningSelection;
   String? _selected;
   bool _busy = false;
   String? _error;
@@ -46,7 +47,16 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
 
   void _syncProfile({bool replaced = false}) {
     final profile = widget.controller.appModeOwner;
-    if (!replaced && identical(profile, _profile)) return;
+    if (!replaced && identical(profile, _profile)) {
+      if (_warningSelection != null &&
+          !identical(
+            _warningSelection,
+            widget.controller.discord.oauth.selection,
+          )) {
+        _closeWarning();
+      }
+      return;
+    }
     _profile = profile;
     _view = Object();
     _selected = null;
@@ -59,6 +69,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
     final dialog = _warning;
     if (dialog == null) return;
     _warning = null;
+    _warningSelection = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
     });
@@ -89,7 +100,10 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
         allContainingRoutesCurrent(context);
   }
 
-  Future<bool> _warn(AppLocalizations l10n) async {
+  Future<bool> _warn(
+    AppLocalizations l10n, [
+    DiscordConsentReview? access,
+  ]) async {
     late final DialogRoute<bool> dialog;
     void answer(bool accepted) {
       if (identical(_warning, dialog) && dialog.isCurrent) {
@@ -102,7 +116,46 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       builder: (context) => AlertDialog(
         title: Text(l10n.discordWarningTitle),
         scrollable: true,
-        content: Text(l10n.discordWarningBody),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(l10n.discordWarningBody),
+            if (access != null) ...[
+              const Divider(height: 24),
+              Text(
+                switch (access.action) {
+                  DiscordConsentAction.signIn => 'Sign in through your browser',
+                  DiscordConsentAction.resume => 'Resume @${access.username}',
+                  DiscordConsentAction.replace =>
+                    'Replace the saved sign-in for @${access.username}',
+                },
+                style: Theme.of(context).textTheme.titleSmall,
+                textDirection: TextDirection.ltr,
+              ),
+              if (access.userId case final id?)
+                Text('Discord account $id', textDirection: TextDirection.ltr),
+              Text(
+                'Application ${access.applicationId}',
+                textDirection: TextDirection.ltr,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Read your profile, server list and your membership details.',
+              ),
+              if (access.connections)
+                const Text(
+                  'Includes linked accounts, even those hidden from your profile.',
+                ),
+              const SizedBox(height: 8),
+              Text(
+                access.remember
+                    ? 'Keep a refresh grant in this encrypted profile to resume later.'
+                    : 'Use this sign-in for this session only.',
+              ),
+            ],
+          ],
+        ),
         actions: [
           TextButton(
             onPressed: () => answer(false),
@@ -117,11 +170,17 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
       ),
     );
     _warning = dialog;
+    _warningSelection = access == null
+        ? null
+        : widget.controller.discord.oauth.selection;
     try {
       return await Navigator.of(context, rootNavigator: true).push(dialog) ==
           true;
     } finally {
-      if (identical(_warning, dialog)) _warning = null;
+      if (identical(_warning, dialog)) {
+        _warning = null;
+        _warningSelection = null;
+      }
     }
   }
 
@@ -178,7 +237,7 @@ class _DiscordClientPanelState extends State<DiscordClientPanel> {
             DiscordOAuthPanel(
               key: ObjectKey(_profile),
               controller: widget.controller,
-              review: () => _warn(l10n),
+              review: (access) => _warn(l10n, access),
               visible: () => _visible(view),
             ),
           if (remove != null) ...[

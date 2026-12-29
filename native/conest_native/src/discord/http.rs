@@ -35,6 +35,7 @@ enum Error {
     Unavailable,
     TimedOut,
     Refused(discord::Failure),
+    OAuth(&'static str),
 }
 
 impl Error {
@@ -47,12 +48,21 @@ impl Error {
             Self::TimedOut => "timeout",
             Self::Refused(Failure::Denied) => "denied",
             Self::Refused(Failure::Expired) => "expired",
+            // Previous callers still retire this rejected grant.
+            Self::OAuth(issue) => return json!({"error":"expired","issue":issue}),
             Self::Refused(Failure::Limited(seconds)) => {
                 return json!({"error":"rateLimited","seconds":seconds});
             }
         };
         json!({"error":error})
     }
+}
+
+fn rejected_grant(body: &[u8]) -> Error {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|row| discord::oauth_issue(row["error"].as_str()?, true))
+        .map_or(Error::Refused(discord::Failure::Expired), Error::OAuth)
 }
 
 impl From<reqwest::Error> for Error {
@@ -354,7 +364,12 @@ impl Transport {
             };
             let failure = discord::failure(status, exchange.is_some(), retry, delay);
             match failure {
-                discord::Failure::Expired => self.grant = None,
+                discord::Failure::Expired => {
+                    self.grant = None;
+                    if exchange.is_some() {
+                        return Err(rejected_grant(&bytes));
+                    }
+                }
                 discord::Failure::Limited(seconds) => {
                     self.retry = Some(Instant::now() + Duration::from_secs(u64::from(seconds)))
                 }
@@ -601,6 +616,22 @@ mod tests {
         assert!(grant.route(member).is_none());
         grant.accept(ME, &json!({"id":"1"})).unwrap();
         assert_eq!(grant.route(member).unwrap(), member);
+    }
+
+    #[test]
+    fn rejected_grant_preserves_previous_error_and_omits_response_details() {
+        let response =
+            rejected_grant(br#"{"error":"unauthorized_client","error_description":"private"}"#);
+        assert_eq!(
+            response.reply(),
+            json!({"error":"expired","issue":"application"})
+        );
+        for body in [
+            &b"not json"[..],
+            br#"{"error":"unknown","token":"ignored"}"#,
+        ] {
+            assert_eq!(rejected_grant(body).reply(), json!({"error":"expired"}));
+        }
     }
 
     #[test]

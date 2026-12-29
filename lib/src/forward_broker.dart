@@ -371,10 +371,19 @@ extension _ForwardRequests on MessengerController {
   void _withdrawForwards(
     bool Function(String) removed, {
     bool destinations = false,
+    bool Function(String? binding)? retain,
   }) {
-    _transportRegistry?.withdrawQueuedHolders(removed, destinations: destinations);
+    // All unspent turns belong to the old decision. Independent durable
+    // work can retry only by obtaining a new turn on its original route.
+    _transportRegistry?.withdrawQueuedHolders(
+      removed,
+      destinations: destinations,
+    );
+    bool withdraw(String sender, String? binding) =>
+        removed(sender) && (destinations || retain?.call(binding) != true);
     _carriedPairs.removeWhere(
-      (pair, _) => removed(pair.$1) || (destinations && removed(pair.$2)),
+      (pair, row) =>
+          withdraw(pair.$1, row.binding) || (destinations && removed(pair.$2)),
     );
     if (destinations) {
       final endpoints = {
@@ -389,8 +398,9 @@ extension _ForwardRequests on MessengerController {
     final retained = [
       for (final entry in _snapshot.pendingForwards)
         if (!(destinations && removed(entry.toDeviceId)) &&
-            !removed(
+            !withdraw(
               _forwardReply(entry) ? entry.toDeviceId : entry.fromDeviceId,
+              entry.ownerBinding,
             ))
           entry,
     ];

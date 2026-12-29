@@ -9,6 +9,29 @@ class _Path {
 }
 
 void main() {
+  test('a verified arrival retires only older route failure evidence', () {
+    final at = DateTime.utc(2026);
+    final routes = RouteStriper<String>(now: () => at);
+    final old = routes.begin('lan', 1024);
+    routes.heardFrom('lan');
+    final next = routes.begin('lan', 1024);
+    routes.noteLate('lan', lease: old);
+    routes.failed(old);
+    expect(routes.isLate('lan'), isFalse);
+    expect(routes.isResting('lan'), isFalse);
+    routes.noteLate('lan', lease: next);
+    expect(routes.isLate('lan'), isTrue);
+    routes.failed(next);
+    expect(routes.isResting('lan'), isTrue);
+    final probe = routes.begin('lan', 1024);
+    routes.failed(probe);
+    expect(routes.probeFailed('lan'), isTrue);
+    routes.resetRoutes();
+    routes.noteLate('lan', lease: probe);
+    expect(routes.isLate('lan'), isFalse);
+    expect(routes.probeFailed('lan'), isFalse);
+  });
+
   test(
     'a late fast route yields the next block but remains a fallback',
     () async {

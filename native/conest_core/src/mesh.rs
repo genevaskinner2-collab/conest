@@ -73,6 +73,26 @@ impl Permission {
     }
 }
 
+/// Previously accepted work that can survive turning off one carrier.
+/// Bits 0..2 are XMPP, Matrix and email. Bit 3 is an explicitly bound
+/// non-carrier request. A relink or full withdrawal keeps no old rights.
+pub fn retained_grants(
+    enabled: u8,
+    disabled: u8,
+    legacy: bool,
+    same_link: bool,
+    withdrawn: u8,
+) -> Option<u8> {
+    if !matches!(withdrawn, 1 | 2 | 4) || (enabled | disabled) > 7 || enabled & disabled != 0 {
+        return None;
+    }
+    if !same_link {
+        return Some(0);
+    }
+    let prior = if legacy { 0b1111 & !disabled } else { enabled };
+    Some(prior & !withdrawn)
+}
+
 /// Only changes to a login or its binding retire a live carrier. XMPP
 /// endpoints are reconnect hints. A mail host or Matrix homeserver is a
 /// principal of the actual session. A cursor update never ends a session.
@@ -350,6 +370,33 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_preserves_only_independent_approved_routes() {
+        for enabled in 0..=7 {
+            for disabled in 0..=7 {
+                for legacy in [true, false] {
+                    for same in [true, false] {
+                        for removed in [1, 2, 4] {
+                            let kept = retained_grants(enabled, disabled, legacy, same, removed);
+                            if enabled & disabled != 0 {
+                                assert_eq!(kept, None);
+                                continue;
+                            }
+                            let mask = kept.unwrap();
+                            assert_eq!(mask & 8 != 0, same && legacy);
+                            for route in [1, 2, 4] {
+                                let had = enabled & route != 0 || (legacy && disabled & route == 0);
+                                assert_eq!(mask & route != 0, same && removed != route && had);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(retained_grants(0, 0, true, true, 3), None);
+        assert_eq!(retained_grants(8, 0, true, true, 4), None);
+    }
 
     #[test]
     fn forwarding_preserves_both_daily_limits_and_rolls_only_forward() {

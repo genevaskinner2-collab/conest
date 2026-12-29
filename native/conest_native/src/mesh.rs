@@ -64,6 +64,23 @@ pub extern "C" fn conest_mesh_owner_v1(flags: i64, choice: i64) -> i64 {
     }
 }
 
+/// Previously enabled, disabled, inherited and same-link flags. Returns
+/// the retained queue scope or -2 on inconsistent claims.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_mesh_withdraw_v1(flags: i64, withdrawn: i64) -> i64 {
+    let (Ok(flags), Ok(withdrawn)) = (u8::try_from(flags), u8::try_from(withdrawn)) else {
+        return -2;
+    };
+    conest_core::mesh::retained_grants(
+        flags & 7,
+        (flags >> 3) & 7,
+        flags & 64 != 0,
+        flags & 128 != 0,
+        withdrawn,
+    )
+    .map_or(-2, i64::from)
+}
+
 /// One carrier bit and five equality or ownership facts. The caller retains
 /// the session, credentials and any SDK incarnation token.
 #[unsafe(no_mangle)]
@@ -268,6 +285,17 @@ pub unsafe extern "C" fn conest_mesh_window_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_abi_rejects_ambiguous_permissions() {
+        let keep = conest_mesh_withdraw_v1;
+        assert_eq!(keep(192, 1), 14);
+        assert_eq!(keep(128 + 7, 4), 3);
+        assert_eq!(keep(64, 1), 0);
+        for (flags, removed) in [(9, 1), (256, 1), (192, 257), (192, -1), (-1, 4)] {
+            assert_eq!(keep(flags, removed), -2);
+        }
+    }
 
     #[test]
     fn forwarding_abi_never_truncates_counts_or_recovers_invalid_rows() {

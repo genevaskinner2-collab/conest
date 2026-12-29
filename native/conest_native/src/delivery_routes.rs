@@ -166,3 +166,27 @@ pub unsafe extern "C" fn conest_probe_order_v1(
     let out = unsafe { std::slice::from_raw_parts_mut(out, count) };
     conest_core::delivery_routes::rank_probes(rows, invite != 0, out).map_or(-1, |n| n as i32)
 }
+
+/// # Safety
+/// Caller provides count aligned observations and a disjoint buffer for
+/// count - sources u16 indices. Neither pointer escapes the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_relay_aliases_v1(
+    rows: *const conest_core::delivery_routes::RelayAlias,
+    count: usize,
+    sources: usize,
+    out: *mut u16,
+) -> i32 {
+    if count > LIMIT
+        || sources > count
+        || rows.is_null()
+        || out.is_null()
+        || !rows.is_aligned()
+        || !out.is_aligned()
+    {
+        return -1;
+    }
+    let input = unsafe { std::slice::from_raw_parts(rows, count) };
+    let output = unsafe { std::slice::from_raw_parts_mut(out, count - sources) };
+    conest_core::delivery_routes::relay_aliases(input, sources, output).map_or(-1, |n| n as i32)
+}

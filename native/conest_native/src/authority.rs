@@ -119,6 +119,23 @@ pub extern "C" fn conest_group_device_admission_v1(
     })
 }
 
+/// Select the latest authorized mutations per kind or actor and emoji.
+/// A mask includes bits 0..31, with -1 reserved for invalid input.
+///
+/// # Safety
+/// Caller provides a shared borrow of len initialized, aligned u32 values
+/// until this call returns. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_mutations_v1(input: *const u32, len: usize) -> i64 {
+    use conest_core::authority::{MUTATION_LIMIT, mutation_winners};
+    if input.is_null() || !input.is_aligned() || !(1..=MUTATION_LIMIT).contains(&len) {
+        return -1;
+    }
+    // SAFETY: required by caller above, checked length is at most 32.
+    let words = unsafe { std::slice::from_raw_parts(input, len) };
+    mutation_winners(words).map_or(-1, i64::from)
+}
+
 /// Return the requested inventory rows as a 32-bit mask or -1 on an
 /// inconsistent cursor. No author or event identifiers cross the ABI.
 ///
@@ -318,6 +335,19 @@ mod tests {
             words[0] = 1;
             assert_eq!(select(words.as_mut_ptr(), words.len()), 2);
             assert_eq!(words, [1, 2, 65536]);
+        }
+    }
+
+    #[test]
+    fn mutation_mask_keeps_bit_31_and_rejects_bad_ordinals() {
+        use super::conest_group_mutations_v1 as select;
+        let mut words = [0x83; 32];
+        unsafe {
+            assert_eq!(select(words.as_ptr(), 32), 1_i64 << 31);
+            assert_eq!(select(std::ptr::null(), 3), -1);
+            assert_eq!(select(words.as_ptr(), 33), -1);
+            words[0] = 0x183;
+            assert_eq!(select(words.as_ptr(), 32), -1);
         }
     }
 

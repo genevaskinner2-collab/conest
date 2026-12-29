@@ -472,6 +472,7 @@ class MatrixClientService extends ChangeNotifier {
   showNotification;
   final Future<void> Function(String id)? dismissNotification;
   bool _notificationSupport = false;
+  bool _roomAlerts = false;
   Object? _notificationChange;
   Object? _notificationStop;
   _MatrixNotifications? _notices;
@@ -897,6 +898,7 @@ class MatrixClientService extends ChangeNotifier {
       _messageCommands = started['messageCommands'] == 1;
       _threads = _messageCommands && started['threads'] == 1;
       _notificationSupport = started['notifications'] == 1;
+      _roomAlerts = started['roomAlerts'] == 1;
       if (supportsNotifications) _notices = _MatrixNotifications(this);
       _directHandoffs = started['directHandoffs'] == 1;
       _reviewedLeave = started['reviewedLeave'] == 1;
@@ -1000,6 +1002,7 @@ class MatrixClientService extends ChangeNotifier {
     retireNotifications();
     _notices = null;
     _notificationSupport = false;
+    _roomAlerts = false;
     _notificationStop = null;
     _notificationChange = null;
     _roomRefresh?.cancel();

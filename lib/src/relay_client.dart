@@ -130,6 +130,23 @@ class RelayV2Info {
 /// What the relay's identity signs to vouch for its session key.
 final List<int> relayV2BindingLabel = utf8.encode('conest-relay-noise-key-v1');
 
+/// Identity also tracks a removal followed by restoring the same value.
+/// A regular refresh of the controller's unchanged map keeps this object.
+final class _RelayCredential {
+  _RelayCredential(this.value);
+  final String value;
+  late final DateTime? expiry = value.startsWith('v1.')
+      ? RelayClient.tokenExpiry(value)
+      : null;
+
+  bool get available => validAt(value, expiry, DateTime.now());
+
+  static bool validAt(String value, DateTime? expiry, DateTime now) =>
+      value.isNotEmpty &&
+      value.length <= 256 &&
+      (!value.startsWith('v1.') || expiry?.isAfter(now) == true);
+}
+
 class RelayClient {
   const RelayClient();
 
@@ -403,14 +420,19 @@ class RelayClient {
   }
 
   /// Registration tokens, by relay identity (from the vault).
-  static final Map<String, String> _tokens = {};
+  static final Map<String, _RelayCredential> _tokens = {};
+
+  static void _rememberToken(String identity, String token) {
+    if (_tokens[identity]?.value != token) {
+      _tokens[identity] = _RelayCredential(token);
+    }
+  }
 
   /// Sets the tokens stores carry (inside sessions only, never in the
   /// clear) to relays that take messages from registered accounts only.
   static void setRelayTokens(Map<String, String> tokens) {
-    _tokens
-      ..clear()
-      ..addAll(tokens);
+    _tokens.removeWhere((identity, _) => !tokens.containsKey(identity));
+    tokens.forEach(_rememberToken);
   }
 
   /// When [token] (`v1.account.scope.quota.expiry.mac`) runs out.
@@ -430,14 +452,15 @@ class RelayClient {
   /// Older opaque credentials have no local deadline. Only a pinned
   /// relay session can decide whether it accepts a registration.
   static bool usableRegistration(String? token, DateTime now) {
-    if (token == null || token.isEmpty || token.length > 256) return false;
-    return !token.startsWith('v1.') || tokenExpiry(token)?.isAfter(now) == true;
+    if (token == null) return false;
+    final deadline = token.startsWith('v1.') ? tokenExpiry(token) : null;
+    return _RelayCredential.validAt(token, deadline, now);
   }
 
   /// Resolve once before discovery or queuing. A standalone client may
   /// have no registration. An explicitly empty scope never borrows one.
   static String? _blobOwner(String? identity, String? ownerToken) {
-    final selected = ownerToken ?? _tokens[identity];
+    final selected = ownerToken ?? _tokens[identity]?.value;
     if (selected != null && !usableRegistration(selected, DateTime.now())) {
       throw StateError('Relay registration unavailable.');
     }
@@ -542,7 +565,9 @@ class RelayClient {
     }
     // A profile-owned registration publishes its token only after the
     // atomic vault decision succeeds. Standalone callers have no vault.
-    if (stillAllowed == null) _tokens[expectedIdentityPublicKeyBase64] = token;
+    if (stillAllowed == null) {
+      _rememberToken(expectedIdentityPublicKeyBase64, token);
+    }
     return token;
   }
 
@@ -1082,9 +1107,26 @@ class RelayClient {
       }
     }
     if (canUseSession) {
+      // Capture the registration before any pool, discovery or queue wait.
+      // An unregistered request never picks up a later profile's token.
+      // This guard is session-only. No token is added to a v1 fallback.
+      final selected = action == 'store' || action == 'health'
+          ? _tokens[expectedIdentityPublicKeyBase64]
+          : null;
+      var sessionAllowed = stillAllowed;
+      String? registration;
+      if (selected != null && selected.available) {
+        registration = selected.value;
+        final expiry = selected.expiry;
+        sessionAllowed = () =>
+            identical(_tokens[expectedIdentityPublicKeyBase64], selected) &&
+            (expiry == null || expiry.isAfter(DateTime.now())) &&
+            stillAllowed?.call() != false;
+      }
       final viaSession = await _trySession(
         blobOwner: blobOwner,
-        stillAllowed: stillAllowed,
+        registration: registration,
+        stillAllowed: sessionAllowed,
         cancelled: cancelled,
         stageHealth: stageHealth,
         host: endpoint.host,
@@ -1562,6 +1604,7 @@ class RelayClient {
     required int maxResponseBytes,
     required bool stageHealth,
     String? blobOwner,
+    String? registration,
     bool Function()? stillAllowed,
     Future<void>? cancelled,
   }) async {
@@ -1645,7 +1688,7 @@ class RelayClient {
     // registration to GET, HAS or any cleartext fallback.
     final token = switch (request['action']) {
       'blob_put' || 'blob_delete' => blobOwner,
-      'store' || 'health' => _tokens[expectedIdentityPublicKeyBase64],
+      'store' || 'health' => registration,
       _ => null,
     };
     final outgoing = token == null ? request : {...request, 'token': token};
@@ -1675,7 +1718,7 @@ class RelayClient {
       throw StateError(body['error'] as String? ?? 'Relay request failed.');
     }
     if (request['action'] == 'health' && stillAllowed?.call() == false) {
-      throw StateError('Hidden relay address changed.');
+      throw StateError('Relay settings changed.');
     }
     if (!stageHealth &&
         request['action'] == 'health' &&

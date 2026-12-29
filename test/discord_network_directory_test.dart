@@ -90,6 +90,17 @@ class _Connection extends Fake
   void close() {}
 }
 
+class _Throttled extends _Connection implements DiscordRetryInfo {
+  int calls = 0;
+  @override
+  Duration get retryIn => const Duration(seconds: 5);
+  @override
+  Future<List<DiscordLinkedAccount>> connections(String userId) async {
+    if (++calls == 1) throw DiscordSignInError.rateLimited;
+    return super.connections(userId);
+  }
+}
+
 class _ReturningAccount extends _Connection
     implements DiscordPersistentConnection {
   @override
@@ -105,14 +116,25 @@ class _ReturningAccount extends _Connection
   }
 }
 
+class _Expired extends _ReturningAccount {
+  @override
+  Future<DiscordDirectory> resume(DiscordSavedLogin saved) async =>
+      throw DiscordSignInError.expired;
+}
+
 class _Directory extends Fake implements DiscordService {
-  _Directory(void Function() changed, [DiscordSessionStore? store])
-    : accounts = DiscordAccounts(
-        canConnect: () => true,
-        changed: changed,
-        store: store,
-        connection: store == null ? _Connection.new : _ReturningAccount.new,
-      );
+  _Directory(
+    void Function() changed, [
+    DiscordSessionStore? store,
+    DiscordConnection Function()? connection,
+  ]) : accounts = DiscordAccounts(
+         canConnect: () => true,
+         changed: changed,
+         store: store,
+         connection:
+             connection ??
+             (store == null ? _Connection.new : _ReturningAccount.new),
+       );
   @override
   final DiscordAccounts accounts;
   @override
@@ -122,10 +144,11 @@ class _Directory extends Fake implements DiscordService {
 }
 
 class _Controller extends Fake implements MessengerController {
-  _Controller([this.store]);
+  _Controller([this.store, this.connection]);
+  final DiscordConnection Function()? connection;
   final DiscordSessionStore? store;
   @override
-  late final _Directory discord = _Directory(changes.notify, store);
+  late final _Directory discord = _Directory(changes.notify, store, connection);
   bool hidden = false;
   @override
   Object appModeOwner = Object();
@@ -180,7 +203,15 @@ void main() {
               child: DiscordOAuthPanel(
                 controller: controller,
                 visible: () => true,
-                review: () async {
+                review: (access) async {
+                  expect(access, (
+                    action: DiscordConsentAction.replace,
+                    applicationId: '100000000000000001',
+                    userId: '42',
+                    username: 'person',
+                    connections: true,
+                    remember: true,
+                  ));
                   reviews++;
                   return false;
                 },
@@ -209,6 +240,85 @@ void main() {
       expect(reviews, 1);
       expect(accounts.current.directory, isNull);
       expect(accounts.saved.single.connections, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  testWidgets(
+    'a refused saved login offers reviewed browser recovery for the same account',
+    (tester) async {
+      final stored = <String, Object?>{
+        'version': 1,
+        'accounts': [
+          for (final id in ['42', '43'])
+            {
+              'id': id,
+              'application': '100000000000000001',
+              'username': 'person$id',
+              'connections': id == '42',
+              'refresh': 'synthetic-$id',
+            },
+        ],
+      };
+      final controller = _Controller(
+        DiscordSessionStore(
+          read: () => stored,
+          write: (_, _) async => throw StateError('unexpected write'),
+        ),
+        _Expired.new,
+      );
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.resume(
+        account.selection,
+        accounts.saved.firstWhere((s) => s.userId == '42'),
+        acceptedRisk: true,
+      );
+      final reviews = <DiscordConsentReview>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DiscordOAuthPanel(
+                controller: controller,
+                visible: () => true,
+                review: (intent) async {
+                  reviews.add(intent);
+                  return false;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final entry = find.byKey(const ValueKey('discord-oauth-saved-42'));
+      await tester.ensureVisible(entry);
+      await tester.pumpAndSettle();
+      expect(find.text('Resume @person43'), findsOneWidget);
+      if (!DiscordDirectory.features.reauthorize) {
+        expect(find.text('Resume @person42'), findsOneWidget);
+        return;
+      }
+      expect(find.text('Sign in again as @person42'), findsOneWidget);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(reviews.single, (
+        action: DiscordConsentAction.replace,
+        applicationId: '100000000000000001',
+        userId: '42',
+        username: 'person42',
+        connections: true,
+        remember: true,
+      ));
+      expect(account.busy, isFalse);
+      expect(account.directory, isNull);
+      expect(accounts.saved.length, 2);
+      expect(find.textContaining('synthetic-'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
@@ -261,7 +371,7 @@ void main() {
                 listenable: controller,
                 builder: (context, _) => DiscordOAuthPanel(
                   controller: controller,
-                  review: () async => true,
+                  review: (_) async => true,
                   visible: () => true,
                 ),
               ),
@@ -343,6 +453,100 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.text('Load server icon'), findsNothing);
       expect(find.text('Load profile photo'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
+    'Discord rate limits wake the screen once and require manual retry',
+    (tester) async {
+      final api = _Throttled();
+      final controller = _Controller(null, () => api);
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        includeConnections: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final context = tester.element(find.text('Landing'));
+      DiscordChatSource(controller).chats().single.open(context);
+      await tester.pumpAndSettle();
+      final links = find.byKey(const ValueKey('discord-oauth-links'));
+      final stale = tester.widget<TextButton>(links).onPressed!;
+      await tester.tap(links);
+      await tester.pumpAndSettle();
+      stale();
+      await tester.pump();
+      expect(api.calls, 1);
+      expect(find.textContaining('Try again after'), findsOneWidget);
+      final refresh = find.widgetWithIcon(IconButton, Icons.refresh);
+      expect(tester.widget<IconButton>(refresh).onPressed, isNull);
+      final retry = find.byKey(const ValueKey('discord-oauth-retry'));
+      expect(retry, findsNothing);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(api.calls, 1);
+      expect(find.textContaining('Try again after'), findsNothing);
+      expect(tester.widget<IconButton>(refresh).onPressed, isNotNull);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(api.calls, 2);
+      expect(find.text('Private Name'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.connections,
+  );
+
+  testWidgets(
+    'Discord exported history needs an explicit folder and retires on account change',
+    (tester) async {
+      final controller = _Controller();
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final context = tester.element(find.text('Landing'));
+      DiscordChatSource(controller).chats().single.open(context);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('person'));
+      await tester.pumpAndSettle();
+      final button = find.byKey(const ValueKey('discord-export'));
+      if (!DiscordDirectory.features.localExport) {
+        expect(button, findsNothing);
+        return;
+      }
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      final select = find.byKey(const ValueKey('discord-export-folder'));
+      expect(select, findsOneWidget);
+      expect(find.textContaining('Only messages you sent'), findsOneWidget);
+      final stale = tester.widget<FilledButton>(select).onPressed!;
+      accounts.add(account.selection);
+      stale();
+      await tester.pumpAndSettle();
+      expect(select, findsNothing);
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     skip: !DiscordDirectory.available,

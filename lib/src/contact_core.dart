@@ -3,6 +3,10 @@ import 'dart:ffi';
 import 'account/account_model.dart' show maxDeviceListVersion;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_route_plan.dart'
+    show RouteObservation, ProfileMerge, ProfileAction, PendingRouteProbes;
+export 'conversation_exchange_plan.dart'
+    show ContactExchange, exchangePlan, exchangeFields, pendingRequestMask;
 export 'conversation_invite_plan.dart' show InviteSource, InviteAction, inviteAction;
 export 'conversation_contacts.dart' show ContactLifecycle, PairingPhase, RemovalNotice;
 

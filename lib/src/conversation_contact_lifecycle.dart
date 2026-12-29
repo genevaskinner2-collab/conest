@@ -74,7 +74,11 @@ extension _ConversationContactLifecycle on MessengerController {
       for (final contact in _snapshot.contacts)
         if (contact.accountAnchorDeviceId == deviceId) contact.deviceId,
     };
+    _pendingRouteUpdateProbes.retire(leaving);
     for (final id in leaving) {
+      _heartbeatFlights.remove(id);
+      _carrierRefreshAskedAt.remove(id);
+      _carrierRefreshAskedDigest.remove(id);
       _stagedAttachments.remove(id);
       _contactPairingInFlight.remove(id);
       _removalNoticesAt.remove(id);
@@ -233,6 +237,7 @@ extension _ConversationContactLifecycle on MessengerController {
           ? ContactPairingState.accepted
           : ContactPairingState.queued,
       pairingRequestId: approvalGranted ? pairingRequestId : _randomId('pair'),
+      clearPairingRequestId: approvalGranted && pairingRequestId == null,
       clearPairingLastAttemptAt: true,
     );
     if (!_ownsPairing(owner) ||

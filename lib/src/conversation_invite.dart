@@ -164,7 +164,7 @@ extension _ConversationInvite on MessengerController {
           attemptReciprocalExchange: true,
           recipientKnowsIdentity: request != null,
           approvalGranted: request != null,
-          pairingRequestId: request?.id,
+          pairingRequestId: request?.pairingId,
           approvalCommitted: (row) =>
               live() &&
               identical(row, _contactByDeviceId(id)) &&
@@ -207,7 +207,7 @@ extension _ConversationInvite on MessengerController {
       pairingState: plan.accepted
           ? ContactPairingState.accepted
           : ContactPairingState.queued,
-      pairingRequestId: plan.accepted ? request!.id : _randomId('pair'),
+      pairingRequestId: plan.accepted ? request!.pairingId : _randomId('pair'),
       carrierAddresses: hints.carriers,
       bitchatInboxSecret: hints.bitchatInboxSecret,
       matrixAddress: hints.matrixAddress,
@@ -244,7 +244,7 @@ extension _ConversationInvite on MessengerController {
           _sendReciprocalContactExchange(
             peer,
             recipientKnowsIdentity: true,
-            pairingRequestId: request.id,
+            pairingRequestId: request.pairingId,
             pairingResponse: 'accepted',
             pairingStillCurrent: current,
           ).catchError((Object _) => false),
@@ -364,7 +364,7 @@ extension _ConversationInvite on MessengerController {
           _sendReciprocalContactExchange(
             contact,
             recipientKnowsIdentity: true,
-            pairingRequestId: request.id,
+            pairingRequestId: request.pairingId,
             pairingResponse: 'accepted',
             pairingStillCurrent: paired,
           ).catchError((Object error) {
@@ -644,13 +644,13 @@ extension _ConversationInvite on MessengerController {
         capabilities: invite.capabilities,
         transportIdentityVerifiedAt: invite.version >= 6 ? _now() : null,
         pairingState: ContactPairingState.accepted,
-        pairingRequestId: request.id,
+        pairingRequestId: request.pairingId,
       );
       if (!current()) return;
       await _sendReciprocalContactExchange(
         peer,
         recipientKnowsIdentity: true,
-        pairingRequestId: request.id,
+        pairingRequestId: request.pairingId,
         pairingResponse: response,
         pairingStillCurrent: current,
       );

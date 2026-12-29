@@ -69,5 +69,61 @@ void main() {
       expect(records, same(prior));
       expect(tracker.stateFor('dev-bob'), ContactReachabilityState.online);
     });
+    test(
+      'indexed updates preserve first duplicates, snapshot isolation and restoration',
+      () {
+        records = List.generate(
+          192,
+          (i) => ContactReachabilityRecord(deviceId: 'd$i'),
+        );
+        records.add(const ContactReachabilityRecord(deviceId: 'd0'));
+        final external = records;
+        final indexed = ReachabilityTracker(
+          recordsProvider: () => records,
+          recordsUpdater: (next) => records = next,
+          nowProvider: () => now,
+        );
+        indexed.noteProbeReply('d0', heartbeat: true, at: now);
+        final saved = records;
+        expect(saved.first.lastHeartbeatReplyAt, now);
+        expect(saved.first.lastAnySignalAt, now);
+        expect(saved.first.lastTwoWaySuccessAt, now);
+        expect(saved.last.lastTwoWaySuccessAt, isNull);
+        expect(external.first.lastHeartbeatReplyAt, isNull);
+        external[75] = const ContactReachabilityRecord(deviceId: 'replacement');
+        expect(saved[75].deviceId, 'd75');
+        expect(() => saved[75] = external[75], throwsUnsupportedError);
+        expect(() => saved.clear(), throwsUnsupportedError);
+        for (var i = 1; i < 192; i++) {
+          indexed.noteHeartbeatAttempt('d$i');
+        }
+        indexed.ensure('added');
+        indexed.noteFailure('added');
+        expect(indexed.recordByDeviceId('added')?.lastFailureAt, now);
+        expect(saved[191].lastHeartbeatAttemptAt, isNull);
+        final latest = records;
+        records = saved;
+        expect(indexed.recordByDeviceId('added'), isNull);
+        expect(
+          indexed.recordByDeviceId('d191')?.lastHeartbeatAttemptAt,
+          isNull,
+        );
+        indexed.ensure('other');
+        expect(indexed.recordByDeviceId('other'), isNotNull);
+        records = latest;
+        expect(indexed.recordByDeviceId('other'), isNull);
+        expect(indexed.recordByDeviceId('d191')?.lastHeartbeatAttemptAt, now);
+        final decoded = VaultSnapshot.fromJson(
+          VaultSnapshot.empty().copyWith(reachabilityRecords: records).toJson(),
+        );
+        expect(decoded.reachabilityRecords[191].lastHeartbeatAttemptAt, now);
+        indexed.remove('d0');
+        expect(indexed.recordByDeviceId('d0'), isNull);
+        expect(records.length, 192);
+        records = external;
+        expect(indexed.recordByDeviceId('replacement'), isNotNull);
+        expect(indexed.recordByDeviceId('d75'), isNull);
+      },
+    );
   });
 }

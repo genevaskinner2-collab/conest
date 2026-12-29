@@ -683,3 +683,62 @@ pub extern "C" fn conest_contact_invitation_v1(origin: u8, bits: u16) -> i32 {
         None => -1,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_exchange_v1(response: u8, bits: u16) -> i32 {
+    use conest_core::contacts::{Exchange::*, exchange};
+    match exchange(response, bits) {
+        Some(Ignore) => 0,
+        Some(Request) => 1,
+        Some(Answer) => 2,
+        Some(Profile) => 3,
+        Some(Implied) => 4,
+        Some(Accepted) => 5,
+        Some(Declined) => 6,
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_exchange_fields_v1(response: u8, bits: u16) -> i32 {
+    if bits > 3 {
+        return -1;
+    }
+    conest_core::contacts::exchange_fields(response, bits & 1 != 0, bits & 2 != 0)
+        .map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_pending_requests_v1(count: u8, facts: u64) -> i32 {
+    conest_core::contacts::pending_requests(count, facts).map_or(-1, |mask| mask as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_route_v1(flags: u16) -> i32 {
+    conest_core::contacts::route_update(flags).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_profile_v1(flags: u16, current: i64, incoming: i64) -> i32 {
+    conest_core::contacts::profile_update(flags, current, incoming).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_heartbeat_v1(
+    flags: u16,
+    interval: i64,
+    success: i64,
+    attempt: i64,
+) -> i32 {
+    conest_core::contacts::heartbeat(flags, interval, success, attempt).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_presence_v1(flags: u8, success: i64, signal: i64) -> i32 {
+    conest_core::contacts::presence(flags, success, signal).map_or(-1, i32::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_refresh_v1(flags: u8, age: i64) -> i32 {
+    conest_core::contacts::refresh(flags, age).map_or(-1, i32::from)
+}

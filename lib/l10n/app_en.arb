@@ -9416,6 +9416,26 @@
   "@telegramPollReadOnly": {
     "description": "Voting is unavailable for this Telegram poll."
   },
+  "telegramFirstUnread": "First unread message",
+  "@telegramFirstUnread": {
+    "description": "Open a read-only window at the first unread Telegram message."
+  },
+  "telegramShowSpoiler": "Show hidden text",
+  "@telegramShowSpoiler": {
+    "description": "Open hidden Telegram text for this message only."
+  },
+  "telegramEditSpoiler": "Edit message with spoilers",
+  "@telegramEditSpoiler": {
+    "description": "Edit a Telegram message containing hidden text."
+  },
+  "telegramVisibleText": "Visible text",
+  "@telegramVisibleText": {
+    "description": "Text that will be visible to Telegram readers immediately."
+  },
+  "telegramHiddenText": "Hidden text",
+  "@telegramHiddenText": {
+    "description": "Text that Telegram readers must reveal explicitly."
+  },
   "telegramComments": "Comments",
   "@telegramComments": {
     "description": "Open the discussion of a Telegram channel post."

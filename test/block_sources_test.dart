@@ -78,6 +78,31 @@ Map<BlockSource, int> _fetch(
 }
 
 void main() {
+  test(
+    'a missed deadline hedges the old block without demoting a proven peer',
+    () {
+      var now = DateTime.utc(2026);
+      final set =
+          BlockSourceSet(primary: _sender, blockBytes: _block, now: () => now)
+            ..add(_laptop)
+            ..begin(0, _sender)
+            ..begin(1, _sender);
+      now = now.add(const Duration(milliseconds: 20));
+      set.delivered(1, _sender);
+      now = now.add(const Duration(seconds: 4));
+      const paused = (direct: 'sender', maximum: 0);
+      expect(set.takeHedges(paths: paused), isEmpty);
+      expect(set.nextHedgeIn(paths: paused), isNull);
+      expect(set.striper.isLate(_sender), isFalse);
+      expect(set.takeHedges(), [(0, _laptop)]);
+      expect(set.striper.isLate(_sender), isFalse);
+      set.failed(0, _sender);
+      expect(set.striper.isResting(_sender), isFalse);
+      expect(set.delivered(0, _laptop), isTrue);
+      expect(set.hasRequests, isFalse);
+    },
+  );
+
   test('a cable replug retires only that peer and preserves live hedges', () {
     const relay = BlockSource.relayBlob('server');
     final sources = BlockSourceSet(primary: _sender, blockBytes: _block)

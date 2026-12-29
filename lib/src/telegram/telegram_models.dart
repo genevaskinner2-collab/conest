@@ -9,6 +9,7 @@ import 'telegram_outbox.dart';
 import 'telegram_poll.dart';
 import 'telegram_posting.dart';
 import 'telegram_photo.dart';
+import 'telegram_spoilers.dart';
 
 const int maxTelegramChats = 3000;
 const int maxTelegramMessagesPerChat = 400;
@@ -124,6 +125,7 @@ class TgContent {
     this.typeName = '',
     this.captionAboveMedia = false,
     this.poll,
+    this.spoilers,
     this.listened,
     this.viewed,
     this.secret = false,
@@ -131,8 +133,14 @@ class TgContent {
 
   final TgContentKind kind;
 
-  /// The text, or a file's caption.
+  /// Ordinary message projections always conceal text marked as a spoiler.
   final String text;
+  final TelegramSpoilers? spoilers;
+  String get originalText => spoilers?.original ?? text;
+
+  bool sameText(TgContent other) =>
+      text == other.text &&
+      (spoilers?.same(other.spoilers) ?? other.spoilers == null);
   final TgFile? file;
 
   /// TDLib's content type when it is not one Conest shows.
@@ -178,6 +186,7 @@ class TgContent {
       typeName: typeName,
       captionAboveMedia: captionAboveMedia,
       poll: poll,
+      spoilers: spoilers,
       listened: listened ?? this.listened,
       viewed: viewed ?? this.viewed,
       secret: secret,
@@ -191,11 +200,34 @@ class TgContent {
   static TgContent parse(Object? json) {
     if (json is! Map) return const TgContent(TgContentKind.other);
     final type = json['@type'];
-    String formatted(Object? value) =>
-        value is Map ? tdText(value['text'], maxTelegramTextChars) : '';
+    TgContent formatted(
+      TgContentKind kind,
+      Object? body, {
+      bool secret = false,
+      bool captionAboveMedia = false,
+      TgFile? file,
+      bool? listened,
+    }) {
+      final original = body is Map
+          ? tdText(body['text'], maxTelegramTextChars)
+          : '';
+      final spoilers = body is Map
+          ? TelegramSpoilers.parse(original, body['entities'])
+          : null;
+      return TgContent(
+        kind,
+        text: spoilers?.masked ?? original,
+        spoilers: spoilers,
+        secret: secret,
+        captionAboveMedia: captionAboveMedia,
+        file: file,
+        listened: listened,
+      );
+    }
+
     switch (type) {
       case 'messageText':
-        return TgContent(TgContentKind.text, text: formatted(json['text']));
+        return formatted(TgContentKind.text, json['text']);
       case 'messagePhoto':
         final photo = json['photo'];
         final secret = json['is_secret'];
@@ -225,20 +257,20 @@ class TgContent {
             best = TgFile.parse(sizes[at]['photo'], name: 'photo.jpg');
           }
         }
-        return TgContent(
+        return formatted(
           TgContentKind.photo,
+          json['caption'],
           secret: secret != null && secret != false,
           captionAboveMedia: json['show_caption_above_media'] == true,
-          text: formatted(json['caption']),
           file: best,
         );
       case 'messageVideo':
         final video = json['video'];
-        return TgContent(
+        return formatted(
           TgContentKind.video,
+          json['caption'],
           secret: json['is_secret'] != null && json['is_secret'] != false,
           captionAboveMedia: json['show_caption_above_media'] == true,
-          text: formatted(json['caption']),
           file:
               video is Map &&
                   (json['is_secret'] == null || json['is_secret'] == false)
@@ -261,9 +293,9 @@ class TgContent {
         );
       case 'messageDocument':
         final document = json['document'];
-        return TgContent(
+        return formatted(
           TgContentKind.document,
-          text: formatted(json['caption']),
+          json['caption'],
           file: document is Map
               ? TgFile.parse(
                   document['document'],
@@ -273,21 +305,21 @@ class TgContent {
         );
       case 'messageVoiceNote':
         final voice = json['voice_note'];
-        return TgContent(
+        return formatted(
           TgContentKind.voice,
+          json['caption'],
           listened: json['is_listened'] is bool
               ? json['is_listened'] as bool
               : null,
-          text: formatted(json['caption']),
           file: voice is Map
               ? TgFile.parse(voice['voice'], name: 'voice.ogg')
               : null,
         );
       case 'messageAudio':
         final audio = json['audio'];
-        return TgContent(
+        return formatted(
           TgContentKind.audio,
-          text: formatted(json['caption']),
+          json['caption'],
           file: audio is Map
               ? TgFile.parse(
                   audio['audio'],
@@ -893,7 +925,8 @@ class TgSponsored {
     final text = body is Map ? body['text'] : null;
     if (text is! String ||
         text.length > maxTelegramTextChars ||
-        text.trim().isEmpty) {
+        text.trim().isEmpty ||
+        TelegramSpoilers.parse(text, body['entities']) != null) {
       return null;
     }
     final sponsor = json['sponsor'];

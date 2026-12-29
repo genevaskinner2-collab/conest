@@ -6677,6 +6677,21 @@ class AppLocalizationsRu extends AppLocalizations {
   String get telegramPollReadOnly => 'Только просмотр';
 
   @override
+  String get telegramFirstUnread => 'Первое непрочитанное сообщение';
+
+  @override
+  String get telegramShowSpoiler => 'Показать скрытый текст';
+
+  @override
+  String get telegramEditSpoiler => 'Изменить сообщение со спойлерами';
+
+  @override
+  String get telegramVisibleText => 'Видимый текст';
+
+  @override
+  String get telegramHiddenText => 'Скрытый текст';
+
+  @override
   String get telegramComments => 'Комментарии';
 
   @override

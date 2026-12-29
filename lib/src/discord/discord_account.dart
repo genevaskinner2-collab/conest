@@ -150,11 +150,19 @@ final class DiscordAccount {
   final DiscordConnection Function() _connection;
   final DiscordSessionStore? _store;
   DiscordSavedLogin? _saved;
+  String? _expiredUser;
   bool _remember = false;
   bool _committing = false;
 
   bool get committing => _committing;
   bool get remembered => _saved != null;
+
+  bool needsSignIn(DiscordSavedLogin entry) =>
+      !_disposed &&
+      _directory == null &&
+      _expiredUser == entry.userId &&
+      DiscordDirectory.features.reauthorize &&
+      _store?.saved.contains(entry) == true;
   DiscordSavedLogin? get savedLogin => _directory == null ? null : _saved;
 
   Object _selection = Object();
@@ -168,6 +176,8 @@ final class DiscordAccount {
   DiscordPictureRequest? _picture;
   final _clock = Stopwatch()..start();
   Duration _pictureRetry = Duration.zero;
+  Timer? _retryTimer;
+  DateTime? _retryAt;
   bool _readConnections = false;
   bool _busy = false;
   bool _disposed = false;
@@ -179,8 +189,33 @@ final class DiscordAccount {
   DiscordSignInError? get error => _error;
   bool get busy => _busy;
   bool get canReadConnections => _directory != null && _readConnections;
+  DateTime? get retryAt =>
+      _retryAt != null && !_disposed && canConnect() ? _retryAt : null;
+
+  void _cancelCooldown() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _retryAt = null;
+  }
+
+  /// One UI wake-up per 429 response on a live grant. The transport
+  /// independently checks the monotonic deadline before every request.
+  void _showCooldown(DiscordConnection client) {
+    if (client is! DiscordRetryInfo) return;
+    final wait = client.retryIn;
+    if (wait == null || wait <= Duration.zero) return;
+    _cancelCooldown();
+    _retryAt = DateTime.now().add(wait);
+    _retryTimer = Timer(wait + const Duration(milliseconds: 1), () {
+      _retryTimer = null;
+      _retryAt = null;
+      if (_error == DiscordSignInError.rateLimited) _error = null;
+      if (!_disposed && canConnect()) changed();
+    });
+  }
 
   void retire() {
+    _cancelCooldown();
     _picture?.cancel();
     final pending = _replacement;
     _replacement = null;
@@ -191,6 +226,7 @@ final class DiscordAccount {
     _remember = false;
     _committing = false;
     _saved = null;
+    _expiredUser = null;
     _directory = null;
     _favorites = null;
     _readConnections = false;
@@ -493,10 +529,12 @@ final class DiscordAccount {
       final replacement = store.saved.singleWhere(
         (s) => s.userId == saved.userId,
       );
+      _cancelCooldown();
       _picture?.cancel();
       final previous = _active;
       _selection = Object();
       _active = candidate;
+      _expiredUser = null;
       _saved = replacement;
       _remember = true;
       _readConnections = includeConnections;
@@ -563,7 +601,8 @@ final class DiscordAccount {
       return null;
     }
     if (_active case DiscordMembershipHistory history
-        when !refresh && _error == null) {
+        when !refresh &&
+            (_error == null || _error == DiscordSignInError.rateLimited)) {
       final recent = history.recentMembership(current, guild.id);
       if (recent != null &&
           recent.ownerId == current.userId &&
@@ -625,7 +664,13 @@ final class DiscordAccount {
   ) async {
     final client = _active;
     final owner = _selection;
-    if (_disposed || _busy || client == null || !canConnect()) return null;
+    if (_disposed ||
+        _busy ||
+        _retryAt != null ||
+        client == null ||
+        !canConnect()) {
+      return null;
+    }
     bool current() => !_disposed && identical(owner, _selection);
     _busy = true;
     _error = null;
@@ -656,19 +701,30 @@ final class DiscordAccount {
             saved: _favorites == null ? _saved?.openServers() : null,
           );
         }
+        _expiredUser = null;
         _directory = value;
       }
       return value;
     } catch (error) {
       if (!current()) return null;
-      _clearMemberships();
       final reason = _reason(error);
+      if (reason == DiscordSignInError.rateLimited && _directory != null) {
+        _showCooldown(client);
+      } else {
+        _clearMemberships();
+      }
       if (_directory == null ||
           reason == DiscordSignInError.offline ||
           reason == DiscordSignInError.expired ||
+          reason == DiscordSignInError.application ||
+          reason == DiscordSignInError.scope ||
           reason == DiscordSignInError.invalid ||
           reason == DiscordSignInError.timeout) {
+        final expired = reason == DiscordSignInError.expired
+            ? _saved?.userId
+            : null;
         retire();
+        _expiredUser = expired;
         _error = reason;
         changed();
       } else {

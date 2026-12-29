@@ -16,6 +16,8 @@ import 'group_message_projection.dart';
 import 'models.dart';
 import 'storage.dart';
 
+export 'group_history_sync.dart' show GroupHistoryWorkBudget;
+
 /// Immutable snapshot of an election. The same replica and the entire
 /// ordered set of effective heads must still be current at journal append.
 class GroupDeputyClaim {
@@ -156,32 +158,20 @@ class GroupHistoryCoordinator {
             };
       validate?.call();
       if (scheduledOperationId != null) {
-        String? before;
-        while (true) {
-          final page = await replica.journal.readPage(
-            beforeEventId: before,
-            limit: 128,
-          );
-          validate?.call();
-          final existing = page.where(
-            (event) =>
-                event.kind == GroupEventKind.attachment &&
-                event.authorDeviceId == identity().deviceId &&
-                event.payload['scheduledOperationId'] == scheduledOperationId,
-          );
-          final match = existing.firstOrNull;
-          if (match != null) {
-            final prior = GroupFileManifest.fromEvent(match);
-            if (jsonEncode(prior.toPayload()) !=
-                jsonEncode(manifest.toPayload())) {
-              throw StateError(
-                'This scheduled file identity was already used for different content.',
-              );
-            }
-            return match;
+        final match = await replica.journal.scheduledAttachment(
+          identity().deviceId,
+          scheduledOperationId,
+        );
+        validate?.call();
+        if (match != null) {
+          final prior = GroupFileManifest.fromEvent(match);
+          if (jsonEncode(prior.toPayload()) !=
+              jsonEncode(manifest.toPayload())) {
+            throw StateError(
+              'This scheduled file identity was already used for different content.',
+            );
           }
-          if (page.length < 128) break;
-          before = page.last.eventId;
+          return match;
         }
       }
       final event = await _sign(
@@ -363,6 +353,7 @@ class GroupHistoryCoordinator {
 
   bool _closed = false;
   Object _connection = Object();
+  Object get connectionRevision => _connection;
 
   void _requireConnection(Object connection) {
     if (_closed || !identical(connection, _connection)) {
@@ -1027,41 +1018,80 @@ class GroupHistoryCoordinator {
     });
   }
 
-  /// Searches the worker-owned journal and projects only events the current
-  /// member is still allowed to receive. Mutation hits resolve to their
-  /// original message, so edited text remains searchable without exposing an
-  /// unauthorized historical record.
+  final _searches = <String, Object>{};
+
+  /// Mutation terms index the original event, whose live projection still
+  /// decides the displayed body. Stop superseded work before publication,
+  /// including after a file manifest or message mutation read.
   Future<void> searchAndProject(
     String id,
     String query, {
     int limit = 64,
   }) async {
+    _searches.remove(id);
     final trimmed = query.trim();
-    if (trimmed.isEmpty) return;
-    final snapshot = group(id);
-    if (_closed || snapshot.localRemovedAt != null) return;
-    final replica = await _replica(id);
-    final events = await replica.journal.search(trimmed, limit: limit);
-    for (final event in events) {
-      if (event.kind == GroupEventKind.attachment) {
-        final manifest = await fileForPeer(
-          id,
-          event.eventId,
-          identity().deviceId,
-        );
-        if (manifest != null) onAttachment?.call(id, event, manifest);
-        continue;
-      }
-      GroupHistoryEvent? original;
-      if (event.kind == GroupEventKind.message) {
-        original = event;
-      } else if (GroupMessageProjection.isMutation(event)) {
-        final target = event.payload['targetEventId'] as String;
-        final targets = await replica.journal.readEvents([target]);
-        if (targets.isNotEmpty) original = targets.single;
-      }
-      if (original != null) {
-        await _projectOriginal(id, replica, original);
+    if (_closed ||
+        trimmed.isEmpty ||
+        limit <= 0 ||
+        group(id).localRemovedAt != null) {
+      return;
+    }
+    final request = _searches[id] = Object();
+    bool active() => !_closed && identical(_searches[id], request);
+    try {
+      final replica = await _replica(id);
+      if (!active()) return;
+      final view = viewFor?.call(id);
+      final allowed = replica.projectionAuthority(view);
+      if (allowed == null) return;
+      bool current() =>
+          active() &&
+          allowed() &&
+          identical(viewFor?.call(id), view) &&
+          group(id).localRemovedAt == null;
+      final ids = await replica.journal.searchIds(
+        trimmed,
+        limit: min(limit, 128),
+      );
+      await _visitIndexed(replica.journal, ids, current, (event) async {
+        if (event.kind == GroupEventKind.attachment) {
+          final manifest = await fileForPeer(
+            id,
+            event.eventId,
+            replica.localDeviceId,
+          );
+          if (current() && manifest != null) {
+            onAttachment?.call(id, event, manifest);
+          }
+        } else if (event.kind == GroupEventKind.message) {
+          await _projectOriginal(id, replica, event, stillWanted: current);
+        }
+      });
+    } finally {
+      if (identical(_searches[id], request)) _searches.remove(id);
+    }
+  }
+
+  /// IDs come from the append-only worker index in batches of at most
+  /// 128. A read may stop at the byte limit before consuming all IDs.
+  Future<void> _visitIndexed(
+    GroupHistoryJournal journal,
+    List<String> ids,
+    bool Function() current,
+    Future<void> Function(GroupHistoryEvent event) visit,
+  ) async {
+    var start = 0;
+    while (start < ids.length && current()) {
+      final events = await journal.readEvents(
+        start == 0 ? ids : ids.sublist(start),
+      );
+      if (events.isEmpty) break;
+      for (final event in events) {
+        if (!current()) return;
+        if (start >= ids.length || ids[start++] != event.eventId) {
+          throw StateError('Unexpected group journal row.');
+        }
+        await visit(event);
       }
     }
   }
@@ -1100,22 +1130,6 @@ class GroupHistoryCoordinator {
     ),
   );
 
-  /// The mutations to weigh for [original]: every author's latest for a
-  /// message of a member account (any of its devices may change it), else the
-  /// author's own.
-  Future<List<GroupHistoryEvent>> _mutationsFor(
-    GroupHistoryReplica replica,
-    GroupRecord snapshot,
-    GroupHistoryEvent original,
-  ) =>
-      // An account that left since still counts for what it did before.
-      _accountIdsOf(snapshot).contains(original.authorAccountId) ||
-          replica
-              .accountIdsAt(original.membershipId)
-              .contains(original.authorAccountId)
-      ? replica.journal.targetMutations(original.eventId)
-      : replica.journal.messageMutations(original);
-
   /// The other devices of the member account that [deviceId] belongs to.
   Set<String> _siblingIds(GroupRecord snapshot, String deviceId) {
     final accountId = snapshot.memberProfileFor(deviceId)?.accountId;
@@ -1137,36 +1151,61 @@ class GroupHistoryCoordinator {
     for (final entry in snapshot.memberAccounts) entry.accountId,
   };
 
-  /// The projection of [original] with [mutations], each judged by the
-  /// accounts of the record it names (see [GroupMessageProjection.reduce]).
-  GroupMessageProjection? _reduce(
-    GroupHistoryReplica replica,
-    GroupHistoryEvent original,
-    Iterable<GroupHistoryEvent> mutations,
-  ) {
-    return GroupMessageProjection.reduce(
-      original,
-      mutations,
-      accountIdsAt: (event) => replica.accountIdsAt(event.membershipId),
-    );
-  }
-
   /// Archive display, edits and reactions all see the same authorized
   /// original and mutations, including changes by another account device.
+  /// Project only after the final byte- and row-bounded page. In particular
+  /// a later tombstone cannot be hidden behind a large reaction history.
   Future<GroupMessageProjection?> _authorizedProjection(
     GroupHistoryReplica replica,
     GroupRecord snapshot,
     GroupHistoryEvent original, {
     bool requireMutation = false,
+    bool Function()? stillWanted,
   }) async {
-    final mutations = await _mutationsFor(replica, snapshot, original);
-    if (requireMutation && mutations.isEmpty) return null;
-    if (!await replica.canProject(original)) return null;
-    final permitted = <GroupHistoryEvent>[];
-    for (final mutation in mutations) {
-      if (await replica.canProject(mutation)) permitted.add(mutation);
+    if (original.kind != GroupEventKind.message ||
+        original.payload['body'] is! String) {
+      return null;
     }
-    return _reduce(replica, original, permitted);
+    final view = viewFor?.call(snapshot.groupId);
+    final allowed = replica.projectionAuthority(view);
+    if (allowed == null) return null;
+    bool current() =>
+        !_closed &&
+        allowed() &&
+        identical(viewFor?.call(snapshot.groupId), view) &&
+        stillWanted?.call() != false;
+    // A departed account still counts for earlier edits by its devices.
+    final account =
+        _accountIdsOf(snapshot).contains(original.authorAccountId) ||
+        replica
+            .accountIdsAt(original.membershipId)
+            .contains(original.authorAccountId);
+    final reducer = GroupMutationReducer(
+      original,
+      accountIdsAt: (event) => replica.accountIdsAt(event.membershipId),
+    );
+    String? after;
+    do {
+      final page = await replica.journal.readMutationPage(
+        original.eventId,
+        author: account ? null : original,
+        afterEventId: after,
+      );
+      if (!current()) return null;
+      if (after == null &&
+          ((requireMutation && page.events.isEmpty) ||
+              !await replica.canProject(original))) {
+        return null;
+      }
+      final permitted = <GroupHistoryEvent>[];
+      for (final mutation in page.events) {
+        if (await replica.canProject(mutation)) permitted.add(mutation);
+      }
+      if (!current()) return null;
+      reducer.add(permitted);
+      after = page.next;
+    } while (after != null);
+    return reducer.finish();
   }
 
   Future<
@@ -1441,7 +1480,7 @@ class GroupHistoryCoordinator {
           if (!_closed && incoming != replica.incomingRows) {
             _invalidatePages(id);
             try {
-              await projectPage(id);
+              await restoreCurrentProjection(id);
             } catch (_) {
               // Preserve the original pull failure. The journal remains
               // available for the next local restore or peer.
@@ -1450,34 +1489,7 @@ class GroupHistoryCoordinator {
           Error.throwWithStackTrace(error, stack);
         }
         if (incoming != replica.incomingRows) _invalidatePages(id);
-        // Bounded initial projection; older pages are exposed separately below.
-        await projectPage(id);
-        // A mutation may precede the newest page. Query the worker index
-        // in batches and decrypt only the affected originals. Keep the
-        // normal membership and mutation checks at projection time.
-        if (!await replica.journal.hasMutations()) return count;
-        final retained = retainedMessages(id).toList(growable: false);
-        for (var start = 0; start < retained.length; start += 128) {
-          if (_closed || group(id).localRemovedAt != null) break;
-          final sources = [
-            for (var i = start; i < min(start + 128, retained.length); i++)
-              if (!retained[i].deleted)
-                (retained[i].senderDeviceId, retained[i].id),
-          ];
-          if (sources.isEmpty) continue;
-          final ids = await replica.journal.mutatedSourceIds(sources);
-          for (final eventId in ids) {
-            if (_closed || group(id).localRemovedAt != null) return count;
-            final events = await replica.journal.readEvents([eventId]);
-            if (events.isEmpty) continue;
-            await _projectOriginal(
-              id,
-              replica,
-              events.single,
-              requireMutation: true,
-            );
-          }
-        }
+        await restoreCurrentProjection(id);
         return count;
       }();
       unawaited(
@@ -1499,7 +1511,14 @@ class GroupHistoryCoordinator {
     _projectedHeads.remove(id);
   }
 
-  Future<String?> projectPage(String id, {String? beforeEventId}) async {
+  Future<String?> projectPage(String id, {String? beforeEventId}) =>
+      _projectPage(id, beforeEventId: beforeEventId);
+
+  Future<String?> _projectPage(
+    String id, {
+    String? beforeEventId,
+    bool restoreMutations = false,
+  }) async {
     if (_closed || group(id).localRemovedAt != null) return null;
     final replica = await _replica(id);
     if (_closed) return null;
@@ -1531,6 +1550,15 @@ class GroupHistoryCoordinator {
       }
     }
     if (!current()) return null;
+    if (restoreMutations && await replica.journal.hasMutations()) {
+      if (!current()) return null;
+      final projected = {
+        if (replica.incomingRows == incoming)
+          for (final row in page.events) row.eventId,
+      };
+      await _restoreMutations(id, replica, projected, current);
+    }
+    if (!current()) return null;
     if (beforeEventId == null && replica.incomingRows == incoming) {
       _projectedHeads[id] = (
         next: page.next,
@@ -1540,14 +1568,45 @@ class GroupHistoryCoordinator {
     return page.next;
   }
 
-  /// Rebuilds the newest visible conversation page from the encrypted journal.
-  /// The vault snapshot is only a projection cache: a crash between a durable
-  /// journal append and the snapshot write must not hide a signed message on
-  /// the next launch. Older pages remain explicitly paginated through
-  /// [projectPage], so startup work stays bounded.
+  /// A durable edit, reaction or deletion can fall behind the newest
+  /// page before the vault projection is saved. Repair retained messages
+  /// on local open and after both complete and interrupted exchanges.
   Future<void> restoreCurrentProjection(String id) async {
-    if (_closed || group(id).localRemovedAt != null) return;
-    await projectPage(id);
+    await _projectPage(id, restoreMutations: true);
+  }
+
+  Future<void> _restoreMutations(
+    String id,
+    GroupHistoryReplica replica,
+    Set<String> projected,
+    bool Function() current,
+  ) async {
+    final retained = retainedMessages(id).toList(growable: false);
+    for (var start = 0; start < retained.length && current(); start += 128) {
+      final sources = [
+        for (var i = start; i < min(start + 128, retained.length); i++)
+          if (!retained[i].deleted)
+            (retained[i].senderDeviceId, retained[i].id),
+      ];
+      if (sources.isEmpty) continue;
+      final ids = await replica.journal.mutatedSourceIds(sources);
+      final missing = [
+        for (final eventId in ids)
+          if (!projected.contains(eventId)) eventId,
+      ];
+      await _visitIndexed(
+        replica.journal,
+        missing,
+        current,
+        (event) => _projectOriginal(
+          id,
+          replica,
+          event,
+          requireMutation: true,
+          stillWanted: current,
+        ),
+      );
+    }
   }
 
   Future<void> _projectOriginal(
@@ -1555,6 +1614,7 @@ class GroupHistoryCoordinator {
     GroupHistoryReplica replica,
     GroupHistoryEvent original, {
     bool requireMutation = false,
+    bool Function()? stillWanted,
   }) async {
     if (_closed) return;
     final view = viewFor?.call(id);
@@ -1565,8 +1625,10 @@ class GroupHistoryCoordinator {
       group(id),
       original,
       requireMutation: requireMutation,
+      stillWanted: stillWanted,
     );
     if (_closed ||
+        stillWanted?.call() == false ||
         !current() ||
         !identical(viewFor?.call(id), view) ||
         identity().deviceId != replica.localDeviceId) {

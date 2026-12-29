@@ -417,7 +417,7 @@ extension _RelaySpoolRecovery on MessengerController {
                   cancelled: cancelled,
                   stillAllowed: () {
                     check();
-                    return authorized(relay);
+                    return sources.contains(relay) && authorized(relay);
                   },
                   host: relay.host,
                   port: relay.port,
@@ -431,7 +431,9 @@ extension _RelaySpoolRecovery on MessengerController {
               );
               received = true;
               check();
-              if (!authorized(relay) || bytes.length != size + 16) {
+              if (!sources.contains(relay) ||
+                  !authorized(relay) ||
+                  bytes.length != size + 16) {
                 throw const FormatException('Invalid relay block.');
               }
               final block = await _attachmentBlockWorker.decryptRelay(
@@ -443,7 +445,9 @@ extension _RelaySpoolRecovery on MessengerController {
                 expectedHash: announcement.plainHashes[index],
               );
               check();
-              if (block.length != size || !authorized(relay)) {
+              if (block.length != size ||
+                  !sources.contains(relay) ||
+                  !authorized(relay)) {
                 throw const FormatException('Invalid block.');
               }
               ordering.succeeded(lease);
@@ -459,7 +463,7 @@ extension _RelaySpoolRecovery on MessengerController {
               // retires that destination for the rest of the recovery.
               if (received || error is RelayIdentityMismatchException ||
                   error is FormatException) {
-                sources.remove(relay);
+                if (sources.remove(relay)) recovery.withdraw(relay);
               }
             }
           }
@@ -469,9 +473,25 @@ extension _RelaySpoolRecovery on MessengerController {
         await ProviderCoordinator.restoreSpool(
           count: descriptor.effectiveChunkCount,
           sealedBytes: descriptor.chunkSize + 16,
-          slots: () => _currentEnergyBudget.hedgedBlocks
-              ? sources.length
-              : min(1, sources.length),
+          slots: () {
+            check();
+            var available = 0;
+            var ready = 0;
+            var proven = false;
+            for (final relay in sources) {
+              if (!authorized(relay)) continue;
+              available++;
+              if (ordering.isResting(relay) || ordering.isLate(relay)) continue;
+              ready++;
+              proven |= used.contains(relay);
+            }
+            return ProviderCoordinator.recoverySlots(
+              available: available,
+              ready: ready,
+              proven: proven,
+              parallel: _currentEnergyBudget.hedgedBlocks,
+            );
+          },
           read: read,
           write: (plain) async {
             check();

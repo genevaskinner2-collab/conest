@@ -293,6 +293,22 @@ pub fn consent<'a>(
     (remaining == 0).then_some(())
 }
 
+/// Only these standardized OAuth refusal codes change the recovery
+/// instructions. Never surface provider descriptions or callback URLs.
+pub fn oauth_issue(code: &str, exchange: bool) -> Option<&'static str> {
+    match code {
+        "invalid_client"
+        | "unauthorized_client"
+        | "unsupported_grant_type"
+        | "unsupported_response_type" => Some("application"),
+        "invalid_scope" => Some("scope"),
+        "invalid_grant" => Some("expired"),
+        "access_denied" if !exchange => Some("denied"),
+        "temporarily_unavailable" | "server_error" if !exchange => Some("unavailable"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Expired,
@@ -1219,6 +1235,24 @@ mod tests {
         assert!(grant(false, "Bot", scopes, 3600).is_none());
         assert!(grant(false, "Bearer", scopes, 0).is_none());
         assert!(grant(false, "Bearer", scopes, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn refusal_codes_are_exact_and_never_relax_a_rejected_grant() {
+        for exchange in [false, true] {
+            assert_eq!(oauth_issue("invalid_client", exchange), Some("application"));
+            assert_eq!(oauth_issue("invalid_scope", exchange), Some("scope"));
+            assert_eq!(oauth_issue("invalid_grant", exchange), Some("expired"));
+            for value in ["invalid_scope detail", "Access_Denied", "", "private"] {
+                assert_eq!(oauth_issue(value, exchange), None);
+            }
+        }
+        assert_eq!(oauth_issue("access_denied", false), Some("denied"));
+        assert_eq!(
+            oauth_issue("temporarily_unavailable", false),
+            Some("unavailable")
+        );
+        assert_eq!(oauth_issue("temporarily_unavailable", true), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod private_room;
 mod recent;
 mod recent_store;
 mod room_address;
+mod room_alerts;
 mod room_order;
 mod roster;
 mod sync_task;
@@ -926,9 +927,10 @@ async fn run(
             let _owner = scope.guard()?;
             let client = client()?;
             let history = recent_store::subscribe(&client);
-            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history)));
+            let alerts = room_alerts::available();
+            SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client, history, alerts)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"recentHistory":u8::from(history)}),
+                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1,"roomMembers":1,"roomAlerts":u8::from(alerts),"recentHistory":u8::from(history)}),
             )
         }
         "stop_sync" => {
@@ -1273,6 +1275,9 @@ async fn run(
         }
         "room_priority" => change_room_priority(scope, request).await,
         "room_members" => room_members(scope, request).await,
+        "room_alerts" | "set_room_alerts" => {
+            room_alerts::access(scope, op == "set_room_alerts", request).await
+        }
         "recent_history" => recent_store::load(scope, request).await,
         "clear_recent_history" => recent_store::clear(scope, request).await,
         "join_address" => join_address(scope, text(request, "address")?).await,
@@ -1464,7 +1469,8 @@ async fn superseded(scope: ClientScope, sas: &SasVerification, flow_id: &str) ->
 
 /// Keeps the store current and tells Dart which rooms changed. The SDK
 /// persists the sync position itself, so a restart resumes where it was.
-async fn sync_loop(scope: ClientScope, client: Client, history: bool) {
+async fn sync_loop(scope: ClientScope, client: Client, history: bool, alerts: bool) {
+    let mut filters = room_alerts::Filters::default();
     let mut notices = notifications::Notices::default();
     let mut backoff = Duration::from_secs(2);
     while scope.current() {
@@ -1485,6 +1491,7 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool) {
                         typing.insert(room_id.to_string(), users);
                     }
                     let mut notice = None;
+                    let mut preference = None;
                     let mut events = Vec::with_capacity(update.timeline.events.len());
                     for event in &update.timeline.events {
                         let Ok(raw) = serde_json::from_str(event.raw().json().get()) else {
@@ -1499,7 +1506,25 @@ async fn sync_loop(scope: ClientScope, client: Client, history: bool) {
                                 update.timeline.limited,
                             )
                         {
-                            notice = Some(candidate);
+                            if alerts {
+                                let (mode, revision) = match preference {
+                                    Some(value) => value,
+                                    None => {
+                                        let value = filters.current(&client, room_id).await;
+                                        preference = Some(value);
+                                        value
+                                    }
+                                };
+                                if let Some(selected) = mode.filter(
+                                    candidate,
+                                    event.push_actions().unwrap_or_default(),
+                                    revision,
+                                ) {
+                                    notice = Some(selected);
+                                }
+                            } else {
+                                notice = Some(candidate);
+                            }
                         }
                         events.push(raw);
                     }
@@ -1699,6 +1724,8 @@ mod tests {
             "join_address",
             "room_priority",
             "room_members",
+            "room_alerts",
+            "set_room_alerts",
             "recent_history",
             "clear_recent_history",
             "review_group",

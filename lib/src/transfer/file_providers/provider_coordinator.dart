@@ -7,6 +7,8 @@ import 'provider.dart';
 
 typedef _Native = Int64 Function(Int64, Int64, Int64);
 typedef _Step = int Function(int, int, int);
+typedef _DestinationNative = Int64 Function(Int64, Int64, Int64, Int64);
+typedef _Destination = int Function(int, int, int, int);
 typedef _DispatchNative = Int64 Function(Int64, Int64, Int64, Int64, Int64);
 typedef _Dispatch = int Function(int, int, int, int, int);
 typedef ProviderWindow = ({int pieces, int timeoutMs});
@@ -14,6 +16,8 @@ typedef ProviderWindow = ({int pieces, int timeoutMs});
 enum RelayDispatch { stop, waitForChange, initial, stalled, wait }
 
 enum RelayResume { stop, put, query, reuse }
+
+enum RelayRegistrationStep { skip, start, join, busy }
 
 /// Append only. A provider handoff never supplies a recipient receipt.
 enum ProviderClaimAction {
@@ -36,6 +40,9 @@ abstract final class ProviderCoordinator {
   static bool get nativePair => _native?.pair != null;
   static bool get nativeSharedPair => _native?.sharedPair != null;
   static bool get nativeResume => _native?.resume != null;
+  static bool get nativeRegistration => _native?.registration != null;
+  static bool get nativeRecovery => _native?.recovery != null;
+  static bool get nativeDestinations => _native?.destinations != null;
 
   static ({
     _Step plan,
@@ -45,6 +52,9 @@ abstract final class ProviderCoordinator {
     _Step? pair,
     _Step? sharedPair,
     _Dispatch? resume,
+    _Step? registration,
+    _Step? recovery,
+    _Destination? destinations,
   })?
   _load() {
     const planName = 'conest_provider_plan_v1';
@@ -54,6 +64,9 @@ abstract final class ProviderCoordinator {
     const pairName = 'conest_provider_pair_v1';
     const sharedPairName = 'conest_provider_pair_v2';
     const resumeName = 'conest_provider_resume_v1';
+    const registrationName = 'conest_provider_registration_v1';
+    const recoveryName = 'conest_provider_recovery_v1';
+    const destinationsName = 'conest_provider_destinations_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -122,6 +135,19 @@ abstract final class ProviderCoordinator {
               sharedPair(1, 2, 0) != 0)) {
         throw StateError('Shared provider destination ABI mismatch');
       }
+      final destinations = library.providesSymbol(destinationsName)
+          ? library.lookupFunction<_DestinationNative, _Destination>(
+              destinationsName,
+              isLeaf: true,
+            )
+          : null;
+      if (destinations != null &&
+          (destinations(5, 0, 0, 1) != (4 << 32 | 3) ||
+              destinations(5, 0, 2, 1) != (2 << 32 | 1) ||
+              destinations(5, 4, 0, 1) != (3 << 32 | 2) ||
+              destinations(1, 0, 2, 0) != 0)) {
+        throw StateError('Relay failover ABI mismatch');
+      }
       final resume = library.providesSymbol(resumeName)
           ? library.lookupFunction<_DispatchNative, _Dispatch>(
               resumeName,
@@ -135,6 +161,32 @@ abstract final class ProviderCoordinator {
               resume(69, 1, 1, 2, 2) != -1)) {
         throw StateError('Relay resume ABI mismatch');
       }
+      final recovery = library.providesSymbol(recoveryName)
+          ? library.lookupFunction<_Native, _Step>(recoveryName, isLeaf: true)
+          : null;
+      if (recovery != null &&
+          (recovery(1, 1, 3) != 2 ||
+              recovery(1, 1, 2) != 1 ||
+              recovery(2, 2, 1) != 1 ||
+              recovery(2, 2, 2) != 2 ||
+              recovery(2, 0, 3) != 0 ||
+              recovery(3, 2, 2) != 0)) {
+        throw StateError('Relay recovery ABI mismatch');
+      }
+      final registration = library.providesSymbol(registrationName)
+          ? library.lookupFunction<_Native, _Step>(
+              registrationName,
+              isLeaf: true,
+            )
+          : null;
+      if (registration != null &&
+          (registration(0, 0, 0) != 1 ||
+              registration(3, -1, 0) != 0 ||
+              registration(4, 0, 0) != 3 ||
+              registration(12, 0, 0) != 2 ||
+              registration(16, 0, 0) != -1)) {
+        throw StateError('Relay registration ABI mismatch');
+      }
       return (
         plan: plan,
         retry: retry,
@@ -143,6 +195,9 @@ abstract final class ProviderCoordinator {
         pair: pair,
         sharedPair: sharedPair,
         resume: resume,
+        registration: registration,
+        recovery: recovery,
+        destinations: destinations,
       );
     }
     return null;
@@ -211,26 +266,51 @@ abstract final class ProviderCoordinator {
   static (int, int?) sharedRelayPair<T>(
     List<T> candidates,
     bool Function(T) known,
-    int failures,
-  ) {
+    int failures, {
+    bool Function(T)? hasAlias,
+  }) {
     final count = candidates.length;
     if (count == 0 || failures < 0) {
       throw RangeError('Invalid relay candidates.');
     }
-    final choose = _native?.sharedPair;
-    if (choose != null && count <= 63) {
+    final choose = hasAlias == null ? _native?.sharedPair : null;
+    final destinations = hasAlias == null ? null : _native?.destinations;
+    if ((choose != null || destinations != null) && count <= 63) {
       var mask = 0;
+      var aliases = 0;
       for (var i = 0; i < count; i++) {
         if (known(candidates[i])) mask |= 1 << i;
+        if (hasAlias?.call(candidates[i]) == true) aliases |= 1 << i;
       }
-      return _unpackPair(count, choose(count, mask, failures));
+      final selected = destinations == null
+          ? choose!(count, mask, failures)
+          : destinations(count, mask, aliases, failures);
+      return _unpackPair(count, selected);
     }
     final ordered = <int>[];
     final other = <int>[];
     for (var i = 0; i < count; i++) {
       (known(candidates[i]) ? ordered : other).add(i);
     }
+    final mutual = ordered.length;
     ordered.addAll(other);
+    if (hasAlias != null) {
+      if (count == 1) return (ordered.first, null);
+      final original = (ordered.first, ordered[1]);
+      if (count == 2 || failures == 0) return original;
+      final alternate =
+          hasAlias(candidates[ordered.first]) ||
+          hasAlias(candidates[ordered[1]]);
+      final round = failures - (alternate ? 1 : 0);
+      if (round == 0) return original;
+      if (mutual == 0 || mutual == count) {
+        final at = (round % count) * 2 % count;
+        return (ordered[at], ordered[(at + 1) % count]);
+      }
+      final next = 1 + round % (count - 1);
+      final retained = (round - 1) % mutual;
+      return (ordered[next], ordered[retained == next ? 0 : retained]);
+    }
     final (first, spare) = relayPair(count, -1, failures);
     return (ordered[first], spare == null ? null : ordered[spare]);
   }
@@ -347,6 +427,42 @@ abstract final class ProviderCoordinator {
     return related && free > 0 ? ProviderClaimAction.appendAcceptance : blocked;
   }
 
+  /// Only an explicit registration omits expiry. Automatic renewal
+  /// requires a prior grant and shares the existing hourly cooldown.
+  static RelayRegistrationStep registration({
+    Duration? remaining,
+    Duration? sinceAttempt,
+    required bool pending,
+    bool sameRequest = false,
+  }) {
+    final native = _native?.registration;
+    if (native != null) {
+      final code = native(
+        (remaining != null ? 1 : 0) |
+            (remaining != null && sinceAttempt != null ? 2 : 0) |
+            (pending ? 4 : 0) |
+            (pending && sameRequest ? 8 : 0),
+        remaining?.inMicroseconds ?? 0,
+        sinceAttempt?.inMicroseconds ?? 0,
+      );
+      if (code < 0 || code >= RelayRegistrationStep.values.length) {
+        throw StateError('Invalid relay registration decision');
+      }
+      return RelayRegistrationStep.values[code];
+    }
+    if (remaining != null &&
+        (pending ||
+            remaining > const Duration(days: 3) ||
+            (sinceAttempt != null &&
+                sinceAttempt < const Duration(hours: 1)))) {
+      return RelayRegistrationStep.skip;
+    }
+    if (!pending) return RelayRegistrationStep.start;
+    return sameRequest
+        ? RelayRegistrationStep.join
+        : RelayRegistrationStep.busy;
+  }
+
   /// Bound all concurrent reads for a file by the largest sealed piece.
   /// Only the offer owner knows the remaining lifetime on restart.
   static ProviderWindow? plan({
@@ -399,6 +515,36 @@ abstract final class ProviderCoordinator {
       throw StateError('Invalid provider retry');
     }
     return Duration(milliseconds: wait);
+  }
+
+  /// At most one initial read per eligible replica. A verified prefix
+  /// permits overlap on a healthy relay under the same byte budget.
+  static int recoverySlots({
+    required int available,
+    required int ready,
+    required bool proven,
+    required bool parallel,
+  }) {
+    final native = _native?.recovery;
+    if (native != null) {
+      final slots = native(
+        available,
+        ready,
+        (proven ? 1 : 0) | (parallel ? 2 : 0),
+      );
+      if (slots < 0 || slots > (parallel ? 2 : 1)) {
+        throw StateError('Invalid relay recovery window');
+      }
+      return slots;
+    }
+    if (available < 1 ||
+        available > 2 ||
+        ready < 0 ||
+        ready > available ||
+        (proven && ready == 0)) {
+      return 0;
+    }
+    return parallel && (ready == 2 || proven) ? 2 : 1;
   }
 
   /// Stream an authenticated private spool back to sequential storage.

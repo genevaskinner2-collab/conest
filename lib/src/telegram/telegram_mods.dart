@@ -190,7 +190,7 @@ class TelegramRulePlugin implements TelegramPlugin {
   bool hideIncoming(TgMessage message) {
     if (hideWords.isEmpty || message.outgoing) return false;
     final rules = _incoming = TelegramRules.prepare(_incoming, hideWords);
-    return rules.apply(message.content.text) == null;
+    return rules.apply(message.content.originalText) == null;
   }
 
   @override
@@ -252,7 +252,7 @@ class TelegramMods {
     // needs a lowercased copy of this body. Plugins apply their own rules.
     if (hiddenWords.isNotEmpty) {
       final rules = _hidden = TelegramRules.prepare(_hidden, hiddenWords);
-      if (rules.apply(message.content.text) == null) return true;
+      if (rules.apply(message.content.originalText) == null) return true;
     }
     if (plugins.isEmpty) return false;
     return _with(

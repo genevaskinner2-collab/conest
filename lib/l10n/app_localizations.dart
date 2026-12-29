@@ -10564,6 +10564,36 @@ abstract class AppLocalizations {
   /// **'View only'**
   String get telegramPollReadOnly;
 
+  /// Open a read-only window at the first unread Telegram message.
+  ///
+  /// In en, this message translates to:
+  /// **'First unread message'**
+  String get telegramFirstUnread;
+
+  /// Open hidden Telegram text for this message only.
+  ///
+  /// In en, this message translates to:
+  /// **'Show hidden text'**
+  String get telegramShowSpoiler;
+
+  /// Edit a Telegram message containing hidden text.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit message with spoilers'**
+  String get telegramEditSpoiler;
+
+  /// Text that will be visible to Telegram readers immediately.
+  ///
+  /// In en, this message translates to:
+  /// **'Visible text'**
+  String get telegramVisibleText;
+
+  /// Text that Telegram readers must reveal explicitly.
+  ///
+  /// In en, this message translates to:
+  /// **'Hidden text'**
+  String get telegramHiddenText;
+
   /// Open the discussion of a Telegram channel post.
   ///
   /// In en, this message translates to:

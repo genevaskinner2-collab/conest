@@ -599,3 +599,84 @@ mod probe_tests {
         assert!(rank_probes(&rows, false, &mut out).is_none());
     }
 }
+
+/// Tokens are dense, per-call ordinals. Zero is reserved for unknown
+/// identities and pins. The first `sources` rows describe advertised
+/// paths, the remainder are distinct locally permitted alternatives.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct RelayAlias {
+    pub instance: i64,
+    pub key: i64,
+    pub micros: i64,
+    pub ready: i64,
+}
+
+pub fn relay_aliases(rows: &[RelayAlias], sources: usize, out: &mut [u16]) -> Option<usize> {
+    let n = rows.len();
+    if n > LIMIT || sources > n || out.len() < n - sources {
+        return None;
+    }
+    let mut keys = [0i64; LIMIT + 1];
+    let mut count = 0;
+    for (i, row) in rows.iter().enumerate() {
+        if !(0..=n as i64).contains(&row.instance)
+            || !(0..=n as i64).contains(&row.key)
+            || !(0..=1).contains(&row.ready)
+            || row.micros < 0
+        {
+            return None;
+        }
+        if row.instance == 0 || row.key == 0 {
+            continue;
+        }
+        let key = &mut keys[row.instance as usize];
+        if i < sources {
+            // A failed store still proves which relay was addressed. Two
+            // different keys for that instance disqualify every alias.
+            if *key == 0 {
+                *key = row.key;
+            } else if *key != row.key {
+                *key = -1;
+            }
+        } else if row.ready == 1 && row.key == *key {
+            out[count] = (i - sources) as u16;
+            count += 1;
+        }
+    }
+    out[..count].sort_unstable_by_key(|&i| (rows[sources + i as usize].micros, i));
+    Some(count)
+}
+
+#[test]
+fn alias_requires_matching_key_and_identity_but_not_a_working_original_path() {
+    let source = RelayAlias {
+        instance: 1,
+        key: 1,
+        micros: 9,
+        ready: 0,
+    };
+    let allowed = RelayAlias { ready: 1, ..source };
+    let mut rows = [
+        source,
+        RelayAlias { key: 2, ..allowed },
+        RelayAlias {
+            instance: 2,
+            ..allowed
+        },
+        source,
+        allowed,
+        RelayAlias {
+            micros: 4,
+            ..allowed
+        },
+        allowed,
+    ];
+    let mut out = [0; 6];
+    assert_eq!(relay_aliases(&rows, 1, &mut out), Some(3));
+    assert_eq!(&out[..3], &[4, 3, 5]);
+    assert_eq!(relay_aliases(&rows, 2, &mut out), Some(0));
+    assert_eq!(relay_aliases(&rows, 8, &mut out), None);
+    rows[0].instance = -1;
+    assert_eq!(relay_aliases(&rows, 1, &mut out), None);
+}

@@ -696,6 +696,7 @@ void main() {
     List<(String, bool, bool)> shown,
     List<String> removed, {
     bool modern = true,
+    bool roomAlerts = false,
     bool Function()? allowed,
     Completer<void>? platform,
     Future<void> Function(Map<String, dynamic>?)? save,
@@ -713,7 +714,10 @@ void main() {
     );
     addTearDown(client.dispose);
     api.respond('restore', restored);
-    api.respond('start_sync', modern ? {'notifications': 1} : {});
+    api.respond(
+      'start_sync',
+      modern ? {'notifications': 1, if (roomAlerts) 'roomAlerts': 1} : {},
+    );
     api.respond('rooms', {
       'rooms': [unread],
     });
@@ -725,18 +729,153 @@ void main() {
     String id, {
     bool limited = false,
     String? sender,
+    int? revision,
   }) async {
     api.emit({
       'type': 'timeline',
       'roomId': '!r:x',
       'limited': limited,
-      'notice': {'eventId': id, 'silent': true},
+      'notice': {'eventId': id, 'silent': true, 'alertRevision': ?revision},
       'events': [
         {..._message(id, 'private', 1), 'sender': ?sender},
       ],
     });
     await Future<void>.delayed(Duration.zero);
   }
+
+  const roomAlertReview = {
+    'owner': '@person:example.test',
+    'roomId': '!r:x',
+    'mode': 'matrix',
+    'revision': 1,
+    'membership': r'$joined',
+  };
+
+  test(
+    'Matrix notification filters retire queued alerts before updating a room',
+    () async {
+      final shown = <(String, bool, bool)>[];
+      final removed = <String>[];
+      final client = await alerts(shown, removed, roomAlerts: true);
+      final login = client.sessionIncarnation!;
+      final membership = client.roomIncarnation('!r:x')!;
+      await client.setNotificationsEnabled(login, true);
+      await announce(r'$missing');
+      expect(shown, isEmpty);
+      await announce(r'$first', revision: 1);
+      final token = shown.single.$1;
+      api.respond('room_alerts', roomAlertReview);
+      final original = await client.reviewRoomAlerts('!r:x', membership);
+      final chosen = await client.reviewRoomAlerts('!r:x', membership);
+      await expectLater(
+        original.save(MatrixRoomAlertMode.muted),
+        throwsStateError,
+      );
+      expect(api.ops, isNot(contains('set_room_alerts')));
+      expect(chosen.mode, MatrixRoomAlertMode.matrix);
+      final held = api.gates['set_room_alerts'] = Completer<void>();
+      api.respond('set_room_alerts', {
+        ...roomAlertReview,
+        'mode': 'silent',
+        'revision': 2,
+      });
+      final saving = chosen.save(MatrixRoomAlertMode.silent);
+      await expectLater(
+        chosen.save(MatrixRoomAlertMode.silent),
+        throwsStateError,
+      );
+      await announce(r'$while', revision: 1);
+      expect(shown, hasLength(1));
+      expect(removed, [token]);
+      expect(client.takeNotification(token), isNull);
+      held.complete();
+      await saving;
+      expect(api.last('set_room_alerts'), {
+        'owner': '@person:example.test',
+        'roomId': '!r:x',
+        'expected': 'matrix',
+        'choice': 'silent',
+        'membership': r'$joined',
+        'revision': 1,
+      });
+      await announce(r'$queued', revision: 1);
+      expect(shown, hasLength(1));
+      await announce(r'$new', revision: 2);
+      expect(shown, hasLength(2));
+      expect(client.notificationsEnabled, isTrue);
+      expect(sessions.last, {...restored, 'localAlerts': true});
+    },
+  );
+
+  test(
+    'Matrix notification filters cannot use a stale login or foreign reply',
+    () async {
+      final client = await alerts([], [], roomAlerts: true);
+      final membership = client.roomIncarnation('!r:x')!;
+      api.respond('room_alerts', {...roomAlertReview, 'owner': '@second:x'});
+      api.respond('room_alerts', {...roomAlertReview, 'roomId': '!another:x'});
+      api.respond('room_alerts', roomAlertReview);
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          client.reviewRoomAlerts('!r:x', membership),
+          throwsStateError,
+        );
+      }
+      final original = await client.reviewRoomAlerts('!r:x', membership);
+      await client.restore(restored);
+      await expectLater(
+        original.save(MatrixRoomAlertMode.muted),
+        throwsStateError,
+      );
+      await expectLater(
+        client.reviewRoomAlerts('!r:x', membership),
+        throwsStateError,
+      );
+      expect(api.ops, isNot(contains('set_room_alerts')));
+      expect(client.notificationsEnabled, isFalse);
+    },
+  );
+
+  test(
+    'Matrix notification filters fail closed until the stored setting is checked again',
+    () async {
+      final shown = <(String, bool, bool)>[];
+      final client = await alerts(shown, [], roomAlerts: true);
+      await client.setNotificationsEnabled(client.sessionIncarnation!, true);
+      final membership = client.roomIncarnation('!r:x')!;
+      api.respond('room_alerts', roomAlertReview);
+      api.respond('set_room_alerts', {
+        ...roomAlertReview,
+        'membership': r'$changed',
+        'mode': 'muted',
+        'revision': 2,
+      });
+      final review = await client.reviewRoomAlerts('!r:x', membership);
+      await expectLater(
+        review.save(MatrixRoomAlertMode.muted),
+        throwsStateError,
+      );
+      await announce(r'$uncertain', revision: 2);
+      expect(shown, isEmpty);
+      await client.reviewRoomAlerts('!r:x', membership);
+      await announce(r'$after', revision: 1);
+      expect(shown, hasLength(1));
+    },
+  );
+
+  test(
+    'Matrix notification filters are unavailable on previous native clients',
+    () async {
+      final client = await alerts([], []);
+      expect(client.supportsNotifications, isTrue);
+      expect(client.supportsRoomAlerts, isFalse);
+      await expectLater(
+        client.reviewRoomAlerts('!r:x', client.roomIncarnation('!r:x')!),
+        throwsStateError,
+      );
+      expect(api.ops, isNot(contains('room_alerts')));
+    },
+  );
 
   test(
     'Matrix notification consent follows only the matching saved login',

@@ -218,3 +218,76 @@ fn fresh_creation_is_not_a_way_to_replace_an_enrolled_or_populated_vault() {
         }
     }
 }
+
+/// The vault owns authentication, scope and byte comparisons. This step
+/// decides which comparison is sufficient and which evidence must wait
+/// for a later recovery attempt. (0, 0) means no local body is available.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Revision {
+    Conflict,
+    Exact,
+    Prefix,
+    Ahead,
+}
+
+pub fn compare_revision(
+    generation: i64,
+    count: i64,
+    witness_generation: i64,
+    witness_count: i64,
+) -> Revision {
+    use Revision::*;
+    let valid = |g, n| (1..=0x1f_ffff_ffff_ffff_i64).contains(&g) && (0..=2048).contains(&n);
+    if !valid(witness_generation, witness_count) {
+        return Conflict;
+    }
+    if generation == 0 && count == 0 {
+        return Ahead;
+    }
+    if !valid(generation, count) {
+        return Conflict;
+    }
+    // A migrated first generation may already contain many ids. Later
+    // writes advance only if at least one id is appended per generation.
+    if generation == witness_generation {
+        return if count == witness_count {
+            Exact
+        } else {
+            Conflict
+        };
+    }
+    if generation > witness_generation {
+        return if count - witness_count >= generation - witness_generation {
+            Prefix
+        } else {
+            Conflict
+        };
+    }
+    // A newer authenticated marker remains a lower bound. It never grants
+    // permission to open the older body, including a divergent branch.
+    Ahead
+}
+
+#[test]
+fn revision_coverage_is_cumulative_and_cannot_grant_on_a_missing_body() {
+    use Revision::*;
+    let plan = compare_revision;
+    assert_eq!(plan(0, 0, 1, 0), Ahead);
+    assert_eq!(plan(0, 1, 1, 0), Conflict);
+    assert_eq!(plan(1, 500, 1, 500), Exact);
+    assert_eq!(plan(1, 500, 1, 490), Conflict);
+    assert_eq!(plan(4, 504, 1, 500), Prefix);
+    assert_eq!(plan(4, 502, 1, 500), Conflict);
+    assert_eq!(plan(2, 1, 1, 1), Conflict);
+    assert_eq!(plan(8, 81, 9, 80), Ahead);
+    assert_eq!(plan(1, 0, 2, 1), Ahead);
+    assert_eq!(plan(0, 0, 1, 2048), Ahead);
+    for invalid in [i64::MIN, -1, 0, 1 << 53, i64::MAX] {
+        assert_eq!(plan(0, 0, invalid, 1), Conflict);
+        assert_eq!(plan(invalid, 1, 1, 0), Conflict);
+    }
+    for invalid in [i64::MIN, -1, 2049, i64::MAX] {
+        assert_eq!(plan(0, 0, 1, invalid), Conflict);
+        assert_eq!(plan(1, invalid, 1, 0), Conflict);
+    }
+}

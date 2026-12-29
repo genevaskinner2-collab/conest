@@ -2,6 +2,41 @@
 //! identities, object names, keys or file bytes cross this boundary.
 use conest_core::block_schedule::{MAX_SOURCES, Source, choose, may_hedge, refill};
 
+/// Positive results are late-route milliseconds. Zero preserves existing
+/// evidence, -1 rests the route and -2 consumes its early probe.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_feedback_v1(sequence: i64, last_success: i64, flags: i64) -> i64 {
+    use conest_core::block_schedule::{Feedback, feedback};
+    if sequence <= 0 || last_success < 0 || !(0..=7).contains(&flags) {
+        return -3;
+    }
+    match feedback(
+        sequence as u64,
+        last_success as u64,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+    ) {
+        Feedback::Ignore => 0,
+        Feedback::Late { millis } => i64::from(millis),
+        Feedback::Rest => -1,
+        Feedback::ProbeFailed => -2,
+    }
+}
+
+#[test]
+fn lease_feedback_distinguishes_deadlines_and_failed_probes() {
+    let act = conest_block_feedback_v1;
+    assert_eq!(act(1, 0, 3), 120_000);
+    assert_eq!(act(2, 3, 3), 0);
+    assert_eq!(act(2, 0, 6), 0);
+    assert_eq!(act(2, 0, 1), -1);
+    assert_eq!(act(2, 0, 5), -2);
+    assert_eq!(act(2, 0, 8), -3);
+    assert_eq!(act(0, 0, 1), -3);
+    assert_eq!(act(1, -1, 3), -3);
+}
+
 struct Input {
     count: usize,
     capacity: u8,

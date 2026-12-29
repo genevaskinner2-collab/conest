@@ -5533,7 +5533,13 @@ class PendingContactRequest {
     required this.senderDeviceId,
     required this.invitePayload,
     required this.receivedAt,
+    this.untagged = false,
   });
+
+  /// A bare legacy invite carries no pairing id. Its local review id
+  /// identifies the envelope and must never be echoed as a pairing id.
+  final bool untagged;
+  String? get pairingId => untagged ? null : id;
 
   final String id;
   final String senderAccountId;
@@ -5547,11 +5553,13 @@ class PendingContactRequest {
     'senderDeviceId': senderDeviceId,
     'invitePayload': invitePayload,
     'receivedAt': receivedAt.toUtc().toIso8601String(),
+    if (untagged) 'untagged': true,
   };
 
   factory PendingContactRequest.fromJson(Map<String, dynamic> json) {
     return PendingContactRequest(
       id: json['id'] as String,
+      untagged: json['untagged'] == true,
       senderAccountId: json['senderAccountId'] as String,
       senderDeviceId: json['senderDeviceId'] as String,
       invitePayload: json['invitePayload'] as String,

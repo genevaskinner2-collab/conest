@@ -20,6 +20,21 @@ final class _MatrixNotifications {
   final _shown = <String, _MatrixNotice>{};
   int _pending = 0;
 
+  // Replies can overtake already queued sync frames. Keep the revision
+  // floor local to the edited room. A lost write acknowledgement leaves
+  // alerts blocked there until the stored preference is reviewed again.
+  final _revisions = <String, int?>{};
+  String? _editing;
+  Object? _review;
+
+  bool _accepts(String id, Map candidate) {
+    if (!service._roomAlerts) return true;
+    final value = candidate['alertRevision'];
+    if (value is! int || value < 0 || _editing == id) return false;
+    return !_revisions.containsKey(id) ||
+        (_revisions[id] != null && value >= _revisions[id]!);
+  }
+
   bool _valid(_MatrixNotice notice) =>
       service.notificationsEnabled &&
       identical(service.sessionIncarnation, notice.session) &&
@@ -37,6 +52,7 @@ final class _MatrixNotifications {
     if (!service.notificationsEnabled ||
         !(service.notificationsAllowed?.call() ?? false) ||
         candidate is! Map ||
+        !_accepts(roomId, candidate) ||
         candidate['eventId'] is! String ||
         candidate['silent'] is! bool ||
         _pending >= _capacity) {
@@ -112,6 +128,7 @@ final class _MatrixNotifications {
   }
 
   void refresh(int request) {
+    _revisions.removeWhere((id, _) => service.room(id)?.invited != false);
     if (_shown.isEmpty) return;
     for (final notice in _shown.values.toList(growable: false)) {
       if (!_valid(notice) ||
@@ -154,5 +171,111 @@ final class _MatrixNotifications {
             session: notice.session,
           )
         : null;
+  }
+}
+
+enum MatrixRoomAlertMode { matrix, highlights, silent, muted }
+
+/// The displayed setting is bound to the exact local login and SDK
+/// membership event. A stale dialog cannot change a newly joined room.
+final class MatrixRoomAlerts {
+  MatrixRoomAlerts._(this.mode, this._save);
+  final MatrixRoomAlertMode mode;
+  final Future<void> Function(MatrixRoomAlertMode) _save;
+  bool _used = false;
+
+  Future<void> save(MatrixRoomAlertMode choice) {
+    if (_used || choice == mode) {
+      return Future.error(StateError('Review the Matrix room alert setting.'));
+    }
+    _used = true;
+    return _save(choice);
+  }
+}
+
+extension RoomAlertSettings on MatrixClientService {
+  bool get supportsRoomAlerts =>
+      _roomAlerts &&
+      supportsNotifications &&
+      sessionIncarnation != null &&
+      _notices != null;
+
+  Future<MatrixRoomAlerts> reviewRoomAlerts(
+    String id,
+    Object membership,
+  ) async {
+    final session = sessionIncarnation;
+    final owner = userId;
+    final notices = _notices;
+    bool current() =>
+        supportsRoomAlerts &&
+        identical(_notices, notices) &&
+        identical(sessionIncarnation, session) &&
+        identical(roomIncarnation(id), membership) &&
+        userId == owner &&
+        room(id)?.invited == false;
+    if (owner == null ||
+        notices == null ||
+        !current() ||
+        notices._editing != null) {
+      throw StateError('Matrix room changed.');
+    }
+    final ticket = notices._review = Object();
+    final params = {'roomId': id, 'owner': owner};
+    final result = await _api.request('room_alerts', params);
+    final mode = MatrixRoomAlertMode.values
+        .where((m) => m.name == result['mode'])
+        .firstOrNull;
+    final revision = result['revision'];
+    final binding = result['membership'];
+    if (!current() ||
+        notices._editing != null ||
+        !identical(ticket, notices._review) ||
+        result['roomId'] != id ||
+        result['owner'] != owner ||
+        mode == null ||
+        revision is! int ||
+        revision < (notices._revisions[id] ?? 0) ||
+        binding is! String ||
+        !binding.startsWith(r'$') ||
+        binding.length < 2) {
+      throw StateError('Matrix room alert setting changed.');
+    }
+    notices._revisions[id] = revision;
+    return MatrixRoomAlerts._(mode, (choice) async {
+      if (!current() ||
+          notices._editing != null ||
+          !identical(ticket, notices._review) ||
+          notices._revisions[id] != revision) {
+        throw StateError('Matrix room alert setting changed.');
+      }
+      notices._review = null;
+      notices._editing = id;
+      notices._revisions[id] = null;
+      final prior = notices._shown[id];
+      if (prior != null) notices._remove(prior);
+      try {
+        final response = await _api.request('set_room_alerts', {
+          ...params,
+          'membership': binding,
+          'revision': revision,
+          'expected': mode.name,
+          'choice': choice.name,
+        });
+        final next = response['revision'];
+        if (!current() ||
+            response['roomId'] != id ||
+            response['owner'] != owner ||
+            response['membership'] != binding ||
+            response['mode'] != choice.name ||
+            next is! int ||
+            next <= revision) {
+          throw StateError('Matrix room alert setting was not confirmed.');
+        }
+        notices._revisions[id] = next;
+      } finally {
+        notices._editing = null;
+      }
+    });
   }
 }

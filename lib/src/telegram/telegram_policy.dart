@@ -159,10 +159,13 @@ abstract final class TelegramPolicy {
     return (skip: skip, next: rows.length == (skip ? 1 : 0) ? 0 : previous);
   }
 
-  static final _context = _loadContext();
+  static final _context = _loadContext('conest_telegram_context_v1');
+  static final _unreadContext = _loadContext(
+    'conest_telegram_unread_context_v1',
+  );
   static bool get nativeContext => _context != null;
-  static _Context? _loadContext() {
-    const symbol = 'conest_telegram_context_v1';
+  static bool get nativeUnreadContext => _unreadContext != null;
+  static _Context? _loadContext(String symbol) {
     final library = telegramNativeLibrary;
     if (library == null || !library.providesSymbol(symbol)) return null;
     return library.lookupFunction<_ContextNative, _Context>(
@@ -172,13 +175,15 @@ abstract final class TelegramPolicy {
   }
 
   /// Each entry is (chat, message, suppression flags), newest first.
+  /// Only the first unread lookup adds bit 3 for outgoing messages.
   static ({int visible, int at})? context(
     int chat,
     int anchor,
-    List<(int, int, int)> rows,
-  ) {
+    List<(int, int, int)> rows, {
+    bool firstUnread = false,
+  }) {
     if (rows.isEmpty || rows.length > 31) return null;
-    final native = _context;
+    final native = firstUnread ? _unreadContext : _context;
     if (native != null) {
       final result = using((arena) {
         final input = arena<Int64>(3 * rows.length);
@@ -196,7 +201,9 @@ abstract final class TelegramPolicy {
           at >= rows.length ||
           visible >> rows.length != 0 ||
           visible & (1 << at) == 0 ||
-          rows[at].$2 != anchor) {
+          (firstUnread
+              ? rows[at].$2 <= anchor || rows[at].$3 != 0
+              : rows[at].$2 != anchor)) {
         return null;
       }
       return (visible: visible, at: at);
@@ -211,18 +218,30 @@ abstract final class TelegramPolicy {
     var previous = maxUser + 1;
     var at = -1;
     var visible = 0;
+    final allowed = firstUnread ? 15 : 7;
     for (final (i, row) in rows.indexed) {
       final (peer, id, flags) = row;
-      if (peer != chat || id <= 0 || id >= previous || flags < 0 || flags > 7) {
+      if (peer != chat ||
+          id <= 0 ||
+          id >= previous ||
+          flags < 0 ||
+          flags > allowed) {
         return null;
       }
       previous = id;
-      if (flags == 0) {
+      if (flags & 7 == 0) {
         visible |= 1 << i;
         if (id == anchor && i <= 15) at = i;
       }
     }
-    return at < 0 ? null : (visible: visible, at: at);
+    if (firstUnread) {
+      while (--at >= 0) {
+        if (rows[at].$3 & 8 == 0) break;
+      }
+    }
+    return at < 0 || visible & (1 << at) == 0
+        ? null
+        : (visible: visible, at: at);
   }
 
   static final _discussion = _loadDiscussion();

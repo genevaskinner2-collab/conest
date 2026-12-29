@@ -10,6 +10,57 @@ import 'package:conest/src/transfer/verified_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('relay renewals stay separate from credential-free duplicate calls', () {
+    final mode = Platform.environment['CONEST_PROVIDER_REGISTRATION_NATIVE'];
+    if (mode != null) {
+      expect(ProviderCoordinator.nativeRegistration, mode == '1');
+    }
+    const hour = Duration(hours: 1);
+    const day = Duration(days: 1);
+    const tick = Duration(microseconds: 1);
+    const plan = ProviderCoordinator.registration;
+    expect(plan(pending: false), RelayRegistrationStep.start);
+    expect(plan(pending: true), RelayRegistrationStep.busy);
+    expect(plan(pending: true, sameRequest: true), RelayRegistrationStep.join);
+    expect(plan(remaining: day * 3, pending: true), RelayRegistrationStep.skip);
+    expect(
+      plan(remaining: day * 3 + tick, pending: false),
+      RelayRegistrationStep.skip,
+    );
+    expect(
+      plan(remaining: day * 3, pending: false),
+      RelayRegistrationStep.start,
+    );
+    for (final age in [-hour, Duration.zero, hour - tick, hour, hour + tick]) {
+      expect(
+        plan(remaining: -tick, sinceAttempt: age, pending: false),
+        age < hour ? RelayRegistrationStep.skip : RelayRegistrationStep.start,
+      );
+    }
+  });
+
+  test('a proven relay can overlap reads only while permitted and healthy', () {
+    final mode = Platform.environment['CONEST_PROVIDER_RECOVERY_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeRecovery, mode == '1');
+    for (final parallel in [false, true]) {
+      for (final proven in [false, true]) {
+        int slots(int available, int ready) =>
+            ProviderCoordinator.recoverySlots(
+              available: available,
+              ready: ready,
+              proven: proven,
+              parallel: parallel,
+            );
+        expect(slots(0, 0), 0);
+        expect(slots(1, 0), proven ? 0 : 1);
+        expect(slots(1, 1), parallel && proven ? 2 : 1);
+        expect(slots(2, 1), slots(1, 1));
+        expect(slots(2, 2), parallel ? 2 : 1);
+        expect(slots(1, 2), 0);
+      }
+    }
+  });
+
   test(
     'spool recovery preserves order and rechecks energy between bounded batches',
     () async {
@@ -196,6 +247,32 @@ void main() {
     expect(() => choose(0, -1, 0), throwsRangeError);
     expect(() => choose(2, 2, 0), throwsRangeError);
     expect(() => choose(2, 0, -1), throwsRangeError);
+  });
+
+  test('M53 relay failover stays inside the configured server list', () {
+    final mode = Platform.environment['CONEST_PROVIDER_DESTINATIONS_NATIVE'];
+    if (mode != null) {
+      expect(ProviderCoordinator.nativeDestinations, mode == '1');
+    }
+    for (final n in [1, 2, 3, 5, 37, 63, 64, 71]) {
+      final entries = List.generate(n, (i) => i);
+      bool shared(int i) => i == n - 1 || i == 1;
+      final reached = <int>{};
+      for (var turn = 0; turn <= n; turn++) {
+        final (first, second) = ProviderCoordinator.sharedRelayPair(
+          entries,
+          shared,
+          turn,
+          hasAlias: (i) => i == n - 1,
+        );
+        expect(second != null, n > 1);
+        expect(first, isNot(second));
+        expect(shared(first) || (second != null && shared(second)), isTrue);
+        reached.add(first);
+        if (second != null) reached.add(second);
+      }
+      expect(reached, unorderedEquals(entries));
+    }
   });
 
   test('M53 rotates all shared destinations before local-only addresses', () {

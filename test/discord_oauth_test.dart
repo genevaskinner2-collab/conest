@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:conest/src/discord/discord_account.dart';
 import 'package:conest/src/discord/discord_directory.dart';
+import 'package:conest/src/discord/discord_export.dart';
 import 'package:conest/src/discord/discord_oauth.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -626,6 +627,104 @@ void main() {
       expect(vault.writes, 0);
     },
     skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
+    'local Discord export follows the selected user and discards stale pages',
+    () async {
+      final login = _Connection();
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => login,
+      );
+      final account = accounts.current;
+      final data = DiscordDirectory.fromResponses({
+        'id': _user,
+        'username': 'person',
+      }, []);
+      final opening = _signIn(account);
+      login.login.complete(data);
+      await opening;
+      final temp = await Directory.systemTemp.createTemp('discord-export-');
+      Future<DiscordExportError?> result(Future<void> work) async {
+        try {
+          await work;
+          return null;
+        } on DiscordExportError catch (error) {
+          return error;
+        }
+      }
+
+      try {
+        final root = await temp.resolveSymbolicLinks();
+        final export = DiscordExport(account, account.selection, root);
+        if (!DiscordDirectory.features.localExport) {
+          expect(await result(export.read()), DiscordExportError.unavailable);
+          return;
+        }
+        await Directory('$root/Account').create();
+        final user = File('$root/Account/user.json');
+        await user.writeAsString(jsonEncode({'id': _app}));
+        expect(await result(export.read()), DiscordExportError.account);
+        await user.writeAsString(jsonEncode({'id': _user}));
+        await Directory('$root/Messages/c$_server').create(recursive: true);
+        await File(
+          '$root/Messages/index.json',
+        ).writeAsString(jsonEncode({_server: 'Oak'}));
+        await File('$root/Messages/c$_server/messages.json').writeAsString(
+          jsonEncode([
+            for (var i = 1; i <= 33; i++)
+              {
+                'ID': i,
+                'Contents': 'Line $i',
+                if (i == 1) 'Attachments': 'ignored',
+              },
+          ]),
+        );
+        await export.read();
+        final channel = export.rows.single;
+        expect(channel.text, 'Oak');
+        await export.read(channel: channel);
+        expect(export.rows.length, 32);
+        expect(export.rows.first.id, '33');
+        expect(export.next, '2');
+        await export.read(channel: channel, before: export.next);
+        expect(export.rows.single.text, 'Line 1');
+        expect(export.rows.single.attached, isTrue);
+        expect(export.next, isNull);
+        await export.read(channel: channel, query: 'LINE 22');
+        expect(export.rows.single.id, '22');
+        final switching = result(export.read(channel: channel));
+        accounts.add(account.selection);
+        accounts.select(accounts.current.selection, data);
+        expect(await switching, DiscordExportError.unavailable);
+        expect(export.current, isFalse);
+        expect(export.rows, isEmpty);
+        expect(export.channel, isNull);
+        final second = DiscordExport(account, account.selection, root);
+        await second.read();
+        expect(
+          await result(second.read(channel: channel)),
+          DiscordExportError.unavailable,
+        );
+        await user.writeAsString(jsonEncode({'id': _app}));
+        expect(
+          await result(second.read(channel: second.rows.single)),
+          DiscordExportError.account,
+        );
+        expect(second.rows, isEmpty);
+        await user.writeAsString(jsonEncode({'id': _user}));
+        final closing = result(second.read());
+        second.close();
+        expect(await closing, DiscordExportError.unavailable);
+        expect(second.rows, isEmpty);
+      } finally {
+        accounts.dispose();
+        await temp.delete(recursive: true);
+      }
+    },
+    skip: !DiscordDirectory.available,
   );
 
   test(
@@ -1293,10 +1392,40 @@ void main() {
         }
         expect(await current.connections(directory), isNull);
         expect(current.error, DiscordSignInError.rateLimited);
+        final retry = current.retryAt!;
+        expect(
+          retry.isAfter(DateTime.now().add(const Duration(minutes: 2))),
+          isTrue,
+        );
         await current.refresh(directory);
         expect(current.error, DiscordSignInError.rateLimited);
         expect(current.directory, same(directory));
+        final cached = await current.membership(
+          directory,
+          directory.guilds.single,
+        );
+        expect(
+          cached,
+          DiscordDirectory.features.memberCache ? same(member) : isNull,
+        );
+        expect(
+          await current.membership(
+            directory,
+            directory.guilds.single,
+            refresh: true,
+          ),
+          isNull,
+        );
+        expect(await current.connections(directory), isNull);
+        expect(await current.reviewAccess(directory), isNull);
+        accounts.add(current.selection);
+        expect(current.retryAt, isNull);
+        expect(accounts.current.retryAt, isNull);
+        accounts.select(accounts.current.selection, directory);
+        expect(current.retryAt, same(retry));
+        expect(await current.connections(directory), isNull);
         accounts.dispose();
+        expect(current.retryAt, isNull);
       }, createHttpClient: (_) => http);
       expect(vault.writes, 0);
       expect(http.requests.map((req) => req.uri.path), [
@@ -1315,6 +1444,87 @@ void main() {
     },
     skip: !DiscordDirectory.available,
   );
+
+  test(
+    'public-client refusal explains recovery without replacing a saved grant',
+    () async {
+      final modern = DiscordDirectory.features.oauthRecovery;
+      for (final (code, issue) in [
+        ('invalid_client', DiscordSignInError.application),
+        ('unauthorized_client', DiscordSignInError.application),
+        ('invalid_scope', DiscordSignInError.scope),
+        ('invalid_grant', DiscordSignInError.expired),
+        ('unknown', DiscordSignInError.expired),
+      ]) {
+        final vault = _Vault()..data = _stored(_user, links: true);
+        final http = _LocalHttp([
+          _LocalResponse(400, {'error': code, 'error_description': 'ignored'}),
+        ]);
+        await HttpOverrides.runZoned(() async {
+          final accounts = DiscordAccounts(
+            canConnect: () => true,
+            changed: () {},
+            store: vault.open(),
+          );
+          final account = accounts.current;
+          final saved = accounts.saved.single;
+          final expected = modern ? issue : DiscordSignInError.expired;
+          await account.resume(account.selection, saved, acceptedRisk: true);
+          expect(account.error, expected);
+          expect(account.directory, isNull);
+          expect(
+            account.needsSignIn(saved),
+            expected == DiscordSignInError.expired &&
+                DiscordDirectory.features.reauthorize,
+          );
+          expect(accounts.saved.single, same(saved));
+          expect(http.requests.length, 1);
+          expect(http.closed, isTrue);
+          expect(vault.writes, 0);
+          accounts.dispose();
+          expect(account.needsSignIn(saved), isFalse);
+        }, createHttpClient: (_) => http);
+      }
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test('only a bound callback can explain an OAuth refusal', () {
+    for (final (code, issue) in [
+      ('invalid_scope', DiscordSignInError.scope),
+      ('unauthorized_client', DiscordSignInError.application),
+      ('server_error', DiscordSignInError.unavailable),
+      ('access_denied', DiscordSignInError.denied),
+      ('unknown private text', DiscordSignInError.denied),
+    ]) {
+      final flow = DiscordAuthorization(_app);
+      final params = {
+        'iss': 'https://discord.com',
+        'state': flow.url.queryParameters['state']!,
+        'error': code,
+        'error_description': 'ignored',
+      };
+      final callback = DiscordAuthorization.callback;
+      expect(
+        flow.receive(
+          callback.replace(queryParameters: {...params, 'state': 'old'}),
+        ),
+        isNull,
+      );
+      final denial = callback.replace(queryParameters: params);
+      expect(
+        () => flow.receive(denial),
+        throwsA(
+          equals(
+            DiscordDirectory.features.oauthRecovery
+                ? issue
+                : DiscordSignInError.denied,
+          ),
+        ),
+      );
+      expect(flow.receive(denial), isNull);
+    }
+  });
 
   test(
     'renewal survives a failed guild fetch only for the verified person',

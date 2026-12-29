@@ -69,6 +69,7 @@ abstract final class MeshOwner {
 
   static bool get isWindowNative => _native?.window != null;
   static bool get isForwardNative => _native?.forward != null;
+  static bool get isWithdrawalNative => _native?.withdraw != null;
 
   static ({
     _Budget budget,
@@ -79,6 +80,7 @@ abstract final class MeshOwner {
     _Owner? session,
     _Window? window,
     _Forward? forward,
+    _Owner? withdraw,
   })?
   _load() {
     const budgetName = 'conest_mesh_budget_v1';
@@ -112,6 +114,20 @@ abstract final class MeshOwner {
           owner(23, 2) != 0 ||
           owner(31, 3) != -2) {
         throw StateError('Mesh ownership ABI mismatch');
+      }
+      const withdrawalName = 'conest_mesh_withdraw_v1';
+      final withdraw = library.providesSymbol(withdrawalName)
+          ? library.lookupFunction<_NativeOwner, _Owner>(
+              withdrawalName,
+              isLeaf: true,
+            )
+          : null;
+      if (withdraw != null &&
+          (withdraw(192, 1) != 14 ||
+              withdraw(135, 4) != 3 ||
+              withdraw(64, 1) != 0 ||
+              withdraw(9, 1) != -2)) {
+        throw StateError('Carrier withdrawal ABI mismatch');
       }
       const retireName = 'conest_mesh_retire_v1';
       final retire = library.providesSymbol(retireName)
@@ -207,9 +223,40 @@ abstract final class MeshOwner {
         session: session,
         window: window,
         forward: forward,
+        withdraw: withdraw,
       );
     }
     return null;
+  }
+
+  /// A carrier withdrawal can retain existing work on unaffected routes.
+  /// Never restore a route removed by an earlier review or a relink.
+  static int retainedGrants({
+    required int enabled,
+    required int disabled,
+    required bool keepLegacy,
+    required bool sameLink,
+    required int withdrawn,
+  }) {
+    if ((enabled | disabled) & ~7 != 0 ||
+        enabled & disabled != 0 ||
+        (withdrawn != 1 && withdrawn != 2 && withdrawn != 4)) {
+      return 0;
+    }
+    final plan = _native?.withdraw;
+    if (plan == null) {
+      if (!sameLink) return 0;
+      return (keepLegacy ? 15 & ~disabled : enabled) & ~withdrawn;
+    }
+    final kept = plan(
+      enabled | (disabled << 3) | (keepLegacy ? 64 : 0) | (sameLink ? 128 : 0),
+      withdrawn,
+    );
+    return sameLink &&
+            kept & (~15 | disabled | withdrawn) == 0 &&
+            (keepLegacy || kept & ~enabled == 0)
+        ? kept
+        : 0;
   }
 
   /// The registered SDK owner is the only login allowed to rotate a token

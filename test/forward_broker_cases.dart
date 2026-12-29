@@ -196,6 +196,7 @@ class _ForwardFixture {
     Map<String, dynamic>? hints,
     MessageRoute? route,
     String? claimedAccount,
+    String messageId = 'held-forward',
   }) async {
     final me = client.identity!;
     final peer = client.ownDevices.isEmpty
@@ -204,7 +205,7 @@ class _ForwardFixture {
     final crypto = CryptoService(identityProvider: () => me);
     final inner = RelayEnvelope(
       kind: 'direct_message',
-      messageId: 'held-forward',
+      messageId: messageId,
       conversationId: 'c',
       senderAccountId: claimedAccount ?? me.accountId,
       senderDeviceId: me.deviceId,
@@ -825,6 +826,61 @@ void registerForwardBrokerCases() {
         expect(next.prepare(kind, PrivateHolderMode.merge), isNull);
         expect(await pending(), isFalse);
         expect(holder.privateHolderEditor(id), isNull);
+      },
+    );
+
+    test(
+      'M45 withdrawing XMPP preserves independent accepted work and charges',
+      () async {
+        final vault = _MemoryVaultStore();
+        final f = _ForwardFixture();
+        await f.startXmppSiblings(vault);
+        f.unblock();
+        final holder = f.holder;
+        final id = f.client.identity!.deviceId;
+        await f.request(
+          route: MessageRoute.conestRelay,
+          onlyFirst: true,
+          messageId: 'independent',
+        );
+        await _waitForIroh(
+          () => holder.pendingForwardsForTesting.singleOrNull?.attempts == 1,
+        );
+        final kept = holder.pendingForwardsForTesting.single;
+        expect(kept.ownerBinding, matches(RegExp(r'^[0-9a-f]{64}$')));
+        await f.request(route: MessageRoute.xmppCarrier, onlyFirst: true);
+        await _waitForIroh(() {
+          final rows = holder.pendingForwardsForTesting;
+          return rows.length == 2 && rows.every((row) => row.attempts == 1);
+        });
+        expect(
+          holder.pendingForwardsForTesting.last.ownerBinding,
+          matches(RegExp(r'^xmpp:[0-9a-f]{64}$')),
+        );
+        await holder.flushPendingChanges();
+        final usage = vault._snapshot.forwardUsage!.usageOf(id)!;
+        expect(usage.$1, 2);
+        final review = f.review(PrivateHolderMode.off)!;
+        final withdrawing = holder.confirmPrivateHolder(review, consent: true);
+        expect(holder.pendingForwardsForTesting.single, same(kept));
+        expect(await withdrawing, isTrue);
+        await holder.flushPendingChanges();
+        final record = VaultSnapshot.fromJson(
+          jsonDecode(jsonEncode(vault._snapshot.toJson())),
+        );
+        expect(record.pendingForwards.single.envelope.messageId, 'independent');
+        expect(record.forwardUsage!.usageOf(id), usage);
+        await f.request(route: MessageRoute.xmppCarrier, onlyFirst: true);
+        expect(holder.pendingForwardsForTesting.single, same(kept));
+        f.now = f.now.add(const Duration(minutes: 20));
+        await holder.retryUnacknowledgedMessagesNow();
+        await _waitForIroh(
+          () => holder.pendingForwardsForTesting.singleOrNull?.attempts == 2,
+        );
+        expect(f.attempts, List.filled(3, _ForwardFixture.first));
+        expect(await holder.withdrawPrivateHolder(id), isTrue);
+        expect(holder.pendingForwardsForTesting, isEmpty);
+        expect(vault._snapshot.forwardUsage!.usageOf(id), usage);
       },
     );
 

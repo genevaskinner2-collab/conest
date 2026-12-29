@@ -323,12 +323,13 @@ final class RelayUploadPlan {
     if (byPin.isEmpty) return;
     final servers = byPin.entries.toList(growable: false);
     bool known(PeerEndpoint route) => shared.contains(route.routeKey);
-    // Give each chosen server a retry on another protocol before
-    // rotating a third server into the bounded upload window.
+    // Let another protocol retry a failed server. Without an alternate
+    // endpoint the next attempt can use fresh pinned servers immediately.
     final (firstServer, secondServer) = ProviderCoordinator.sharedRelayPair(
       servers,
       (server) => server.value.any(known),
-      priorFailures > 1 ? priorFailures : 0,
+      priorFailures,
+      hasAlias: (server) => server.value.length > 1,
     );
     for (final index in [firstServer, ?secondServer]) {
       final entry = servers[index];

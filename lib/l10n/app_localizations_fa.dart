@@ -6545,6 +6545,21 @@ class AppLocalizationsFa extends AppLocalizations {
   String get telegramPollReadOnly => 'فقط برای مشاهده';
 
   @override
+  String get telegramFirstUnread => 'اولین پیام خوانده‌نشده';
+
+  @override
+  String get telegramShowSpoiler => 'نمایش متن پنهان';
+
+  @override
+  String get telegramEditSpoiler => 'ویرایش پیام دارای متن پنهان';
+
+  @override
+  String get telegramVisibleText => 'متن نمایان';
+
+  @override
+  String get telegramHiddenText => 'متن پنهان';
+
+  @override
   String get telegramComments => 'دیدگاه‌ها';
 
   @override

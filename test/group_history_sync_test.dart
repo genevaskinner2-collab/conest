@@ -274,23 +274,60 @@ void main() {
   );
 
   test(
+    'M29 an empty inventory does not schedule another automatic pull',
+    () async {
+      final receiver = replicas['b']!;
+      await receiver.journal.saveSyncProgress('a', {
+        'phase': 'inventory',
+        'head': root.eventId,
+      });
+      final empty = _InterruptedPeer(replicas['a']!, emptyWindow: true);
+      await expectLater(
+        receiver.pullFrom(empty, carrierDeviceId: 'a', maxPages: 1),
+        throwsA(
+          isA<GroupHistoryWorkBudget>().having(
+            (error) => error.canResume,
+            'canResume',
+            isFalse,
+          ),
+        ),
+      );
+      expect(empty.inventories, 1);
+      expect(empty.requests, 0);
+      expect((await receiver.journal.syncProgress('a'))['sequence'], 1);
+      await send('a');
+      expect(
+        await receiver.pullFrom(
+          replicas['a']!,
+          carrierDeviceId: 'a',
+          maxPages: 1,
+        ),
+        1,
+      );
+    },
+  );
+
+  test(
     'one-page work budgets continue across restarts using encrypted cursors',
     () async {
       for (var index = 0; index < 40; index++) {
         await send('a');
       }
       var completed = false;
+      var imported = 0;
       for (var attempt = 0; attempt < 12; attempt++) {
         try {
-          await replicas['b']!.pullFrom(
+          imported += await replicas['b']!.pullFrom(
             replicas['a']!,
             carrierDeviceId: 'a',
             maxPages: 1,
           );
           completed = true;
           break;
-        } on StateError catch (error) {
+        } on GroupHistoryWorkBudget catch (error) {
           expect(error.message, contains('work budget'));
+          expect(error.canResume, isTrue);
+          imported += error.imported;
         }
         final progress = await replicas['b']!.journal.syncProgress('a');
         expect(progress, isNotEmpty);
@@ -306,6 +343,7 @@ void main() {
         expect(await replicas['b']!.journal.syncProgress('a'), progress);
       }
       expect(completed, isTrue);
+      expect(imported, 40);
       expect(await messages('b'), await messages('a'));
       expect(await replicas['b']!.journal.syncProgress('a'), isEmpty);
     },
@@ -497,8 +535,10 @@ class _InterruptedPeer implements GroupHistoryExchange {
     this.failRequest,
     this.takeAtMost,
     this.staleCursor = false,
+    this.emptyWindow = false,
   });
   final bool staleCursor;
+  final bool emptyWindow;
   void Function()? beforeResponse;
   final GroupHistoryExchange delegate;
   final int? failRequest;
@@ -518,6 +558,12 @@ class _InterruptedPeer implements GroupHistoryExchange {
     GroupSyncCursor? cursor,
   }) async {
     inventories++;
+    if (emptyWindow) {
+      return GroupSyncInventory(
+        entries: const [],
+        next: const GroupSyncCursor(authorDeviceId: 'a', afterSequence: 1),
+      );
+    }
     final page = await delegate.inventory(requesterDeviceId, cursor: cursor);
     if (!staleCursor) return page;
     final first = page.entries.first;

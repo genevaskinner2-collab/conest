@@ -10,6 +10,13 @@ typedef _Probe = int Function(int, int, int, int);
 typedef _Outcome = int Function(int, int, int);
 typedef _Proof = int Function(int, int, int);
 
+extension type const CableLinkChange._(int bits) {
+  bool get include => bits & 1 != 0;
+  bool get retain => bits & 2 != 0;
+  bool get arrived => bits & 4 != 0;
+  bool get departed => bits & 8 != 0;
+}
+
 extension type const CableFilePlan._(int bits) {
   bool get select => bits & 1 != 0;
   bool get renew => bits & 2 != 0;
@@ -32,6 +39,7 @@ final class CablePolicy {
     this._proof,
     this._file,
     this._contactFile,
+    this._change,
   );
 
   final _Probe _probe;
@@ -40,12 +48,14 @@ final class CablePolicy {
   final _Proof? _proof;
   final _Proof? _file;
   final _Proof? _contactFile;
+  final int Function(int)? _change;
 
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get hasNativeProof => _native?._proof != null;
   static bool get hasNativeFile => _native?._file != null;
   static bool get hasNativeContactFile => _native?._contactFile != null;
+  static bool get hasNativeChange => _native?._change != null;
 
   static CablePolicy? _load() {
     const probe = 'conest_cable_probe_v1';
@@ -54,6 +64,7 @@ final class CablePolicy {
     const proof = 'conest_cable_proof_v1';
     const file = 'conest_cable_file_v1';
     const contactFile = 'conest_cable_contact_file_v1';
+    const change = 'conest_cable_change_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary lib;
       try {
@@ -97,7 +108,23 @@ final class CablePolicy {
                 isLeaf: true,
               )
             : null,
+        lib.providesSymbol(change)
+            ? lib.lookupFunction<Int32 Function(Uint32), int Function(int)>(
+                change,
+                isLeaf: true,
+              )
+            : null,
       );
+      final checkChange = policy._change;
+      if (checkChange != null &&
+          (checkChange(12) != 5 ||
+              checkChange(524) != 1 ||
+              checkChange(223) != 3 ||
+              checkChange(255) != 13 ||
+              checkChange(3) != 8 ||
+              checkChange(1024) != -1)) {
+        throw StateError('Cable interface ABI mismatch');
+      }
       final checkContact = policy._contactFile;
       if (checkContact != null &&
           (checkContact(0, -1, 11) != 1 ||
@@ -132,6 +159,46 @@ final class CablePolicy {
       return policy;
     }
     return null;
+  }
+
+  static CableLinkChange change({
+    required bool prior,
+    required bool oldPingable,
+    required bool pingable,
+    required bool ipv4,
+    required bool ipv6,
+    required bool enableIpv6,
+    required bool sameAdapter,
+    required bool sameV4,
+    required bool sameV6,
+    required bool initial,
+  }) {
+    final native = _native?._change;
+    if (native != null) {
+      final bits = native(
+        (prior ? 1 : 0) |
+            (oldPingable ? 2 : 0) |
+            (pingable ? 4 : 0) |
+            (ipv4 ? 8 : 0) |
+            (ipv6 ? 16 : 0) |
+            (enableIpv6 ? 32 : 0) |
+            (sameAdapter ? 64 : 0) |
+            (sameV4 ? 128 : 0) |
+            (sameV6 ? 256 : 0) |
+            (initial ? 512 : 0),
+      );
+      if (bits < 0 || bits > 15) throw StateError('Invalid cable change');
+      return CableLinkChange._(bits);
+    }
+    final include = ipv4 || enableIpv6 && ipv6;
+    final retain =
+        include && prior && sameAdapter && sameV4 && (!enableIpv6 || sameV6);
+    return CableLinkChange._(
+      (include ? 1 : 0) |
+          (retain ? 2 : 0) |
+          (include && !retain && pingable && !initial ? 4 : 0) |
+          (prior && !retain && oldPingable ? 8 : 0),
+    );
   }
 
   static CableProbe probe(int ageUs, int active, int queued, bool waiting) {

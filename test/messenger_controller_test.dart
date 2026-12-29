@@ -624,6 +624,7 @@ class _HangingLocalRelayNode extends LocalRelayNode {
 class _OwnerFakeRelayClient extends _FakeRelayClient {
   /// What the relay answers about every mailbox: matches, unclaimed, other.
   String vouch = 'unclaimed';
+  Completer<void>? vouchGate;
   int asked = 0;
 
   @override
@@ -636,7 +637,9 @@ class _OwnerFakeRelayClient extends _FakeRelayClient {
     required String expectedIdentityPublicKeyBase64,
   }) async {
     asked++;
-    return vouch;
+    final answer = vouch;
+    if (vouchGate != null) await vouchGate!.future;
+    return answer;
   }
 }
 

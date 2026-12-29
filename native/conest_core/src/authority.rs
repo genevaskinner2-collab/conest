@@ -154,6 +154,57 @@ impl DeviceEvidence {
     }
 }
 
+/// One page of already verified, visible mutations for the same target.
+/// Order is ascending (lamport, device, sequence, event). Keep the last
+/// eligible edit and deletion independently, so a later edit cannot undo
+/// a tombstone. A reaction replaces only the same actor and emoji.
+pub const MUTATION_LIMIT: usize = 32;
+
+pub fn mutation_winners(words: &[u32]) -> Option<u32> {
+    if !(1..=MUTATION_LIMIT).contains(&words.len()) {
+        return None;
+    }
+    const SAME_ACCOUNT: u32 = 1 << 2;
+    const SAME_DEVICE: u32 = 1 << 3;
+    const SAME_SIGNER: u32 = 1 << 4;
+    const MEMBER_ACCOUNT: u32 = 1 << 5;
+    const LATER_SEQUENCE: u32 = 1 << 6;
+    const LATER_CLOCK: u32 = 1 << 7;
+    const DEVICE: u32 = SAME_DEVICE | SAME_SIGNER | LATER_SEQUENCE;
+    let mut reactions = 0_u32;
+    let mut kinds = 0_u32;
+    let mut selected = 0_u32;
+    for (i, &word) in words.iter().enumerate().rev() {
+        let kind = word & 3;
+        let actor_emoji = word >> 8;
+        if kind == 0 || actor_emoji as usize > i || (kind != 3 && actor_emoji != 0) {
+            return None;
+        }
+        if word & LATER_CLOCK == 0 {
+            continue;
+        }
+        if kind == 3 {
+            let bit = 1_u32 << actor_emoji;
+            if reactions & bit != 0 {
+                continue;
+            }
+            reactions |= bit;
+        } else {
+            // A sibling has its own sequence. Only an account anchored
+            // in the named record allows a sibling to act as the author.
+            if kinds & kind != 0
+                || word & SAME_ACCOUNT == 0
+                || (word & MEMBER_ACCOUNT == 0 && word & DEVICE != DEVICE)
+            {
+                continue;
+            }
+            kinds |= kind;
+        }
+        selected |= 1_u32 << i;
+    }
+    Some(selected)
+}
+
 /// One history exchange advertises at most 32 events. The first three
 /// words carry the previous cursor, continuation, and already durable mask.
 /// Remaining words pack a one-based local author ordinal and the 53-bit
@@ -594,6 +645,35 @@ mod tests {
             .classify(true, false),
             None
         );
+    }
+
+    #[test]
+    fn mutation_order_preserves_deletes_and_separate_actor_emoji_pairs() {
+        const DEVICE: u32 = 0xdc;
+        const SIBLING: u32 = 0xa4;
+        let rows = [
+            DEVICE | 1,
+            SIBLING | 2,
+            0x83,
+            0x183,
+            SIBLING | 1,
+            0x83,
+            0x85,
+            0x9d,
+            0xcd,
+            0xd5,
+            0xd9,
+            0x7d,
+            0x103,
+        ];
+        assert_eq!(mutation_winners(&rows), Some(0b11_1010));
+        assert_eq!(mutation_winners(&[DEVICE | 1]), Some(1));
+        assert_eq!(mutation_winners(&[0x83; 32]), Some(1 << 31));
+        assert_eq!(mutation_winners(&[]), None);
+        assert_eq!(mutation_winners(&[0x83; 33]), None);
+        assert_eq!(mutation_winners(&[0x183]), None);
+        assert_eq!(mutation_winners(&[0x83, 0x1dd]), None);
+        assert_eq!(mutation_winners(&[0x80]), None);
     }
 
     #[test]

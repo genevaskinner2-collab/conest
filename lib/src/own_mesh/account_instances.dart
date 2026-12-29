@@ -645,6 +645,12 @@ extension PrivateHolderChoices on MessengerController {
       next,
       review._current,
       withdrawing: review.mode == PrivateHolderMode.off,
+      retain: review.mode == PrivateHolderMode.off && !next.denied
+          ? peer.routing.privateHolder.retainOtherRoutes(
+              review._link,
+              review.kind,
+            )
+          : null,
     );
   }
 
@@ -672,6 +678,7 @@ extension PrivateHolderChoices on MessengerController {
     PrivateHolderSettings next,
     bool Function() current, {
     required bool withdrawing,
+    bool Function(String? binding)? retain,
   }) async {
     final id = peer.deviceId;
     final broker = _forwards;
@@ -717,7 +724,7 @@ extension PrivateHolderChoices on MessengerController {
         // Restrict immediately, including while an older approval is
         // blocked writing its candidate. It no longer owns this link.
         _snapshot = apply(_snapshot);
-        _withdrawForwards((device) => device == id);
+        _withdrawForwards((device) => device == id, retain: retain);
         _forwardReturnPaths.removeWhere(
           (_, path) => path.$1 == peer.irohEndpointId,
         );

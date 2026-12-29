@@ -82,6 +82,7 @@ extension _ConversationOutgoing on MessengerController {
           if (_liveSyncHeld) continue;
           syncEvent = MessengerController._queuedSyncEvent(
             entry,
+            onBatch: (events) => historyCurrent = _mixedSyncGuard(events, peer),
             onSingle: (single) => historyCurrent = _historyMetadataGuard(
               single,
               peer,
@@ -184,7 +185,7 @@ extension _ConversationOutgoing on MessengerController {
           historyCurrent = next.current;
         }
         if (syncEvent?['type'] == 'history_page') {
-          historyCurrent = _queuedHistoryGuard(syncEvent, historyIndex, peer);
+          historyCurrent ??= _queuedHistoryGuard(syncEvent, historyIndex, peer);
         }
         if (historyCurrent?.call() == false) continue;
         final payload = entry.payload;

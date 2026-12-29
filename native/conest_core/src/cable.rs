@@ -12,6 +12,47 @@ pub const MAX_IN_FLIGHT: u32 = 4;
 pub const MAX_WAITING: u32 = 8;
 const RETRY_US: i64 = 30_000_000;
 
+/// One local interface index across two OS listings. Socket ownership,
+/// addresses and device proofs never leave the host.
+#[derive(Clone, Copy, Default)]
+pub struct LinkObservation {
+    pub prior: bool,
+    pub old_pingable: bool,
+    pub pingable: bool,
+    pub ipv4: bool,
+    pub ipv6: bool,
+    pub enable_ipv6: bool,
+    pub same_adapter: bool,
+    pub same_v4: bool,
+    pub same_v6: bool,
+    pub initial: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct LinkChange {
+    pub include: bool,
+    pub retain: bool,
+    pub arrived: bool,
+    pub departed: bool,
+}
+
+/// A reused interface number cannot inherit a proof. Address churn in
+/// a disabled family cannot invalidate an otherwise identical adapter.
+pub fn link_change(link: LinkObservation) -> LinkChange {
+    let include = link.ipv4 || link.enable_ipv6 && link.ipv6;
+    let retain = include
+        && link.prior
+        && link.same_adapter
+        && link.same_v4
+        && (!link.enable_ipv6 || link.same_v6);
+    LinkChange {
+        include,
+        retain,
+        arrived: include && !retain && link.pingable && !link.initial,
+        departed: link.prior && !retain && link.old_pingable,
+    }
+}
+
 pub fn probe(age_us: Option<i64>, active: u32, queued: u32, waiting: bool) -> Probe {
     if age_us.is_some_and(|age| (0..RETRY_US).contains(&age)) {
         return Probe::Wait;
@@ -71,6 +112,56 @@ pub fn outcome(failures: u8, success: bool, since_ping_us: Option<i64>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_change_to_the_live_link_can_retire_a_proof() {
+        let link = LinkObservation {
+            prior: true,
+            old_pingable: true,
+            pingable: true,
+            ipv4: true,
+            ipv6: true,
+            same_adapter: true,
+            same_v4: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            link_change(link),
+            LinkChange {
+                include: true,
+                retain: true,
+                arrived: false,
+                departed: false,
+            }
+        );
+        for changed in [
+            LinkObservation {
+                same_v4: false,
+                ..link
+            },
+            LinkObservation {
+                same_adapter: false,
+                ..link
+            },
+            LinkObservation {
+                enable_ipv6: true,
+                ..link
+            },
+        ] {
+            let plan = link_change(changed);
+            assert!(plan.include && !plan.retain && plan.arrived && plan.departed);
+        }
+        let removed = link_change(LinkObservation {
+            ipv4: false,
+            ..link
+        });
+        assert!(!removed.include && !removed.retain && !removed.arrived && removed.departed);
+        let first = link_change(LinkObservation {
+            prior: false,
+            initial: true,
+            ..link
+        });
+        assert!(first.include && !first.arrived && !first.departed && !first.retain);
+    }
     #[test]
     fn renewal_and_pressure() {
         assert_eq!(probe(Some(29_999_999), 3, 0, false), Probe::Wait);

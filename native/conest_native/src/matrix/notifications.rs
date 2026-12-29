@@ -7,6 +7,55 @@ use serde_json::{Value, json};
 
 const CAPACITY: usize = 1024;
 
+/// A local restriction on Matrix push actions. Explicit numbered values
+/// are persisted in the installed login's SDK store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Mode {
+    Matrix = 0,
+    Highlights = 1,
+    Silent = 2,
+    Muted = 3,
+}
+
+impl Mode {
+    pub fn from_bytes(raw: Option<&[u8]>) -> Option<Self> {
+        match raw {
+            None => Some(Self::Matrix),
+            Some([1]) => Some(Self::Highlights),
+            Some([2]) => Some(Self::Silent),
+            Some([3]) => Some(Self::Muted),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Highlights => "highlights",
+            Self::Silent => "silent",
+            Self::Muted => "muted",
+        }
+    }
+
+    pub fn edit(self, expected: &str, choice: &str) -> Option<Self> {
+        [Self::Matrix, Self::Highlights, Self::Silent, Self::Muted]
+            .into_iter()
+            .find(|m| expected == self.name() && m.name() == choice && *m != self)
+    }
+
+    pub fn filter(self, mut candidate: Value, actions: &[Action], revision: u64) -> Option<Value> {
+        match self {
+            Self::Muted => return None,
+            Self::Highlights if !actions.iter().any(Action::is_highlight) => return None,
+            Self::Silent => candidate["silent"] = json!(true),
+            _ => {}
+        }
+        candidate["alertRevision"] = json!(revision);
+        Some(candidate)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Notices {
     seen: HashSet<String>,
@@ -142,6 +191,51 @@ mod tests {
             notices.candidate(&owner, &event("$next"), Some(&audible), true, false),
             Some(json!({"eventId":"$next","silent":false}))
         );
+    }
+
+    #[test]
+    fn device_preferences_only_narrow_eligible_alerts() {
+        let actions = [
+            Action::Notify,
+            Action::SetTweak(Tweak::new("highlight".into(), None).unwrap()),
+        ];
+        let event = json!({"eventId":"$a","silent":false});
+        assert!(Mode::Muted.filter(event.clone(), &actions, 3).is_none());
+        assert!(
+            Mode::Highlights
+                .filter(event.clone(), &[Action::Notify], 3)
+                .is_none()
+        );
+        let shown = Mode::Highlights.filter(event.clone(), &actions, 3).unwrap();
+        assert_eq!(
+            shown,
+            json!({"eventId":"$a","silent":false,"alertRevision":3})
+        );
+        let quiet = Mode::Silent.filter(event, &actions, 4).unwrap();
+        assert_eq!(
+            quiet,
+            json!({"eventId":"$a","silent":true,"alertRevision":4})
+        );
+        assert_eq!(
+            Mode::Matrix.filter(quiet, &actions, 5).unwrap()["silent"],
+            true
+        );
+    }
+
+    #[test]
+    fn stored_modes_and_edits_have_no_permissive_fallback() {
+        assert_eq!(Mode::from_bytes(None), Some(Mode::Matrix));
+        for mode in [Mode::Highlights, Mode::Silent, Mode::Muted] {
+            assert_eq!(Mode::from_bytes(Some(&[mode as u8])), Some(mode));
+            assert_eq!(Mode::Matrix.edit("matrix", mode.name()), Some(mode));
+            assert_eq!(mode.edit(mode.name(), "matrix"), Some(Mode::Matrix));
+        }
+        for invalid in [&[][..], &[0], &[3, 1], &[4]] {
+            assert_eq!(Mode::from_bytes(Some(invalid)), None);
+        }
+        assert_eq!(Mode::Muted.edit("matrix", "silent"), None);
+        assert_eq!(Mode::Muted.edit("muted", "unknown"), None);
+        assert_eq!(Mode::Muted.edit("muted", "muted"), None);
     }
 
     #[test]
