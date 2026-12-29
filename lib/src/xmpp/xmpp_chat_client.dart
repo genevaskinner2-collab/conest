@@ -190,6 +190,8 @@ class XmppChatClient {
   Object _uploadTurn = Object();
   Object _providerConnection = Object();
   _UploadCapability? _upload;
+  // Only live sends hold a ticket. Reopening the same JID cannot revive one.
+  final _fileSends = <(String, Object)>{};
   bool _uploadDiscovering = false;
   bool _uploadInterrupted = false;
   final Map<String, String?> _mamQueries = {};
@@ -218,6 +220,7 @@ class XmppChatClient {
   Future<void> stop() async {
     if (!_started) return;
     _started = false;
+    _fileSends.clear();
     _clientGeneration++;
     _uploadTurn = Object();
     _upload = null;
@@ -1126,6 +1129,7 @@ class XmppChatClient {
   void setEncryption(String jid, XmppChatEncryption mode) {
     final chat = chats.chats[jid];
     if (chat == null || chat.room) return;
+    if (chat.encryption != mode) _retireFileSends(jid);
     _update((chats) => chats.withChat(chat.copyWith(encryption: mode)));
   }
 
@@ -1568,6 +1572,7 @@ class XmppChatClient {
 
   /// Leaves and forgets the chat [jid].
   void removeChat(String jid) {
+    _retireFileSends(jid);
     final chat = chats.chats[jid];
     if (chat == null) return;
     if (chat.room && !chat.request) {
@@ -1602,6 +1607,7 @@ class XmppChatClient {
 
   /// Blocks [jid] on the server (XEP-0191) and drops its chat.
   Future<void> block(String jid) async {
+    _retireFileSends(jid);
     _update(
       (chats) =>
           chats.withoutChat(jid).copyWith(blocked: {...chats.blocked, jid}),
@@ -1624,13 +1630,36 @@ class XmppChatClient {
     }
   }
 
-  /// Sends the file at [path] (already a private, metadata-stripped copy)
+  void _retireFileSends(String jid) {
+    _fileSends.removeWhere((ticket) => ticket.$1 == jid);
+  }
+
+  /// Sends the file at [file] (already a private, metadata-stripped copy)
   /// through the server's HTTP upload.
   Future<String> sendFile(String jid, File file, {String? contentType}) async {
+    final ticket = (jid, Object());
+    _fileSends.add(ticket);
+    try {
+      return await _sendFile(jid, file, contentType, ticket);
+    } finally {
+      _fileSends.remove(ticket);
+    }
+  }
+
+  Future<String> _sendFile(
+    String jid,
+    File file,
+    String? contentType,
+    (String, Object) ticket,
+  ) async {
     final capability = canSendFiles ? _upload : null;
     if (capability == null) throw StateError('This server takes no files.');
     void requireCurrent() {
-      if (!canSendFiles || !identical(_upload, capability)) {
+      if (!_fileSends.contains(ticket) ||
+          chats.blocked.contains(jid) ||
+          !chats.chats.containsKey(jid) ||
+          !canSendFiles ||
+          !identical(_upload, capability)) {
         throw StateError('File upload is no longer available.');
       }
     }

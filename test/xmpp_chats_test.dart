@@ -599,6 +599,76 @@ void main() {
     expect(client.canSendFiles, isFalse);
   });
 
+  for (final stage in ['slot', 'put', 'unrelated']) {
+    test('file upload respects chat removal during $stage', () async {
+      final session = _DiscoverySession();
+      var chats = const XmppChats();
+      var puts = 0;
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final client = XmppChatClient(
+        session: session,
+        ownsSession: false,
+        chats: () => chats,
+        save: (next) => chats = next,
+        sendReadMarkers: () => true,
+        httpPut: (_, _, _) async {
+          puts++;
+          entered.complete();
+          await release.future;
+        },
+      );
+      addTearDown(client.stop);
+      client.start();
+      await _until(() => session.uploads.isNotEmpty);
+      session.uploads.first.complete(
+        XmppElement('iq', children: [
+          XmppElement('query', xmlns: XmppNs.discoInfo, children: [
+            XmppElement('feature', attributes: {'var': XmppNs.httpUpload}),
+          ]),
+        ]),
+      );
+      await _until(() => client.canSendFiles);
+      final peer = client.startChat('bob@xmpp.test');
+      final other = client.startChat('eve@xmpp.test');
+      final dir = await Directory.systemTemp.createTemp('xmpp_chat_turn');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/test.bin')..writeAsBytesSync([1]);
+      final slot = session.slotGate = Completer<XmppElement>();
+      final stanza = session.stanzaGate = Completer<void>();
+      stanza.complete();
+      final sending = client.sendFile(peer, file);
+      await session.slotEntered.future;
+      if (stage == 'slot') {
+        client.removeChat(peer);
+        client.startChat(peer);
+      }
+      slot.complete(
+        XmppElement('iq', children: [
+          XmppElement('slot', xmlns: XmppNs.httpUpload, children: [
+            XmppElement('put', attributes: {'url': 'https://xmpp.test/put'}),
+            XmppElement('get', attributes: {'url': 'https://xmpp.test/get'}),
+          ]),
+        ]),
+      );
+      if (stage != 'slot') {
+        await entered.future;
+        final removed = stage == 'put' ? peer : other;
+        client.removeChat(removed);
+        client.startChat(removed);
+      }
+      release.complete();
+      if (stage == 'unrelated') {
+        await sending;
+        expect(session.stanzaEntered.isCompleted, isTrue);
+      } else {
+        await expectLater(sending, throwsStateError);
+        expect(session.stanzaEntered.isCompleted, isFalse);
+      }
+      expect(puts, stage == 'slot' ? 0 : 1);
+    });
+  }
+
   test('a held upload cannot announce a file through a replacement session', () async {
     final entered = Completer<void>();
     final release = Completer<void>();
