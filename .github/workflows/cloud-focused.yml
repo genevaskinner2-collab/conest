@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Core and offline file provider contracts on c83a158e
+run-name: Deployed attachment compatibility and native identity on c83a158e
 on:
   push:
     branches: [checks/cloud-focused]
@@ -14,7 +14,11 @@ concurrency:
 jobs:
   focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CONEST_BUILD_ID: c83a158e130d2fe9bb6341039c4981ee8ea3085c
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +45,7 @@ jobs:
       - name: Offline application tests
         run: |
           set -euo pipefail
-          suites=(test/transfer/file_providers/direct_email_block_test.dart test/transfer/file_providers/email_cleanup_test.dart test/transfer/file_providers/email_object_io_test.dart test/transfer/file_providers/email_provider_session_test.dart test/transfer/file_providers/group_recipient_test.dart test/transfer/file_providers/local_create_test.dart test/transfer/file_providers/local_piece_test.dart test/transfer/file_providers/matrix_cached_provider_test.dart test/transfer/file_providers/provider_coordinator_test.dart test/transfer/file_providers/provider_reservations_test.dart test/transfer/file_providers/provider_session_test.dart test/transfer/file_providers/webdav_create_test.dart test/transfer/file_providers/webdav_reconcile_test.dart test/transfer/file_providers/xmpp_slot_read_test.dart test/transfer/file_providers/xmpp_slot_request_test.dart)
+          suites=(test/attachment_block_protocol_test.dart test/attachment_block_worker_test.dart test/attachment_checkpoints_test.dart test/attachment_file_io_test.dart test/attachment_hedge_test.dart test/transfer_v2_test.dart test/transfer/file_providers/provider_coordinator_test.dart)
           status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
@@ -70,23 +74,89 @@ jobs:
           counts=collections.Counter(tests[k][0] for k in done)
           print("DISCOVERY",counts,collections.Counter(done.values()))
           assert set(counts)=={pathlib.Path(p).name for p in sys.argv[2:]}
+          assert 'older or absent native library leaves file reads with Dart' in {tests[k][1] for k in done}
           assert success and set(done.values())=={'success'}
           PY
           exit "$status"
-      - name: Analyze selected tests
-        if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub test/transfer/file_providers
-      - name: Locked Rust core tests
-        if: ${{ !cancelled() }}
+      - name: Linux build prerequisites
         run: |
-          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake clang pkg-config libasound2-dev libudev-dev libdbus-1-dev
           rustc --version
           cargo --version
-          cargo test --locked -p conest_core | tee "$RUNNER_TEMP/core"
-          grep -F 'providers::tests::' "$RUNNER_TEMP/core"
-      - name: Core clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: offline-attachment-debug
+      - name: Build original native crate and verify loaded identity
+        id: native
+        run: |
+          set -euo pipefail
+          test "$CONEST_BUILD_ID" = "$(git rev-parse HEAD)"
+          cargo build --locked -p conest_native --lib
+          sha256sum target/debug/libconest_native.so
+          python3 - <<'PY'
+          import ctypes, os
+          lib=ctypes.CDLL(os.path.abspath("target/debug/libconest_native.so"))
+          get=lib.conest_build_identity_v1
+          get.argtypes=[ctypes.c_uint32]
+          get.restype=ctypes.c_uint8
+          rev=os.environ['CONEST_BUILD_ID'].encode()
+          assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
+          print("Loaded native and core identity",rev.decode())
+          PY
+      - name: Offline mapped library tests
+        run: |
+          set -euo pipefail
+          suites=(test/attachment_block_protocol_test.dart test/attachment_block_worker_test.dart test/attachment_checkpoints_test.dart test/attachment_file_io_test.dart test/attachment_hedge_test.dart test/transfer_v2_test.dart test/transfer/file_providers/provider_coordinator_test.dart)
+          lib="$PWD/target/debug/libconest_native.so"
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_PROVIDER_NATIVE=1 CONEST_PROVIDER_CLAIM_NATIVE=1 CONEST_REQUIRE_ATTACHMENT_BLOCK_V2=1 CONEST_REQUIRE_ATTACHMENT_OWNED_OUTPUT=1 CONEST_NATIVE_LIBRARY="$3" CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter json "${@:4}"
+          ' offline "$(id -un)" "$(command -v flutter)" "$lib" "${suites[@]}" > "$RUNNER_TEMP/results" || status=$?
+          python3 - "$RUNNER_TEMP/results" "${suites[@]}" <<'PY'
+          import sys, json, collections, pathlib
+          suites,tests,done = {},{},{}
+          success = False
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'): continue
+              e=json.loads(line)
+              kind=e.get('type')
+              if kind=='suite':
+                  s=e['suite']
+                  suites[s['id']]=pathlib.Path(s['path']).name
+              elif kind=='testStart':
+                  t=e['test']
+                  tests[t['id']]=(suites[t['suiteID']], t['name'])
+              elif kind=='testDone' and not e['hidden']:
+                  done[e['testID']]='skipped' if e['skipped'] else e['result']
+              elif kind=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
+              elif kind=='done':
+                  success=e.get('success')
+          for k,result in done.items(): print(*tests[k],result)
+          counts=collections.Counter(tests[k][0] for k in done)
+          print("DISCOVERY",counts,collections.Counter(done.values()))
+          assert set(counts)=={pathlib.Path(p).name for p in sys.argv[2:]}
+          names={tests[k][1] for k in done}
+          assert 'candidate exports bounded private-spool output' in names
+          assert 'candidate exports in-place blocks and streamed private reads' in names
+          assert 'deployed JSON bytes and short final block match the pinned vector' in names
+          assert success and set(done.values())=={'success'}
+          PY
+          exit "$status"
+      - name: Rust protocol and provider tests
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p conest_native --lib -- transfer:: providers:: build_identity_tests:: | tee "$RUNNER_TEMP/rust"
+          grep -F 'dart_json_aad_and_exact_tail_bytes_work_in_both_directions ... ok' "$RUNNER_TEMP/rust"
+          grep -F 'partial_transfer_resumes_and_promotes_only_after_hash_verification ... ok' "$RUNNER_TEMP/rust"
+      - name: Analyze selected tests
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p conest_core --all-targets -- -D warnings
+        run: flutter analyze --no-pub test/attachment_block_protocol_test.dart test/attachment_block_worker_test.dart test/attachment_checkpoints_test.dart test/attachment_file_io_test.dart test/attachment_hedge_test.dart test/transfer_v2_test.dart test/transfer/file_providers/provider_coordinator_test.dart
+      - name: Native clippy
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: cargo clippy --locked -p conest_native --lib --no-deps
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
