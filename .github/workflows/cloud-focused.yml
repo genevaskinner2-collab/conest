@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Metered recovery and Saved deletion parity on c83a158e
+run-name: Strict M33 and metered backup recovery on da9014a1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: c83a158e130d2fe9bb6341039c4981ee8ea3085c
+      CONEST_BUILD_ID: da9014a134fe0d22334088e7a58c0f57a0f6ac14
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c83a158e130d2fe9bb6341039c4981ee8ea3085c
+          ref: da9014a134fe0d22334088e7a58c0f57a0f6ac14
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,7 +38,7 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c83a158e130d2fe9bb6341039c4981ee8ea3085c"
+          test "$(git rev-parse HEAD)" = "da9014a134fe0d22334088e7a58c0f57a0f6ac14"
           git diff --check HEAD^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
@@ -53,7 +53,7 @@ jobs:
           import 'package:conest/src/sync/quota.dart';
           import 'package:conest/src/vault_envelope.dart';
           import 'package:flutter_test/flutter_test.dart';
-          
+
           void main() {
             const mib = 1 << 20;
             const rate = QuotaRate.metered;
@@ -99,10 +99,11 @@ jobs:
                 } else if (scenario != 'intact') {
                   await file.writeAsBytes([123],flush:true);
                 }
+                final reissued = <int>[];
                 for (var pass=1;pass<=2;pass++) {
                   final snapshot = await open().load();
                   final fresh = SyncQuota('fixture',snapshot.syncQuota);
-                  expect(fresh.locked,isFalse);
+                  if (scenario=='intact') { expect(fresh.locked,isFalse); }
                   expect(snapshot.syncQuota,isNotNull);
                   final accepted = fresh.reserve('a'*64,flow,rate,7*mib,now,batch:false);
                   expect(fresh.reserve('b'*64,flow,rate,1,now),isNull);
@@ -111,14 +112,12 @@ jobs:
                   if(scenario=='rotated'||scenario=='intact') {
                     expect(snapshot.localeCode,'ru');
                     expect(accepted,isNull);
-                  } else {
-                    // Characterize c83a158e rollback, not a desired acceptance criterion.
-                    expect(snapshot.localeCode,'en');
-                    expect(accepted,isNotNull);
                   }
+                  if (accepted != null) { reissued.add(pass); }
                   accepted?.refund();
                   fresh.close();
                 }
+                expect(reissued,isEmpty,reason:"spent quota reissued on these opens");
               });
             }
           }
@@ -150,7 +149,42 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
+      - name: Strict linked acceptance with discovery check
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/strict.jsonl"
+          status=0
+          sudo unshare --net /bin/bash -ec '
+            ip link set lo up
+            exec sudo -H -u "$1" -- env CONEST_NATIVE_LIBRARY="$PWD/target/debug/libconest_native.so" CONEST_ENVELOPE_NATIVE=1 CONEST_VAULT_ACCELERATION=1 CONEST_HISTORY_ORDER_NATIVE=1 CONEST_HISTORY_WINDOW_NATIVE=1 CONEST_HISTORY_DIGEST_NATIVE=1 CONEST_SERVICE_NATIVE=1 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --dart-define=CONEST_BUILD_CHANNEL=nightly --dart-define=M33_ACCEPTANCE=true --reporter json --name "M33 (delayed history after deletion|contact state after vault restart|transfer integrity)" test/messenger_controller_test.dart
+          ' offline "$(id -un)" "$(command -v flutter)" > "$result" || status=$?
+          python3 - "$result" <<'PY'
+          import json, sys
+          expected = {f'M33 {group} {case}' for group, cases in [
+              ('delayed history after deletion', 'saved-live direct-live saved-off direct-off saved-restart direct-restart'),
+              ('contact state after vault restart', 'control peerRemoved localRemoved reapproved'),
+              ('transfer integrity', 'automatic manual cache'),
+          ] for case in cases.split()}
+          seen, outcomes = {}, {}
+          for line in open(sys.argv[1]):
+              if not line.startswith('{'): continue
+              e = json.loads(line)
+              if e.get('type') == 'testStart':
+                  for name in expected:
+                      if e['test']['name'].endswith(name):
+                          seen[e['test']['id']] = name
+              if e.get('type') == 'error': print(e.get('error','')[:500])
+              if e.get('type') == 'testDone' and e['testID'] in seen:
+                  n = seen[e['testID']]
+                  outcomes[n] = 'skipped' if e.get('skipped') else e['result']
+                  print(n, outcomes[n])
+          print('Missing', sorted(expected - outcomes.keys()))
+          assert len(seen) == 13 and outcomes.keys() == expected and set(outcomes.values()) == {'success'}
+          PY
+          exit "$status"
       - name: Dart recovery
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
           suites=(test/sync_quota_test.dart test/saved_deletion_store_test.dart test/quota_reopen_check_test.dart)
