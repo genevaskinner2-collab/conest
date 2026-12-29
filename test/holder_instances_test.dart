@@ -86,6 +86,14 @@ class _RestartingAccount extends _Account implements HolderTransport {
   HolderConnection? holderConnection = (generation: Object(), owner: Object());
 }
 
+class _SessionMarker {
+  @override
+  bool operator ==(Object other) => other is _SessionMarker;
+
+  @override
+  int get hashCode => 1;
+}
+
 class _Slow implements ServerSlowDown {
   @override
   Duration get slowDownFor => _delay;
@@ -155,6 +163,95 @@ void main() {
       registry.holderTurn(account.key, authorized: () => account.eligible)!;
 
   group('M45 local holders', () {
+    for (final owner in [false, true]) {
+      test(
+        'equal session values cannot inherit a holder turn, owner=$owner',
+        () {
+          final initial = (
+            generation: _SessionMarker(),
+            owner: _SessionMarker(),
+          );
+          final account = _RestartingAccount()..holderConnection = initial;
+          final registration = select([account]).single;
+          final issued = turn(account);
+          account.holderConnection = (
+            generation: initial.generation,
+            owner: initial.owner,
+          );
+          expect(issued.current, isTrue);
+          account.holderConnection = (
+            generation: owner ? initial.generation : _SessionMarker(),
+            owner: owner ? _SessionMarker() : initial.owner,
+          );
+          expect(account.holderConnection, initial);
+          expect(issued.current, isFalse);
+          expect(
+            registry.holderTurn(account.key, authorized: () => true),
+            isNull,
+          );
+          expect(select([account]).single, isNot(same(registration)));
+          expect(turn(account).current, isTrue);
+        },
+      );
+    }
+
+    for (final change in [
+      'same',
+      'owner',
+      'generation',
+      'registration',
+      'profile',
+      'budget',
+    ]) {
+      test(
+        'a planned primary carrier must match its live attempt: $change',
+        () {
+          final initial = (
+            generation: _SessionMarker(),
+            owner: _SessionMarker(),
+          );
+          final account = _RestartingAccount()..holderConnection = initial;
+          final key = defaultTransportInstance(_kind);
+          registry.register(account);
+          HolderTurn fresh() =>
+              registry.holderTurn(key, authorized: () => true)!;
+          final turn = fresh();
+          final plan = HolderObservation(turn);
+          turn.cancel();
+          switch (change) {
+            case 'same':
+              account.holderConnection = (
+                generation: initial.generation,
+                owner: initial.owner,
+              );
+            case 'owner':
+              account.holderConnection = (
+                generation: initial.generation,
+                owner: _SessionMarker(),
+              );
+            case 'generation':
+              account.holderConnection = (
+                generation: _SessionMarker(),
+                owner: initial.owner,
+              );
+            case 'registration':
+              registry.register(account);
+            case 'profile':
+              registry.clearLocalHolders();
+            case 'budget':
+              account.limiter = b.limiter;
+          }
+          final operation = fresh();
+          expect(operation.current, isTrue);
+          expect(account.holderConnection, initial);
+          expect(plan.matches(operation), change == 'same');
+          expect(operation.current, isTrue);
+          expect(account.limiter!.burstIsFull, isTrue);
+          operation.cancel();
+        },
+      );
+    }
+
     test('a restarted owner needs a fresh grant even at the same address', () {
       final account = _RestartingAccount();
       final registration = select([account]).single;

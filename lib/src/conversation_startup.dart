@@ -66,7 +66,7 @@ final class _StartupInventory {
     }
 
     for (final chat in source.conversations) {
-      for (final row in chat.messages) {
+      for (final row in _startupAttachmentRows[chat.messages] ?? chat.messages) {
         if (row.attachment case final attachment?) add(attachment);
       }
     }

@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:conest/src/cold_policy.dart';
 import 'package:conest/src/cold_mode.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -217,4 +221,127 @@ void main() {
     expect(normalizeColdWakeMinutes(null), defaultColdWakeMinutes);
     expect(ColdTransportMode.parse('nonsense'), ColdTransportMode.cold);
   });
+
+  test('retry backoff shares the earliest check and caps at thirty', () {
+    final native = Platform.environment['CONEST_COLD_NATIVE'];
+    if (native != null) expect(nativeColdPolicyAvailable, native == '1');
+    final last = DateTime.utc(2026, 12, 1);
+    final check = last.add(const Duration(minutes: 25));
+    int? due(int round, DateTime? at) => coldDeadline(
+      check: at,
+      retry: last,
+      last: last,
+      spacing: const Duration(minutes: 1),
+      round: round,
+    );
+    expect(
+      due(0, null),
+      last.add(const Duration(minutes: 1)).microsecondsSinceEpoch,
+    );
+    expect(
+      due(4, check),
+      last.add(const Duration(minutes: 16)).microsecondsSinceEpoch,
+    );
+    expect(due(6, check), check.microsecondsSinceEpoch);
+    expect(
+      due(7, null),
+      last.add(const Duration(minutes: 30)).microsecondsSinceEpoch,
+    );
+    expect(
+      coldRoute(
+        ColdPolicy.idle,
+        up: true,
+        held: false,
+        inUse: true,
+        age: const Duration(microseconds: 98),
+        cap: const Duration(microseconds: 100),
+        step: const Duration(seconds: 1),
+      ),
+      2,
+    );
+  });
+
+  test(
+    'concurrent sends await one slow start and retain a reply window',
+    () async {
+      final starting = Completer<void>();
+      final allow = Completer<void>();
+      final route = handle('lan')
+        ..start = () async {
+          log.add('start lan');
+          starting.complete();
+          await allow.future;
+        };
+      final cold = make()..setHandles([route]);
+      await cold.configure(active: true, wakeMinutes: 0);
+      var sent = 0;
+      Future<void> send() async {
+        await cold.wakeFor(['lan'], linger: const Duration(milliseconds: 45));
+        sent++;
+      }
+
+      final first = send();
+      await starting.future;
+      final second = send();
+      await settle(75);
+      expect(sent, 0);
+      allow.complete();
+      await Future.wait([first, second]);
+      expect(sent, 2);
+      expect(log, ['stop lan', 'start lan']);
+      expect(cold.upIds, {'lan'});
+      await settle(90);
+      expect(cold.upIds, isEmpty);
+    },
+  );
+
+  test('disabling or replacing a profile retires queued work', () async {
+    final cold = make();
+    await cold.configure(active: true, wakeMinutes: 0);
+    log.clear();
+    final pending = cold.refresh();
+    cold.retire();
+    cold.setHandles([handle('lan', exempt: true)]);
+    await pending;
+    await cold.configure(active: true, wakeMinutes: 0);
+    expect(log, isEmpty);
+    expect(cold.upIds, {'lan'});
+    cold.setHandles([handle('lan'), handle('iroh', exempt: true)]);
+    await cold.configure(active: true, wakeMinutes: 0);
+    log.clear();
+    final blocked = cold.wakeFor(['lan']);
+    modes['lan'] = ColdTransportMode.off;
+    await cold.configure(active: true, wakeMinutes: 0);
+    await blocked;
+    expect(log, isEmpty);
+    expect(cold.upIds, {'iroh'});
+    await cold.configure(active: false, wakeMinutes: 0);
+    expect(log, ['start lan']);
+  });
+
+  test(
+    'refresh joins a pending fetch and disposal suppresses rearming',
+    () async {
+      final request = Completer<void>();
+      var fetches = 0;
+      final cold = ColdMode(
+        fetch: () {
+          fetches++;
+          return request.future;
+        },
+        wakeEvery: (_) => const Duration(milliseconds: 30),
+      );
+      await cold.configure(active: true, wakeMinutes: 1);
+      final first = cold.refresh();
+      final second = cold.refresh();
+      await settle(75);
+      expect(fetches, 1);
+      cold.dispose();
+      request.complete();
+      await Future.wait([first, second]);
+      await settle(45);
+      expect(fetches, 1);
+      expect(cold.nextCheckAt, isNull);
+    },
+  );
 }

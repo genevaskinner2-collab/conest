@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'matrix_account_policy.dart';
 import 'matrix_service.dart';
 import 'native_library.dart';
 
@@ -39,14 +40,16 @@ enum _ReaderRecovery { idle, armed, attempted }
 /// The event queue in the library is process-wide. The current profile
 /// owns one reader, even when several commands launch together. Disposing
 /// the profile retires its session without signing out on the server.
-class NativeMatrixClient implements MatrixProfileApi {
-  NativeMatrixClient._(this._send, this._openReader);
+class NativeMatrixClient implements MatrixProfileApi, MatrixAccountApi {
+  NativeMatrixClient._(this._send, this._openReader, this.accountPolicy);
+  @override
+  final MatrixAccountPolicy? accountPolicy;
 
   @visibleForTesting
   NativeMatrixClient.forTesting({
     required void Function(String) send,
     required MatrixReaderFactory openReader,
-  }) : this._(send, openReader);
+  }) : this._(send, openReader, null);
 
   static NativeMatrixClient? tryCreate() {
     for (final candidate in conestNativeLibraryCandidates()) {
@@ -83,6 +86,7 @@ class NativeMatrixClient implements MatrixProfileApi {
         return NativeMatrixClient._(
           send,
           (receive, exited) => _spawnReader(candidate, receive, exited),
+          MatrixAccountPolicy.load(library),
         );
       } catch (_) {
         // Try the next location.
@@ -94,7 +98,8 @@ class NativeMatrixClient implements MatrixProfileApi {
   /// The controller can keep the library functions across a profile reset.
   /// The reader, event stream, live requests and session never cross it.
   @override
-  MatrixProfileApi forProfile() => NativeMatrixClient._(_send, _openReader);
+  MatrixProfileApi forProfile() =>
+      NativeMatrixClient._(_send, _openReader, accountPolicy);
 
   static NativeMatrixClient? _active;
   static Future<void>? _closing;
@@ -165,7 +170,7 @@ class NativeMatrixClient implements MatrixProfileApi {
         switch (pending.op) {
           case 'login_password' || 'restore' || 'oauth_finish' || 'start_sync':
             _recovery = _ReaderRecovery.armed;
-          case 'logout' || 'forget' || 'stop_sync':
+          case 'logout' || 'forget' || 'suspend_account' || 'stop_sync':
             _recovery = _ReaderRecovery.idle;
           default:
             if (_recovery == _ReaderRecovery.attempted) {
@@ -341,7 +346,7 @@ class NativeMatrixClient implements MatrixProfileApi {
         result['error'] as String? ?? 'Matrix $op failed.',
       );
     }
-    if (op == 'forget' || op == 'logout') {
+    if (op == 'forget' || op == 'logout' || op == 'suspend_account') {
       _listening = false;
       _admission = Object();
       _rejectPending();

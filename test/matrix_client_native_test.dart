@@ -162,7 +162,14 @@ void main() {
     );
   }
 
-  for (final op in ['forget', 'logout', 'stop_sync', 'rooms', 'oauth_start']) {
+  for (final op in [
+    'forget',
+    'logout',
+    'suspend_account',
+    'stop_sync',
+    'rooms',
+    'oauth_start',
+  ]) {
     test('Matrix reader stays idle after $op without an active sync', () async {
       final bridge = _ReaderHarness();
       final client = bridge.create();
@@ -310,7 +317,7 @@ void main() {
     expect((await rooms)['rooms'], ['active']);
   });
 
-  for (final operation in ['logout', 'forget']) {
+  for (final operation in ['logout', 'forget', 'suspend_account']) {
     test('Matrix reader drains a pending $operation once after exit', () async {
       final bridge = _ReaderHarness();
       final client = bridge.create();
@@ -690,7 +697,30 @@ void main() {
         );
       }
 
-      await native.request('restore', {...storeParameters, 'session': session});
+      var resume = session;
+      if (capabilities['accounts'] == 1) {
+        final binding = {
+          for (final field in const [
+            'userId',
+            'deviceId',
+            'store',
+            'homeserver',
+          ])
+            field: session[field],
+        };
+        await expectLater(
+          native.request('suspend_account', {...binding, 'deviceId': 'other'}),
+          throwsA(isA<MatrixClientException>()),
+        );
+        resume = await native.request('suspend_account', binding);
+        expect(resume['userId'], session['userId']);
+        expect(resume['store'], session['store']);
+        await expectLater(
+          native.request('rooms'),
+          throwsA(isA<MatrixClientException>()),
+        );
+      }
+      await native.request('restore', {...storeParameters, 'session': resume});
       final restoredRooms = (await native.request('rooms'))['rooms'] as List;
       expect(
         restoredRooms.cast<Map<String, dynamic>>().map(

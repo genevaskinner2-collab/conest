@@ -8077,6 +8077,13 @@ void registerMessengerControllerShard10() {
               var round = 0;
               var dropped = false;
               var expiredAtPublish = false;
+              final wakes = <(Duration, Timer, void Function())>[];
+              Timer captureWake(Duration delay, void Function() fire) {
+                final timer = Timer(delay, fire);
+                wakes.add((delay, timer, fire));
+                return timer;
+              }
+              if (total == 25) receiver.contactWakeTimerForTesting = captureWake;
               Object? ticket(MessengerController controller, String type, String device) {
                 final events = controller.queuedSyncEventsForTesting(type, device);
                 expect(events.length, lessThanOrEqualTo(1));
@@ -8084,7 +8091,16 @@ void registerMessengerControllerShard10() {
               }
               Future<Map<String, dynamic>> pull() async {
                 final old = ticket(receiver, 'contact_pull_v1', to);
-                await receiver.pullContactsForTesting(to);
+                if (total == 25 && round == 1) {
+                  // No further status event on this quiet link. Only the
+                  // restored timer is allowed to start the second page.
+                  final live = wakes.last;
+                  expect(live.$2.isActive, isTrue);
+                  live.$2.cancel();
+                  live.$3();
+                } else {
+                  await receiver.pullContactsForTesting(to);
+                }
                 await _waitForIroh(() {
                   final current = ticket(receiver, 'contact_pull_v1', to);
                   return current != null && current != old;
@@ -8225,7 +8241,12 @@ void registerMessengerControllerShard10() {
                   min(total, (round + 1) * 20) - 2,
                 );
                 if (round == 0) {
+                  if (total == 25) {
+                    expect(wakes.single.$1, const Duration(hours: 5));
+                    expect(wakes.single.$2.isActive, isTrue);
+                  }
                   receiver.dispose();
+                  if (total == 25) expect(wakes.single.$2.isActive, isFalse);
                   stopped = true;
                   await receiver.flushPendingChanges();
                   receiver = await _createController(
@@ -8240,6 +8261,19 @@ void registerMessengerControllerShard10() {
                     receiver.dispose();
                     await receiver.flushPendingChanges();
                   });
+                  if (total == 25) {
+                    receiver.contactWakeTimerForTesting = captureWake;
+                    await receiver.initialize();
+                    expect(wakes, hasLength(2));
+                    expect(wakes.last.$1, greaterThan(Duration.zero));
+                    expect(wakes.last.$1, lessThanOrEqualTo(const Duration(hours: 5)));
+                    // Retired owner and early delivery cannot spend a turn.
+                    wakes.first.$3();
+                    wakes.last.$2.cancel();
+                    wakes.last.$3();
+                    expect(wakes, hasLength(3));
+                    expect(wakes.last.$2.isActive, isTrue);
+                  }
                   final before = receiver.queuedSyncForTesting(
                     'contact_pull_v1',
                     to,
@@ -8261,6 +8295,9 @@ void registerMessengerControllerShard10() {
                 }
               }
               elapsed.stop();
+              if (total == 25) {
+                expect(wakes.where((w) => w.$2.isActive), isEmpty);
+              }
               final kept = receiver.contacts;
               final restoredEvidence = (await left.load()).contactProposals;
               expect(restoredEvidence, hasLength(total == 270 ? 0 : total - 2));
@@ -9817,6 +9854,44 @@ void registerMessengerControllerShard10() {
         expect(prefs.amount(SyncCategory.files), SyncAmount.recent);
         expect(prefs.amount(SyncCategory.media), SyncAmount.off);
         expect(vault._snapshot.identity!.connectivity.ownDeviceSync, prefs);
+        expect(alice.linkedHistoryEditor, isNull);
+        Future<void> period(int days) async {
+          await tap(keyed(''));
+          final selector = tester.widget<DropdownButton<int>>(keyed('-days'));
+          selector.onChanged!(days);
+          await tester.pump();
+          await tap(keyed('-save'));
+        }
+        await period(7);
+        expect(keyed('-allow'), findsNothing);
+        expect(vault._snapshot.identity!.connectivity.ownDeviceSync.windowDays, 7);
+        await period(30);
+        expect(find.text('Messages · 30 days\nFiles · 30 days'), findsOneWidget);
+        await tap(find.text('Cancel'));
+        expect(alice.identity!.connectivity.ownDeviceSync.windowDays, 7);
+        await period(30);
+        await tap(keyed('-allow'));
+        expect(vault._snapshot.identity!.connectivity.ownDeviceSync, prefs);
+        Future<void> shortcut(String name) async {
+          await tap(keyed(''));
+          await tap(find.byKey(ValueKey('linked-preset-$name')));
+          await tap(keyed('-save'));
+        }
+        await shortcut('independent');
+        expect(keyed('-allow'), findsNothing);
+        final stopped = alice.identity!.connectivity;
+        expect(stopped.shareSettings, isFalse);
+        expect(stopped.ownDeviceSync.mode, OwnDeviceSyncMode.independent);
+        await shortcut('contactsOnly');
+        await tap(keyed('-allow'));
+        final contacts = alice.identity!.connectivity.ownDeviceSync;
+        expect(contacts.mode, OwnDeviceSyncMode.contactsOnly);
+        expect(contacts.allows(SyncCategory.contacts), isTrue);
+        expect(contacts.allows(SyncCategory.settings), isFalse);
+        expect(contacts.allows(SyncCategory.saved), isFalse);
+        await shortcut('full');
+        await tap(find.text('Cancel'));
+        expect(alice.identity!.connectivity.ownDeviceSync, same(contacts));
         await tester.pump(const Duration(milliseconds: 600));
         await tester.pumpWidget(const SizedBox.shrink());
       });
@@ -10940,14 +11015,53 @@ void registerMessengerControllerShard10() {
         final root = await Directory.systemTemp.createTemp('m33-file-quota-');
         addTearDown(() => root.delete(recursive: true));
         final disk = _HistoryDisk(root);
-        var now = DateTime.utc(2026, 12, 27, 23, 59);
-        final (alice, bob, phone, network, _, _) = await linkedPair(
+        var now = DateTime.fromMillisecondsSinceEpoch(
+          DateTime.now().millisecondsSinceEpoch, isUtc: true,
+        );
+        final midnight = DateTime.utc(now.year, now.month, now.day + 1);
+        var stopped = false;
+        final (alice, bob, phone, network, relay, _) = await linkedPair(
           aliceVault: disk,
+          aliceAttachmentRoot: () async => root,
+          aliceStopped: () => stopped,
           syncClock: () => now,
         );
         await idleHistory(alice, phone);
+        await alice.setOwnDeviceSyncSpeed(SyncSpeed.paused);
+        final target = alice.identity!.irohEndpointId;
+        var blocks = 0;
+        network.onAttachmentRange = (path, range, dropped) async {
+          if (!dropped && path.$2 == target) blocks++;
+        };
+        final bytes = (await fileBytes()).sublist(0, 100 * 1024);
+        const name = 'exhausted-receiver.bin';
+        String? staged;
+        disk.after = (image) async {
+          staged = image.transferSessions.where((s) => s.attachment.fileName == name)
+              .firstOrNull?.id;
+        };
+        await phone.sendAttachment(
+          contact: phone.contacts.single,
+          bytes: bytes,
+          fileName: name,
+        );
+        final chat = bob.identity!.deviceId;
+        String? id;
+        await _waitForIroh(() {
+          unawaited(alice.pollNow());
+          unawaited(bob.pollNow());
+          unawaited(phone.pollNow());
+          id = alice.messagesFor(chat).where((m) => m.attachment?.fileName == name)
+              .firstOrNull?.attachment?.id;
+          return id != null && id == staged;
+        }, reason: 'Missing paused linked transfer');
+        disk.after = null;
+        await alice.flushPendingChanges();
+        alice.dispose();
+        stopped = true;
         await alice.flushPendingChanges();
         final image = await disk.load();
+        expect(image.transferSessions.any((s) => s.id == id), isTrue);
         final record = image.syncQuota as List;
         const cap = 1024 << 20;
         await disk.save(image.copyWith(syncQuota: [
@@ -10958,49 +11072,44 @@ void registerMessengerControllerShard10() {
             ['a' * 64, 0, 0, cap, 0],
           ],
         ]));
-        await alice.initialize();
-        expect(alice.ownSyncStatus().quota!.receivedFile, cap);
+        final receiver = await _createController(
+          relayClient: relay,
+          displayName: 'Alice',
+          vaultStore: disk,
+          createIdentity: false,
+          transportRegistryFactory: network.registry,
+          attachmentRootProvider: () async => root,
+          nowProvider: () => now,
+        );
+        addTearDown(() async {
+          receiver.dispose();
+          await receiver.flushPendingChanges();
+        });
+        expect(receiver.ownSyncStatus().quota!.receivedFile, cap);
         final waits = <(Duration, Timer, void Function())>[];
         addTearDown(() {
           for (final entry in waits) { entry.$2.cancel(); }
         });
-        alice.setOwnPullClockForTesting(() => now, (delay, callback) {
+        receiver.setOwnPullClockForTesting(() => now, (delay, callback) {
           final timer = Timer(delay, callback);
           waits.add((delay, timer, callback));
           return timer;
         });
-        final target = alice.identity!.irohEndpointId;
-        var blocks = 0;
-        network.onAttachmentRange = (path, range, dropped) async {
-          if (!dropped && path.$2 == target) blocks++;
-        };
-        final bytes = (await fileBytes()).sublist(0, 100 * 1024);
-        const name = 'exhausted-receiver.bin';
-        await phone.sendAttachment(
-          contact: phone.contacts.single,
-          bytes: bytes,
-          fileName: name,
-        );
-        await _waitForIroh(() {
-          unawaited(alice.pollNow());
-          unawaited(bob.pollNow());
-          unawaited(phone.pollNow());
-          return waits.isNotEmpty;
-        }, reason: 'Missing quota refill');
-        final chat = bob.identity!.deviceId;
-        final file = alice.messagesFor(chat).singleWhere(
-          (m) => m.attachment?.fileName == name,
-        ).attachment!;
-        expect(waits.first.$1, const Duration(minutes: 1));
-        expect(alice.blockSourcesForTesting(file.id)!.hasRequests, isFalse);
+        await receiver.setOwnDeviceSyncSpeed(SyncSpeed.steady);
+        if (receiver.attachmentAwaitingAcceptance(id!)) {
+          await receiver.acceptIncomingAttachment(id!);
+        }
+        await _waitForIroh(() => waits.isNotEmpty, reason: 'Missing quota refill');
+        expect(waits.first.$1, midnight.difference(now));
+        expect(receiver.blockSourcesForTesting(id!)!.hasRequests, isFalse);
         expect(blocks, 0);
         expect(phone.ownSyncStatus().quota!.sentFile, 0);
-        now = now.add(waits.first.$1);
+        now = midnight;
         waits.first.$2.cancel();
         waits.first.$3();
-        expect(await waitForFile(alice, chat, name, alice, phone, bob), file.id);
+        expect(await waitForFile(receiver, chat, name, receiver, phone, bob), id);
         expect(blocks, 1);
-        expect(alice.ownSyncStatus().quota!.receivedFile, bytes.length);
+        expect(receiver.ownSyncStatus().quota!.receivedFile, bytes.length);
         expect(phone.ownSyncStatus().quota!.sentFile, bytes.length);
       });
 
@@ -15294,6 +15403,7 @@ void registerMessengerControllerShard10() {
       bool local = false,
       bool hidden = false,
       bool holdOffers = false,
+      int? expiryMs,
       DateTime Function()? receiverClock,
       _MemoryVaultStore? senderVault,
       _MemoryVaultStore? receiverVault,
@@ -15306,7 +15416,7 @@ void registerMessengerControllerShard10() {
         shouldBlackholeStore: (_, _, _, _, e) =>
             holdOffers &&
             (e.kind == 'attachment_offer' || e.kind == 'attachment_blobs'),
-      );
+      )..blobExpiryMs = expiryMs;
       Future<MessengerController> make(String name) async {
         final controller = await _createController(
           relayClient: relay,
@@ -15691,6 +15801,61 @@ void registerMessengerControllerShard10() {
       });
     }
 
+    for (final change in ['removed', 'rotated']) {
+      test('a parked relay copy stops advertising a $change route', () async {
+        final s = await backgroundOffer(hidden: true, holdOffers: true);
+        final id = s.sender
+            .messagesFor(s.receiver.identity!.deviceId)
+            .singleWhere((m) => m.hasAttachment)
+            .attachment!
+            .id;
+        await _waitForIroh(
+          () => s.sender.relayCopyAnnounced(id) && !s.sender.hasActiveTransfer,
+        );
+        final original = s.sender.identity!.configuredRelays.toList();
+        for (final route in original) {
+          if (change == 'removed') {
+            await s.sender.removeRelay(route);
+          } else {
+            await s.sender.rotateRelayIdentityKey(
+              relayId: route.routeKey,
+              newKeyBase64: base64Encode(Uint8List(32)),
+            );
+          }
+        }
+        expect(s.sender.relayCopyAnnounced(id), isFalse);
+        expect(s.relay.blobs, hasLength(4));
+        expect(s.relay.blobDeletes, isEmpty);
+      });
+    }
+
+    test('a receiver decline retires a delayed relay upload', () async {
+      final s = await backgroundOffer(holdOffers: true);
+      final id = s.sender
+          .messagesFor(s.receiver.identity!.deviceId)
+          .singleWhere((m) => m.hasAttachment)
+          .attachment!
+          .id;
+      expect(s.sender.blobTimersArmedForTesting, 1);
+      await s.receiver.updateGlobalConnectivity(
+        s.receiver.identity!.connectivity.copyWith(
+          autoDownloadPreset: AutoDownloadPreset.custom,
+        ),
+      );
+      final offer = s.relay.storedEnvelopes.singleWhere(
+        (e) => e.kind == 'attachment_offer',
+      );
+      await s.receiver.processEnvelopesForTesting([offer]);
+      expect(s.receiver.attachmentAwaitingAcceptance(id), isTrue);
+      await s.receiver.rejectIncomingAttachment(id);
+      await _waitForIroh(() {
+        unawaited(s.sender.pollNow());
+        return s.sender.blobTimersArmedForTesting == 0;
+      }, reason: 'cancelled upload kept its two-minute timer');
+      expect(s.relay.blobs, isEmpty);
+      expect(s.sender.relayCopyAnnounced(id), isFalse);
+    });
+
     test('retrying a parked relay offer does not resend bytes', () async {
       final s = await backgroundOffer(hidden: true, holdOffers: true);
       final id = s.sender
@@ -15874,6 +16039,7 @@ void registerMessengerControllerShard10() {
       bool full = false,
       bool stale = false,
       bool changedPeer = false,
+      int? expiryMs,
     }) async {
       final vault = _MemoryVaultStore();
       final root = await Directory.systemTemp.createTemp('conest-recovery-');
@@ -15882,6 +16048,7 @@ void registerMessengerControllerShard10() {
         hidden: true,
         senderVault: vault,
         senderRoot: root,
+        expiryMs: expiryMs,
       );
       final id = s.sender
           .messagesFor(s.receiver.identity!.deviceId)
@@ -15968,6 +16135,44 @@ void registerMessengerControllerShard10() {
         expect((await s.vault.load()).transferSessions.single.id, s.id);
       },
     );
+
+    for (final missing in [0, 1]) {
+      test('a restarted sender replaces only $missing missing relay blocks', () async {
+        final expiry = DateTime.now().add(const Duration(hours: 1));
+        final s = await missingSpool(expiryMs: expiry.millisecondsSinceEpoch);
+        final old = s.relay.storedEnvelopes
+            .where((e) => e.kind == 'attachment_offer')
+            .length;
+        s.sender.retryAttachment(s.id);
+        await _waitForIroh(
+          () =>
+              s.sender.attachmentAvailableLocally(s.id) &&
+              s.relay.storedEnvelopes
+                      .where((e) => e.kind == 'attachment_offer')
+                      .length >
+                  old,
+          reason: 'restored file was not re-offered',
+        );
+        final names = s.relay.blobs.keys.toList();
+        expect(names, hasLength(4));
+        if (missing == 1) {
+          s.relay.blobs.remove(names[2]);
+          s.relay.blobSecrets.remove(names[2]);
+        }
+        var puts = 0;
+        s.relay.afterBlobPut = () async {
+          puts++;
+        };
+        s.sender.setAppForegroundState(false);
+        await _waitForIroh(
+          () => s.sender.relayCopyAnnounced(s.id),
+          reason: 'verified relay copy did not get a fresh announcement',
+        );
+        expect(puts, missing);
+        expect(s.relay.blobs.keys, unorderedEquals(names));
+        expect(s.relay.blobDeletes, isEmpty);
+      });
+    }
 
     test('missing spool retry reuses verified bytes after a vault failure',
         () async {
@@ -16056,7 +16261,15 @@ void registerMessengerControllerShard10() {
       });
     }
 
-    for (final action in ['cancel', 'delete', 'replace', 'disable', 'network']) {
+    for (final action in [
+      'cancel',
+      'delete',
+      'replace',
+      'disable',
+      'network',
+      'relay removal',
+      'pin rotation',
+    ]) {
       test(
         'missing spool recovery aborts on $action during a request',
         () async {
@@ -16092,6 +16305,20 @@ void registerMessengerControllerShard10() {
               );
             case 'network':
               s.sender.onConnectivityChanged(interfaceLabel: 'none');
+            case 'relay removal':
+            case 'pin rotation':
+              final routes = s.sender.identity!.configuredRelays.toList();
+              for (final relay in routes) {
+                if (action == 'relay removal') {
+                  await s.sender.removeRelay(relay);
+                } else {
+                  await s.sender.rotateRelayIdentityKey(
+                    relayId: relay.routeKey,
+                    newKeyBase64: base64Encode(Uint8List(32)),
+                  );
+                }
+              }
+              expect(s.relay.blobDeletes, isEmpty);
           }
           await _waitForIroh(
             () =>

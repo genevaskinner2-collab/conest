@@ -4,6 +4,12 @@ part of '../transport.dart';
 /// and registration, or change its signed-in account without restarting.
 typedef HolderConnection = ({Object generation, Object owner});
 
+/// The record may be reconstructed on every observation. Its markers must
+/// still be the same objects even when an SDK compares sessions by value.
+bool sameHolderConnection(HolderConnection? old, HolderConnection? current) =>
+    identical(old?.generation, current?.generation) &&
+    identical(old?.owner, current?.owner);
+
 abstract interface class HolderTransport {
   /// Absent while stopped or after the underlying owner signs out.
   HolderConnection? get holderConnection;
@@ -156,7 +162,7 @@ extension HolderInstances on TransportRegistry {
         final incumbent =
             old != null &&
             identical(old.account.session, account.session) &&
-            old.connection == connection &&
+            sameHolderConnection(old.connection, connection) &&
             identical(old.adapter, adapter) &&
             identical(old.limiter, turns);
         final target = incumbent ? selected : incoming;
@@ -246,6 +252,28 @@ final class _HolderWait extends LimiterWaitProbe {
       turn.current ? null : const TransportSendCancelled('Holder retired.');
 }
 
+/// A route plan can outlive the connection under which it was ranked,
+/// even on the same adapter. Retain the local markers only. A matching
+/// attempt still needs its own live authorization and account turn.
+final class HolderObservation {
+  HolderObservation(HolderTurn turn)
+    : _profile = turn._profile,
+      _registration = turn.registration,
+      _connection = turn.connection,
+      _budget = turn._budget;
+
+  final Object _profile;
+  final TransportRegistration _registration;
+  final HolderConnection? _connection;
+  final NetworkLimiter? _budget;
+
+  bool matches(HolderTurn turn) =>
+      identical(_profile, turn._profile) &&
+      identical(_registration, turn.registration) &&
+      identical(_budget, turn._budget) &&
+      sameHolderConnection(_connection, turn.connection);
+}
+
 /// One operation on the exact locally owned transport. Reachability alone
 /// cannot replace either account authorization or the confirmed peer check.
 final class HolderTurn {
@@ -290,7 +318,7 @@ final class HolderTurn {
         final issuer = _issuer;
         if (owner == null ||
             issuer == null ||
-            owner.connection != connection ||
+            !sameHolderConnection(owner.connection, connection) ||
             (!identical(issuer, owner.account.authorized) && !issuer()) ||
             !owner.account.authorized() ||
             !identical(_budget, owner.limiter)) {
@@ -301,7 +329,10 @@ final class HolderTurn {
       final current = _registry.adapterForRegistration(registration);
       if (current == null ||
           (current is HolderTransport &&
-              (current as HolderTransport).holderConnection != connection) ||
+              !sameHolderConnection(
+                (current as HolderTransport).holderConnection,
+                connection,
+              )) ||
           (current is RateLimited &&
               !identical((current as RateLimited).limiter, _budget)) ||
           !identical(owner, _registry._heldAccounts?[key])) {

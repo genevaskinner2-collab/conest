@@ -37,6 +37,7 @@ class _Engine extends FakeTdEngine {
   Completer<void>? afterSend;
   Completer<void>? beforeTranslation;
   bool reject = false;
+  bool denyEdit = false;
   int attempts = 0;
 
   @override
@@ -44,6 +45,10 @@ class _Engine extends FakeTdEngine {
     Map<String, Object?> request, {
     Duration timeout = const Duration(seconds: 60),
   }) async {
+    if (denyEdit && request['@type'] == 'getMessageProperties') {
+      requests.add(request);
+      return {'@type': 'messageProperties', 'can_be_edited': false};
+    }
     if (request['@type'] == 'translateText') {
       await beforeTranslation?.future;
     }
@@ -510,6 +515,38 @@ void main() {
     );
     await leave(tester);
   });
+
+  testWidgets(
+    'M30 a denied edit preserves both the input and separate unsent draft',
+    (tester) async {
+      await start(tester);
+      await open(tester);
+      await tester.enterText(field, 'Unsent draft');
+      await choose(tester, edit: true);
+      await tester.enterText(field, 'Revised text');
+      engine.denyEdit = true;
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(draft(tester), 'Revised text');
+      expect(
+        engine.requests.where((r) => r['@type'] == 'editMessageText'),
+        isEmpty,
+      );
+      // Wait out the denial notice covering the send button.
+      final notice = find.byType(SnackBar);
+      expect(notice, findsOneWidget);
+      await tester.pump(tester.widget<SnackBar>(notice).duration);
+      await tester.pumpAndSettle();
+      expect(notice, findsNothing);
+      engine.denyEdit = false;
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(draft(tester), 'Unsent draft');
+      expect(find.text('Revised text'), findsOneWidget);
+      expect(engine.attempts, 0);
+      await leave(tester);
+    },
+  );
 
   testWidgets('M30 drafts never restore an in-progress edit as a new message', (
     tester,

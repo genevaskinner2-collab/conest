@@ -850,6 +850,16 @@ class PlatformBridge {
   /// Opens [url] in the system browser.
   Future<void> openExternalUrl(Uri url) => openUrl(url, channel: _channel);
 
+  /// Present one temporary read-only viewing copy through Android's chooser.
+  /// Only a generated cache token crosses the platform channel.
+  Future<void> openTelegramDocument(String token, int bytes) async {
+    if (!_supportsAndroidSystemCalls) throw UnsupportedError('Android only');
+    await _channel.invokeMethod<void>('openTelegramDocument', {
+      'token': token,
+      'bytes': bytes,
+    });
+  }
+
   /// Opens [url] in the system's browser or mail app, with no bridge of
   /// its own (see the class note).
   static Future<void> openUrl(

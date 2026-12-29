@@ -154,6 +154,8 @@ final class DiscordAccount {
   Object _selection = Object();
   DiscordConnection? _active;
   DiscordDirectory? _directory;
+  DiscordFavorites? _favorites;
+  DiscordFavorites? get favorites => _favorites;
   DiscordSignInError? _error;
   bool _readConnections = false;
   bool _busy = false;
@@ -175,6 +177,7 @@ final class DiscordAccount {
     _committing = false;
     _saved = null;
     _directory = null;
+    _favorites = null;
     _readConnections = false;
     _busy = false;
     _error = null;
@@ -213,6 +216,26 @@ final class DiscordAccount {
     await _forget(entry);
   }
 
+  void setFavorite(
+    Object owner,
+    DiscordFavorites current,
+    DiscordGuild guild,
+    bool enabled,
+  ) {
+    if (_disposed ||
+        _busy ||
+        !canConnect() ||
+        !identical(owner, _selection) ||
+        !identical(current, _favorites) ||
+        !identical(current.directory, _directory) ||
+        !current.directory.guilds.contains(guild) ||
+        current.contains(guild) == enabled) {
+      return;
+    }
+    _favorites = current.change(guild, enabled);
+    changed();
+  }
+
   Future<void> saveServers(
     Object owner,
     DiscordSavedLogin entry, {
@@ -231,7 +254,12 @@ final class DiscordAccount {
       return;
     }
     await _editSaved((current) async {
-      await store.setServers(entry, directory, current);
+      await store.setServers(
+        entry,
+        directory,
+        current,
+        favorites: directory == null ? null : _favorites,
+      );
       if (current() && identical(entry, _saved)) {
         _saved = store.saved.singleWhere(
           (record) => record.userId == entry.userId,
@@ -423,7 +451,16 @@ final class DiscordAccount {
         }
       }
       if (_remember && _saved == null) throw DiscordSignInError.storage;
-      if (value is DiscordDirectory) _directory = value;
+      if (value is DiscordDirectory) {
+        if (DiscordDirectory.features.favorites) {
+          _favorites = DiscordFavorites.open(
+            value,
+            previous: _favorites,
+            saved: _favorites == null ? _saved?.openServers() : null,
+          );
+        }
+        _directory = value;
+      }
       return value;
     } catch (error) {
       if (!current()) return null;

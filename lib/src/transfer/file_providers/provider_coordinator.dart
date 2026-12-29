@@ -13,6 +13,8 @@ typedef ProviderWindow = ({int pieces, int timeoutMs});
 
 enum RelayDispatch { stop, waitForChange, initial, stalled, wait }
 
+enum RelayResume { stop, put, query, reuse }
+
 /// Append only. A provider handoff never supplies a recipient receipt.
 enum ProviderClaimAction {
   blocked,
@@ -33,6 +35,7 @@ abstract final class ProviderCoordinator {
   static bool get nativeDispatch => _native?.dispatch != null;
   static bool get nativePair => _native?.pair != null;
   static bool get nativeSharedPair => _native?.sharedPair != null;
+  static bool get nativeResume => _native?.resume != null;
 
   static ({
     _Step plan,
@@ -41,6 +44,7 @@ abstract final class ProviderCoordinator {
     _Dispatch? dispatch,
     _Step? pair,
     _Step? sharedPair,
+    _Dispatch? resume,
   })?
   _load() {
     const planName = 'conest_provider_plan_v1';
@@ -49,6 +53,7 @@ abstract final class ProviderCoordinator {
     const dispatchName = 'conest_provider_dispatch_v1';
     const pairName = 'conest_provider_pair_v1';
     const sharedPairName = 'conest_provider_pair_v2';
+    const resumeName = 'conest_provider_resume_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -117,6 +122,19 @@ abstract final class ProviderCoordinator {
               sharedPair(1, 2, 0) != 0)) {
         throw StateError('Shared provider destination ABI mismatch');
       }
+      final resume = library.providesSymbol(resumeName)
+          ? library.lookupFunction<_DispatchNative, _Dispatch>(
+              resumeName,
+              isLeaf: true,
+            )
+          : null;
+      if (resume != null &&
+          (resume(69, 64, 1, 3, 0) != (69 << 32 | 64) ||
+              resume(69, 1, 1, 3, 2) != -2 ||
+              resume(69, 1, 0, 3, 2) != 0 ||
+              resume(69, 1, 1, 2, 2) != -1)) {
+        throw StateError('Relay resume ABI mismatch');
+      }
       return (
         plan: plan,
         retry: retry,
@@ -124,9 +142,55 @@ abstract final class ProviderCoordinator {
         dispatch: dispatch,
         pair: pair,
         sharedPair: sharedPair,
+        resume: resume,
       );
     }
     return null;
+  }
+
+  /// A missing or expired observation takes the ordinary PUT path. Only a
+  /// matching positive reply for the current lease can avoid sending bytes.
+  static (RelayResume, int, int) resume({
+    required int count,
+    required int index,
+    required int remainingMs,
+    required bool authorized,
+    required bool sameObject,
+    required bool? held,
+  }) {
+    const stop = (RelayResume.stop, 0, 0);
+    const put = (RelayResume.put, 0, 0);
+    const reuse = (RelayResume.reuse, 0, 0);
+    final native = _native?.resume;
+    if (native == null) {
+      if (!authorized || count > 16384 || index < 0 || index >= count) {
+        return stop;
+      }
+      if (!sameObject || remainingMs <= 0) return put;
+      if (held != null) return held ? reuse : put;
+      final start = index ~/ 64 * 64;
+      return (RelayResume.query, start, min(count, start + 64));
+    }
+    final result = native(
+      count,
+      index,
+      remainingMs,
+      (authorized ? 1 : 0) | (sameObject ? 2 : 0),
+      held == null
+          ? 0
+          : held
+          ? 2
+          : 1,
+    );
+    if (result == 0) return put;
+    if (result == -2) return reuse;
+    if (result == -1) return stop;
+    final start = result & 0xffffffff;
+    final end = result >> 32;
+    if (start > index || end <= index || end > count || end - start > 64) {
+      throw StateError('Invalid relay resume range');
+    }
+    return (RelayResume.query, start, end);
   }
 
   static (int, int?) _unpackPair(int count, int packed) {

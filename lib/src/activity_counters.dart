@@ -313,6 +313,13 @@ class _CountedTimer implements Timer {
 
 /// Counts the sockets the app opens and the ones it listens on.
 final class _CountingSockets extends IOOverrides {
+  // Dart 3.11 strips the UTF-8 terminator before calling IOOverrides,
+  // then forwards the re-encoded bytes to the async file service without
+  // restoring it. Keep native path semantics while counting lab sockets.
+  @override
+  Future<FileSystemEntityType> fseGetType(String path, bool followLinks) =>
+      super.fseGetType('$path\x00', followLinks);
+
   @override
   Future<Socket> socketConnect(
     dynamic host,

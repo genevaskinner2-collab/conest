@@ -401,6 +401,108 @@ void main() {
   );
 
   test(
+    'favorites are account-local and persist only with explicit offline updates',
+    () async {
+      final vault = _Vault();
+      final initial = _Resuming(_user);
+      final renewed = _Resuming(_user, rotation: 'grant-two');
+      final clients = [initial, renewed];
+      final accounts = DiscordAccounts(
+        canConnect: () => true,
+        changed: () {},
+        connection: () => clients.removeAt(0),
+        store: vault.open(),
+      );
+      DiscordDirectory directory(String user, List<String> ids) =>
+          DiscordDirectory.fromResponses(
+            {'id': user, 'username': 'user-$user'},
+            [
+              for (final id in ids)
+                {
+                  'id': id,
+                  'name': 'Room $id',
+                  'owner': false,
+                  'permissions': '0',
+                },
+            ],
+          );
+      final first = accounts.current;
+      final data = directory(_user, ['11', '22', '33']);
+      initial.login.complete(data);
+      await _signIn(first, remember: true);
+      if (!DiscordDirectory.features.favorites) {
+        expect(first.favorites, isNull);
+        expect(first.directory, same(data));
+        accounts.dispose();
+        return;
+      }
+      final before = first.favorites!;
+      final owner = first.selection;
+      void pin(int index) =>
+          first.setFavorite(owner, first.favorites!, data.guilds[index], true);
+      pin(1);
+      pin(2);
+      first.setFavorite(owner, before, data.guilds[0], true);
+      expect(first.favorites!.ids, ['33', '22']);
+      expect(first.favorites!.ordered.map((row) => row.id), ['33', '22', '11']);
+      expect(vault.writes, 1);
+      expect(first.savedLogin!.hasServers, isFalse);
+      final foreign = directory(_app, ['11', '22', '33']);
+      expect(
+        () => DiscordFavorites.open(foreign, previous: first.favorites),
+        throwsFormatException,
+      );
+      expect(
+        () => DiscordOfflineDirectory.capture(
+          foreign,
+          favorites: first.favorites,
+        ),
+        throwsFormatException,
+      );
+      first.setFavorite(owner, first.favorites!, foreign.guilds.first, true);
+      expect(first.favorites!.ids, ['33', '22']);
+      await first.saveServers(owner, first.savedLogin!, directory: data);
+      final saved = first.savedLogin!.openServers()!;
+      expect(saved.favorites, ['33', '22']);
+      expect(saved.ordered.map((r) => r.id), ['33', '22', '11']);
+      expect(saved.servers.map((r) => r.id), ['11', '22', '33']);
+      expect(
+        () => DiscordFavorites.open(foreign, saved: saved),
+        throwsFormatException,
+      );
+      first.setFavorite(owner, first.favorites!, data.guilds.last, false);
+      expect(first.favorites!.ids, ['22']);
+      expect(vault.writes, 2);
+      accounts.retire();
+      expect(first.favorites, isNull);
+      final next = accounts.current;
+      final replaced = directory(_user, ['11', '22', '33']);
+      renewed.login.complete(replaced);
+      await next.resume(
+        next.selection,
+        accounts.saved.single,
+        acceptedRisk: true,
+      );
+      expect(next.favorites!.ids, ['33', '22']);
+      expect(next.savedLogin!.openServers()!.favorites, ['33', '22']);
+      renewed.update.complete(directory(_user, ['11', '22', '44']));
+      await next.refresh(replaced);
+      expect(next.favorites!.ids, ['22']);
+      expect(next.favorites!.ordered.first.id, '22');
+      expect(next.savedLogin!.openServers()!.favorites, ['33', '22']);
+      accounts.add(next.selection);
+      expect(accounts.current.favorites, isNull);
+      final parked = next.favorites!;
+      next.setFavorite(next.selection, parked, parked.ordered.first, false);
+      expect(next.favorites, same(parked));
+      accounts.select(accounts.current.selection, accounts.others.single);
+      expect(accounts.current.favorites, same(parked));
+      accounts.dispose();
+    },
+    skip: !DiscordDirectory.available || !DiscordDirectory.features.sessions,
+  );
+
+  test(
     'server changes are account-bound and ignore permissions, order and counts',
     () {
       if (!DiscordDirectory.features.offline) {

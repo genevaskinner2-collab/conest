@@ -129,9 +129,9 @@ final class _SparseJson implements Sink<List<int>> {
   bool _retryFull = false;
 
   // Both JSON encoders read Lists and Maps directly, bypassing toEncodable.
-  // Admit concrete SDK containers only. In particular a view (even a
-  // read-only one) can forward every access to caller code. Other element
-  // types and container implementations stay on the ordinary encoder.
+  // Admit concrete SDK containers and the two private immutable envelope
+  // collections. An arbitrary view, even a read-only one, can forward every
+  // access to caller code and stays on the ordinary encoder.
   static final _plain = _containerTypes();
   static Set<Type> _containerTypes() {
     final types = <Type>{};
@@ -175,7 +175,9 @@ final class _SparseJson implements Sink<List<int>> {
       return true;
     }
     if (value is! List && value is! Map) return false;
-    if (!_plain.contains(value.runtimeType)) return false;
+    if (!_plain.contains(value.runtimeType) && !SeenLedger.owns(value)) {
+      return false;
+    }
     if (value is List) {
       if (value.length > _remaining) return false;
       final messages = _messageLists.remove(value);

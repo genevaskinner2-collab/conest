@@ -179,3 +179,44 @@ pub extern "C" fn conest_transport_plan_v1(
     .resolve(gates & 3 == 3, gates & 12 == 12)
     .map_or(-1, |bits| bits as i64)
 }
+
+/// i64::MIN denotes no work. All other times are signed epoch microseconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cold_deadline_v1(
+    check: i64,
+    retry: i64,
+    last_wake: i64,
+    spacing: i64,
+    round: u32,
+) -> i64 {
+    conest_core::adaptation::next_cold_wake(
+        (check != i64::MIN).then_some(check),
+        (retry != i64::MIN).then_some(retry),
+        last_wake,
+        spacing,
+        round,
+    )
+    .unwrap_or(i64::MIN)
+}
+
+/// The low two bits encode idle, always on, off, or exempt.
+/// Next bits are running, held by a send or refresh, and in use.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cold_route_v1(bits: u32, age: i64, cap: i64, step: i64) -> i64 {
+    use conest_core::adaptation::{ColdAction, ColdPolicy};
+    if bits > 31 || age < 0 || cap < 0 || step < 0 {
+        return i64::MIN;
+    }
+    let policy = match bits & 3 {
+        0 => ColdPolicy::Idle,
+        1 => ColdPolicy::AlwaysOn,
+        2 => ColdPolicy::Off,
+        _ => ColdPolicy::Exempt,
+    };
+    match policy.reconcile(bits & 4 != 0, bits & 8 != 0, bits & 16 != 0, age, cap, step) {
+        ColdAction::Keep => 0,
+        ColdAction::Start => -1,
+        ColdAction::Stop => -2,
+        ColdAction::Recheck(delay) => delay,
+    }
+}

@@ -145,15 +145,18 @@ final class DiscordSessionStore {
   Future<void> setServers(
     DiscordSavedLogin saved,
     DiscordDirectory? directory,
-    bool Function() current,
-  ) async {
+    bool Function() current, {
+    DiscordFavorites? favorites,
+  }) async {
     if (directory != null && saved.userId != directory.userId) {
       throw DiscordSignInError.invalid;
     }
     await replace(
       saved,
       saved._withServers(
-        directory == null ? null : DiscordOfflineDirectory.capture(directory),
+        directory == null
+            ? null
+            : DiscordOfflineDirectory.capture(directory, favorites: favorites),
       ),
       current,
       keepServers: false,

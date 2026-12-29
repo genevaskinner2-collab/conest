@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:conest/src/transfer/block_schedule.dart';
 import 'package:conest/src/transfer/block_sources.dart';
 import 'package:conest/src/transfer/route_lifecycle.dart';
 import 'package:conest/src/transfer/route_striper.dart';
@@ -442,6 +443,47 @@ void main() {
       expect(sent, 128);
     },
   );
+
+  for (final outcome in ['success', 'failure', 'save power', 'deadline']) {
+    test('M42 outbound cooling backup rechecks once on $outcome', () async {
+      final native = Platform.environment['CONEST_BLOCK_BACKUP_NATIVE'];
+      if (native != null) expect(BlockSchedule.hasNativeBackup, native == '1');
+      final clock = _Clock();
+      final routes = RouteStriper<String>(
+        now: () => DateTime.fromMicrosecondsSinceEpoch(clock.us, isUtc: true),
+      );
+      routes.failed(routes.begin('iroh', _block));
+      routes.failed(routes.begin('iroh', _block));
+      expect(routes.probeFailed('iroh'), isTrue);
+      var power = true;
+      final primary = Completer<bool>();
+      final sent = <String>[];
+      final outcomeFuture = clock.send(routes, (route) {
+        sent.add(route);
+        return route == 'lan' ? primary.future : Future.value(true);
+      }, allowed: () => power);
+      clock.advance(const Duration(seconds: 3));
+      await Future<void>.delayed(Duration.zero);
+      expect(sent, ['lan']);
+      expect(clock.pending.single.at, 5000000);
+      if (outcome == 'failure' || outcome == 'success') {
+        primary.complete(outcome == 'success');
+      } else {
+        power = outcome != 'save power';
+        clock.advance(const Duration(seconds: 2));
+        await Future<void>.delayed(Duration.zero);
+        if (!power) primary.complete(true);
+      }
+      expect(await outcomeFuture, isTrue);
+      if (!primary.isCompleted) primary.complete(true);
+      expect(sent, [
+        'lan',
+        if (outcome == 'failure' || outcome == 'deadline') 'iroh',
+      ]);
+      expect(clock.pending, isEmpty);
+      expect(clock.timers, hasLength(2));
+    });
+  }
 
   test('M42 an old primary cannot start a backup on a new interface', () async {
     final clock = _Clock();

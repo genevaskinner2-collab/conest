@@ -65,6 +65,30 @@ final class _GroupJoin {
   bool resumeRequested = false;
 }
 
+/// A slow send must not lose a newer list. At most one successor is
+/// needed, since each signed list includes all prior revocations.
+final class _GroupAnnouncement {
+  _GroupAnnouncement(this.session);
+  final Object session;
+  Map<String, Object?>? source;
+  int? version;
+  bool? listed;
+  bool pending = false;
+
+  void offer(IdentityRecord me, GroupRecord group) {
+    final member = group.memberDeviceIds.contains(me.deviceId);
+    if (identical(source, me.accountDeviceList) &&
+        version == group.membershipVersion &&
+        listed == member) {
+      return;
+    }
+    source = me.accountDeviceList;
+    version = group.membershipVersion;
+    listed = member;
+    pending = true;
+  }
+}
+
 /// Groups by account (M29): the controller side. Device lists seen in a
 /// group, the resolved group (member accounts' effective devices), the
 /// owner's automatic membership records, and the announcements between
@@ -91,6 +115,13 @@ extension GroupAccountsController on MessengerController {
 
   void _loadGroupAccountState() {
     _clearPendingJoins();
+    final pending = _snapshot.parkedSiblingEnvelopes;
+    if (pending.isNotEmpty) {
+      final retained = _retainedSiblings(_now().toUtc());
+      if (retained.length != pending.length) {
+        _snapshot = _snapshot.copyWith(parkedSiblingEnvelopes: retained);
+      }
+    }
     _pinnedLists = PinnedListStore.fromJson(_snapshot.pinnedDeviceLists);
     _deviceListViews.clear();
     _siblingAnnounces.clear();
@@ -310,10 +341,9 @@ extension GroupAccountsController on MessengerController {
 
   // ---- Envelopes from devices not introduced yet ----------------------
 
-  static const int _siblingParkEnvelopeBytes = 64 * 1024;
-  static const int _siblingParkGroupBytes = 128 * 1024;
-  static const int _siblingParkTotalBytes = 512 * 1024;
-  static const int _siblingParkGroupCount = 32;
+  // Held envelopes are immutable. Weak keys keep repeated admissions
+  // from re-encoding every retained envelope or retaining a previous vault.
+  static final _parkedBytes = Expando<int>();
   static const Duration _siblingParkLifetime = Duration(hours: 24);
   static const Set<String> _siblingGatedKinds = {
     'group_message',
@@ -337,37 +367,41 @@ extension GroupAccountsController on MessengerController {
         !group.removedDeviceIds.contains(envelope.senderDeviceId);
   }
 
-  /// Keeps [envelope] on this device (bounded: per group and in all, oldest
-  /// first, with a lifetime). Whether it was kept.
+  List<HeldEnvelope> _retainedSiblings(DateTime now, {HeldEnvelope? latest}) {
+    final cutoff = now.subtract(_siblingParkLifetime);
+    int size(HeldEnvelope entry) =>
+        _parkedBytes[entry] ??= utf8.encode(entry.envelopeJson).length;
+    final rows = [
+      for (final entry in _snapshot.parkedSiblingEnvelopes)
+        if (entry.receivedAt.isAfter(cutoff) &&
+            entry.envelopeJson != latest?.envelopeJson &&
+            entry.envelopeJson.isNotEmpty &&
+            entry.envelopeJson.length <= GroupAdmissionQueue.envelopeBytes &&
+            size(entry) <= GroupAdmissionQueue.envelopeBytes)
+          entry,
+      ?latest,
+    ];
+    return GroupAdmissionQueue.retain(rows, (row) => row.conversationId, size);
+  }
+
+  /// Keep whole frames in admission order. An envelope outside the per-item
+  /// limit cannot displace an earlier one, even under a different group.
   bool _parkSiblingEnvelope(RelayEnvelope envelope) {
     final encoded = jsonEncode(envelope.toJson());
+    if (encoded.length > GroupAdmissionQueue.envelopeBytes) return false;
     final size = utf8.encode(encoded).length;
-    if (size > _siblingParkEnvelopeBytes) return false;
+    if (size > GroupAdmissionQueue.envelopeBytes) return false;
     final now = _now().toUtc();
-    final cutoff = now.subtract(_siblingParkLifetime);
-    final kept = [
-      for (final entry in _snapshot.parkedSiblingEnvelopes)
-        if (entry.receivedAt.isAfter(cutoff) && entry.envelopeJson != encoded)
-          entry,
-      HeldEnvelope(
-        senderDeviceId: envelope.senderDeviceId,
-        conversationId: envelope.conversationId,
-        envelopeJson: encoded,
-        receivedAt: now,
-      ),
-    ];
-    int bytes(Iterable<HeldEnvelope> entries) =>
-        entries.fold(0, (sum, entry) => sum + entry.envelopeJson.length);
-    Iterable<HeldEnvelope> ofGroup() =>
-        kept.where((e) => e.conversationId == envelope.conversationId);
-    while (ofGroup().length > _siblingParkGroupCount ||
-        bytes(ofGroup()) > _siblingParkGroupBytes) {
-      kept.remove(ofGroup().first);
-    }
-    while (kept.length > 1 && bytes(kept) > _siblingParkTotalBytes) {
-      kept.removeAt(0);
-    }
-    _snapshot = _snapshot.copyWith(parkedSiblingEnvelopes: kept);
+    final latest = HeldEnvelope(
+      senderDeviceId: envelope.senderDeviceId,
+      conversationId: envelope.conversationId,
+      envelopeJson: encoded,
+      receivedAt: now,
+    );
+    _parkedBytes[latest] = size;
+    _snapshot = _snapshot.copyWith(
+      parkedSiblingEnvelopes: _retainedSiblings(now, latest: latest),
+    );
     return true;
   }
 
@@ -504,43 +538,78 @@ extension GroupAccountsController on MessengerController {
   /// A group's devices changed: parked envelopes whose sender is a member
   /// now are read again (one run at a time per group).
   void _replaySiblingParked(String groupId, {bool again = true}) {
-    if (_disposed || !_replayingSiblings.add(groupId)) return;
-    final group = _groupById(groupId);
+    final session = _contactApprovalOwner;
+    if (_disposed || session == null || !_replayingSiblings.add(groupId)) {
+      return;
+    }
+    bool current() => !_disposed && identical(session, _contactApprovalOwner);
+    bool eligible(HeldEnvelope entry) {
+      final group = _groupById(groupId);
+      final me = identity;
+      return group != null &&
+          me != null &&
+          group.localRemovedAt == null &&
+          !group.isDissolved &&
+          group.hasActiveMember(me.deviceId) &&
+          group.hasActiveMember(entry.senderDeviceId);
+    }
+
     final now = _now().toUtc();
     final due = <HeldEnvelope>[];
-    final rest = <HeldEnvelope>[];
-    for (final entry in _snapshot.parkedSiblingEnvelopes) {
-      final expired = now.difference(entry.receivedAt) >= _siblingParkLifetime;
-      if (expired) continue;
-      if (entry.conversationId == groupId &&
-          group != null &&
-          group.hasActiveMember(entry.senderDeviceId)) {
+    final retired = Set<HeldEnvelope>.identity();
+    final pending = _snapshot.parkedSiblingEnvelopes;
+    for (final entry in pending) {
+      if (now.difference(entry.receivedAt) >= _siblingParkLifetime) {
+        retired.add(entry);
+      } else if (entry.conversationId == groupId && eligible(entry)) {
         due.add(entry);
-      } else {
-        rest.add(entry);
       }
     }
-    if (due.isEmpty) {
+    if (due.isEmpty && retired.isEmpty) {
       _replayingSiblings.remove(groupId);
       return;
     }
-    _snapshot = _snapshot.copyWith(parkedSiblingEnvelopes: rest);
+    // A concurrent save must still see unprocessed frames. Only retire the
+    // exact objects completed here, never a copy re-parked in the meantime.
     unawaited(() async {
       try {
         for (final entry in due) {
+          if (!current()) return;
+          final live = _snapshot.parkedSiblingEnvelopes;
+          if (!eligible(entry) ||
+              (!identical(live, pending) && !live.contains(entry))) {
+            continue;
+          }
+          late final RelayEnvelope envelope;
           try {
-            final envelope = RelayEnvelope.fromJson(
+            envelope = RelayEnvelope.fromJson(
               jsonDecode(entry.envelopeJson) as Map<String, dynamic>,
             );
-            await _processEnvelopes([envelope]);
-          } catch (_) {}
+          } catch (_) {
+            retired.add(entry);
+            continue;
+          }
+          final result = await _processEnvelopeBatch([
+            envelope,
+          ], failOnProcessingError: false);
+          if (!result.contended) retired.add(entry);
         }
+        if (!current() || retired.isEmpty) return;
+        _snapshot = _snapshot.copyWith(
+          parkedSiblingEnvelopes: [
+            for (final entry in _snapshot.parkedSiblingEnvelopes)
+              if (!retired.contains(entry)) entry,
+          ],
+        );
+        await _saveSnapshotSilently(notify: false);
+      } catch (error) {
+        if (current()) appendDebugLog('Sibling replay interrupted: $error');
       } finally {
-        _replayingSiblings.remove(groupId);
-        if (!_disposed) await _saveSnapshotSilently(notify: false);
-        // Envelopes whose sender became a member during this run (a list
-        // arrived meanwhile) are read once more.
-        if (again && !_disposed) _replaySiblingParked(groupId, again: false);
+        if (current()) {
+          _replayingSiblings.remove(groupId);
+          // Another list may have arrived during dispatch or the save.
+          if (again) _replaySiblingParked(groupId, again: false);
+        }
       }
     }());
   }
@@ -1811,7 +1880,7 @@ extension GroupAccountsController on MessengerController {
   void _announceOwnDeviceList({String? onlyGroup}) {
     final me = _snapshot.identity;
     if (_disposed || me == null || me.accountKeyPublicBase64 == null) return;
-    for (final group in List.of(_snapshot.groups)) {
+    for (final group in _snapshot.groups) {
       if (onlyGroup != null && group.groupId != onlyGroup) continue;
       if (group.localRemovedAt != null || group.isDissolved) continue;
       final mine = group.memberAccounts.any(
@@ -1823,22 +1892,94 @@ extension GroupAccountsController on MessengerController {
       // This account's list changed: the group follows it at once here.
       if (mine) _upsertGroup(group);
       _scheduleDeputy(group.groupId);
-      if (!_announcing.add(group.groupId)) continue;
-      unawaited(
-        _announceDeviceListNow(
-          group.groupId,
-        ).whenComplete(() => _announcing.remove(group.groupId)),
-      );
+      unawaited(_queueAnnouncement(group.groupId));
     }
   }
 
-  Future<void> _announceDeviceListNow(String groupId) async {
+  @visibleForTesting
+  bool announcingDeviceListForTesting(String groupId) =>
+      _announcing.containsKey(groupId);
+
+  @visibleForTesting
+  Future<void> announceDeviceListForTesting(
+    String groupId,
+    Future<void> Function(String, Map<String, Object?>) send,
+  ) => _queueAnnouncement(groupId, send: send);
+
+  Future<void> _queueAnnouncement(
+    String groupId, {
+    Future<void> Function(String, Map<String, Object?>)? send,
+  }) async {
+    final session = _contactApprovalOwner;
+    final me = identity;
+    final group = _groupById(groupId);
+    if (_disposed || session == null || me == null || group == null) return;
+    final active = _announcing[groupId];
+    if (active != null && identical(session, active.session)) {
+      active.offer(me, group);
+      return;
+    }
+    final work = _announcing[groupId] = _GroupAnnouncement(session)
+      ..offer(me, group);
+    bool current() =>
+        !_disposed &&
+        identical(session, _contactApprovalOwner) &&
+        identical(work, _announcing[groupId]);
+    try {
+      while (current() && work.pending) {
+        work.pending = false;
+        await _announceDeviceListNow(
+          groupId,
+          () => current() && !work.pending,
+          send,
+        );
+      }
+    } finally {
+      if (identical(work, _announcing[groupId])) _announcing.remove(groupId);
+    }
+  }
+
+  Future<void> _announceDeviceListNow(
+    String groupId,
+    bool Function() active,
+    Future<void> Function(String, Map<String, Object?>)? send,
+  ) async {
     try {
       final group = _groupById(groupId);
       final me = _snapshot.identity;
       final list = accountDevices;
-      if (group == null || me == null || list == null) return;
-      final mine = group.memberAccounts.any((e) => e.accountId == me.accountId);
+      if (group == null ||
+          me == null ||
+          list == null ||
+          group.localRemovedAt != null ||
+          group.isDissolved ||
+          !group.hasActiveMember(me.deviceId) ||
+          list.revoked.containsKey(me.deviceId)) {
+        return;
+      }
+      final mine = group.memberAccounts.any(
+        (e) =>
+            e.accountId == me.accountId &&
+            e.accountKeyBase64 == me.accountKeyPublicBase64,
+      );
+      if (!mine && me.accountUpgrade == null) return;
+      final history = _groupHistory;
+      final generation = _contactApprovalGeneration;
+      bool current() {
+        if (!active() || !identical(history, _groupHistoryService)) {
+          return false;
+        }
+        final live = _accountOperationOwner(me, generation);
+        final now = _groupById(groupId);
+        return live != null &&
+            identical(live.accountDeviceList, me.accountDeviceList) &&
+            now != null &&
+            now.membershipVersion == group.membershipVersion &&
+            now.localRemovedAt == null &&
+            !now.isDissolved &&
+            now.hasActiveMember(me.deviceId);
+      }
+
       final payload = <String, Object?>{
         'version': 1,
         'groupId': groupId,
@@ -1852,11 +1993,13 @@ extension GroupAccountsController on MessengerController {
             _groupProfileForContact(device).toJson(),
         ],
         if (!mine && me.accountUpgrade != null) 'upgrade': me.accountUpgrade,
-        if (mine) 'cutoffs': await _cutoffsFor(group, me, list),
+        if (mine) 'cutoffs': await _cutoffsFor(group, me, list, current),
       };
       for (final device in group.activeMemberDeviceIds.take(64)) {
-        if (_disposed || device == me.deviceId) continue;
-        final profile = group.memberProfileFor(device);
+        if (!current()) return;
+        final live = _groupById(groupId)!;
+        if (device == me.deviceId || !live.hasActiveMember(device)) continue;
+        final profile = live.memberProfileFor(device);
         if (profile == null ||
             !profile.featureCapabilities.contains(
               ApplicationCapability.groupAccountsV1,
@@ -1864,7 +2007,11 @@ extension GroupAccountsController on MessengerController {
           continue;
         }
         try {
-          await _groupHistory.send(groupId, device, payload);
+          if (send == null) {
+            await history.send(groupId, device, payload);
+          } else {
+            await send(device, payload);
+          }
         } catch (error) {
           // Unreachable now: it gets the list with the next announcement.
           appendDebugLog('Device list not sent to $device: $error');
@@ -1882,6 +2029,7 @@ extension GroupAccountsController on MessengerController {
     GroupRecord group,
     IdentityRecord me,
     AccountDeviceList list,
+    bool Function() current,
   ) async {
     final privateKey = me.signingPrivateKeyBase64;
     final publicKey = me.signingPublicKeyBase64;
@@ -1892,8 +2040,10 @@ extension GroupAccountsController on MessengerController {
     }
     final result = <Map<String, Object?>>[];
     for (final revoked in list.revoked.keys.take(_maxCutoffsPerMessage)) {
+      if (!current()) return const [];
       if (group.memberDeviceIds.contains(revoked)) continue;
       final head = await _groupHistory.authorHeadOf(group.groupId, revoked);
+      if (!current()) return const [];
       if (head == null || head.authorAccountId != me.accountId) continue;
       final cutoff = await AccountCutoff.sign(
         groupId: group.groupId,
@@ -1942,8 +2092,12 @@ extension GroupAccountsController on MessengerController {
   /// Re-arms the writers after a start or a change of mode: the 24 hour
   /// wake for new devices of admin accounts comes from the stored times.
   void _rearmOwnerWriters() {
+    final parked = {
+      for (final entry in _snapshot.parkedSiblingEnvelopes) entry.conversationId,
+    };
     for (final group in _snapshot.groups) {
       _scheduleOwnerWriter(group.groupId);
+      if (parked.contains(group.groupId)) _replaySiblingParked(group.groupId);
     }
   }
 
@@ -3213,6 +3367,15 @@ extension GroupAccountsController on MessengerController {
   }
 
   void _clearGroupAccountState() {
+    _retireGroupAccountRuntime();
+    _deviceListViews.clear();
+    _deviceFirstSeenStore.clear();
+    _pinnedLists.clear();
+  }
+
+  // Even the same profile gets a new coordinator on reload. Retire queued
+  // work before closing the old one, keeping its pins until writes drain.
+  void _retireGroupAccountRuntime() {
     for (final timer in _groupWriterTimers.values) {
       timer.cancel();
     }
@@ -3230,7 +3393,6 @@ extension GroupAccountsController on MessengerController {
     _haveQueue.clear();
     _haveFrom.clear();
     _catchUpNeeded.clear();
-    _deviceListViews.clear();
     _siblingAnnounces.clear();
     _pendingUpgrades.clear();
     _groupResolutions.clear();
@@ -3241,7 +3403,5 @@ extension GroupAccountsController on MessengerController {
     _clearPendingJoins();
     _replayingSiblings.clear();
     _siblingAnnounceAt.clear();
-    _deviceFirstSeenStore.clear();
-    _pinnedLists.clear();
   }
 }

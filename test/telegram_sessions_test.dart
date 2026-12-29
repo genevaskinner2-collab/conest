@@ -675,6 +675,8 @@ void main() {
         _ => service.removeAccount(service.accounts.single),
       };
       // Retained UI callbacks can run before the queued close even starts.
+      expect(service.changingAccount, action != 'pause');
+      expect(service.ownsClient(first), isFalse);
       expect(first.bridgeLogin, isNull);
       expect(first.chats, isEmpty);
       await expectLater(first.sendText(10, 'retired'), throwsStateError);
@@ -687,6 +689,7 @@ void main() {
       );
       original.release!.complete();
       await changing;
+      expect(service.changingAccount, isFalse);
       expect(original.closed, isTrue);
       expect(service.notificationsEnabled, isFalse);
       if (action == 'remove') {

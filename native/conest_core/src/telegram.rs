@@ -148,6 +148,33 @@ pub fn dialogs(keys: &[i64], targets: Option<&[u8]>, indices: &mut [u32]) -> Opt
     Some(DialogOrder { count, ties })
 }
 
+/// The caller interns each distinct standard emoji once. Owned reactions
+/// remain removable. Otherwise TDLib must allow the reaction, with no
+/// contradictory Premium requirement in another section. Preserve the first
+/// occurrence in the selected, top, recent and popular lists.
+pub fn reactions(rows: &[[u16; 2]], can_add: bool, out: &mut [u16]) -> Option<usize> {
+    const MAX: usize = 288;
+    if rows.len() > MAX || out.len() < rows.len() {
+        return None;
+    }
+    let mut states = [0u8; MAX];
+    for &[id, state] in rows {
+        if usize::from(id) >= rows.len() || state > 2 {
+            return None;
+        }
+        states[usize::from(id)] |= 1 << state;
+    }
+    let mut count = 0;
+    for &[id, _] in rows {
+        let flags = std::mem::take(&mut states[usize::from(id)]);
+        if flags & 1 != 0 || can_add && flags == 2 {
+            out[count] = id;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// A send may complete before TDLib replies. Only a response for the
 /// intended chat and outgoing local message can retire a draft.
 #[repr(i32)]
@@ -1050,9 +1077,70 @@ pub fn waveform(input: &[u8], output: &mut [u8]) -> Option<usize> {
     Some(bytes)
 }
 
+/// Admit one Android read-only viewing copy. Only a fixed suffix from the
+/// message name crosses this boundary. Cache usage includes prior grants.
+pub fn document(extension: &[u8], bytes: i64, occupied: i64, count: i64, free: i64) -> bool {
+    const CAP: i64 = 512 << 20;
+    const RESERVE: i64 = 128 << 20;
+    (0..8).contains(&count)
+        && (1..=CAP).contains(&bytes)
+        && (0..=CAP - bytes).contains(&occupied)
+        && free >= bytes + RESERVE
+        && matches!(
+            extension,
+            b"pdf"
+                | b"txt"
+                | b"csv"
+                | b"rtf"
+                | b"doc"
+                | b"docx"
+                | b"odt"
+                | b"xls"
+                | b"xlsx"
+                | b"ods"
+                | b"ppt"
+                | b"pptx"
+                | b"odp"
+                | b"epub"
+                | b"jpg"
+                | b"jpeg"
+                | b"png"
+                | b"webp"
+                | b"gif"
+                | b"mp3"
+                | b"wav"
+                | b"ogg"
+                | b"opus"
+                | b"m4a"
+                | b"flac"
+                | b"mp4"
+                | b"webm"
+                | b"mov"
+                | b"mkv"
+                | b"zip"
+                | b"7z"
+        )
+}
+
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+    #[test]
+    fn documents_preserve_cache_reserve_and_reject_launchers() {
+        let cap = 512 << 20;
+        let reserve = 128 << 20;
+        assert!(document(b"pdf", cap, 0, 0, cap + reserve));
+        assert!(document(b"7z", 1, cap - 1, 7, 1 + reserve));
+        assert!(!document(b"pdf", 1, cap, 7, 1 + reserve));
+        assert!(!document(b"docx", 1, 0, 7, reserve));
+        assert!(!document(b"pdf", 1, 0, 8, 1 + reserve));
+        assert!(!document(b"mp4", i64::MAX, 0, 0, i64::MAX));
+        assert!(!document(b"mp4", 1, i64::MAX, 0, i64::MAX));
+        for ext in [b"apk", b"exe", b"xjs", b"PDF", b"pkg", b"jar", b"url"] {
+            assert!(!document(ext, 1, 0, 0, cap));
+        }
+    }
+
     #[test]
     fn search_start_includes_first_message_while_history_skips_the_anchor() {
         assert_eq!(cursor(10, None, &[10, 7, 5]), Some((true, 5)));
@@ -1094,6 +1182,19 @@ mod dialog_tests {
         assert_eq!(activity(start, 0, 0, max, max, 1), i64::MAX);
         assert_eq!(activity(start, 0, 0, max + 1, -1, 2), start);
         assert_eq!(activity(start, 255, 1, 0, 0, 0), start);
+    }
+
+    #[test]
+    fn reaction_choices_keep_removals_and_exclude_conflicting_premium_rows() {
+        let rows = [[0, 0], [1, 1], [2, 1], [0, 2], [1, 2], [3, 1], [2, 1]];
+        let mut out = [0; 7];
+        assert_eq!(reactions(&rows, true, &mut out), Some(3));
+        assert_eq!(&out[..3], &[0, 2, 3]);
+        assert_eq!(reactions(&rows, false, &mut out), Some(1));
+        assert_eq!(out[0], 0);
+        assert_eq!(reactions(&[[1, 0]], true, &mut out), None);
+        assert_eq!(reactions(&[[0, 3]], true, &mut out), None);
+        assert_eq!(reactions(&[[0, 1]; 289], true, &mut [0; 289]), None);
     }
 
     #[test]

@@ -119,6 +119,27 @@ pub extern "C" fn conest_group_device_admission_v1(
     })
 }
 
+/// Replace the input prefix with retained envelope ordinals, oldest first.
+/// Returns a count, or -1 without mutation for an invalid frame.
+///
+/// # Safety
+/// Caller lends exclusive access to `len` aligned, initialized u32 values
+/// through this call. No reference is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_group_pending_envelopes_v1(input: *mut u32, len: usize) -> i32 {
+    use conest_core::authority::{PENDING_LIMIT, pending_envelopes};
+    if input.is_null() || !input.is_aligned() || !(1..=PENDING_LIMIT).contains(&len) {
+        return -1;
+    }
+    // SAFETY: the caller lends exactly this initialized mutable slice.
+    let words = unsafe { std::slice::from_raw_parts_mut(input, len) };
+    let Some(rows) = pending_envelopes(words) else {
+        return -1;
+    };
+    words[..rows.len()].copy_from_slice(&rows);
+    rows.len() as i32
+}
+
 /// An ordinal DAG with no profile data. -1 rejects a malformed graph.
 ///
 /// # Safety
@@ -235,6 +256,20 @@ pub extern "C" fn conest_group_admin_v1(
 mod tests {
     use super::conest_group_admin_v1 as edit;
     use super::conest_group_device_admission_v1 as admit;
+
+    #[test]
+    fn pending_rejects_invalid_frames_without_writing() {
+        use super::conest_group_pending_envelopes_v1 as select;
+        let mut words = [0, 65536, 65536];
+        // SAFETY: all inputs address the same exclusively held array.
+        unsafe {
+            assert_eq!(select(words.as_mut_ptr(), words.len()), -1);
+            assert_eq!(words, [0, 65536, 65536]);
+            words[0] = 1;
+            assert_eq!(select(words.as_mut_ptr(), words.len()), 2);
+            assert_eq!(words, [1, 2, 65536]);
+        }
+    }
 
     #[test]
     fn epoch_rejects_truncation_before_writing() {

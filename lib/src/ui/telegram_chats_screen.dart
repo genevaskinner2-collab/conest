@@ -14,6 +14,7 @@ import '../messenger_controller.dart';
 import '../network_errors.dart';
 import '../telegram/telegram_client.dart';
 import '../telegram/telegram_delivery.dart';
+import '../telegram/telegram_document.dart';
 import '../telegram/telegram_forward.dart';
 import '../telegram/telegram_list_actions.dart';
 import '../telegram/telegram_profile.dart';
@@ -1171,7 +1172,18 @@ class _TelegramChatScreenState extends State<_ChatSession>
     }
     await _run(() async {
       if (editing != null) {
-        await client.edit(widget.chatId, editing.id, text);
+        await client.edit(
+          widget.chatId,
+          editing.id,
+          text,
+          stillCurrent: () =>
+              _current() &&
+              identical(_client, client) &&
+              _visible &&
+              identical(_editing, editing) &&
+              identical(_text.value, draft) &&
+              client.hasCurrentTarget(editing),
+        );
       } else {
         final accepted = await client.sendText(
           widget.chatId,
@@ -1561,6 +1573,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
     final text = message.content.text;
     final forward = TelegramForward.prepare(client, message);
     final chat = client.chats[widget.chatId];
+    final reactable =
+        chat != null &&
+        message.id > 0 &&
+        !message.scheduled &&
+        !message.selfDestruct &&
+        message.sendState == TgSendState.sent &&
+        (chat.canReact || message.myReactions.isNotEmpty);
     final reactions = chat?.canReact == true
         ? _quickReactions
         : _quickReactions.where(message.myReactions.contains);
@@ -1571,7 +1590,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
         child: SingleChildScrollView(
           child: Wrap(
             children: [
-              if (reactions.isNotEmpty)
+              if (reactable)
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -1590,6 +1609,13 @@ class _TelegramChatScreenState extends State<_ChatSession>
                             style: const TextStyle(fontSize: 22),
                           ),
                         ),
+                      IconButton(
+                        key: const ValueKey('telegram-more-reactions'),
+                        tooltip: l10n.deltaReact,
+                        onPressed: () =>
+                            Navigator.pop(context, 'more-reactions'),
+                        icon: const Icon(Icons.add_reaction_outlined),
+                      ),
                     ],
                   ),
                 ),
@@ -1630,10 +1656,7 @@ class _TelegramChatScreenState extends State<_ChatSession>
                   title: Text(l10n.telegramTranslate),
                   onTap: () => Navigator.pop(context, 'translate'),
                 ),
-              if (message.outgoing &&
-                  (message.content.kind == TgContentKind.text ||
-                      (message.content.supportsCaption &&
-                          message.sendState == TgSendState.sent)))
+              if (chat?.supportsEdit(message) == true)
                 ListTile(
                   key: const ValueKey('telegram-edit'),
                   leading: const Icon(Icons.edit_outlined),
@@ -1664,10 +1687,82 @@ class _TelegramChatScreenState extends State<_ChatSession>
       _toast(StateError(l10nOf(context).telegramStaleTarget));
       return;
     }
-    if (action.startsWith('react:')) {
-      await _run(
-        () => client.react(widget.chatId, message.id, action.substring(6)),
-      );
+    if (action.startsWith('react:') || action == 'more-reactions') {
+      if (_busy || !reactable) return;
+      bool current() =>
+          _current() &&
+          identical(_client, client) &&
+          _visible &&
+          identical(chat, client.chats[widget.chatId]) &&
+          client.hasCurrentTarget(message);
+      await _run(() async {
+        TelegramReactionMenu? menu;
+        final String? emoji;
+        if (action == 'more-reactions') {
+          final choices = await client.reactionsFor(
+            message,
+            stillCurrent: current,
+          );
+          if (!mounted || !current() || !choices.current) return;
+          if (choices.options.isEmpty) {
+            throw StateError(l10n.uiUnavailable2C9C1F);
+          }
+          menu = choices;
+          emoji = await showModalBottomSheet<String>(
+            context: context,
+            builder: (context) => SafeArea(
+              child: ListenableBuilder(
+                listenable: _service,
+                builder: (context, _) {
+                  if (!_current() || !choices.current) {
+                    return ListTile(title: Text(l10n.telegramStaleTarget));
+                  }
+                  return GridView.builder(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.all(12),
+                    itemCount: choices.options.length,
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: 68,
+                          mainAxisExtent: 58,
+                        ),
+                    itemBuilder: (context, index) {
+                      final option = choices.options[index];
+                      return IconButton(
+                        key: ValueKey('telegram-option-$option'),
+                        isSelected: message.myReactions.contains(option),
+                        style: message.myReactions.contains(option)
+                            ? IconButton.styleFrom(
+                                backgroundColor: Theme.of(
+                                  context,
+                                ).colorScheme.secondaryContainer,
+                              )
+                            : null,
+                        icon: Text(
+                          option,
+                          style: const TextStyle(fontSize: 24),
+                        ),
+                        onPressed: () => Navigator.pop(context, option),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          );
+        } else {
+          emoji = action.substring(6);
+        }
+        if (emoji == null || !current()) return;
+        await client.react(
+          widget.chatId,
+          message.id,
+          emoji,
+          expected: message,
+          menu: menu,
+          stillCurrent: current,
+        );
+      }, stillCurrent: current);
       return;
     }
     switch (action) {
@@ -1748,6 +1843,11 @@ class _TelegramChatScreenState extends State<_ChatSession>
           });
         }, stillCurrent: current);
       case 'edit':
+        if (_busy ||
+            !identical(client.chats[widget.chatId], chat) ||
+            chat?.supportsEdit(message) != true) {
+          return;
+        }
         setState(() {
           _editing = message;
           _replyTo = null;
@@ -2070,6 +2170,34 @@ class _TelegramChatScreenState extends State<_ChatSession>
           ),
         ),
       );
+      return;
+    }
+    if (Platform.isAndroid) {
+      final l10n = l10nOf(context);
+      bool canShare() =>
+          current() &&
+          _service.ownsClient(client) &&
+          client.hasCurrentTarget(message) &&
+          chat.access(message).external;
+      if (!canShare() || _busy) return;
+      await _run(() async {
+        final opened = await TelegramDocument.open(
+          root: client.filesDirectory,
+          path: path,
+          name: file.name,
+          expectedSize: file.size,
+          current: canShare,
+          grant: widget.controller.platformBridge.openTelegramDocument,
+        );
+        if (!opened && canShare()) {
+          _toast(
+            l10n.uiCouldNotOpenValueValue283326(
+              l10n.xmppFile,
+              l10n.uiUnavailable2C9C1F,
+            ),
+          );
+        }
+      }, stillCurrent: canShare);
       return;
     }
     try {

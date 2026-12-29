@@ -61,7 +61,9 @@ class _OfflineActions extends StatelessWidget {
     children: [
       if (directory != null)
         Text(
-          'An offline copy saves server names and IDs in this profile. Update it here when the list changes.',
+          DiscordDirectory.features.favorites
+              ? 'Save server names, IDs and favorites in this profile. Update the copy to keep new favorites after restart.'
+              : 'An offline copy saves server names and IDs in this profile. Update it here when the list changes.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
       Wrap(
@@ -139,7 +141,7 @@ class _OfflineServersState extends State<_OfflineServers> {
           (row.name.toLowerCase().contains(_query) || row.id == _query);
       final rows = <DiscordServerChange>[
         if (changes == null)
-          for (final row in copy.servers)
+          for (final row in copy.ordered)
             if (matches(row)) (previous: row, current: null),
         if (changes != null)
           for (final change in changes)
@@ -199,6 +201,9 @@ class _OfflineServersState extends State<_OfflineServers> {
               return ListTile(
                 key: ValueKey(row.id),
                 contentPadding: EdgeInsets.zero,
+                leading: changes == null && copy.isFavorite(row.id)
+                    ? const Icon(Icons.star, semanticLabel: 'Favorite')
+                    : null,
                 title: Text(row.name),
                 subtitle: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,

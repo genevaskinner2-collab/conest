@@ -410,14 +410,20 @@ void registerMessengerControllerShard16() {
       addTearDown(bob.dispose);
       relay.shouldFailStore = (_, _, _, _, e) => e.kind == 'ratchet_bundle';
       await _pairControllers(alice, bob);
-      await alice.processEnvelopesForTesting([
-        garbagePreKey(alice, bob, 'h1', at: clock),
-      ]);
+      final original = garbagePreKey(alice, bob, 'h1', at: clock);
+      await alice.processEnvelopesForTesting([original]);
       final first = alice.firstParkedAtForTesting;
       expect(first, isNotNull);
       for (var i = 0; i < 2; i++) {
         clock = clock.add(const Duration(hours: 1));
+        alice.parkUnreadableForTesting(original);
+        expect(alice.firstParkedAtForTesting, first, reason: 'lease redelivery');
         alice.replayParkedForTesting(bob.identity!.deviceId);
+        expect(
+          alice.parkedUnreadableCountForTesting,
+          1,
+          reason: 'intervening saves still need the original',
+        );
         await alice.settleReplaysForTesting();
         expect(alice.parkedUnreadableCountForTesting, 1, reason: 'try $i');
         expect(alice.firstParkedAtForTesting, first, reason: 'clock restarted');
@@ -468,6 +474,27 @@ void registerMessengerControllerShard16() {
         lessThanOrEqualTo(256 * 1024),
       );
       expect(alice.parkedUnreadableCountForTesting, greaterThan(0));
+      // Each encoded conversation id takes 34,000 bytes. Seven fit, with
+      // less than one of the older base64 rows left over.
+      final largeId = 'я' * 17000;
+      for (var i = 0; i < 10; i++) {
+        alice.parkUnreadableForTesting(
+          RelayEnvelope(
+            protocolVersion: 3,
+            kind: 'direct_message',
+            messageId: 'msg-utf8-$i',
+            conversationId: largeId,
+            senderAccountId: bob.identity!.accountId,
+            senderDeviceId: bobId,
+            recipientDeviceId: alice.identity!.deviceId,
+            createdAt: DateTime.now().toUtc(),
+            payloadBase64: 'AA==',
+            ratchetType: 0,
+          ),
+        );
+      }
+      expect(alice.parkedUnreadableCountForTesting, 7);
+      expect(alice.parkedUnreadableBytesForTesting, inInclusiveRange(238000, 262144));
       await alice.removeContact(bobId, notifyPeer: false);
       expect(alice.parkedUnreadableCountForTesting, 0);
     });

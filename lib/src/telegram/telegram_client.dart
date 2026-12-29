@@ -14,6 +14,7 @@ import 'telegram_members.dart';
 import 'telegram_models.dart';
 import 'telegram_mods.dart';
 import 'telegram_policy.dart';
+import 'telegram_reactions.dart';
 import 'telegram_search.dart';
 import 'telegram_unread.dart';
 import 'telegram_video.dart';
@@ -209,8 +210,15 @@ class TelegramClient extends ChangeNotifier {
 
   static const maxDrafts = 64;
   final _drafts = <int, TelegramDraft>{};
+  int _draftRevision = 0;
+
+  /// Account changes end this login. Confirm only the edits present when
+  /// asking, including drafts waiting for a send acknowledgement.
+  int? get draftRevision =>
+      bridgeLogin == null || _drafts.isEmpty ? null : _draftRevision;
+
   final _retrying = <(TelegramBridgeLogin, int, int)>{};
-  final _deleting = <(TelegramBridgeLogin, int, int)>{};
+  final _changing = <(TelegramBridgeLogin, int, int)>{};
   final _draftChanges = StreamController<int>.broadcast(sync: true);
 
   /// Notify only open composers. Typing does not refresh the chat list,
@@ -250,6 +258,7 @@ class TelegramClient extends ChangeNotifier {
     if (reply != null && (reply.chatId != chatId || !hasCurrentTarget(reply))) {
       reply = null;
     }
+    _draftRevision++;
     _drafts.remove(chatId);
     // Keep an oversized paste in its live field only. Never restore a
     // truncated message or an older version that the user replaced.
@@ -872,6 +881,11 @@ class TelegramClient extends ChangeNotifier {
           tdInt(update['message_id']),
           (message) => message.copyWith(editedAt: editedAt),
         );
+      case 'updateChatAvailableReactions':
+        final chat = chats[tdDecimalInt(update['chat_id'])];
+        if (chat != null) _reactionVersion[chat] = Object();
+      case 'updateActiveEmojiReactions':
+        _emojiVersion = Object();
       case 'updateMessageInteractionInfo':
         final (counts, mine) = TgMessage.parseReactions(
           update['interaction_info'],
@@ -1410,7 +1424,7 @@ class TelegramClient extends ChangeNotifier {
         active: {
           ..._historyTurns.keys,
           for (final request in _retrying) request.$2,
-          for (final request in _deleting) request.$2,
+          for (final request in _changing) request.$2,
           ?_memberDirectory?.group?.id,
           ?_earlier?.chat.id,
           ?_uploads.activeChat,
@@ -2408,36 +2422,93 @@ class TelegramClient extends ChangeNotifier {
     );
   }
 
-  Future<void> edit(int chatId, int messageId, String text) async {
-    _requireLogin();
-    final message = _messages[chatId]
-        ?.where((m) => m.id == messageId)
-        .firstOrNull;
-    if (message == null || !message.outgoing) {
-      throw StateError('Only your own messages can be edited.');
+  // Edits and deletions compete for the same message. Neither can act on
+  // a stale target or consume a permission checked for the other action.
+  Future<void> _changeRemote(
+    TgChat chat,
+    TgMessage message, {
+    required String permission,
+    required bool Function() current,
+    required Future<void> Function() submit,
+  }) async {
+    final login = _requireLogin();
+    final title = chat.title;
+    bool valid() =>
+        identical(bridgeLogin, login) &&
+        identical(chats[chat.id], chat) &&
+        chat.title == title &&
+        current();
+    final key = (login, chat.id, message.id);
+    if (!valid() || !_changing.add(key)) {
+      throw StateError('Telegram message changed.');
     }
-    if (message.content.supportsCaption) {
-      if (message.sendState != TgSendState.sent || !hasCurrentTarget(message)) {
-        throw StateError('Telegram message changed.');
-      }
-      await engine.send({
-        '@type': 'editMessageCaption',
-        'chat_id': chatId,
-        'message_id': messageId,
-        'caption': {'@type': 'formattedText', 'text': text},
-        'show_caption_above_media': message.content.captionAboveMedia,
+    try {
+      final properties = await engine.send({
+        '@type': 'getMessageProperties',
+        'chat_id': chat.id,
+        'message_id': message.id,
       });
-      return;
+      if (!valid() ||
+          properties['@type'] != 'messageProperties' ||
+          properties[permission] != true) {
+        throw StateError('Telegram action unavailable.');
+      }
+      await submit();
+    } finally {
+      _changing.remove(key);
     }
-    await engine.send({
-      '@type': 'editMessageText',
-      'chat_id': chatId,
-      'message_id': messageId,
-      'input_message_content': {
-        '@type': 'inputMessageText',
-        'text': {'@type': 'formattedText', 'text': text},
+  }
+
+  Future<void> edit(
+    int chatId,
+    int messageId,
+    String text, {
+    bool Function()? stillCurrent,
+  }) async {
+    final chat = chats[chatId];
+    final message = visibleMessage(chatId, messageId);
+    if (chat == null || message == null || !chat.supportsEdit(message)) {
+      throw StateError('Telegram edit unavailable.');
+    }
+    final caption = message.content.supportsCaption;
+    if ((!caption && text.trim().isEmpty) || text.length > 4096) {
+      throw ArgumentError('Invalid Telegram edit length.');
+    }
+    await _changeRemote(
+      chat,
+      message,
+      permission: 'can_be_edited',
+      current: () =>
+          chat.supportsEdit(message) &&
+          hasCurrentTarget(message) &&
+          (stillCurrent?.call() ?? true),
+      submit: () async {
+        final formatted = {'@type': 'formattedText', 'text': text};
+        final result = await engine.send({
+          '@type': caption ? 'editMessageCaption' : 'editMessageText',
+          'chat_id': chatId,
+          'message_id': messageId,
+          if (caption) ...{
+            'caption': formatted,
+            'show_caption_above_media': message.content.captionAboveMedia,
+          } else
+            'input_message_content': {
+              '@type': 'inputMessageText',
+              'text': formatted,
+            },
+        });
+        final updated = TgMessage.parse(result);
+        if (TelegramDelivery.check(chatId, result) != TelegramDelivery.sent ||
+            tdDecimalInt(result['id']) != message.id ||
+            updated == null ||
+            updated.senderId != message.senderId ||
+            updated.scheduled ||
+            updated.content.kind != message.content.kind ||
+            updated.content.text != text) {
+          throw StateError('Unexpected Telegram edit result.');
+        }
       },
-    });
+    );
   }
 
   Future<void> delete(
@@ -2446,7 +2517,6 @@ class TelegramClient extends ChangeNotifier {
     required bool forEveryone,
     bool Function()? stillCurrent,
   }) async {
-    final login = _requireLogin();
     final chat = chats[chatId];
     final preview = !_messages.containsKey(chatId);
     final row = preview ? chat?.lastMessage : visibleMessage(chatId, messageId);
@@ -2456,59 +2526,125 @@ class TelegramClient extends ChangeNotifier {
         !chat.supportsDeletion(row, forEveryone: forEveryone)) {
       throw StateError('Telegram deletion unavailable.');
     }
-    final title = chat.title;
-    bool current() =>
-        identical(bridgeLogin, login) &&
-        identical(chats[chatId], chat) &&
-        chat.title == title &&
-        (preview
-            ? !_messages.containsKey(chatId) &&
-                  identical(chat.lastMessage, row) &&
-                  !mods.hidden(row)
-            : hasCurrentTarget(row)) &&
-        (stillCurrent?.call() ?? true);
-    final key = (login, chatId, messageId);
-    if (!current() || !_deleting.add(key)) {
-      throw StateError('Telegram deletion unavailable.');
-    }
-    try {
-      final properties = await engine.send({
-        '@type': 'getMessageProperties',
-        'chat_id': chatId,
-        'message_id': messageId,
-      });
-      final permission = forEveryone
+    await _changeRemote(
+      chat,
+      row,
+      permission: forEveryone
           ? 'can_be_deleted_for_all_users'
-          : 'can_be_deleted_only_for_self';
-      if (!current() ||
-          properties['@type'] != 'messageProperties' ||
-          properties[permission] != true) {
-        throw StateError('Telegram deletion unavailable.');
-      }
-      final result = await engine.send({
-        '@type': 'deleteMessages',
-        'chat_id': chatId,
-        'message_ids': [messageId],
-        'revoke': forEveryone,
-      });
-      if (result['@type'] != 'ok') {
-        throw StateError('Telegram deletion failed.');
-      }
-    } finally {
-      _deleting.remove(key);
-    }
+          : 'can_be_deleted_only_for_self',
+      current: () =>
+          (preview
+              ? !_messages.containsKey(chatId) &&
+                    identical(chat.lastMessage, row) &&
+                    !mods.hidden(row)
+              : hasCurrentTarget(row)) &&
+          (stillCurrent?.call() ?? true),
+      submit: () async {
+        final result = await engine.send({
+          '@type': 'deleteMessages',
+          'chat_id': chatId,
+          'message_ids': [messageId],
+          'revoke': forEveryone,
+        });
+        if (result['@type'] != 'ok') {
+          throw StateError('Telegram deletion failed.');
+        }
+      },
+    );
   }
 
-  Future<void> react(int chatId, int messageId, String emoji) async {
-    _requireLogin();
-    final message = _messages[chatId]
-        ?.where((m) => m.id == messageId)
-        .firstOrNull;
-    final mine = message?.myReactions.contains(emoji) ?? false;
-    if (!mine && chats[chatId]?.canReact != true) {
+  final _reactionVersion = Expando<Object>();
+  Object _emojiVersion = Object();
+
+  /// Resolve only on a reaction action. Opening a message menu, copying
+  /// content and replying never require this extra TDLib request.
+  Future<TelegramReactionMenu> reactionsFor(
+    TgMessage target, {
+    required bool Function() stillCurrent,
+  }) async {
+    final login = _requireLogin();
+    final chat = chats[target.chatId];
+    if (chat == null ||
+        target.id <= 0 ||
+        target.scheduled ||
+        target.selfDestruct ||
+        target.sendState != TgSendState.sent ||
+        !hasCurrentTarget(target)) {
+      throw StateError('Telegram message changed.');
+    }
+    final version = _reactionVersion[chat];
+    final emoji = _emojiVersion;
+    final permitted = chat.canReact;
+    bool valid() =>
+        identical(login, bridgeLogin) &&
+        identical(chat, chats[target.chatId]) &&
+        identical(version, _reactionVersion[chat]) &&
+        identical(emoji, _emojiVersion) &&
+        permitted == chat.canReact &&
+        hasCurrentTarget(target) &&
+        identical(
+          target.myReactions,
+          visibleMessage(chat.id, target.id)?.myReactions,
+        );
+    if (!stillCurrent() || !valid()) {
+      throw StateError('Telegram message changed.');
+    }
+    final options = permitted
+        ? await engine.send({
+            '@type': 'getMessageAvailableReactions',
+            'chat_id': chat.id,
+            'message_id': target.id,
+            'row_size': 6,
+          })
+        : null;
+    if (!stillCurrent() || !valid()) {
+      throw StateError('Telegram message changed.');
+    }
+    return TelegramReactionMenu._(
+      target,
+      TelegramReactions.project(target.myReactions, options),
+      valid,
+    );
+  }
+
+  Future<void> react(
+    int chatId,
+    int messageId,
+    String emoji, {
+    TgMessage? expected,
+    TelegramReactionMenu? menu,
+    bool Function()? stillCurrent,
+  }) async {
+    final login = _requireLogin();
+    final message = expected ?? visibleMessage(chatId, messageId);
+    bool active() =>
+        identical(login, bridgeLogin) && (stillCurrent?.call() ?? true);
+    if (message == null ||
+        message.chatId != chatId ||
+        message.id != messageId ||
+        message.scheduled ||
+        message.selfDestruct ||
+        message.sendState != TgSendState.sent ||
+        !TelegramReactions.valid(emoji) ||
+        !active() ||
+        !hasCurrentTarget(message)) {
+      throw StateError('Telegram message changed.');
+    }
+    final mine = message.myReactions.contains(emoji);
+    final choices =
+        menu ??
+        (mine ? null : await reactionsFor(message, stillCurrent: active));
+    if (!active() ||
+        !hasCurrentTarget(message) ||
+        !identical(
+          message.myReactions,
+          visibleMessage(chatId, messageId)?.myReactions,
+        ) ||
+        (!mine && chats[chatId]?.canReact != true) ||
+        (choices != null && !choices._consume(message, emoji))) {
       throw StateError('Telegram reactions unavailable.');
     }
-    await engine.send({
+    final response = await engine.send({
       '@type': mine ? 'removeMessageReaction' : 'addMessageReaction',
       'chat_id': chatId,
       'message_id': messageId,
@@ -2516,6 +2652,9 @@ class TelegramClient extends ChangeNotifier {
       if (!mine) 'is_big': false,
       if (!mine) 'update_recent_reactions': false,
     });
+    if (response['@type'] != 'ok') {
+      throw StateError('Telegram reaction failed.');
+    }
   }
 
   // Files.
@@ -2734,6 +2873,22 @@ class TelegramClient extends ChangeNotifier {
     _unreadAnchors.clear();
     _subscription?.cancel();
     super.dispose();
+  }
+}
+
+final class TelegramReactionMenu {
+  TelegramReactionMenu._(this._message, this.options, this._valid);
+  final TgMessage _message;
+  final List<String> options;
+  final bool Function() _valid;
+  bool _used = false;
+  bool get current => !_used && _valid();
+  bool _consume(TgMessage target, String emoji) {
+    if (!identical(target, _message) || !current || !options.contains(emoji)) {
+      return false;
+    }
+    _used = true;
+    return true;
   }
 }
 

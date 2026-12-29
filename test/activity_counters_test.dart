@@ -77,6 +77,27 @@ void main() {
     expect((all['logLines']! as Map)['count'], 1);
   });
 
+  test('socket metrics preserve file types and no-follow checks', () async {
+    final root = await Directory.systemTemp.createTemp('socket-metrics-');
+    addTearDown(() => root.delete(recursive: true));
+    ActivityCounters.countSockets();
+    final dir = await Directory('${root.path}/cache').create();
+    final file = await File('${dir.path}/файл').create();
+    Future<FileSystemEntityType> type(String path) =>
+        FileSystemEntity.type(path, followLinks: false);
+    expect(await type(dir.path), FileSystemEntityType.directory);
+    expect(await type(file.path), FileSystemEntityType.file);
+    expect(await type('${root.path}/absent'), FileSystemEntityType.notFound);
+    if (!Platform.isWindows) {
+      final link = await Link('${root.path}/ref').create(dir.path);
+      expect(await type(link.path), FileSystemEntityType.link);
+      expect(
+        await FileSystemEntity.type(link.path),
+        FileSystemEntityType.directory,
+      );
+    }
+  });
+
   test('sockets opened and closed are counted', () async {
     ActivityCounters.countSockets();
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);

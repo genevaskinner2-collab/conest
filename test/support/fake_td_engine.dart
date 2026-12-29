@@ -311,16 +311,27 @@ class FakeTdEngine implements TdEngine {
         emit({'@type': 'updateNewMessage', 'message': sent});
         return sent;
       case 'editMessageText':
-        final text =
-            ((request['input_message_content'] as Map)['text'] as Map)['text'];
+        final messages = history[request['chat_id']];
+        final index = messages?.indexWhere(
+          (row) => row['id'] == request['message_id'],
+        );
+        if (messages == null || index == null || index < 0) {
+          throw const TdError(404, 'Unknown message.');
+        }
+        final edited = <String, dynamic>{
+          ...messages[index],
+          'edit_date': 1790000999,
+          'content': {
+            '@type': 'messageText',
+            'text': (request['input_message_content'] as Map)['text'],
+          },
+        };
+        messages[index] = edited;
         emit({
           '@type': 'updateMessageContent',
           'chat_id': request['chat_id'],
           'message_id': request['message_id'],
-          'new_content': {
-            '@type': 'messageText',
-            'text': {'text': text},
-          },
+          'new_content': edited['content'],
         });
         emit({
           '@type': 'updateMessageEdited',
@@ -328,7 +339,7 @@ class FakeTdEngine implements TdEngine {
           'message_id': request['message_id'],
           'edit_date': 1790000999,
         });
-        return {'@type': 'ok'};
+        return edited;
       case 'getMessageProperties':
         final target = history[request['chat_id']]
             ?.where((row) => row['id'] == request['message_id'])
@@ -340,6 +351,7 @@ class FakeTdEngine implements TdEngine {
           'can_be_deleted_only_for_self':
               kind == 'chatTypePrivate' || kind == 'chatTypeBasicGroup',
           'can_be_deleted_for_all_users': target['is_outgoing'] == true,
+          'can_be_edited': target['is_outgoing'] == true,
         };
       case 'deleteMessages':
         emit({
@@ -350,6 +362,22 @@ class FakeTdEngine implements TdEngine {
           'from_cache': false,
         });
         return {'@type': 'ok'};
+      case 'getMessageAvailableReactions':
+        return {
+          '@type': 'availableReactions',
+          'top_reactions': [
+            for (final e in ['👍', '❤', '😂', '😮', '😢', '🎉', '🔥'])
+              {
+                '@type': 'availableReaction',
+                'type': {'@type': 'reactionTypeEmoji', 'emoji': e},
+                'needs_premium': false,
+              },
+          ],
+          'recent_reactions': [],
+          'popular_reactions': [],
+          'allow_custom_emoji': false,
+          'are_tags': false,
+        };
       case 'addMessageReaction':
       case 'removeMessageReaction':
         final add = type == 'addMessageReaction';

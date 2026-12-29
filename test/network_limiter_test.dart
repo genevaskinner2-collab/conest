@@ -140,6 +140,75 @@ void main() {
       });
     }
 
+    test('M45 Chatmail admits the exact rolling quota deadline', () async {
+      final clock = _Clock();
+      final limiter = _limiter(clock, NetworkBudgets.email(chatmail: true));
+      const minute = Duration(minutes: 1);
+      expect(limiter.projectedWaitFor(50), const Duration(seconds: 15));
+      expect(limiter.projectedWaitFor(51), minute);
+      expect(limiter.projectedWaitFor(70), minute);
+      expect(
+        limiter.projectedWaitFor(71),
+        minute + const Duration(milliseconds: 500),
+      );
+      expect(limiter.projectedWaitFor(101), minute * 2);
+      final issued = <int>[];
+      final pending = [
+        for (var i = 0; i < 50; i++) _note(clock, limiter, issued),
+      ];
+      expect(limiter.projectedWait, minute);
+      await expectLater(
+        limiter.acquire(maxWait: minute - const Duration(microseconds: 1)),
+        throwsA(isA<LimiterRefused>()),
+      );
+      pending.add(_note(clock, limiter, issued, maxWait: minute));
+      await clock.advance(minute);
+      await Future.wait(pending);
+      expect(issued, hasLength(51));
+      expect(issued[49], 15000);
+      expect(issued[50], 60000);
+      expect(limiter.usedShare, 31 / 50);
+      expect(clock.pendingTimers, 0);
+      limiter.close();
+    });
+
+    test(
+      'M45 staggered quota and provider wait overlap without spending',
+      () async {
+        final clock = _Clock();
+        const policy = LimiterBudget(
+          name: 'overlap',
+          gap: Duration(seconds: 1),
+          burst: 2,
+          quota: 3,
+          window: Duration(seconds: 10),
+        );
+        final limiter = _limiter(clock, policy);
+        await limiter.acquire();
+        await clock.advance(const Duration(seconds: 2));
+        await limiter.acquire();
+        await clock.advance(const Duration(seconds: 2));
+        await limiter.acquire();
+        limiter.pushedBack(retryAfter: const Duration(seconds: 5));
+        final estimates = [
+          for (var count = 1; count <= 6; count++)
+            limiter.projectedWaitFor(count).inSeconds,
+        ];
+        expect(estimates, [6, 8, 10, 16, 18, 20]);
+        expect(limiter.restRemaining, const Duration(seconds: 5));
+        expect(limiter.usedShare, 1);
+        expect(limiter.queueLength, 0);
+        final issued = <int>[];
+        final pending = [
+          for (var i = 0; i < 6; i++) _note(clock, limiter, issued),
+        ];
+        await clock.advance(const Duration(seconds: 20));
+        await Future.wait(pending);
+        expect(issued, [for (final wait in estimates) (wait + 4) * 1000]);
+        limiter.close();
+      },
+    );
+
     test('a burst is paced: the burst at once, then one a gap', () async {
       final clock = _Clock();
       final limiter = _limiter(clock, paced);

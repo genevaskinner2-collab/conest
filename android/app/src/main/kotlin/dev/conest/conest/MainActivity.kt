@@ -62,7 +62,10 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         CrashReports.install(this)
         FlutterEngineCache.getInstance().put(ConestEngine.CACHE_ID, flutterEngine)
-        Thread { clearOldSharedCopies() }.start()
+        Thread {
+            recoverViewingCopies(applicationContext)
+            clearOldSharedCopies()
+        }.start()
         val channel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             CHANNEL
@@ -126,6 +129,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "openTelegramDocument" -> openTelegramDocument(call, result)
                 "openUrl" -> {
                     val url = call.argument<String>("url")
                     if (url.isNullOrEmpty()) {
@@ -778,6 +782,35 @@ class MainActivity : FlutterActivity() {
         return value
     }
 
+    // The provider exposes only a dedicated cache directory. No path, MIME
+    // type or URI from a message can be supplied to this activity.
+    private fun openTelegramDocument(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            val token = requireNotNull(call.argument<String>("token"))
+            val size = requireNotNull(call.argument<Number>("bytes")).toLong()
+            require(!isFinishing && !isDestroyed && hasWindowFocus())
+            val context = applicationContext
+            val file = telegramViewingCopy(context, token)
+            require(size in 1..MAX_VIEW_BYTES && file.length() == size)
+            val mime = requireNotNull(
+                android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(token.substringAfterLast('.'))
+            )
+            require(mime != "application/vnd.android.package-archive")
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            expireViewingCopy(context, file, VIEW_LIFETIME_MS)
+            startActivity(Intent.createChooser(view, null))
+            result.success(null)
+        } catch (_: Exception) {
+            result.error("open_failed", "Could not open the document.", null)
+        }
+    }
+
     private fun installDownloadedApk(path: String) {
         val apkFile = File(path)
         require(apkFile.exists()) { "Downloaded APK is missing: $path" }
@@ -795,6 +828,50 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
+        private const val MAX_VIEW_BYTES = 512L * 1024 * 1024
+        private const val VIEW_LIFETIME_MS = 10L * 60 * 1000
+        private val VIEW_TOKEN = Regex("""[0-9a-f]{32}\.[a-z0-9]{2,4}""")
+
+        private fun telegramViewingCopy(context: Context, token: String): File {
+            require(VIEW_TOKEN.matches(token))
+            val file = File(context.cacheDir.canonicalFile, "telegram-open/$token")
+            require(file.canonicalFile == file && file.isFile)
+            return file
+        }
+
+        private fun expireViewingCopy(context: Context, file: File, delay: Long) {
+            android.os.Handler(context.mainLooper).postDelayed({
+                Thread {
+                    runCatching {
+                        val target = telegramViewingCopy(context, file.name)
+                        try {
+                            val uri = FileProvider.getUriForFile(
+                                context, context.packageName + ".fileprovider", target
+                            )
+                            context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        } finally {
+                            target.delete()
+                        }
+                    }
+                }.start()
+            }, delay)
+        }
+
+        private fun recoverViewingCopies(context: Context) {
+            val now = System.currentTimeMillis()
+            runCatching {
+                val area = File(context.cacheDir.canonicalFile, "telegram-open")
+                if (area.canonicalFile != area || !area.isDirectory) return
+                area.listFiles()?.forEach { file ->
+                    if (VIEW_TOKEN.matches(file.name)) {
+                        val age = now - file.lastModified()
+                        val delay = if (age in 0 until VIEW_LIFETIME_MS) VIEW_LIFETIME_MS - age else 0L
+                        expireViewingCopy(context, file, delay)
+                    }
+                }
+            }
+        }
+
         private const val MAX_SHARED_FILES = 50
         private const val MAX_SHARED_FILE_BYTES = 2L * 1024 * 1024 * 1024
         private const val MAX_SHARED_TOTAL_BYTES = 4L * 1024 * 1024 * 1024

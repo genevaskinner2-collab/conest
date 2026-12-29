@@ -36,6 +36,8 @@ final class LinkedHistoryEditor {
 
   Map<SyncCategory, SyncAmount> get categories => _before.categories;
   bool get sharesSettings => _connection.shareSettings;
+  Map<SyncCategory, SyncAmount> presetChoices(OwnDeviceSyncMode preset) =>
+      _before.presetChoices(preset, shareSettings: sharesSettings);
 
   bool get categoriesCurrent =>
       current &&
@@ -43,13 +45,21 @@ final class LinkedHistoryEditor {
       identical(_network, _controller._fastNetworkTurn) &&
       identical(_connection, _controller.identity?.connectivity);
 
-  Set<SyncCategory>? expansions(Map<SyncCategory, SyncAmount> choices) =>
-      _before.planCategories(choices, shareSettings: sharesSettings)?.expanded;
+  Set<SyncCategory>? expansions(
+    Map<SyncCategory, SyncAmount> choices, {
+    int? days,
+  }) => _before.planCategories(
+    choices,
+    shareSettings: sharesSettings,
+    days: days,
+  )?.expanded;
 
   /// Publish only the categories reviewed on this device. Existing manual
   /// download grants and the independent settings-sharing choice stay local.
   Future<bool> saveCategories(
     Map<SyncCategory, SyncAmount> choices, {
+    int? days,
+    OwnDeviceSyncMode preset = OwnDeviceSyncMode.custom,
     bool confirmed = false,
     bool Function()? visible,
   }) async {
@@ -57,6 +67,8 @@ final class LinkedHistoryEditor {
     final plan = _before.planCategories(
       choices,
       shareSettings: sharesSettings,
+      days: days,
+      preset: preset,
       confirmed: confirmed,
     );
     if (plan == null || !plan.allowed) return false;

@@ -6,10 +6,12 @@ import 'package:flutter/foundation.dart';
 
 import 'attachment_safety.dart';
 import 'external_attachment.dart';
+import 'matrix_account_policy.dart';
 import 'matrix_oauth.dart';
 import 'matrix_timeline.dart';
 import 'posix_permissions.dart';
 
+part 'matrix_accounts.dart';
 part 'matrix_draft.dart';
 part 'matrix_notifications.dart';
 
@@ -252,12 +254,16 @@ class MatrixClientService extends ChangeNotifier {
     required Future<({String path, String passphrase})> Function() store,
     required Future<void> Function(Map<String, dynamic>? session) onSession,
     this.uploadPolicy,
+    this.readPrimary,
+    this.readAccounts,
+    this.writeAccounts,
+    this.canSwitchAccounts,
     this.notificationsAllowed,
     this.showNotification,
     this.dismissNotification,
     void Function(Map<String, dynamic> event)? onToDevice,
   }) : _api = api is MatrixProfileApi ? api.forProfile() : api,
-       _store = store,
+       _baseStore = store,
        _onSession = onSession,
        _onToDevice = onToDevice {
     _events = _api.events.listen(_handleEvent);
@@ -265,7 +271,188 @@ class MatrixClientService extends ChangeNotifier {
 
   MatrixNativeApi _api;
   final ExternalAttachmentPolicy? uploadPolicy;
-  final Future<({String path, String passphrase})> Function() _store;
+  final Future<({String path, String passphrase})> Function() _baseStore;
+  final Map<String, dynamic>? Function()? readPrimary;
+  final Map<String, dynamic>? Function()? readAccounts;
+  final MatrixAccountsWriter? writeAccounts;
+  final bool Function()? canSwitchAccounts;
+
+  late final _accounts = _MatrixAccounts(this);
+  _Selection? _personal;
+  Object _selectionOwner = Object();
+  bool _switching = false;
+  bool _suspended = false;
+  bool get switchingAccount => _switching;
+  bool get personalMatrixAccount => _personal != null;
+  bool get personalLoginPending =>
+      _personal != null && _personal!.saved == null;
+  Object? get selectionIdentity => _personal;
+  bool get supportsAccounts => !_disposed && _accounts.available;
+  bool get accountListDamaged => supportsAccounts && _accounts.damaged;
+  bool get hasInactiveAccounts => readAccounts?.call() != null;
+  String? get primaryUserId {
+    final id = readPrimary?.call()?['userId'];
+    return id is String ? id : null;
+  }
+
+  List<MatrixSavedAccount> get personalAccounts =>
+      supportsAccounts ? _accounts.saved : const [];
+  MatrixSavedAccount? get activePersonalLogin => _personal?.saved;
+  Object? get selectionOwner =>
+      supportsAccounts &&
+          !_switching &&
+          _state != MatrixClientState.signingIn &&
+          (_revocationTurn == null || _state == MatrixClientState.signedOut) &&
+          _notificationStop == null &&
+          _notificationChange == null &&
+          canSwitchAccounts?.call() == true
+      ? _selectionOwner
+      : null;
+
+  Future<({String path, String passphrase})> _store() async {
+    final personal = personalMatrixAccount;
+    final value = await _baseStore();
+    // Sibling root: pre-switching binaries only clean the legacy .matrix tree.
+    return personal
+        ? (path: '${value.path}-personal', passphrase: value.passphrase)
+        : value;
+  }
+
+  Future<void> _recordSession(
+    Map<String, dynamic>? value,
+    bool Function() current,
+  ) {
+    final personal = _personal;
+    if (personal == null) return _onSession(value);
+    return _accounts.publish(
+      personal,
+      value,
+      () => !_disposed && identical(personal, _personal) && current(),
+    );
+  }
+
+  Future<void> addPersonalAccount(Object owner) =>
+      _changeAccount(owner, _Selection());
+
+  Future<void> resumePersonalAccount(Object owner, MatrixSavedAccount saved) =>
+      _changeAccount(owner, _Selection(saved));
+
+  Future<void> leavePersonalAccount() async {
+    if (_switching) throw StateError('A Matrix account change is in progress.');
+    if (!personalMatrixAccount) return;
+    if (selectionOwner == null) throw StateError('Matrix is busy.');
+    await _changeAccount(_selectionOwner, null);
+  }
+
+  static bool _sameDevice(Map<String, dynamic> a, Map<String, dynamic> b) =>
+      const [
+        'userId',
+        'deviceId',
+        'homeserver',
+        'store',
+        'oauthClientId',
+      ].every((field) => a[field] == b[field]);
+
+  Future<void> _changeAccount(Object selection, _Selection? next) async {
+    if (!identical(selection, selectionOwner)) return;
+    final saved = next?.saved;
+    if (next != null &&
+        (_accounts.damaged ||
+            (saved == null && _accounts.saved.length >= 16) ||
+            (saved != null && !_accounts.saved.contains(saved)))) {
+      throw StateError('The selected Matrix account changed.');
+    }
+    _switching = true;
+    _revocationTurn = null;
+    final owner = _accountChange = Object();
+    final live = _sessionIncarnation;
+    void requireCurrent() {
+      if (!_owns(owner) ||
+          !identical(_sessionIncarnation, live) ||
+          _revocationTurn != null ||
+          canSwitchAccounts?.call() != true) {
+        throw StateError('The Matrix account changed.');
+      }
+    }
+
+    try {
+      if (live != null) {
+        retireNotifications();
+        _setState(MatrixClientState.signingIn);
+        requireCurrent();
+        if (!_suspended) {
+          final active = _session!;
+          final suspended = await _api.request('suspend_account', {
+            for (final field in const [
+              'userId',
+              'deviceId',
+              'store',
+              'homeserver',
+            ])
+              field: active[field],
+          });
+          requireCurrent();
+          if (!_sameDevice(active, suspended)) {
+            throw StateError('The Matrix account changed.');
+          }
+          _MatrixAccounts._credential(suspended);
+          _suspended = true;
+          _session = _withAlerts(suspended, _session!['localAlerts'] == true);
+        }
+        // A failed vault write leaves this login suspended in memory.
+        // Another switch retries the same checkpoint before touching the target.
+        final stored = personalMatrixAccount
+            ? _personal!.saved?._data
+            : readPrimary!();
+        if (!personalMatrixAccount &&
+            (stored == null || !_sameDevice(_session!, stored))) {
+          throw StateError('The main Matrix account changed.');
+        }
+        if (_writingSession != null ||
+            stored == null ||
+            const [
+              'accessToken',
+              'refreshToken',
+              'localAlerts',
+            ].any((key) => _session![key] != stored[key])) {
+          await _persistSession(live);
+        }
+      }
+      requireCurrent();
+      if (saved != null && !_accounts.saved.contains(saved)) {
+        throw StateError('The saved Matrix session changed.');
+      }
+      _clearLocal();
+      _personal = next;
+      if (next != null && saved == null) next.atSelection = readAccounts!();
+      _state = MatrixClientState.signedOut;
+      _lastError = null;
+      final data = next == null ? readPrimary!() : saved?._data;
+      if (data != null) await _restore(data);
+    } catch (error) {
+      if (_owns(owner) && _revocationTurn == null) {
+        if (!_suspended) {
+          _sessionIncarnation = null;
+          _retirePendingConnection();
+        }
+        _fail(error);
+      }
+      rethrow;
+    } finally {
+      _switching = false;
+      _selectionOwner = Object();
+      _notify();
+    }
+  }
+
+  void _requireLoginTarget(String? deviceId) {
+    if (_switching ||
+        _suspended ||
+        personalMatrixAccount && (!personalLoginPending || deviceId != null)) {
+      throw StateError('Select a new Matrix account before signing in.');
+    }
+  }
+
   final Future<void> Function(Map<String, dynamic>? session) _onSession;
   final void Function(Map<String, dynamic> event)? _onToDevice;
   late StreamSubscription<Map<String, dynamic>> _events;
@@ -409,7 +596,7 @@ class MatrixClientService extends ChangeNotifier {
   Object? sessionIncarnationFor(String user, String device, Uri homeserver) {
     final current = _session;
     final server = current?['homeserver'];
-    if (server is! String ||
+    if (personalMatrixAccount || _switching || server is! String ||
         current?['userId'] != user ||
         current?['deviceId'] != device ||
         (server != homeserver.toString() && Uri.tryParse(server) != homeserver)) {
@@ -459,7 +646,9 @@ class MatrixClientService extends ChangeNotifier {
   /// Called before resolving a new homeserver. A previous sign-in cannot
   /// publish its session during discovery or after a cancelled replacement.
   void supersedePendingSignIn() {
-    if (_disposed || _state != MatrixClientState.signingIn) return;
+    if (_disposed || _switching || _state != MatrixClientState.signingIn) {
+      return;
+    }
     _accountChange = Object();
     _sessionIncarnation = null;
     _browserSignIn?.cancel();
@@ -471,6 +660,7 @@ class MatrixClientService extends ChangeNotifier {
 
   Object _beginLogin() {
     if (_disposed) throw StateError('Matrix is closed.');
+    _selectionOwner = Object();
     retireNotifications();
     if (_state == MatrixClientState.signingIn) _retirePendingConnection();
     final owner = _accountChange = Object();
@@ -490,6 +680,7 @@ class MatrixClientService extends ChangeNotifier {
     required String password,
     String? deviceId,
   }) async {
+    _requireLoginTarget(deviceId);
     final owner = _beginLogin();
     try {
       final store = await _store();
@@ -520,6 +711,7 @@ class MatrixClientService extends ChangeNotifier {
     String? deviceId,
     Duration timeout = const Duration(minutes: 10),
   }) async {
+    _requireLoginTarget(deviceId);
     final owner = _beginLogin();
     _browserOwner = owner;
     bool current() {
@@ -609,6 +801,16 @@ class MatrixClientService extends ChangeNotifier {
 
   /// Resumes a stored session (startup, or migrating the carrier's device).
   Future<void> restore(Map<String, dynamic> session) async {
+    if (_switching ||
+        _suspended ||
+        personalMatrixAccount ||
+        (readPrimary != null && !identical(session, readPrimary!()))) {
+      throw StateError('Select the saved Matrix account before restoring.');
+    }
+    await _restore(session);
+  }
+
+  Future<void> _restore(Map<String, dynamic> session) async {
     // Older libraries use this path directly. Refuse an invalid destination
     // before retiring any live login or dispatching a native request.
     _storeName(session['store']);
@@ -622,18 +824,16 @@ class MatrixClientService extends ChangeNotifier {
         'session': session,
       });
       if (!_owns(owner)) return;
-      final alerts =
-          session['localAlerts'] == true &&
+      final sameDevice =
           session['userId'] is String &&
           session['deviceId'] is String &&
           session['homeserver'] is String &&
-          const [
-            'userId',
-            'deviceId',
-            'homeserver',
-            'store',
-            'oauthClientId',
-          ].every((field) => session[field] == restored[field]);
+          _sameDevice(session, restored);
+      if (personalMatrixAccount && !sameDevice) {
+        _retirePendingConnection();
+        throw StateError('The Matrix account changed.');
+      }
+      final alerts = session['localAlerts'] == true && sameDevice;
       await _started(owner, restored, alerts: alerts);
     } catch (error) {
       if (!_owns(owner)) return;
@@ -660,14 +860,19 @@ class MatrixClientService extends ChangeNotifier {
       while (identical(incarnation, _sessionIncarnation)) {
         final value = _session!;
         try {
-          await _onSession(value);
+          await _recordSession(
+            value,
+            () => identical(incarnation, _sessionIncarnation),
+          );
         } catch (_) {
           if (identical(value, _session)) rethrow;
         }
         if (identical(value, _session)) break;
       }
     } finally {
-      if (identical(_writingSession?.login, incarnation)) _writingSession = null;
+      if (identical(_writingSession?.login, incarnation)) {
+        _writingSession = null;
+      }
     }
   }
 
@@ -692,8 +897,13 @@ class MatrixClientService extends ChangeNotifier {
       _reviewedLeave = started['reviewedLeave'] == 1;
       _privateRooms = started['privateRooms'] == 1;
       _localDrafts = started['localDrafts'] == 1;
-    } catch (_) {
+    } catch (error) {
       if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
+      if (personalMatrixAccount && error is FormatException) {
+        // An ambiguous login must never become a logout or carrier target.
+        _retirePendingConnection();
+        _clearLocal();
+      }
       rethrow;
     }
     if (!_owns(owner) || !identical(_sessionIncarnation, incarnation)) return;
@@ -712,6 +922,8 @@ class MatrixClientService extends ChangeNotifier {
   /// and the error is thrown; [force] drops it locally regardless.
   Future<void> signOut({bool force = false}) async {
     if (_disposed) return;
+    if (_switching) throw StateError('A Matrix account change is in progress.');
+    if (personalLoginPending && _session == null) return;
     final owner = _notificationStop = _accountChange = Object();
     retireNotifications();
     try {
@@ -726,6 +938,11 @@ class MatrixClientService extends ChangeNotifier {
     final store = await _store();
     if (!_owns(owner)) return;
     final root = {'storePath': store.path};
+    final saved = _personal?.saved;
+    if (saved != null && !_accounts.saved.contains(saved)) {
+      throw StateError('The saved Matrix session changed.');
+    }
+    final session = _session ?? saved?._data;
     if (force) {
       await _api.request('forget', root).catchError((Object _) => _none);
     } else {
@@ -738,15 +955,19 @@ class MatrixClientService extends ChangeNotifier {
           // Already revoked: nothing left to do on the server.
           await _api.request('forget', root).catchError((Object _) => _none);
         } else if (text.contains('not signed in to Matrix') &&
-            _session != null) {
+            session != null) {
           // The native side never resumed (for example the restore at
           // startup failed); resume it to revoke the token.
-          await _api.request('restore', {
+          final restored = await _api.request('restore', {
             ...root,
             'passphrase': store.passphrase,
-            'session': _session,
+            'session': session,
           });
           if (!_owns(owner)) return;
+          if (personalMatrixAccount && !_sameDevice(session, restored)) {
+            _retirePendingConnection();
+            throw StateError('The Matrix account changed.');
+          }
           await _api.request('logout', root);
         } else {
           _lastError = text;
@@ -757,14 +978,18 @@ class MatrixClientService extends ChangeNotifier {
     }
     if (!_owns(owner)) return;
     _clearLocal();
-    await _onSession(null);
-    if (!_owns(owner)) return;
-    _setState(MatrixClientState.signedOut);
+    try {
+      await _recordSession(null, () => _owns(owner));
+    } finally {
+      if (_owns(owner)) _setState(MatrixClientState.signedOut);
+    }
   }
 
   static const Map<String, dynamic> _none = {};
 
   void _clearLocal() {
+    _suspended = false;
+    _selectionOwner = Object();
     retireNotifications();
     _notices = null;
     _notificationSupport = false;
@@ -1334,7 +1559,11 @@ class MatrixClientService extends ChangeNotifier {
 
   Future<MatrixDirectHandoff> prepareDirectHandoff(String target) async {
     final session = sessionIncarnation;
-    if (session == null || target.isEmpty || target == userId) {
+    if (personalMatrixAccount ||
+        _switching ||
+        session == null ||
+        target.isEmpty ||
+        target == userId) {
       throw StateError('The Matrix account or recipient changed.');
     }
     if (!_directHandoffs) {
@@ -1502,13 +1731,20 @@ class MatrixClientService extends ChangeNotifier {
     required String deviceId,
     required Map<String, Object?> content,
     String? transactionId,
-  }) => _api.request('send_to_device', {
-    'type': type,
-    'userId': userId,
-    'deviceId': deviceId,
-    'content': content,
-    'transactionId': ?transactionId,
-  });
+  }) async {
+    if (personalMatrixAccount || _switching || _suspended) {
+      throw StateError(
+        'Only the main Matrix account can carry Conest messages.',
+      );
+    }
+    await _api.request('send_to_device', {
+      'type': type,
+      'userId': userId,
+      'deviceId': deviceId,
+      'content': content,
+      'transactionId': ?transactionId,
+    });
+  }
 
   Future<String> _sendMessage(
     String roomId,
@@ -1544,7 +1780,9 @@ class MatrixClientService extends ChangeNotifier {
   }
 
   void _handleEvent(Map<String, dynamic> event) {
-    if (_disposed || (_accountChange != null && _sessionIncarnation == null)) {
+    if (_disposed ||
+        _suspended ||
+        (_accountChange != null && _sessionIncarnation == null)) {
       return;
     }
     switch (event['type']) {
@@ -1626,7 +1864,11 @@ class MatrixClientService extends ChangeNotifier {
         if (event['state'] == 'done') resetTimelines();
       case 'to_device':
         final payload = event['event'];
-        if (payload is Map<String, dynamic>) _onToDevice?.call(payload);
+        if (!personalMatrixAccount &&
+            !_switching &&
+            payload is Map<String, dynamic>) {
+          _onToDevice?.call(payload);
+        }
     }
   }
 
@@ -1646,9 +1888,18 @@ class MatrixClientService extends ChangeNotifier {
     if (!identical(_revocationTurn, turn)) return;
     _clearLocal();
     _revocationTurn = turn;
-    await _onSession(null);
+    try {
+      await _recordSession(null, () => identical(_revocationTurn, turn));
+    } catch (_) {
+      if (!identical(_revocationTurn, turn)) return;
+      _lastError = 'The expired Matrix login could not be removed.';
+      _revocationTurn = null;
+      _setState(MatrixClientState.signedOut);
+      return;
+    }
     if (!identical(_revocationTurn, turn)) return;
     _lastError = 'The Matrix sign-in expired. Sign in again.';
+    if (personalMatrixAccount) _revocationTurn = null;
     _setState(MatrixClientState.signedOut);
   }
 
@@ -1671,6 +1922,8 @@ class MatrixClientService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _accounts.release();
+    _personal = null;
     _accountChange = null;
     _clearLocal();
     _state = MatrixClientState.signedOut;

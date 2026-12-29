@@ -6,6 +6,7 @@
 //! queueing the command. The SDK store keeps sessions, sync position and
 //! encryption keys; Dart owns only the access token copy in its vault.
 
+mod account_plan;
 mod account_store;
 mod departure;
 mod direct;
@@ -315,7 +316,7 @@ pub fn call(request: Value) -> Result<()> {
                 json!({"type": "result", "requestId": request_id, "ok": false, "error": format!("{error:#}")})
             }
         });
-        if matches!(op.as_str(), "logout" | "forget") {
+        if matches!(op.as_str(), "logout" | "forget" | "suspend_account") {
             EVENTS.push(reply, wire).await;
         } else {
             let published = EVENTS.reply(reply, wire, || scope.encode(json!({
@@ -818,7 +819,7 @@ async fn run(
             let client = client()?;
             SYNC_TASK.start(|| RUNTIME.spawn(sync_loop(scope, client)));
             Ok(
-                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
+                json!({"messageCommands":1, "threads":1, "notifications":1, "isolatedStores":1, "accounts":1, "privateRooms":1, "localDrafts":1, "directHandoffs":1,"reviewedLeave":1}),
             )
         }
         "stop_sync" => {
@@ -1171,6 +1172,22 @@ async fn run(
         "create_dm" => direct::open(scope, request, false).await,
         "prepare_direct" => direct::open(scope, request, true).await,
         "send_direct" => direct::send(scope, request).await,
+        "suspend_account" => {
+            // Capture the SDK's latest rotation and detach in one ownership
+            // turn. Do not send a server logout or remove the database.
+            let mut owner = scope.guard()?;
+            let active = client()?;
+            let session = session_json(&active)?;
+            for field in ["userId", "deviceId", "homeserver", "store"] {
+                if request[field] != session[field] {
+                    return Err(anyhow!("Matrix account changed"));
+                }
+            }
+            *owner = scope.next(scope.tag);
+            EVENTS.end_session();
+            detach_client();
+            Ok(session)
+        }
         "logout" => {
             // The local session goes only once the server has revoked it;
             // otherwise the caller still holds a token it can retry with.
@@ -1549,6 +1566,7 @@ mod tests {
             "rooms",
             "stop_sync",
             "forget",
+            "suspend_account",
             "oauth_finish",
             "send_to_device",
             "join_address",

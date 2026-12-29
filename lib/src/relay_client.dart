@@ -613,6 +613,7 @@ class RelayClient {
     required String secret,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
+    bool Function()? stillAllowed,
   }) async {
     final result = await _sendRequest(
       host: host,
@@ -625,6 +626,7 @@ class RelayClient {
           for (final hash in hashes) {'hash': hash, 'secret': secret},
         ],
       },
+      stillAllowed: stillAllowed,
       expectedIdentityPublicKeyBase64: expectedIdentityPublicKeyBase64,
     );
     return RelayBlobReply.matching(result.body['have'], hashes);

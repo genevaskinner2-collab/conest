@@ -270,12 +270,20 @@ class _TelegramHomeScreenState extends State<TelegramHomeScreen> {
         final service = controller.telegram;
         final client = service.client;
         final actor = client?.selfUserId ?? 0;
-        final ready = client?.auth == TgAuth.ready;
+        final login = client?.bridgeLogin;
+        final ready = client != null &&
+            client.auth == TgAuth.ready &&
+            service.ownsClient(client);
         return Scaffold(
           backgroundColor: palette.panel,
           appBar: AppBar(
             title: const Text('Telegram'),
             actions: [
+              if (ready && login != null)
+                TelegramHomeAccounts(
+                  key: ObjectKey(login),
+                  controller: controller,
+                ),
               IconButton(
                 tooltip: l10n.tabSettings,
                 onPressed: () => Navigator.of(context).push<void>(
@@ -297,18 +305,24 @@ class _TelegramHomeScreenState extends State<TelegramHomeScreen> {
               ),
             ],
           ),
-          body: ready
+          body: service.changingAccount
+              ? Center(child: Text(l10n.telegramConnecting))
+              : ready
               ? TelegramChatList(
-                  client: client!,
+                  client: client,
                   canaryFeatures: canaryFeatures,
-                  open: (id) => openTelegramChat(
-                    context,
-                    controller,
-                    id,
-                    client: client,
-                    actor: actor,
-                    canaryFeatures: canaryFeatures,
-                  ),
+                  open: (id) {
+                    if (login == null || !service.ownsClient(client)) return;
+                    openTelegramChat(
+                      context,
+                      controller,
+                      id,
+                      client: client,
+                      actor: actor,
+                      expectedLogin: login,
+                      canaryFeatures: canaryFeatures,
+                    );
+                  },
                 )
               : SingleChildScrollView(
                   padding: const EdgeInsets.all(20),

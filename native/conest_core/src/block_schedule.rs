@@ -298,6 +298,48 @@ pub fn choose(input: &[Source], capacity: u8, provider_limit: u8, excluded: u8) 
     next(input, capacity, slots, excluded)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backup {
+    AwaitPrimary,
+    Hedge,
+    Recheck(u64),
+}
+
+/// A slow primary may borrow one early probe on a cooled backup. Other
+/// ranges share that probe and wait at most once until its rest expires.
+/// A definitive primary failure always proceeds to the ordinary fallback.
+pub fn backup(
+    permitted: bool,
+    busy: bool,
+    failed_probe: bool,
+    rechecked: bool,
+    remaining_us: u64,
+) -> Backup {
+    if !permitted || remaining_us > 300_000_000 {
+        return Backup::AwaitPrimary;
+    }
+    if remaining_us == 0 || !(busy || failed_probe) {
+        Backup::Hedge
+    } else if rechecked {
+        Backup::AwaitPrimary
+    } else {
+        Backup::Recheck(remaining_us)
+    }
+}
+
+#[test]
+fn cooled_backup_probes_are_shared_and_rechecked_once() {
+    use Backup::*;
+    for (busy, failed) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(backup(true, busy, failed, false, 1), Recheck(1));
+        assert_eq!(backup(true, busy, failed, true, 1), AwaitPrimary);
+        assert_eq!(backup(true, busy, failed, true, 0), Hedge);
+        assert_eq!(backup(false, busy, failed, true, 0), AwaitPrimary);
+    }
+    assert_eq!(backup(true, false, false, false, 30), Hedge);
+    assert_eq!(backup(true, false, false, false, 300_000_001), AwaitPrimary);
+}
+
 /// A probe may bypass the byte budget, never the concurrent handoff limit.
 pub fn may_hedge(
     sent: u64,

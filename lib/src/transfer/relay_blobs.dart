@@ -393,6 +393,84 @@ class LeftBlobs {
   }
 }
 
+/// A restart may find blocks already stored under this sender's original
+/// read secret. Cache only the current bounded query at each pinned server.
+/// A confirmation cannot extend an earlier expiry or grant delete rights.
+final class RelayUploadResume {
+  RelayUploadResume(this.previous);
+
+  final LeftBlobs previous;
+  final _queries = <String, (int, Future<Set<String>>)>{};
+  final _unsupported = <String>{};
+
+  Future<int?> confirmed({
+    required PeerEndpoint relay,
+    required String pin,
+    required int index,
+    required String hash,
+    required String secret,
+    required bool Function() permitted,
+    required int Function() nowMs,
+    required Future<Set<String>> Function(List<String>) lookup,
+  }) async {
+    final key = relay.routeKey;
+    final offer = previous.announcement;
+    final binding = previous.relays[key];
+    final expiry = previous.expiryOf(key);
+    // Hidden paths are intentionally absent from saved route keys. A
+    // restart cannot demonstrate path equality, so use the existing PUT.
+    if (offer == null ||
+        binding == null ||
+        expiry == null ||
+        relay.path != null ||
+        _unsupported.contains(key)) {
+      return null;
+    }
+    final names = offer.blobHashes;
+    final matches =
+        pin.isNotEmpty &&
+        binding.key == pin &&
+        binding.endpoint.path == null &&
+        offer.readSecret == secret &&
+        offer.relays.contains(key) &&
+        previous.uploads[key]?.contains(hash) == true &&
+        index >= 0 &&
+        index < names.length &&
+        names[index] == hash;
+    (RelayResume, int, int) plan(bool? held) => ProviderCoordinator.resume(
+      count: names.length,
+      index: index,
+      remainingMs: expiry - nowMs(),
+      authorized: permitted(),
+      sameObject: matches,
+      held: held,
+    );
+    final (action, start, end) = plan(null);
+    if (action == RelayResume.stop) throw StateError('Relay copy retired.');
+    if (action != RelayResume.query) return null;
+    var pending = _queries[key];
+    if (pending == null || pending.$1 != start) {
+      pending = (
+        start,
+        Future<Set<String>>.sync(() => lookup(names.sublist(start, end))),
+      );
+      _queries[key] = pending;
+    }
+    final Set<String> held;
+    try {
+      held = await pending.$2;
+    } catch (_) {
+      // Older relays may not answer availability queries. Do not retry
+      // this optional command on every piece.
+      _unsupported.add(key);
+      return null;
+    }
+    final result = plan(held.contains(hash)).$1;
+    if (result == RelayResume.stop) throw StateError('Relay copy retired.');
+    return result == RelayResume.reuse ? expiry : null;
+  }
+}
+
 /// One UI wakeup for all active relay copies, regardless of block count.
 /// A deadline invalidates availability only. It never schedules a PUT or
 /// authorizes deletion.

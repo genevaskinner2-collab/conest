@@ -105,6 +105,76 @@ mod pair_tests {
     }
 }
 
+/// A saved announcement alone never authorizes reuse. Under the original
+/// pin and read secret the relay must confirm each exact sealed object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayResume {
+    Abort,
+    Put,
+    Query { start: u32, end: u32 },
+    Reuse,
+}
+
+pub fn relay_resume(
+    count: u32,
+    index: u32,
+    remaining_ms: i64,
+    authorized: bool,
+    same_object: bool,
+    checked: bool,
+    held: bool,
+) -> RelayResume {
+    if !authorized || count > 16_384 || index >= count || (held && !checked) {
+        return RelayResume::Abort;
+    }
+    if !same_object || remaining_ms <= 0 {
+        return RelayResume::Put;
+    }
+    if checked {
+        return if held {
+            RelayResume::Reuse
+        } else {
+            RelayResume::Put
+        };
+    }
+    let start = index / 64 * 64;
+    RelayResume::Query {
+        start,
+        end: count.min(start + 64),
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::{RelayResume::*, relay_resume as next};
+
+    #[test]
+    fn fresh_confirmation_is_scoped_to_the_same_live_object() {
+        assert_eq!(next(1, 0, 1, true, true, true, true), Reuse);
+        assert_eq!(next(1, 0, 1, true, true, true, false), Put);
+        assert_eq!(next(1, 0, 1, true, false, true, true), Put);
+        assert_eq!(next(1, 0, 0, true, true, true, true), Put);
+        assert_eq!(next(1, 0, 1, false, true, true, true), Abort);
+        assert_eq!(next(1, 0, 1, true, true, false, true), Abort);
+        for (total, at) in [(0, 0), (1, 1), (16_385, 0)] {
+            assert_eq!(next(total, at, 1, true, true, false, false), Abort);
+        }
+    }
+
+    #[test]
+    fn every_restart_window_contains_the_piece_and_fits_the_relay() {
+        for total in [1, 63, 64, 65, 16_384] {
+            for index in 0..total {
+                let Query { start, end } = next(total, index, 1, true, true, false, false) else {
+                    panic!("expected query");
+                };
+                assert!(start <= index && index < end && end <= total);
+                assert!(end - start <= 64 && start % 64 == 0);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelayDispatch {
     Stop,

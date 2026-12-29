@@ -791,7 +791,8 @@ void _telegramControllerTests() {
           createIdentity: false,
           telegramApiKeys: keys,
           telegramDirectory: () async => root,
-          tdEngineFactory: () => FakeTdEngine(loggedIn: true),
+          tdEngineFactory: () =>
+              FakeTdEngine(loggedIn: true)..addChat(10, 'Standalone'),
         );
         await owner.setAppMode(AppMode.telegramOnly);
         await owner.telegram.enable();
@@ -821,6 +822,44 @@ void _telegramControllerTests() {
       stale(true);
       expect(tester.widget<SwitchListTile>(relay).value, isFalse);
       expect(service.bridge.savedMessages, isFalse);
+      expect(controller.identity, isNull);
+
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: TelegramHomeScreen(
+          controller: controller,
+          palette: app.ConestPalette(),
+        ),
+      ));
+      await settleUi(tester);
+      final origin = service.client!;
+      final login = origin.bridgeLogin!;
+      final draft = origin.saveDraft(login, 10, 'Private draft')!;
+      Future<void> switchFromHome() async {
+        await tester.tap(find.byKey(const ValueKey('telegram-home-accounts')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('telegram-home-account-2')));
+        await tester.pumpAndSettle();
+        expect(find.text('Private draft'), findsNothing);
+      }
+
+      await switchFromHome();
+      await tester.tap(find.byKey(const ValueKey('telegram-account-cancel')));
+      await tester.pumpAndSettle();
+      expect(service.client, same(origin));
+      expect(origin.bridgeLogin, same(login));
+      expect(origin.draftOf(10), same(draft));
+      await switchFromHome();
+      await tester.tap(find.byKey(const ValueKey('telegram-discard-before-switch')));
+      await tester.pumpAndSettle();
+      await settleUi(tester);
+      expect(service.accounts.last.selected, isTrue);
+      expect(service.client!.databaseKey, isNot(initial.databaseKey));
+      expect(service.client!.bridgeLogin, isNotNull);
+      expect(service.client!.draftOf(10), isNull);
+      expect(origin.bridgeLogin, isNull);
+      expect(origin.saveDraft(login, 10, 'Retired'), isNull);
       expect(controller.identity, isNull);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 2));

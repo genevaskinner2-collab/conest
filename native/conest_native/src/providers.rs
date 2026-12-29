@@ -69,6 +69,52 @@ mod pair_tests {
     }
 }
 
+/// A positive result is a half-open hash query, low start and high end.
+/// Reply codes 0/1/2 mean unknown, missing and confirmed respectively.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_provider_resume_v1(
+    count: i64,
+    index: i64,
+    remaining_ms: i64,
+    flags: i64,
+    reply: i64,
+) -> i64 {
+    use conest_core::providers::{RelayResume, relay_resume};
+    let (Ok(count), Ok(index)) = (u32::try_from(count), u32::try_from(index)) else {
+        return -1;
+    };
+    if !(0..=3).contains(&flags) || !(0..=2).contains(&reply) {
+        return -1;
+    }
+    match relay_resume(
+        count,
+        index,
+        remaining_ms,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        reply != 0,
+        reply == 2,
+    ) {
+        RelayResume::Abort => -1,
+        RelayResume::Put => 0,
+        RelayResume::Reuse => -2,
+        RelayResume::Query { start, end } => i64::from(start) | i64::from(end) << 32,
+    }
+}
+
+#[test]
+fn restored_ranges_are_bounded_and_fail_closed() {
+    use conest_provider_resume_v1 as step;
+    assert_eq!(step(69, 64, 1, 3, 0), 69 << 32 | 64);
+    assert_eq!(step(69, 1, 1, 3, 0), 64 << 32);
+    assert_eq!(step(69, 1, 1, 3, 2), -2);
+    assert_eq!(step(69, 1, 0, 3, 2), 0);
+    assert_eq!(step(i64::MAX, 1, 1, 3, 2), -1);
+    assert_eq!(step(69, -1, 1, 3, 2), -1);
+    assert_eq!(step(69, 1, 1, 7, 2), -1);
+    assert_eq!(step(69, 1, 1, 3, 3), -1);
+}
+
 /// A positive delay is in milliseconds. Nonpositive results are commands.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_provider_dispatch_v1(

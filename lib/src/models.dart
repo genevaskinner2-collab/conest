@@ -3142,6 +3142,7 @@ class ChatMessage {
     this.editedAt,
     this.editClock,
     this.receivedAt,
+    this.legacyTransferControl = false,
     this.deleted = false,
     this.replyToMessageId,
     this.replySnippet,
@@ -3214,6 +3215,10 @@ class ChatMessage {
 
   /// When it reached this device, as far as known.
   DateTime get arrivedAt => receivedAt ?? createdAt;
+
+  /// A locally recognized transfer status rendered as text by old clients.
+  /// Never serialized or taken from a peer. The original body stays intact.
+  final bool legacyTransferControl;
 
   /// Durable tombstone. Keep the ID so legacy replay cannot resurrect it.
   final bool deleted;
@@ -3352,6 +3357,7 @@ class ChatMessage {
     DateTime? editedAt,
     String? editClock,
     DateTime? receivedAt,
+    bool? legacyTransferControl,
     bool? deleted,
     String? replyToMessageId,
     String? replySnippet,
@@ -3404,6 +3410,8 @@ class ChatMessage {
               ? null
               : this.editClock),
       receivedAt: receivedAt ?? this.receivedAt,
+      legacyTransferControl: legacyTransferControl ??
+          (this.legacyTransferControl && body == null && editedAt == null),
       deleted: deleted ?? this.deleted,
       replyToMessageId: replyToMessageId ?? this.replyToMessageId,
       replySnippet: replySnippet ?? this.replySnippet,

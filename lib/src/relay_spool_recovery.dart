@@ -7,24 +7,34 @@ final class _RelayRecovery {
 
   final TransferSession session;
   String get peer => session.peerDeviceIds.single;
-  final _reads = <Completer<void>>{};
+  final _reads = <Completer<void>, PeerEndpoint>{};
+  void Function()? reviewRoutes;
   int verifiedBytes = 0;
   bool stopped = false;
 
   void stop() {
     if (stopped) return;
     stopped = true;
-    for (final signal in _reads) {
-      signal.complete();
+    for (final signal in _reads.keys) {
+      if (!signal.isCompleted) signal.complete();
+    }
+  }
+
+  void withdraw(PeerEndpoint relay) {
+    for (final entry in _reads.entries) {
+      if (identical(entry.value, relay) && !entry.key.isCompleted) {
+        entry.key.complete();
+      }
     }
   }
 
   Future<Uint8List> read(
+    PeerEndpoint relay,
     Future<Uint8List> Function(Future<void> cancelled) start,
   ) async {
     if (stopped) throw StateError('Relay recovery cancelled.');
     final signal = Completer<void>();
-    _reads.add(signal);
+    _reads[signal] = relay;
     try {
       // The session cancels its own stream. Also retire the staging writer
       // promptly if a client is still waiting for a connection or a permit.
@@ -32,7 +42,7 @@ final class _RelayRecovery {
         start(signal.future),
         signal.future.then<Uint8List?>((_) => null),
       ]);
-      if (stopped || bytes == null) {
+      if (stopped || signal.isCompleted || bytes == null) {
         throw StateError('Relay recovery cancelled.');
       }
       return bytes;
@@ -175,7 +185,7 @@ extension _RelaySpoolRecovery on MessengerController {
 
   /// A past upload does not count as a current relay handoff or suppress
   /// a renewed offer. Recovery and deletion remain tied to our own spool.
-  LeftBlobs? _savedRelayUploads(String id) {
+  LeftBlobs? _savedRelayUploads(String id, {_OutboundAttachmentState? resumeFor}) {
     final session = _transferSessionById(id);
     final offer = session?.relayBlobOffer;
     if (session == null ||
@@ -206,6 +216,19 @@ extension _RelaySpoolRecovery on MessengerController {
     }
     final pins = offer['pins'] as Map;
     final left = LeftBlobs(peerDeviceId: peer, relays: {});
+    if (resumeFor != null &&
+        resumeFor.messageId == session.messageId &&
+        resumeFor.peerDeviceId == peer &&
+        resumeFor.sourceKind == TransferSourceKind.privateSpool &&
+        _transferRecipientMatches(session, resumeFor.recipient) &&
+        resumeFor.recipient.signingPublicKeyBase64 != null &&
+        resumeFor.recipient.signingPublicKeyBase64 == offer['peerSigningKey'] &&
+        announcement.matchesSavedUpload(
+          resumeFor.descriptor,
+          blockBytes: MessengerController._attachmentChunkSize,
+        )) {
+      left.announcement = announcement;
+    }
     for (final relay in announcement.savedEndpoints(
       identity?.configuredRelays ?? const [],
       pins,
@@ -312,9 +335,11 @@ extension _RelaySpoolRecovery on MessengerController {
       staged = temporary;
       await restrictFileToOwner(temporary);
       await guardPath();
+      final withdrawn = <PeerEndpoint>{};
       bool authorized(PeerEndpoint relay) {
         final pin = pins[relay.routeKey];
-        return !announcement.expired(relay.routeKey, _now().millisecondsSinceEpoch) &&
+        return !withdrawn.contains(relay) &&
+            !announcement.expired(relay.routeKey, _now().millisecondsSinceEpoch) &&
             pin is String &&
             pin.isNotEmpty &&
             _registeredSpoolPin(relay) == pin &&
@@ -338,6 +363,24 @@ extension _RelaySpoolRecovery on MessengerController {
           pins,
           _registeredSpoolPin,
         );
+        // A pin edit or explicit removal must release held reads now,
+        // including a queued stream on a still-connected relay session.
+        // A surviving second source can finish unless removed bytes
+        // have already contributed to the staged file.
+        recovery.reviewRoutes = () {
+          if (!current()) return;
+          if (!used.every(authorized)) {
+            recovery.stop();
+            return;
+          }
+          sources.removeWhere((relay) {
+            if (authorized(relay)) return false;
+            withdrawn.add(relay);
+            recovery.withdraw(relay);
+            return true;
+          });
+          if (sources.isEmpty) recovery.stop();
+        };
         final ordering = RouteStriper<PeerEndpoint>(now: _now);
         Future<Uint8List> read(int index) async {
           final size = min(
@@ -352,6 +395,7 @@ extension _RelaySpoolRecovery on MessengerController {
             try {
               _registerHiddenRoute(relay);
               final bytes = await recovery.read(
+                relay,
                 (cancelled) => _relayClient.getBlob(
                   cancelled: cancelled,
                   stillAllowed: () {
@@ -513,6 +557,7 @@ extension _RelaySpoolRecovery on MessengerController {
         );
       }
     } finally {
+      recovery.reviewRoutes = null;
       if (staged != null) {
         try {
           await staged.delete();

@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:conest/l10n/app_localizations.dart';
+import 'package:conest/src/matrix_account_policy.dart';
 import 'package:conest/src/matrix_carrier.dart';
+import 'package:conest/src/matrix_native.dart';
 import 'package:conest/src/matrix_service.dart';
 import 'package:conest/src/messenger_controller.dart';
 import 'package:conest/src/ui/matrix_account_panel.dart';
@@ -11,8 +13,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_matrix_native.dart';
 
-class _Native extends FakeMatrixNative {
-  _Native() : super(FakeMatrixHub());
+class _Native extends FakeMatrixNative implements MatrixAccountApi {
+  _Native([this.accountPolicy]) : super(FakeMatrixHub());
+
+  @override
+  final MatrixAccountPolicy? accountPolicy;
 
   String? failure;
   final _held = <String, Completer<Map<String, dynamic>>>{};
@@ -221,6 +226,65 @@ void main() {
     await _show(tester, owner);
     return owner;
   }
+
+  final policy = NativeMatrixClient.tryCreate()?.accountPolicy;
+  testWidgets(
+    'the Matrix picker retires forms and stale account actions',
+    (tester) async {
+      const row = <String, dynamic>{
+        ...saved,
+        'store': 's00000000000000000000000000000002',
+        'accessToken': 'fixture',
+      };
+      const accounts = <String, dynamic>{
+        'version': 1,
+        'accounts': [row],
+      };
+      final native = _Native(policy);
+      final client = MatrixClientService(
+        api: native,
+        store: () async => (path: 'vault.matrix', passphrase: 'fixture'),
+        onSession: (_) async => fail('Unexpected main login'),
+        readPrimary: () => null,
+        readAccounts: () => accounts,
+        writeAccounts: (_, _) async => fail('Unexpected credential change'),
+        canSwitchAccounts: () => true,
+      );
+      addTearDown(client.dispose);
+      final controller = _Controller(client)..conestActive = false;
+      await _show(tester, controller);
+      await tester.enterText(password, 'previous');
+      final entry = find.byKey(ObjectKey(client.personalAccounts.single));
+      final stale = tester.widget<ListTile>(entry).onTap!;
+      await tester.ensureVisible(entry);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(client.userId, row['userId']);
+      expect(password, findsNothing);
+      final main = find.byKey(const ValueKey('matrix-main-account'));
+      native.hold('suspend_account').complete(row);
+      await tester.ensureVisible(main);
+      await tester.tap(main);
+      await tester.pumpAndSettle();
+      expect(client.personalMatrixAccount, isFalse);
+      expect(empty(tester, password), isTrue);
+      stale();
+      await tester.pumpAndSettle();
+      expect(native.ops, ['restore', 'start_sync', 'rooms', 'suspend_account']);
+      await tester.enterText(user, 'old');
+      final add = find.byKey(const ValueKey('matrix-add-account'));
+      await tester.ensureVisible(add);
+      await tester.tap(add);
+      await tester.pumpAndSettle();
+      expect(client.personalLoginPending, isTrue);
+      expect(empty(tester, user), isTrue);
+      expect(
+        find.text('Sign in to an additional Matrix account'),
+        findsOneWidget,
+      );
+    },
+    skip: policy == null,
+  );
 
   for (final step in ['restore', 'start_sync']) {
     testWidgets('Matrix saved account retries $step without a new login', (

@@ -33,6 +33,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
   String? _error;
   MatrixClientService? _client;
   Object? _login;
+  Object? _selection;
   bool Function()? _savedCurrent;
   Object _account = Object();
   DialogRoute<dynamic>? _dialog;
@@ -40,6 +41,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
   void _bind() {
     _client = widget.controller.matrixClient;
     _login = _client?.sessionIncarnation;
+    _selection = _client?.selectionIdentity;
     // A failed restore has no active login. The stored account can still be
     // replaced on the same client, including by another device of this user.
     _savedCurrent = _login == null
@@ -50,6 +52,7 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
   bool get _sameAccount =>
       identical(widget.controller.matrixClient, _client) &&
       identical(_client?.sessionIncarnation, _login) &&
+      identical(_client?.selectionIdentity, _selection) &&
       (_savedCurrent?.call() ?? true);
 
   bool _current(Object account) =>
@@ -193,7 +196,10 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
     if (!current()) return;
     final userId =
         _client?.userId ??
-        widget.controller.matrixStatus?.userId ??
+        _client?.activePersonalLogin?.userId ??
+        (_client?.personalMatrixAccount == true
+            ? null
+            : widget.controller.matrixStatus?.userId) ??
         l10nOf(context).uiMatrixAccountD69140;
     Object? failure;
     await _run(account, () async {
@@ -420,7 +426,14 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _content(context),
+        if (_client?.switchingAccount == true)
+          const Text('Switching Matrix accounts…')
+        else ...[
+          _content(context),
+          if (_client case final client?)
+            if (client.canSwitchAccounts?.call() == true)
+              _accountPicker(context, client),
+        ],
         if (_error case final error?)
           Padding(
             padding: const EdgeInsets.only(top: 8),
@@ -428,6 +441,81 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
               error,
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
+          ),
+      ],
+    );
+  }
+
+  Widget _accountPicker(BuildContext context, MatrixClientService client) {
+    if (!client.supportsAccounts) {
+      return client.hasInactiveAccounts
+          ? const Text(
+              'Update the native Matrix client to open your other accounts.',
+            )
+          : const SizedBox.shrink();
+    }
+    final owner = client.selectionOwner;
+    final account = _account;
+    final main = client.primaryUserId;
+    final saved = client.personalAccounts;
+    final active = client.activePersonalLogin;
+    final adding = client.personalLoginPending;
+    final damaged = client.accountListDamaged;
+    if (owner == null && !damaged) return const SizedBox.shrink();
+    VoidCallback? select(Future<void> Function(Object) change) {
+      if (_busy || owner == null) return null;
+      return () => _run(account, () async {
+        if (identical(owner, client.selectionOwner)) await change(owner);
+      });
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(height: 32),
+        Text('Matrix accounts', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 4),
+        const Text(
+          'Only the selected account syncs. Additional accounts are saved in this vault and never used as Conest transports. The main account opens on restart or when leaving Matrix-only mode.',
+        ),
+        if (client.personalMatrixAccount)
+          ListTile(
+            key: const ValueKey('matrix-main-account'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.person_outline),
+            title: Text(main ?? 'Return to main sign-in'),
+            subtitle: main == null ? null : const Text('Main account'),
+            onTap: select((_) => client.leavePersonalAccount()),
+          ),
+        for (final entry in saved)
+          ListTile(
+            key: ObjectKey(entry),
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(
+              entry == active && client.signedIn
+                  ? Icons.check_circle_outline
+                  : Icons.person_outline,
+            ),
+            title: Text(entry.userId),
+            subtitle: Text('Device ${entry.deviceId} · ${entry.homeserver}'),
+            trailing: entry == active && !client.signedIn
+                ? const Icon(Icons.refresh)
+                : null,
+            selected: entry == active && client.signedIn,
+            onTap: entry == active && client.signedIn
+                ? null
+                : select((owner) => client.resumePersonalAccount(owner, entry)),
+          ),
+        if (damaged)
+          const Text(
+            'The saved Matrix account list could not be verified. Your saved logins were kept.',
+          )
+        else if (!adding && saved.length < 16)
+          OutlinedButton.icon(
+            key: const ValueKey('matrix-add-account'),
+            icon: const Icon(Icons.person_add_alt),
+            label: const Text('Add Matrix account'),
+            onPressed: select(client.addPersonalAccount),
           ),
       ],
     );
@@ -442,8 +530,10 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
       if (_error != null) setState(() => _error = null);
     }
 
-    final status = widget.controller.matrixStatus;
     final client = _client;
+    final status = client?.personalMatrixAccount == true
+        ? null
+        : widget.controller.matrixStatus;
     if (client == null && status == null) {
       return Text(l10nOf(context).uiTheMatrixClientIsNot01A5B4);
     }
@@ -554,6 +644,23 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         ],
       );
     }
+    if (client != null &&
+        client.personalMatrixAccount &&
+        (client.activePersonalLogin != null || client.userId != null)) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(client.activePersonalLogin?.userId ?? client.userId!),
+          const Text(
+            'This Matrix account could not be opened. Select an account below to retry, or sign out here.',
+          ),
+          TextButton(
+            onPressed: _busy ? null : () => _signOutOfMatrix(account),
+            child: Text(l10nOf(context).uiSignOutDC1649),
+          ),
+        ],
+      );
+    }
     final savedUser =
         client?.canRetryRestore == true && status != null && status.signedIn
         ? status.userId
@@ -564,7 +671,9 @@ class _MatrixAccountPanelState extends State<MatrixAccountPanel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            carrier
+            client?.personalLoginPending == true
+                ? 'Sign in to an additional Matrix account'
+                : carrier
                 ? l10nOf(context).uiMatrixFallbackAA082C
                 : l10nOf(context).uiMatrixAccountD69140,
             style: Theme.of(

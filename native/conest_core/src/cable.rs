@@ -127,9 +127,117 @@ pub fn proof_use(proof_us: i64, seen_us: i64, group: bool) -> ProofUse {
     }
 }
 
+/// A candidate has already been matched to a live, signed peer. Only an
+/// authenticated port on a listed interface can displace an existing file
+/// route. A peer-wide legacy hint cannot stand in for the interface reply.
+#[derive(Clone, Copy, Default)]
+pub struct FileCandidate {
+    pub listed: bool,
+    pub has_port: bool,
+    pub group: bool,
+    pub ipv4: bool,
+    pub binary: bool,
+    pub cooling: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct FilePlan {
+    pub select: bool,
+    pub renew: bool,
+}
+
+pub fn file_plan(
+    candidate: FileCandidate,
+    age_us: i64,
+    best_us: Option<i64>,
+    group_binary: bool,
+) -> FilePlan {
+    let proof = proof_use(age_us, 0, candidate.group);
+    let eligible = candidate.listed
+        && candidate.has_port
+        && (!group_binary || (candidate.group && candidate.ipv4 && candidate.binary));
+    FilePlan {
+        select: eligible
+            && proof.file
+            && (!group_binary || !candidate.cooling)
+            && best_us.is_none_or(|best| age_us < best),
+        // A temporary PUT failure must not stop re-proof of a connected cable.
+        renew: eligible && candidate.group && proof.renew,
+    }
+}
+
 #[cfg(test)]
 mod proof_tests {
     use super::*;
+
+    #[test]
+    fn binary_failover_requires_a_live_proof_and_ignores_beacon_order() {
+        let link = FileCandidate {
+            listed: true,
+            has_port: true,
+            group: true,
+            ipv4: true,
+            binary: true,
+            cooling: false,
+        };
+        assert!(file_plan(link, 2, Some(3), true).select);
+        assert!(!file_plan(link, 3, Some(3), true).select);
+        assert!(!file_plan(link, 4, Some(3), true).select);
+        for invalid in [
+            FileCandidate {
+                listed: false,
+                ..link
+            },
+            FileCandidate {
+                has_port: false,
+                ..link
+            },
+            FileCandidate {
+                group: false,
+                ..link
+            },
+            FileCandidate {
+                ipv4: false,
+                ..link
+            },
+            FileCandidate {
+                binary: false,
+                ..link
+            },
+            FileCandidate {
+                cooling: true,
+                ..link
+            },
+        ] {
+            assert!(!file_plan(invalid, 0, None, true).select);
+        }
+        let legacy = FileCandidate {
+            listed: true,
+            has_port: true,
+            ..FileCandidate::default()
+        };
+        assert!(file_plan(legacy, 0, None, false).select);
+        for age in [-1, FRESH_US + 1] {
+            assert_eq!(
+                file_plan(link, age, None, true),
+                FilePlan {
+                    select: false,
+                    renew: true
+                }
+            );
+        }
+        let resting = FileCandidate {
+            cooling: true,
+            ..link
+        };
+        assert_eq!(
+            file_plan(resting, FRESH_US, None, true),
+            FilePlan {
+                select: false,
+                renew: true
+            }
+        );
+    }
 
     #[test]
     fn a_beacon_cannot_replace_an_authenticated_group_reply() {

@@ -10,6 +10,11 @@ typedef _Probe = int Function(int, int, int, int);
 typedef _Outcome = int Function(int, int, int);
 typedef _Proof = int Function(int, int, int);
 
+extension type const CableFilePlan._(int bits) {
+  bool get select => bits & 1 != 0;
+  bool get renew => bits & 2 != 0;
+}
+
 extension type const CableProof._(int bits) {
   bool get route => bits & 1 != 0;
   bool get file => bits & 2 != 0;
@@ -20,22 +25,31 @@ extension type const CableProof._(int bits) {
 
 /// Host code owns sockets and proof lifetimes. No addresses cross the ABI.
 final class CablePolicy {
-  const CablePolicy._(this._probe, this._endpoint, this._outcome, this._proof);
+  const CablePolicy._(
+    this._probe,
+    this._endpoint,
+    this._outcome,
+    this._proof,
+    this._file,
+  );
 
   final _Probe _probe;
   final int Function(int) _endpoint;
   final _Outcome _outcome;
   final _Proof? _proof;
+  final _Proof? _file;
 
   static final _native = _load();
   static bool get isNative => _native != null;
   static bool get hasNativeProof => _native?._proof != null;
+  static bool get hasNativeFile => _native?._file != null;
 
   static CablePolicy? _load() {
     const probe = 'conest_cable_probe_v1';
     const endpoint = 'conest_cable_endpoint_v1';
     const outcome = 'conest_cable_outcome_v1';
     const proof = 'conest_cable_proof_v1';
+    const file = 'conest_cable_file_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary lib;
       try {
@@ -67,7 +81,21 @@ final class CablePolicy {
                 isLeaf: true,
               )
             : null,
+        lib.providesSymbol(file)
+            ? lib.lookupFunction<Int32 Function(Int64, Int64, Int32), _Proof>(
+                file,
+                isLeaf: true,
+              )
+            : null,
       );
+      final checkFile = policy._file;
+      if (checkFile != null &&
+          (checkFile(0, -1, 3) != 1 ||
+              checkFile(0, -1, 67) != 0 ||
+              checkFile(540000000, -1, 95) != 3 ||
+              checkFile(540000000, -1, 127) != 2)) {
+        throw StateError('Cable file ABI mismatch');
+      }
       final checkProof = policy._proof;
       if (checkProof != null &&
           (checkProof(0, 0, 1) != 15 ||
@@ -121,6 +149,44 @@ final class CablePolicy {
           (host && ageUs >= 0 && ageUs <= 3600000000 ? 8 : 0) |
           (!file || group && ageUs >= 540000000 ? 16 : 0),
     );
+  }
+
+  static CableFilePlan file({
+    required int ageUs,
+    required int bestUs,
+    required bool listed,
+    required bool hasPort,
+    required bool group,
+    required bool ipv4,
+    required bool binary,
+    required bool cooling,
+    required bool groupBinary,
+  }) {
+    final native = _native?._file;
+    if (native != null) {
+      final bits = native(
+        ageUs,
+        bestUs,
+        (listed ? 1 : 0) |
+            (hasPort ? 2 : 0) |
+            (group ? 4 : 0) |
+            (ipv4 ? 8 : 0) |
+            (binary ? 16 : 0) |
+            (cooling ? 32 : 0) |
+            (groupBinary ? 64 : 0),
+      );
+      if (bits < 0 || bits > 3) throw StateError('Invalid cable file plan');
+      return CableFilePlan._(bits);
+    }
+    if (!listed || !hasPort || (groupBinary && !(group && ipv4 && binary))) {
+      return const CableFilePlan._(0);
+    }
+    final uses = proof(ageUs, 0, group: group);
+    final select =
+        uses.file &&
+        (!groupBinary || !cooling) &&
+        (bestUs == -1 || ageUs < bestUs);
+    return CableFilePlan._((select ? 1 : 0) | (group && uses.renew ? 2 : 0));
   }
 
   static CableEndpoint endpoint({

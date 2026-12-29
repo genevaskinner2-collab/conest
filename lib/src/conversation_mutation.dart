@@ -3,6 +3,8 @@ import 'dart:ffi';
 
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+part 'conversation_ledger.dart';
+
 enum HistoryMutation { idle, copyAppend, shareAppend, replace, remove }
 
 enum HistoryArrival { supplied, existing, local }

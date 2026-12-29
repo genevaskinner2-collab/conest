@@ -90,7 +90,7 @@ extension _ConversationMarkRead on MessengerController {
           final ordered = journal(message);
           return (
             key: key(message, ordered),
-            arrival: message.outbound
+            arrival: message.outbound || message.legacyTransferControl
                 ? null
                 : message.arrivedAt.microsecondsSinceEpoch,
             sender: message.senderDeviceId,
@@ -122,6 +122,7 @@ extension _ConversationMarkRead on MessengerController {
     var at = readThroughMessageId == null && readThroughAt == null ? now : null;
     for (final message in readUpTo) {
       if (message.outbound ||
+          message.legacyTransferControl ||
           (currentReadAt != null &&
               !message.arrivedAt.isAfter(currentReadAt))) {
         continue;

@@ -248,3 +248,84 @@ pub extern "C" fn conest_direct_deletion_v1(flags: u8) -> i32 {
         Retire => 4,
     }
 }
+
+/// Low bits are the admission and overlay compaction flag. The upper
+/// bits count retired oldest entries after applying the observation.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_seen_observation_v1(
+    length: i64,
+    capacity: i64,
+    edits: i64,
+    flags: u8,
+) -> i64 {
+    use conest_core::history_index::{Observation::*, observe};
+    if flags & !3 != 0 {
+        return -1;
+    }
+    let (Ok(length), Ok(capacity), Ok(edits)) =
+        (length.try_into(), capacity.try_into(), edits.try_into())
+    else {
+        return -1;
+    };
+    let Some(change) = observe(length, capacity, edits, flags & 1 != 0, flags & 2 != 0) else {
+        return -1;
+    };
+    let action = match change.observation {
+        Duplicate => 0,
+        Insert => 1,
+        Refresh => 2,
+    };
+    action | (i64::from(change.compact) << 2) | (i64::from(change.expire) << 3)
+}
+
+#[test]
+fn observation_flags_are_bounded_and_do_not_mix_queues() {
+    assert_eq!(conest_seen_observation_v1(50, 50, 0, 0), 49);
+    assert_eq!(conest_seen_observation_v1(50, 50, 0, 2), 0);
+    assert_eq!(conest_seen_observation_v1(50, 50, 0, 1), 9);
+    assert_eq!(conest_seen_observation_v1(50, 50, 128, 3), 6);
+    assert_eq!(conest_seen_observation_v1(1, -1, 0, 1), -1);
+    assert_eq!(conest_seen_observation_v1(1, 1, 0, 4), -1);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_clock_v1(
+    event: u8,
+    previous: i64,
+    candidate: i64,
+    edge: i64,
+) -> i64 {
+    use conest_core::history_index::{ReadClock::*, adjust_clock};
+    let event = match event {
+        0 => RestoreMark,
+        1 => RestoreArrival,
+        2 => Import,
+        _ => return i64::MAX,
+    };
+    adjust_clock(event, previous, candidate, edge).unwrap_or(i64::MAX)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_history_control_v1(
+    flags: u16,
+    blocks: i64,
+    received: i64,
+    total: i64,
+) -> i32 {
+    if flags & !511 != 0 || (flags & 256 == 0 && (received != 0 || total != 0)) {
+        return -1;
+    }
+    let row = conest_core::history_index::LegacyControl {
+        direct: flags & 1 != 0,
+        paired: flags & 2 != 0,
+        own: flags & 4 != 0,
+        incoming: flags & 8 != 0,
+        seen: flags & 16 != 0,
+        plain: flags & 32 != 0,
+        legacy_file: flags & 64 != 0,
+        sending_file: flags & 128 != 0,
+        blocks,
+        progress: (flags & 256 != 0).then_some((received, total)),
+    };
+    i32::from(row.suppress())
+}

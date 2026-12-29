@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:conest/src/conversation_mutation.dart' show SeenLedger;
 import 'package:conest/src/models.dart';
 import 'package:conest/src/storage.dart';
 import 'package:conest/src/vault_envelope.dart';
@@ -158,12 +159,27 @@ void main() {
         await release.future;
       };
       rows.add(row(200, body: '🌍' * 5000));
-      final first = image('first');
+      final ledger = SeenLedger();
+      final first = image('first').copyWith(
+        seenEnvelopeIds: ledger.observe(['old'], 'first', 2),
+        seenMessageDigests: SeenLedger.recordDigest(
+          {'old': 'prior'}, 'first', 'proof-1', 2,
+        ),
+      );
       final firstText = jsonEncode(first.toJson());
       final one = store.save(first);
       await entered.future;
       rows.add(row(201, body: '🌍\n\u0000\ud800 "messages":[{}]'));
-      final second = image('second');
+      // A FIFO rollover and digest refresh while the first sparse image
+      // waits for the file must change neither that image nor its backup.
+      final second = image('second').copyWith(
+        seenEnvelopeIds: ledger.observe(first.seenEnvelopeIds, 'second', 2),
+        seenMessageDigests: SeenLedger.recordDigest(
+          first.seenMessageDigests, 'old', 'proof-2', 2,
+        ),
+      );
+      expect(second.seenEnvelopeIds, ['first', 'second']);
+      expect(second.seenMessageDigests.keys, ['first', 'old']);
       final secondText = jsonEncode(second.toJson());
       final two = store.save(second);
       rows[0] = row(0, body: 'changed after both calls');

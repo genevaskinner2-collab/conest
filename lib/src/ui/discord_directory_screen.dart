@@ -31,8 +31,8 @@ Widget? discordDirectoryHome(
   );
 }
 
-/// One directory shortcut in the shared list. A guild is not a conversation
-/// and its approximate online count is never an unread count.
+/// The directory and explicit favorites share this login's lifetime.
+/// Server shortcuts are local. They carry no unread count or message date.
 List<NetworkChat> discordDirectoryEntries(
   MessengerController controller, {
   bool Function()? ownerCurrent,
@@ -61,6 +61,34 @@ List<NetworkChat> discordDirectoryEntries(
     }
   }
 
+  NetworkChat shortcut(DiscordFavorites favorites, DiscordGuild guild) {
+    bool current() =>
+        selected() &&
+        identical(directory, account.directory) &&
+        identical(account.favorites, favorites);
+    return NetworkChat(
+      network: 'discord',
+      id: 'favorite-${directory.userId}-${guild.id}',
+      title: 'Discord favorite',
+      preview: guild.name,
+      session: owner,
+      current: current,
+      messages: () => [guild.name, guild.id],
+      open: (context) => Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => _DirectoryScreen(
+            controller,
+            account,
+            owner,
+            selected: current,
+            view: view,
+            initial: guild,
+          ),
+        ),
+      ),
+    );
+  }
+
   return [
     NetworkChat(
       network: 'discord',
@@ -82,6 +110,9 @@ List<NetworkChat> discordDirectoryEntries(
         ),
       ),
     ),
+    if (account.favorites case final favorites?)
+      for (final guild in favorites.ordered.take(favorites.ids.length))
+        shortcut(favorites, guild),
   ];
 }
 
@@ -451,10 +482,12 @@ class _DirectoryScreen extends StatefulWidget {
     this.owner, {
     super.key,
     this.settings,
+    this.initial,
     this.selected,
     this.view,
   });
   final Widget Function()? settings;
+  final DiscordGuild? initial;
   final bool Function()? selected;
   final ValueNotifier<Object>? view;
   final MessengerController controller;
@@ -477,6 +510,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   void initState() {
     super.initState();
     _retired = widget.selected?.call() == false;
+    _selected = widget.initial;
     widget.view?.addListener(_retire);
   }
 
@@ -491,6 +525,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
 
   String _search = '';
   bool _managed = false;
+  bool _favoritesOnly = false;
   DiscordPrivilege? _privilege;
   bool _switching = false;
   DiscordGuild? _selected;
@@ -695,7 +730,7 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
       final guild = _selected;
       final root = guild == null && _page == _DirectoryPage.servers;
       return PopScope(
-        canPop: root,
+        canPop: root || widget.initial != null,
         onPopInvokedWithResult: (popped, result) {
           if (!popped && !root) _back();
         },
@@ -706,7 +741,9 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
               _DirectoryPage.links => 'Linked accounts',
               _DirectoryPage.servers => guild?.name ?? 'Discord',
             }, overflow: TextOverflow.ellipsis),
-            leading: root ? null : BackButton(onPressed: _back),
+            leading: root || widget.initial != null
+                ? null
+                : BackButton(onPressed: _back),
             actions: [
               if (root &&
                   widget.settings != null &&
@@ -781,9 +818,11 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
   );
 
   Widget _list(DiscordDirectory data) {
-    final rows = data.guilds
+    final favorites = widget.account.favorites;
+    final rows = (favorites?.ordered ?? data.guilds)
         .where(
           (g) =>
+              (!_favoritesOnly || favorites?.contains(g) == true) &&
               (!_managed || g.role != DiscordRole.member) &&
               (_privilege == null || g.privileges.contains(_privilege)) &&
               g.matches(_search),
@@ -822,6 +861,15 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
+                  if (favorites != null &&
+                      (favorites.ids.isNotEmpty || _favoritesOnly))
+                    FilterChip(
+                      key: const ValueKey('discord-oauth-favorites'),
+                      label: const Text('Favorites'),
+                      selected: _favoritesOnly,
+                      onSelected: (value) =>
+                          setState(() => _favoritesOnly = value),
+                    ),
                   FilterChip(
                     label: const Text('Servers I manage'),
                     selected: _managed,
@@ -882,7 +930,32 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           ),
           title: Text(guild.name, overflow: TextOverflow.ellipsis),
           subtitle: Text(_caption(guild)),
-          trailing: const Icon(Icons.chevron_right),
+          trailing: favorites == null
+              ? const Icon(Icons.chevron_right)
+              : IconButton(
+                  key: ValueKey('discord-favorite-${guild.id}'),
+                  tooltip: favorites.contains(guild)
+                      ? 'Remove from favorites'
+                      : 'Add to favorites',
+                  isSelected: favorites.contains(guild),
+                  icon: const Icon(Icons.star_outline),
+                  selectedIcon: const Icon(Icons.star),
+                  onPressed: widget.account.busy
+                      ? null
+                      : () {
+                          if (!_visible ||
+                              _selected != null ||
+                              _page != _DirectoryPage.servers) {
+                            return;
+                          }
+                          widget.account.setFavorite(
+                            widget.owner,
+                            favorites,
+                            guild,
+                            !favorites.contains(guild),
+                          );
+                        },
+                ),
           onTap: widget.account.busy ? null : () => _details(data, guild),
         );
       },
@@ -1170,6 +1243,19 @@ class _DirectoryScreenState extends State<_DirectoryScreen> {
           Text('Created · ${date(created.toLocal())}'),
         if (guild.verified) const Text('Verified server'),
         if (guild.community) const Text('Community server'),
+        if (membership == null && widget.initial != null)
+          OutlinedButton(
+            key: const ValueKey('discord-load-membership'),
+            onPressed: widget.account.busy
+                ? null
+                : () {
+                    final current = widget.account.directory;
+                    if (current != null && current.guilds.contains(guild)) {
+                      _details(current, guild);
+                    }
+                  },
+            child: const Text('Load my membership'),
+          ),
         if (membership != null) ...[
           const Divider(height: 32),
           Text('My membership', style: Theme.of(context).textTheme.titleMedium),

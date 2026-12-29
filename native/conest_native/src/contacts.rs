@@ -121,6 +121,45 @@ pub extern "C" fn conest_contact_page_v2(
     result
 }
 
+/// A nonnegative delay grants one eligibility check, never a handoff.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_contact_wake_v1(
+    now: i64,
+    request: i64,
+    receipt: i64,
+    offset: i64,
+    pending: i64,
+    mutations: i64,
+) -> i64 {
+    let Ok(offset) = u16::try_from(offset) else {
+        return -1;
+    };
+    if !matches!(pending, 0 | 1) || !matches!(mutations, 0 | 1) {
+        return -1;
+    }
+    conest_core::contacts::wake_after_ms(
+        now,
+        request,
+        receipt,
+        offset,
+        pending == 1,
+        mutations == 1,
+    )
+    .unwrap_or(-1)
+}
+
+#[test]
+fn wake_rejects_malformed_or_completed_ranges() {
+    let wake = conest_contact_wake_v1;
+    assert_eq!(wake(100, 8, 10, 20, 0, 0), 17_999_910);
+    assert_eq!(wake(100, 8, 10, 20, 1, 0), -1);
+    assert_eq!(wake(100, 8, 10, 0, 0, 0), -1);
+    assert_eq!(wake(100, 8, 10, 65556, 0, 0), -1);
+    assert_eq!(wake(100, 8, 10, 20, 2, 0), -1);
+    assert_eq!(wake(100, 8, 10, 20, 0, -1), -1);
+    assert_eq!(wake(36_000_000, 18_000_000, 0, 4100, 1, 1), 0);
+}
+
 /// The sole missing timestamp sentinel is -1. Negative return values
 /// have no usable cursor. All six arguments fit in registers on 64-bit.
 #[unsafe(no_mangle)]

@@ -283,3 +283,21 @@ pub extern "C" fn conest_group_access_v1(flags: u8) -> i32 {
         GroupAccess::Gateway => 3,
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_parked_admission_v1(
+    bytes: i64,
+    age_us: i64,
+    replays: i64,
+    sender_bytes: i64,
+    total_bytes: i64,
+) -> i32 {
+    use conest_core::receipts::{ParkedAction, parked_action};
+    match parked_action(bytes, age_us, replays, sender_bytes, total_bytes) {
+        Some(ParkedAction::Retain) => 0,
+        Some(ParkedAction::Retire) => 1,
+        Some(ParkedAction::SenderFull) => 2,
+        Some(ParkedAction::QueueFull) => 3,
+        None => -1,
+    }
+}

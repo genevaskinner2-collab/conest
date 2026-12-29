@@ -463,8 +463,33 @@ class RouteStriper<R> {
       // Even if hedging is disabled, a late LAN may release relay fallback.
       noteLate(route);
       final backup = routes[i + 1];
-      final probe = probing || unmeasured(backup);
-      if (!hedgesAllowed() || !mayHedge(bytes, probing: probe)) {
+      var probe = probing || unmeasured(backup);
+      Duration? plan({required bool rechecked}) {
+        final state = _state(backup);
+        final until = state.restingUntil;
+        final wait = until?.difference(_now()).inMicroseconds ?? 0;
+        return BlockSchedule.backup(
+          remainingUs: wait > 0 ? wait : 0,
+          permitted: hedgesAllowed() && mayHedge(bytes, probing: probe),
+          busy: state.inFlight > 0,
+          failedProbe:
+              until != null && identical(until, state.failedProbeUntil),
+          rechecked: rechecked,
+        );
+      }
+
+      var delay = plan(rechecked: false);
+      if (!current()) return primary;
+      if (delay != null && delay > Duration.zero) {
+        final result = await _waitForPrimary(primary, delay);
+        if (result == true) return true;
+        if (result == false) continue;
+        if (!current()) return primary;
+        probe = probing || unmeasured(backup);
+        delay = plan(rechecked: true);
+        if (!current()) return primary;
+      }
+      if (delay == null) {
         if (await primary) return true;
         continue;
       }

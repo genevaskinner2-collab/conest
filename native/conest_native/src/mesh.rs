@@ -158,9 +158,60 @@ pub extern "C" fn conest_mesh_turn_v2(
     .unwrap_or(-1)
 }
 
+/// Simulate a bounded batch without changing the caller's live budget.
+/// Only relative times and token credit cross the boundary.
+///
+/// # Safety
+/// `slots` must be a writable, aligned array of `quota` i64 values
+/// exclusively owned by the caller for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_mesh_window_v1(
+    slots: *mut i64,
+    quota: usize,
+    frames: usize,
+    gap: i64,
+    elapsed: i64,
+    tokens: f64,
+    rest: i64,
+    window: i64,
+    burst: i64,
+) -> i64 {
+    use conest_core::mesh::{FrameWindow, MAX_PROJECTION};
+    if slots.is_null() || !slots.is_aligned() || !(1..=MAX_PROJECTION).contains(&quota) {
+        return -1;
+    }
+    // SAFETY: the caller owns this bounded scratch array for this call.
+    let releases = unsafe { std::slice::from_raw_parts_mut(slots, quota) };
+    FrameWindow {
+        gap,
+        elapsed,
+        tokens,
+        rest,
+        window,
+        burst,
+    }
+    .wait(releases, frames)
+    .unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_needs_bounded_ordered_relative_expiries() {
+        let mut slots = [0_i64, 40, 50];
+        let call = |ptr, len, count| unsafe {
+            conest_mesh_window_v1(ptr, len, count, 10, 0, 0.5, 0, 60, 2)
+        };
+        assert_eq!(call(std::ptr::null_mut(), 3, 1), -1);
+        assert_eq!(call(slots.as_mut_ptr(), 0, 1), -1);
+        assert_eq!(call(slots.as_mut_ptr(), 4097, 1), -1);
+        assert_eq!(call(slots.as_mut_ptr(), 3, 4097), -1);
+        assert_eq!(slots, [0, 40, 50]);
+        assert_eq!(call(slots.as_mut_ptr(), 3, 4), 65);
+        assert_eq!(slots, [125, 100, 110]);
+    }
 
     #[test]
     fn session_uses_only_one_live_carrier_and_known_facts() {

@@ -5,6 +5,43 @@ import 'package:conest/src/models.dart' show HeldEnvelope;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('partial contact repair requires matching receipts and rate debits', () {
+    final expected = Platform.environment['CONEST_CONTACT_WAKE_NATIVE'];
+    if (expected != null) expect(ContactCore.nativeWake, expected == '1');
+    const window = 5 * Duration.millisecondsPerHour;
+    Duration? next(
+      Object? offset,
+      Object? ask,
+      Object? page, {
+      int now = window + 100,
+      bool pending = false,
+      bool mutations = false,
+    }) => ContactCore.wake(
+      now: now,
+      request: ask,
+      receipt: page,
+      offset: offset,
+      pending: pending,
+      mutations: mutations,
+    );
+    expect(next(20, 50, 100), Duration.zero);
+    expect(next(20, 50, 101), const Duration(milliseconds: 1));
+    expect(next(20, 50, 101, now: 100), isNull);
+    expect(next(20, 50, 49), isNull);
+    expect(next(20, 50, window + 50), isNull);
+    expect(next(20, 50, 100, pending: true), isNull);
+    expect(
+      next(20, window, 0, pending: true),
+      const Duration(milliseconds: window - 100),
+    );
+    expect(next(4100, 50, 100, mutations: true), Duration.zero);
+    for (final value in [null, '0', -1, 0, 1, 4100, 8192, 65556]) {
+      expect(next(value, 50, 100), isNull);
+    }
+    expect(next(20, '10', 100), isNull);
+    expect(next(20, 10, null), isNull);
+  });
+
   test('contact conflicts require an untouched draft and a live author', () {
     final expected = Platform.environment['CONEST_CONTACT_SOURCE_NATIVE'];
     if (expected != null) expect(ContactCore.nativeSource, expected == '1');

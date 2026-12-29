@@ -221,6 +221,72 @@ void main() {
   );
 
   testWidgets(
+    'favorite shortcuts open locally and retire on removal or account change',
+    (tester) async {
+      final controller = _Controller();
+      final accounts = controller.discord.accounts;
+      addTearDown(accounts.dispose);
+      addTearDown(controller.changes.dispose);
+      final account = accounts.current;
+      await account.connect(
+        clientId: '100000000000000001',
+        owner: account.selection,
+        acceptedRisk: true,
+        open: (_) async => throw StateError('unexpected browser request'),
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('Landing'))),
+      );
+      final context = tester.element(find.text('Landing'));
+      final source = DiscordChatSource(controller);
+      source.chats().single.open(context);
+      await tester.pumpAndSettle();
+      final star = find.byKey(const ValueKey('discord-favorite-54'));
+      if (!DiscordDirectory.features.favorites) {
+        expect(star, findsNothing);
+        expect(source.chats(), hasLength(1));
+        return;
+      }
+      await tester.ensureVisible(star);
+      await tester.tap(star);
+      await tester.pumpAndSettle();
+      expect(account.favorites!.ids, ['54']);
+      final filter = find.byKey(const ValueKey('discord-oauth-favorites'));
+      await tester.ensureVisible(filter);
+      await tester.tap(filter);
+      await tester.pumpAndSettle();
+      expect(find.text('Acacia'), findsNothing);
+      expect(find.text('Maple'), findsOneWidget);
+      Navigator.of(context).pop();
+      await tester.pumpAndSettle();
+      final shortcut = source.chats().last;
+      expect(shortcut.matches('maple'), isTrue);
+      expect(shortcut.matches('acacia'), isFalse);
+      expect(shortcut.preview, 'Maple');
+      expect(shortcut.unread, 0);
+      shortcut.open(context);
+      await tester.pumpAndSettle();
+      expect(find.text('My membership'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('discord-load-membership')));
+      await tester.pumpAndSettle();
+      expect(find.text('My membership'), findsOneWidget);
+      final guild = account.directory!.guilds.last;
+      account.setFavorite(account.selection, account.favorites!, guild, false);
+      await tester.pumpAndSettle();
+      expect(shortcut.preview, isEmpty);
+      expect(find.text('This account is no longer available.'), findsOneWidget);
+      account.setFavorite(account.selection, account.favorites!, guild, true);
+      expect(shortcut.matches('maple'), isFalse);
+      final fresh = source.chats().last;
+      expect(fresh.matches('maple'), isTrue);
+      accounts.add(account.selection);
+      expect(fresh.preview, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !DiscordDirectory.available,
+  );
+
+  testWidgets(
     'standalone Discord opens the directory and resets search on a quick account switch',
     (tester) async {
       final controller = _Controller();

@@ -369,6 +369,22 @@ void _groupAccountsControllerTests() {
         offset = const Duration(hours: 25);
         t.alice.parkSiblingEnvelopeForTesting(from('dev-unknown', 'late'));
         expect(t.alice.parkedSiblingEnvelopesForTesting, hasLength(1));
+
+        // Three of these frames fit when counting code units. Only the
+        // latest two fit once the multibyte header is charged correctly.
+        final sender = '界' * 80;
+        for (var i = 0; i < 3; i++) {
+          final id = 'byte-$i';
+          final pad = 43600 - jsonEncode(from(sender, id).toJson()).length;
+          expect(
+            t.alice.parkSiblingEnvelopeForTesting(from(sender, id, pad: pad)),
+            isTrue,
+          );
+        }
+        final pending = t.alice.parkedSiblingEnvelopesForTesting;
+        expect(pending, hasLength(2));
+        expect(pending.first.envelopeJson, contains('"byte-1"'));
+        expect(pending.last.envelopeJson, contains('"byte-2"'));
       },
     );
 
@@ -422,11 +438,132 @@ void _groupAccountsControllerTests() {
         );
         t.alice.parkSiblingEnvelopeForTesting(parked('first'));
         t.alice.replaySiblingParkedForTesting(t.groupId);
+        // A save during the first dispatch must still retain its frame.
+        expect(t.alice.parkedSiblingEnvelopesForTesting, hasLength(1));
         // Parked while the first replay is running: its call returns early.
         t.alice.parkSiblingEnvelopeForTesting(parked('second'));
         t.alice.replaySiblingParkedForTesting(t.groupId);
         await t.alice.settleSiblingReplaysForTesting();
         expect(t.alice.parkedSiblingEnvelopesForTesting, isEmpty);
+      },
+    );
+
+    test(
+      'M29 startup replays admitted parked frames after reopening the vault',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final vault = _MemoryVaultStore();
+        final t = await joinedPhone(ownerWrites: false, aliceVault: vault);
+        final owner = t.alice;
+        final sender = t.carol.identity!;
+        await owner.flushPendingChanges();
+        for (final id in [sender.deviceId, 'not-admitted']) {
+          owner.parkSiblingEnvelopeForTesting(
+            RelayEnvelope(
+              kind: 'group_message',
+              messageId: 'wait-$id',
+              conversationId: t.groupId,
+              senderAccountId: sender.accountId,
+              senderDeviceId: id,
+              recipientDeviceId: owner.identity!.deviceId,
+              createdAt: DateTime.now().toUtc(),
+            ),
+          );
+        }
+        final parked = owner.parkedSiblingEnvelopesForTesting;
+        expect(parked, hasLength(2));
+        await vault.save(
+          (await vault.load()).copyWith(parkedSiblingEnvelopes: parked),
+        );
+        await owner.initialize();
+        await owner.settleSiblingReplaysForTesting();
+        expect(
+          owner.parkedSiblingEnvelopesForTesting.single.senderDeviceId,
+          'not-admitted',
+        );
+      },
+    );
+
+    test(
+      'M29 a newer signed revocation supersedes a busy announcement',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(
+          ownerWrites: false,
+          deputyDelay: const Duration(days: 1),
+        );
+        final bob = t.bob;
+        final phone = t.phone.identity!.deviceId;
+        final version = bob.accountDevices!.version;
+        await _waitForIroh(
+          () => !bob.announcingDeviceListForTesting(t.groupId),
+        );
+        final delivered = <(String, AccountDeviceList)>[];
+        await bob.announceDeviceListForTesting(t.groupId, (to, payload) async {
+          final list = AccountDeviceList.fromJson(
+            (payload['lists'] as List).single,
+          )!;
+          delivered.add((to, list));
+          if (delivered.length == 1) await bob.revokeAccountDevice(phone);
+        });
+        expect(delivered.first.$2.version, version);
+        expect(
+          delivered.skip(1).map((entry) => entry.$1),
+          unorderedEquals([
+            t.alice.identity!.deviceId,
+            t.carol.identity!.deviceId,
+          ]),
+        );
+        for (final (_, list) in delivered.skip(1)) {
+          expect(list.version, version + 1);
+          expect(list.revoked.containsKey(phone), isTrue);
+        }
+      },
+    );
+
+    test(
+      'M29 a retired announcement cannot continue or release a new one',
+      timeout: const Timeout(Duration(minutes: 3)),
+      () async {
+        final t = await joinedPhone(ownerWrites: false);
+        final bob = t.bob;
+        final id = t.groupId;
+        await bob.flushPendingChanges();
+        await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+        final entered = Completer<void>();
+        final finish = Completer<void>();
+        final next = Completer<void>();
+        final release = Completer<void>();
+        var attempts = 0;
+        final old = bob.announceDeviceListForTesting(id, (_, _) async {
+          if (++attempts == 1) {
+            entered.complete();
+            await finish.future;
+          }
+        });
+        try {
+          await entered.future.timeout(const Duration(seconds: 5));
+          await bob.initialize();
+          await _waitForIroh(() => !bob.announcingDeviceListForTesting(id));
+          final replacement = bob.announceDeviceListForTesting(id, (
+            _,
+            _,
+          ) async {
+            if (!next.isCompleted) next.complete();
+            await release.future;
+          });
+          await next.future.timeout(const Duration(seconds: 5));
+          finish.complete();
+          await old;
+          expect(attempts, 1);
+          expect(bob.announcingDeviceListForTesting(id), isTrue);
+          release.complete();
+          await replacement;
+          expect(bob.announcingDeviceListForTesting(id), isFalse);
+        } finally {
+          if (!finish.isCompleted) finish.complete();
+          if (!release.isCompleted) release.complete();
+        }
       },
     );
 

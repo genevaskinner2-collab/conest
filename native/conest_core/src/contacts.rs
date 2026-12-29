@@ -206,6 +206,62 @@ const WINDOW_MS: i64 = 5 * 60 * 60 * 1000;
 const CONTACTS: u16 = 4096;
 const PAGE: u16 = 20;
 
+/// Resume a nonterminal contact page without manufacturing a first pull.
+/// A committed page has a matching receipt. An interrupted subsequent pull
+/// has a newer debit and must observe another complete window.
+pub fn wake_after_ms(
+    now: i64,
+    request: i64,
+    receipt: i64,
+    offset: u16,
+    pending: bool,
+    mutations: bool,
+) -> Option<i64> {
+    let limit = if mutations { CONTACTS * 2 } else { CONTACTS };
+    if request < 0
+        || receipt < 0
+        || request > now
+        || receipt > now
+        || offset == 0
+        || offset >= limit
+        || !offset.is_multiple_of(PAGE)
+    {
+        return None;
+    }
+    let at = if pending {
+        if request - receipt < WINDOW_MS {
+            return None;
+        }
+        request
+    } else {
+        if receipt < request || receipt - request >= WINDOW_MS {
+            return None;
+        }
+        receipt
+    };
+    Some((WINDOW_MS - (now - at)).max(0))
+}
+
+#[test]
+fn wake_only_after_coherent_partial_pages() {
+    let w = WINDOW_MS;
+    let next = |now, ask, reply| wake_after_ms(now, ask, reply, 20, false, false);
+    assert_eq!(next(12, 4, 10), Some(w - 2));
+    assert_eq!(next(w + 10, 4, 10), Some(0));
+    assert_eq!(next(i64::MAX, 0, 0), Some(0));
+    assert_eq!(next(12, 11, 10), None);
+    assert_eq!(next(12, 4, 13), None);
+    assert_eq!(next(w, 0, w), None);
+    let interrupted = |request| wake_after_ms(w + 20, request, 10, 20, true, true);
+    assert_eq!(interrupted(w + 9), None);
+    assert_eq!(interrupted(w + 10), Some(w - 10));
+    assert_eq!(interrupted(w + 21), None);
+    for offset in [0, 10, 4100, 8180, 8200, u16::MAX] {
+        assert_eq!(wake_after_ms(10, 8, 9, offset, false, false), None);
+    }
+    assert_eq!(wake_after_ms(10, 8, 9, 8180, false, true), Some(w - 1));
+}
+
 /// A clock correction cannot reopen a ticket before its issue time, or
 /// refund consumption. Only a genuinely absent debit is immediately due.
 pub fn cursor(

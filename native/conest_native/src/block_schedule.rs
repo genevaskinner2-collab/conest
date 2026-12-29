@@ -95,6 +95,39 @@ pub extern "C" fn conest_block_route_v2(
     .map_or(-1, i64::from)
 }
 
+/// -1 waits for the primary, 0 starts the hedge. Positive microseconds
+/// request one delayed recheck while the primary can still complete.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_block_backup_v1(flags: i64, remaining_us: i64) -> i64 {
+    use conest_core::block_schedule::{Backup, backup};
+    if flags & !15 != 0 || remaining_us < 0 {
+        return -1;
+    }
+    match backup(
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        flags & 8 != 0,
+        remaining_us as u64,
+    ) {
+        Backup::AwaitPrimary => -1,
+        Backup::Hedge => 0,
+        Backup::Recheck(us) => us as i64,
+    }
+}
+
+#[test]
+fn busy_backup_deadline_and_retirement() {
+    use conest_block_backup_v1 as backup;
+    assert_eq!(backup(1, 200), 0);
+    assert_eq!(backup(3, 200), 200);
+    assert_eq!(backup(5, 200), 200);
+    assert_eq!(backup(13, 200), -1);
+    assert_eq!(backup(13, 0), 0);
+    assert_eq!(backup(16, 0), -1);
+    assert_eq!(backup(1, -1), -1);
+}
+
 /// LAN usable, resting, late, then the transfer's probe was spent. Age
 /// is microseconds since a proven delivery, or -1 for no recent clock.
 #[unsafe(no_mangle)]

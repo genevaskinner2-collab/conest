@@ -216,6 +216,23 @@ _Cursor? _loadFinish() {
   return select;
 }
 
+_Cursor? _loadWake() {
+  const name = 'conest_contact_wake_v1';
+  final library = _contacts;
+  if (library == null || !library.providesSymbol(name)) return null;
+  final select = library.lookupFunction<_CursorNative, _Cursor>(
+    name,
+    isLeaf: true,
+  );
+  if (select(100, 8, 10, 20, 0, 0) != 17999910 ||
+      select(100, 8, 10, 20, 1, 0) != -1 ||
+      select(100, 8, 10, 0, 0, 0) != -1 ||
+      select(36000000, 18000000, 0, 4100, 1, 1) != 0) {
+    throw StateError('Contact wake ABI mismatch');
+  }
+  return select;
+}
+
 _Cursor? _loadCursor() {
   const symbol = 'conest_contact_cursor_v1';
   final library = _contacts;
@@ -531,6 +548,55 @@ class ContactCore {
 
   static final _Page? _native = _load();
   static bool get isNative => _native != null;
+  static final _wake = _loadWake();
+  static bool get nativeWake => _wake != null;
+
+  /// Only a completed nonterminal page or an interrupted continuation
+  /// has both timestamps. Never infer a first-page grant from a timer.
+  static Duration? wake({
+    required int now,
+    required Object? request,
+    required Object? receipt,
+    required Object? offset,
+    required bool pending,
+    required bool mutations,
+  }) {
+    if (request is! int || receipt is! int || offset is! int) return null;
+    const window = 5 * Duration.millisecondsPerHour;
+    final native = _wake;
+    if (native != null) {
+      final delay = native(
+        now,
+        request,
+        receipt,
+        offset,
+        pending ? 1 : 0,
+        mutations ? 1 : 0,
+      );
+      if (delay == -1) return null;
+      if (delay < 0 || delay > window) {
+        throw StateError('Invalid contact wake delay');
+      }
+      return Duration(milliseconds: delay);
+    }
+    if (request < 0 ||
+        receipt < 0 ||
+        request > now ||
+        receipt > now ||
+        offset <= 0 ||
+        offset >= (mutations ? 8192 : 4096) ||
+        offset % 20 != 0) {
+      return null;
+    }
+    if (pending
+        ? request - receipt < window
+        : receipt < request || receipt - request >= window) {
+      return null;
+    }
+    final age = now - (pending ? request : receipt);
+    return age >= window ? Duration.zero : Duration(milliseconds: window - age);
+  }
+
   static final _Cursor? _cursor = _loadCursor();
   static bool get nativeCursor => _cursor != null;
 

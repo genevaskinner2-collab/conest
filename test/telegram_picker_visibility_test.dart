@@ -146,6 +146,37 @@ void main() {
   }
 
   testWidgets(
+    'M30 More opens the provider reaction picker for exactly one message',
+    (tester) async {
+      await startChat(tester);
+      final bubble = find.byKey(const ValueKey('telegram-message-1'));
+      await tester.longPressAt(tester.getTopLeft(bubble) + const Offset(4, 4));
+      await tester.pumpAndSettle();
+      expect(
+        engine.requests.where(
+          (r) => r['@type'] == 'getMessageAvailableReactions',
+        ),
+        isEmpty,
+      );
+      await tester.tap(find.byKey(const ValueKey('telegram-more-reactions')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('telegram-option-🔥')));
+      await tester.pumpAndSettle();
+      final selected = engine.requests.singleWhere(
+        (r) => r['@type'] == 'addMessageReaction',
+      );
+      expect(selected['chat_id'], 10);
+      expect(selected['message_id'], 1);
+      expect(selected['reaction_type'], {
+        '@type': 'reactionTypeEmoji',
+        'emoji': '🔥',
+      });
+      expect(client.messagesOf(10).single.myReactions, {'🔥'});
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'M30 chat menu opens current pins without advancing live receipts',
     (tester) async {
       await startChat(tester);

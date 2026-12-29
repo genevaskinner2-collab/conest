@@ -452,6 +452,70 @@ fn server_index<'a>(
     Some(ids)
 }
 
+pub enum FavoriteEdit<'a> {
+    Open,
+    Refresh,
+    Set { guild: &'a str, enabled: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FavoriteServers {
+    /// Indexes into the supplied directory, favorites first.
+    pub order: Vec<usize>,
+    pub count: usize,
+}
+
+/// Keep local favorites in the order chosen by this user. A refresh
+/// can remove a guild from view, but a favorite never grants membership
+/// or introduces a server absent from the current directory.
+pub fn favorite_servers(
+    expected: &str,
+    owner: &str,
+    guilds: &[&str],
+    favorites: &[&str],
+    edit: FavoriteEdit<'_>,
+) -> Option<FavoriteServers> {
+    if expected != owner || guilds.len() > MAX_GUILDS || favorites.len() > MAX_GUILDS {
+        return None;
+    }
+    snowflake(owner)?;
+    let mut available = HashMap::with_capacity(guilds.len());
+    for (i, &id) in guilds.iter().enumerate() {
+        snowflake(id)?;
+        if available.insert(id, i).is_some() {
+            return None;
+        }
+    }
+    let mut seen = HashSet::with_capacity(favorites.len());
+    let mut order = Vec::with_capacity(guilds.len());
+    for &id in favorites {
+        snowflake(id)?;
+        if !seen.insert(id) {
+            return None;
+        }
+        match available.get(id) {
+            Some(&i) => order.push(i),
+            None if matches!(edit, FavoriteEdit::Refresh) => (),
+            None => return None,
+        }
+    }
+    if let FavoriteEdit::Set { guild, enabled } = edit {
+        let &i = available.get(guild)?;
+        if enabled && seen.insert(guild) {
+            order.insert(0, i);
+        } else if !enabled && seen.remove(guild) {
+            order.retain(|&index| index != i);
+        }
+    }
+    let count = order.len();
+    for (index, &id) in guilds.iter().enumerate() {
+        if !seen.contains(id) {
+            order.push(index);
+        }
+    }
+    Some(FavoriteServers { order, count })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ServerChanges {
     pub added: Vec<usize>,
@@ -959,6 +1023,69 @@ mod tests {
         assert!(saved_servers("2", "3", 100, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 0, vec![row()]).is_none());
         assert!(saved_servers("2", "2", 100, vec![row(), row()]).is_none());
+    }
+
+    #[test]
+    fn favorites_follow_one_account_across_refresh_and_keep_natural_order() {
+        use FavoriteEdit::*;
+        let rows = ["10", "20", "30", "40"];
+        let favorites = ["30", "20"];
+        let apply = |edit| favorite_servers("1", "1", &rows, &favorites, edit).unwrap();
+        assert_eq!(
+            apply(Open),
+            FavoriteServers {
+                order: vec![2, 1, 0, 3],
+                count: 2
+            }
+        );
+        assert_eq!(
+            apply(Set {
+                guild: "40",
+                enabled: true
+            })
+            .order,
+            [3, 2, 1, 0]
+        );
+        assert_eq!(
+            apply(Set {
+                guild: "30",
+                enabled: false
+            })
+            .order,
+            [1, 0, 2, 3]
+        );
+        assert_eq!(
+            apply(Set {
+                guild: "20",
+                enabled: true
+            }),
+            apply(Open)
+        );
+        assert_eq!(
+            favorite_servers("1", "1", &["40", "20"], &favorites, Refresh),
+            Some(FavoriteServers {
+                order: vec![1, 0],
+                count: 1
+            })
+        );
+        assert!(favorite_servers("1", "1", &rows[..2], &favorites, Open).is_none());
+        assert!(favorite_servers("1", "2", &rows, &favorites, Refresh).is_none());
+        assert!(favorite_servers("1", "1", &rows, &["10", "10"], Refresh).is_none());
+        assert!(favorite_servers("1", "1", &rows, &["01"], Refresh).is_none());
+        assert!(
+            favorite_servers(
+                "1",
+                "1",
+                &rows,
+                &favorites,
+                Set {
+                    guild: "2",
+                    enabled: true
+                }
+            )
+            .is_none()
+        );
+        assert!(favorite_servers("1", "1", &["10", "10"], &[], Open).is_none());
     }
 
     #[test]

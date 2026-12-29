@@ -13,6 +13,7 @@ final class DiscordFeatures {
   bool get sharing => _features.contains('sharing');
   bool get offline => _features.contains('offline');
   bool get changes => offline && _features.contains('changes');
+  bool get favorites => _features.contains('favorites');
   bool get browser => _features.contains('browser');
   bool get authorization => _features.contains('authorization');
   bool get appearance => _features.contains('appearance');

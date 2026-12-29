@@ -1066,7 +1066,16 @@ void _cableLinkControllerTests() {
     test(
       'group-only peers prove cable delivery without exchanging invites',
       () async {
-        await rig(bobAnswers: false, pair: false);
+        final aliceLan = _InProcessLanDirectChannel(host: '169.254.10.1');
+        final bobLan = _InProcessLanDirectChannel(host: '169.254.20.2');
+        addTearDown(aliceLan.stop);
+        addTearDown(bobLan.stop);
+        await rig(
+          bobAnswers: false,
+          pair: false,
+          aliceChannel: aliceLan,
+          bobChannel: bobLan,
+        );
         await bothCablesListed();
         final owner = await _createController(
           relayClient: relay,
@@ -1137,7 +1146,80 @@ void _cableLinkControllerTests() {
         expect(exchanged.where((e) => e.kind == 'route_update'), isEmpty);
         expect(alice.contacts.any((c) => c.deviceId == bobId), isFalse);
         expect(leaksLinkLocal(savedState()), isFalse);
+
+        // Bob answers a second challenge through his relay, but only
+        // his first address has a working binary attachment listener.
+        const second = '169.254.20.3';
+        bobInterfaces.interfaces.add(
+          RawInterface(name: 'usb0', index: 9, addresses: [second]),
+        );
+        await b.onLinksChanged();
+        expect(b.ownV4Addresses, contains(second));
+        relay.reachableAddresses!['$second:${bob.identity!.localRelayPort}'] =
+            bobId;
+        expect(
+          a.observeBeacon(
+            deviceId: bobId,
+            address: second,
+            relayPort: bob.identity!.localRelayPort,
+            ifIndex: 7,
+          ),
+          isTrue,
+        );
+        await _waitForIroh(() {
+          unawaited(bob.pollNow());
+          unawaited(alice.pollNow());
+          return a.groupFileEndpoint(bobId)?.host == second;
+        }, reason: 'second binary cable proof');
+        expect(b.groupFileEndpoint(aliceId)?.host, aliceHost.address);
+        await owner.updateAutomaticDownloads(
+          owner.defaultAutomaticDownloads.withLimit(
+            DownloadCategory.file,
+            0,
+            group: true,
+          ),
+        );
+        final aliceEndpoint = alice.identity!.irohEndpointId!;
+        final bobEndpoint = bob.identity!.irohEndpointId!;
+        iroh.blockedPairs.addAll([
+          (aliceEndpoint, bobEndpoint),
+          (bobEndpoint, aliceEndpoint),
+        ]);
+        final attempts = <String, int>{};
+        aliceLan.beforeBlockPut = (block) async {
+          attempts.update(block.attachmentId, (n) => n + 1, ifAbsent: () => 1);
+        };
+        final dir = _tempDirRemovedAfterTest('conest-group-cable-');
+        final content = Uint8List(129 * 1024)..last = 123;
+        final file = await File(
+          '${dir.path}/cable.bin',
+        ).writeAsBytes(content);
+        bob.beginDebugFileTimingCapture();
+        final eventId = await alice.publishGroupFile(
+          groupId: group.groupId,
+          path: file.path,
+          fileName: 'cable.bin',
+          mimeType: 'application/octet-stream',
+        );
+        await _waitForIroh(
+          () {
+            unawaited(bob.pollNow());
+            unawaited(alice.pollNow());
+            return bob.groupFileSession(eventId)?.download.state ==
+                GroupFileDownloadState.complete;
+          },
+          reason: 'group file over the surviving cable',
+          timeout: const Duration(seconds: 20),
+        );
+        expect(await File(bob.groupFilePathFor(eventId)!).readAsBytes(), content);
+        final pieces = bob.groupFileSession(eventId)!.manifest.pieceHashes.length;
+        expect(bob.debugGroupFileDataRoute(eventId, pieces), 'lanDirect');
+        expect(attempts.values, contains(2));
+        expect(attempts.values, everyElement(lessThanOrEqualTo(2)));
+        expect(alice.contacts.any((c) => c.deviceId == bobId), isFalse);
+        expect(leaksLinkLocal(savedState()), isFalse);
         await alice.leaveGroup(group.groupId);
+        expect(a.groupFileEndpoint(bobId), isNull);
         expect(a.candidateRoutes(bobId), isEmpty);
         expect(a.freshHostsFor(bobId), isEmpty);
         expect(

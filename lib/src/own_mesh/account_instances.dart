@@ -905,7 +905,7 @@ extension PrivateHolderPreferences on MessengerController {
         final kind = entry.key;
         final (name, address, watched, selected) = entry.value;
         final active = session(kind);
-        if (selected != connection(kind) ||
+        if (!sameHolderConnection(selected, connection(kind)) ||
             name != _holderAccountName(kind) ||
             address != live.carrierAddress(kind) ||
             (watched == null

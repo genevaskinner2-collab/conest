@@ -125,6 +125,39 @@ pub unsafe extern "C" fn conest_telegram_dialogs_v1(
     }
 }
 
+/// Select available standard emoji using login-local indices.
+///
+/// # Safety
+/// Caller provides disjoint aligned arrays of 2 * rows initialized input
+/// words and rows initialized writable output words, exclusively for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_reactions_v1(
+    input: *const u16,
+    rows: usize,
+    can_add: u8,
+    out: *mut u16,
+) -> i32 {
+    if rows == 0
+        || rows > 288
+        || can_add > 1
+        || input.is_null()
+        || out.is_null()
+        || !input.is_aligned()
+        || !out.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: count bounded above and buffers valid by caller contract.
+    unsafe {
+        conest_core::telegram::reactions(
+            std::slice::from_raw_parts(input.cast::<[u16; 2]>(), rows),
+            can_add == 1,
+            std::slice::from_raw_parts_mut(out, rows),
+        )
+        .map_or(-1, |n| n as i32)
+    }
+}
+
 /// Reconcile a send result and a possible early delivery update.
 #[unsafe(no_mangle)]
 pub extern "C" fn conest_telegram_delivery_v1(
@@ -632,9 +665,46 @@ pub unsafe extern "C" fn conest_telegram_rules_v1(
     }
 }
 
+/// Approve a bounded viewing copy. The extension is ASCII without a dot.
+///
+/// # Safety
+/// Caller provides a readable extension of len bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn conest_telegram_document_v1(
+    extension: *const u8,
+    len: usize,
+    bytes: i64,
+    occupied: i64,
+    count: i64,
+    free: i64,
+) -> u8 {
+    if extension.is_null() || !(2..=4).contains(&len) {
+        return 0;
+    }
+    // SAFETY: bounded length and caller-provided readable bytes.
+    let suffix = unsafe { std::slice::from_raw_parts(extension, len) };
+    u8::from(conest_core::telegram::document(
+        suffix, bytes, occupied, count, free,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_extensions_are_bounded_before_reading() {
+        // SAFETY: out-of-range lengths and nulls reject without dereference.
+        unsafe {
+            let input = b"opus".as_ptr();
+            assert_eq!(conest_telegram_document_v1(input, 4, 1, 0, 0, i64::MAX), 1);
+            assert_eq!(conest_telegram_document_v1(input, 5, 1, 0, 0, i64::MAX), 0);
+            assert_eq!(
+                conest_telegram_document_v1(std::ptr::null(), 3, 1, 0, 0, i64::MAX),
+                0
+            );
+        }
+    }
 
     #[test]
     fn cursor_distinguishes_empty_filtered_pages_and_repeated_history() {

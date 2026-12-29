@@ -378,3 +378,108 @@ mod policy_tests {
         );
     }
 }
+
+/// The same microsecond clock is used for both reasons to leave cold mode.
+/// An ordinary check includes a retry pass and takes priority on a tie.
+pub fn next_cold_wake(
+    check: Option<i64>,
+    retry: Option<i64>,
+    last_wake: i64,
+    spacing: i64,
+    retry_round: u32,
+) -> Option<i64> {
+    let Some(requested) = retry else { return check };
+    let multiplier = (1_i64 << retry_round.min(5)).min(30);
+    let earliest = last_wake.saturating_add(spacing.max(0).saturating_mul(multiplier));
+    let due = requested.max(earliest);
+    Some(check.map_or(due, |at| at.min(due)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColdPolicy {
+    Idle,
+    AlwaysOn,
+    Off,
+    Exempt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColdAction {
+    Keep,
+    Start,
+    Stop,
+    Recheck(i64),
+}
+
+/// A live hold outranks idleness, never an explicit refusal. An in-use
+/// route gets a bounded grace period, including the final short interval.
+impl ColdPolicy {
+    pub fn reconcile(
+        self,
+        up: bool,
+        held: bool,
+        in_use: bool,
+        age: i64,
+        cap: i64,
+        step: i64,
+    ) -> ColdAction {
+        use ColdAction::*;
+        match self {
+            Self::Exempt => Keep,
+            Self::Off => {
+                if up {
+                    Stop
+                } else {
+                    Keep
+                }
+            }
+            Self::AlwaysOn => {
+                if up {
+                    Keep
+                } else {
+                    Start
+                }
+            }
+            Self::Idle if held => {
+                if up {
+                    Keep
+                } else {
+                    Start
+                }
+            }
+            Self::Idle if !up => Keep,
+            Self::Idle if in_use && age < cap && step > 0 => Recheck(step.min(cap - age)),
+            Self::Idle => Stop,
+        }
+    }
+}
+
+#[cfg(test)]
+mod cold_tests {
+    use super::*;
+    #[test]
+    fn wake_cadence_respects_pending_work_and_regular_checks() {
+        assert_eq!(next_cold_wake(None, None, 100, 60, 0), None);
+        assert_eq!(next_cold_wake(Some(170), Some(90), 100, 60, 0), Some(160));
+        assert_eq!(next_cold_wake(Some(170), Some(90), 100, 60, 1), Some(170));
+        assert_eq!(next_cold_wake(None, Some(99), 100, 60, 99), Some(1900));
+        assert_eq!(next_cold_wake(None, Some(2200), 100, 60, 5), Some(2200));
+        assert_eq!(
+            next_cold_wake(None, Some(0), i64::MAX - 1, i64::MAX, 7),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn existing_transfers_get_bounded_grace_but_cannot_override_off() {
+        use ColdAction::*;
+        use ColdPolicy::*;
+        assert_eq!(Idle.reconcile(true, false, true, 95, 100, 10), Recheck(5));
+        assert_eq!(Idle.reconcile(true, false, true, 100, 100, 10), Stop);
+        assert_eq!(Idle.reconcile(false, false, true, 0, 100, 10), Keep);
+        assert_eq!(Idle.reconcile(false, true, false, 0, 100, 10), Start);
+        assert_eq!(Off.reconcile(true, true, true, 0, 100, 10), Stop);
+        assert_eq!(Exempt.reconcile(true, false, false, 0, 0, 0), Keep);
+        assert_eq!(AlwaysOn.reconcile(false, false, false, 0, 0, 0), Start);
+    }
+}

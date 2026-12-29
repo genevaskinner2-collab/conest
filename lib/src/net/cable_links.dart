@@ -236,24 +236,28 @@ class CableLinks {
       now.difference(seen ?? entry.seenAt).inMicroseconds,
       group: group,
     );
-    if (active && group && plan.renew) {
-      final last = _renewalRequested[entry];
-      if (last == null ||
-          last.isAfter(now) ||
-          now.difference(last) >= _probeGap) {
-        _renewalRequested[entry] = now;
-        scheduleMicrotask(() {
-          if (!_disposed &&
-              _enabled() &&
-              identical(proof, entry.confirmedAt) &&
-              table.contains(entry) &&
-              _current(entry)) {
-            _probe(entry);
-          }
-        });
-      }
-    }
+    if (active && group && plan.renew) _requestRenewal(entry, now);
     return plan;
+  }
+
+  void _requestRenewal(LinkEntry entry, DateTime now) {
+    final last = _renewalRequested[entry];
+    if (last != null &&
+        !last.isAfter(now) &&
+        now.difference(last) < _probeGap) {
+      return;
+    }
+    final proof = entry.confirmedAt;
+    _renewalRequested[entry] = now;
+    scheduleMicrotask(() {
+      if (!_disposed &&
+          _enabled() &&
+          identical(proof, entry.confirmedAt) &&
+          table.contains(entry) &&
+          _current(entry)) {
+        _probe(entry);
+      }
+    });
   }
 
   final void Function(Datagram datagram, int ifIndex) _feedBeacon;
@@ -676,24 +680,36 @@ class CableLinks {
 
   LinkEntry? _fileEntry(String deviceId, {required bool groupBinary}) {
     if (_disposed || !_enabled() || table.isEmpty) return null;
+    final candidates = table.confirmedFor(deviceId);
+    if (candidates.isEmpty) return null;
+    // The synchronous snapshot has one authority and one timestamp.
+    // Avoid re-reading the group roster for every candidate address.
+    final contact = _isKnownDevice(deviceId);
+    final proof = contact ? null : groupAuthority?.call(deviceId);
+    if (!contact && proof == null) return null;
+    final now = _now();
     LinkEntry? best;
-    final now = groupBinary ? _now() : null;
-    for (final entry in table.confirmedFor(deviceId)) {
+    var bestUs = -1;
+    for (final entry in candidates) {
+      if (_groupProofs[entry] != proof) continue;
       final link = _links[entry.ifIndex];
-      if (link == null ||
-          !link.pingable ||
-          link.name != entry.ifName ||
-          _linkProofs[entry]?.direct == null ||
-          groupBinary &&
-              (!isGroupEntry(entry) ||
-                  entry.address.contains(':') ||
-                  _linkProofs[entry]?.binary != 1 ||
-                  _groupFiles[entry]?.demotedUntil?.isAfter(now!) == true) ||
-          filePortsFor(entry)?.direct == null) {
-        continue;
-      }
-      if (best == null || entry.confirmedAt!.isAfter(best.confirmedAt!)) {
+      final ports = _linkProofs[entry];
+      final ageUs = now.difference(entry.confirmedAt!).inMicroseconds;
+      final plan = CablePolicy.file(
+        ageUs: ageUs,
+        bestUs: bestUs,
+        listed: link != null && link.pingable && link.name == entry.ifName,
+        hasPort: ports?.direct != null,
+        group: proof != null,
+        ipv4: !entry.address.contains(':'),
+        binary: ports?.binary == 1,
+        cooling: _groupFiles[entry]?.demotedUntil?.isAfter(now) == true,
+        groupBinary: groupBinary,
+      );
+      if (plan.renew) _requestRenewal(entry, now);
+      if (plan.select) {
         best = entry;
+        bestUs = ageUs;
       }
     }
     return best;

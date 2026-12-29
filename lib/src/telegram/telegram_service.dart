@@ -155,6 +155,7 @@ class TelegramService extends ChangeNotifier {
   int _disabling = 0;
   int _stopping = 0;
   bool _switching = false;
+  bool get changingAccount => _switching || _disabling != 0;
   Object _selection = Object();
   _Sessions? _presented;
 
@@ -400,6 +401,8 @@ class TelegramService extends ChangeNotifier {
     _client?.retireSession();
     retireNotifications();
     retireBridgeBatches();
+    // Withdraw the previous account's controls while its engine closes.
+    if (!_disposed) notifyListeners();
     await _locked(() async {
       bool current() =>
           _currentProfile(profile) && enabled && saved.matches(readAccount());
@@ -637,12 +640,14 @@ class TelegramService extends ChangeNotifier {
     retireNotifications();
     _pausedLogin = null;
     retireBridgeBatches();
+    if (!_disposed) notifyListeners();
     _Sessions? next;
     try {
       onRetireBridge?.call();
       next = await _locked(() => _disable(profile, requested));
     } finally {
       _disabling--;
+      if (!_disposed && !changingAccount) notifyListeners();
     }
     if (next != null &&
         _currentProfile(profile) &&

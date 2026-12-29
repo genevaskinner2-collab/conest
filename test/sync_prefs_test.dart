@@ -38,6 +38,79 @@ void main() {
     expect(narrowed.allowed, isTrue);
   });
 
+  test('preset drafts require the same choices and settings consent', () {
+    const off = OwnDeviceSyncMode.independent;
+    const contacts = OwnDeviceSyncMode.contactsOnly;
+    const full = OwnDeviceSyncMode.full;
+    final independent = OwnDeviceSyncPrefs.forMode(off);
+    for (final preset in [contacts, full]) {
+      for (final share in [false, true]) {
+        final draft = independent.presetChoices(preset, shareSettings: share);
+        final review = independent.planCategories(
+          draft, preset: preset, shareSettings: share,
+        )!;
+        expect(review.allowed, isFalse);
+        expect(review.expanded.contains(SyncCategory.settings), share);
+        final accepted = independent.planCategories(
+          draft, preset: preset, shareSettings: share, confirmed: true,
+        )!;
+        expect(accepted.next.mode, preset);
+        expect(accepted.next.allows(SyncCategory.settings), share);
+        expect(accepted.next.allows(SyncCategory.saved), preset == full);
+        expect(accepted.next.allows(SyncCategory.contacts), isTrue);
+        expect(OwnDeviceSyncPrefs.fromJson(accepted.next.toWire()), accepted.next);
+        final changed = {...draft, SyncCategory.contacts: SyncAmount.off};
+        expect(independent.planCategories(
+          changed, preset: preset, shareSettings: share, confirmed: true,
+        ), isNull);
+      }
+    }
+    final before = OwnDeviceSyncPrefs.legacy;
+    final stop = before.presetChoices(off, shareSettings: false);
+    final plan = before.planCategories(stop, preset: off, shareSettings: false)!;
+    expect(plan.allowed, isTrue);
+    expect(plan.next, independent);
+  });
+
+  test('a category date edit rechecks all recent scopes before widening', () {
+    final before = OwnDeviceSyncPrefs.legacy
+        .withCategory(SyncCategory.media, SyncAmount.recent)
+        .withCategory(SyncCategory.files, SyncAmount.recent);
+    final narrow = before.planCategories(
+      const {},
+      days: 7,
+      shareSettings: false,
+    )!;
+    expect(narrow.allowed, isTrue);
+    expect(narrow.next.windowDays, 7);
+    expect(narrow.next.categories, before.categories);
+    const edits = {SyncCategory.media: SyncAmount.off};
+    final wider = narrow.next.planCategories(
+      edits,
+      days: 30,
+      shareSettings: false,
+    )!;
+    expect(wider.allowed, isFalse);
+    expect(wider.expanded, {SyncCategory.messages, SyncCategory.files});
+    final approved = narrow.next.planCategories(
+      edits,
+      days: 30,
+      confirmed: true,
+      shareSettings: false,
+    )!;
+    expect(approved.allowed, isTrue);
+    expect(approved.next.windowDays, 30);
+    expect(approved.next.amount(SyncCategory.saved), SyncAmount.all);
+    expect(approved.next.amount(SyncCategory.media), SyncAmount.off);
+    for (final invalid in [0, 8, 29, 90]) {
+      expect(before.planCategories({}, days: invalid, shareSettings: false), isNull);
+    }
+    final old = before.withWindowDays(90);
+    expect(old.planCategories({}, days: 90, shareSettings: false)!.next, same(old));
+    final off = OwnDeviceSyncPrefs.forMode(OwnDeviceSyncMode.independent);
+    expect(off.planCategories({}, days: 7, shareSettings: false)!.next, same(off));
+  });
+
   test('file scope distinguishes an explicit download from automatic bytes', () {
     final expected = Platform.environment['CONEST_SYNC_FILE_SCOPE_NATIVE'];
     if (expected != null) expect(SyncPolicyCore.hasNativeFileScope, expected == '1');

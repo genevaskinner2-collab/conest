@@ -468,6 +468,7 @@ extension OwnContactRepair on MessengerController {
   // Withdrawing permission retires requests and replies, including those
   // kept for replay after a session reset. Keep the durable rate debits.
   void _retireContactRepairs([String? peer]) {
+    _cancelContactWakes(peer);
     final prior = _snapshot.contactRepair;
     if (prior.isNotEmpty && (peer == null || prior.containsKey(peer))) {
       _snapshot = _snapshot.copyWith(contactRepair: {
@@ -597,6 +598,113 @@ extension OwnContactRepair on MessengerController {
         _sameRepairTurn(_snapshot.contactRepair[peer], next, serving: serving);
   }
 
+  void _cancelContactWakes([String? peer]) {
+    if (peer != null) {
+      _contactWakes.remove(peer)?.cancel();
+      return;
+    }
+    for (final timer in _contactWakes.values) {
+      timer.cancel();
+    }
+    _contactWakes.clear();
+  }
+
+  // A quiet link may have no further status event. Resume only a partial
+  // page, never start a fresh repair or retain the contact book in a timer.
+  ({int request, int receipt, int offset, String scope, String? binding,
+      String? ticket})? _partialRepair(String peer) {
+    final state = _snapshot.contactRepair[peer];
+    final offset = state?['offset'];
+    if (state == null || offset is! int || offset <= 0 ||
+        !conestActive || !_repairAllowed(peer)) {
+      return null;
+    }
+    final scope = state['scope'];
+    final request = state['requestAt'];
+    final receipt = state['receivedAt'];
+    final binding = state['binding'];
+    final ticket = state['ticket'];
+    if (scope is! String || scope != _historyScope(peer) ||
+        request is! int || receipt is! int ||
+        binding != _mutationBinding(peer) ||
+        (ticket != null && !_validTicket(ticket))) {
+      return null;
+    }
+    return (
+      request: request,
+      receipt: receipt,
+      offset: offset,
+      scope: scope,
+      binding: binding as String?,
+      ticket: ticket as String?,
+    );
+  }
+
+  void _refreshContactWakes({bool restored = false}) {
+    if (!_contactTrial ||
+        (_contactWakes.isEmpty && _snapshot.contactRepair.isEmpty)) {
+      return;
+    }
+    if (!conestActive || _historyInactive || _contactApprovalOwner == null ||
+        !_syncContactsAllowed || !_historySyncPermission.allowed) {
+      _cancelContactWakes();
+      return;
+    }
+    for (final peer in _contactWakes.keys.toList(growable: false)) {
+      if (_partialRepair(peer) == null) _cancelContactWakes(peer);
+    }
+    for (final peer in _snapshot.contactRepair.keys.take(maxAccountDevices)) {
+      if (!_contactWakes.containsKey(peer)) {
+        _armContactWake(peer, restored: restored);
+      }
+    }
+  }
+
+  void _armContactWake(String peer, {bool restored = false, int? sampled}) {
+    final profile = _contactApprovalOwner;
+    if (profile == null || _contactWakes.length >= maxAccountDevices ||
+        _contactWakes.containsKey(peer)) {
+      return;
+    }
+    final page = _partialRepair(peer);
+    // Live unanswered turns already have the normal outbox retry path.
+    // After reopening, allow one replacement once that ticket expired.
+    if (page == null || (page.ticket != null && !restored)) return;
+    Duration? delay(int now) => ContactCore.wake(
+      now: now,
+      request: page.request,
+      receipt: page.receipt,
+      offset: page.offset,
+      pending: page.ticket != null,
+      mutations: page.binding != null,
+    );
+    bool current() => identical(profile, _contactApprovalOwner) &&
+        _partialRepair(peer) == page &&
+        identical(profile, _contactApprovalOwner);
+    final wait = delay(sampled ?? _now().millisecondsSinceEpoch);
+    if (wait == null || !current()) return;
+    late final Timer timer;
+    timer = (contactWakeTimerForTesting ?? Timer.new)(wait, () {
+      if (!identical(_contactWakes[peer], timer)) return;
+      _contactWakes.remove(peer);
+      final now = _now().millisecondsSinceEpoch;
+      if (!current()) return;
+      final remaining = delay(now);
+      if (remaining == Duration.zero) {
+        // The normal pull path rechecks permissions and persists a new
+        // ticket before sending. The timer only decides when to try.
+        unawaited(_pullContacts(peer).catchError((Object _) {}));
+      } else if (remaining != null) {
+        _armContactWake(peer, restored: true, sampled: now);
+      }
+    });
+    if (!current() || _contactWakes.containsKey(peer)) {
+      timer.cancel();
+      return;
+    }
+    _contactWakes[peer] = timer;
+  }
+
   Future<void> _pullContacts(String peer) async {
     if (!conestActive || !_repairAllowed(peer)) return;
     final scope = _historyScope(peer);
@@ -625,6 +733,7 @@ extension OwnContactRepair on MessengerController {
     };
     final known = binding == null ? null : _knownPage(state, offset)?.stamp;
     if (!await _reserveContactTurn(peer, state, next)) return;
+    _cancelContactWakes(peer);
     _syncToOwnDevices({
       'type': _contactPull,
       'binding': ?binding,
@@ -1129,6 +1238,13 @@ extension OwnContactRepair on MessengerController {
         );
       },
     );
+    if (identical(owner, _contactApprovalOwner)) {
+      _cancelContactWakes(peer);
+      // The vault write may have run a lifecycle or clock callback.
+      // Begin the autonomous wait at the accepted receipt, never shorten
+      // it on an unconfirmed clock jump at the point of publication.
+      _armContactWake(peer, sampled: ms);
+    }
     if (changes.isNotEmpty && !_historyInactive) notifyListeners();
   }
 

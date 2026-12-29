@@ -11,6 +11,8 @@ library;
 
 import 'dart:async';
 
+import 'cold_policy.dart';
+
 /// What the user says about one transport while cold mode is on.
 /// Stored by name; new values are appended.
 enum ColdTransportMode {
@@ -130,6 +132,11 @@ class ColdMode {
   final Map<String, DateTime> _sleepAt = {};
   final Map<String, Future<void>> _busy = {};
   Timer? _timer;
+  int? _armedAt;
+  Object _generation = Object();
+  Future<void>? _refreshing;
+  bool _retrying = false;
+  int retryRound = 0;
   Duration? _interval;
   bool _active = false;
   bool _disposed = false;
@@ -142,14 +149,19 @@ class ColdMode {
   /// Something outside started every transport (the connectivity flags were
   /// applied): they count as up again, and cold ones are stopped next.
   void markAllUp() {
+    _clearHolds();
+    for (final handle in _handles.values) {
+      handle.up = true;
+    }
+  }
+
+  void _clearHolds() {
     for (final timer in _sleepTimers.values) {
       timer.cancel();
     }
     _sleepTimers.clear();
     _sleepAt.clear();
-    for (final handle in _handles.values) {
-      handle.up = true;
-    }
+    _deferredSince.clear();
   }
 
   /// When cold mode last looked for news (a timer, a refresh or leaving it).
@@ -171,27 +183,32 @@ class ColdMode {
   /// (with its state and its timers) and only gets the new way to start and
   /// stop.
   void setHandles(Iterable<ColdHandle> handles) {
+    if (_disposed) return;
     final next = {for (final handle in handles) handle.id: handle};
     for (final id in _handles.keys.toList()) {
       if (!next.containsKey(id)) {
-        _sleepTimers.remove(id)?.cancel();
-        _sleepAt.remove(id);
+        _clearHold(id);
         _handles.remove(id);
       }
     }
     for (final handle in next.values) {
       final old = _handles[handle.id];
-      if (old != null) {
+      if (old != null && old.exempt == handle.exempt) {
         old
           ..start = handle.start
-          ..stop = handle.stop
-          ..exempt = handle.exempt;
+          ..stop = handle.stop;
         continue;
       }
+      _clearHold(handle.id);
       _handles[handle.id] = handle;
-      // A transport that appeared while cold: it starts cold, too.
-      if (_active && handle.up) unawaited(_sleepNow(handle));
+      if (_active && !handle.exempt) unawaited(_reconcile(handle));
     }
+  }
+
+  void _clearHold(String id) {
+    _sleepTimers.remove(id)?.cancel();
+    _sleepAt.remove(id);
+    _deferredSince.remove(id);
   }
 
   /// Whether the transport [id] is stopped by cold mode now (and so must
@@ -208,209 +225,238 @@ class ColdMode {
     required bool active,
     required int wakeMinutes,
   }) async {
+    if (_disposed) return;
     final interval = wakeMinutes <= 0 ? null : wakeEvery(wakeMinutes);
-    if (active == _active && interval == _interval) {
-      if (active) await _applyModes();
-      return;
-    }
+    final entering = active && !_active;
+    final changed = _active != active || interval != _interval;
+    if (!active && !_active) return;
+    if (_active != active) _invalidateWake();
     _interval = interval;
-    if (!active) {
-      if (_active) {
-        _active = false;
-        _timer?.cancel();
-        _timer = null;
-        _checkAt = null;
-        for (final timer in _sleepTimers.values) {
-          timer.cancel();
-        }
-        _sleepTimers.clear();
-        _sleepAt.clear();
-        // Back to normal: everything runs again.
-        for (final handle in _handles.values.toList()) {
-          if (!handle.up) await _wakeNow(handle);
-        }
-        onChanged?.call();
-      }
-      return;
-    }
-    final entering = !_active;
-    _active = true;
+    _active = active;
     if (entering) {
-      _lastCheckedAt = _now();
-      _lastWakeAt = _now();
+      _lastCheckedAt = _lastWakeAt = _now();
     }
-    _checkAt = interval == null ? null : _now().add(interval);
-    await _applyModes();
-    _armTimer();
-    onChanged?.call();
-  }
-
-  /// Stops what is cold now and starts what is off or always on no more.
-  Future<void> _applyModes() async {
+    if (!active) _clearHolds();
+    if (changed) {
+      _checkAt = !active || interval == null ? null : _now().add(interval);
+    }
+    final generation = _generation;
     for (final handle in _handles.values.toList()) {
-      if (handle.exempt) continue;
-      switch (modeOf(handle.id)) {
-        case ColdTransportMode.alwaysOn:
-          _sleepTimers.remove(handle.id)?.cancel();
-          _sleepAt.remove(handle.id);
-          if (!handle.up) await _wakeNow(handle);
-        case ColdTransportMode.off:
-          _sleepTimers.remove(handle.id)?.cancel();
-          _sleepAt.remove(handle.id);
-          if (handle.up) await _sleepNow(handle);
-        case ColdTransportMode.cold:
-          // Left up while a wake or a send holds it.
-          if (handle.up && !_sleepTimers.containsKey(handle.id)) {
-            await _sleepNow(handle);
-          }
-      }
+      if (!identical(generation, _generation)) return;
+      await _reconcile(handle);
     }
+    if (!identical(generation, _generation)) return;
+    _armTimer();
+    if (changed) onChanged?.call();
   }
 
-  /// Sets the one timer: the next timed check, or sooner the time a retry
-  /// is due (never closer than [retryEvery] to the last wake).
-  void _armTimer() {
+  void _cancelTimer() {
     _timer?.cancel();
     _timer = null;
-    if (!_active || _disposed) {
-      _checkAt = null;
-      return;
-    }
+    _armedAt = null;
+  }
+
+  void _invalidateWake() {
+    _generation = Object();
+    _cancelTimer();
+    _refreshing = null;
+    _retrying = false;
+  }
+
+  /// Profile-owned timers and queued route decisions cannot be reused by
+  /// a replacement identity, even when it uses the same transport names.
+  void retire() {
+    _invalidateWake();
+    _clearHolds();
+    _handles.clear();
+    _lastWakeAt = _checkAt = _lastCheckedAt = null;
+    _active = false;
+    retryRound = 0;
+  }
+
+  void _armTimer() {
+    if (!_active || _disposed || _refreshing != null || _retrying) return;
     final now = _now();
-    var due = _checkAt;
-    final retry = retryDue?.call();
-    if (retry != null) {
-      final earliest = (_lastWakeAt ?? now).add(retryEvery);
-      final at = retry.isAfter(earliest) ? retry : earliest;
-      if (due == null || at.isBefore(due)) due = at;
-    }
+    final due = coldDeadline(
+      check: _checkAt,
+      retry: retryDue?.call(),
+      last: _lastWakeAt ?? now,
+      spacing: retryEvery,
+      round: retryRound,
+    );
+    if (due == _armedAt) return;
+    _cancelTimer();
     if (due == null) return;
-    final wait = due.difference(now);
+    _armedAt = due;
+    final wait = Duration(microseconds: due - now.microsecondsSinceEpoch);
+    final generation = _generation;
     _timer = Timer(wait.isNegative ? Duration.zero : wait, () {
-      _timer = null;
-      final check = _checkAt;
-      final checkDue = check != null && !_now().isBefore(check);
-      if (!checkDue && retryWake != null) {
-        _lastWakeAt = _now();
-        unawaited(
-          retryWake!().catchError((Object _) {}).whenComplete(_armTimer),
-        );
+      if (!identical(generation, _generation) || _armedAt != due) return;
+      _cancelTimer();
+      final now = _now();
+      if (now.microsecondsSinceEpoch < due) {
+        _armTimer();
         return;
+      }
+      final check = _checkAt;
+      if (check == null || check.isAfter(now)) {
+        if (retryDue?.call() == null) {
+          _armTimer();
+          return;
+        }
+        final retry = retryWake;
+        if (retry != null) {
+          _retrying = true;
+          _lastWakeAt = now;
+          unawaited(
+            Future.sync(retry).catchError((Object _) {}).whenComplete(() {
+              if (!identical(generation, _generation)) return;
+              _retrying = false;
+              _armTimer();
+            }),
+          );
+          return;
+        }
       }
       unawaited(refresh().catchError((Object _) {}));
     });
   }
 
-  /// Looks again when the next wake is due (something now awaits a retry).
-  void rearm() {
-    if (_active && !_disposed) _armTimer();
+  /// Something now awaits a retry or the last outstanding item settled.
+  void rearm() => _armTimer();
+
+  /// The timer and simultaneous user requests share a single fetch.
+  Future<void> refresh() {
+    if (_disposed) return Future.value();
+    final active = _refreshing;
+    if (active != null) return active;
+    _cancelTimer();
+    final generation = _generation;
+    final flight = Completer<void>();
+    _refreshing = flight.future;
+    _refresh(generation).then(flight.complete, onError: flight.completeError);
+    return flight.future;
   }
 
-  /// Wakes every cold transport, asks for news, and lets them go cold again
-  /// after [holdAfterWake]. A timer, a pull to refresh and a refresh button
-  /// all come here.
-  Future<void> refresh() async {
-    if (_disposed) return;
-    if (!_active) {
-      _lastCheckedAt = _now();
-      await fetch?.call();
-      onChanged?.call();
-      return;
-    }
-    _lastWakeAt = _now();
-    for (final handle in _handles.values.toList()) {
-      if (handle.exempt || modeOf(handle.id) != ColdTransportMode.cold) {
-        continue;
-      }
-      await _hold(handle, holdAfterWake);
-    }
+  Future<void> _refresh(Object generation) async {
+    bool current() => identical(generation, _generation);
     try {
-      await fetch?.call();
+      if (_active) {
+        _lastWakeAt = _now();
+        for (final handle in _handles.values.toList()) {
+          if (!current()) return;
+          await _hold(handle, holdAfterWake);
+        }
+      }
+      if (current()) await fetch?.call();
     } finally {
-      _lastCheckedAt = _now();
-      final interval = _interval;
-      _checkAt = interval == null ? null : _now().add(interval);
-      _armTimer();
-      onChanged?.call();
+      if (current()) {
+        _refreshing = null;
+        _lastCheckedAt = _now();
+        final interval = _interval;
+        _checkAt = !_active || interval == null ? null : _now().add(interval);
+        _armTimer();
+        onChanged?.call();
+      }
     }
   }
 
-  /// A message needs the transports [ids]: they start now (the ones that are
-  /// cold) and stay up for [lingerAfterSend].
   Future<void> wakeFor(Iterable<String> ids, {Duration? linger}) async {
     if (!_active || _disposed) return;
+    final generation = _generation;
     for (final id in ids) {
+      if (!identical(generation, _generation)) return;
       final handle = _handles[id];
-      if (handle == null ||
-          handle.exempt ||
-          modeOf(id) != ColdTransportMode.cold) {
-        continue;
+      if (handle != null) await _hold(handle, linger ?? lingerAfterSend);
+    }
+  }
+
+  ColdPolicy _policy(ColdHandle handle) {
+    if (handle.exempt) return ColdPolicy.exempt;
+    if (!_active) return ColdPolicy.alwaysOn;
+    return switch (modeOf(handle.id)) {
+      ColdTransportMode.alwaysOn => ColdPolicy.alwaysOn,
+      ColdTransportMode.cold => ColdPolicy.idle,
+      ColdTransportMode.off => ColdPolicy.off,
+    };
+  }
+
+  bool _current(ColdHandle handle) =>
+      !_disposed && identical(_handles[handle.id], handle);
+
+  Future<void> _hold(ColdHandle handle, Duration duration) async {
+    if (!_current(handle) || _policy(handle) != ColdPolicy.idle) return;
+    final id = handle.id;
+    _deferredSince.remove(id);
+    if (!handle.up || _busy.containsKey(id)) {
+      // A slow start cannot consume the send's entire reply window.
+      final generation = _generation;
+      _sleepTimers.remove(id)?.cancel();
+      _sleepAt.putIfAbsent(id, _now);
+      await _reconcile(handle);
+      if (!identical(generation, _generation) ||
+          !_current(handle) ||
+          !_sleepAt.containsKey(id)) {
+        return;
       }
-      await _hold(handle, linger ?? lingerAfterSend);
     }
-  }
-
-  /// Brings [handle] up if it is down, and keeps it up for [hold] (never
-  /// shortening a wait already running).
-  Future<void> _hold(ColdHandle handle, Duration hold) async {
-    final until = _now().add(hold);
-    final current = _sleepAt[handle.id];
+    final now = _now();
+    final current = _sleepAt[id];
+    final until = now.add(duration);
     if (current == null || until.isAfter(current)) {
-      _sleepAt[handle.id] = until;
-      _sleepTimers.remove(handle.id)?.cancel();
-      _sleepTimers[handle.id] = Timer(hold, () => _sleepWhenFree(handle));
+      _sleepAt[id] = until;
+      _schedule(handle, duration);
+    } else if (!_sleepTimers.containsKey(id)) {
+      _schedule(handle, current.difference(now));
     }
-    if (!handle.up) await _wakeNow(handle);
   }
 
-  /// Stops [handle] when its stay is over, unless it is in use; then it
-  /// looks again a little later.
-  void _sleepWhenFree(ColdHandle handle) {
-    _sleepTimers.remove(handle.id);
-    _sleepAt.remove(handle.id);
-    if (!_active ||
-        _disposed ||
-        _handles[handle.id] != handle ||
-        modeOf(handle.id) != ColdTransportMode.cold) {
-      return;
-    }
-    final since = _deferredSince.putIfAbsent(handle.id, _now);
-    final capped = _now().difference(since) >= maxDeferral;
-    if (!capped && (inUse?.call(handle.id) ?? false)) {
-      final until = _now().add(inUseRecheck);
-      _sleepAt[handle.id] = until;
-      _sleepTimers[handle.id] = Timer(
-        inUseRecheck,
-        () => _sleepWhenFree(handle),
-      );
-      return;
-    }
-    _deferredSince.remove(handle.id);
-    unawaited(_sleepNow(handle).catchError((Object _) {}));
+  void _schedule(ColdHandle handle, Duration delay) {
+    final id = handle.id;
+    _sleepTimers.remove(id)?.cancel();
+    _sleepTimers[id] = Timer(delay, () {
+      if (!_current(handle)) return;
+      _sleepTimers.remove(id);
+      _sleepAt.remove(id);
+      unawaited(_reconcile(handle));
+    });
   }
 
-  Future<void> _wakeNow(ColdHandle handle) => _serial(handle.id, () async {
-    if (handle.up) return;
-    handle.up = true; // Marked first: a failing start is retried later.
+  /// Re-read permissions and liveness after every earlier start or stop.
+  Future<void> _reconcile(ColdHandle handle) => _serial(handle.id, () async {
+    if (!_current(handle)) return;
+    final id = handle.id;
+    final policy = _policy(handle);
+    if (policy != ColdPolicy.idle) _clearHold(id);
+    final held = _sleepAt.containsKey(id);
+    final since = _deferredSince[id];
+    final canDefer = policy == ColdPolicy.idle && handle.up && !held;
+    final action = coldRoute(
+      policy,
+      up: handle.up,
+      held: held,
+      inUse: canDefer && (inUse?.call(id) ?? false),
+      age: since == null ? Duration.zero : _now().difference(since),
+      cap: maxDeferral,
+      step: inUseRecheck,
+    );
+    if (action > 0) {
+      _deferredSince.putIfAbsent(id, _now);
+      _schedule(handle, Duration(microseconds: action));
+      return;
+    }
+    if (action == coldKeep) return;
+    _deferredSince.remove(id);
+    // LAN and native starts consult isCold themselves.
+    handle.up = action == coldStart;
     try {
-      await handle.start();
+      await (handle.up ? handle.start() : handle.stop());
     } catch (error) {
+      if (!_current(handle)) return;
       handle.up = false;
-      onError?.call(handle.id, error);
+      onError?.call(id, error);
     }
-    onChanged?.call();
-  });
-
-  Future<void> _sleepNow(ColdHandle handle) => _serial(handle.id, () async {
-    if (!handle.up) return;
-    handle.up = false;
-    try {
-      await handle.stop();
-    } catch (error) {
-      // Counted as stopped: nothing more can be done about it here.
-      onError?.call(handle.id, error);
-    }
-    onChanged?.call();
+    if (_current(handle)) onChanged?.call();
   });
 
   /// One start or stop of a transport at a time.
@@ -425,10 +471,6 @@ class ColdMode {
 
   void dispose() {
     _disposed = true;
-    _timer?.cancel();
-    for (final timer in _sleepTimers.values) {
-      timer.cancel();
-    }
-    _sleepTimers.clear();
+    retire();
   }
 }

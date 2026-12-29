@@ -189,6 +189,19 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
         identical(turn, _turn) && _visible && editor.categoriesCurrent;
     final l = l10nOf(context);
     final choices = Map.of(editor.categories);
+    var preset = OwnDeviceSyncMode.custom;
+    final shortcuts = {
+      OwnDeviceSyncMode.full: l.contentRoutingEverything,
+      OwnDeviceSyncMode.contactsOnly: editor.sharesSettings
+          ? '${l.uiContactsB0DD61} · ${l.tabSettings}'
+          : l.uiContactsB0DD61,
+      OwnDeviceSyncMode.independent: l.autoMediaOff,
+    };
+    var days = editor.days;
+    bool canEditDays() =>
+        choices.containsValue(SyncAmount.recent) &&
+        choices[SyncCategory.contacts] != SyncAmount.recent &&
+        choices[SyncCategory.settings] != SyncAmount.recent;
     final labels = {
       SyncCategory.messages: l.contentClassText,
       SyncCategory.saved: l.uiSavedMessagesC0FA7E,
@@ -199,7 +212,7 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
     };
     String amount(SyncAmount option) => switch (option) {
       SyncAmount.off => l.autoMediaOff,
-      SyncAmount.recent => l.uiValueDaysEE919A(editor.days),
+      SyncAmount.recent => l.uiValueDaysEE919A(days),
       SyncAmount.all => l.circumventionAlways,
     };
     Set<SyncAmount> options(SyncCategory category) => {
@@ -224,6 +237,45 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final shortcut in shortcuts.entries)
+                        ActionChip(
+                          key: ValueKey('linked-preset-${shortcut.key.name}'),
+                          label: Text(shortcut.value),
+                          onPressed: () => update(() {
+                            preset = shortcut.key;
+                            choices.addAll(editor.presetChoices(preset));
+                          }),
+                        ),
+                    ],
+                  ),
+                  if (canEditDays())
+                    Row(
+                      children: [
+                        Expanded(child: Text(l.linkedHistory)),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: DropdownButton<int>(
+                            key: const ValueKey('linked-categories-days'),
+                            isExpanded: true,
+                            value: days,
+                            items: [
+                              for (final period in {7, 30, editor.days})
+                                DropdownMenuItem(
+                                  value: period,
+                                  child: Text(l.uiValueDaysEE919A(period)),
+                                ),
+                            ],
+                            onChanged: (value) {
+                              if (value != null) update(() => days = value);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                   for (final entry in labels.entries) ...[
                     if (entry.key == SyncCategory.media)
                       Padding(
@@ -251,7 +303,12 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
                             ],
                             onChanged: (value) {
                               if (value != null) {
-                                update(() => choices[entry.key] = value);
+                                update(() {
+                                  if (choices[entry.key] != value) {
+                                    preset = OwnDeviceSyncMode.custom;
+                                    choices[entry.key] = value;
+                                  }
+                                });
                               }
                             },
                           ),
@@ -274,6 +331,7 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
               FilledButton(
                 key: const ValueKey('linked-categories-save'),
                 onPressed:
+                    (canEditDays() && days != editor.days) ||
                     labels.keys.any(
                       (key) => editor.categories[key] != choices[key],
                     )
@@ -287,7 +345,9 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
       );
       if (save != true || !mounted || !active()) return;
       final reviewed = Map<SyncCategory, SyncAmount>.unmodifiable(choices);
-      final expanded = editor.expansions(reviewed);
+      final period = canEditDays() ? days : editor.days;
+      final reviewedPreset = preset;
+      final expanded = editor.expansions(reviewed, days: period);
       if (expanded == null) return;
       if (expanded.isNotEmpty) {
         final confirm = await showDialog<bool>(
@@ -319,6 +379,8 @@ class _LinkedHistoryControlsState extends State<LinkedHistoryControls> {
       try {
         await editor.saveCategories(
           reviewed,
+          days: period,
+          preset: reviewedPreset,
           confirmed: expanded.isNotEmpty,
           visible: active,
         );

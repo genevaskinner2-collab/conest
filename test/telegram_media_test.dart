@@ -47,7 +47,15 @@ class _Engine extends FakeTdEngine {
   }) async {
     if (request['@type'] == 'editMessageCaption') {
       requests.add(request);
-      return history[2]!.first;
+      final original = history[2]!.first;
+      return {
+        ...original,
+        'content': {
+          ...original['content'] as Map,
+          'caption': request['caption'],
+          'show_caption_above_media': request['show_caption_above_media'],
+        },
+      };
     }
     if (request['@type'] == 'sendMessage' && wrongChat) {
       requests.add(request);

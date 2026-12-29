@@ -1,5 +1,7 @@
 import 'dart:ffi';
 
+import 'package:ffi/ffi.dart';
+
 import '../native_library.dart' show conestNativeLibraryCandidates;
 
 typedef _NativeBudget =
@@ -24,6 +26,21 @@ typedef _BurstNative =
     );
 typedef _Burst = int Function(int, int, double, int, int, int, int, int, int);
 
+typedef _WindowNative =
+    Int64 Function(
+      Pointer<Int64>,
+      UintPtr,
+      UintPtr,
+      Int64,
+      Int64,
+      Double,
+      Int64,
+      Int64,
+      Int64,
+    );
+typedef _Window =
+    int Function(Pointer<Int64>, int, int, int, int, double, int, int, int);
+
 enum SessionCarrier { xmpp, matrix, email }
 
 /// Per-network account slots are opaque LRU ordinals. No address, login,
@@ -46,6 +63,8 @@ abstract final class MeshOwner {
 
   static bool get isSessionNative => _native?.session != null;
 
+  static bool get isWindowNative => _native?.window != null;
+
   static ({
     _Budget budget,
     _Owner owner,
@@ -53,6 +72,7 @@ abstract final class MeshOwner {
     _Turn? turn,
     _Burst? burst,
     _Owner? session,
+    _Window? window,
   })?
   _load() {
     const budgetName = 'conest_mesh_budget_v1';
@@ -138,6 +158,25 @@ abstract final class MeshOwner {
               session(4, 31) != -2)) {
         throw StateError('Carrier session ABI mismatch');
       }
+      const windowName = 'conest_mesh_window_v1';
+      final window = library.providesSymbol(windowName)
+          ? library.lookupFunction<_WindowNative, _Window>(windowName)
+          : null;
+      if (window != null) {
+        final slots = calloc<Int64>(3);
+        try {
+          slots[1] = 40;
+          slots[2] = 50;
+          if (window(slots, 3, 4, 10, 0, 0.5, 0, 60, 2) != 65 ||
+              slots[0] != 125 ||
+              slots[1] != 100 ||
+              slots[2] != 110) {
+            throw StateError('Rolling quota ABI mismatch');
+          }
+        } finally {
+          calloc.free(slots);
+        }
+      }
       return (
         budget: budget,
         owner: owner,
@@ -145,6 +184,7 @@ abstract final class MeshOwner {
         turn: turn,
         burst: burst,
         session: session,
+        window: window,
       );
     }
     return null;
@@ -182,6 +222,89 @@ abstract final class MeshOwner {
   }
 
   static const maxDelay = 0x7fffffffffffffff;
+
+  static const maxProjection = 4096;
+
+  /// Forecast a bounded batch of unit-cost turns. Each slot contains the
+  /// remaining wait before that quota unit is free. Reusing the earliest
+  /// slot puts its new release at the back of the rolling window.
+  static int windowWait({
+    required List<int> releases,
+    required int frames,
+    required int gap,
+    required int elapsed,
+    required double tokens,
+    required int rest,
+    required int window,
+    required int burst,
+  }) {
+    final quota = releases.length;
+    if (quota < 1 ||
+        quota > maxProjection ||
+        frames < 1 ||
+        frames > maxProjection) {
+      throw StateError('Invalid quota forecast size');
+    }
+    final plan = _native?.window;
+    if (plan != null) {
+      final slots = calloc<Int64>(quota);
+      try {
+        slots.asTypedList(quota).setAll(0, releases);
+        final delay = plan(
+          slots,
+          quota,
+          frames,
+          gap,
+          elapsed,
+          tokens,
+          rest,
+          window,
+          burst,
+        );
+        if (delay < 0) throw StateError('Invalid quota forecast');
+        return delay;
+      } finally {
+        calloc.free(slots);
+      }
+    }
+    if (gap < 0 ||
+        tokens < 0 ||
+        !tokens.isFinite ||
+        rest < 0 ||
+        window < 0 ||
+        burst < 1 ||
+        burst > 0xffffffff) {
+      throw StateError('Invalid quota forecast');
+    }
+    final slots = List<int>.of(releases, growable: false);
+    var previous = 0;
+    for (final delay in slots) {
+      if (delay < previous || delay > window) {
+        throw StateError('Invalid quota forecast');
+      }
+      previous = delay;
+    }
+    var at = rest;
+    var credit = 0.0;
+    if (rest == 0 && gap > 0) {
+      final refill = elapsed < 0 ? tokens : tokens + elapsed / gap;
+      credit = refill > burst ? burst.toDouble() : refill;
+    }
+    for (var index = 0; index < frames; index++) {
+      final slot = index % quota;
+      final ready = credit < 1 ? ((1 - credit) * gap).ceil() : 0;
+      if (ready > maxDelay - at) return maxDelay;
+      final issued = slots[slot] > at + ready ? slots[slot] : at + ready;
+      if (gap > 0) {
+        final refill = credit + (issued - at) / gap;
+        credit = (refill > burst ? burst.toDouble() : refill) - 1;
+        if (credit < 0) credit = 0;
+      }
+      at = issued;
+      slots[slot] = window > maxDelay - at ? maxDelay : at + window;
+    }
+    return at;
+  }
 
   /// Pure relative wait. Neither an estimate nor a failed queue replacement
   /// changes the bucket, provider wait, or rolling quota ledger.

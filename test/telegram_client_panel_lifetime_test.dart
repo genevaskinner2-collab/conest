@@ -339,8 +339,18 @@ void main() {
     final engine = _Engine(loggedIn: true);
     final owner = _Owner([engine]);
     await _show(tester, owner);
+    final original = owner.telegram.client!;
+    tester.widget<SwitchListTile>(control('client-switch')).onChanged!(false);
+    await tester.pumpAndSettle();
+    expect(confirm, findsOneWidget);
+    await tester.tap(control('account-cancel'));
+    await tester.pumpAndSettle();
+    expect(engine.calls, isNot(contains('logOut')));
+    expect(owner.telegram.client, same(original));
     for (var attempt = 1; attempt <= 2; attempt++) {
       tester.widget<SwitchListTile>(control('client-switch')).onChanged!(false);
+      await tester.pumpAndSettle();
+      await tester.tap(confirm);
       await tester.pumpAndSettle();
       expect(engine.calls.where((op) => op == 'logOut'), hasLength(attempt));
       expect(find.textContaining('sign-out failed'), findsOneWidget);
@@ -348,6 +358,31 @@ void main() {
       expect(owner.telegram.accounts, hasLength(1));
     }
   });
+
+  for (final action in ['add', '2', 'remove']) {
+    testWidgets('M30 changing a draft cancels account $action', (tester) async {
+      final engine = _Engine(loggedIn: true)..addChat(10, 'Chat');
+      final owner = _Owner([engine], multiple: true);
+      await _show(tester, owner);
+      final client = owner.telegram.client!;
+      final login = client.bridgeLogin!;
+      final draft = client.saveDraft(login, 10, 'Private text')!;
+      await tester.tap(control('account-$action'));
+      await tester.pumpAndSettle();
+      expect(find.text('Private text'), findsNothing);
+      expect(client.draftOf(10), same(draft));
+      final replacement = client.saveDraft(login, 10, 'Replacement')!;
+      await tester.tap(
+        action == 'remove' ? confirm : control('discard-before-switch'),
+      );
+      await tester.pumpAndSettle();
+      expect(owner.telegram.client, same(client));
+      expect(client.bridgeLogin, same(login));
+      expect(client.draftOf(10), same(replacement));
+      expect(engine.calls, isNot(contains('logOut')));
+      expect(engine.calls, isNot(contains('close')));
+    });
+  }
 
   testWidgets('M30 panel confirms removal only for the selected login', (
     tester,

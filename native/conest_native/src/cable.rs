@@ -1,5 +1,33 @@
 use conest_core::cable::{self, Endpoint, Probe};
 
+/// Age of the best proven candidate so far, or -1 before the first choice.
+#[unsafe(no_mangle)]
+pub extern "C" fn conest_cable_file_v1(age: i64, best: i64, flags: i32) -> i32 {
+    if best < -1 || !(0..=127).contains(&flags) {
+        return -1;
+    }
+    let candidate = cable::FileCandidate {
+        listed: flags & 1 != 0,
+        has_port: flags & 2 != 0,
+        group: flags & 4 != 0,
+        ipv4: flags & 8 != 0,
+        binary: flags & 16 != 0,
+        cooling: flags & 32 != 0,
+    };
+    let plan = cable::file_plan(candidate, age, (best >= 0).then_some(best), flags & 64 != 0);
+    i32::from(plan.select) | i32::from(plan.renew) << 1
+}
+
+#[test]
+fn cable_file_flags_and_ages() {
+    assert_eq!(conest_cable_file_v1(0, -1, 3), 1);
+    assert_eq!(conest_cable_file_v1(0, -1, 67), 0);
+    assert_eq!(conest_cable_file_v1(540_000_000, -1, 95), 3);
+    assert_eq!(conest_cable_file_v1(540_000_000, -1, 127), 2);
+    assert_eq!(conest_cable_file_v1(0, -2, 95), -1);
+    assert_eq!(conest_cable_file_v1(0, -1, 128), -1);
+}
+
 /// Relative ages in microseconds. The caller retains the interface,
 /// endpoint and group capability and checks their current ownership.
 #[unsafe(no_mangle)]

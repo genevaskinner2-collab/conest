@@ -38,6 +38,44 @@ void main() {
     turns.close();
   });
 
+  test(
+    'M45 quota projection checks its bounds and leaves the ledger intact',
+    () {
+      final mode = Platform.environment['CONEST_MESH_WINDOW_NATIVE'];
+      if (mode != null) expect(MeshOwner.isWindowNative, mode == '1');
+      int plan(List<int> releases, {int frames = 4, int gap = 10}) =>
+          MeshOwner.windowWait(
+            releases: releases,
+            frames: frames,
+            gap: gap,
+            elapsed: 0,
+            tokens: 0.5,
+            rest: 0,
+            window: 60,
+            burst: 2,
+          );
+      final ledger = [0, 40, 50];
+      expect(plan(ledger), 65);
+      expect(plan(ledger, gap: 0), 60);
+      expect(plan(ledger, gap: MeshOwner.maxDelay), MeshOwner.maxDelay);
+      expect(ledger, [0, 40, 50]);
+      for (final slots in <List<int>>[
+        [],
+        [-1],
+        [50, 20],
+        [61],
+        List.filled(MeshOwner.maxProjection + 1, 0),
+      ]) {
+        expect(() => plan(slots), throwsStateError);
+      }
+      expect(
+        () => plan(ledger, frames: MeshOwner.maxProjection + 1),
+        throwsStateError,
+      );
+      expect(() => plan(ledger, frames: 0), throwsStateError);
+    },
+  );
+
   test('M45 batch estimates honor fractional credit and named waits', () {
     final mode = Platform.environment['CONEST_MESH_BURST_NATIVE'];
     if (mode != null) expect(MeshOwner.isBurstNative, mode == '1');

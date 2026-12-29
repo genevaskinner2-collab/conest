@@ -685,6 +685,8 @@ class _FakeRelayClient extends RelayClient {
     return 'v1.fake.7.1000000.${DateTime.now().millisecondsSinceEpoch + 3600000}.mac';
   }
 
+  int? blobExpiryMs;
+
   @override
   Future<bool> putBlob({
     required String host,
@@ -708,6 +710,8 @@ class _FakeRelayClient extends RelayClient {
     // As on a real relay, a blob held already keeps its secret.
     blobSecrets.putIfAbsent(hash, () => secret);
     await afterBlobPut?.call();
+    final expiry = blobExpiryMs;
+    if (expiry != null) onExpiry?.call(expiry);
     return true;
   }
 
@@ -778,7 +782,13 @@ class _FakeRelayClient extends RelayClient {
     required String secret,
     Duration timeout = const Duration(seconds: 6),
     String? expectedIdentityPublicKeyBase64,
-  }) async => hashes.where((hash) => blobSecrets[hash] == secret).toSet();
+    bool Function()? stillAllowed,
+  }) async {
+    if (stillAllowed?.call() == false) {
+      throw StateError('Relay transfer cancelled.');
+    }
+    return hashes.where((hash) => blobSecrets[hash] == secret).toSet();
+  }
 
   _FakeRelayClient({
     Set<String>? failingHosts,

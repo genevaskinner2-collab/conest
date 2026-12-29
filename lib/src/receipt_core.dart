@@ -4,6 +4,7 @@ import 'dart:math' show min;
 import 'models.dart' show PendingAckDelivery, PendingAckKind;
 import 'native_library.dart' show conestNativeLibraryCandidates;
 
+export 'conversation_parked_plan.dart' show ParkedAction, parkedAction;
 export 'conversation_membership_plan.dart'
     show
         MembershipAction,

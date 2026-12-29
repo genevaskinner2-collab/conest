@@ -120,24 +120,52 @@ class OwnDeviceSyncPrefs {
     );
   }
 
-  /// Plan only a category edit. The implicit legacy choice survives a
-  /// no-op, including when a draft was changed and then changed back.
+  /// Build a draft from an explicit preset. A shortcut never opts into
+  /// sharing settings on a device where that choice is hidden. Independent
+  /// turns every category off without changing the separate sharing switch.
+  Map<SyncCategory, SyncAmount> presetChoices(
+    OwnDeviceSyncMode preset, {
+    required bool shareSettings,
+  }) {
+    if (preset == OwnDeviceSyncMode.custom) return categories;
+    final values = _preset(preset, windowDays, mobileData).categories;
+    if (shareSettings || preset == OwnDeviceSyncMode.independent) return values;
+    return Map.unmodifiable({
+      ...values,
+      SyncCategory.settings: amount(SyncCategory.settings),
+    });
+  }
+
+  /// Widening the shared period expands every retained recent category,
+  /// including those whose menu value did not change. Preserve implicit
+  /// legacy behavior when the final selection is unchanged.
   ({OwnDeviceSyncPrefs next, Set<SyncCategory> expanded, bool allowed})?
   planCategories(
     Map<SyncCategory, SyncAmount> choices, {
     required bool shareSettings,
     bool confirmed = false,
+    int? days,
+    OwnDeviceSyncMode preset = OwnDeviceSyncMode.custom,
   }) {
+    final period = days ?? windowDays;
+    if (period != windowDays && period != 7 && period != 30) return null;
+    final selected = {...categories, ...choices};
+    if (preset != OwnDeviceSyncMode.custom) {
+      final draft = presetChoices(preset, shareSettings: shareSettings);
+      if (draft.keys.any((key) => draft[key] != selected[key])) return null;
+    }
     final next = OwnDeviceSyncPrefs(
-      mode: OwnDeviceSyncMode.custom,
-      categories: {...categories, ...choices},
-      windowDays: windowDays,
+      mode: preset,
+      categories: selected,
+      windowDays: selected.containsValue(SyncAmount.recent)
+          ? period
+          : windowDays,
       mobileData: mobileData,
     );
     final bits = SyncPolicyCore.categoryEdit(
       _limits,
       next._limits,
-      windowDays,
+      next.windowDays,
       shareSettings: shareSettings,
       confirmed: confirmed,
     );

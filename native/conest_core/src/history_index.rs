@@ -597,3 +597,260 @@ mod deletion_tests {
         assert_eq!(row.plan(), Ignore);
     }
 }
+
+/// A repeated envelope never extends its replay window. An authenticated
+/// digest does move to the back, even when replacing an older copy of the
+/// same ID. The owner supplies a membership bit, never the ID or payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation {
+    Duplicate,
+    Insert,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LedgerChange {
+    pub observation: Observation,
+    pub expire: u32,
+    pub compact: bool,
+}
+
+pub fn observe(
+    length: u32,
+    capacity: u32,
+    edits: u32,
+    digest: bool,
+    known: bool,
+) -> Option<LedgerChange> {
+    use Observation::*;
+    if known && length == 0 || !digest && edits != 0 {
+        return None;
+    }
+    if known && !digest {
+        return Some(LedgerChange {
+            observation: Duplicate,
+            expire: 0,
+            compact: false,
+        });
+    }
+    let next = if known {
+        length
+    } else {
+        length.checked_add(1)?
+    };
+    // A seen window overflows in chunks. A digest cache has no slack:
+    // retiring an extra entry would unnecessarily discard an ACK proof.
+    let expire = if next <= capacity {
+        0
+    } else if digest {
+        next - capacity
+    } else {
+        next - (capacity - capacity / 10)
+    };
+    Some(LedgerChange {
+        observation: if known { Refresh } else { Insert },
+        expire,
+        // Large legacy inputs are normalized in one pass. Otherwise a
+        // small overlay contains just the touched records of the snapshot.
+        compact: digest && (edits >= 128 || expire > 1),
+    })
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::{Observation::*, observe};
+
+    #[test]
+    fn seen_duplicates_never_move_the_fifo_boundary() {
+        let plan = |length, known| observe(length, 50, 0, false, known).unwrap();
+        assert_eq!(plan(49, false).observation, Insert);
+        assert_eq!(plan(49, false).expire, 0);
+        assert_eq!(plan(50, true).observation, Duplicate);
+        assert_eq!(plan(50, true).expire, 0);
+        assert_eq!(plan(50, false).expire, 6);
+        assert_eq!(plan(70, false).expire, 26);
+        assert_eq!(observe(0, 0, 0, false, false).unwrap().expire, 1);
+    }
+
+    #[test]
+    fn only_a_digest_can_refresh_an_existing_id() {
+        let plan = |length, edits, known| observe(length, 4096, edits, true, known).unwrap();
+        assert_eq!(plan(4096, 0, true).observation, Refresh);
+        assert_eq!(plan(4096, 0, true).expire, 0);
+        assert_eq!(plan(4096, 0, false).expire, 1);
+        assert!(!plan(4096, 127, false).compact);
+        assert!(plan(4096, 128, false).compact);
+        assert_eq!(plan(5000, 3, true).expire, 904);
+        assert!(plan(5000, 3, false).compact);
+    }
+
+    #[test]
+    fn impossible_ledger_shapes_are_rejected() {
+        assert!(observe(0, 2, 0, true, true).is_none());
+        assert!(observe(1, 2, 1, false, false).is_none());
+        assert!(observe(u32::MAX, 1, 0, false, false).is_none());
+    }
+}
+
+/// Restoring an old snapshot moves a future read boundary back to this
+/// device's clock while retaining which side of it each arrival occupied.
+/// Imported history is already read, but cannot consume a live unread row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadClock {
+    RestoreMark,
+    RestoreArrival,
+    Import,
+}
+
+pub fn adjust_clock(event: ReadClock, previous: i64, candidate: i64, edge: i64) -> Option<i64> {
+    let valid = |time| (-MAX_MICROS..=MAX_MICROS).contains(&time);
+    if !valid(candidate)
+        || (previous != EXCLUDED && !valid(previous))
+        || (edge != EXCLUDED && !valid(edge))
+    {
+        return None;
+    }
+    let time = match event {
+        ReadClock::RestoreMark => {
+            if edge != EXCLUDED {
+                return None;
+            }
+            if previous > candidate {
+                candidate
+            } else {
+                EXCLUDED
+            }
+        }
+        ReadClock::RestoreArrival => {
+            if edge == EXCLUDED {
+                return None;
+            }
+            if candidate <= edge {
+                EXCLUDED
+            } else if candidate <= previous {
+                edge
+            } else {
+                // A later representable arrival proves this cannot overflow.
+                edge + 1
+            }
+        }
+        ReadClock::Import => {
+            let limit = if edge == EXCLUDED || edge > candidate {
+                candidate
+            } else if edge == -MAX_MICROS {
+                return Some(EXCLUDED);
+            } else {
+                edge - 1
+            };
+            if limit > previous { limit } else { EXCLUDED }
+        }
+    };
+    Some(time)
+}
+
+#[cfg(test)]
+mod read_clock_tests {
+    use super::{EXCLUDED, MAX_MICROS, ReadClock::*, adjust_clock};
+
+    #[test]
+    fn rollback_keeps_the_unread_boundary_and_handles_the_last_instant() {
+        assert_eq!(adjust_clock(RestoreMark, 9, 5, EXCLUDED), Some(5));
+        assert_eq!(
+            adjust_clock(RestoreMark, EXCLUDED, 5, EXCLUDED),
+            Some(EXCLUDED)
+        );
+        assert_eq!(adjust_clock(RestoreArrival, 9, 9, 5), Some(5));
+        assert_eq!(adjust_clock(RestoreArrival, 9, 10, 5), Some(6));
+        assert_eq!(adjust_clock(RestoreArrival, EXCLUDED, 1, -3), Some(-2));
+        assert_eq!(
+            adjust_clock(RestoreArrival, 0, MAX_MICROS, MAX_MICROS),
+            Some(EXCLUDED)
+        );
+        assert_eq!(adjust_clock(RestoreArrival, 0, 1, EXCLUDED), None);
+    }
+
+    #[test]
+    fn imports_stop_before_unread_and_never_advance_from_an_impossible_date() {
+        assert_eq!(adjust_clock(Import, 1, 15, EXCLUDED), Some(15));
+        assert_eq!(adjust_clock(Import, 1, 15, 15), Some(14));
+        assert_eq!(adjust_clock(Import, 1, 15, 2), Some(EXCLUDED));
+        assert_eq!(
+            adjust_clock(Import, EXCLUDED, 15, -MAX_MICROS),
+            Some(EXCLUDED)
+        );
+        assert_eq!(
+            adjust_clock(Import, EXCLUDED, MAX_MICROS + 1, EXCLUDED),
+            None
+        );
+    }
+}
+
+/// The vault did not retain the old wire kind. Even a complete match is
+/// only a local display decision. It must never authorize data removal.
+pub struct LegacyControl {
+    pub direct: bool,
+    pub paired: bool,
+    pub own: bool,
+    pub incoming: bool,
+    pub seen: bool,
+    pub plain: bool,
+    pub legacy_file: bool,
+    pub sending_file: bool,
+    pub blocks: i64,
+    pub progress: Option<(i64, i64)>,
+}
+
+impl LegacyControl {
+    pub fn suppress(&self) -> bool {
+        if !self.direct
+            || !self.paired
+            || self.own
+            || !self.incoming
+            || !self.seen
+            || !self.plain
+            || !self.legacy_file
+            || self.blocks <= 0
+        {
+            return false;
+        }
+        // Either endpoint can request a pause. Only the receiver can
+        // report the number of blocks of a file this device sent.
+        match self.progress {
+            Some((received, total)) => {
+                self.sending_file && total == self.blocks && (0..=total).contains(&received)
+            }
+            None => true,
+        }
+    }
+}
+
+#[test]
+fn historical_controls_require_a_seen_matching_legacy_transfer() {
+    let mut row = LegacyControl {
+        direct: true,
+        paired: true,
+        own: false,
+        incoming: true,
+        seen: true,
+        plain: true,
+        legacy_file: true,
+        sending_file: true,
+        blocks: 4,
+        progress: Some((3, 4)),
+    };
+    assert!(row.suppress());
+    row.progress = Some((4, 5));
+    assert!(!row.suppress());
+    row.progress = Some((5, 4));
+    assert!(!row.suppress());
+    row.progress = Some((4, 4));
+    row.sending_file = false;
+    assert!(!row.suppress());
+    row.progress = None;
+    assert!(row.suppress());
+    row.own = true;
+    assert!(!row.suppress());
+    row.own = false;
+    row.seen = false;
+    assert!(!row.suppress());
+}

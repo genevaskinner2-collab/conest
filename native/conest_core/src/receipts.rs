@@ -736,3 +736,69 @@ fn gateway_does_not_override_departure_or_restore_local_history() {
     group.hidden = false;
     assert_eq!(group.access(), History);
 }
+
+/// Admission scans newest first. After a sender overflows, none of its
+/// older entries may displace a newer one. Another sender can still fit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedAction {
+    Retain,
+    Retire,
+    SenderFull,
+    QueueFull,
+}
+
+pub fn parked_action(
+    bytes: i64,
+    age_us: i64,
+    replays: i64,
+    sender_bytes: i64,
+    total_bytes: i64,
+) -> Option<ParkedAction> {
+    use ParkedAction::*;
+    const SENDER_LIMIT: i64 = 256 * 1024;
+    const TOTAL_LIMIT: i64 = 2 * 1024 * 1024;
+    if !(0..=TOTAL_LIMIT).contains(&total_bytes)
+        || !(0..=SENDER_LIMIT.min(total_bytes)).contains(&sender_bytes)
+    {
+        return None;
+    }
+    Some(
+        if !(1..=64 * 1024).contains(&bytes)
+            || !(0..3).contains(&replays)
+            || age_us >= 86_400_000_000
+        {
+            Retire
+        } else if sender_bytes + bytes > SENDER_LIMIT {
+            SenderFull
+        } else if total_bytes + bytes > TOTAL_LIMIT {
+            QueueFull
+        } else {
+            Retain
+        },
+    )
+}
+
+#[cfg(test)]
+mod parked_tests {
+    use super::{ParkedAction::*, parked_action as plan};
+
+    #[test]
+    fn exact_boundaries_and_negative_age() {
+        assert_eq!(plan(65_536, -1, 2, 196_608, 2_031_616), Some(Retain));
+        assert_eq!(plan(65_537, 1, 0, 0, 0), Some(Retire));
+        assert_eq!(plan(1, 86_399_999_999, 2, 0, 0), Some(Retain));
+        assert_eq!(plan(1, 86_400_000_000, 0, 0, 0), Some(Retire));
+        assert_eq!(plan(1, 0, 3, 0, 0), Some(Retire));
+        assert_eq!(plan(1, 0, -1, 0, 0), Some(Retire));
+        assert_eq!(plan(i64::MAX, 0, 0, 0, 0), Some(Retire));
+    }
+
+    #[test]
+    fn sender_first_then_whole_queue() {
+        assert_eq!(plan(1, 0, 0, 262_144, 2_097_152), Some(SenderFull));
+        assert_eq!(plan(1, 0, 0, 0, 2_097_152), Some(QueueFull));
+        assert_eq!(plan(1, 0, 0, 1, 0), None);
+        assert_eq!(plan(1, 0, 0, -1, 0), None);
+        assert_eq!(plan(1, 0, 0, 0, i64::MAX), None);
+    }
+}

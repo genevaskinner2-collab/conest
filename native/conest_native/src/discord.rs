@@ -123,7 +123,7 @@ fn project(data: &Value) -> Option<Value> {
     match data["kind"].as_str()? {
         "capabilities" => Some(json!({
             "version":1,
-            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","changes","authorization","browser","privileges"]
+            "features":["directory","grant","connections","sessions","request","badges","appearance","sharing","offline","favorites","changes","authorization","browser","privileges"]
         })),
         "browser" => {
             let application = data["application"].as_str()?;
@@ -240,6 +240,33 @@ fn project(data: &Value) -> Option<Value> {
                 Failure::Limited(delay) => json!({"error":"rateLimited","seconds":delay}),
                 Failure::Unavailable => json!({"error":"unavailable"}),
             })
+        }
+        "favorites" => {
+            fn ids(value: &Value) -> Option<Vec<&str>> {
+                let rows = value.as_array()?;
+                if rows.len() > discord::MAX_GUILDS {
+                    return None;
+                }
+                rows.iter().map(Value::as_str).collect()
+            }
+            use discord::FavoriteEdit::*;
+            let edit = match data["edit"].as_str()? {
+                "open" => Open,
+                "refresh" => Refresh,
+                "set" => Set {
+                    guild: data["guild"].as_str()?,
+                    enabled: data["enabled"].as_bool()?,
+                },
+                _ => return None,
+            };
+            let plan = discord::favorite_servers(
+                expected?,
+                data["owner"].as_str()?,
+                &ids(&data["guilds"])?,
+                &ids(&data["favorites"])?,
+                edit,
+            )?;
+            Some(json!({"order":plan.order,"count":plan.count}))
         }
         "changes" => {
             let changes = discord::server_changes(
@@ -444,6 +471,18 @@ mod tests {
     }
 
     #[test]
+    fn favorites_are_indices_in_the_users_current_list() {
+        let mut data = json!({"kind":"favorites","edit":"set","expected":"1","owner":"1",
+            "guilds":["10","20","30"], "favorites":["20"],"guild":"30","enabled":true});
+        assert_eq!(project(&data), Some(json!({"order":[2,1,0],"count":2})));
+        data["enabled"] = json!(1);
+        assert!(project(&data).is_none());
+        data["enabled"] = json!(false);
+        data["owner"] = json!("2");
+        assert!(project(&data).is_none());
+    }
+
+    #[test]
     fn announce_supported_v1_operations() {
         let data = project(&json!({"kind":"capabilities"})).unwrap();
         assert_eq!(data["version"], 1);
@@ -458,6 +497,7 @@ mod tests {
             "appearance",
             "sharing",
             "offline",
+            "favorites",
             "changes",
             "authorization",
             "browser",

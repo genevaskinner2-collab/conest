@@ -18,6 +18,7 @@ typedef _Planner = ({
   _Route? route,
   _Route? timedRoute,
   _Relay? relay,
+  _Relay? backup,
 });
 
 /// Receive-window and send-route decisions. No native state, transfer
@@ -35,6 +36,7 @@ abstract final class BlockSchedule {
       hasNativeTimedRoute || _native?.route != null;
   static bool get hasNativeTimedRoute => _native?.timedRoute != null;
   static bool get hasNativeRelay => _native?.relay != null;
+  static bool get hasNativeBackup => _native?.backup != null;
 
   static _Planner? _load() {
     const symbol = 'conest_block_schedule_v1';
@@ -43,6 +45,7 @@ abstract final class BlockSchedule {
     const routeName = 'conest_block_route_v1';
     const timedRouteName = 'conest_block_route_v2';
     const relayName = 'conest_block_relay_v1';
+    const backupName = 'conest_block_backup_v1';
     for (final path in conestNativeLibraryCandidates()) {
       final DynamicLibrary library;
       try {
@@ -122,6 +125,20 @@ abstract final class BlockSchedule {
               relay(16, 0) != -1)) {
         throw StateError('Attachment relay decision ABI mismatch.');
       }
+      final backup = library.providesSymbol(backupName)
+          ? library.lookupFunction<_RelayNative, _Relay>(
+              backupName,
+              isLeaf: true,
+            )
+          : null;
+      if (backup != null &&
+          (backup(1, 200) != 0 ||
+              backup(3, 200) != 200 ||
+              backup(5, 200) != 200 ||
+              backup(13, 200) != -1 ||
+              backup(13, 0) != 0)) {
+        throw StateError('Attachment backup ABI mismatch.');
+      }
       return (
         refill: call,
         choice: choice,
@@ -129,9 +146,43 @@ abstract final class BlockSchedule {
         route: route,
         timedRoute: timedRoute,
         relay: relay,
+        backup: backup,
       );
     }
     return null;
+  }
+
+  /// Null waits for the primary, zero starts a backup. A positive duration
+  /// allows one more check unless a primary result arrives sooner.
+  static Duration? backup({
+    required int remainingUs,
+    required bool permitted,
+    required bool busy,
+    required bool failedProbe,
+    required bool rechecked,
+  }) {
+    final native = _native?.backup;
+    if (native != null) {
+      final delay = native(
+        (permitted ? 1 : 0) |
+            (busy ? 2 : 0) |
+            (failedProbe ? 4 : 0) |
+            (rechecked ? 8 : 0),
+        remainingUs,
+      );
+      if (delay < 0) return null;
+      if (delay == 0) return Duration.zero;
+      if (rechecked || delay != remainingUs || delay > 300000000) {
+        throw StateError('Invalid backup recheck');
+      }
+    } else {
+      if (!permitted || remainingUs < 0 || remainingUs > 300000000) return null;
+      if (remainingUs == 0 || !(busy || failedProbe)) return Duration.zero;
+      if (rechecked) return null;
+    }
+    // Platform timers truncate milliseconds. A cooldown must not be
+    // checked just before its deadline and lost to rounding.
+    return Duration(milliseconds: (remainingUs + 999) ~/ 1000);
   }
 
   /// The calling contact and current route still have to permit relay use.

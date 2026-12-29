@@ -140,9 +140,101 @@ typedef DiscordServerChange = ({
   DiscordServerName? current,
 });
 
+final class _FavoriteOrder {
+  _FavoriteOrder._(this.order, this.ids);
+  final List<int> order;
+  final List<String> ids;
+  late final _selected = ids.toSet();
+
+  factory _FavoriteOrder({
+    required String expected,
+    required String owner,
+    required List<String> guilds,
+    required List<String> favorites,
+    required String edit,
+    String? guild,
+    bool? enabled,
+  }) {
+    final result = _projection({
+      'kind': 'favorites',
+      'expected': expected,
+      'owner': owner,
+      'guilds': guilds,
+      'favorites': favorites,
+      'edit': edit,
+      'guild': ?guild,
+      'enabled': ?enabled,
+    }, capacity: 2048);
+    final order = (result['order'] as List).cast<int>();
+    final count = result['count'] as int;
+    return _FavoriteOrder._(
+      order,
+      List.unmodifiable([for (final index in order.take(count)) guilds[index]]),
+    );
+  }
+}
+
+/// One directory revision and one account. Changing a favorite is local.
+/// Only a user-requested offline copy persists the chosen order.
+final class DiscordFavorites {
+  DiscordFavorites._(this.directory, this._plan);
+  final DiscordDirectory directory;
+  final _FavoriteOrder _plan;
+  List<String> get ids => _plan.ids;
+  bool contains(DiscordGuild guild) => _plan._selected.contains(guild.id);
+  late final ordered = List<DiscordGuild>.unmodifiable([
+    for (final i in _plan.order) directory.guilds[i],
+  ]);
+
+  factory DiscordFavorites.open(
+    DiscordDirectory directory, {
+    DiscordFavorites? previous,
+    DiscordOfflineDirectory? saved,
+  }) {
+    final owner =
+        previous?.directory.userId ?? saved?.owner ?? directory.userId;
+    final ids = previous?.ids ?? saved?.favorites ?? const <String>[];
+    return DiscordFavorites._(
+      directory,
+      _FavoriteOrder(
+        expected: directory.userId,
+        owner: owner,
+        guilds: [for (final guild in directory.guilds) guild.id],
+        favorites: ids,
+        edit: 'refresh',
+      ),
+    );
+  }
+
+  DiscordFavorites change(DiscordGuild guild, bool enabled) {
+    if (!directory.guilds.contains(guild)) throw const FormatException();
+    return DiscordFavorites._(
+      directory,
+      _FavoriteOrder(
+        expected: directory.userId,
+        owner: directory.userId,
+        guilds: [for (final guild in directory.guilds) guild.id],
+        favorites: ids,
+        edit: 'set',
+        guild: guild.id,
+        enabled: enabled,
+      ),
+    );
+  }
+}
+
 /// A saved name and ID are never accepted as a live DiscordGuild.
 final class DiscordOfflineDirectory {
-  DiscordOfflineDirectory._(this._data);
+  DiscordOfflineDirectory._(this._data, this._plan);
+  final _FavoriteOrder? _plan;
+  String get owner => _data['owner'] as String;
+  List<String> get favorites => _plan?.ids ?? const [];
+  bool isFavorite(String id) => _plan?._selected.contains(id) ?? false;
+  late final ordered = _plan == null
+      ? servers
+      : List<DiscordServerName>.unmodifiable([
+          for (final i in _plan.order) servers[i],
+        ]);
   final Map<String, dynamic> _data;
   late final savedAt = DateTime.fromMillisecondsSinceEpoch(
     _data['savedAt'] as int,
@@ -166,14 +258,33 @@ final class DiscordOfflineDirectory {
       }
       servers.add({'id': row['id'] as String, 'name': row['name'] as String});
     }
+    final copy = _projection({
+      'kind': 'offline',
+      'owner': data['owner'],
+      'expected': expected,
+      'savedAt': data['savedAt'],
+      'servers': servers,
+    });
+    final favorites = data['favorites'];
+    if (favorites == null || !DiscordDirectory.features.favorites) {
+      return DiscordOfflineDirectory._(copy, null);
+    }
+    if (favorites is! List ||
+        favorites.length > 200 ||
+        favorites.any((id) => id is! String)) {
+      throw const FormatException();
+    }
     return DiscordOfflineDirectory._(
-      _projection({
-        'kind': 'offline',
-        'owner': data['owner'],
-        'expected': expected,
-        'savedAt': data['savedAt'],
-        'servers': servers,
-      }),
+      copy,
+      _FavoriteOrder(
+        expected: expected,
+        owner: copy['owner'] as String,
+        guilds: [
+          for (final row in copy['servers'] as List) row['id'] as String,
+        ],
+        favorites: favorites.cast<String>(),
+        edit: 'open',
+      ),
     );
   }
 
@@ -207,14 +318,25 @@ final class DiscordOfflineDirectory {
     ]);
   }
 
-  static Map<String, dynamic> capture(DiscordDirectory directory) =>
-      _projection({
-        'kind': 'offline',
-        'owner': directory.userId,
-        'expected': directory.userId,
-        'savedAt': DateTime.now().millisecondsSinceEpoch,
-        'servers': _servers(directory),
-      });
+  static Map<String, dynamic> capture(
+    DiscordDirectory directory, {
+    DiscordFavorites? favorites,
+  }) {
+    if (favorites != null && !identical(favorites.directory, directory)) {
+      throw const FormatException();
+    }
+    final result = _projection({
+      'kind': 'offline',
+      'owner': directory.userId,
+      'expected': directory.userId,
+      'savedAt': DateTime.now().millisecondsSinceEpoch,
+      'servers': _servers(directory),
+    });
+    if (favorites != null && favorites.ids.isNotEmpty) {
+      result['favorites'] = favorites.ids;
+    }
+    return result;
+  }
 }
 
 enum DiscordAdmission { ignore, denied, exchange }

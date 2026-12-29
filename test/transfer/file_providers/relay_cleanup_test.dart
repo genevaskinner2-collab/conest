@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:conest/src/models.dart'
     show AttachmentDescriptor, PeerEndpoint, PeerRouteKind;
+import 'package:conest/src/transfer/file_providers/provider_coordinator.dart';
 import 'package:conest/src/transfer/relay_blobs.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -20,6 +22,65 @@ class _ExpiryTimer implements Timer {
 }
 
 void main() {
+  test('saved ciphertext still needs a fresh bounded presence check', () async {
+    final mode = Platform.environment['CONEST_PROVIDER_RESUME_NATIVE'];
+    if (mode != null) expect(ProviderCoordinator.nativeResume, mode == '1');
+    final relay = PeerEndpoint(kind: PeerRouteKind.relay, host: 'a', port: 1);
+    final key = relay.routeKey;
+    final hashes = List.generate(
+      130,
+      (i) => i.toRadixString(16).padLeft(64, '0'),
+    );
+    final left =
+        LeftBlobs(
+            peerDeviceId: 'peer',
+            relays: {key: (endpoint: relay, key: 'pin')},
+          )
+          ..announcement = BlobAnnouncement(
+            attachmentId: 'resume',
+            relays: [key],
+            blobHashes: hashes,
+            plainHashes: List.generate(130, (_) => Uint8List(32)),
+            readSecret: 'secret',
+            relayExpiryMs: {key: 100},
+          );
+    left.uploads[key] = hashes.toSet();
+    left.noteExpiry(key, 100);
+    final resume = RelayUploadResume(left);
+    var now = 5;
+    var live = true;
+    final sizes = <int>[];
+    Future<int?> confirmed(int i, {String pin = 'pin', String? name}) =>
+        resume.confirmed(
+          relay: relay,
+          pin: pin,
+          index: i,
+          hash: name ?? hashes[i],
+          secret: 'secret',
+          permitted: () => live,
+          nowMs: () => now,
+          lookup: (batch) async {
+            sizes.add(batch.length);
+            return batch.toSet()..remove(hashes[64]);
+          },
+        );
+    expect(await confirmed(0, pin: 'replacement'), isNull);
+    expect(await confirmed(0, name: hashes[1]), isNull);
+    expect(sizes, isEmpty);
+    for (var i = 0; i < hashes.length; i += 2) {
+      final result = await Future.wait([confirmed(i), confirmed(i + 1)]);
+      expect(result, [i == 64 ? null : 100, 100]);
+    }
+    expect(sizes, [64, 64, 2]);
+    final expired = confirmed(1);
+    now = 100;
+    expect(await expired, isNull);
+    now = 10;
+    final revoked = confirmed(1);
+    live = false;
+    await expectLater(revoked, throwsStateError);
+  });
+
   test(
     'a restored deletion list belongs to the exact spool and still-pinned destinations',
     () {

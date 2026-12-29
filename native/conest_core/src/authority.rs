@@ -154,6 +154,43 @@ impl DeviceEvidence {
     }
 }
 
+/// One ordinal and the encoded byte length fit in a single word.
+/// Neither identities nor envelope content enter this command.
+pub const PENDING_LIMIT: usize = 1 << 15;
+
+/// Enforce the newest contiguous suffix for each group first, then the
+/// global byte cap. An older short row cannot jump a rejected larger row.
+pub fn pending_envelopes(input: &[u32]) -> Option<Vec<u32>> {
+    if input.is_empty() || input.len() > PENDING_LIMIT {
+        return None;
+    }
+    let mut groups = vec![(0_u32, 0_u32); input.len()];
+    let mut remaining = 512 * 1024;
+    let mut retained = Vec::new();
+    for (index, &word) in input.iter().enumerate().rev() {
+        let group = (word >> 17) as usize;
+        let size = word & 0x1ffff;
+        if group > index || !(1..=64 * 1024).contains(&size) {
+            return None;
+        }
+        let (count, bytes) = &mut groups[group];
+        if *count >= 32 || *bytes + size > 128 * 1024 {
+            *count = 32;
+            continue;
+        }
+        if size > remaining {
+            remaining = 0;
+            continue;
+        }
+        *count += 1;
+        *bytes += size;
+        remaining -= size;
+        retained.push(index as u32);
+    }
+    retained.reverse();
+    Some(retained)
+}
+
 /// One command covers up to 65,536 membership records. Larger histories
 /// stay on the compatible unbounded resolver in the caller.
 pub const RESOLUTION_LIMIT: usize = 1 << 16;
@@ -445,6 +482,25 @@ mod tests {
             .classify(true, false),
             None
         );
+    }
+
+    #[test]
+    fn pending_retains_whole_suffixes_under_both_byte_limits() {
+        let full = 64 * 1024;
+        assert_eq!(
+            pending_envelopes(&[1, full, full, 1, (1 << 17) | full]),
+            Some(vec![2, 3, 4])
+        );
+        assert_eq!(pending_envelopes(&[full, full]), Some(vec![0, 1]));
+        assert_eq!(pending_envelopes(&[1; 33]), Some((1..33).collect()));
+        let mut rows = vec![1, full];
+        rows.extend((1..=8).map(|id| (id << 17) | (full - 1)));
+        assert_eq!(pending_envelopes(&rows), Some((2..10).collect()));
+        assert_eq!(pending_envelopes(&[]), None);
+        assert_eq!(pending_envelopes(&[0]), None);
+        assert_eq!(pending_envelopes(&[full + 1]), None);
+        assert_eq!(pending_envelopes(&[(1 << 17) | 1]), None);
+        assert_eq!(pending_envelopes(&vec![1; PENDING_LIMIT + 1]), None);
     }
 
     #[test]

@@ -13,6 +13,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'app_storage.dart';
 import 'conversation_json.dart';
+import 'conversation_mutation.dart' show SeenLedger;
 import 'envelope_stage_timing.dart';
 import 'models.dart';
 import 'group_history_journal.dart';
@@ -1022,6 +1023,7 @@ class VaultStore {
     await _deleteTree(Directory('${file.path}.groups'));
     await _deleteTree(Directory('${file.path}.ratchet'));
     await _deleteTree(Directory('${file.path}.matrix'));
+    await _deleteTree(Directory('${file.path}.matrix-personal'));
     for (final candidate in <File>[
       _SavedCreation.target(file),
       File('${_SavedCreation.target(file).path}.tmp'),

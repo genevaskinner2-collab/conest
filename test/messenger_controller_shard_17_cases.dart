@@ -2297,12 +2297,111 @@ void registerMessengerControllerShard17() {
       );
     }, timeout: const Timeout(Duration(seconds: 20)));
 
-    test('scrubber drops pre-seeded leaked JSON-body messages while keeping '
-        'real text and attachment messages', () async {
+    test('historical transfer controls stay in the vault and out of the timeline', () async {
+      final vault = _MemoryVaultStore();
+      final relay = _FakeRelayClient();
+      final alice = await _createController(
+        relayClient: relay,
+        displayName: 'Alice',
+        vaultStore: vault,
+      );
+      final bob = await _createController(relayClient: relay, displayName: 'Bob');
+      addTearDown(bob.dispose);
+      await _pairControllers(alice, bob);
+      final local = alice.identity!;
+      final peer = bob.identity!.deviceId;
+      final me = local.deviceId;
+      final crypto = CryptoService(identityProvider: () => local);
+      final chat = crypto.conversationIdFor(peer);
+      final saved = crypto.conversationIdFor(me);
+      await alice.flushPendingChanges();
+      alice.dispose();
+      final at = DateTime.utc(2026, 5, 26);
+      const file = 'att-0123456789abcdef0123';
+      const progressId = 'aprog-0123456789abcdef0123';
+      const pauseId = 'apause-11111111111111111111';
+      const progress = '{"attachmentId":"$file","received":1,"total":2}';
+      const pause = '{"attachmentId":"$file","paused":true}';
+      ChatMessage message(
+        String id,
+        String body, {
+        bool outgoing = false,
+        bool own = false,
+        bool media = false,
+      }) => ChatMessage(
+        id: id,
+        body: body,
+        senderDeviceId: outgoing || own ? me : peer,
+        recipientDeviceId: outgoing && !own ? peer : me,
+        conversationId: own ? saved : chat,
+        state: DeliveryState.delivered,
+        outbound: outgoing || own,
+        createdAt: at,
+        attachment: !media ? null : AttachmentDescriptor(
+          id: file,
+          fileName: 'two.bin',
+          mimeType: 'application/octet-stream',
+          sizeBytes: 2,
+          chunkSize: 1,
+          chunkHashes: const [
+            ChunkHash(index: 0, hashBase64: 'AA=='),
+            ChunkHash(index: 1, hashBase64: 'AQ=='),
+          ],
+          encryptionKeyBase64: '',
+          protocolVersion: 1,
+          createdAt: at,
+        ),
+      );
+      final rows = [
+        message('sent', progress, outgoing: true, media: true),
+        message(progressId, progress),
+        message(pauseId, pause),
+        message('ordinary', progress),
+        message('aprog-22222222222222222222', progress),
+        message('aprog-33333333333333333333', progress, outgoing: true),
+      ];
+      final source = vault._snapshot.copyWith(
+        seenEnvelopeIds: [progressId, pauseId, 'aprog-33333333333333333333'],
+        conversations: [
+          ConversationRecord(
+            id: chat, kind: ConversationKind.direct, peerDeviceId: peer,
+            messages: rows, lastReadAt: at,
+          ),
+          ConversationRecord(
+            id: saved, kind: ConversationKind.direct, peerDeviceId: me,
+            messages: [message(progressId, progress, own: true)], lastReadAt: at,
+          ),
+        ],
+      );
+      final restored = VaultSnapshot.fromJson(source.toJson());
+      await vault.save(restored);
+      final reopened = await _createController(
+        relayClient: relay, displayName: 'Alice', vaultStore: vault,
+        createIdentity: false,
+      );
+      addTearDown(reopened.dispose);
+      expect(
+        reopened.messagesFor(peer).map((m) => m.id),
+        unorderedEquals([
+          'sent', 'ordinary', 'aprog-22222222222222222222',
+          'aprog-33333333333333333333',
+        ]),
+      );
+      expect(reopened.messagesFor(me).single.body, progress);
+      await reopened.saveForUpdate();
+      final retained = vault._snapshot.conversations.firstWhere((c) => c.id == chat);
+      expect(retained.messages.map((m) => m.toJson()), rows.map((m) => m.toJson()));
+      final copy = ChatMessage.fromJson({
+        ...rows[1].toJson(),
+        'legacyTransferControl': true,
+      }, forSync: true);
+      expect(copy.legacyTransferControl, isFalse);
+    });
+
+    test('scrubber preserves ambiguous JSON in an unbound legacy history', () async {
       final vaultStore = _MemoryVaultStore();
-      // Seed a vault that "came from nightly.8": one real text message, one
-      // attachment_progress leak, one attachment_pause_control leak, and one
-      // legitimate JSON-looking body that should NOT be scrubbed.
+      // Plain message IDs and unbound JSON do not establish an old
+      // attachment transfer. Even a progress-shaped body can be a note.
       final realText = ChatMessage(
         id: 'msg-real-1',
         conversationId: 'conv-dev-bob',
@@ -2364,14 +2463,17 @@ void registerMessengerControllerShard17() {
       );
       addTearDown(controller.dispose);
 
-      final cleaned = (await vaultStore.load()).conversations.single.messages;
+      final stored = (await vaultStore.load()).conversations.single.messages;
       expect(
-        cleaned.map((m) => m.id),
-        orderedEquals(['msg-real-1', 'msg-real-2']),
-        reason: 'scrubber must drop only the attachment-envelope leaks',
+        stored.map((m) => m.toJson()),
+        equals(seededConversation.messages.map((m) => m.toJson())),
+      );
+      expect(
+        controller.messagesFor('dev-bob').map((m) => m.id),
+        orderedEquals(['msg-real-1', 'msg-real-2', 'msg-leak-1', 'msg-leak-2']),
       );
 
-      // Run initialize again on the now-cleaned vault → idempotent no-op.
+      // Opening the same vault again is an idempotent no-op.
       final beforeSaves = vaultStore.saveCount;
       final second = await _createController(
         relayClient: _FakeRelayClient(),

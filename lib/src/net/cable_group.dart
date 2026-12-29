@@ -19,7 +19,7 @@ extension _GroupCable on MessengerController {
   // An unknown beacon should not walk the entire group roster. Index only
   // device IDs already present in the current snapshot, never beacon IDs.
   static final _rosters = Expando<Map<String, GroupRecord>>();
-  static final _fileProofs = Expando<(int?, int?)>();
+  static final _fileProofs = Expando<({int? port, int? binary, DateTime at})>();
 
   Map<String, GroupRecord> _cableRoster() {
     final me = identity?.deviceId;
@@ -135,9 +135,25 @@ extension _GroupCable on MessengerController {
   void _groupCableChanged(LinkEntry entry, {bool removed = false}) {
     if (_disposed || !_cableLinksActive) return;
     final ports = removed ? null : _cable?.filePortsFor(entry);
-    final signature = (ports?.direct, ports?.binary);
-    if (!removed && _fileProofs[entry] == signature) return;
-    _fileProofs[entry] = removed ? null : signature;
+    final previous = _fileProofs[entry];
+    final at = entry.confirmedAt;
+    if (removed || at == null) {
+      _fileProofs[entry] = null;
+    } else {
+      _fileProofs[entry] = (port: ports?.direct, binary: ports?.binary, at: at);
+      // Refreshing a continuous proof is silent. Reacquiring an expired
+      // proof can wake downloads even when the port did not change.
+      if (previous != null &&
+          previous.port == ports?.direct &&
+          previous.binary == ports?.binary &&
+          CablePolicy.proof(
+            at.difference(previous.at).inMicroseconds,
+            0,
+            group: true,
+          ).file) {
+        return;
+      }
+    }
     if (removed && _cable?.isGroupEntry(entry) == true) {
       _blockStripers.remove(entry.deviceId)?.resetRoutes(retirePending: true);
     }

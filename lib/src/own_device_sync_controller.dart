@@ -54,6 +54,7 @@ extension OwnDeviceSyncController on MessengerController {
 
   void _resumeFileCheckpoints() {
     _resumeHistoryRecovery();
+    _refreshContactWakes(restored: true);
     for (final state in _inboundAttachments.values) {
       if (state.recoverCheckpoint) _queueFileCheckpoint(state);
     }
@@ -1274,6 +1275,7 @@ extension OwnDeviceSyncController on MessengerController {
         if (message.groupFile != null ||
             message.poll != null ||
             message.deleted ||
+            message.legacyTransferControl ||
             (oldest != null && !message.createdAt.isAfter(oldest)) ||
             (before != null &&
                 (message.createdAt.isAfter(before) ||
@@ -1544,6 +1546,7 @@ extension OwnDeviceSyncController on MessengerController {
     _cancelPacedPages();
     _cancelHistoryPages();
     _suspendHistoryRecovery();
+    _cancelContactWakes();
     _clearOwnServing(keepPacing: true);
   }
 

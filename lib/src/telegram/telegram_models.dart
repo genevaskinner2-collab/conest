@@ -361,9 +361,15 @@ class TgMessage {
           if (entry is! Map) continue;
           final type = entry['type'];
           if (type is! Map || type['@type'] != 'reactionTypeEmoji') continue;
-          final emoji = tdText(type['emoji'], 16);
-          final count = tdInt(entry['total_count']) ?? 0;
-          if (emoji.isEmpty || count <= 0) continue;
+          final emoji = type['emoji'];
+          final count = tdDecimalInt(entry['total_count']) ?? 0;
+          if (emoji is! String ||
+              emoji.isEmpty ||
+              emoji.length > 16 ||
+              count <= 0 ||
+              count > 0x7fffffff) {
+            continue;
+          }
           counts[emoji] = count;
           if (entry['is_chosen'] == true) mine.add(emoji);
         }
@@ -459,6 +465,19 @@ class TgChat {
   final int basicGroupId;
   bool channelAdministrator = false;
   bool hasProtectedContent;
+  bool supportsEdit(TgMessage row) =>
+      row.outgoing &&
+      row.chatId == id &&
+      id != 0 &&
+      id > -(1 << 53) &&
+      id < (1 << 53) &&
+      row.id > 0 &&
+      row.id < (1 << 53) &&
+      row.sendState == TgSendState.sent &&
+      (row.content.kind == TgContentKind.text || row.content.supportsCaption) &&
+      permits(row.content.kind) &&
+      access(row).copy;
+
   // TDLib always revokes in supergroups, channels and secret chats, even
   // with revoke=false. A local-only request must never reach those chats.
   bool supportsDeletion(TgMessage row, {required bool forEveryone}) {

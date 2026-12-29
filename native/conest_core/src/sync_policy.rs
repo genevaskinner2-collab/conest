@@ -445,8 +445,9 @@ impl Preferences {
     }
 }
 
-/// Category edits cannot change the local date window, lift the separate
-/// settings-sharing gate or enable unrestricted direct chat history.
+/// Every recent category follows the proposed date window. Its expansion
+/// requires consent, even if the category itself was already enabled.
+/// Settings sharing and unrestricted direct chat history remain separate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CategoryEdit {
     pub changed: u8,
@@ -494,6 +495,23 @@ impl Scope {
             allowed: expanded == 0 || confirmed,
         })
     }
+}
+
+#[test]
+fn extending_the_period_rechecks_every_retained_recent_category() {
+    let before = Scope([7, 7, 7, 255, 0, 255]);
+    let after = Scope([30, 0, 30, 255, 0, 255]);
+    let edit = before.edit_categories(after, 30, false, false).unwrap();
+    assert_eq!(edit.changed, 7);
+    assert_eq!(edit.expanded, 5);
+    assert!(!edit.allowed);
+    assert!(before.edit_categories(after, 7, false, true).is_none());
+    assert!(
+        before
+            .edit_categories(after, 30, false, true)
+            .unwrap()
+            .allowed
+    );
 }
 
 #[test]

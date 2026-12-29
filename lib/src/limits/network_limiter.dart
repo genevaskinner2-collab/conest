@@ -449,6 +449,40 @@ class NetworkLimiter {
       final units = budget.costInBytes ? 0 : extra;
       if (mine > MeshOwner.maxDelay - queuedCost - units) return longest;
       final total = queuedCost + mine + units;
+      // An earlier frame can be paced while a quota unit is still
+      // expiring. Only simulate when the unit-cost queue crosses that
+      // boundary. Byte-priced traffic has different packing rules.
+      if (!budget.costInBytes &&
+          queuedCost == queued &&
+          mine == 1 &&
+          total > 1 &&
+          total > quota - _spentCost &&
+          total <= MeshOwner.maxProjection &&
+          quota <= MeshOwner.maxProjection) {
+        final slots = List<int>.filled(quota, 0);
+        var index = quota - _spentCost;
+        final window = budget.window.inMicroseconds;
+        for (final (at, spent) in _spent) {
+          final age = at.isAfter(now) ? 0 : now.difference(at).inMicroseconds;
+          if (age < window) slots.fillRange(index, index + spent, window - age);
+          index += spent;
+        }
+        final rest = _boundedRest(now);
+        return Duration(
+          microseconds: MeshOwner.windowWait(
+            releases: slots,
+            frames: total,
+            gap: _gap.inMicroseconds,
+            elapsed: now.difference(_refilledAt).inMicroseconds,
+            tokens: _tokens,
+            rest: rest != null && rest.isAfter(now)
+                ? rest.difference(now).inMicroseconds
+                : 0,
+            window: window,
+            burst: budget.burst,
+          ),
+        );
+      }
       charged = total > quota ? quota : total;
       windows = (total - 1) ~/ quota;
     }

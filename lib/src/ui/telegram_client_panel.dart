@@ -23,6 +23,160 @@ typedef _LoginScope = ({
   bool enabled,
 });
 
+mixin _AccountConsent<T extends StatefulWidget> on State<T> {
+  DialogRoute<bool>? _confirming;
+
+  void _dismissConsent() {
+    final dialog = _confirming;
+    if (dialog == null) return;
+    _confirming = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
+    });
+  }
+
+  @override
+  void dispose() {
+    _dismissConsent();
+    super.dispose();
+  }
+
+  Future<void> _changeAccount(
+    TelegramClient? client,
+    bool Function() current,
+    Future<void> Function() change, {
+    TelegramLocalAccount? remove,
+  }) async {
+    bool visible() =>
+        mounted && current() && allContainingRoutesCurrent(context);
+    if (!visible() || _confirming != null) return;
+    final drafts = client?.draftRevision;
+    if (remove != null || drafts != null) {
+      final l10n = l10nOf(context);
+      void answer(BuildContext dialog, bool yes) {
+        if (mounted &&
+            current() &&
+            dialog.mounted &&
+            _confirming?.isCurrent == true &&
+            identical(ModalRoute.of(dialog), _confirming)) {
+          Navigator.pop(dialog, yes);
+        }
+      }
+
+      final route = DialogRoute<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(
+            remove == null
+                ? l10n.uiDiscardChangesD3F0B4
+                : 'Telegram · ${l10n.settingsAccount} ${remove.number}',
+          ),
+          content: drafts == null
+              ? null
+              : Text(l10n.chatDraftPreview(l10n.uiNotSentBE2B9D)),
+          actions: [
+            TextButton(
+              key: const ValueKey('telegram-account-cancel'),
+              onPressed: () => answer(context, false),
+              child: Text(l10n.actionCancel),
+            ),
+            FilledButton(
+              key: ValueKey(
+                remove == null
+                    ? 'telegram-discard-before-switch'
+                    : 'telegram-account-remove-confirm',
+              ),
+              onPressed: () => answer(context, true),
+              child: Text(
+                remove == null ? l10n.uiDiscard36FFF6 : l10n.telegramLogOut,
+              ),
+            ),
+          ],
+        ),
+      );
+      _confirming = route;
+      try {
+        final yes = await Navigator.of(
+          context,
+          rootNavigator: true,
+        ).push(route);
+        if (yes != true || !visible() || client?.draftRevision != drafts) {
+          return;
+        }
+      } finally {
+        if (identical(_confirming, route)) _confirming = null;
+      }
+    }
+    await change();
+  }
+}
+
+/// Home shows the selected local slot, without opening inactive databases
+/// or retaining names or phone numbers for other accounts.
+class TelegramHomeAccounts extends StatefulWidget {
+  const TelegramHomeAccounts({super.key, required this.controller});
+  final MessengerController controller;
+
+  @override
+  State<TelegramHomeAccounts> createState() => _TelegramHomeAccountsState();
+}
+
+class _TelegramHomeAccountsState extends State<TelegramHomeAccounts>
+    with _AccountConsent {
+  @override
+  Widget build(BuildContext context) {
+    final service = widget.controller.telegram;
+    final client = service.client;
+    final login = client?.bridgeLogin;
+    if (client == null || login == null || !service.ownsClient(client)) {
+      return const SizedBox.shrink();
+    }
+    final accounts = service.accounts;
+    if (accounts.length < 2) return const SizedBox.shrink();
+    final selected = accounts.singleWhere((a) => a.selected);
+    final l10n = l10nOf(context);
+    bool current() =>
+        mounted &&
+        identical(widget.controller.telegram, service) &&
+        service.ownsClient(client) &&
+        identical(client.bridgeLogin, login);
+    return PopupMenuButton<TelegramLocalAccount>(
+      key: const ValueKey('telegram-home-accounts'),
+      tooltip: l10n.settingsAccount,
+      icon: Badge(
+        label: Text('${selected.number}'),
+        child: const Icon(Icons.switch_account_outlined),
+      ),
+      itemBuilder: (_) => [
+        for (final account in accounts)
+          CheckedPopupMenuItem(
+            key: ValueKey('telegram-home-account-${account.number}'),
+            value: account,
+            checked: account.selected,
+            enabled: !account.selected,
+            child: Text('${l10n.settingsAccount} ${account.number}'),
+          ),
+      ],
+      onSelected: (account) async {
+        if (account.selected || !current()) return;
+        try {
+          await _changeAccount(
+            client,
+            current,
+            () => service.selectAccount(account),
+          );
+        } catch (_) {
+          if (current() && context.mounted) {
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(SnackBar(content: Text(l10n.uiRetry9F5CD8)));
+          }
+        }
+      },
+    );
+  }
+}
+
 /// The Telegram client in Settings → Connectivity: turn it on, sign in with
 /// a phone number (or a QR code), see who is signed in, open the mod
 /// settings, and log out. Hidden in builds without Conest's Telegram keys
@@ -36,7 +190,8 @@ class TelegramClientPanel extends StatefulWidget {
   State<TelegramClientPanel> createState() => _TelegramClientPanelState();
 }
 
-class _TelegramClientPanelState extends State<TelegramClientPanel> {
+class _TelegramClientPanelState extends State<TelegramClientPanel>
+    with _AccountConsent {
   final _phone = TextEditingController();
   final _code = TextEditingController();
   final _password = TextEditingController();
@@ -44,7 +199,6 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   Object _view = Object();
   Object? _accountOperation;
   Object? _loginOperation;
-  DialogRoute<bool>? _removing;
   bool _enterPhone = false;
   String? _error;
 
@@ -104,24 +258,15 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
     _refreshLogin(replaced: replaced);
   }
 
-  void _closeRemoval() {
-    final dialog = _removing;
-    if (dialog == null) return;
-    _removing = null;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
-    });
-  }
-
   void _refreshLogin({bool replaced = false}) {
     final next = _readScope();
     if (!replaced && next == _scope) return;
     if (replaced ||
         !identical(next.service, _scope.service) ||
         !identical(next.profile, _scope.profile) ||
-        _removing != null) {
+        _confirming != null) {
       _accountOperation = null;
-      _closeRemoval();
+      _dismissConsent();
     }
     // TDLib can announce the next challenge before the previous request
     // completes. Only that challenge owns its fields and submit button.
@@ -138,7 +283,6 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
   @override
   void dispose() {
     widget.controller.removeListener(_changed);
-    _closeRemoval();
     _phone.dispose();
     _code.dispose();
     _password.dispose();
@@ -220,56 +364,27 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
     ),
   );
 
-  Future<void> _remove(Object view, TelegramLocalAccount account) async {
-    final service = widget.controller.telegram;
-    final l10n = l10nOf(context);
-    void answer(BuildContext dialog, bool yes) {
-      if (_current(view) &&
-          dialog.mounted &&
-          _removing?.isCurrent == true &&
-          identical(ModalRoute.of(dialog), _removing)) {
-        Navigator.pop(dialog, yes);
-      }
-    }
-
-    final route = DialogRoute<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Telegram · ${l10n.settingsAccount} ${account.number}'),
-        actions: [
-          TextButton(
-            onPressed: () => answer(context, false),
-            child: Text(l10n.actionCancel),
-          ),
-          FilledButton(
-            key: const ValueKey('telegram-account-remove-confirm'),
-            onPressed: () => answer(context, true),
-            child: Text(l10n.telegramLogOut),
-          ),
-        ],
-      ),
-    );
-    _removing = route;
-    try {
-      final yes = await Navigator.of(context, rootNavigator: true).push(route);
-      if (yes != true || !_visible(view)) return;
-    } finally {
-      if (identical(_removing, route)) _removing = null;
-    }
-    await service.removeAccount(account);
-  }
-
   @override
   Widget build(BuildContext context) {
     final view = _view;
     final service = widget.controller.telegram;
     if (!service.supported) return const SizedBox.shrink();
     final l10n = l10nOf(context);
+    if (service.changingAccount) return Text(l10n.telegramConnecting);
     final theme = Theme.of(context);
     final client = _panelClient(service);
     final on = service.enabled;
     final accounts = service.accounts;
     final multiple = accounts.length > 1;
+    Future<void> change(
+      Future<void> Function() action, {
+      TelegramLocalAccount? remove,
+    }) => _changeAccount(client, () => _current(view), action, remove: remove);
+    Future<void> removeSelected() {
+      final account = accounts.singleWhere((a) => a.selected);
+      return change(() => service.removeAccount(account), remove: account);
+    }
+
     final signedIn = client?.bridgeLogin != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -280,15 +395,11 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
           title: Text(l10n.telegramClientTitle),
           subtitle: Text(l10n.telegramClientSubtitle),
           value: on,
-          onChanged: _accountBusy || (multiple && on)
+          onChanged: _accountBusy || (on && accounts.length != 1)
               ? null
               : (value) => _run(
                   view,
-                  value
-                      ? service.enable
-                      : accounts.length == 1
-                      ? () => service.removeAccount(accounts.single)
-                      : service.disable,
+                  value ? service.enable : removeSelected,
                   disabling: !value,
                 ),
         ),
@@ -307,7 +418,7 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
                       ? null
                       : (_) => _run(
                           view,
-                          () => service.selectAccount(account),
+                          () => change(() => service.selectAccount(account)),
                           disabling: true,
                         ),
                 ),
@@ -318,21 +429,18 @@ class _TelegramClientPanelState extends State<TelegramClientPanel> {
                   label: Text(l10n.uiAdd61CC55),
                   onPressed: _accountBusy
                       ? null
-                      : () => _run(view, service.addAccount, disabling: true),
+                      : () => _run(
+                          view,
+                          () => change(service.addAccount),
+                          disabling: true,
+                        ),
                 ),
               if (multiple)
                 TextButton(
                   key: const ValueKey('telegram-account-remove'),
                   onPressed: _accountBusy
                       ? null
-                      : () => _run(
-                          view,
-                          () => _remove(
-                            view,
-                            accounts.singleWhere((a) => a.selected),
-                          ),
-                          disabling: true,
-                        ),
+                      : () => _run(view, removeSelected, disabling: true),
                   child: Text(l10n.telegramLogOut),
                 ),
             ],

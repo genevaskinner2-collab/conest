@@ -214,6 +214,36 @@ void main() {
     },
   );
 
+  test('binary cable selection excludes stale, legacy and cooling proofs', () {
+    final mode = Platform.environment['CONEST_CABLE_FILE_NATIVE'];
+    if (mode != null) expect(CablePolicy.hasNativeFile, mode == '1');
+    for (var flags = 0; flags < 128; flags++) {
+      for (final age in [-1, 0, 540000000, 600000000, 600000001]) {
+        final groupBinary = flags & 64 != 0;
+        final visible = flags & 3 == 3 && (!groupBinary || flags & 28 == 28);
+        final plan = CablePolicy.file(
+          ageUs: age,
+          bestUs: 600000000,
+          listed: flags & 1 != 0,
+          hasPort: flags & 2 != 0,
+          group: flags & 4 != 0,
+          ipv4: flags & 8 != 0,
+          binary: flags & 16 != 0,
+          cooling: flags & 32 != 0,
+          groupBinary: groupBinary,
+        );
+        expect(
+          plan.select,
+          visible && age >= 0 && age < 600000000 && flags & 96 != 96,
+        );
+        expect(
+          plan.renew,
+          visible && flags & 4 != 0 && (age < 0 || age >= 540000000),
+        );
+      }
+    }
+  });
+
   test('cable admission keeps authenticated paths through bounded retries', () {
     final mode = Platform.environment['CONEST_CABLE_NATIVE'];
     if (mode != null) expect(CablePolicy.isNative, mode == '1');

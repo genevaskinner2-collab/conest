@@ -195,9 +195,112 @@ impl Turn {
     }
 }
 
+/// Relative release times for a single account's rolling frame quota.
+/// The ring has one entry per quota unit, with free entries first. Pacing
+/// continues while older sends expire. A new send reuses the earliest
+/// entry and can only release it at the end of its own window.
+pub const MAX_PROJECTION: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameWindow {
+    pub gap: i64,
+    pub elapsed: i64,
+    pub tokens: f64,
+    pub rest: i64,
+    pub window: i64,
+    pub burst: i64,
+}
+
+impl FrameWindow {
+    pub fn wait(self, releases: &mut [i64], frames: usize) -> Option<i64> {
+        if !(1..=MAX_PROJECTION).contains(&releases.len())
+            || !(1..=MAX_PROJECTION).contains(&frames)
+            || !(1..=i64::from(u32::MAX)).contains(&self.burst)
+            || self.gap < 0
+            || self.rest < 0
+            || self.window < 0
+            || self.tokens < 0.0
+            || !self.tokens.is_finite()
+            || releases[0] < 0
+            || releases[releases.len() - 1] > self.window
+            || !releases.is_sorted()
+        {
+            return None;
+        }
+        let gap = self.gap as f64;
+        let capacity = self.burst as f64;
+        let mut at = self.rest;
+        let mut credit = if self.rest == 0 && self.gap > 0 {
+            (self.tokens + self.elapsed.max(0) as f64 / gap).min(capacity)
+        } else {
+            0.0
+        };
+        for frame in 0..frames {
+            let slot = &mut releases[frame % releases.len()];
+            let ready = ((1.0 - credit).max(0.0) * gap).ceil() as i64;
+            let issued = (*slot).max(at.saturating_add(ready));
+            if self.gap > 0 {
+                credit = ((credit + (issued - at) as f64 / gap).min(capacity) - 1.0).max(0.0);
+            }
+            at = issued;
+            *slot = issued.saturating_add(self.window);
+        }
+        Some(at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatmail_quota_expires_while_earlier_frames_are_paced() {
+        let pacing = FrameWindow {
+            gap: 500,
+            elapsed: 0,
+            tokens: 20.0,
+            rest: 0,
+            window: 60_000,
+            burst: 20,
+        };
+        for (frames, wait) in [
+            (20, 0),
+            (50, 15_000),
+            (51, 60_000),
+            (70, 60_000),
+            (71, 60_500),
+            (100, 75_000),
+            (101, 120_000),
+        ] {
+            assert_eq!(pacing.wait(&mut [0; 50], frames), Some(wait));
+        }
+    }
+
+    #[test]
+    fn rotating_quota_preserves_server_rest_and_bounds_work() {
+        let pacing = FrameWindow {
+            gap: 10,
+            elapsed: 100,
+            tokens: 4.0,
+            rest: 12,
+            window: 60,
+            burst: 4,
+        };
+        assert_eq!(pacing.wait(&mut [0, 45, 55], 1), Some(22));
+        assert_eq!(pacing.wait(&mut [0, 45, 55], 3), Some(55));
+        assert_eq!(pacing.wait(&mut [0, 45, 55], 4), Some(82));
+        assert_eq!(pacing.wait(&mut [50, 10], 2), None);
+        assert_eq!(pacing.wait(&mut [-1, 0], 1), None);
+        assert_eq!(pacing.wait(&mut [61], 1), None);
+        assert_eq!(pacing.wait(&mut [], 1), None);
+        assert_eq!(pacing.wait(&mut [0], MAX_PROJECTION + 1), None);
+        assert_eq!(pacing.wait(&mut [0; MAX_PROJECTION + 1], 1), None);
+        let stalled = FrameWindow {
+            gap: i64::MAX,
+            ..pacing
+        };
+        assert_eq!(stalled.wait(&mut [0], 2), Some(i64::MAX));
+    }
 
     #[test]
     fn only_a_live_matrix_sdk_owner_can_refresh_a_login_in_place() {

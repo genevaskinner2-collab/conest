@@ -14,7 +14,7 @@ typedef _HolderOffer = ({
   ContactRecord peer,
   Set<TransportKind> routes,
   bool Function()? membership,
-  Map<TransportKind, TransportRegistration>? registrations,
+  Map<TransportKind, HolderObservation>? observations,
 });
 
 extension _PrivateHolderRouting on MessengerController {
@@ -34,7 +34,7 @@ extension _PrivateHolderRouting on MessengerController {
   ) sync* {
     final available = _forwardersFor(target);
     final siblings = <_HolderOffer>[];
-    final registrations = <TransportKind, TransportRegistration>{};
+    final observations = <TransportKind, HolderObservation>{};
     final scores = <String, RouteScore>{};
     final now = _now();
     for (final peer in available) {
@@ -50,7 +50,7 @@ extension _PrivateHolderRouting on MessengerController {
         peer: peer,
         routes: routesFor(peer),
         membership: member,
-        registrations: registrations,
+        observations: observations,
       ));
       final id = peer.deviceId;
       final report = _ownReach[id];
@@ -80,11 +80,11 @@ extension _PrivateHolderRouting on MessengerController {
         if (!siblings.any((row) => row.peer.carrierAddress(kind) != null)) {
           continue;
         }
-        // Observe each local registration once. A send requires a separate
+        // Observe each local session once. A send requires a separate
         // live turn below, scoped to the exact target and sibling.
         final observed = _privateCarrierTurn(kind, () => true);
         if (observed == null) continue;
-        registrations[kind] = observed.registration;
+        observations[kind] = HolderObservation(observed);
         observed.cancel();
         if (_limiters.peek(_snapshot, kind)?.nearLimit ?? true) {
           busy |= _carrierBit(kind);
@@ -97,7 +97,7 @@ extension _PrivateHolderRouting on MessengerController {
         var policy = 0;
         var enabled = 0;
         var relay = 0;
-        for (final kind in registrations.keys) {
+        for (final kind in observations.keys) {
           final bit = _carrierBit(kind);
           if (peer.carrierAddress(kind) != null) reachable |= bit;
           if (row.routes.contains(kind)) policy |= bit;
@@ -144,7 +144,7 @@ extension _PrivateHolderRouting on MessengerController {
           peer: peer,
           routes: routesFor(peer),
           membership: null,
-          registrations: null,
+          observations: null,
         );
       }
     }
@@ -372,13 +372,9 @@ extension _PrivateHolderRouting on MessengerController {
         requireHolder();
         if (holderCarriers != null) {
           for (final kind in allowed) {
+            final plan = row.observations?[kind];
             if (!kind.isCarrier ||
-                !identical(
-                  row.registrations?[kind],
-                  _transportRegistry?.registrationFor(
-                    defaultTransportInstance(kind),
-                  ),
-                ) ||
+                plan == null ||
                 forwarder.carrierAddress(kind) == null ||
                 _privateRouteMode(forwarder, kind) == PrivateHolderMode.off) {
               continue;
@@ -399,7 +395,12 @@ extension _PrivateHolderRouting on MessengerController {
                 choice: forwarder.routing.privateHolder,
               ),
             );
-            if (pin != null) holderCarriers[kind] = pin;
+            if (pin == null) continue;
+            if (!plan.matches(pin)) {
+              pin.cancel();
+              continue;
+            }
+            holderCarriers[kind] = pin;
           }
           allowed.removeWhere(
             (kind) => kind.isCarrier && !holderCarriers.containsKey(kind),
