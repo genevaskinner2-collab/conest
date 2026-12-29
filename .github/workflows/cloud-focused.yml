@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Offline Discord compatibility and vault append coverage on c83a158e
+run-name: Core and offline file provider contracts on c83a158e
 on:
   push:
     branches: [checks/cloud-focused]
@@ -38,15 +38,14 @@ jobs:
           git diff --check HEAD^ HEAD
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
-          git ls-files 'test/*transfer*_test.dart' 'test/*m33*_test.dart' 'test/*vault*_test.dart' 'test/*budget*_test.dart'
       - name: Offline application tests
         run: |
           set -euo pipefail
-          suites=(test/discord_availability_test.dart test/discord_supported_test.dart test/discord_client_test.dart test/discord_carrier_test.dart test/vault_append_parity_test.dart)
+          suites=(test/transfer/file_providers/direct_email_block_test.dart test/transfer/file_providers/email_cleanup_test.dart test/transfer/file_providers/email_object_io_test.dart test/transfer/file_providers/email_provider_session_test.dart test/transfer/file_providers/group_recipient_test.dart test/transfer/file_providers/local_create_test.dart test/transfer/file_providers/local_piece_test.dart test/transfer/file_providers/matrix_cached_provider_test.dart test/transfer/file_providers/provider_coordinator_test.dart test/transfer/file_providers/provider_reservations_test.dart test/transfer/file_providers/provider_session_test.dart test/transfer/file_providers/webdav_create_test.dart test/transfer/file_providers/webdav_reconcile_test.dart test/transfer/file_providers/xmpp_slot_read_test.dart test/transfer/file_providers/xmpp_slot_request_test.dart)
           status=0
           sudo unshare --net /bin/bash -ec '
             ip link set lo up
-            exec sudo -H -u "$1" -- env CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter json "${@:3}"
+            exec sudo -H -u "$1" -- env CONEST_PROVIDER_NATIVE=0 CONEST_PROVIDER_CLAIM_NATIVE=0 CI=true FLUTTER_SUPPRESS_ANALYTICS=true "$2" --no-version-check test --no-pub --reporter json "${@:3}"
           ' offline "$(id -un)" "$(command -v flutter)" "${suites[@]}" > "$RUNNER_TEMP/results" || status=$?
           python3 - "$RUNNER_TEMP/results" "${suites[@]}" <<'PY'
           import sys, json, collections, pathlib
@@ -64,6 +63,7 @@ jobs:
                   tests[t['id']]=(suites[t['suiteID']], t['name'])
               elif kind=='testDone' and not e['hidden']:
                   done[e['testID']]='skipped' if e['skipped'] else e['result']
+              elif kind=='error': print('test error',e.get('testID'),str(e.get('error'))[:350])
               elif kind=='done':
                   success=e.get('success')
           for k,result in done.items(): print(*tests[k],result)
@@ -75,7 +75,18 @@ jobs:
           exit "$status"
       - name: Analyze selected tests
         if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub test/discord_availability_test.dart test/discord_supported_test.dart test/discord_client_test.dart test/discord_carrier_test.dart test/vault_append_parity_test.dart
+        run: flutter analyze --no-pub test/transfer/file_providers
+      - name: Locked Rust core tests
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo test --locked -p conest_core | tee "$RUNNER_TEMP/core"
+          grep -F 'providers::tests::' "$RUNNER_TEMP/core"
+      - name: Core clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p conest_core --all-targets -- -D warnings
       - name: Confirm unchanged tracked files
         if: ${{ always() }}
         run: git diff --exit-code HEAD
