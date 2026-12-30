@@ -1,5 +1,5 @@
 name: Isolated Flutter checks
-run-name: Telegram playback, settings, strict M33 and accounting on 2e723ce3
+run-name: Metered recovery, settings and strict M33 on 11d919a1
 on:
   push:
     branches: [checks/cloud-focused]
@@ -18,11 +18,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CONEST_BUILD_ID: 2e723ce3f1fed8834dfcd65766d000d21bd909f3
+      CONEST_BUILD_ID: 11d919a1d1a431cea96c8937ab128bee16d6a5d5
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 2e723ce3f1fed8834dfcd65766d000d21bd909f3
+          ref: 11d919a1d1a431cea96c8937ab128bee16d6a5d5
           fetch-depth: 2
           persist-credentials: false
       - uses: subosito/flutter-action@v2
@@ -38,7 +38,7 @@ jobs:
       - name: Verify original integration checkout and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "2e723ce3f1fed8834dfcd65766d000d21bd909f3"
+          test "$(git rev-parse HEAD)" = "11d919a1d1a431cea96c8937ab128bee16d6a5d5"
           git diff --check HEAD^ HEAD || echo "::warning::Integration diff has whitespace issues"
           flutter pub get --enforce-lockfile
           git diff --exit-code HEAD
@@ -80,7 +80,7 @@ jobs:
           elif mode=='settings':
               assert counts=={'settings_core_test.dart':5}
           elif mode=='quota':
-              assert counts['sync_accounting_storage_test.dart']==25 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']>0
+              assert counts['sync_accounting_recovery_test.dart']==36 and counts['sync_accounting_storage_test.dart']==19 and counts['sync_accounting_reconcile_test.dart']==6 and counts['sync_quota_test.dart']>0
           if mode!='negative': assert ok is True and set(done.values())=={'success'}
           PY
           cat > "$RUNNER_TEMP/run-suite" <<'SH'
@@ -126,156 +126,6 @@ jobs:
           assert bytes(get(i) for i in range(len(rev)+1))==rev+b'\0'
           print("Loaded native and core identity",rev.decode())
           PY
-      - name: Reproduce five playback regressions on original code
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/audio.patch" <<'PATCH'
-          diff --git a/lib/src/telegram/telegram_voice_playback.dart b/lib/src/telegram/telegram_voice_playback.dart
-          --- a/lib/src/telegram/telegram_voice_playback.dart
-          +++ b/lib/src/telegram/telegram_voice_playback.dart
-          @@ -1,4 +1,5 @@
-           import 'dart:async';
-          +import 'dart:io';
-           
-           import '../voice_message_service.dart';
-           import 'telegram_audio.dart';
-          @@ -51,10 +52,22 @@
-               _busy = true;
-               _changed();
-               try {
-          -      final local = music
-          -          ? await TelegramAudio.localPath(root, path)
-          -          : await TelegramDownload.localPath(root, path);
-          -      if (_turn != turn || !current()) return;
-          +      String? local;
-          +      try {
-          +        local = music
-          +            ? await TelegramAudio.localPath(root, path)
-          +            : await TelegramDownload.localPath(root, path);
-          +      } on FileSystemException {
-          +        // The music file can disappear between validation and header I/O.
-          +        if (!pausing) rethrow;
-          +      }
-          +      if (_turn != turn) return;
-          +      if (!current() || (pausing && local == null)) {
-          +        // A player can keep an evicted file open. Stop only our own item.
-          +        stop();
-          +        _changed();
-          +        return;
-          +      }
-                 if (local == null) throw StateError('Attachment unavailable.');
-                 final player = _player = service();
-                 if (player.isRecording) return;
-          diff --git a/test/telegram_voice_playback_test.dart b/test/telegram_voice_playback_test.dart
-          --- a/test/telegram_voice_playback_test.dart
-          +++ b/test/telegram_voice_playback_test.dart
-          @@ -267,6 +267,82 @@
-                 },
-               );
-           
-          +    for (final replaced in [false, true]) {
-          +      test('pause after eviction preserves replacement=$replaced', () async {
-          +        final playing = toggle();
-          +        await player.started.future;
-          +        player.playbackVolume = 0;
-          +        player.progress.add(const Duration(milliseconds: 25));
-          +        expect(playback.playing, isTrue);
-          +        await clip.delete();
-          +        if (replaced) player.playingItemId = 'other';
-          +
-          +        await toggle();
-          +        expect(playback.busy, isFalse);
-          +        expect(playback.playing, isFalse);
-          +        expect(player.isPlaying, replaced);
-          +        expect(player.playingItemId, replaced ? 'other' : null);
-          +        expect(opened(), isEmpty);
-          +        if (replaced) player.released.complete();
-          +        await playing;
-          +        await expectLater(toggle(), throwsStateError);
-          +      });
-          +    }
-          +
-          +    test('hidden pause drops listeners without stopping a new item', () async {
-          +      final playing = toggle();
-          +      await player.started.future;
-          +      player.playbackVolume = 0;
-          +      player.progress.add(const Duration(milliseconds: 25));
-          +      expect(playback.playing, isTrue);
-          +      expect(player.progress.hasListener, isTrue);
-          +
-          +      final pausing = toggle();
-          +      expect(playback.busy, isTrue);
-          +      visible = false;
-          +      player.playingItemId = 'other';
-          +      await pausing;
-          +      expect(player.progress.hasListener, isFalse);
-          +      expect(playback.busy, isFalse);
-          +      expect(playback.playing, isFalse);
-          +      player.playbackVolume = 1;
-          +      player.progress.add(const Duration(seconds: 1));
-          +      player.released.complete();
-          +      await playing;
-          +      expect(player.isPlaying, isTrue);
-          +      expect(player.playingItemId, 'other');
-          +      expect(opened(), isEmpty);
-          +    });
-          +
-          +    for (final event in ['invalid header', 'hidden']) {
-          +      test('music pause retires owned audio after $event', () async {
-          +        await clip.writeAsBytes(ogg());
-          +        Future<void> music() => playback.toggle(
-          +          root: root.path,
-          +          path: clip.path,
-          +          music: true,
-          +          service: () => player,
-          +          current: () => visible,
-          +          opened: () async => fail('Muted playback must not send a receipt'),
-          +        );
-          +
-          +        final playing = music();
-          +        await player.started.future;
-          +        player.playbackVolume = 0;
-          +        player.progress.add(const Duration(milliseconds: 25));
-          +        expect(playback.playing, isTrue);
-          +        if (event == 'invalid header') await clip.writeAsBytes([1, 2, 3]);
-          +        final pausing = music();
-          +        if (event == 'hidden') visible = false;
-          +        await pausing;
-          +        expect(player.isPlaying, isFalse);
-          +        expect(player.playingItemId, isNull);
-          +        expect(playback.busy, isFalse);
-          +        expect(playback.playing, isFalse);
-          +        await playing;
-          +      });
-          +    }
-          +
-               test(
-                 'files outside this login are refused before the player starts',
-                 () async {
-          PATCH
-          echo "4617227a84d37bce139f0bf83662557a5158349dd5dab6b6a5f5f74cddf19d91  $RUNNER_TEMP/audio.patch" | sha256sum -c -
-          patch="$RUNNER_TEMP/audio.patch"
-          git apply --whitespace=error --include=test/telegram_voice_playback_test.dart "$patch"
-          trap 'git apply -R --include=test/telegram_voice_playback_test.dart "$patch"' EXIT
-          "$RUNNER_TEMP/run-suite" negative 0 --name 'pause after eviction|hidden pause drops listeners|music pause retires owned audio' test/telegram_voice_playback_test.dart
-      - name: Verify Telegram patch matches 740cdaff and run both backends
-        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          patch="$RUNNER_TEMP/audio.patch"
-          git apply --whitespace=error "$patch"
-          trap 'git apply -R "$patch"' EXIT
-          test "$(git hash-object lib/src/telegram/telegram_voice_playback.dart)" = "9d972052e9ec64dd06bd293c2004ab52565050e2"
-          test "$(git hash-object test/telegram_voice_playback_test.dart)" = "348398be8d081063786fc7e264a2b9792839470b"
-          git diff --check
-          dart format --output=none lib/src/telegram/telegram_voice_playback.dart test/telegram_voice_playback_test.dart
-          flutter analyze --no-pub lib/src/telegram/telegram_voice_playback.dart test/telegram_voice_playback_test.dart
-          status=0
-          for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" audio "$flag" test/telegram_voice_playback_test.dart || status=1
-          done
-          exit "$status"
       - name: Check settings patch compatibility on updated models
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
@@ -418,109 +268,103 @@ jobs:
           grep -F 'clock_reversal_never_retires_a_newer_day ... ok' "$RUNNER_TEMP/rust"
           grep -F 'invalid_lengths_pointers_and_capacity_leave_output_untouched ... ok' "$RUNNER_TEMP/rust"
           cargo clippy --locked -p conest_core -p conest_native --lib
-      - name: Trial metered prepayment and journal recovery with both backends
+      - name: Default metered prepayment and companion recovery with both backends
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           set -euo pipefail
-          file=test/sync_accounting_storage_test.dart
+          file=test/sync_accounting_recovery_test.dart
           cp "$file" "$RUNNER_TEMP/original.dart"
           trap 'cp "$RUNNER_TEMP/original.dart" "$file"' EXIT
           cat > "$RUNNER_TEMP/probe" <<'DART'
-            for (final scenario in [
+            for (final fault in [
               'intact',
+              'lost journal',
+              'journal directory',
+              'lost receipt',
               'interrupted payment',
-              'backup',
               'legacy rewrite',
-              'lost journal on backup',
-              'unreadable journal path on backup',
+              'legacy without receipt',
             ]) {
-              test('metered enrollment $scenario', () async {
-                const mib = 1 << 20;
+              test('incoming metered recovery after $fault', () async {
                 const flow = QuotaFlow.receivedHistory;
-                const rate = QuotaRate.metered;
-                final writer = store();
-                final ledger = SyncQuota(owner, null);
-                Future<void> persist() async {
-                  final record = ledger.snapshot;
-                  await writer.save(image(q: record));
-                  ledger.saved(record);
+                Future<QuotaTicket> receive(int amount) async {
+                  final ticket = quota.reserve(first, flow, metered, amount, now, batch: false)!;
+                  expect(await ticket.ensure(persist), isTrue);
+                  expect(ticket.permits(metered, now), isTrue);
+                  return ticket;
                 }
-                final first = ledger.reserve(a, flow, rate, mib, now, batch: false)!;
-                expect(await first.ensure(persist), isTrue);
-                expect(first.permits(rate, now), isTrue);
-                first.commit();
-                final old = await vault.readAsBytes();
-                final second = ledger.reserve(a, flow, rate, 7 * mib, now, batch: false)!;
-                if (scenario == 'interrupted payment') {
-                  final blocker = await Directory('${vault.path}.tmp').create();
-                  expect(await second.ensure(persist), isFalse);
-                  expect(second.permits(rate, now), isFalse);
-                  await blocker.delete();
+
+                (await receive(mib)).commit();
+                final older = await vault.readAsBytes();
+                final pending = await receive(7 * mib);
+                if (fault != 'interrupted payment') pending.commit();
+                expect(quota.reserve(other, flow, metered, 1, now), isNull);
+                quota.close();
+                if (fault == 'interrupted payment') pending.refund();
+                expect(await receipt().exists(), isTrue);
+                expect(await usage().exists(), isTrue);
+                final savedJournal = await usage().readAsBytes();
+                final savedReceipt = await receipt().readAsBytes();
+                if (fault.startsWith('legacy')) {
+                  await legacySave();
                 } else {
-                  expect(await second.ensure(persist), isTrue);
-                  expect(second.permits(rate, now), isTrue);
-                  second.commit();
-                  expect(ledger.reserve(b, flow, rate, 1, now), isNull);
-                }
-                ledger.close();
-                expect(await checkpoint().exists(), isTrue);
-                if (scenario.endsWith('backup')) {
-                  await File('${vault.path}.bak').writeAsBytes(old, flush: true);
+                  await File('${vault.path}.bak').writeAsBytes(older, flush: true);
                   await vault.writeAsBytes([123], flush: true);
-                  if (scenario.startsWith('lost')) await checkpoint().delete();
-                  if (scenario.startsWith('unreadable')) {
-                    await checkpoint().rename('${checkpoint().path}.unavailable');
-                    await Directory(checkpoint().path).create();
-                  }
-                } else if (scenario == 'legacy rewrite') {
-                  await legacyRewrite();
-                  expect((await readRoot()).containsKey('syncQuotaV1'), isFalse);
                 }
-                final leaked = <String>[];
+                final lost = fault == 'lost journal' || fault == 'journal directory';
+                final missingReceipt = fault == 'lost receipt' || fault == 'legacy without receipt';
+                if (lost) await usage().delete();
+                if (fault == 'journal directory') await Directory(usage().path).create();
+                if (missingReceipt) await receipt().delete();
+
                 for (var pass = 1; pass <= 2; pass++) {
-                  final snapshot = await store().load();
+                  final disk = store();
+                  final snapshot = await disk.load();
                   expect(snapshot.identity!.deviceId, identity.deviceId);
-                  if (scenario == 'legacy rewrite') expect(snapshot.localeCode, 'ru');
-                  for (final peer in [a, b]) {
-                    final fresh = SyncQuota(owner, snapshot.syncQuota);
-                    final size = peer == a ? 7 * mib : 1;
-                    final offer = fresh.reserve(peer, flow, rate, size, now, batch: false);
-                    if (offer != null) leaked.add('pass=$pass bytes=$size');
-                    offer?.refund();
-                    fresh.close();
-                  }
-                  if (scenario == 'legacy rewrite' && pass == 1) {
-                    await store().save(snapshot);
-                  }
-                }
-                var permitted = false;
-                if (leaked.isNotEmpty) {
-                  final reopened = store();
-                  final snapshot = await reopened.load();
-                  final fresh = SyncQuota(owner, snapshot.syncQuota);
-                  final retry = fresh.reserve(a, flow, rate, 7 * mib, now, batch: false);
-                  if (retry != null) {
-                    final durable = await retry.ensure(() async {
+                  if (pass == 2) expect(snapshot.localeCode, 'de');
+                  final fresh = disk.openSyncQuota(owner, snapshot.syncQuota);
+                  final held = fresh.meteredHeld(now);
+                  final offer = fresh.reserve(first, flow, metered, 7 * mib, now, batch: false);
+                  var permitted = false;
+                  if (offer != null) {
+                    final durable = await offer.ensure(() async {
                       final record = fresh.snapshot;
-                      await reopened.save(snapshot.copyWith(syncQuota: record));
+                      await disk.save(snapshot.copyWith(syncQuota: record));
                       fresh.saved(record);
                     });
-                    permitted = durable && retry.permits(rate, now);
-                    retry.refund();
+                    permitted = durable && offer.permits(metered, now);
+                    offer.refund();
                   }
-                  fresh.close();
+                  stdout.writeln('RECOVERY $fault pass=$pass held=$held offer=${offer != null} permitted=$permitted');
+                  expect(permitted, isFalse);
+                  expect(offer, isNull);
+                  expect(fresh.reserve(other, flow, metered, 1, now), isNull);
+                  expect(fresh.locked, isFalse);
+                  expect(held, lost || missingReceipt);
+                  if (!held) expect(fresh.usage(now, metered)!.receivedHistory, cap);
+                  final ordinary = fresh.reserve(other, flow, QuotaRate.steady, 1, now);
+                  expect(ordinary, isNotNull);
+                  ordinary!.refund();
+                  if (pass == 1) await disk.save(snapshot.copyWith(localeCode: 'de'));
                 }
-                stdout.writeln('RECOVERY $scenario offers=$leaked permitted=$permitted');
-                expect(leaked, isEmpty);
+                if (lost || missingReceipt) {
+                  if (fault == 'journal directory') await Directory(usage().path).delete();
+                  await usage().writeAsBytes(savedJournal, flush: true);
+                  await receipt().writeAsBytes(savedReceipt, flush: true);
+                  final restored = await reopen();
+                  expect(restored.meteredHeld(now), isFalse);
+                  expect(restored.usage(now, metered)!.receivedHistory, cap);
+                  expect(restored.reserve(other, flow, metered, 1, now), isNull);
+                }
               });
             }
           DART
           python3 - <<'PY'
           from pathlib import Path
           import os
-          p=Path('test/sync_accounting_storage_test.dart')
+          p=Path('test/sync_accounting_recovery_test.dart')
           s=p.read_text()
-          pos=s.index("  test('default storage")
+          pos=s.index("  test('7 MiB committed")
           p.write_text(s[:pos]+(Path(os.environ['RUNNER_TEMP'])/'probe').read_text()+'\n'+s[pos:])
           PY
           dart format "$file"
@@ -528,7 +372,7 @@ jobs:
           flutter analyze --no-pub "$file"
           status=0
           for flag in 0 1; do
-            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
+            "$RUNNER_TEMP/run-suite" quota "$flag" "$file" test/sync_accounting_storage_test.dart test/sync_accounting_reconcile_test.dart test/sync_quota_test.dart || status=1
           done
           exit "$status"
       - name: Confirm unchanged tracked files
